@@ -1,0 +1,48 @@
+# Website
+
+*Draft. How the website is connected to the swarm, and what it's made of. What the product promises is in
+[T10](../design/T10-the-website.md).*
+
+## 1. How it's connected
+
+- The website is served by the swarm's own process and can only be opened on your machine. It refuses requests that come
+  from other websites.
+- It loads the data of a page once. After that, the swarm sends it every change.
+- After a lost connection, it catches up on what it missed.
+
+## 2. What you can do on it
+
+- You can write messages, change the settings, and read everything else. Tickets are only changed by asking for it in the
+  chat, so the board has no buttons for that and its cards can't be moved.
+- A message takes the same way as one from a connector: the core checks it, saves it and asks the workflow.
+- With an external chat, the core refuses messages from the website. So being read-only doesn't depend on a hidden box.
+
+## 3. The pages
+
+| Page | What it shows |
+|---|---|
+| Activity | everything relevant to you, newest first |
+| Board | epics, stories or tasks, with the opened ticket next to them |
+| Channel | its messages, with the opened thread next to them |
+| Employee | its role, its channels, and what it's doing now |
+| Workflow | the three state machines |
+| Run | what an agent did, live or afterwards |
+| Speed | every time that has a limit, and why CI and reviews fail |
+| Settings | the settings, and whether each connection works |
+
+Layout and themes are those of the prototype, built new.
+
+## 4. Drawing the workflow
+
+- States and transitions come from the definition that is running, so the drawing is never out of date. Their explanations
+  come from the [ticket workflow](../implementation/workflow.md).
+- For a ticket, the current state and the way there are marked, taken from its history.
+
+## 5. Showing text safely
+
+- Messages, tickets and records can only use a fixed list of formatting. Everything else is shown as plain text.
+
+## 6. Building and testing it
+
+- The finished website is part of the installation, so it's there right after installing.
+- Tests open every page in a real browser, with a swarm that has data in it.

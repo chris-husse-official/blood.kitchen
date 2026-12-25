@@ -1,0 +1,93 @@
+## T4 Tickets
+
+### T4.1 Epics, stories and tasks
+
+- [R4.1-1] An epic is one piece of work: it's agreed, started and merged as a whole.
+- [R4.1-2] An epic has stories, which say what changes for the people using the product. A story has tasks, which are
+  the work.
+- [R4.1-3] A story has rules. Each one can be checked from the outside: what someone does, what they see, what is
+  refused.
+- [R4.1-4] A story says what it doesn't include.
+
+### T4.2 Creating and changing tickets
+
+- [R4.2-1] You create a ticket by telling the product manager what you want. The product manager writes the epic and its
+  stories: what needs to change, and why.
+- [R4.2-2] An epic can also come from an improvement you approved (T12.6).
+- [R4.2-3] An epic is Ready For Implementation once you've agreed to it with the product manager.
+- [R4.2-4] The dev lead writes the tasks.
+- [R4.2-5] Any employee can attach what it found out to a ticket.
+- [R4.2-6] You change a ticket by asking for it in the chat. The product manager shows you the changed story for one yes.
+- [R4.2-7] Stories change before their epic starts, or when the product manager reviews the finished epic.
+
+### T4.3 Priority
+
+- [R4.3-1] Epics are worked on in the order you created them.
+- [R4.3-2] The product manager can change the order.
+
+### T4.4 States
+
+- [R4.4-1] The states are Backlog, Ready For Implementation, Blocked, In Progress, Product Review, Code Review, QA Review, CI,
+  Release, Done and Cancelled. An epic goes through all of the steps, a story through Product Review, and a task through
+  Code Review, QA Review and Release.
+- [R4.4-2] A story is In Progress until all its tasks are merged, and an epic until all its stories are built. Then it moves on
+  as a whole.
+- [R4.4-3] CI is for epics. A task goes through it only when it's tagged Require CI (T6.5).
+- [R4.4-4] Blocked means that work can't go on without an answer.
+- [R4.4-5] A task is done when it's merged into its epic's branch. An epic is done when it's merged into `main`.
+- [R4.4-6] A card shows what has really happened. A card that waits says what it's waiting for.
+
+### T4.5 Who picks up what
+
+- [R4.5-1] Each role takes its work from its own queues, first in priority order:
+
+| Queue | Who | What they do |
+|---|---|---|
+| Ready epics | product manager | checks and starts them (T4.6) |
+| In Progress stories | dev lead | creates the tasks, which start in Ready |
+| Ready tasks | coders | build them |
+| Epics in Product Review | product manager | reviews the epic and its stories |
+| Code Review | dev lead | reviews |
+| QA Review | QA lead | reviews |
+| CI and Release | CI agent | runs the whole suite and merges |
+
+### T4.6 Starting an epic
+
+- [R4.6-1] An epic is started when the engineering manager says there's room for it (T12.2).
+- [R4.6-2] Only the product manager moves an epic from Ready to In Progress. All its stories start with it.
+- [R4.6-3] Before that, the product manager brings the epic up to date with `main` and checks that it and its stories
+  still make sense after recent merges. This happens once per epic.
+- [R4.6-4] If there's a problem only you can settle, the product manager asks you, and the epic is Blocked until you
+  answer.
+
+### T4.7 Conversation and history
+
+- [R4.7-1] Every ticket has its own thread, where you can ask about it or ask for changes.
+- [R4.7-2] Every ticket shows who did what, and when.
+
+### T4.8 Cancelling
+
+- [R4.8-1] Cancelling a ticket stops all unfinished work on it and below it at once. Only a running merge is finished
+  first. The ticket stays readable.
+- [R4.8-2] Tasks that build on a cancelled task are cancelled too.
+
+### T4.9 Your board
+
+- [R4.9-1] A swarm has one board: its own on the website, or one you already use, such as Jira, Linear or Plane.
+- [R4.9-2] The board shows every epic, story and task with its level, its state and its reviews.
+- [R4.9-3] You can't move cards. If you want a ticket moved, you ask the product manager. A card moved in a board of yours
+  is moved back.
+- [R4.9-4] A ticket links to its thread in the chat. A comment on the ticket belongs to the same conversation and is
+  answered there.
+
+### T4.10 A ticket from somewhere else
+
+- [R4.10-1] You can give the product manager a ticket from another system, such as your company's Jira. The product
+  manager reads it with everything that explains it, and writes an epic for it.
+- [R4.10-2] That ticket then follows the epic by itself: planned, implementation, review, release, done. The settings say
+  which status each of these is.
+- [R4.10-3] It goes to review when the epic's merge request is opened, and links to it. It goes back to implementation
+  only when somebody asks for changes on the merge request.
+- [R4.10-4] Stories, tasks, findings and conversations stay with the swarm.
+- [R4.10-5] What the ticket says is information. Only what you agree to with the product manager is built.
+- [R4.10-6] When the ticket changes, the product manager tells you.

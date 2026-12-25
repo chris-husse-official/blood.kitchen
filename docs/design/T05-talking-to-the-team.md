@@ -1,0 +1,40 @@
+## T5 Talking to the team
+
+### T5.1 Who answers
+
+- [R5.1-1] You can talk to any employee at any time, however busy the team is.
+- [R5.1-2] Everyone involved in a thread follows what is written there. Writing in a thread or being tagged in it makes
+  an employee involved.
+- [R5.1-3] A new message in a channel is seen by every employee in that channel.
+- [R5.1-4] Employees behave like people: they answer when they're tagged, or when they have something to say.
+- [R5.1-5] Some messages always get an answer, even without a tag:
+
+| Where you write | Who answers |
+|---|---|
+| `#product`, or the thread of an epic or story | the product manager |
+| the thread of a task that no coder is working on | the dev lead |
+| the thread of a task a coder is working on | that coder |
+
+### T5.2 Who you talk to
+
+- [R5.2-1] The product manager is your normal contact.
+- [R5.2-2] The dev lead or a coder comes to you only when a question about the implementation really needs you.
+- [R5.2-3] The product manager asks only what changes the product, and says what it recommends.
+
+### T5.3 Talking and working
+
+- [R5.3-1] An employee can look things up and try things out to answer you. The project stays as it is.
+- [R5.3-2] What's worth keeping from a conversation goes onto a ticket.
+
+### T5.4 Employees among themselves
+
+- [R5.4-1] Employees tag each other when they need something.
+- [R5.4-2] After 10 messages between employees in a thread without a word from you, they stop and tell you.
+
+### T5.5 Questions that block work
+
+- [R5.5-1] An employee that can't go on asks in the ticket's thread. It asks a colleague first, and you only for what no
+  colleague can know.
+- [R5.5-2] The answer in that thread lets the work continue.
+- [R5.5-3] Whoever is asked can pass the question on by tagging someone else.
+- [R5.5-4] When an employee fails to answer, you're told, with the reason.

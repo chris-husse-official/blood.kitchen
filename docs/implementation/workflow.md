@@ -1,0 +1,571 @@
+# The ticket workflow
+
+*Draft. Every state and every transition of epics, stories and tasks. The ground rules for this document, and how the
+machines run, are in [the workflow architecture](../architecture/workflow.md).*
+
+## Shared transitions
+
+All three machines have these. The diagrams leave them out.
+
+| Transition | From | To | Type | Applies when |
+|---|---|---|---|---|
+| `cancel` | every state but Done and Cancelled | cancelled | code | the ticket, the one above it, or a task it builds on was cancelled, and neither it nor anything below it is in Release |
+| `ask` | every working state but Release | blocked | code | the state's work left a question that has to be answered first |
+| `clash` | every working state but Release | blocked | code | several transitions apply, and no priority decides between them |
+| `answered` | blocked | the state the ticket came from | llm | the ticket was blocked by `ask` or `clash`, and the reply settles it |
+
+- A working state is any state but Blocked, Done and Cancelled.
+- A stuck task leaves a question for the dev lead. An epic with 3 rounds of follow-ups leaves one for you. A clash asks
+  the
+  dev lead.
+- In Release, every transition has a priority, so nothing can clash there, and nothing interrupts a merge.
+- Priority: `cancel` before everything else.
+- A blocked task gives up its epic's worktree. After the answer it goes back only once the worktree is free. Until then the
+  answer is saved, and the task stays Blocked.
+- A merge that is running is finished first. `cancel` applies after that.
+- Cancelled tickets no longer count: a story can be built and an epic reviewed without them.
+
+### How `answered` decides
+
+- **Applies when** the reply comes from the one who was asked, or from you, and the work can go on with it.
+- **Doesn't apply when** the reply asks something back, passes the question on to somebody else, or only says that an
+  answer will come.
+- **Example, applies:** "Use the existing table, no new one."
+- **Example, doesn't apply:** "Good question, let me check with Ada."
+
+## Assumptions
+
+Under every state, "Always true here" says what everyone may rely on while a ticket is in it. A blocked ticket keeps the
+assumptions of the state it came from. The names are those of the [model](workflow.tla), which checks each of them. If one
+can be broken, either the workflow is wrong or the assumption is, and one of the two has to change.
+
+These hold for every ticket in every state:
+
+- A done or cancelled ticket stays that way. `FinalStaysFinal`
+- A blocked ticket knows the state it came from. `BlockedKnowsTheWayBack`
+- Nothing below a cancelled ticket is open. `CancelledIsClosed`
+- An epic can always still be finished, without cancelling anything. `EpicNeverStuck`, `EpicFinishes`
+- Only one task of an epic at a time is in any state from In Progress to Release. `OneTaskPerWorktree`
+
+The model only knows states, not commits, plans or agents. These are kept by the code, and tests check them:
+
+- Only one agent works on a ticket's step at a time. `OneAgentAtATime` (code)
+- Only the coder working on a task changes its branch. In Code Review, QA Review, CI and Release nobody does.
+  `BranchIsFixedAfterBuilding` (code)
+- A task's plan only changes while the task is blocked in In Progress, after a question to the dev lead. `PlanIsFixed`
+  (code)
+- Every rule of a story belongs to at least one of its tasks before the first one starts. `PlanCoversTheStory` (code)
+- Tasks never build on each other in a circle. `PlanHasNoCycle` (code)
+- When a story is built, every rule of it names at least one test. `EveryRuleHasATest` (code)
+- A review lists every existing test that was changed or removed. `ChangedTestsAreShown` (code)
+- A story is built in exactly the version you agreed to. `YouAgreedToThisVersion` (code)
+- Exactly the commit that passed CI is merged. `MergedIsWhatPassed` (code)
+- There are never more agents running than the limits allow. `WorkFitsTheMachine` (code)
+- Every ticket nobody is working on says what it waits for, and since when. `EveryWaitHasAReason` (code)
+- A review is complete before the ticket moves on. `FindingsAreComplete` (code)
+- Everything the next agent needs is on the ticket or in the branch. `NothingIsOnlyInASession` (code)
+
+The protected files only change where stories do: before the epic starts and in the product manager's review. No task is
+open then (`EpicNotStarted`, `NothingOpenInReview`).
+
+What each role relies on most:
+
+| Role | Relies on |
+|---|---|
+| coder | `StoryChangesOnlyInReview`, `DependencyIsMerged`, `OneTaskPerWorktree`, `TaskBuildsInItsStory`, `PlanIsFixed`, `FindingsAreComplete`, `NothingIsOnlyInASession` |
+| dev lead | `StoryChangesOnlyInReview`, `StoryBuildsInItsEpic`, `BranchIsFixedAfterBuilding`, `NothingOpenInReview` |
+| QA lead | `TaskReviewedInOrder`, `BranchIsFixedAfterBuilding`, `EveryRuleHasATest`, `ChangedTestsAreShown`, `NothingOpenInReview` |
+| product manager | `YouAgreedToThisVersion`, `EpicNotStarted`, `StoriesBuiltForReview`, `NothingOpenInReview` |
+| CI agent | `OneEpicAtATime`, `MergedOnLatestMain`, `MergedIsWhatPassed`, `EpicReviewedInOrder`, `EpicReleaseIsUndisturbed`, `TaskReleaseIsUndisturbed` |
+| engineering manager | `EpicNeverStuck`, `WaitingHoldsUpNobody`, `WorkFitsTheMachine`, `EveryWaitHasAReason` |
+| you | `YouAgreedToThisVersion`, `ManualNeedsApproval`, `StoriesSettledAfterReview`, `FinalStaysFinal` |
+
+## Epic
+
+```mermaid
+stateDiagram-v2
+    [*] --> backlog
+    backlog --> ready : agreed, proposal-approved
+    ready --> in_progress : started
+    in_progress --> product_review : built
+    product_review --> code_review : product-approved
+    product_review --> in_progress : product-findings
+    code_review --> qa_review : code-approved
+    code_review --> in_progress : code-findings
+    qa_review --> ci : qa-approved
+    qa_review --> in_progress : qa-findings
+    ci --> release : ci-passed
+    ci --> in_progress : ci-failed, mr-findings
+    release --> ci : main-moved
+    release --> done : merged
+    release --> blocked : needs-approval
+    blocked --> ci : approved, mr-approved
+    blocked --> in_progress : changes-wanted, mr-findings-while-waiting, findings-accepted
+    done --> [*]
+```
+
+### Epic: backlog
+
+The product manager writes the epic and its stories, and agrees on them with you.
+
+Leaves behind: the epic, its stories, and your agreement.
+
+Always true here:
+
+- No task exists, and no story has started. `EpicNotStarted`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `agreed` | ready | llm | the epic doesn't come from an improvement you approved, and you agreed to it and its stories |
+| `proposal-approved` | ready | code | it comes from an improvement you approved, and the product manager has written it |
+
+### Epic: ready
+
+The epic waits until the engineering manager says there's room. The product manager then brings it up to date with
+`main`, checks that it and its stories still make sense, and changes the protected files.
+
+Leaves behind: the result of that check, and the epic's branch.
+
+Always true here:
+
+- No task exists, and no story has started. `EpicNotStarted`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `started` | in_progress | code | the engineering manager says there is room, and the product manager checked it against `main` without a problem |
+
+### Epic: in_progress
+
+The stories and follow-ups are built. When they're all done, the latest `main` is brought in. A conflict becomes a
+follow-up. After findings, the dev lead first turns them into follow-ups.
+
+Leaves behind: finished stories and follow-ups, and the epic's branch with the latest `main`.
+
+Always true here:
+
+- No approval from an earlier round counts any more, neither a review nor yours. `OldApprovalsAreGone`
+- No story changes. `StoryChangesOnlyInReview`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `built` | product_review | code | all its stories are in `product_review`, done or cancelled, every finding is fixed by a finished task or accepted by you, and the latest `main` is in |
+
+### Epic: product_review
+
+The product manager reviews every story and checks that the epic does what it says, with all stories working together.
+If a story has to change, this is where it happens, after your yes. After follow-ups, only what changed.
+
+Leaves behind: a review, and changed stories.
+
+Always true here:
+
+- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- Every story is built: in Product Review, done or cancelled. `StoriesBuiltForReview`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `product-approved` | code_review | code | the product manager has no findings, and all stories are done or cancelled |
+| `product-findings` | in_progress | code | the product manager has findings |
+
+### Epic: code_review
+
+The dev lead reviews the epic as one change. After follow-ups, only what changed.
+
+Leaves behind: a review.
+
+Always true here:
+
+- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
+- The product manager has approved the epic. `EpicReviewedInOrder`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `code-approved` | qa_review | code | the dev lead has no findings |
+| `code-findings` | in_progress | code | the dev lead has findings |
+
+### Epic: qa_review
+
+The QA lead checks that every rule is really tested. After follow-ups, only what changed.
+
+Leaves behind: a review.
+
+Always true here:
+
+- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
+- The product manager and the dev lead have approved the epic. `EpicReviewedInOrder`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `qa-approved` | ci | code | the QA lead has no findings |
+| `qa-findings` | in_progress | code | the QA lead has findings |
+
+### Epic: ci
+
+The epic waits for its turn (see "Several epics"). The CI agent rebases the epic on `main` if needed, pushes it as a merge request, runs the whole suite and fixes minor
+issues itself.
+
+Leaves behind: the suite's result for the commit, the minor fixes, and any real problems.
+
+Always true here:
+
+- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
+- All three reviewers have approved the epic. `EpicReviewedInOrder`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `ci-passed` | release | code | it's the epic's turn, and the whole suite passed on the commit, on top of the latest `main` |
+| `ci-failed` | in_progress | code | the CI agent found a real problem, or the rebase has conflicts |
+| `mr-findings` | in_progress | llm | somebody asks for a change on the merge request |
+
+Priority: `mr-findings` before `ci-failed` before `ci-passed`, so that nothing is merged while a change is asked for.
+
+### Epic: release
+
+The CI agent merges the merge request into `main`. If the project requires an approval, it waits for that first.
+
+Leaves behind: the merge, or the reason it was blocked.
+
+Always true here:
+
+- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
+- All three reviewers have approved the epic, and CI has passed. `EpicReviewedInOrder`
+- Only the merge, `main` having moved, or the question for your approval takes the epic out of here. `EpicReleaseIsUndisturbed`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `main-moved` | ci | code | `main` moved, or the merge is blocked |
+| `merged` | done | code | the epic is merged into `main` |
+| `needs-approval` | blocked | code | the project requires an approval, yours or one on the merge request, and there is none that still counts |
+
+Priority: `merged` before `main-moved` before `needs-approval`, so you only approve what has passed CI on the latest
+`main`.
+
+### Epic: blocked
+
+Somebody has been asked and hasn't settled it yet. The epic remembers the state it came from and what was asked.
+
+Leaves behind: the reply.
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `approved` | ci | llm | the epic waits for your approval, and you gave it |
+| `mr-approved` | ci | code | the epic waits for approval on the merge request, and all that are needed are there |
+| `changes-wanted` | in_progress | llm | the epic waits for your approval, and you want something changed first |
+| `mr-findings-while-waiting` | in_progress | llm | the epic waits for an approval, and somebody asks for a change on the merge request |
+| `findings-accepted` | in_progress | llm | it was blocked after 3 rounds of follow-ups, the open findings come from a review, and you accept them |
+
+An approval no longer counts once the epic went back to In Progress, or when the CI agent had to fix something after it.
+
+Priority: `changes-wanted` and `mr-findings-while-waiting` before `approved` and `mr-approved`, and `answered` before `findings-accepted`, so nothing you still want
+changed is merged.
+
+### Epic: done
+
+The product manager tells you that the epic is merged.
+
+Always true here:
+
+- All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
+- It was reviewed by all three and passed CI. `EpicReviewedInOrder`
+- If the project requires an approval, it was given. `ManualNeedsApproval`
+
+### Epic: cancelled
+
+Nothing more happens. The epic stays readable.
+
+### Epic: how the LLM transitions decide
+
+#### Epic: `agreed`
+
+- **Applies when** you clearly said yes to the epic and its stories as they are now.
+- **Doesn't apply when** you agreed to only a part, asked for a change, or the epic changed after your yes.
+- **Example, applies:** "Yes, build it like that."
+- **Example, doesn't apply:** "Looks good, but drop the second story."
+
+#### Epic: `approved`
+
+- **Applies when** you clearly approved merging this epic.
+- **Doesn't apply when** you asked a question or set a condition that isn't met yet.
+- **Example, applies:** "Ok, merge it."
+- **Example, doesn't apply:** "What happens to the old settings?"
+
+#### Epic: `changes-wanted`
+
+- **Applies when** you want something changed before the epic is merged.
+- **Doesn't apply when** you approved it and want something else as a new epic.
+- **Example, applies:** "Not yet, the button has to go first."
+- **Example, doesn't apply:** "Merge it. Next I'd like a dark theme."
+
+#### Epic: `mr-findings` and `mr-findings-while-waiting`
+
+- **Applies when** somebody asks for a change on the merge request, in a review or in a comment.
+- **Doesn't apply when** the comment only asks something, or praises the work, or the change it asks for is already in.
+- **Example, applies:** "This breaks for empty carts, please handle that."
+- **Example, doesn't apply:** "Why did you choose a queue here?"
+
+#### Epic: `findings-accepted`
+
+- **Applies when** you said that the open findings may stay as they are. The stories and the epic are then built
+  without them, and every review runs again.
+- **Doesn't apply when** you said how to fix any of them. That is `answered`.
+- **Example, applies:** "Leave those, they don't matter."
+- **Example, doesn't apply:** "Leave the first one, but fix the second."
+
+## Several epics
+
+Any number of epics can be In Progress or in review. Only one at a time goes through CI and Release.
+
+- When it's no epic's turn, the first epic in CI by priority gets it. It keeps it until it's merged, fails or is Blocked.
+- An epic that waits for an approval gives up its turn. After the approval it goes through CI again, which passes at
+  once if neither the epic nor `main` has changed.
+- So while it's an epic's turn, `main` only moves when somebody outside the swarm changes it.
+
+Always true, checked by a [model of three epics](epics.tla):
+
+- Only the epic whose turn it is can be in Release. `OneEpicAtATime`
+- An epic is merged into the version of `main` it passed CI on. `MergedOnLatestMain`
+- Every epic gets through, also while another one waits for an approval. `WaitingHoldsUpNobody`
+
+## Story
+
+A story is built, then reviewed by the product manager together with the rest of its epic. Stories only change before their
+epic starts and in that review, so never while a coder is working on them.
+
+```mermaid
+stateDiagram-v2
+    [*] --> backlog
+    backlog --> ready : agreed
+    ready --> in_progress : started
+    in_progress --> product_review : built
+    product_review --> done : product-approved
+    product_review --> in_progress : product-findings
+    done --> [*]
+```
+
+### Story: backlog
+
+The story is written and agreed on as part of its epic.
+
+Always true here:
+
+- The story has no tasks. `StoryNotStarted`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `agreed` | ready | code | its epic is Ready |
+
+### Story: ready
+
+The story waits for its epic to start.
+
+Always true here:
+
+- The story has no tasks. `StoryNotStarted`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `started` | in_progress | code | its epic has started |
+
+### Story: in_progress
+
+The dev lead creates the tasks, and the coders build and test them. A test that needs several tasks together is a task
+of its own. A plan with a circle, or
+with a rule that has no task, is refused when it's saved. After findings, only the new
+tasks.
+
+Leaves behind: tasks merged into the epic's branch.
+
+Always true here:
+
+- Its epic is In Progress. `StoryBuildsInItsEpic`
+- The story doesn't change. `StoryChangesOnlyInReview`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `built` | product_review | code | the dev lead has finished planning, all tasks are done or cancelled, and every finding is fixed by one of them or accepted by you |
+
+### Story: product_review
+
+The story waits until all stories of its epic are here or done. The product manager then reviews it with the whole epic.
+If the story itself has to change, the product manager changes it now, after your yes.
+
+Leaves behind: the product manager's findings on the story, and the changed story.
+
+Always true here:
+
+- All its tasks are done or cancelled. `StoryBuiltIsClosed`
+- The story only changes during the product manager's review, while no task is open. `StoryChangesOnlyInReview`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `product-approved` | done | code | the product manager reviewed the epic and has no findings on this story |
+| `product-findings` | in_progress | code | the product manager has findings on this story or changed it, and the epic is back in In Progress |
+
+### Story: blocked
+
+Somebody has been asked and hasn't settled it yet. The story remembers the state it came from and what was asked.
+
+Leaves behind: the reply.
+
+### Story: done
+
+Nothing more happens. Later follow-ups belong to the epic.
+
+Always true here:
+
+- All its tasks are done or cancelled. `StoryBuiltIsClosed`
+
+### Story: cancelled
+
+Nothing more happens. The story stays readable.
+
+## Task
+
+```mermaid
+stateDiagram-v2
+    [*] --> ready
+    ready --> in_progress : take
+    in_progress --> code_review : built
+    code_review --> qa_review : code-approved
+    code_review --> in_progress : code-findings
+    qa_review --> release : qa-approved
+    qa_review --> ci : qa-approved-to-ci
+    qa_review --> in_progress : qa-findings
+    qa_review --> blocked : qa-findings-to-lead
+    ci --> release : ci-passed
+    ci --> in_progress : ci-failed
+    release --> done : merged
+    release --> in_progress : merge-failed
+    done --> [*]
+```
+
+### Task: ready
+
+The task waits for a coder.
+
+Always true here:
+
+- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `take` | in_progress | code | a coder is free, every task it builds on is merged, and no other task has the epic's worktree |
+
+### Task: in_progress
+
+A coder builds the task or fixes what came back, and check runs on the result. A task that came back waits here for any
+free coder, who takes it before new tasks.
+
+Leaves behind: a commit, the result of check, or a question.
+
+Always true here:
+
+- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story doesn't change. `StoryChangesOnlyInReview`
+- Every task it builds on is merged. `DependencyIsMerged`
+- No earlier review of the task counts any more. `TaskReviewedInOrder`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `built` | code_review | code | the coder is finished, and check passes on the commit |
+
+### Task: code_review
+
+The dev lead checks the code against the plan. After a fix, only what changed.
+
+Leaves behind: a review.
+
+Always true here:
+
+- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story doesn't change. `StoryChangesOnlyInReview`
+- Every task it builds on is merged. `DependencyIsMerged`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `code-approved` | qa_review | code | the dev lead reviewed the commit without findings |
+| `code-findings` | in_progress | code | the dev lead has findings |
+
+### Task: qa_review
+
+The QA lead checks that the rules the task touches are really tested. After a fix, only what changed.
+
+Leaves behind: a review.
+
+Always true here:
+
+- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story doesn't change. `StoryChangesOnlyInReview`
+- Every task it builds on is merged. `DependencyIsMerged`
+- The dev lead has approved this version. `TaskReviewedInOrder`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `qa-approved` | release | code | the QA lead reviewed the commit without findings, and the task is not tagged Require CI |
+| `qa-approved-to-ci` | ci | code | the QA lead reviewed the commit without findings, and the task is tagged Require CI |
+| `qa-findings` | in_progress | code | the QA lead has findings, and a coder can fix them all within the plan |
+| `qa-findings-to-lead` | blocked | code | the QA lead has findings, and at least one needs a new plan |
+
+After `qa-findings-to-lead`, the dev lead changes the plan. The task counts as blocked in In Progress, so `answered` leads
+there.
+
+### Task: ci
+
+The CI agent runs the whole suite on the task's commit.
+
+Leaves behind: the suite's result for the commit.
+
+Always true here:
+
+- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story doesn't change. `StoryChangesOnlyInReview`
+- Every task it builds on is merged. `DependencyIsMerged`
+- The dev lead and the QA lead have approved this version. `TaskReviewedInOrder`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `ci-passed` | release | code | CI passed on the commit |
+| `ci-failed` | in_progress | code | CI failed on the commit |
+
+### Task: release
+
+The task is merged into the epic's branch, one task at a time, and check runs on the merged code.
+
+Leaves behind: the merge, a conflict, or a failed check.
+
+Always true here:
+
+- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story doesn't change. `StoryChangesOnlyInReview`
+- Every task it builds on is merged. `DependencyIsMerged`
+- The dev lead and the QA lead have approved this version. If the task requires CI, that has passed too. `TaskReviewedInOrder`
+- Only the result of the merge takes the task out of here. `TaskReleaseIsUndisturbed`
+
+| Transition | To | Type | Applies when |
+|---|---|---|---|
+| `merged` | done | code | the task is merged into the epic's branch |
+| `merge-failed` | in_progress | code | there was a conflict, or check failed on the merged code |
+
+Priority: `merged` before `merge-failed`.
+
+### Task: blocked
+
+Somebody has been asked and hasn't settled it yet. The task remembers the state it came from and what was asked.
+
+Leaves behind: the reply.
+
+### Task: done
+
+Nothing more happens.
+
+Always true here:
+
+- It was approved by the dev lead and the QA lead, and by CI if it requires it. `TaskReviewedInOrder`
+
+### Task: cancelled
+
+Nothing more happens. The task stays readable.

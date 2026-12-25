@@ -1,0 +1,23 @@
+## T1 Running a swarm
+
+### T1.1 Commands
+
+- [R1.1-1] `swarmcafe auth` signs in to a provider, a chat, a board or another service, checks that it works, and
+  remembers it.
+- [R1.1-2] `swarmcafe configure` helps you write and change the swarm's settings in a conversation.
+- [R1.1-3] `swarmcafe check` says whether the settings and sign-ins are ready to use.
+- [R1.1-4] `swarmcafe serve` starts the swarm.
+- [R1.1-5] When a command refuses to do something, it says what's wrong and how to fix it.
+
+### T1.2 Starting
+
+- [R1.2-1] Wrong settings and missing sign-ins are reported at the start, before any work begins.
+- [R1.2-2] Once the swarm is ready, `serve` prints the website's address.
+- [R1.2-3] A start that fails leaves nothing running.
+- [R1.2-4] A swarm runs once at a time. A second `serve` for it is refused and says where the first one is running.
+- [R1.2-5] Changed settings apply from the next start.
+
+### T1.3 Stopping
+
+- [R1.3-1] Ctrl-C stops the swarm cleanly. A second Ctrl-C stops it at once.
+- [R1.3-2] Stopping loses nothing. Interrupted work continues at the next start (T11.1).
