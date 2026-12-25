@@ -16,7 +16,8 @@
 - **The command-line tool** for agents, with what each role may do. Late commands are refused.
 - **Gates with slots** for the whole machine, over all swarms and projects.
 - **Failures:** runs that take too long, repeating with growing pauses, and usage limits.
-- **`just e2e-tests`:** its first test is a real coder that builds a task. Always Sonnet with medium effort at most.
+- **`just e2e-tests`:** its first test is a real coder that builds a task. Always Sonnet with medium effort at most. In CI, they only
+  run on demand.
 
 ## Not in this step
 

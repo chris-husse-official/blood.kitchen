@@ -2,7 +2,7 @@
 
 **Goal:** you see everything the swarm knows, live, and talk to the team in the browser.
 
-**Builds on:** steps 4 and 4b.
+**Builds on:** steps 4 and 4b, and `ui-reviews`, which brings the first components, Storybook and the review page.
 
 ## What to build
 
@@ -14,12 +14,13 @@
 - **`swarmcafe configure`**, which changes the same settings as the settings page, in a conversation.
 - **The installation**, with the finished website in it.
 
-Layout and themes are those of the prototype (`web/ui` on `prototype/spike/prototype`). The code is new, and reviewed like
-all other code.
+The layout is the prototype's (`web/ui` on `prototype/spike/prototype`), in its dark theme only. The code is new, and
+reviewed like all other code. Every page and component gets its stories, and you review their pictures.
 
 ## Not in this step
 
-Moving or changing tickets on the board: you ask the product manager for that. The page about speed is step 7.
+Moving or changing tickets on the board: you ask the product manager for that. The page about speed is step 7, and the list of
+reviews step 5b.
 
 ## Documents
 
@@ -28,7 +29,7 @@ Moving or changing tickets on the board: you ask the product manager for that. T
 
 ## Done when
 
-- `verify` opens every page in a real browser, with a swarm that has data in it, in every theme.
+- `verify` opens every page in a real browser, with a swarm that has data in it.
 - A whole scripted epic can be followed on the board, in the ticket and in the workflow without reloading.
 - After an installation from scratch, the website is there.
 - What an employee writes can't run anything in the browser, and other websites can't send requests to it.

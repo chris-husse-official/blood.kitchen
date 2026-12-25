@@ -20,7 +20,7 @@
 
 ## Not in this step
 
-The chat and the website. You create an epic, agree to it and answer questions on the command line. Merging on GitHub
+The role that decides whether a human has to look (step 5b), the chat and the website. You create an epic, agree to it and answer questions on the command line. Merging on GitHub
 is step 6, and measuring times is step 7.
 
 ## Documents

@@ -10,13 +10,16 @@
 | 4 | the built-in chat and the wake-up calls | you talk to the product manager, and it becomes an epic | [Chat](../architecture/chat.md) |
 | 4b | proved migrations of the database | the schema can change without losing or damaging your data | [Data](../architecture/data.md) |
 | 5 | the website | you see and follow everything there | [Website](../architecture/website.md) |
+| 5b | the role that decides whether a human has to look, and reviews in the workflow | changed screens wait for you, everything else goes through | [Website](../architecture/website.md) |
 | 6 | the GitHub connector, CI and Release | the swarm merges into a real `main` | [Connectors](../architecture/connectors.md) |
 | 7 | the engineering manager, time limits and measuring | improvements are proposed, and stuck work gets moving | [Scheduling](../architecture/scheduling.md) |
 | 8 | connectors for an external chat, a board, notifiers and a source | it works with the tools of your company | [Connectors](../architecture/connectors.md) |
 
 - Every step has a brief in `tasks/`, named after its number.
+- Two briefs without a number can be built while step 1 is running: `ci-and-releases`, and `ui-reviews`, which has to be
+  there before step 5.
 - The prototype is in the Git remote `prototype`, on the branch `spike/prototype`. It's only a reference, above all for the
-  website's layout and themes.
+  website's layout and its dark theme.
 - Every step brings its tests, as described in [Testing](../architecture/testing.md). From step 2 on, that includes
   `e2e-tests`.
 - From step 6 on, the swarm can build the rest of itself.

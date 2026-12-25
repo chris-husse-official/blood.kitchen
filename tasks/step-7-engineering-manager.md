@@ -12,7 +12,7 @@
 - **The engineering manager**, started only when one of these needs judgement. It gets the right employee to act.
 - **Proposals:** one thread for each problem, with the numbers, which you approve or deny. An approved one becomes an epic
   that is Ready at once.
-- **The page about speed** on the website.
+- **The page about speed** on the website, with its stories and pictures.
 
 ## Not in this step
 

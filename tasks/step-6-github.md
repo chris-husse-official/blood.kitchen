@@ -2,7 +2,7 @@
 
 **Goal:** the swarm merges finished epics into a real `main` on GitHub.
 
-**Builds on:** step 3 for the workflow, steps 4 and 5 for approving in the chat.
+**Builds on:** step 3 for the workflow, steps 4 and 5 for approving in the chat, and `ci-and-releases`.
 
 ## What to build
 
@@ -40,4 +40,5 @@ GitLab, and the other connectors. Proposals for a faster CI are step 7.
 
 ## To settle in the design
 
+- How the swarm merges into a `main` with a linear history, if `ci-and-releases` left that open.
 - Which test repository on GitHub is used, and when its tests run. You have to create it or agree to it.
