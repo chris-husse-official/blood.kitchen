@@ -8,6 +8,7 @@
 | 2 | the worktree manager, containers, starting agents, their commands, and gates with slots | a real agent builds one task | [Repository](../architecture/repository.md), [Agents](../architecture/agents.md) |
 | 3 | the scheduler and all roles but the engineering manager, with a simple local stand-in for GitHub | a whole epic is built and merged locally | [Scheduling](../architecture/scheduling.md) |
 | 4 | the built-in chat and the wake-up calls | you talk to the product manager, and it becomes an epic | [Chat](../architecture/chat.md) |
+| 4b | proved migrations of the database | the schema can change without losing or damaging your data | [Data](../architecture/data.md) |
 | 5 | the website | you see and follow everything there | [Website](../architecture/website.md) |
 | 6 | the GitHub connector, CI and Release | the swarm merges into a real `main` | [Connectors](../architecture/connectors.md) |
 | 7 | the engineering manager, time limits and measuring | improvements are proposed, and stuck work gets moving | [Scheduling](../architecture/scheduling.md) |

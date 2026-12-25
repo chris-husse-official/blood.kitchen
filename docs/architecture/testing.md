@@ -53,8 +53,12 @@ When a model decides wrongly in real use, that case becomes a new example.
 - Every rule in `docs/design` has a test that names it, or is on a list with the reason why it can't be tested. Otherwise
   `check` fails.
 - Every assumption marked "(code)" has a test that names it.
+- For every constraint in the database, a test writes to the database directly and tries to break it. It has to be refused.
+- Every assumption is either a constraint, checked before saving, or on a list with the reason why the database can't check
+  it.
 
 ## 7. Staying fast
 
+- Proofs of migrations run when a migration is written, not in `check`. There, only their hashes are compared.
 - TLC and the deliberately broken workflows only run when the workflow or its models have changed.
 - Tests that don't depend on each other run side by side.

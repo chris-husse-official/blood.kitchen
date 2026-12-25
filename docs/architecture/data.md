@@ -70,3 +70,34 @@ Epics, stories and tasks are the same kind of record.
 
 - Settings are a file you can read and edit. The website changes the same file.
 - Sign-ins are kept apart from the settings, and never in the project's repository.
+
+## 10. What the database refuses
+
+The database is the last protection: even a mistake in the core can't save something that must never be true.
+
+- Every assumption of the [ticket workflow](../implementation/workflow.md) that the database can check is a constraint in
+  the schema, with the assumption's name.
+
+| What it protects | How |
+|---|---|
+| allowed values, and what belongs together in one row, such as a blocked ticket and the state it came from | `CHECK` |
+| only one of something, such as one task in an epic's worktree, or one epic in Release | unique index with a condition |
+| nothing points to something that doesn't exist | foreign key |
+| every value has its type | `STRICT` tables |
+| what never changes: history, messages, old versions, finished tickets | trigger |
+
+- What spans several tickets, such as "nothing below a cancelled ticket is open", is checked before a change is saved. If
+  it isn't true, nothing of the change is saved.
+- A refused change is a bug in the core. It's recorded with everything that led to it, and the ticket is stuck.
+
+## 11. Changing the schema
+
+- Once the swarm is used for real, every change to the schema is a migration. Before that, the schema is simply changed.
+- A migration is a list of allowed operations, such as adding a column or a table. It contains no SQL of its own. The SQL is
+  generated from it.
+- **CQL proves every migration for every possible old database:** nothing is lost or invented except what the migration
+  itself declares, and the result satisfies all rules of the new schema. One that can't be proved isn't used.
+- What CQL can't express, such as triggers, is tested by migrating example databases.
+- The proof is saved next to the migration. `check` only compares whether it still belongs to the schema and the migration,
+  and refuses any change of the schema without one.
+- At the start, the swarm makes a copy of its database, then migrates it completely or not at all.

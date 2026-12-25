@@ -2,7 +2,7 @@
 
 **Goal:** you see everything the swarm knows, live, and talk to the team in the browser.
 
-**Builds on:** step 4.
+**Builds on:** steps 4 and 4b.
 
 ## What to build
 

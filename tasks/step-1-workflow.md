@@ -8,6 +8,8 @@
 
 - **The database:** tickets, versions, visits, results, questions, history and what still has to be sent. A change is
   saved completely or not at all, and only the core writes.
+- **Constraints in the database:** every assumption SQLite can check is one, with the assumption's name. What spans
+  several tickets is checked before saving.
 - **The three state machines** for epics, stories and tasks, with every transition and priority of the ticket workflow,
   and the way back from Blocked.
 - **The types of transitions** as plugins: fixed, code and LLM. An LLM transition gets its answer from a script for now,
@@ -25,7 +27,7 @@
 ## Not in this step
 
 Agents, containers, a real repository, the chat, the website, and real models. Commits, reviews and CI results are only
-records here.
+records here. Migrations are step 4b: until then the schema is simply changed.
 
 ## Documents
 
@@ -39,6 +41,7 @@ records here.
 - The process is killed after every saved step and started again, and the epic ends the same way each time.
 - Several epics go through CI and Release one at a time, and one that waits for an approval holds up nobody.
 - Everything under "No gaps" and "Assumptions" in `docs/architecture/workflow.md` makes `check` fail when it's broken.
+- Writing to the database directly, a test tries to break every constraint, and each attempt is refused.
 - Each assumption marked "(code)" has a test that names it, or is on the list with its step.
 
 ## To settle in the design

@@ -60,6 +60,7 @@ the core, the core saves it, and the workflow asks its transitions again.
 | isolation | Docker |
 | the website | React, and React Flow for the workflow |
 | checking the workflow | TLA+ and TLC, only in `check` |
+| proving migrations | CQL, only when one is written |
 
 ## 7. The other documents
 
