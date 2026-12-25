@@ -1,0 +1,40 @@
+# Step 8: your own chat, board and tickets
+
+**Goal:** the swarm works with the tools you and your company already use.
+
+**Builds on:** steps 4 to 6.
+
+## What to build
+
+- **One external chat**, with everything it can't do made up for.
+- **One external board**, with changes made there by hand set back, and comments taken over.
+- **One notifier.**
+- **One source**, such as your company's Jira: fetching a ticket with what explains it, and following the epic.
+- **The website with external tools:** the chat becomes read-only, and everything links to its original.
+
+Each of these can be a piece of work of its own.
+
+## Not in this step
+
+More than one product for each of them.
+
+## Documents
+
+- `docs/architecture/connectors.md`, `data.md` (section 7)
+- Rules: T3.7, T3.8, T4.9, T4.10, T10.1, T11.2
+
+## Done when
+
+- Every connector passes the tests of its role, the same ones the built-in chat and board pass.
+- A whole scripted epic runs with the external chat and board, and the website shows the same as they do.
+- A ticket from the source follows its epic through all stages.
+- After an outage of any of them, everything is brought up to date, with nothing missing and nothing twice.
+
+## Try out first
+
+- Each product with a real account: rights, limits, and noticing changes on a machine that can't be reached from the
+  internet.
+
+## To settle in the design
+
+- Which product comes first for each of the four. You decide that.

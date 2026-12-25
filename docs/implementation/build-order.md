@@ -13,8 +13,9 @@
 | 7 | the engineering manager, time limits and measuring | improvements are proposed, and stuck work gets moving | [Scheduling](../architecture/scheduling.md) |
 | 8 | connectors for an external chat, a board, notifiers and a source | it works with the tools of your company | [Connectors](../architecture/connectors.md) |
 
-- It's built in this repository. Step 1 removes the old `src`, `tests` and `web`. They stay in Git's history, and the
-  prototype's layout and themes are the reference for step 5.
+- Every step has a brief in `tasks/`, named after its number.
+- The prototype is in the Git remote `prototype`, on the branch `spike/prototype`. It's only a reference, above all for the
+  website's layout and themes.
 - Every step brings its tests, as described in [Testing](../architecture/testing.md). From step 2 on, that includes
   `e2e-tests`.
 - From step 6 on, the swarm can build the rest of itself.

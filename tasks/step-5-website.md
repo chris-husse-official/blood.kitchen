@@ -1,0 +1,38 @@
+# Step 5: the website
+
+**Goal:** you see everything the swarm knows, live, and talk to the team in the browser.
+
+**Builds on:** step 4.
+
+## What to build
+
+- **The connection:** served by the swarm on your machine only, loaded once, then kept up to date by the swarm, and caught
+  up after a lost connection.
+- **The pages:** Activity, board with ticket, channels with threads, employee, workflow, run and settings.
+- **Drawing the workflow** from the running definition, with a ticket's way through it.
+- **Writing messages** with formatting, suggestions for `@`, and links to tickets.
+- **`swarmcafe configure`**, which changes the same settings as the settings page, in a conversation.
+- **The installation**, with the finished website in it.
+
+Layout and themes are those of the prototype (`web/ui` on `prototype/spike/prototype`). The code is new, and reviewed like
+all other code.
+
+## Not in this step
+
+Moving or changing tickets on the board: you ask the product manager for that. The page about speed is step 7.
+
+## Documents
+
+- `docs/architecture/website.md`, `workflow.md` (section 8)
+- Rules: T1.1 `configure`, T1.2, T3.5, T3.6, T10.1, T10.2, T10.3, T10.4, T10.5, T10.6, T10.7, T10.8, T10.9, T10.10, T10.12
+
+## Done when
+
+- `verify` opens every page in a real browser, with a swarm that has data in it, in every theme.
+- A whole scripted epic can be followed on the board, in the ticket and in the workflow without reloading.
+- After an installation from scratch, the website is there.
+- What an employee writes can't run anything in the browser, and other websites can't send requests to it.
+
+## To settle in the design
+
+- Which screens of the prototype change, because roles, states and pages are different now. You see drafts first.
