@@ -2,7 +2,7 @@
 
 **Goal:** the database's schema can change without losing or damaging anything that is saved.
 
-**Builds on:** step 4. From here on the swarm is used for real, so its data has to be kept.
+**Builds on:** both parts of step 4. From here on the swarm is used for real, so its data has to be kept.
 
 ## What to build
 
