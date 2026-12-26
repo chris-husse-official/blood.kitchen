@@ -6,10 +6,9 @@ from typing import Any
 
 import pytest
 
-from ci.merge import BROKEN_MAIN, CONFLICT, FAILED, MERGED, Refused, main, merge
+from ci.merge import CONFLICT, FAILED, MERGED, Refused, main, merge
 
 HEAD = "a" * 40
-MERGE = "b" * 40
 URL = "https://github.com/swarm-cafe/swarm.cafe/pull/7"
 MESSAGE = "ci: a title\n\nWhat it does.\n\nCo-Authored-By: Claude Opus <noreply@anthropic.com>\n"
 
@@ -35,23 +34,20 @@ def seen(*gates: dict[str, str], **fields: Any) -> dict[str, Any]:
         "mergeable": "MERGEABLE",
         "headRefOid": HEAD,
         "url": URL,
-        "mergeCommit": None,
         "autoMergeRequest": {"mergeMethod": "MERGE"},
     }
     return {**usual, "statusCheckRollup": list(gates), **fields}
 
 
-DONE = seen(state="MERGED", mergeCommit={"oid": MERGE})
+DONE = seen(state="MERGED")
 OURS = {"number": 7, "state": "OPEN", "headRefOid": HEAD, "isCrossRepository": False}
-GREEN = {"status": "completed", "conclusion": "success", "url": "https://example.org/main"}
 
 
 class GitHub:
-    """Stands in for git and gh. Each look at the pull request or at main's run shows the next moment."""
+    """Stands in for git and gh. Each look at the pull request shows the next moment."""
 
-    def __init__(self, *moments: Any, main: list[Any] | None = None, open: bool = False) -> None:
+    def __init__(self, *moments: Any, open: bool = False) -> None:
         self.moments = list(moments)
-        self.main = [[GREEN]] if main is None else main
         self.found: list[dict[str, Any]] = [OURS] if open else []
         self.branch, self.changed, self.pushed = "feature/look", "", HEAD
         self.created: list[tuple[list[str], str]] = []
@@ -94,16 +90,13 @@ class GitHub:
                 self.merges.append(command)
                 return ""
             case ["gh", "pr", "view"]:
-                return json.dumps(self.next(self.moments))
-            case ["gh", "run", "list"]:
-                assert command[command.index("--commit") + 1] == MERGE
-                return json.dumps(self.next(self.main))
+                return json.dumps(self.next())
             case _:
                 raise AssertionError(command)
 
-    def next(self, moments: list[Any]) -> Any:
+    def next(self) -> Any:
         """The last moment stays."""
-        moment = moments.pop(0) if len(moments) > 1 else moments[0]
+        moment = self.moments.pop(0) if len(self.moments) > 1 else self.moments[0]
         if isinstance(moment, Exception):
             raise moment
         return moment
@@ -120,9 +113,7 @@ def run(github: GitHub) -> tuple[int, list[str]]:
 
 def test_it_opens_the_pull_request_and_merges_when_the_gates_have_passed():
     waiting = seen(gate("check"), gate("verify"))
-    github = GitHub(
-        waiting, waiting, DONE, main=[[], [{"status": "in_progress", "conclusion": "", "url": ""}], [GREEN]]
-    )
+    github = GitHub(waiting, waiting, DONE)
     code, said = run(github)
     assert code == MERGED == 0
     ((command, body),) = github.created
@@ -134,6 +125,7 @@ def test_it_opens_the_pull_request_and_merges_when_the_gates_have_passed():
     assert {"--auto", "--merge"} <= set(merging)
     assert merging[merging.index("--match-head-commit") + 1] == HEAD
     assert URL in said[0]
+    assert said[-1] == f"Merged: {URL}"
     assert not github.stopped
 
 
@@ -143,12 +135,14 @@ def test_an_open_pull_request_is_used_again():
     assert not github.created
 
 
-def test_a_branch_that_is_merged_already_only_waits_for_main():
+def test_a_branch_that_is_merged_already_is_done():
     github = GitHub(DONE)
     github.found = [{**OURS, "state": "MERGED"}]
     github.pushed = ""  # GitHub deletes a merged branch
     assert run(github)[0] == MERGED
     assert not github.created and not github.merges
+    assert github.slept == 0
+    assert github.stopped == 0
 
 
 def test_an_older_pull_request_of_a_branch_with_the_same_name_is_left_alone():
@@ -198,15 +192,8 @@ def test_other_checks_dont_count():
     assert run(GitHub(seen(gate("verify", "FAILURE", workflow="other"), gate("CodeQL", "FAILURE")), DONE))[0] == MERGED
 
 
-def test_a_failure_on_main_after_the_merge_is_told():
-    red = {"status": "completed", "conclusion": "failure", "url": "https://example.org/main"}
-    code, said = run(GitHub(DONE, main=[[red]]))
-    assert code == BROKEN_MAIN
-    assert "https://example.org/main" in said[-1]
-
-
 def test_each_end_has_a_code_of_its_own():
-    assert len({MERGED, CONFLICT, FAILED, BROKEN_MAIN, 1, 2}) == 6  # 1 is a refusal, and 2 a wrong call
+    assert len({MERGED, CONFLICT, FAILED, 1, 2}) == 5  # 1 is a refusal, and 2 a wrong call
 
 
 def test_a_short_failure_of_the_network_is_waited_out_and_a_long_one_isnt():
@@ -251,9 +238,9 @@ def test_it_stops_when_somebody_pushes():
     github = GitHub(seen(), seen(headRefOid="c" * 40))
     found = github.next
 
-    def pushing(moments: list[Any]) -> Any:
-        moment = found(moments)
-        if moments is github.moments and moment["headRefOid"] != HEAD:
+    def pushing() -> Any:
+        moment = found()
+        if moment["headRefOid"] != HEAD:
             github.pushed = "c" * 40
         return moment
 
