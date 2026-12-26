@@ -1,17 +1,22 @@
 """A whole swarm on a project of a test, with scripted agents: only the containers can be a stand-in.
 
-What a coder does is the text of its task (scripted_agent.py). Reviews, answers and models are played here, and they say
-yes to everything, unless a test wants something else.
+What each role does is in the text of its ticket (scripted_agent.py), and without that it says yes. What the models
+decide is in what you say (`says`), and without that it's yes too. You talk to the swarm as `swarmcafe tell` does.
+
+`written`, `agreed` and `epic` are shortcuts: they give the core what you, the product manager and a model would have
+said until then, and `epic` its plan too, so none of them is asked. A test that is about that part begins with `tell`.
 """
 
 import json
 import os
 import pickle
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -22,27 +27,39 @@ from typing import Any
 import yaml
 
 from checks import stamp
+from swarm_cafe import inbox
+from swarm_cafe.connectors.stand_in import StandIn
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.core import Core
 from swarm_cafe.home import Home
-from swarm_cafe.providers import REAL, Trouble
+from swarm_cafe.providers import REAL, Provider, Trouble
+from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.worktrees import Worktrees
 from swarm_cafe.runner.containers import Containers
+from swarm_cafe.runner.machine import of_namespace
 from swarm_cafe.runner.swarm import Swarm
 from swarm_cafe.settings import Model, read
 from swarm_cafe.store.db import Store
-from swarm_cafe.workflow.types import DEV_LEAD, QA_LEAD
+from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
 from tests.repo.conftest import Project
 from tests.support.gates import Clock
 
 HAND_IN = "swarm hand-in --message 'Build it' --test 1=test_it"
 SECRET = 'a "secret" of Ada'
-REVIEWER = {"code_review": DEV_LEAD, "qa_review": QA_LEAD}
+APPROVE = "swarm review --text Fine"
+HOLD = 'touch "$SCRIPTED/held"; while [ ! -e "$SCRIPTED/go" ]; do sleep 0.02; done'  # until `let_go`
+TEAM = {"Pam": PRODUCT_MANAGER, "Dev": DEV_LEAD, "Quinn": QA_LEAD, "Cy": CI_AGENT}
 # It fails when the file `bad` is there, and also when `left` and `right` are
 CHECK = """\
 echo checking
 test ! -e bad || { echo "bad is there"; exit 1; }
 test ! -e left || test ! -e right || { echo "left and right are there"; exit 1; }
+"""
+ONLY_CHECK = {"check": {"command": "sh check.sh"}}  # without a command for the whole suite, an epic stays in CI
+# The whole suite. It fails when the file `broken` is there
+VERIFY = """\
+echo testing
+test ! -e broken || { echo "broken is there"; exit 1; }
 """
 
 
@@ -60,18 +77,21 @@ class Scripted:
         self._agent = folder / "scripted_agent.py"
 
     def agent(self, model: Model) -> list[str]:
-        return ["--agent", f"python3 {self._agent}"]
+        # the CI agent's container has other package folders
+        either = f'"{self._agent}" "$SCRIPTED/{self._agent.name}"'
+        return ["--agent", f"sh -c 'exec python3 \"$(ls {either} 2>/dev/null | head -n 1)\"'"]
 
     def trouble(self, line: Mapping[str, Any]) -> Trouble | None:
         return REAL["claude"].trouble(line)
 
 
 def scripted(home: Home) -> dict[str, Scripted]:
-    """Two of them, with their agent where the containers of this namespace see it at the same path."""
-    folder = home.caches / "scripted"
-    folder.mkdir(parents=True, exist_ok=True)
-    shutil.copy(Path(__file__).with_name("scripted_agent.py"), folder)
-    return {name: Scripted(name, folder) for name in ("scripted", "other")}
+    """Two of them, with their agent where the containers of this namespace see it. CI's has it in its own folder."""
+    for caches in (home.caches, home.ci_caches):
+        folder = caches / "scripted"
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path(__file__).with_name("scripted_agent.py"), folder)
+    return {name: Scripted(name, home.caches / "scripted") for name in ("scripted", "other")}
 
 
 class _Swarm(Swarm):
@@ -87,20 +107,18 @@ class SwarmUnderTest:
     containers: Containers
     says: list[str]
     clock: Clock = field(default_factory=Clock)
-    approves: bool = True
-    findings: dict[tuple[int, str], list[tuple[i.Problem, ...]]] = field(
-        default_factory=dict[tuple[int, str], list[tuple[i.Problem, ...]]]
-    )  # of the next reviews, by the task and the role
     at: Callable[[str], None] = lambda point: None  # what happens at the points that the swarm reaches
     namespace: str = "default"
     patience: float = 30  # seconds that something may take
+    on_commit: Callable[[], None] = lambda: None
+    real: Mapping[str, Provider] = field(default_factory=dict[str, Provider])  # beside the scripted ones
 
     def open(self) -> None:
         self.home = Home(self.root, self.namespace)
-        providers = scripted(self.home)
+        providers: dict[str, Provider] = {**scripted(self.home), **self.real}
         settings = self.settings = read(self.home.config.read_text(), providers)
         assert settings.project is not None
-        self.store = Store.open(self.home.database)
+        self.store = Store.open(self.home.database, on_commit=lambda: self.on_commit())
         self.core = Core(self.store, self.clock)
         there = (self.home.repo, self.home.worktrees, settings.project, settings.main_branch, settings.branch_prefix)
         self.worktrees = Worktrees(*there)
@@ -116,18 +134,22 @@ class SwarmUnderTest:
     def restart(self) -> None:
         self.open()
 
-    def kill(self, point: str) -> None:
-        """Goes on in a process of its own, which gets SIGKILL at this point. Then nothing runs until `restart`."""
+    def kill(self, point: str | Path, cancel: tuple[str, int] | None = None) -> None:
+        """Goes on in a process of its own, which gets SIGKILL at this point. Then nothing runs until `restart`.
+
+        A path is the point where such a file is there.
+
+        `cancel`: a point that isn't later, and the epic that you cancel there.
+        """
         self.close()
         file = self.home.folder / "killed"
         file.write_bytes(pickle.dumps((self.root, self.containers, self.clock, self.namespace)))
-        code = f"from tests.support.swarms import die; die({str(file)!r}, {point!r})"
+        code = f"from tests.support.swarms import die; die({str(file)!r}, {str(point)!r}, {cancel!r})"
         done = subprocess.run([sys.executable, "-c", code], cwd=stamp.ROOT, capture_output=True, text=True, timeout=120)
         assert done.returncode == -signal.SIGKILL, done.stdout + done.stderr
 
     def tick(self) -> bool:
-        runs = self.swarm.tick()
-        return self.play() or runs
+        return self.swarm.tick()
 
     def until(self, condition: Callable[[], object], seconds: float | None = None) -> None:
         end = time.monotonic() + (seconds or self.patience)
@@ -142,56 +164,88 @@ class SwarmUnderTest:
     def move_clock(self, minutes: float) -> None:
         self.clock.ahead += timedelta(minutes=minutes)
 
-    # ---- the others -------------------------------------------------------------------------------------------------
+    # ---- you ---------------------------------------------------------------------------------------------------------
 
-    def epic(self, *tasks: str, chained: bool = False) -> int:
-        """Started, with one story and its rule, and a task for each script. Gives back its number."""
-        story = i.StoryText("A story", "What it does", {1: "It works"})
-        event = self._hand(i.WriteEpic, title="An epic", text="What it's for", stories=(story,))
-        epic, number = self.core.created(event)
-        self._hand(i.Agree, ticket=epic, text="Yes")
-        self.play()
-        self._hand(i.RoomForEpic, ticket=epic)
-        self._hand(i.CheckedAgainstMain, ticket=epic)
-        self.core.run_until_quiet()
+    def epic(self, *tasks: str | Mapping[str, str], chained: bool = False, text: str = "What it's for") -> int:
+        """Started and planned, with one story and its rule, and a task for each script. Gives back its number.
+
+        A script is what the coder does, or what each role does.
+        """
+        epic = self.agreed(text=text)
+        number = self.one("SELECT id FROM ticket WHERE parent = ?", epic)
+        self.start(epic)
         plans = [
             i.TaskPlan(f"Task {n}", plan(script), (1,), after=(n - 1,) if chained and n > 0 else ())
             for n, script in enumerate(tasks)
         ]
-        self._hand(i.Plan, ticket=number, tasks=tuple(plans))
+        if plans:
+            self.planned(number, *plans)
+        return epic
+
+    def start(self, epic: int) -> None:
+        """One that is Ready."""
+        self._hand(i.RoomForEpic, ticket=epic)
+        Epics(self.worktrees).begin(epic)
+        self._hand(i.CheckedAgainstMain, ticket=epic)
+        self.core.run_until_quiet()
+
+    def planned(self, story: int, *tasks: i.TaskPlan) -> list[int]:
+        """Gives back their numbers."""
+        made = self.core.created(self._hand(i.Plan, ticket=story, tasks=tasks))
+        self.core.run_until_quiet()
+        return list(made)
+
+    def agreed(self, text: str = "What it's for", story: str = "What it does", **others: Any) -> int:
+        """An epic in Ready, with one story and its rule. Gives back its number."""
+        epic = self.written(text, story, **others)
+        self._hand(i.Agree, ticket=epic, text="Yes")
+        self.core.run_until_quiet()
+        (asked,) = [one for one in self.core.questions() if one.ticket == epic]
+        self._hand(i.LlmAnswer, ticket=epic, question=asked.id, answers={"agreed": True})
         self.core.run_until_quiet()
         return epic
 
-    def answer(self, task: int, text: str = "Like this") -> None:
-        role = self.one("SELECT asked FROM result WHERE id = (SELECT question FROM ticket WHERE id = ?)", task)
-        self._hand(i.Reply, ticket=task, role=role, text=text)
+    def written(self, text: str = "What it's for", story: str = "What it does", **others: Any) -> int:
+        """An epic in Backlog that waits for your yes, with one story and its rule. Gives back its number.
+
+        `others`: what else there is instead, such as other `stories`.
+        """
+        stories = (i.StoryText("A story", story, {1: "It works"}),)
+        given = {"title": "An epic", "text": text, "stories": stories, "approval": self.settings.approval}
+        event = self._hand(i.WriteEpic, **given | others)
+        self.core.run_until_quiet()
+        return self.core.created(event)[0]
+
+    def script(self, role: str, ticket: int, lines: str) -> None:
+        """What this role does for a ticket, without anything about it in the ticket's text."""
+        for caches in (self.home.caches, self.home.ci_caches):
+            (caches / "scripted" / f"script-{ticket}-{role}").write_text(lines)
+
+    def until_held(self) -> None:
+        """Somebody waits with `HOLD`."""
+        self.until((self.home.caches / "scripted" / "held").exists)
+
+    def let_go(self) -> None:
+        """It goes on, and nobody waits from now on."""
+        (self.home.caches / "scripted" / "go").touch()
+
+    def reorder(self, *epics: int) -> None:
+        self._hand(i.Reorder, epics=epics)
+
+    def tell(self, text: str, ticket: int | None = None) -> None:
+        inbox.put(self.home.inbox, ticket, text, uuid.uuid4().hex)
+
+    def answer(self, ticket: int, text: str = "Like this") -> None:
+        self.tell(text, ticket)
+
+    def approve(self, epic: int, text: str = "Yes") -> None:
+        self.tell(text, epic)
 
     def cancel(self, epic: int) -> None:
         self._hand(i.Cancel, ticket=epic)
 
     def _hand(self, kind: Callable[..., i.Input], **values: Any) -> int:
         return self.core.hand_in(kind(id=f"test-{time.monotonic_ns()}", **values))
-
-    def play(self) -> bool:
-        """The reviews and the models. Whether there was something for them."""
-        acted = False
-        self.core.run_until_quiet()
-        while questions := self.core.questions():
-            asked = questions[0]
-            self._hand(
-                i.LlmAnswer, ticket=asked.ticket, question=asked.id, answers=dict.fromkeys(asked.transitions, True)
-            )
-            self.core.run_until_quiet()
-            acted = True
-        if self.approves:
-            for task, state in self.all("SELECT id, state FROM ticket WHERE level = 'task' ORDER BY id"):
-                if state in REVIEWER:
-                    role = REVIEWER[state]
-                    waiting = self.findings.get((task, role), [])
-                    found = waiting.pop(0) if waiting else ()
-                    self._hand(i.Review, ticket=task, role=role, sha=self.commit_of(task), findings=found)
-                    acted = True
-        return acted
 
     # ---- what there is ----------------------------------------------------------------------------------------------
 
@@ -221,27 +275,40 @@ class SwarmUnderTest:
         query = "SELECT ok, coalesce(output, text) FROM result WHERE ticket = ? AND kind = ? ORDER BY id"
         return self.all(query, task, kind)
 
-    def ends(self, task: int) -> list[str | None]:
-        """How its runs ended. None: it's going on."""
-        return [row[0] for row in self.all("SELECT how FROM run WHERE ticket = ? ORDER BY id", task)]
+    def ends(self, ticket: int, role: str = CODER) -> list[str | None]:
+        """How its runs of this role ended. None: it's going on."""
+        return [
+            row[0] for row in self.all("SELECT how FROM run WHERE ticket = ? AND role = ? ORDER BY id", ticket, role)
+        ]
 
-    def lines(self, task: int, run: int = -1) -> list[dict[str, Any]]:
+    def lines(self, ticket: int, run: int = -1, role: str = CODER) -> list[dict[str, Any]]:
         """The file of a run, the last one if nothing else is said."""
-        files = self.all("SELECT file FROM run WHERE ticket = ? ORDER BY id", task)
+        files = self.all("SELECT file FROM run WHERE ticket = ? AND role = ? ORDER BY id", ticket, role)
         return [json.loads(line) for line in Path(files[run][0]).read_text().splitlines() if line]
 
-    def requests(self, task: int, run: int = -1) -> list[str]:
+    def requests(self, ticket: int, run: int = -1, role: str = CODER) -> list[str]:
         """What the agent was told in each turn."""
-        asked = [line["params"] for line in self.lines(task, run) if line.get("method") == "session/prompt"]
+        asked = [line["params"] for line in self.lines(ticket, run, role) if line.get("method") == "session/prompt"]
         return [one["prompt"][0]["text"] for one in asked]
 
-    def heard(self, task: int, run: int = -1) -> str:
+    def heard(self, ticket: int, run: int = -1, role: str = CODER) -> str:
         """What the agent's commands printed."""
-        updates = [line["params"]["update"] for line in self.lines(task, run) if line.get("method") == "session/update"]
+        lines = self.lines(ticket, run, role)
+        updates = [line["params"]["update"] for line in lines if line.get("method") == "session/update"]
         return "".join(one["content"]["text"] for one in updates if "content" in one)
 
-    def gates(self, task: int) -> list[int]:
-        return [row[0] for row in self.all("SELECT ok FROM gate_run WHERE ticket = ? ORDER BY id", task)]
+    def gates(self, task: int, gate: str = "check") -> list[int]:
+        query = "SELECT ok FROM gate_run WHERE ticket = ? AND gate = ? ORDER BY id"
+        return [row[0] for row in self.all(query, task, gate)]
+
+    def moves(self, ticket: int) -> list[str]:
+        """The transitions it took."""
+        return [row[0] for row in self.all("SELECT name FROM move WHERE ticket = ? ORDER BY step", ticket)]
+
+    @property
+    def service(self) -> StandIn:
+        """Where the merge requests are."""
+        return self.swarm._service  # pyright: ignore[reportPrivateUsage]
 
     def git(self, *args: str) -> str:
         """What Git says about the central copy."""
@@ -265,8 +332,35 @@ class SwarmUnderTest:
         return self.git("ls-tree", "-r", "--name-only", commit).split("\n")
 
 
-def plan(script: str) -> str:
-    return f"What to build\n\n```script\n{script}\n```\n"
+def plan(script: str | Mapping[str, str]) -> str:
+    """The text of a ticket with what each role does. A script alone is the coder's."""
+    scripts = {CODER: script} if isinstance(script, str) else script
+    return (
+        "\n\n".join(["What to build", *(f"```script {role}\n{lines}\n```" for role, lines in scripts.items())]) + "\n"
+    )
+
+
+def says(*answers: Mapping[str, bool] | str) -> str:
+    """A part of what you say, with what a model answers when it has to decide what that means: one for each try, and
+    the last one from then on. A mapping has what isn't a yes, `wait` waits like `HOLD`, and any other text is raw."""
+    runs = [one if isinstance(one, str) else json.dumps(one) for one in answers]
+    return "```script model\n{}\n```".format("\nnext run\n".join(runs))
+
+
+def gives(name: str, value: object) -> str:
+    """A line of a script that writes such a file, outside of the project."""
+    return f'printf %s {shlex.quote(json.dumps(value))} > "$HOME/{name}"'
+
+
+def finds(what: str, place: str, fix: str, **more: object) -> str:
+    """A review with this finding."""
+    there = {"findings": [{"what": what, "place": place, "fix": fix, **more}]}
+    return f"{gives('findings.json', there)}\nswarm review --findings \"$HOME/findings.json\" --text 'Not yet'"
+
+
+def team(provider: str = "scripted") -> list[dict[str, str]]:
+    """Everybody but the coders."""
+    return [{"name": name, "role": role, "provider": provider, "model": "one"} for name, role in TEAM.items()]
 
 
 def settings_for(project: Path | None, **others: Any) -> str:
@@ -276,8 +370,8 @@ def settings_for(project: Path | None, **others: Any) -> str:
         "protected": ["docs/design/**"],
         "default_provider": "scripted",
         "providers": {},
-        "employees": [{"name": "Ada", "role": "coder", "provider": "scripted", "model": "one high"}],
-        "gates": {"check": {"command": "sh check.sh"}},
+        "employees": [{"name": "Ada", "role": "coder", "provider": "scripted", "model": "one high"}, *team()],
+        "gates": {**ONLY_CHECK, "verify": {"command": "sh verify.sh"}},
         "tools": {"caches": {"SCRIPTED": "scripted"}},
     }
     return yaml.safe_dump(usual | others)
@@ -294,8 +388,8 @@ def swarm(
     patience: float = 30,
     **settings: Any,
 ) -> Generator[SwarmUnderTest]:
-    """The project gets a check."""
-    project.save({"check.sh": CHECK}, "a check")
+    """The project gets a check and a whole suite."""
+    project.save({"check.sh": CHECK, "verify.sh": VERIFY}, "a check")
     home = Home(tmp_path / "home", namespace)
     home.create()
     home.config.write_text(settings_for(project.path, **settings))
@@ -308,18 +402,25 @@ def swarm(
         refused = there.all("SELECT ticket, transition, assumption FROM refusal")
         assert refused == [], f"the database refused something: {refused}"
         assert not [line for line in says if "bug" in line], says
+    except BaseException:
+        of_namespace(home, {}).clean()  # a test that fails can leave what a killed swarm has started
+        raise
     finally:
         there.close()
 
 
-def die(file: str, point: str) -> None:
+def die(file: str, point: str, cancel: tuple[str, int] | None) -> None:
     """What `kill` runs in another process."""
 
     def at(reached: str) -> None:
+        if cancel is not None and reached == cancel[0]:  # in the thread of an epic, so it has to ask
+            given = i.Cancel(id="test-cancel", ticket=cancel[1])
+            there.swarm._desk.ask(lambda core: core.hand_in(given))  # pyright: ignore[reportPrivateUsage]
         if reached == point:
             os.kill(os.getpid(), signal.SIGKILL)
 
     root, containers, clock, namespace = pickle.loads(Path(file).read_bytes())
     there = SwarmUnderTest(root, containers, [], clock, at=at, namespace=namespace)
     there.open()
-    there.until(lambda: False, seconds=60)
+    there.until(lambda: point.startswith("/") and Path(point).exists(), seconds=60)
+    os.kill(os.getpid(), signal.SIGKILL)

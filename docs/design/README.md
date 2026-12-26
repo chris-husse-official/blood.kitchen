@@ -17,8 +17,7 @@ swarm.cafe is built with swarm.cafe.
 ## The path of a wish
 
 1. You tell the product manager what you want. Together you agree on an epic and its stories.
-2. When the team has room, the engineering manager calls for the next epic. The product manager checks that it still
-   makes sense and starts it.
+2. When the team has room, the product manager checks that the next epic still makes sense and starts it.
 3. The dev lead plans the tasks, the coders build them, and the dev lead and the QA lead review them.
 4. When all stories are built, the product manager, the dev lead and the QA lead review the epic as a whole.
 5. The CI agent runs the whole suite and merges the epic into `main`. The product manager tells you it's done.

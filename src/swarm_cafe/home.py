@@ -68,12 +68,37 @@ class Home:
         return self.folder / "repo.git"
 
     @property
+    def folder_update(self) -> Path:
+        """It's there while the project's folder is being updated, so that the next start can finish that."""
+        return self.folder / "folder-update.json"
+
+    @property
     def worktrees(self) -> Path:
         return self.folder / "worktrees"
 
     @property
     def caches(self) -> Path:
         return self.folder / "cache"
+
+    @property
+    def ci_worktree(self) -> Path:
+        """The one that CI has for all epics and tasks. No coder builds in it."""
+        return self.folder / "ci-worktree"
+
+    @property
+    def ci_caches(self) -> Path:
+        """CI's own package folders. No container but the CI agent's gets them."""
+        return self.folder / "ci-cache"
+
+    @property
+    def inbox(self) -> Path:
+        """What you told the product manager, as long as the swarm hasn't taken it in."""
+        return self.folder / "inbox"
+
+    @property
+    def merge_requests(self) -> Path:
+        """What the stand-in for a service with merge requests keeps."""
+        return self.folder / "merge-requests.db"
 
     @property
     def slots(self) -> Path:

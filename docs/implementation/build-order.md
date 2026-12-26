@@ -6,13 +6,13 @@
 |---|---|---|---|
 | 1 | the database, the state machines, and the comparison with the model | scripted epics run to Done and survive crashes | [Data](../architecture/data.md), [Workflow](../architecture/workflow.md), [The ticket workflow](workflow.md) |
 | 2 | the worktree manager, containers, starting agents, their commands, and gates with slots | a real agent builds one task | [Repository](../architecture/repository.md), [Agents](../architecture/agents.md) |
-| 3 | the scheduler and all roles but the engineering manager, with a simple local stand-in for GitHub | a whole epic is built and merged locally | [Scheduling](../architecture/scheduling.md) |
+| 3 | the scheduler, all roles but the engineering manager, and CI and Release with a local stand-in for GitHub | a wish on the command line becomes an epic that is built, tested on your machine and merged into the `main` of your project's folder | [Scheduling](../architecture/scheduling.md), [Repository](../architecture/repository.md) |
 | 4 | first part: the built-in chat and the wake-up calls, with scripted employees | messages are written and found, and wake up the right employees | [Chat](../architecture/chat.md) |
 | 4 | second part: the team in the chat, and every ticket's thread | you talk to the product manager, and it becomes an epic | [Chat](../architecture/chat.md) |
 | 4b | proved migrations of the database | the schema can change without losing or damaging your data | [Data](../architecture/data.md) |
 | 5 | the website | you see and follow everything there | [Website](../architecture/website.md) |
 | 5b | the role that decides whether a human has to look, and reviews in the workflow | changed screens wait for you, everything else goes through | [Website](../architecture/website.md) |
-| 6 | the GitHub connector, CI and Release | the swarm merges into a real `main` | [Connectors](../architecture/connectors.md) |
+| 6 | the GitHub connector, projects that are on GitHub, and the whole suite in a project's own CI | the swarm merges into a real `main` on GitHub | [Connectors](../architecture/connectors.md) |
 | 7 | the engineering manager, time limits and measuring | improvements are proposed, and stuck work gets moving | [Scheduling](../architecture/scheduling.md) |
 | 8 | connectors for an external chat, a board, notifiers and a source | it works with the tools of your company | [Connectors](../architecture/connectors.md) |
 

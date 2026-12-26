@@ -10,6 +10,8 @@ import pytest
 
 from checks import stamp
 from swarm_cafe.runner.containers import ContainersFailed
+from swarm_cafe.runner.gates import Turnstile
+from swarm_cafe.scheduler.plan import Group
 from tests.support.containers import Local, kill_group
 from tests.support.gates import TREE, Suite, taken, until
 
@@ -53,6 +55,7 @@ def test_waiting_says_who_has_the_slot(tmp_path: Path):
     """Both of them, when there are two."""
     one = Suite(Local(), tmp_path, WAITS, slots=2)
     other = Suite(Local(), tmp_path, WAITS, slots=2, namespace="other")
+    other.level = "epic"
     third = Suite(Local(), tmp_path, "true", slots=2)
     with one.running("3-1"):
         begun(one)
@@ -62,7 +65,7 @@ def test_waiting_says_who_has_the_slot(tmp_path: Path):
                 until(lambda: third.lines)
                 for suite in (one, other):
                     (suite.checkout.path / "go").touch()
-    assert third.lines == [f"{HELD} and other, task 12"]
+    assert third.lines == [f"{HELD} and other, epic 12"]
     assert third.lines[0] in result[0].file.read_text()
 
 
@@ -102,6 +105,85 @@ Suite(Local(), Path({str(tmp_path)!r}), {command!r}).run()
             until(lambda: not taken(lock))
         finally:
             kill_group(gate)
+
+
+# ---- the order within a swarm ---------------------------------------------------------------------------------------
+
+
+def jobs(containers: Local, number: str) -> int:
+    return len([job for job in containers.jobs if job.name == f"check-{number}"])
+
+
+def test_a_later_run_steps_back_for_an_earlier_one(tmp_path: Path):
+    """It gets the slot after it."""
+    containers = Local()
+    later = Suite(containers, tmp_path, WAITS)
+    earlier = Suite(containers, tmp_path, WAITS, beside=later)
+    go = later.checkout.path / "go"
+    slots = tmp_path / "slots" / "check"
+    slots.mkdir(parents=True)
+    with (slots / "1.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with later.running("4-1") as second:
+            until(lambda: later.waits)
+            with earlier.running("5-1", Group.CI) as first:
+                until(lambda: earlier.waits and containers.running["check-4-1"].wait(0) is not None)
+                later.clock.ahead += timedelta(minutes=10)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                begun(earlier)
+                later.clock.ahead += timedelta(minutes=10)
+                assert not second and "begun" not in later.lines and jobs(containers, "4-1") == 1
+                go.touch()
+    assert first[0].ok and 10 * 60 <= first[0].waited < 20 * 60
+    assert second[0].ok and second[0].waited >= 20 * 60 and second[0].seconds < 60
+    assert later.waits == earlier.waits == [True, False]
+    assert jobs(containers, "4-1") == 2 and jobs(containers, "5-1") == 1
+    assert not list(slots.glob("*.back"))
+
+
+def test_a_run_with_a_slot_goes_on(tmp_path: Path):
+    """The earlier one doesn't even have a container meanwhile, and says who it waits for."""
+    containers = Local()
+    later = Suite(containers, tmp_path, WAITS)
+    earlier = Suite(containers, tmp_path, WAITS, beside=later)
+    with later.running("3-1") as first:
+        begun(later)
+        with earlier.running("5-1", Group.CI) as second:
+            until(lambda: earlier.lines)
+            assert earlier.lines == [HELD] and jobs(containers, "5-1") == 0 and not first
+            (later.checkout.path / "go").touch()
+    assert first[0].ok and later.waits == [] and jobs(containers, "3-1") == 1
+    assert second[0].ok and earlier.waits == [True, False]
+
+
+def test_a_run_that_may_not_compete_can_be_stopped(tmp_path: Path):
+    containers = Local()
+    one = Suite(containers, tmp_path, WAITS)
+    other = Suite(containers, tmp_path, WAITS, beside=one)
+    with one.running("3-1"):
+        begun(one)
+        with other.running("5-1") as result:
+            until(lambda: other.waits)
+            other.stop.set()
+        (one.checkout.path / "go").touch()
+    assert result[0].why == "stopped" and other.waits == [True, False] and jobs(containers, "5-1") == 0
+
+
+def test_the_turnstile():
+    there = Turnstile({"check": 2, "verify": 1})
+    for number, key in enumerate(("a", "b", "c")):
+        there.enter("check", key, (Group.NEW, 0, number))
+    there.enter("verify", "c", (Group.NEW, 0, 9))  # each gate has slots of its own
+    assert [there.may_compete("check", key) for key in "abc"] == [True, True, False]
+    assert there.may_compete("verify", "c")
+    there.has_slot("check", "b")
+    there.enter("check", "d", (Group.CI, 0, 9))
+    assert [there.may_compete("check", key) for key in "abcd"] == [False, True, False, True]
+    there.leave("check", "b")
+    assert [there.may_compete("check", key) for key in "acd"] == [True, False, True]
+
+
+# ---- how it ends ----------------------------------------------------------------------------------------------------
 
 
 def test_a_silent_gate_is_stopped(tmp_path: Path):
@@ -174,7 +256,7 @@ def test_what_a_gate_prints_is_never_taken_for_news_about_its_slot(tmp_path: Pat
 
 def test_a_gate_whose_container_breaks_has_failed(tmp_path: Path):
     result = Suite(Local(), tmp_path, "kill -9 $PPID; sleep 60").run()
-    assert (result.ok, result.why) == (False, "its container broke")
+    assert (result.ok, result.why) == (False, "it broke off")
 
 
 def test_a_gate_whose_container_doesnt_start_has_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -183,7 +265,7 @@ def test_a_gate_whose_container_doesnt_start_has_failed(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(Local, "start", fails)
     result = Suite(Local(), tmp_path, "true").run()
-    assert (result.ok, result.why, result.tail) == (False, "its container broke", ("no space left",))
+    assert (result.ok, result.why, result.tail) == (False, "it broke off", ("no space left",))
 
 
 def test_a_gate_gets_no_secrets_and_no_socket(tmp_path: Path):

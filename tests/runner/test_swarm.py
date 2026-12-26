@@ -10,7 +10,7 @@ from swarm_cafe.repo.git import GitFailed
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
 from tests.support.containers import Local
-from tests.support.swarms import HAND_IN, SwarmUnderTest
+from tests.support.swarms import APPROVE, HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, finds, team
 
 LOST = 'fail {"code": -32603, "message": "API Error: 529 Overloaded", "data": {"errorKind": "overloaded"}}'
 REFUSED = 'fail {"code": -32000, "message": "Authentication required"}'
@@ -24,8 +24,18 @@ def writes(name: str) -> str:
     return f"echo {name} > {name}\n{HAND_IN}"
 
 
+def held(script: str, role: str = "dev_lead") -> dict[str, str]:
+    """A task whose review waits until `let_go`."""
+    return {"coder": script, role: f"{HOLD}\n{APPROVE}"}
+
+
 def tries(there: SwarmUnderTest, task: int) -> int:
     return len(there.results(task, "failure"))
+
+
+def coders(there: SwarmUnderTest) -> list[int]:
+    """The tasks that a coder was started for, in this order."""
+    return [row[0] for row in there.all("SELECT ticket FROM run WHERE role = 'coder' ORDER BY id")]
 
 
 def begun(there: SwarmUnderTest, name: str = "begun") -> list[Path]:
@@ -47,19 +57,19 @@ def moved(there: SwarmUnderTest, epic: int, name: str) -> None:
 # ---- the way to the merge -------------------------------------------------------------------------------------------
 
 
-def test_a_task_is_built_and_merged(running_swarm: SwarmUnderTest):
-    there = running_swarm
-    epic = there.epic(writes("one"))
-    (task,) = there.tasks(epic)
-    there.until_done(task)
-    (commit,) = there.built(epic)
-    assert there.one("SELECT merged FROM result WHERE ticket = ? AND kind = 'merge'", task) == commit
-    assert "one" in there.files(commit)
-    assert there.git("log", "-1", "--format=%an %s", commit) == "Ada Task 0"
-    there.until(lambda: not there.tick())
-    assert there.git("for-each-ref", "--format=%(refname:short)", "refs/heads") == f"swarm/epic-{epic}"
-    assert not list(there.home.sockets.iterdir())
-    assert f"task {task}: merged" in there.says
+def test_a_task_is_built_and_merged(opens: Opens):
+    with opens(gates=ONLY_CHECK) as there:
+        epic = there.epic(writes("one"))
+        (task,) = there.tasks(epic)
+        there.until_done(task)
+        (commit,) = there.built(epic)
+        assert there.one("SELECT merged FROM result WHERE ticket = ? AND kind = 'merge'", task) == commit
+        assert "one" in there.files(commit)
+        assert there.git("log", "-1", "--format=%an %s", commit) == "Ada Task 0"
+        there.until(lambda: not there.tick())
+        assert there.git("for-each-ref", "--format=%(refname:short)", "refs/heads") == f"swarm/epic-{epic}"
+        assert not list(there.home.sockets.iterdir())
+        assert f"task {task}: merged" in there.says
 
 
 @pytest.mark.rule("R6.1-2")
@@ -78,7 +88,6 @@ def test_a_task_starts_after_the_one_it_builds_on(running_swarm: SwarmUnderTest)
 def test_a_red_check_refuses_the_hand_in(running_swarm: SwarmUnderTest):
     there = running_swarm
     (task,) = there.tasks(there.epic(f"echo > bad\n{HAND_IN}\nrm bad\n{writes('one')}"))
-    there.approves = False
     there.until(lambda: there.state(task) == "code_review")
     assert "Nothing is handed in, because check failed.\n\nchecking\nbad is there\n" in there.heard(task)
     assert [ok for ok, _ in there.results(task, "check")] == [0, 1]
@@ -91,7 +100,7 @@ def test_a_red_check_refuses_the_hand_in(running_swarm: SwarmUnderTest):
 def test_ten_red_hand_ins_block_the_task_and_stop_the_agent(running_swarm: SwarmUnderTest):
     there = running_swarm
     script = f"echo > bad\nfor n in $(seq 12); do echo $n > n; {HAND_IN}; done; sleep 60"
-    (task,) = there.tasks(there.epic(script))
+    (task,) = there.tasks(there.epic({"coder": script, "dev_lead": "swarm pass owner 'No idea'"}))
     there.until(lambda: there.ends(task) == ["interrupted"])
     assert there.state(task) == "blocked"
     assert [ok for ok, _ in there.results(task, "check")] == [0] * 10
@@ -117,12 +126,11 @@ def test_check_runs_once_for_the_same_content(running_swarm: SwarmUnderTest):
 
 def test_check_runs_again_when_the_epic_has_moved(running_swarm: SwarmUnderTest):
     there = running_swarm
-    epic = there.epic(f"echo one > one\nswarm check\n{HAND_IN}")
+    epic = there.epic(held(f"echo one > one\nswarm check\n{HAND_IN}"))
     (task,) = there.tasks(epic)
-    there.approves = False
-    there.until(lambda: there.ends(task) == ["handed_in"])
+    there.until_held()
     moved(there, epic, "other")
-    there.approves = True
+    there.let_go()
     there.until_done(task)
     assert there.gates(task) == [1, 1]
     assert {"one", "other"} <= set(there.files(there.built(epic)[-1]))
@@ -164,13 +172,12 @@ def test_files_changed_while_a_check_ran_that_failed(opens: Opens, command: str)
 
 def test_a_red_check_after_the_merge_sends_it_back(running_swarm: SwarmUnderTest):
     there = running_swarm
-    epic = there.epic(f"{writes('left')}\nnext run\nrm left\n{writes('one')}")
+    epic = there.epic(held(f"{writes('left')}\nnext run\nrm left\n{writes('one')}"))
     (task,) = there.tasks(epic)
-    there.approves = False
-    there.until(lambda: there.ends(task) == ["handed_in"])
+    there.until_held()
     moved(there, epic, "right")
     tip = there.worktrees.tip(epic)
-    there.approves = True
+    there.let_go()
     there.until(lambda: there.results(task, "merge"))
     assert there.worktrees.tip(epic) == tip
     there.until_done(task)
@@ -182,13 +189,12 @@ def test_a_red_check_after_the_merge_sends_it_back(running_swarm: SwarmUnderTest
 def test_files_changed_while_check_ran_on_the_merged_code(opens: Opens):
     """Check has passed, but not on what would be merged."""
     with opens(gates={"check": {"command": "test ! -e other || test -e late || echo late > late"}}) as there:
-        epic = there.epic(f"{writes('one')}\nnext run\necho two > two\n{HAND_IN}\n{HAND_IN}")
+        epic = there.epic(held(f"{writes('one')}\nnext run\necho two > two\n{HAND_IN}\n{HAND_IN}"))
         (task,) = there.tasks(epic)
-        there.approves = False
-        there.until(lambda: there.ends(task) == ["handed_in"])
+        there.until_held()
         moved(there, epic, "other")
         tip = there.worktrees.tip(epic)
-        there.approves = True
+        there.let_go()
         there.until(lambda: there.results(task, "merge"))
         why = "These files changed while check ran on the merged code, so its pass doesn't count: late"
         assert there.results(task, "merge") == [(0, why)]
@@ -200,12 +206,11 @@ def test_files_changed_while_check_ran_on_the_merged_code(opens: Opens):
 
 def test_a_conflict_at_the_merge_sends_it_back(running_swarm: SwarmUnderTest):
     there = running_swarm
-    epic = there.epic(f"{writes('one')}\nnext run\necho both > one\n{HAND_IN}")
+    epic = there.epic(held(f"{writes('one')}\nnext run\necho both > one\n{HAND_IN}"))
     (task,) = there.tasks(epic)
-    there.approves = False
-    there.until(lambda: there.ends(task) == ["handed_in"])
+    there.until_held()
     moved(there, epic, "one")
-    there.approves = True
+    there.let_go()
     there.until_done(task)
     assert "The merge into the epic's branch has conflicts in one" in there.requests(task)[0]
     assert there.git("show", f"swarm/epic-{epic}:one") == "both"
@@ -228,6 +233,58 @@ def test_never_more_coders_than_the_settings_say(opens: Opens, containers: Local
         there.until_done(*tasks)
 
 
+def test_with_more_tasks_than_coders_WorkFitsTheMachine(opens: Opens, containers: Local):
+    with opens(limits={"coders": 2}) as there:
+        tasks = [there.tasks(there.epic(writes(name)))[0] for name in "abcde"]
+        most = 0
+
+        def done() -> bool:
+            nonlocal most
+            most = max(most, there.one("SELECT count(*) FROM run WHERE ended IS NULL AND role = 'coder'"))
+            return all(there.state(task) == "done" for task in tasks)
+
+        there.until(done)
+        assert most == 2
+        assert coders(there) == tasks
+
+
+def test_epics_go_in_their_order(opens: Opens):
+    with opens(limits={"coders": 1}) as there:
+        epics = [there.epic(writes(name)) for name in "abc"]
+        there.reorder(*reversed(epics))
+        tasks = [there.tasks(epic)[0] for epic in epics]
+        there.until_done(*tasks)
+        assert coders(there) == tasks[::-1]
+
+
+def test_a_task_that_comes_back_goes_before_new_ones(opens: Opens):
+    """Also when the new one's epic comes first."""
+    with opens(limits={"coders": 1}) as there:
+        lead = f"{finds('It is wrong', 'one', 'Make it right')}\nnext run\n{APPROVE}"
+        epic = there.epic({"coder": f"{writes('one')}\nnext run\n{writes('two')}", "dev_lead": lead})
+        (back,) = there.tasks(epic)
+        there.until(lambda: there.results(back, "review") and there.state(back) == "in_progress")
+        there.close()  # before a coder takes it again
+        there.restart()
+        other = there.epic(writes("new"))
+        (new,) = there.tasks(other)
+        there.reorder(other, epic)
+        there.until_done(back, new)
+        assert coders(there) == [back, back, new]
+
+
+@pytest.mark.rule("R4.6-1", "R12.2-1", "R12.2-3")
+def test_the_next_epic_gets_room_when_a_coder_has_nothing_to_do(opens: Opens):
+    with opens(limits={"coders": 2}) as there:
+        busy = there.epic("touch begun; sleep 60")
+        there.until(lambda: begun(there))
+        first, second = there.agreed(), there.agreed()
+        there.reorder(second, first)
+        for _ in range(3):  # it hasn't started yet, so no other one gets room
+            there.tick()
+        assert there.all("SELECT ticket FROM result WHERE kind = 'room' ORDER BY id") == [(busy,), (second,)]
+
+
 def test_the_worktree_goes_to_the_next_epic(running_swarm: SwarmUnderTest):
     there = running_swarm
     first = there.epic("touch begun; sleep 60")
@@ -243,7 +300,7 @@ def test_the_worktree_goes_to_the_next_epic(running_swarm: SwarmUnderTest):
 def test_nothing_runs_when_there_is_nothing_to_do(running_swarm: SwarmUnderTest, containers: Local):
     there = running_swarm
     assert not there.tick() and containers.jobs == []
-    (task,) = there.tasks(there.epic("swarm ask dev_lead Well"))
+    (task,) = there.tasks(there.epic("swarm ask owner Well"))
     there.until(lambda: there.ends(task) == ["asked"])
     there.until(lambda: not there.tick())
     jobs = len(containers.jobs)
@@ -289,7 +346,7 @@ def test_a_lost_connection_is_tried_again_and_others_go_on(running_swarm: SwarmU
 
 def test_the_third_failure_makes_it_stuck(running_swarm: SwarmUnderTest):
     there = running_swarm
-    (task,) = there.tasks(there.epic(LOST))
+    (task,) = there.tasks(there.epic({"coder": LOST, "dev_lead": "swarm pass owner 'It is broken'"}))
     for minutes in (1, 5, 60):
         there.until(lambda: not there.tick())
         there.move_clock(minutes)
@@ -317,10 +374,10 @@ def test_a_coder_of_another_provider_goes_on(opens: Opens):
         {"name": name, "role": "coder", "provider": provider, "model": "one"}
         for name, provider in (("Ada", "scripted"), ("Bob", "other"))
     ]
-    with opens(employees=both) as there:
+    with opens(employees=[*both, *team("other")]) as there:
         (task,) = there.tasks(there.epic(f"{used_up('2100-01-01T00:00:00Z')}\nnext run\n{writes('one')}"))
         there.until_done(task)
-        assert there.all("SELECT employee, provider, how FROM run") == [
+        assert there.all("SELECT employee, provider, how FROM run WHERE role = 'coder'") == [
             ("Ada", "scripted", "interrupted"),
             ("Bob", "other", "handed_in"),
         ]
@@ -331,10 +388,12 @@ def test_a_refused_sign_in_says_what_to_do(running_swarm: SwarmUnderTest):
     there = running_swarm
     (task,) = there.tasks(there.epic(f"{REFUSED}\nnext run\n{writes('one')}"))
     there.until(lambda: there.ends(task) and not there.tick())
-    assert there.says[-1] == (
-        "scripted: there is no sign-in that works, 1 task waits. To go on, run `swarmcafe auth scripted`, "
-        "and then start the swarm again"
-    )
+    assert [line for line in there.says if line.startswith("scripted: ")] == [
+        (
+            "scripted: there is no sign-in that works, 1 task waits. To go on, run `swarmcafe auth scripted`, "
+            "and then start the swarm again"
+        )
+    ]
     there.move_clock(600)
     there.until(lambda: not there.tick())
     assert there.ends(task) == ["interrupted"] and tries(there, task) == 0
@@ -347,12 +406,12 @@ def test_what_to_do_about_a_sign_in_names_the_namespace(opens: Opens):
     with opens(namespace="shop") as there:
         (task,) = there.tasks(there.epic(REFUSED))
         there.until(lambda: there.ends(task) and not there.tick())
-        assert "run `swarmcafe auth scripted --namespace shop`, and then" in there.says[-1]
+        assert "run `swarmcafe auth scripted --namespace shop`, and then" in "\n".join(there.says)
 
 
 def test_a_question_keeps_the_unfinished_work(running_swarm: SwarmUnderTest):
     there = running_swarm
-    epic = there.epic(f"echo half > half\nswarm ask dev_lead Well\nnext run\ncat half\n{HAND_IN}", writes("two"))
+    epic = there.epic(f"echo half > half\nswarm ask owner Well\nnext run\ncat half\n{HAND_IN}", writes("two"))
     asking, other = there.tasks(epic)
     there.until_done(other)  # it had the worktree meanwhile
     assert there.state(asking) == "blocked" and "half" not in there.files(there.built(epic)[0])
@@ -373,7 +432,7 @@ def test_a_cancelled_task_stops_its_agent_first(opens: Opens, containers: Local)
         left: list[list[int]] = []
         there.at = lambda point: left.append(containers.left()) if point == "taken" else None
         there.until_done(other)
-        assert left == [[]]
+        assert left and not any(left)
         assert there.state(task) == "cancelled" and there.ends(task) == ["interrupted"]
         assert there.results(task, "failure") == []
 
@@ -399,12 +458,12 @@ def test_docker_stops_while_agents_work(running_swarm: SwarmUnderTest, container
 def test_docker_stops_during_a_merge(running_swarm: SwarmUnderTest, containers: Local):
     """That says nothing about the task, so it isn't sent back."""
     there = running_swarm
-    epic = there.epic(writes("one"))
+    epic = there.epic(held(writes("one"), "qa_lead"))
     (task,) = there.tasks(epic)
-    there.approves = False
-    there.until(lambda: there.ends(task) == ["handed_in"])
+    there.until_held()
     moved(there, epic, "other")
-    containers.broken = there.approves = True
+    containers.broken = True
+    there.let_go()
     there.until(lambda: there.results(task, "failure"))
     containers.broken = False
     assert there.state(task) == "release"
@@ -445,8 +504,11 @@ def test_a_merged_task_whose_branch_stays_is_merged(running_swarm: SwarmUnderTes
         patched.setattr(there.worktrees, "drop_task", breaks)
         there.until(lambda: there.state(task) == "done" and not there.tick())
     assert there.results(task, "failure") == []
-    assert there.says[1:] == [
+    said = [line for line in there.says if line.startswith(f"task {task}: ")]
+    assert [line for line in said if " starts, " not in line] == [
         f"task {task}: handed in",
+        f"task {task}: the dev lead approved it",
+        f"task {task}: the QA lead approved it",
         f"task {task}: merged, but its branch couldn't be removed. The next start tries it again. no space left",
     ]
     assert there.worktrees.tasks() == [task]

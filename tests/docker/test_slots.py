@@ -1,3 +1,4 @@
+import fcntl
 import os
 import signal
 import subprocess
@@ -8,6 +9,7 @@ import pytest
 
 from checks import stamp
 from swarm_cafe.runner.docker import Docker
+from swarm_cafe.scheduler.plan import Group
 from tests.docker.conftest import containers_of, docker
 from tests.support.gates import Suite, taken, until
 
@@ -48,3 +50,22 @@ Suite(docker, Path({str(tmp_path)!r}), "touch begun; sleep 300", namespace="kill
         assert waiting.lines == ["waiting for a slot of check, held by killed, task 6"]
         docker("rm", "--force", gate, f"{gate}-network")
     assert result[0].ok and result[0].waited > 0
+
+
+def test_a_container_steps_back_and_starts_again(real: Docker, tmp_path: Path, namespace: str):
+    later = Suite(real, tmp_path, "echo begun")
+    earlier = Suite(real, tmp_path, "echo begun", beside=later)
+    gate = f"swarm-cafe-{namespace}-check-8-1"
+    slots = tmp_path / "slots" / "check"
+    slots.mkdir(parents=True)
+    with (slots / "1.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with later.running("8-1") as second:
+            until(lambda: later.waits)
+            assert gate in containers_of(namespace)
+            with earlier.running("9-1", Group.CI) as first:
+                until(lambda: gate not in containers_of(namespace))
+                until(lambda: earlier.waits)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    assert first[0].ok and second[0].ok and second[0].waited > first[0].waited
+    assert gate not in containers_of(namespace)

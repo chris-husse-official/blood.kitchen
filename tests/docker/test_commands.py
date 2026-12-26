@@ -31,7 +31,8 @@ def test_the_commands_from_start_to_end(tmp_path: Path, project: Project):
         assert (said.code, said.err) == (0, "") and home.sign_in("scripted") == "right"
         said = swarmcafe("check", *option)
         ready = [line.split(": ready")[0] for line in said.out.splitlines() if ": ready" in line]
-        assert said.code == 0 and ready == ["settings", "Docker", "project", "sign-in for scripted", "tools"]
+        abouts = ["settings", "Docker", "project", "employees", "whole suite", "sign-in for scripted", "tools"]
+        assert said.code == 0 and ready == abouts
 
         there = SwarmUnderTest(swarmcafe.root, containers, [], namespace=name, patience=120)
         there.open()

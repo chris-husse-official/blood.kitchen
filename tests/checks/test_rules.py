@@ -138,3 +138,9 @@ def test_every_name_in_the_schema_is_read_however_it_is_written():
     """
     assert rules.refusals(schema) == {"row_is_right", "only_one", "one-of-these", "Never_Again", "like-this"}
     assert rules.constraints(schema) == set()
+
+
+def test_a_step_in_parts_is_one_step(tmp_path: Path):
+    order = tmp_path / "build-order.md"
+    order.write_text("| Step | What |\n|---|---|\n| 4, first part | b |\n| 4, second part | c |\n| 4b | d |\n")
+    assert rules.steps(order) >= {"4", "4b"}

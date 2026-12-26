@@ -12,7 +12,6 @@ from swarm_cafe.workflow.types import (
     CI_AGENT,
     CODER,
     DEV_LEAD,
-    ENGINEERING_MANAGER,
     OWNER,
     PRODUCT_MANAGER,
     SWARM,
@@ -20,7 +19,11 @@ from swarm_cafe.workflow.types import (
 
 
 class NotAllowed(Exception):
-    """This can't be handed in, for the reason it says."""
+    """This can't be handed in, for the reasons it says."""
+
+    def __init__(self, *problems: str):
+        super().__init__(", and ".join(problems))
+        self.problems = problems
 
 
 def need(holds: object, reason: str) -> None:
@@ -37,6 +40,8 @@ class Problem:
     fix: str
     ticket: int | None = None  # None: the reviewed ticket itself. A review of an epic can name one of its stories
     needs_plan: bool = False  # a coder can't fix it within the plan
+    conflicts: tuple[str, ...] = ()  # the files that don't fit with main, when it's about bringing main in
+    protected: tuple[str, ...] = ()  # those of them that only the product manager may change
 
 
 @dataclass(frozen=True)
@@ -104,7 +109,7 @@ class Agree(_Input):
 @dataclass(frozen=True, kw_only=True)
 class RoomForEpic(_Input):
     ticket: int
-    role: str = ENGINEERING_MANAGER
+    role: str = SWARM
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -187,7 +192,7 @@ class CiResult(_Work):
 
 @dataclass(frozen=True, kw_only=True)
 class MergeResult(_Work):
-    """The CI agent merges an epic. The swarm itself merges a task."""
+    """The swarm itself merges, or the CI agent."""
 
     ok: bool
     sha: str | None = None  # what was merged
@@ -209,8 +214,34 @@ class MainBroughtIn(_Work):
 
     ok: bool
     base: str
+    sha: str | None = None  # what the epic is afterwards
+    conflicts: tuple[str, ...] = ()  # the files
+    protected: tuple[str, ...] = ()  # those of them that only the product manager may change
+    check_failed: str | None = None  # main is in, but check fails now: what it said
     role: str = SWARM
     text: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConflictSolved(_Work):
+    """The product manager solved the protected files of a conflict with main."""
+
+    finding: int
+    solution: str  # a commit
+    main_is_in: bool  # nothing else was in conflict, so the solution is the epic with main in it
+    check_failed: str | None = None  # main is in, but check fails now: what it said
+    role: str = PRODUCT_MANAGER
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProtectedChanged(_Input):
+    """The product manager changed protected files while it works on an epic. Its work goes on."""
+
+    ticket: int
+    work: int
+    sha: str
+    files: tuple[str, ...]
+    check_failed: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -229,6 +260,35 @@ class Reply(_Input):
     role: str
     text: str
     plan: TaskPlan | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class PassOn(_Input):
+    """Somebody else has to answer the question of a blocked ticket."""
+
+    ticket: int
+    role: str  # who was asked
+    to: str
+    text: str  # why
+    work: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Note(_Input):
+    """What somebody found out about a ticket. It moves nothing."""
+
+    ticket: int
+    role: str
+    employee: str | None
+    text: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class FolderSeen(_Input):
+    """What is in the way in the project's folder, and nothing when both are empty."""
+
+    files: tuple[str, ...]  # with uncommitted changes
+    error: str | None = None  # what else it is, such as an unfinished merge, or why nobody can look
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -293,10 +353,16 @@ class Interrupted(_Work):
 
 @dataclass(frozen=True, kw_only=True)
 class RunStarted(_Input):
-    """An agent was started for a piece of work. The number this gets is the run's."""
+    """An agent was started for a piece of work or for new messages, or a model was asked to decide something.
 
-    ticket: int
-    work: int
+    It's about exactly one of the three. The number this gets is the run's.
+    """
+
+    ticket: int | None = None  # None: it's about messages
+    work: int | None = None
+    question: int | None = None  # one of `Core.questions`
+    messages: tuple[int, ...] = ()
+    employee: str | None = None  # who goes through the messages. Whose work it is, the work says
     provider: str
     model: str
     effort: str | None
@@ -305,11 +371,15 @@ class RunStarted(_Input):
 
 @dataclass(frozen=True, kw_only=True)
 class RunEnded(_Input):
-    ticket: int
+    """The messages of a run stay new, unless it ended with `handed_in`."""
+
+    ticket: int | None = None  # that of the run
     run: int
     how: Literal["handed_in", "asked", "failed", "interrupted"]
     cost: float | None = None
     then: FailedTry | Interrupted | None = None  # what its work ends with, saved together with the end of the run
+    why: str | None = None  # only without a work, which says it otherwise
+    provider_waits: Literal["usage_limit", "sign_in"] | None = None  # the same
     provider_until: datetime | None = None  # when the usage limit is over, if the provider said so
 
 
@@ -350,6 +420,23 @@ class Reorder(_Input):
     role: str = PRODUCT_MANAGER
 
 
+@dataclass(frozen=True, kw_only=True)
+class Tell(_Input):
+    """What you say to the product manager. When its ticket waits for you, it counts as your answer too."""
+
+    ticket: int | None = None  # None: a wish, or anything else
+    text: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class Say(_Input):
+    """What the product manager says to you."""
+
+    ticket: int | None = None
+    text: str
+    run: int  # the one that goes through your messages
+
+
 type Input = (
     WriteEpic
     | Agree
@@ -364,8 +451,13 @@ type Input = (
     | MergeResult
     | MainMoved
     | MainBroughtIn
+    | ConflictSolved
+    | ProtectedChanged
     | Ask
     | Reply
+    | PassOn
+    | Note
+    | FolderSeen
     | Approval
     | MrComment
     | MrApprovals
@@ -379,4 +471,6 @@ type Input = (
     | ProviderReady
     | LlmAnswer
     | Reorder
+    | Tell
+    | Say
 )

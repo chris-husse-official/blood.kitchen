@@ -95,6 +95,7 @@ Without running a machine:
 - An LLM transition has a priority against every transition that can apply at the same time.
 - Every transition has a test that names it.
 - The ticket workflow and the machines in the code match exactly, in both directions.
+- What a model gets to read about a transition is, word for word, its definition in the ticket workflow.
 
 While the tests run:
 

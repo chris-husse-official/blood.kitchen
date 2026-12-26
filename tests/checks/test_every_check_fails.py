@@ -5,6 +5,7 @@ import re
 from checks import stamp
 from tests.checks import (
     test_compare,
+    test_definitions,
     test_document,
     test_models,
     test_names,
@@ -33,6 +34,9 @@ FAILS = {
     "Every transition has a test that names it.": [test_transitions.test_a_transition_without_a_test_is_found],
     "The ticket workflow and the machines in the code match exactly, in both directions.": [
         test_machines.test_what_only_one_of_the_two_has_is_found
+    ],
+    "What a model gets to read about a transition is, word for word, its definition in the ticket workflow.": [
+        test_definitions.test_what_differs_is_named
     ],
     # ---- while the tests run ----
     "Every transition was taken, and was also seen not to apply.": [test_no_gaps.test_what_nobody_saw_is_found],

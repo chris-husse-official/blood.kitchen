@@ -75,3 +75,25 @@ def last(path: Path, what: str) -> Mapping[str, Any] | None:
     except FileNotFoundError:
         return None
     return found
+
+
+def cost_of(message: Mapping[str, Any]) -> float | None:
+    """What the session has cost until now, in US dollars, if a message of the agent says it."""
+    try:
+        cost = message["params"]["update"]["cost"]
+        return float(cost["amount"]) if cost["currency"] == "USD" else None
+    except KeyError, TypeError, ValueError:
+        return None
+
+
+def cost(path: Path) -> float | None:
+    """What a session has cost, from its file."""
+    found: float | None = None
+    with path.open(encoding="utf-8", errors="replace") as file:
+        for line in file:
+            if '"cost"' in line:
+                try:
+                    found = cost_of(json.loads(line)) or found
+                except ValueError:
+                    continue
+    return found

@@ -1,26 +1,35 @@
-"""Runs a gate, such as check, in a container of its own, when it has one of the machine's slots."""
+"""Runs a gate when it has one of the machine's slots: check in a container of its own, the whole suite on the machine.
+
+The slots belong to all swarms on the machine. Which runs of this swarm may try to get one, `Turnstile` says.
+"""
 
 import json
 import os
 import queue
+import sys
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO, cast
 
 from swarm_cafe.home import Home
-from swarm_cafe.inside.gate import FAILED
+from swarm_cafe.inside.gate import FAILED, STEPPED_BACK
 from swarm_cafe.repo.worktrees import Checkout
-from swarm_cafe.runner.containers import Containers, ContainersFailed, Job, Mount, workplace
-from swarm_cafe.runner.image import INSIDE, PYTHON
+from swarm_cafe.runner.containers import Containers, ContainersFailed, Job, Mount, package_folders, workplace
+from swarm_cafe.runner.image import INSIDE, PYTHON, SOURCE
+from swarm_cafe.runner.machine import Machine
+from swarm_cafe.scheduler.plan import compete
 from swarm_cafe.settings import Settings
 
+CHECK = "check"
+VERIFY = "verify"  # the whole suite
 TAIL = 200  # lines
 STOPPED = "stopped"
-BROKE = "its container broke"
+BROKE = "it broke off"  # its container or its process, without a result
+_BACK = "it stepped back"  # never the reason of a run that has ended
 _LOOK = 0.1  # seconds between two looks at whether it has to stop
 
 
@@ -35,12 +44,53 @@ class GateRun:
     why: str  # it has no result of its own. Empty when it has one
 
 
+class Turnstile:
+    """Who of this swarm may compete for a slot. Runs of all threads ask it."""
+
+    def __init__(self, slots: Mapping[str, int]):
+        self._slots = slots
+        self._lock = threading.Lock()
+        self._waiting: dict[str, dict[str, tuple[int, int, int]]] = {gate: {} for gate in slots}
+        self._holding: dict[str, set[str]] = {gate: set() for gate in slots}
+
+    def enter(self, gate: str, key: str, order: tuple[int, int, int]) -> None:
+        with self._lock:
+            self._waiting[gate][key] = order
+
+    def may_compete(self, gate: str, key: str) -> bool:
+        """Also when it has a slot already."""
+        with self._lock:
+            holding = self._holding[gate]
+            waiting = [(order, one) for one, order in self._waiting[gate].items()]
+            return key in holding or key in compete(waiting, len(holding), self._slots[gate])
+
+    def has_slot(self, gate: str, key: str) -> None:
+        with self._lock:
+            self._waiting[gate].pop(key, None)
+            self._holding[gate].add(key)
+
+    def leave(self, gate: str, key: str) -> None:
+        """It has ended, with or without a slot."""
+        with self._lock:
+            self._waiting[gate].pop(key, None)
+            self._holding[gate].discard(key)
+
+
 class Gates:
-    def __init__(self, containers: Containers, home: Home, settings: Settings, clock: Callable[[], datetime]):
+    def __init__(
+        self,
+        containers: Containers,
+        machine: Machine,
+        home: Home,
+        settings: Settings,
+        clock: Callable[[], datetime],
+    ):
         self._containers = containers
+        self._machine = machine
         self._home = home
         self._settings = settings
         self._clock = clock
+        self._turnstile = Turnstile({name: gate.slots for name, gate in settings.gates.items()})
 
     def run(
         self,
@@ -49,24 +99,37 @@ class Gates:
         tree: str,
         number: str,
         *,
+        what: str,
+        order: tuple[int, int, int],
         on_line: Callable[[str], None],
         on_wait: Callable[[bool], None],
         stop: threading.Event,
     ) -> GateRun:
-        """Returns when it has ended. Everything is called in this thread.
+        """Returns when it has ended. Everything is called in this thread. `verify` runs in CI's worktree.
+
+        `order`: where the work it's for comes in the scheduler's order. While enough earlier runs wait for a slot, it
+        has no container, and when one comes that is earlier, it steps back for it. All of that is waiting.
 
         `number` is used once in a namespace and begins with the ticket: "3-2" is the second run for task 3.
+        `what`: the ticket as those who wait for the slot read it, such as "task 3".
         `on_wait` is told when it begins to wait for a slot, and when that is over.
         """
         chosen = self._settings.gates[gate]
+        assert chosen.command is not None  # nothing starts before it's set
         slots = self._home.slots / gate
         slots.mkdir(parents=True, exist_ok=True)
         for slot in range(1, chosen.slots + 1):
             (slots / f"{slot}.lock").touch()
-        mounts, variables = workplace(checkout, self._home, self._settings.tools)
+        name = f"{self._home.namespace}-{number}"
+        if gate == VERIFY:
+            runs, program = self._machine, (sys.executable, str(SOURCE / "gate.py"))
+            mounts, variables = package_folders(self._home.ci_caches, self._settings.tools)
+        else:
+            runs, program = self._containers, (PYTHON, f"{INSIDE}/gate.py")
+            mounts, variables = workplace(checkout, self._home, self._settings.tools)
         job = Job(
             name=f"{gate}-{number}",
-            command=(PYTHON, f"{INSIDE}/gate.py", str(chosen.slots), str(slots), "--", "sh", "-c", chosen.command),
+            command=(*program, str(chosen.slots), str(slots), name, "--", "sh", "-c", chosen.command),
             folder=checkout.path,
             mounts=(*mounts, Mount(slots)),
             variables=variables,
@@ -76,20 +139,41 @@ class Gates:
         file.parent.mkdir(parents=True, exist_ok=True)
         with file.open("a", encoding="utf-8") as log:
             log.write(f"{gate} of {tree}: {chosen.command}\n")
-            holder = f"{self._home.namespace}, task {number.split('-')[0]}"
-            one = _One(gate, slots, chosen.slots, holder, log, on_line, on_wait, self._clock)
-            why = self._watched(job, one, stop, chosen.silence.total_seconds())
+            holder = f"{self._home.namespace}, {what}"
+            turn = _Turn(self._turnstile, gate, number, slots / f"{name}.back")
+            one = _One(gate, slots, chosen.slots, holder, log, on_line, on_wait, turn.has_slot, self._clock)
+            self._turnstile.enter(gate, number, order)
+            try:
+                why = self._in_turn(runs, job, one, turn, stop, chosen.silence.total_seconds())
+            finally:
+                self._turnstile.leave(gate, number)
             one.stop_waiting()
             if why:
                 log.write(f"{why}\n")
         return GateRun(why == "" and not one.failed, one.waited, one.seconds(), file, one.lines, tuple(one.tail), why)
 
-    def _watched(self, job: Job, one: _One, stop: threading.Event, silence: float) -> str:
+    def _in_turn(
+        self, runs: Containers | Machine, job: Job, one: _One, turn: _Turn, stop: threading.Event, silence: float
+    ) -> str:
+        """Again after each time that it stepped back."""
+        while True:
+            while not turn.may_compete():
+                one.waits()
+                if stop.wait(_LOOK):
+                    return STOPPED
+            why = self._watched(runs, job, one, turn, stop, silence)
+            if why != _BACK:
+                return why
+
+    def _watched(
+        self, runs: Containers | Machine, job: Job, one: _One, turn: _Turn, stop: threading.Event, silence: float
+    ) -> str:
         if stop.is_set():
             return STOPPED
+        turn.back.unlink(missing_ok=True)  # a killed swarm can have left it
         lines: queue.SimpleQueue[str] = queue.SimpleQueue()
         try:
-            running = self._containers.start(job, lines.put)
+            running = runs.start(job, lines.put)
         except ContainersFailed as failed:
             one.printed(str(failed))
             return BROKE
@@ -100,6 +184,8 @@ class Gates:
                     one.heard(lines.get(timeout=_LOOK))
                 except queue.Empty:
                     pass
+                if not turn.may_compete():
+                    turn.back.touch()
                 if stop.is_set():
                     why = STOPPED
                 elif one.silent() >= silence:
@@ -114,10 +200,30 @@ class Gates:
         except BaseException:
             running.kill()
             raise
+        finally:
+            turn.back.unlink(missing_ok=True)
+        if code == STEPPED_BACK:
+            return _BACK
         if code in (0, FAILED):  # also when it ended just before it was stopped
             one.failed = code == FAILED
             return ""
         return why or BROKE
+
+
+@dataclass(frozen=True)
+class _Turn:
+    """What a run of a gate has to do with the others of this swarm."""
+
+    turnstile: Turnstile
+    gate: str
+    key: str
+    back: Path  # its container steps back when this file is there, unless it has a slot already
+
+    def may_compete(self) -> bool:
+        return self.turnstile.may_compete(self.gate, self.key)
+
+    def has_slot(self) -> None:
+        self.turnstile.has_slot(self.gate, self.key)
 
 
 @dataclass
@@ -131,6 +237,7 @@ class _One:
     log: TextIO
     on_line: Callable[[str], None]
     on_wait: Callable[[bool], None]
+    on_slot: Callable[[], None]
     clock: Callable[[], datetime]
     waited: float = 0.0
     failed: bool = False
@@ -148,11 +255,9 @@ class _One:
         if news is None:
             self.printed(line)
         elif news["swarm"] == "waiting":
-            if self._waiting is None:
-                self._waiting = self._last
-                self.on_wait(True)
-            self._say_who()
+            self.waits()
         else:
+            self.on_slot()
             self.stop_waiting()
             self._started = self._last
             new = self.slots / f".{news['number']}.new"
@@ -164,6 +269,12 @@ class _One:
         self.tail.append(line)
         self.lines += 1
         self.on_line(line)
+
+    def waits(self) -> None:
+        if self._waiting is None:
+            self._waiting = self.clock()
+            self.on_wait(True)
+        self._say_who()
 
     def stop_waiting(self) -> None:
         if self._waiting is not None:

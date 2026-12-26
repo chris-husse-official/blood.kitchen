@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from swarm_cafe.providers import REAL, Provider, Trouble
-from swarm_cafe.settings import DEFAULT, Employee, Model, Wrong, read
+from swarm_cafe.settings import DEFAULT, Employee, Gate, Model, Wrong, read
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, PRODUCT_MANAGER, QA_LEAD
 
 
@@ -61,9 +61,12 @@ def test_the_default_file_is_valid():
     assert settings.limits.coders == 2
     assert settings.limits.coder == timedelta(minutes=60)
     assert settings.limits.answer == timedelta(minutes=15)
-    assert list(settings.gates) == ["check"]
-    check = settings.gates["check"]
-    assert (check.command, check.slots, check.silence) == ("just check", 1, timedelta(minutes=10))
+    assert (settings.limits.plan, settings.limits.ci) == (timedelta(minutes=30), timedelta(minutes=180))
+    assert (settings.approval, settings.transitions) == ("none", Model("claude", "sonnet", "low"))
+    assert settings.gates == {
+        "check": Gate("just check", 1, timedelta(minutes=10), "container"),
+        "verify": Gate(None, 1, timedelta(minutes=30), "machine"),
+    }
     assert (settings.tools.base, settings.tools.setup, settings.tools.caches) == ("debian:trixie-slim", (), {})
     assert settings.name_servers == ()
 
@@ -75,14 +78,49 @@ def test_what_is_left_out_has_its_default(text: str):
 
 @pytest.mark.rule("R2.2-2", "R2.2-3")
 def test_a_difficulty_picks_the_default_providers_model():
-    assert read(DEFAULT, REAL).employees == (Employee("coder", "coder", Model("claude", "opus", "high")),)
-    providers = "providers={'claude': {}, 'scripted': {'difficulties': {'medium': 'script'}}}"
-    other = read(changed("default_provider='scripted'", providers), BOTH)
-    assert other.employees[0].model == Model("scripted", "script", None)
+    high, medium = Model("claude", "fable", "high"), Model("claude", "opus", "high")
+    assert read(DEFAULT, REAL).employees == (
+        Employee("product manager", PRODUCT_MANAGER, high),
+        Employee("dev lead", DEV_LEAD, high),
+        Employee("coder", CODER, medium),
+        Employee("QA lead", QA_LEAD, high),
+        Employee("CI agent", CI_AGENT, medium),
+    )
+    providers = "providers={'claude': {}, 'scripted': {'difficulties': {'medium': 'script', 'high': 'script'}}}"
+    other = read(changed("default_provider='scripted'", "transitions='script'", providers), BOTH)
+    assert {employee.model for employee in other.employees} == {Model("scripted", "script", None)}
+
+
+def test_a_model_for_transitions_that_is_left_out_is_the_providers_cheapest():
+    """The default file names one of Claude's."""
+    assert read("{default_provider: scripted, employees: []}", BOTH).transitions == Model("scripted", "script", None)
+    assert problems("transitions: gpt\n") == (
+        "transitions: claude has no model 'gpt', only fable, opus, sonnet, haiku",
+    )
+
+
+@pytest.mark.rule("R2.1-8")
+def test_an_employee_can_have_a_personality():
+    text = changed("employees.2.personality='Patient, and likes tables'")
+    assert [employee.personality for employee in read(text, REAL).employees[1:3]] == ["", "Patient, and likes tables"]
+    assert problems(changed("employees.2.personality=3")) == ("employees[2].personality: 3 isn't text",)
+
+
+def test_all_roles_that_nobody_has_are_named():
+    """An epic needs all of them, but not the engineering manager."""
+    one = {"name": "Ada", "role": CODER, "difficulty": "low"}
+    missing = read(changed(f"employees={[one]}"), REAL).missing_roles()
+    assert missing == [PRODUCT_MANAGER, DEV_LEAD, QA_LEAD, CI_AGENT]
+    assert read(DEFAULT, REAL).missing_roles() == []
+
+
+def test_you_can_approve_every_merge():
+    assert read(changed("approval='owner'"), REAL).approval == "owner"
 
 
 def test_difficulties_can_be_renamed():
-    text = changed("providers.claude.difficulties={'quick': 'sonnet'}", "employees.0.difficulty='quick'")
+    one = {"name": "Ada", "role": CODER, "difficulty": "quick"}
+    text = changed("providers.claude.difficulties={'quick': 'sonnet'}", f"employees={[one]}")
     assert read(text, REAL).employees[0].model == Model("claude", "sonnet", None)
 
 
@@ -135,7 +173,7 @@ def test_everything_else_comes_from_the_settings_too():
     )
     assert settings.project == "git@example.com:me/shop.git"
     verify = settings.gates["verify"]
-    assert (verify.command, verify.slots, verify.silence) == ("just verify", 3, timedelta(minutes=10))
+    assert verify == Gate("just verify", 3, timedelta(minutes=30), "machine")
     assert settings.tools.setup == ("apt-get install -y just",)
     assert settings.tools.caches == {"CARGO_HOME": "cargo"}
     assert settings.name_servers == ("9.9.9.9",)
@@ -161,7 +199,7 @@ def test_branches_that_git_allows(main: str, prefix: str):
 
 @pytest.mark.parametrize("role", [PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT, ENGINEERING_MANAGER])
 def test_an_employee_can_have_any_role_of_the_workflow(role: str):
-    (employee,) = read(changed(f"employees.0.role={role!r}"), REAL).employees
+    employee, *_ = read(changed(f"employees.0.role={role!r}"), REAL).employees
     assert employee.role == role
 
 
@@ -197,7 +235,14 @@ def test_an_employee_can_have_any_role_of_the_workflow(role: str):
             "gates.check.colour='red'",
             "gates.check.colour: there is no such setting, only command, slots",
         ),
-        ("gates.verify={}", "gates.verify.command: is missing"),
+        ("gates.lint={}", "gates.lint.command: is missing"),
+        ("gates.check.command=None", "gates.check.command: has no value"),
+        ("gates.check.where='machine'", "gates.check.where: there is no such setting"),
+        ("gates.verify.where='project'", "gates.verify.where: 'project' comes with step 6, only machine for now"),
+        ("gates.verify.where='moon'", "gates.verify.where: there is no 'moon', only machine"),
+        ("approval='merge_request'", "approval: 'merge_request' comes with step 6, only none, owner for now"),
+        ("approval='boss'", "approval: there is no 'boss', only none, owner"),
+        ("limits.plan_minutes=0", "limits.plan_minutes: 0 isn't allowed, it has to be 1 or more"),
         ("gates={'../x': {'command': 'x'}}", "gates: '../x' can't be the name of a folder"),
         ("tools.caches={'CARGO_HOME': '../..'}", "tools.caches.CARGO_HOME: '../..' can't be the name of a folder"),
         ("tools.caches={'A B': 'x'}", "tools.caches: 'A B' can't be the name of a variable"),

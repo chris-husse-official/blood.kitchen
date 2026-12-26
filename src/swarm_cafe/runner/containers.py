@@ -36,7 +36,7 @@ class Mount:
 
 @dataclass(frozen=True)
 class Job:
-    name: str  # used once in a namespace
+    name: str  # of only one at a time in a namespace
     command: tuple[str, ...]
     folder: Path
     mounts: tuple[Mount, ...]
@@ -74,9 +74,14 @@ class Containers(Protocol):
     def remove_images(self) -> list[str]: ...
 
 
-def workplace(checkout: Checkout, home: Home, tools: Tools) -> tuple[tuple[Mount, ...], dict[str, str]]:
-    """What every agent and gate in a worktree sees of the machine, all at the machine's own paths."""
-    packages, variables = package_folders(home, tools)
+def workplace(
+    checkout: Checkout, home: Home, tools: Tools, caches: Path | None = None
+) -> tuple[tuple[Mount, ...], dict[str, str]]:
+    """What every agent and gate in a worktree sees of the machine, all at the machine's own paths.
+
+    `caches`: where its package folders are, when they aren't those that all others share.
+    """
+    packages, variables = package_folders(caches or home.caches, tools)
     mounts = (
         Mount(checkout.path, writable=True),
         Mount(checkout.git_file),  # above the worktree's own, so that it can't be replaced either
@@ -86,13 +91,13 @@ def workplace(checkout: Checkout, home: Home, tools: Tools) -> tuple[tuple[Mount
     return mounts, variables
 
 
-def package_folders(home: Home, tools: Tools) -> tuple[tuple[Mount, ...], dict[str, str]]:
-    """Those of `tools.caches`, which outlive the containers."""
-    caches = {variable: home.caches / name for variable, name in tools.caches.items()}
-    for folder in caches.values():
-        folder.mkdir(parents=True, exist_ok=True)
-    mounts = tuple(Mount(folder, writable=True) for folder in dict.fromkeys(caches.values()))
-    return mounts, {variable: str(folder) for variable, folder in caches.items()}
+def package_folders(folder: Path, tools: Tools) -> tuple[tuple[Mount, ...], dict[str, str]]:
+    """Those of `tools.caches` in this folder, which outlive the containers."""
+    caches = {variable: folder / name for variable, name in tools.caches.items()}
+    for cache in caches.values():
+        cache.mkdir(parents=True, exist_ok=True)
+    mounts = tuple(Mount(cache, writable=True) for cache in dict.fromkeys(caches.values()))
+    return mounts, {variable: str(cache) for variable, cache in caches.items()}
 
 
 class Process:

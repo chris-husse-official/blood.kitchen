@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Protocol
@@ -40,3 +40,13 @@ def opens(tmp_path: Path, project: Project, containers: Local) -> Opens:
 def running_swarm(opens: Opens) -> Generator[SwarmUnderTest]:
     with opens() as there:
         yield there
+
+
+def each_kill(points: Sequence[Any], *quick: Any) -> list[Any]:
+    """The parameters of a test that is killed at each of these points. `check` only does the quick ones.
+
+    Those are the points where something is done outside the database that isn't saved yet, one of each kind.
+    """
+    assert set(quick) <= set(points)
+    slow = [point if isinstance(point, tuple) else (point,) for point in points if point not in quick]
+    return [*quick, *(pytest.param(*point, marks=pytest.mark.slow) for point in slow)]

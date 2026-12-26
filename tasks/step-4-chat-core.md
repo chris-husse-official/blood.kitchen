@@ -29,8 +29,11 @@
 
 - Step 3 changes `src/swarm_cafe/runner/swarm.py`, the roles and the workflow. Stay out of them where possible, and keep
   the chat in modules of its own.
-- Both add tables to the database, and both call a model for a short decision. Whichever is merged second uses what the
-  first one built for that, instead of keeping two.
+- Both add tables to the database. The messages of `swarmcafe tell` have a table of their own, which the second part of
+  step 4 removes, so leave it alone.
+- Both call a model for a short decision. Step 3 has built that in `src/swarm_cafe/runner/ask_model.py`: one short
+  request in a container without a project, and what it answers. It knows nothing about transitions, so the wake-up
+  calls use it too, instead of having their own.
 
 ## Documents
 

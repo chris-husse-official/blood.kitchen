@@ -58,7 +58,8 @@ def test_the_core_takes_every_step_of_the_model_and_no_other():
     model = graph(PLAIN)
     report = run(PLAIN, 1, model=model, on_line=lines.append)
     assert report.differences == []
-    assert report.states == len(model.states) > 300
+    # so few, since an epic whose only story was cancelled is cancelled too, and never gets to any state after that
+    assert report.states == len(model.states) > 200
     assert report.attempts > report.steps > report.states
     assert lines[-1] == f"{report.states} of {report.states} states, 0 differences"
 

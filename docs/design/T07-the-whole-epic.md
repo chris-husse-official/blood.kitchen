@@ -26,8 +26,12 @@
 ### T7.4 Release
 
 - [R7.4-1] When CI has passed, the epic is merged into `main` automatically.
-- [R7.4-2] If `main` has moved or the merge is blocked, the epic goes back to CI, which rebases it and runs again.
-- [R7.4-3] If the rebase has conflicts, the epic goes back to implementation and through every step after it again.
+- [R7.4-2] If `main` has moved or the merge is blocked, the epic goes back to CI, which rebases it and runs again. Once a
+  conflict with `main` was solved in the epic, later versions of `main` are merged into it instead.
+  (owner 2026-12-26)
+- [R7.4-3] If the rebase or the merge of `main` has conflicts, the epic goes back to implementation and through every step
+  after it again.
+  (owner 2026-12-26)
 - [R7.4-4] A project can require an approval before the merge: yours in the chat, or your colleagues' on the merge
   request.
 - [R7.4-5] When an epic is merged, the product manager tells you in the chat. The epic is closed, and what you want next
@@ -35,6 +39,9 @@
 - [R7.4-6] One epic at a time goes through CI and Release, in priority order. An epic that waits for an approval lets
   the next one through.
 - [R7.4-7] When somebody asks for changes on the merge request, the epic goes back to In Progress.
+- [R7.4-8] While there are uncommitted changes in the project's folder (T9.1), a finished epic isn't merged. It waits in
+  Release, and the other epics wait behind it in CI. This is not a blocked merge that sends it back to CI.
+  (owner 2026-12-26)
 
 ### T7.5 When it keeps failing
 

@@ -6,10 +6,9 @@ from typing import Any
 
 import pytest
 
-from swarm_cafe.core.inputs import Problem
 from tests.repo.conftest import nest, write
 from tests.runner.conftest import Opens
-from tests.support.swarms import HAND_IN, SECRET, SwarmUnderTest
+from tests.support.swarms import APPROVE, HAND_IN, SECRET, SwarmUnderTest, finds
 
 WAITS = "touch begun; while [ ! -e go ]; do sleep 0.02; done; rm begun go"
 
@@ -55,7 +54,6 @@ def test_everything_a_run_did_is_kept(running_swarm: SwarmUnderTest, how: str):
     there = running_swarm
     last = {"handed_in": HAND_IN, "failed": "true", "stopped": "touch begun; sleep 60"}[how]
     (task,) = there.tasks(there.epic(f"echo one > one.txt; echo the first line\necho the last line\n{last}"))
-    there.approves = False
     if how == "stopped":
         there.until(lambda: list(there.home.worktrees.glob("*/begun")))
         there.swarm.stop()
@@ -69,7 +67,7 @@ def test_everything_a_run_did_is_kept(running_swarm: SwarmUnderTest, how: str):
 
 def test_a_sign_in_never_reaches_the_file(running_swarm: SwarmUnderTest):
     there = running_swarm
-    script = 'echo "it is $SCRIPTED_SIGN_IN"\necho one > one.txt\nswarm ask dev_lead "Is $SCRIPTED_SIGN_IN right?"'
+    script = 'echo "it is $SCRIPTED_SIGN_IN"\necho one > one.txt\nswarm ask owner "Is $SCRIPTED_SIGN_IN right?"'
     (task,) = there.tasks(there.epic(script))
     there.until(lambda: there.ends(task) == ["asked"])
     file = there.one("SELECT file FROM run WHERE ticket = ?", task)
@@ -144,8 +142,8 @@ def test_only_what_was_looked_at_is_handed_in(
     looks = there.worktrees.refusals
     looked: list[list[str]] = []
 
-    def looks_too_early(*given: Any) -> list[str]:
-        looked.append(looks(*given))
+    def looks_too_early(*given: Any, **options: Any) -> list[str]:
+        looked.append(looks(*given, **options))
         if len(looked) == 1:
             (path,) = (one for one in there.home.worktrees.iterdir() if one.is_dir())
             _write_late(path, what, epic)
@@ -178,13 +176,15 @@ def _write_late(path: Path, what: str, epic: int) -> None:
 def test_what_the_coder_is_told(opens: Opens):
     with opens() as there:
         epic = there.epic(
-            f"echo one > a.txt\n{HAND_IN}\nnext run\n"  # its review finds something
-            f"echo > bad\n{HAND_IN}\nrm bad\nswarm ask dev_lead 'Which colour?'\nnext run\n"  # it asks
-            "echo two > a.txt\nnext run\n"  # it forgets
-            f"swarm check\necho solved > a.txt\n{HAND_IN}"
+            {
+                "coder": f"echo one > a.txt\n{HAND_IN}\nnext run\n"  # its review finds something
+                f"echo > bad\n{HAND_IN}\nrm bad\nswarm ask owner 'Which colour?'\nnext run\n"  # it asks
+                "echo two > a.txt\nnext run\n"  # it forgets
+                f"swarm check\necho solved > a.txt\n{HAND_IN}",
+                "dev_lead": f"{finds('It has no colour', 'a.txt', 'Give it one')}\nnext run\n{APPROVE}",
+            }
         )
         (task,) = there.tasks(epic)
-        there.findings[task, "dev_lead"] = [(Problem("It has no colour", "a.txt", "Give it one"),)]
         there.until(lambda: there.state(task) == "blocked" and there.ends(task) == ["handed_in", "asked"])
         # meanwhile, somebody else's work comes into the epic
         there.worktrees.prepare(epic, 99)
@@ -206,10 +206,10 @@ def test_what_the_coder_is_told(opens: Opens):
         assert "came back" not in first and "Somebody has worked" not in first and "failed last" not in first
         assert "- It has no colour\n  Where: a.txt\n  What would fix it: Give it one" in second
         assert "Somebody has worked" not in second  # what was handed in needs no note
-        assert "The coder asked the dev_lead: Which colour?\n\nThe dev_lead answered: Blue" in third
+        assert "The coder asked the owner: Which colour?\n\nThe owner answered: Blue" in third
         assert "## What failed last\n\n    checking\n    bad is there" in third
         assert "- It has no colour" in third  # nothing was handed in since
-        assert "before anything was handed in: it asked the dev_lead: Which colour?" in third
+        assert "before anything was handed in: it asked the owner: Which colour?" in third
         assert "before anything was handed in: it stopped without handing in" in last
         conflicts = third.partition("## Conflicts")[2].partition("## ")[0]
         assert "- a.txt" in conflicts
@@ -219,9 +219,7 @@ def test_what_the_coder_is_told(opens: Opens):
 
 def test_a_conflict_that_isnt_solved_is_refused(opens: Opens):
     with opens() as there:
-        epic = there.epic(
-            f"echo one > a.txt\nswarm ask dev_lead Well\nnext run\n{HAND_IN}\necho both > a.txt\n{HAND_IN}"
-        )
+        epic = there.epic(f"echo one > a.txt\nswarm ask owner Well\nnext run\n{HAND_IN}\necho both > a.txt\n{HAND_IN}")
         (task,) = there.tasks(epic)
         there.until(lambda: there.ends(task) == ["asked"])
         there.worktrees.prepare(epic, 99)

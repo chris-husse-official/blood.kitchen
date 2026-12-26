@@ -20,6 +20,8 @@ from swarm_cafe.settings import Tools
 from tests.repo.conftest import EPIC, Manager, Project
 from tests.support.swarms import SwarmUnderTest, swarm
 
+pytest.register_assert_rewrite("tests.support.detours")
+
 TOOLS = Tools("debian:trixie-slim", (), {"CARGO_HOME": "cargo"})
 USER = (os.getuid(), os.getgid())
 

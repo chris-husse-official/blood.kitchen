@@ -4,6 +4,7 @@ It decides only from what is saved, never from what it remembers, so after a cra
 What it hands in has an id that says for which moment it is. The ids tell which lines of a script were used already.
 """
 
+import sqlite3
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -15,6 +16,7 @@ from checks import translate
 from checks.shapes import Shape
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.core import Core, LlmQuestion
+from swarm_cafe.core.shown import epic_commit
 from swarm_cafe.store import facts as stored
 from swarm_cafe.store.db import Store
 from swarm_cafe.workflow import MACHINES
@@ -23,8 +25,7 @@ from swarm_cafe.workflow.story import uncovered
 from swarm_cafe.workflow.types import (
     CODER,
     COLLEAGUES,
-    DEV_LEAD,
-    ENGINEERING_MANAGER,
+    PRODUCT_MANAGER,
     SWARM,
     Facts,
     Level,
@@ -158,6 +159,11 @@ class Here:
     def moment(self) -> Moment:
         return Moment(self.name, self.me.state, self.visit)
 
+    @property
+    def unsolved(self) -> int:
+        """The conflict in protected files that comes first."""
+        return next(finding.id for finding in self.facts.findings if finding.unsolved)
+
     def is_in(self, ticket: str, state: State) -> bool:
         return ticket in self.names and self.states[self.names[ticket]] == state
 
@@ -171,9 +177,11 @@ def usually(here: Here) -> i.Input:
         case Level.EPIC, State.BACKLOG:
             return i.Agree(**there, text=BUILD_IT)
         case Level.EPIC, State.READY:
-            return i.RoomForEpic(**there) if role == ENGINEERING_MANAGER else i.CheckedAgainstMain(**there)
-        case Level.EPIC, State.IN_PROGRESS if role != DEV_LEAD:
-            return i.MainBroughtIn(**there, ok=True, base=here.main)
+            return i.RoomForEpic(**there) if role == SWARM else i.CheckedAgainstMain(**there)
+        case Level.EPIC, State.IN_PROGRESS if role == SWARM:
+            return i.MainBroughtIn(**there, ok=True, base=here.main, sha=here.turn)
+        case Level.EPIC, State.IN_PROGRESS if role == PRODUCT_MANAGER:
+            return i.ConflictSolved(**there, finding=here.unsolved, solution=here.turn, main_is_in=False)
         case ((Level.EPIC | Level.STORY), State.IN_PROGRESS):
             return i.Plan(**there, tasks=_plan(here))
         case Level.TASK, State.READY:
@@ -187,7 +195,8 @@ def usually(here: Here) -> i.Input:
             base = here.main if me.level == Level.EPIC else None
             return i.CiResult(**there, ok=True, sha=here.commit, base=base)
         case Level.EPIC, State.RELEASE:
-            return i.MergeResult(**there, ok=True, sha=here.commit, base=here.base, main=f"main after {here.turn}")
+            main = f"main after {here.turn}"
+            return i.MergeResult(**there, role=role, ok=True, sha=here.commit, base=here.base, main=main)
         case Level.TASK, State.RELEASE:
             return i.MergeResult(**there, role=SWARM, ok=True, sha=here.commit, merged=f"m-{here.commit}")
         case _, State.BLOCKED:
@@ -385,7 +394,7 @@ class _Team:
             visit = con.execute(query, (ticket, me.state)).fetchone()[0]
             planned = translate.tickets(con, epic.shape, me.epic).tasks
             states = {row[0]: State(row[1]) for row in con.execute("SELECT id, state FROM ticket")}
-            commit, base = self._commit(con.execute, facts)
+            commit, base = self._commit(con, facts)
         here = Here(
             name=names[ticket],
             epic=epic,
@@ -402,18 +411,17 @@ class _Team:
         )
         return replace(here, turn=self._turn(here, "script"))
 
-    def _commit(self, execute: Callable[..., Any], facts: Facts) -> tuple[str, str]:
+    def _commit(self, con: sqlite3.Connection, facts: Facts) -> tuple[str, str]:
         me = facts.ticket
         if me.state == State.RELEASE:
-            row = execute("SELECT sha, base FROM mergeable WHERE ticket = ?", (me.id,)).fetchone()
+            row = con.execute("SELECT sha, base FROM mergeable WHERE ticket = ?", (me.id,)).fetchone()
             return row[0], row[1] or ""
-        if me.level == Level.EPIC:  # its branch only changes when a task is merged into it
-            done = sum(task.state == State.DONE for task in facts.tasks)
-            return f"epic {me.id} with {done} tasks", ""
+        if me.level == Level.EPIC:
+            return epic_commit(con, me.id) or f"the start of epic {me.id}", ""
         kind = "commit" if me.state == State.IN_PROGRESS else "check"
         query = """SELECT sha FROM result WHERE ticket = ? AND kind = ? AND ok IS NOT 0 AND late = 0
           ORDER BY id DESC LIMIT 1"""
-        row = execute(query, (me.id, kind)).fetchone()
+        row = con.execute(query, (me.id, kind)).fetchone()
         return (row[0] if row else ""), ""
 
 

@@ -216,14 +216,14 @@ def built(running: Running) -> int:
 def test_epic_built_applies(running: Running):
     epic = built(running)
     running.hand(MainMoved, sha=MAIN)
-    running.hand(MainBroughtIn, epic, ok=True, base=MAIN)
+    running.hand(MainBroughtIn, epic, ok=True, base=MAIN, sha=SHA)
     assert running.applies(epic, "built")
 
 
 def test_epic_built_does_not_apply(running: Running):
     epic = built(running)
     assert not running.applies(epic, "built")
-    running.hand(MainBroughtIn, epic, ok=True, base=MAIN)
+    running.hand(MainBroughtIn, epic, ok=True, base=MAIN, sha=SHA)
     running.hand(MainMoved, sha="m2")
     assert not running.applies(epic, "built")
     running.hand(MainBroughtIn, epic, ok=False, base="m2", text="A conflict")

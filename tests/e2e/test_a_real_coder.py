@@ -17,35 +17,16 @@ from swarm_cafe.runner.docker import Docker
 from swarm_cafe.runner.network import name_servers
 from swarm_cafe.settings import Settings
 from swarm_cafe.store.db import Store
+from tests.e2e.conftest import MODEL, Hidden
 from tests.repo.conftest import Project
 from tests.support import rust
 
-VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN"
 TITLE = "A cart counts its items above a price"
 TASK = f"""{TITLE}
 
 Give `Cart` in `src/lib.rs` the method `above(&self, price: u32) -> usize`. It says how many items cost more than
 `price` cents. An item that costs exactly that isn't counted.
 """
-
-
-class Hidden(dict[str, str]):
-    """Pytest shows the arguments of a failed test."""
-
-    def __repr__(self) -> str:
-        return "a sign-in"
-
-
-@pytest.fixture
-def sign_in() -> Hidden:
-    yours = Home(Path.home() / ".swarmcafe", "e2e")
-    found = os.environ.get(VARIABLE) or yours.sign_in("claude")
-    if not found:
-        pytest.fail(
-            f"There is no sign-in for Claude: {VARIABLE} isn't set, and {yours.folder} has none. Set the variable, or "
-            "run `swarmcafe auth claude --namespace e2e`"
-        )
-    return Hidden({VARIABLE: found})
 
 
 @pytest.mark.e2e
@@ -57,7 +38,7 @@ def test_a_real_coder_builds_a_task(tmp_path: Path, sign_in: Hidden):
     home.create()
     settings = {
         "project": str(project.path),
-        "employees": [{"name": "coder", "role": "coder", "provider": "claude", "model": "sonnet medium"}],
+        "employees": [{"name": "coder", "role": "coder", "provider": "claude", "model": MODEL}],
         "gates": {"check": {"command": "just check"}},
         "tools": rust.TOOLS,
     }

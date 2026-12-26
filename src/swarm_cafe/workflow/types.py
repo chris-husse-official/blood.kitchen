@@ -96,6 +96,7 @@ class Finding:
     ticket: int
     text: str
     lost: bool  # it stands for work that was cancelled, and wasn't found by anyone
+    unsolved: bool = False  # it's a conflict in protected files that the product manager still has to solve
 
 
 @dataclass(frozen=True)
@@ -124,7 +125,8 @@ class Facts:
     ticket: Ticket
     tickets: Mapping[int, Ticket]  # the whole epic
     results: tuple[Result, ...] = ()  # of the current visit, oldest first
-    question: Result | None = None  # the one a blocked ticket waits for
+    question: Result | None = None  # the one a blocked ticket waits for; `asked` is who has it now
+    passed_on: bool = False  # somebody else was asked it first
     replies: tuple[Result, ...] = ()  # to that question
     requests: tuple[tuple[int, str], ...] = ()  # changes asked for on the merge request that are still open
     findings: tuple[Finding, ...] = ()  # of the whole epic

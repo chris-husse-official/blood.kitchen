@@ -5,46 +5,42 @@ It never asks a model. What one has to decide is saved as a question, and the an
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from datetime import datetime
 from typing import Any
 
 from statemachine.exceptions import TransitionNotAllowed
 
-from swarm_cafe.core import handin, runs, shown
-from swarm_cafe.core.inputs import Input, MainMoved, ProviderReady, Reorder
-from swarm_cafe.core.runs import ProviderWait, Run, Work
-from swarm_cafe.core.shown import Shown, Task
+from swarm_cafe.core import handin, messages, runs, shown, waiting
+from swarm_cafe.core.inputs import FolderSeen, Input, MainMoved, NotAllowed, ProviderReady, Reorder
+from swarm_cafe.core.messages import BUG, Message, Told
+from swarm_cafe.core.runs import NextTry, ProviderWait, Run, Work
+from swarm_cafe.core.shown import (
+    Conflict,
+    InTheWay,
+    MainToBring,
+    OpenEpic,
+    Place,
+    Release,
+    Sending,
+    Shown,
+    Task,
+)
 from swarm_cafe.core.steps import Step, insert, new_event, take
+from swarm_cafe.core.waiting import LlmQuestion, Waiting
 from swarm_cafe.store import facts as stored
 from swarm_cafe.store.db import Refused, Store
 from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.choose import Choice, choose
-from swarm_cafe.workflow.shared import has_to_act
-from swarm_cafe.workflow.types import FINAL, Facts, Level, Machine, State
+from swarm_cafe.workflow.epic import not_agreed
+from swarm_cafe.workflow.shared import unbuilt
+from swarm_cafe.workflow.types import FINAL, Facts, Level, Machine
 
 
-@dataclass(frozen=True)
-class LlmQuestion:
-    """All transitions of a ticket that a model has to decide at this moment."""
-
-    id: int
-    ticket: int
-    visit: int
-    about: int  # the newest thing it's about. Once there is a newer one, the answer comes too late
-    transitions: tuple[str, ...]
-    given: Mapping[str, Any]  # what the model gets to read
-    since: datetime
-
-
-@dataclass(frozen=True)
-class Waiting:
-    ticket: int
-    role: str | None  # who has to act; None: it waits for other tickets, or for a model
-    reason: str
-    since: datetime
-    not_before: datetime | None = None  # after a failed try: when the next one may start
+class _OnlyAsked(Exception):
+    """Takes back what was only tried."""
 
 
 class Core:
@@ -62,27 +58,77 @@ class Core:
         self._refused: set[int] = set()  # tickets whose step the database refused; only changed code can help
         self._quiet: set[int] = set()  # epics where nothing moves until something new comes in
         store.allow(move for machine in machines.values() for move in machine.moves())
+        self._began_after = self.last_event()  # what failed before that is tried again
 
     # ---- what comes in ----------------------------------------------------------------------------------------------
 
     def hand_in(self, given: Input) -> int:
         """Saves it and gives back its number. It moves nothing yet. `NotAllowed` says why something isn't taken."""
-        ticket = None if isinstance(given, MainMoved | Reorder | ProviderReady) else given.ticket
-        try:
-            with self._store.transaction() as con:
-                known = con.execute("SELECT id FROM event WHERE input = ?", (given.id,)).fetchone()
-                if known is not None:
-                    return known[0]
-                event = new_event(con, self._now(), given.id)
-                handin.save(con, event, given, self._machines)
-        except (Refused, sqlite3.IntegrityError) as error:
-            if ticket is not None:
-                with self._store.transaction() as con:
-                    if con.execute("SELECT 1 FROM ticket WHERE id = ?", (ticket,)).fetchone():
-                        self._record(con, ticket, error, type(given).__name__, asdict(given))
-            raise
+        with self._recorded(given), self._store.transaction() as con:
+            event = self._save(con, given)
         self._quiet.clear()
         return event
+
+    def take_news(self, connector: str, number: int, given: Input | None) -> None:
+        """Saves what a connector's news with this number led to, and that it was read, or neither.
+
+        `NotAllowed` says why it isn't taken. It was read all the same, so it never counts later.
+        """
+        refused: NotAllowed | None = None
+        with self._recorded(given), self._store.transaction() as con:
+            if given is not None:
+                con.execute("SAVEPOINT news")
+                try:
+                    self._save(con, given)
+                except NotAllowed as error:
+                    con.execute("ROLLBACK TO news")
+                    refused = error
+                con.execute("RELEASE news")
+            query = "INSERT INTO connector_position VALUES (?, ?) ON CONFLICT DO UPDATE SET number = excluded.number"
+            con.execute(query, (connector, number))
+        self._quiet.clear()
+        if refused is not None:
+            raise refused
+
+    def read_until(self, connector: str) -> int:
+        """The number of the last news of this connector that was dealt with. 0: there was none yet."""
+        with self._store.transaction() as con:
+            row = con.execute("SELECT number FROM connector_position WHERE connector = ?", (connector,)).fetchone()
+        return 0 if row is None else row[0]
+
+    def _save(self, con: sqlite3.Connection, given: Input) -> int:
+        """Gives back its number, the first one when it's known already."""
+        known = con.execute("SELECT id FROM event WHERE input = ?", (given.id,)).fetchone()
+        if known is not None:
+            return known[0]
+        event = new_event(con, self._now(), given.id)
+        handin.save(con, event, given, self._machines)
+        return event
+
+    @contextmanager
+    def _recorded(self, given: Input | None) -> Generator[None]:
+        """What the database refuses is a bug, and is saved with the ticket it was about."""
+        try:
+            yield
+        except (Refused, sqlite3.IntegrityError) as error:
+            if given is None or isinstance(given, MainMoved | Reorder | ProviderReady | FolderSeen):
+                raise
+            if given.ticket is not None:
+                with self._store.transaction() as con:
+                    if con.execute("SELECT 1 FROM ticket WHERE id = ?", (given.ticket,)).fetchone():
+                        self._record(con, given.ticket, error, type(given).__name__, asdict(given))
+            raise
+
+    def refusals(self, given: Input) -> tuple[str, ...]:
+        """Everything that `hand_in` wouldn't take this for. Nothing is saved."""
+        try:
+            with self._store.transaction() as con:
+                handin.save(con, new_event(con, self._now(), given.id), given, self._machines)
+                raise _OnlyAsked
+        except NotAllowed as error:
+            return error.problems
+        except _OnlyAsked, Refused, sqlite3.IntegrityError:  # what the database refuses is said by `hand_in`
+            return ()
 
     def created(self, event: int) -> list[int]:
         """The tickets that were created with what was handed in, in the order it named them."""
@@ -186,26 +232,7 @@ class Core:
         A question whose ticket has moved on, or that something newer was said about, isn't there any more.
         """
         with self._store.transaction() as con:
-            return self._open_questions(con)
-
-    def _open_questions(self, con: sqlite3.Connection) -> list[LlmQuestion]:
-        rows = con.execute(
-            """SELECT q.*, v.at FROM llm_question q JOIN event v ON v.id = q.id
-              JOIN ticket t ON t.id = q.ticket AND t.visit = q.visit JOIN ticket e ON e.id = t.epic
-              WHERE t.state NOT IN ('done', 'cancelled') AND NOT EXISTS (SELECT 1 FROM llm_answer WHERE question = q.id)
-              ORDER BY e.priority, e.id, t.id, q.id"""
-        ).fetchall()
-        found: list[LlmQuestion] = []
-        for row in rows:
-            if row["ticket"] in self._refused:
-                continue
-            facts = stored.load(con, row["ticket"])
-            transitions = tuple(json.loads(row["transitions"]))
-            still_open = choose(self._machines[facts.ticket.level], facts).open
-            if (row["about"], transitions) == (facts.about, still_open):
-                there = (row["id"], row["ticket"], row["visit"], row["about"], transitions, json.loads(row["given"]))
-                found.append(LlmQuestion(*there, datetime.fromisoformat(row["at"])))
-        return found
+            return waiting.questions(con, self._machines, self._refused)
 
     def _save_question(self, con: sqlite3.Connection, facts: Facts, choice: Choice) -> None:
         """Saves what a model has to decide, unless the same question is open already."""
@@ -235,7 +262,7 @@ class Core:
         name = choice.taken.name if choice.taken is not None else "clash"
         with self._store.transaction() as con:
             event = self._record(con, ticket, error, name, asdict(facts))
-            reason = f"swarm.cafe has a bug: {name} would break {_broken(error)}"
+            reason = f"{BUG}: {name} would break {_broken(error)}"
             con.execute("UPDATE ticket SET waits_for = ?, waits_since = ? WHERE id = ?", (reason, event, ticket))
         self._refused.add(ticket)
 
@@ -249,32 +276,41 @@ class Core:
 
     def waiting(self) -> list[Waiting]:
         """What each open ticket waits for that nobody is working on, in the order of the epics."""
-        found: list[Waiting] = []
         with self._store.transaction() as con:
-            asked = {question.ticket: question for question in self._open_questions(con)}
-            rows = con.execute(
-                """SELECT t.id, t.waits_for, v.at, p.until FROM ticket t LEFT JOIN pause p ON p.ticket = t.id
-                  JOIN ticket e ON e.id = t.epic JOIN event v ON v.id = t.waits_since
-                  WHERE t.state NOT IN ('done', 'cancelled')
-                    AND NOT EXISTS (SELECT 1 FROM work WHERE ticket = t.id AND ended IS NULL)
-                  ORDER BY e.priority, e.id, t.id"""
-            ).fetchall()
-            for ticket, reason, at, until in rows:
-                not_before = None if until is None else datetime.fromisoformat(until)
-                if ticket in asked:
-                    names = " and ".join(asked[ticket].transitions)
-                    found.append(Waiting(ticket, None, f"a model to decide {names}", asked[ticket].since, not_before))
-                    continue
-                facts = stored.load(con, ticket)
-                role = None if ticket in self._refused else has_to_act(facts)
-                if ticket not in self._refused:
-                    choice = choose(self._machines[facts.ticket.level], facts)
-                    if facts.ticket.state != State.BLOCKED:
-                        reason = choice.waits_for or reason
-                    elif ticket in facts.answered:
-                        reason = choice.asked["answered"].reason
-                found.append(Waiting(ticket, role, reason, datetime.fromisoformat(at), not_before))
-        return found
+            return waiting.waiting(con, self._machines, self._refused)
+
+    # ---- messages ---------------------------------------------------------------------------------------------------
+
+    def new_messages(self) -> list[Message]:
+        """Yours that the product manager hasn't gone through yet, the first one first."""
+        with self._store.transaction() as con:
+            return messages.new(con)
+
+    def conversation(self, ticket: int | None, last: int = 50) -> list[Message]:
+        """What you and the product manager said about a ticket and those below it. None: about no ticket."""
+        with self._store.transaction() as con:
+            return messages.conversation(con, ticket, last)
+
+    def begun(self, new: Sequence[int]) -> list[str]:
+        """What was done about these messages in runs that broke off."""
+        with self._store.transaction() as con:
+            return messages.begun(con, new)
+
+    def told(self, option: str = "") -> list[Told]:
+        """What you have to know now. `option`: what a command needs to be about this namespace."""
+        with self._store.transaction() as con:
+            return messages.told(con, self._machines, self._refused, self._clock(), option)
+
+    def next_try(self, *, question: int | None = None, message: int | None = None) -> NextTry:
+        """Of a model that has to decide, or of the product manager with your messages, after runs that failed."""
+        with self._store.transaction() as con:
+            there = runs.failed(con, question=question, message=message, since=self._began_after)
+            return runs.next_try(there)
+
+    def last_event(self) -> int:
+        """While it's the same, nothing has changed."""
+        with self._store.transaction() as con:
+            return con.execute("SELECT coalesce(max(id), 0) FROM event").fetchone()[0]
 
     # ---- work and runs ----------------------------------------------------------------------------------------------
 
@@ -308,6 +344,11 @@ class Core:
         with self._store.transaction() as con:
             return shown.task(con, ticket)
 
+    def open_epics(self) -> list[OpenEpic]:
+        """In their order, with what the scheduler has to know about them."""
+        with self._store.transaction() as con:
+            return shown.open_epics(con)
+
     def is_final(self, ticket: int) -> bool:
         with self._store.transaction() as con:
             return shown.is_final(con, ticket)
@@ -317,10 +358,108 @@ class Core:
         with self._store.transaction() as con:
             return shown.shown(con, ticket)
 
-    def wrong_tests(self, ticket: int, tests: Mapping[int, tuple[str, ...]]) -> str | None:
+    def place(self, ticket: int) -> Place | None:
+        """Where a ticket is. None: there is no such ticket."""
+        with self._store.transaction() as con:
+            return shown.place(con, ticket)
+
+    def not_agreed(self, epic: int) -> str | None:
+        """What you haven't said yes to in this epic. It doesn't start before that."""
+        with self._store.transaction() as con:
+            return not_agreed(stored.load(con, epic))
+
+    def conflict(self, epic: int) -> Conflict | None:
+        """The one with main that the product manager has to solve now."""
+        with self._store.transaction() as con:
+            return shown.conflict(con, epic)
+
+    def main_to_bring(self, task: int) -> MainToBring | None:
+        """The version of main that comes in with this task. None: it's not for a conflict with main."""
+        with self._store.transaction() as con:
+            return shown.main_to_bring(con, task)
+
+    def main(self) -> str | None:
+        """The latest version of main that was handed in. None: there was none yet."""
+        with self._store.transaction() as con:
+            return shown.main(con)
+
+    def main_can_come_in(self, epic: int, conflict: Conflict) -> bool:
+        """Whether this conflict is all that is left, once its protected files are solved."""
+        with self._store.transaction() as con:
+            facts = stored.load(con, epic)
+        others = tuple(finding for finding in facts.findings if finding.id != conflict.finding)
+        return set(conflict.files) == set(conflict.protected) and unbuilt(replace(facts, findings=others)) is None
+
+    def epic_commit(self, epic: int) -> str | None:
+        """The commit that an epic is now. None: nothing is on its branch yet."""
+        with self._store.transaction() as con:
+            return shown.epic_commit(con, epic)
+
+    def release(self, epic: int) -> Release | None:
+        """What may be merged of an epic in Release. None: it isn't there."""
+        with self._store.transaction() as con:
+            return shown.release(con, epic)
+
+    def visit(self, ticket: int) -> int:
+        """Since when it's in its state. The number is another one each time that it comes there."""
+        with self._store.transaction() as con:
+            return con.execute("SELECT visit FROM ticket WHERE id = ?", (ticket,)).fetchone()[0]
+
+    def listed_fixes(self, epic: int) -> list[str]:
+        """What CI fixed itself in this epic, as far as a result says so."""
+        with self._store.transaction() as con:
+            return shown.listed_fixes(con, epic)
+
+    def failed_suite(self, epic: int, tree: str) -> str | None:
+        """The file of the whole suite's last run in this visit, if it failed on exactly this content."""
+        with self._store.transaction() as con:
+            return shown.failed_suite(con, epic, tree)
+
+    def in_the_way(self) -> InTheWay:
+        """What is in the way in the project's folder. Meanwhile no epic starts or is merged."""
+        with self._store.transaction() as con:
+            return shown.in_the_way(con)
+
+    def wrong_tests(self, ticket: int, tests: Mapping[int, tuple[str, ...]]) -> list[str]:
         """Why a commit that names these tests, by their rules, would be refused."""
         with self._store.transaction() as con:
             return handin.wrong_tests(con, stored.load(con, ticket), tests)
+
+    # ---- what is sent to other services -----------------------------------------------------------------------------
+
+    def send(self, id: str, kind: str, ticket: int, *, again: bool = False, **values: Any) -> Mapping[str, Any]:
+        """Saves what is about to be sent, and gives it back. `sent` follows once it has arrived.
+
+        What was saved with this ID before counts, so that it's the same after a crash. With `again` the new values do.
+        """
+        with self._store.transaction() as con:
+            row = con.execute("SELECT payload FROM outbox WHERE id = ?", (id,)).fetchone()
+            payload = {"ticket": ticket, **values}
+            if row is None:
+                event = new_event(con, self._now())
+                insert(con, "outbox", id=id, event=event, kind=kind, payload=json.dumps(payload))
+            elif not again:
+                return json.loads(row["payload"])
+            else:
+                con.execute("UPDATE outbox SET payload = ?, sent_at = NULL WHERE id = ?", (json.dumps(payload), id))
+            return payload
+
+    def saved(self, id: str) -> Mapping[str, Any] | None:
+        """What was saved with this ID, whether it has arrived or not."""
+        with self._store.transaction() as con:
+            row = con.execute("SELECT payload FROM outbox WHERE id = ?", (id,)).fetchone()
+        return None if row is None else json.loads(row["payload"])
+
+    def sent(self, id: str) -> None:
+        """It has arrived, even if it was given up meanwhile."""
+        with self._store.transaction() as con:
+            query = "UPDATE outbox SET sent_at = ?, given_up = NULL WHERE id = ? AND sent_at IS NULL"
+            con.execute(query, (self._now(), id))
+
+    def sending(self, kind: str) -> list[Sending]:
+        """What was saved, wasn't given up, and hasn't arrived as far as anybody knows."""
+        with self._store.transaction() as con:
+            return shown.sending(con, kind)
 
     def _now(self) -> str:
         return self._clock().isoformat()

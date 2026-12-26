@@ -27,7 +27,8 @@
   when a story no longer looks like its picture.
 - **A branch that changes pictures is reviewed by the owner**, with `/review-screens` after its last task and before
   `/audit`. `just verify` fails while a changed screen isn't approved. Only the owner approves.
-- `just e2e-tests`: a real coder builds a small task. It asks a model and costs money, so only when the owner asks for it.
+- `just e2e-tests`: every role and every decision of a model on real models, and a small epic from a wish to `main`. It
+  costs money, so only when the owner asks for it.
 - `just try-task <repository> <task-file>`: the same with a task and a repository of your own, which stays as it is.
 - What the product promises is in `docs/design`, how it's built in `docs/architecture`, and the workflow and the build
   order in `docs/implementation`.

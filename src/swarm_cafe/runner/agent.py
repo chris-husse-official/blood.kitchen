@@ -1,42 +1,53 @@
-"""One run of a coder: from the worktree being prepared until its container is gone and its work is saved."""
+"""One run of an agent: from its workplace being prepared until its container is gone and what it did is saved.
+
+What a role does in it is a `Part`: roles/ has one for each kind of work.
+"""
 
 import shutil
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 from swarm_cafe.core.core import Core
-from swarm_cafe.core.inputs import Ask, Checked, CheckResult, Commit, FailedTry, Interrupted, RunEnded
+from swarm_cafe.core.inputs import (
+    Ask,
+    CheckedAgainstMain,
+    CheckResult,
+    CiResult,
+    Commit,
+    FailedTry,
+    Input,
+    Interrupted,
+    NotAllowed,
+    Review,
+    RunEnded,
+)
+from swarm_cafe.core.messages import Message, handed_in_by
 from swarm_cafe.core.runs import Work
-from swarm_cafe.core.shown import Shown, Task
+from swarm_cafe.core.shown import Shown
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout
-from swarm_cafe.runner import request
+from swarm_cafe.runner.commands import Misused, Refused, listed, refusal, reminder
 from swarm_cafe.runner.containers import ContainersFailed, Job, Mount, Running, workplace
-from swarm_cafe.runner.desk import Shop, output
-from swarm_cafe.runner.gates import BROKE, STOPPED, GateRun
+from swarm_cafe.runner.desk import Shop
+from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, GateRun
 from swarm_cafe.runner.image import INSIDE, PYTHON, SOCKET
-from swarm_cafe.runner.record import Record
+from swarm_cafe.runner.record import Record, cost_of
 from swarm_cafe.runner.tool import Reply, Request, Tool
 from swarm_cafe.settings import Employee
-from swarm_cafe.workflow.types import CODER, DEV_LEAD, OWNER, PRODUCT_MANAGER, QA_LEAD
 
 LOOK = 0.1  # seconds between two looks at whether it has to stop
 LAST_WORDS = 30.0  # seconds that an agent has to end its turn after it handed in; what it cost comes at the very end
 
-ASKED = (DEV_LEAD, QA_LEAD, PRODUCT_MANAGER, OWNER)
-COMMANDS = "ticket, check, hand-in and ask"
-OF_OTHERS = frozenset(
-    ("epic", "story", "order", "protect", "plan", "task", "review", "verify", "merge", "measurements", "unstick")
-    + ("propose", "approve", "cancel")
-)
-LATER = frozenset({"message", "search", "thread", "react"})
 OVER = Reply(False, "This run is over. Stop now.", ends=True)
+KEPT = Commit | Review | Ask | CheckedAgainstMain | CheckResult | CiResult  # also when it comes too late
 
+type Command = Callable[[list[str]], Reply]  # with the words after it
 type Reason = Literal["stopped", "crashed", "usage_limit", "sign_in", "moved_on"]
 
 
@@ -48,34 +59,48 @@ class Ending:
     until: datetime | None = None  # when the usage limit is over
 
 
-MOVED_ON = Ending("interrupted", "the task has moved on", "moved_on")
+MOVED_ON = Ending("interrupted", "the ticket has moved on", "moved_on")
+ANSWERED = Ending("handed_in", "the product manager went through your messages")
 
 
-class CoderRun:
-    def __init__(
-        self,
-        shop: Shop,
-        task: Task,
-        shown: Shown,
-        work: Work,
-        run: int,
-        employee: Employee,
-        provider: Provider,
-        secret: str,
-        file: Path,
-        before: str | None,
-    ):
-        """`before`: how the last run for this task ended, if nothing was handed in."""
+class Part(Protocol):
+    """What a role adds to a run, for one kind of work."""
+
+    @property
+    def limit(self) -> timedelta: ...
+
+    @property
+    def commands(self) -> Mapping[str, Command]: ...
+
+    @property
+    def caches(self) -> Path:
+        """Where the package folders are that it gets."""
+        ...
+
+    def workplace(self) -> Checkout: ...
+
+    def request(self) -> str: ...
+
+    def over(self, ending: Ending) -> None:
+        """What is saved or thrown away in its workplace."""
+        ...
+
+
+class Session:
+    """An agent in its container, whatever it's for. What that is, `AgentRun` and `MessagesRun` say."""
+
+    name: str  # what it's for, as you read it
+    key: str  # begins the ID of all that it hands in, and names its folder
+
+    _part: Part
+
+    def __init__(self, shop: Shop, number: int, employee: Employee, provider: Provider, secret: str, file: Path):
+        self.employee = employee
+        self.record = Record(file, secret)
         self._shop = shop
-        self._task = task
-        self._shown = shown
-        self._work = work
-        self._run = run
-        self._employee = employee
+        self._number = number
         self._provider = provider
         self._secret = secret
-        self._before = before
-        self._record = Record(file, secret)
         self._started = shop.clock()
         self._waited = 0.0  # seconds, for a slot
         self._waiting: datetime | None = None
@@ -88,16 +113,27 @@ class CoderRun:
         self._busy = threading.Lock()  # an agent can start several commands at once, but there is only one worktree
         self._checkout: Checkout | None = None
         self._request = ""
-        self._reminded = False
+        self._files: Mapping[str, str] = {}  # what the words of the current command name
+        self._names = 0
         self._worked = False
         self._trouble: Trouble | None = None
         self._cost: float | None = None
 
-    # ---- for the loop -----------------------------------------------------------------------------------------------
+    # ---- what only one kind of them knows ---------------------------------------------------------------------------
 
-    @property
-    def employee(self) -> str:
-        return self._employee.name
+    def _is_mine(self, core: Core) -> bool:
+        """Whether what it does still counts."""
+        raise NotImplementedError
+
+    def _ended(self, ending: Ending) -> RunEnded:
+        """What the core gets at the end."""
+        raise NotImplementedError
+
+    def _stopped_by_itself(self) -> Reply:
+        """Its turn has ended, and it hasn't said that it's finished."""
+        raise NotImplementedError
+
+    # ---- for the loop -----------------------------------------------------------------------------------------------
 
     @property
     def decided(self) -> bool:
@@ -122,14 +158,14 @@ class CoderRun:
     # ---- its course -------------------------------------------------------------------------------------------------
 
     def _work_on_it(self) -> None:
-        shop, task = self._shop, self._task
-        self._checkout = checkout = shop.worktrees.prepare(task.epic, task.id)
-        self._request = request.coder(self._employee.name, self._shown, checkout.conflicts, self._before)
-        mounts, variables = workplace(checkout, shop.home, shop.settings.tools)
-        socket = shop.home.sockets / str(self._work.id) / Path(SOCKET).name
-        model = self._employee.model
+        shop = self._shop
+        self._checkout = checkout = self._part.workplace()
+        self._request = self._part.request()
+        mounts, variables = workplace(checkout, shop.home, shop.settings.tools, self._part.caches)
+        socket = shop.home.sockets / self.key / Path(SOCKET).name
+        model = self.employee.model
         job = Job(
-            name=f"run-{self._run}",
+            name=f"run-{self._number}",
             command=(PYTHON, f"{INSIDE}/agent.py", model.effort or "", *self._provider.agent(model)),
             folder=checkout.path,
             mounts=(*mounts, Mount(socket.parent, target=Path(SOCKET).parent)),
@@ -162,28 +198,25 @@ class CoderRun:
             elif self._wish is not None:
                 self._decide(self._wish)
             elif self._time_is_up():
-                minutes = round(self._shop.settings.limits.coder.total_seconds() / 60)
+                minutes = round(self._part.limit.total_seconds() / 60)
                 self._decide(Ending("failed", f"the time was up after {minutes} minutes"))
         self._decide(Ending("failed", f"its container broke, with exit code {code}"))
 
     def _finish(self) -> None:
         shop, ending = self._shop, self._ending
         assert ending is not None
-        if ending.how != "handed_in":
-            try:
-                shop.worktrees.save_unfinished(
-                    self._task.epic, self._task.id, self._work.id, self._work.employee, ending.why
-                )
-            except (GitFailed, OSError) as error:
-                shop.say(f"task {self._task.id}: the unfinished work couldn't be saved. {error}")
         try:
-            self._record.say("ended", shop.clock(), how=ending.how, why=ending.why)
-            self._record.close()
+            self._part.over(ending)
+        except (GitFailed, OSError) as error:
+            shop.say(f"{self.name}: what it left in its worktree couldn't be put away. {error}")
+        try:
+            self.record.say("ended", shop.clock(), how=ending.how, why=ending.why)
+            self.record.close()
         except OSError as error:
-            shop.say(f"task {self._task.id}: the end of its run couldn't be written. {error}")
-        given = ended(self._task.id, self._run, self._work, ending, self._cost)
+            shop.say(f"{self.name}: the end of its run couldn't be written. {error}")
+        given = self._ended(ending)
         shop.desk.ask(lambda core: core.hand_in(given))
-        shop.say(f"task {self._task.id}: {_said(ending)}")
+        shop.say(f"{self.name}: {_said(ending)}")
 
     def _decide(self, ending: Ending) -> None:
         """The first one counts."""
@@ -194,7 +227,7 @@ class CoderRun:
                     self._over.set()
 
     def _end_with(self, ending: Ending) -> None:
-        why = self._record.clean(ending.why)
+        why = self.record.clean(ending.why)
         self._decided_at = self._shop.clock()  # before the ending, as `_watch` reads them without the lock
         self._ending = Ending(ending.how, why, ending.reason, ending.until)
 
@@ -202,14 +235,14 @@ class CoderRun:
         """Waiting for a slot doesn't count."""
         now, waiting = self._shop.clock(), self._waiting
         waited = self._waited + (0.0 if waiting is None else (now - waiting).total_seconds())
-        return (now - self._started).total_seconds() - waited > self._shop.settings.limits.coder.total_seconds()
+        return (now - self._started).total_seconds() - waited > self._part.limit.total_seconds()
 
     # ---- what comes from its container ------------------------------------------------------------------------------
 
     def _heard(self, line: str) -> None:
-        message = self._record.heard(line)
+        message = self.record.heard(line)
         self._trouble = self._provider.trouble(message) or self._trouble
-        self._cost = _cost(message) or self._cost
+        self._cost = cost_of(message) or self._cost
         if message.get("method") == "session/update" and not self._worked:
             self._worked = True
             self._shop.reached("agent works")
@@ -225,9 +258,15 @@ class CoderRun:
                 case "turn-ended":
                     return self._turn_ended(given.arguments.get("code"))
                 case verb:
-                    words = given.arguments.get("words")
+                    words, files = given.arguments.get("words"), given.arguments.get("files")
                     there = cast(list[object], words) if isinstance(words, list) else []
-                    return self._command(verb, [self._record.clean(str(word)) for word in there])
+                    texts = cast(dict[str, object], files) if isinstance(files, dict) else {}
+                    clean = self.record.clean
+                    return self._command(
+                        verb,
+                        [clean(str(word)) for word in there],
+                        {clean(name): clean(str(text)) for name, text in texts.items()},
+                    )
         except Exception as error:
             self._decide(Ending("failed", f"{type(error).__name__}: {error}"))
             return Reply(False, f"The swarm couldn't do that, so this run is over: {error}", ends=True)
@@ -240,189 +279,160 @@ class CoderRun:
             if code != 0:
                 self._decide(_failed(self._trouble, code))
                 return OVER
-            if self._reminded:
-                self._decide(Ending("failed", "it stopped without handing in or asking, also after a reminder"))
-                return OVER
-            self._reminded = True
-        self._trouble = None
-        self._record.say("reminded", self._shop.clock())
-        return Reply(True, request.REMINDER)
+            return self._stopped_by_itself()
 
     # ---- its commands -----------------------------------------------------------------------------------------------
 
-    def _command(self, verb: str, words: list[str]) -> Reply:
-        if verb in OF_OTHERS:
-            return Reply(False, f"Your role can't do that: {verb}. A coder has the commands {COMMANDS}.")
-        if verb in LATER:
-            return Reply(False, f"This comes later: {verb}. For now there are the commands {COMMANDS}.")
-        there = {"ticket": self._ticket, "check": self._check, "hand-in": self._hand_in, "ask": self._ask}
+    def _command(self, verb: str, words: list[str], files: Mapping[str, str]) -> Reply:
+        there = self._part.commands
         if verb == "help":
-            return Reply(True, f"The commands are {COMMANDS}. Your instructions have an example of each.")
-        if verb not in there:
-            return Reply(False, f"There is no command {verb!r}, only {COMMANDS}.")
+            return Reply(True, f"The commands are {listed(there)}. Your instructions have an example of each.")
+        refused = refusal(self.employee.role, verb, there)
+        if refused is not None:
+            return Reply(False, refused)
         with self._busy:
             if self._ending is not None:
                 return OVER
-            self._slots = []
+            self._slots, self._files = [], files
             try:
                 reply = there[verb](words)
+            except (Refused, Misused) as error:
+                reply = Reply(False, str(error))
             except GitFailed as error:
                 reply = Reply(False, f"The files can't be read as they are. {error}")
             return replace(reply, text="\n".join([*self._slots, "", reply.text])) if self._slots else reply
 
-    def _ticket(self, words: list[str]) -> Reply:
-        if len(words) > 1 or words and not words[0].isdecimal():
-            return Reply(False, "Use `swarm ticket`, or `swarm ticket <number>` for another one of your epic.")
-        number = int(words[0]) if words else self._task.id
-        there = self._shop.desk.ask(lambda core: core.shown(number))
-        if there is None or there.epic != self._task.epic:
-            return Reply(False, f"There is no ticket {number} in your epic.")
-        return Reply(True, request.ticket(there))
+    # ---- for its part -----------------------------------------------------------------------------------------------
 
-    def _check(self, words: list[str]) -> Reply:
-        if words:
-            return Reply(False, "`swarm check` takes nothing else. It always runs on all files as they are.")
-        tree = self._shop.worktrees.tree(self._task.epic)
-        result, now = self._run_check(tree)
-        if result is None:
-            return Reply(True, "Check has passed on exactly these files before.")
-        if result.why in (STOPPED, BROKE):
-            return _no_result(result)
-        if not result.ok:
-            return Reply(False, f"Check failed.\n\n{output(result)}{self._also_changed(tree, now)}")
-        if now != tree:
-            return self._files_changed("Check passed, but that doesn't count", tree, now, "run it again")
-        return Reply(True, f"Check passed.\n\n{output(result)}".rstrip())
+    @property
+    def is_over(self) -> bool:
+        """Nothing in it may go on, also nothing that it started on the machine."""
+        return self._over.is_set()
 
-    def _hand_in(self, words: list[str]) -> Reply:
-        shop, task = self._shop, self._task
-        try:
-            message, tests = _what_is_handed_in(words)
-        except ValueError as error:
-            return Reply(False, f"{error}\n{_HAND_IN}")
-        tree = shop.worktrees.tree(task.epic)  # from here on, it's about this one and not about the files
-        wrong = shop.worktrees.refusals(task.epic, task.id, tree, shop.settings.protected)
-        missing = shop.desk.ask(lambda core: core.wrong_tests(task.id, tests))
-        if missing is not None:
-            wrong.append(f"{missing}. Name it with --test <rule>=<test>")
-        if wrong:
-            return Reply(False, "Nothing is handed in yet:\n" + "\n".join(f"- {one}" for one in wrong))
-        result, now = self._run_check(tree)
-        if result is not None and result.why in (STOPPED, BROKE):
-            return _no_result(result)
-        if result is not None and not result.ok:
-            return self._refused(tree, now, result)
-        if now != tree:
-            return self._files_changed("Nothing is handed in yet", tree, now, "hand in again")
-        shop.reached("tree checked")
-        # A commit alone doesn't say this. After a crash, it's read from here
-        said: dict[str, Any] = {
-            "message": message,
-            "tests": {str(rule): list(names) for rule, names in tests.items()},
-            "tree": tree,
-            "output": None if result is None else output(result),
-            "seconds": None if result is None else result.seconds,
-        }
+    @contextmanager
+    def undecided(self) -> Generator[bool]:
+        """Whether it still goes on. Nothing else can end it meanwhile."""
         with self._deciding:
-            if self._ending is not None:
-                return OVER
-            self._record.say("hand-in", shop.clock(), **said)
-            sha = shop.worktrees.commit(task.epic, task.id, self._work.id, self._work.employee, message, tree)
-            shop.reached("committed")
-            given = handed_in(self._work, sha, shop.worktrees.branch(task.id), said)
-            return shop.desk.ask(lambda core: self._save(core, given, Ending("handed_in", "it handed in its work")))
+            yield self._ending is None
 
-    def _files_changed(self, said: str, before: str, now: str, todo: str) -> Reply:
-        return Reply(False, f"{said}. These files changed while check ran, so {todo}:\n{self._changed(before, now)}")
+    def file(self, name: str) -> str:
+        """What is in a file that the current command names. It can be anywhere in the container."""
+        if name not in self._files:
+            raise Refused(f"there is no file {name}, or it's larger than 1 MB")
+        return self._files[name]
 
-    def _also_changed(self, before: str, now: str) -> str:
-        """What comes after the output of a check that failed."""
-        if now == before:
-            return ""
-        return f"\n\nThese files changed while check ran:\n{self._changed(before, now)}"
+    def id(self, what: str) -> str:
+        """For something that can be handed in several times in a run."""
+        self._names += 1
+        return f"{self.key}-{what}-{self._names}"
 
-    def _changed(self, before: str, now: str) -> str:
-        return "\n".join(f"- {file}" for file in self._shop.worktrees.changed(before, now))
+    def hand_in(self, given: Input, ending: Ending, said: str) -> Reply:
+        """The last thing it does. What comes too late is kept with the ticket, if it says something about it."""
 
-    def _refused(self, tree: str, now: str, result: GateRun) -> Reply:
-        """A hand-in that check refused. Too many of them and the task is stuck."""
-        shown = output(result)
-        given = CheckResult(
-            id=f"work-{self._work.id}-refused-{result.file.stem}",
-            ticket=self._task.id,
-            role=CODER,
-            employee=self._work.employee,
-            work=self._work.id,
-            ok=False,
-            tree=tree,
-            output=shown,
-            seconds=result.seconds,
-        )
-
-        def save(core: Core) -> bool:
-            core.hand_in(given)
-            core.run_until_quiet()
-            if not self._is_mine(core):
-                self._end_with(MOVED_ON)
+        def save(core: Core) -> Reply:
+            """In the loop's thread, so that the loop never sees the one without the other."""
+            mine = self._is_mine(core)
+            if mine or isinstance(given, KEPT):
+                core.hand_in(given)
+            self._end_with(ending if mine else MOVED_ON)
+            if not mine:
                 self._over.set()
-            return self._ending is None
-
-        with self._deciding:
-            if self._ending is not None:
                 return OVER
-            goes_on = self._shop.desk.ask(save)
-        said = f"Nothing is handed in, because check failed.\n\n{shown}{self._also_changed(tree, now)}"
-        if goes_on:
-            return Reply(False, said)
-        return Reply(
-            False, f"{said}\n\nIt failed too often, so somebody else decides how it goes on. {OVER.text}", ends=True
-        )
+            return Reply(True, f"{said}. You're finished, so stop now.", ends=True)
 
-    def _ask(self, words: list[str]) -> Reply:
-        role = words[0].replace("-", "_") if words else ""
-        text = " ".join(words[1:]).strip()
-        if role not in ASKED or not text:
-            return Reply(False, f'Use `swarm ask <role> "<question>"`. You can ask the {", ".join(ASKED)}.')
-        task, work = self._task, self._work
-        given = Ask(
-            id=f"work-{work.id}-ask",
-            ticket=task.id,
-            role=CODER,
-            employee=work.employee,
-            work=work.id,
-            asked=role,
-            text=text,
-        )
-        with self._deciding:
-            if self._ending is not None:
-                return OVER
-            ending = Ending("asked", f"it asked the {role}: {text}")
-            reply = self._shop.desk.ask(lambda core: self._save(core, given, ending))
-            self._shop.reached("asked")
-            return reply
+        with self.undecided() as goes_on:
+            return self._ask(given, save) if goes_on else OVER
 
-    def _save(self, core: Core, given: Commit | Ask, ending: Ending) -> Reply:
-        """In the loop's thread, so that the loop never sees the one without the other."""
-        mine = self._is_mine(core)
-        core.hand_in(given)
-        self._end_with(ending if mine else MOVED_ON)
-        if not mine:
-            self._over.set()
-            return OVER
-        said = "It's handed in" if isinstance(given, Commit) else "The question is asked"
-        return Reply(True, f"{said}. You're finished, so stop now.", ends=True)
+    def hand_on(self, given: Input, ending: Ending = MOVED_ON) -> tuple[int | None, bool]:
+        """Something that doesn't end it, unless the ticket moves on because of it: then it ends like that.
+
+        Gives back its number, if it was still handed in, and whether the run goes on.
+        """
+
+        def save(core: Core) -> tuple[int | None, bool]:
+            event: int | None = None
+            how = MOVED_ON
+            if self._is_mine(core) or isinstance(given, KEPT):
+                event, how = core.hand_in(given), ending
+                core.run_until_quiet()
+            if not self._is_mine(core):
+                self._end_with(how)
+                self._over.set()
+            return event, self._ending is None
+
+        with self.undecided() as goes_on:
+            return self._ask(given, save) if goes_on else (None, False)
+
+    def _ask[T](self, given: Input, save: Callable[[Core], T]) -> T:
+        try:
+            return self._shop.desk.ask(save)
+        except NotAllowed as error:
+            if isinstance(given, Commit):  # it's on the branch already, so this can't be put right in the session
+                raise
+            raise Refused(*error.problems) from None
+
+    def refusals(self, given: Input) -> tuple[str, ...]:
+        """What the core wouldn't take this for, to say it together with everything else. Nothing is handed in."""
+        return self._shop.desk.ask(lambda core: core.refusals(given) if self._is_mine(core) else ())
+
+
+class AgentRun(Session):
+    """For the work on a ticket."""
+
+    def __init__(
+        self,
+        shop: Shop,
+        ticket: Shown,
+        work: Work,
+        number: int,
+        employee: Employee,
+        provider: Provider,
+        secret: str,
+        file: Path,
+        before: str | None,
+        order: tuple[int, int, int],
+        part: Callable[[AgentRun], Part],
+    ):
+        """`before`: how the last run for this ticket ended, if nothing was handed in. `order`: of its gates."""
+        super().__init__(shop, number, employee, provider, secret, file)
+        self.name = f"{ticket.level} {ticket.id}"
+        self.key = f"work-{work.id}"
+        self.ticket = ticket
+        self.work = work
+        self.before = before
+        self._order = order
+        self._reminded = False
+        self._part = part(self)
 
     def _is_mine(self, core: Core) -> bool:
-        work = core.work(self._task.id)
-        return work is not None and work.id == self._work.id
+        work = core.work(self.ticket.id)
+        return work is not None and work.id == self.work.id
 
-    def _run_check(self, tree: str) -> tuple[GateRun | None, str]:
-        """With the tree of the files afterwards, unless check has no result: then it's the one given."""
+    def _ended(self, ending: Ending) -> RunEnded:
+        return ended(self._number, self.work, ending, self._cost)
+
+    def _stopped_by_itself(self) -> Reply:
+        if self._reminded:
+            self._decide(Ending("failed", "it stopped without handing in or asking, also after a reminder"))
+            return OVER
+        self._reminded = True
+        self._trouble = None
+        self.record.say("reminded", self._shop.clock())
+        return Reply(True, reminder(self._part.commands))
+
+    def check(self, tree: str) -> tuple[GateRun | None, str]:
+        return self.gate(CHECK, tree, lambda: self._shop.worktrees.tree(self.ticket.epic))
+
+    def gate(self, name: str, tree: str, files: Callable[[], str]) -> tuple[GateRun | None, str]:
+        """With the tree of the files afterwards, unless the gate has no result: then it's the one given.
+
+        `files`: gives the tree of the files as they are now.
+        """
         after = tree
 
         def now() -> str:
             nonlocal after
-            after = self._shop.worktrees.tree(self._task.epic)
+            after = files()
             return after
 
         def on_wait(begins: bool) -> None:
@@ -434,16 +444,25 @@ class CoderRun:
                 self._waiting = None
 
         def on_line(line: str) -> None:
-            if self._waiting is not None:  # who has the slot. What check prints is in its own file
-                self._record.say("waiting", self._shop.clock(), text=line)
+            if self._waiting is not None:  # who has the slot. What a gate prints is in its own file
+                self.record.say("waiting", self._shop.clock(), text=line)
                 self._slots.append(line)
 
         def checkout() -> Checkout:
             assert self._checkout is not None
             return self._checkout
 
-        result = self._shop.check(
-            self._task.id, tree, checkout, now, run=self._run, on_line=on_line, on_wait=on_wait, stop=self._over
+        result = self._shop.gate(
+            name,
+            self.ticket.id,
+            tree,
+            checkout,
+            now,
+            order=self._order,
+            run=self._number,
+            on_line=on_line,
+            on_wait=on_wait,
+            stop=self._over,
         )
         if result is None:
             now()
@@ -454,38 +473,55 @@ class CoderRun:
                 except GitFailed:
                     pass  # that it failed counts more than what changed
             ran = {"ok": result.ok, "why": result.why, "waited": result.waited, "seconds": result.seconds}
-            self._record.say("check", self._shop.clock(), tree=tree, after=after, file=str(result.file), **ran)
+            self.record.say(name, self._shop.clock(), tree=tree, after=after, file=str(result.file), **ran)
         return result, after
+
+
+class MessagesRun(Session):
+    """For what you told the product manager. It ends when the agent has nothing left to do or to say."""
+
+    def __init__(
+        self,
+        shop: Shop,
+        messages: tuple[Message, ...],
+        number: int,
+        employee: Employee,
+        provider: Provider,
+        secret: str,
+        file: Path,
+        part: Callable[[MessagesRun], Part],
+    ):
+        super().__init__(shop, number, employee, provider, secret, file)
+        self.name = "your messages"
+        self.key = handed_in_by(number).removesuffix("-")
+        self.messages = messages
+        self.number = number
+        self._part = part(self)
+
+    def _is_mine(self, core: Core) -> bool:
+        return True  # nothing that happens to a ticket ends it
+
+    def _ended(self, ending: Ending) -> RunEnded:
+        return ended_without_work(self.number, None, ending, self._cost)
+
+    def _stopped_by_itself(self) -> Reply:
+        self._decide(ANSWERED)
+        return OVER
 
 
 # ---- what the core gets, also after a crash -------------------------------------------------------------------------
 
 
-def handed_in(work: Work, sha: str, branch: str, said: Mapping[str, Any]) -> Commit:
-    """`said`: the line `hand-in` in the file of its run."""
-    return Commit(
-        id=f"work-{work.id}-commit",
-        ticket=work.ticket,
-        employee=work.employee,
-        work=work.id,
-        sha=sha,
-        branch=branch,
-        text=said["message"],
-        tests={int(rule): tuple(names) for rule, names in said["tests"].items()},
-        check=Checked(tree=said["tree"], output=said["output"], seconds=said["seconds"]),
-    )
-
-
-def ended(ticket: int, run: int, work: Work, ending: Ending, cost: float | None = None) -> RunEnded:
+def ended(run: int, work: Work, ending: Ending, cost: float | None = None) -> RunEnded:
     then: FailedTry | Interrupted | None = None
-    who: dict[str, Any] = {"id": "", "ticket": ticket, "role": CODER, "employee": work.employee}
+    who: dict[str, Any] = {"id": "", "ticket": work.ticket, "role": work.role, "employee": work.employee}
     if ending.how == "failed":
         then = FailedTry(**who, text=ending.why)
     elif ending.reason is not None:
         then = Interrupted(**who, reason=ending.reason, text=ending.why)
     return RunEnded(
         id=f"work-{work.id}-ended",
-        ticket=ticket,
+        ticket=work.ticket,
         run=run,
         how=ending.how,
         cost=cost,
@@ -494,68 +530,42 @@ def ended(ticket: int, run: int, work: Work, ending: Ending, cost: float | None 
     )
 
 
-# ---- small things ---------------------------------------------------------------------------------------------------
-
-_HAND_IN = 'Use `swarm hand-in --message "<what you changed>" --test <rule>=<test>`, with a --test for each rule.'
-
-
-def _what_is_handed_in(words: list[str]) -> tuple[str, dict[int, tuple[str, ...]]]:
-    message = ""
-    tests: dict[int, tuple[str, ...]] = {}
-    left = words
-    while left:
-        option, *left = left
-        if option.startswith(("--message=", "--test=")):
-            option, _, value = option.partition("=")
-            left = [value, *left]
-        if option not in ("--message", "--test"):
-            raise ValueError(f"{option!r} isn't known here.")
-        if not left:
-            raise ValueError(f"{option} has nothing after it.")
-        value, *left = left
-        if option == "--message":
-            message = value.strip()
-            continue
-        rule, _, test = value.partition("=")
-        if not rule.strip().isdecimal() or not test.strip():
-            raise ValueError(f"{value!r} isn't a rule's number and its test, such as 1=tests/test_cart.py::test_empty.")
-        tests[int(rule)] = (*tests.get(int(rule), ()), test.strip())
-    if not message:
-        raise ValueError("The message is missing.")
-    return message, tests
+def ended_without_work(run: int, ticket: int | None, ending: Ending, cost: float | None = None) -> RunEnded:
+    """Of a run about messages, or of a model that had to decide something about a ticket."""
+    return RunEnded(
+        id=f"run-{run}-ended",
+        ticket=ticket,
+        run=run,
+        how=ending.how,
+        cost=cost,
+        why=None if ending.how == "handed_in" else ending.why,
+        provider_waits=ending.reason if ending.reason in ("usage_limit", "sign_in") else None,
+        provider_until=ending.until,
+    )
 
 
-def _no_result(result: GateRun) -> Reply:
-    if result.why == STOPPED:
-        return OVER
-    return Reply(False, f"Check couldn't run to its end, so there is no result. Try again.\n\n{output(result)}")
-
-
-def _failed(trouble: Trouble | None, code: object) -> Ending:
-    if trouble is None:
-        return Ending("failed", f"the agent broke, with exit code {code}. The end of its file says more")
+def because_of(trouble: Trouble) -> Ending:
+    """How a run ends when that is why the model didn't answer."""
     if trouble.kind == "passing":
         return Ending("failed", trouble.text)
     return Ending("interrupted", trouble.text, trouble.kind, trouble.until)
 
 
+# ---- small things ---------------------------------------------------------------------------------------------------
+
+
+def _failed(trouble: Trouble | None, code: object) -> Ending:
+    if trouble is None:
+        return Ending("failed", f"the agent broke, with exit code {code}. The end of its file says more")
+    return because_of(trouble)
+
+
 def _said(ending: Ending) -> str:
     """For you."""
     match ending.how:
-        case "handed_in":
-            return "handed in"
-        case "asked":
+        case "handed_in" | "asked":
             return ending.why
         case "failed":
             return f"failed, {ending.why}"
         case "interrupted":
             return f"interrupted, {ending.why}"
-
-
-def _cost(message: Mapping[str, Any]) -> float | None:
-    """What the session has cost until now, in US dollars."""
-    try:
-        cost = message["params"]["update"]["cost"]
-        return float(cost["amount"]) if cost["currency"] == "USD" else None
-    except KeyError, TypeError, ValueError:
-        return None

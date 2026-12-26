@@ -27,7 +27,8 @@ Epics, stories and tasks are the same kind of record.
 - After a clash, or after findings that need a new plan, the answer starts a new visit. What was handed in before no longer
   counts.
 - What is handed in for an earlier visit is saved with that visit and moves nothing.
-  Only a late plan isn't saved: it would create tasks, so it goes back to the dev lead with the reason.
+  Three things aren't saved when they're late, but refused with the reason: a plan, since it would create tasks, the
+  solution of a conflict in protected files, and a change of protected files whose work has ended.
 
 ## 4. Results
 
@@ -36,20 +37,28 @@ Epics, stories and tasks are the same kind of record.
 | commit | the branch, the commit, and what the coder says about it |
 | check | the commit, the content it ran on, passed or failed, the output, and how long it took |
 | CI | the commit, passed or failed, the output, and how long it took |
+| `main` brought in | the version of `main`, whether it fitted, the commit the epic is afterwards, and what check said when it failed |
 | review | the commit, the reviewer's role, approved or not, and the changed tests |
-| finding | what is wrong, where, what would fix it, and what became of it: fixed by a task, or accepted by you |
-| question | who asks, who is asked, the text, and the answer |
+| finding | what is wrong, where, what would fix it, and what became of it: fixed by a task, solved by the product manager, or accepted by you. For a conflict with `main` also its files, which of them are protected, and the commit that solves those |
+| question | who asks, who is asked, the text, the answer, and each time it was passed on: by whom, to whom and why |
+| protected files changed | the files, the commit, the product manager's work it belongs to, and what check said when it failed |
+| note | who found something out about the ticket, and what. It moves nothing |
 | approval | who gave it, where, and for which commit |
 | merge | the commit, what it was merged into, and for a task the commit it became on the epic's branch |
 
+- **The commit of an epic** is the last one of these: `main` was brought in, the product manager changed protected files, a
+  task was merged, or CI handed in its result. CI names the commit it tested, with the `main` it brought in and what it
+  fixed. A review of any other commit is refused.
+- **The project's folder:** the files with uncommitted changes are saved each time they are others than before, and so is
+  what else is in the way, such as an unfinished merge. They belong to no ticket.
 - **The content** is Git's ID of the whole tree. Two commits with the same files have the same one.
 - A coder's commit and the check that passed on it are handed in together. A hand-in that check refused is saved as a
   failed check with its content and without a commit. A check that passed always has a commit.
 - A result belongs to the piece of work it was started for. If that work has ended, the result is **late**, also when
   the ticket is still in the same visit, for example because somebody else has taken it since. A late result is saved
   with the visit of its work and marked as late. It moves nothing and counts for nothing.
-  There is one exception: a late CI run that passed with small fixes still cancels the epic's approval. Its fixes are
-  on the branch, and nobody has approved them.
+  There is one exception: a late CI run that passed with small fixes still cancels the epic's approval, and its commit is
+  the epic's. Its fixes are on the branch, and nobody has approved them.
 - Work that was interrupted leaves no result.
 
 ## 5. History
@@ -70,24 +79,29 @@ Epics, stories and tasks are the same kind of record.
 - Channels, their employees, threads, messages, tags and reactions.
 - Every ticket has one thread.
 - What you have read, and what in Activity still waits for your answer.
+- What an employee has handled, and in which run. A message is new until then.
+- Something you say can settle what a ticket waits for: your agreement, your approval or your answer. That is saved
+  together with the message, and a model decides what it means.
 - A message never changes once it's saved. If it's changed or deleted in an external chat, our copy stays as it was.
 
 ## 7. The outside world
 
 - Which ticket, message or merge request of ours belongs to which one outside.
 - What still has to be sent. It's saved together with the change it comes from, with an ID of its own, so it's sent even
-  after a crash and never twice.
-- How far each connector has read.
+  after a crash and never twice. A merge that didn't succeed before its epic left Release is marked as given up.
+- How far each connector has read: the number of the last news that was dealt with. It's saved together with what that news
+  led to. News that was refused counts as read too, so it's never handed in again.
 
 ## 8. Runs
 
 - Every run: the employee, the role, the ticket or thread, the provider and model, start and end, how it ended, and what
-  it cost.
+  it cost. It's about one piece of work, about new messages, or about one decision of a model.
 - Every run of a gate: the ticket, the agent's run that asked for it, the gate and its command, the content it ran on,
   whether it passed, how long it waited for a slot, how long it took, and its file. A pass counts for the same gate,
   command and content.
-- Three kinds of gate runs aren't saved, because they say nothing about the content: one that was stopped, one whose
-  container broke, and one that passed while files changed. Only their log stays.
+- A gate run that was stopped, or broke off without a result, isn't saved, because it says nothing about the content.
+  Neither is a check that passed while files changed. Only their log stays.
+- When the whole suite passes while files change, it's saved as failed. The end of its log names the files.
 - An agent's run is saved when it starts and once more when it ends, together with what its work ends with. A gate's run
   is saved when it ends. After that, neither changes.
 - When a failed ticket may be tried again, and which providers can't be used, why and until when.

@@ -135,7 +135,7 @@ class Commands:
 
     def _run(self, arguments: list[str], out: TextIO, err: TextIO, stdin: TextIO) -> int:
         named = arguments.index("--namespace") + 1 if "--namespace" in arguments else None
-        providers = self.providers("default" if named is None else arguments[named])
+        providers = self.providers("default" if named is None else "".join(arguments[named : named + 1]))
         return run(
             arguments,
             root=self.root,

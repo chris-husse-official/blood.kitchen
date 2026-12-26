@@ -41,11 +41,11 @@ def test_two_tasks_in_one_worktree_without_building_everything_again(tmp_path: P
 def test_another_runs_socket_and_another_roles_command(tmp_path: Path, project: Project):
     waits = "touch begun; while [ ! -e go ]; do sleep 0.1; done; rm begun go"
     with real_swarm(tmp_path, project) as there:
-        (mine,), (other,) = (there.tasks(there.epic(f"{waits}\nswarm ask dev_lead Well")) for _ in range(2))
+        (mine,), (other,) = (there.tasks(there.epic(f"{waits}\nswarm ask owner Well")) for _ in range(2))
         there.until(lambda: len(list(there.home.worktrees.glob("*/begun"))) == 2)
         run, _ = (there.one("SELECT id FROM run WHERE ticket = ?", task) for task in (mine, other))
         works = [there.one("SELECT work FROM run WHERE ticket = ?", task) for task in (mine, other)]
-        socket = there.home.sockets / str(works[1]) / Path(image.SOCKET).name
+        socket = there.home.sockets / f"work-{works[1]}" / Path(image.SOCKET).name
         inside = ["docker", "exec", f"swarm-cafe-{there.namespace}-run-{run}"]
 
         def answered(*command: str) -> tuple[int, str]:

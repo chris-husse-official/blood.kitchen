@@ -13,7 +13,7 @@ from swarm_cafe.inside import swarm
 from swarm_cafe.runner.tool import LIMIT, Reply, Request, Tool
 from tests.runner.conftest import Opens
 from tests.support.containers import Local
-from tests.support.swarms import HAND_IN, SwarmUnderTest
+from tests.support.swarms import HAND_IN, ONLY_CHECK, SwarmUnderTest
 
 
 def test_what_each_command_answers(running_swarm: SwarmUnderTest):
@@ -36,7 +36,6 @@ swarm ask coder Why
 swarm check
 """
     (task,) = there.tasks(there.epic(script))
-    there.approves = False
     there.until(lambda: there.ends(task) == ["handed_in"])
     said = there.heard(task).split("$ ")[1:]
     answers = {line.split("\n")[0]: line.split("\n", 1)[1] for line in said}
@@ -54,6 +53,25 @@ swarm check
     assert "has no rule 2" in answers["swarm hand-in --message Built --test 2=test_it"]
     assert "swarm ask <role>" in answers["swarm ask"] and "swarm ask <role>" in answers["swarm ask coder Why"]
     assert answers[HAND_IN] == "It's handed in. You're finished, so stop now.\n(exit code 0)\n"
+
+
+def test_everything_wrong_with_a_hand_in_is_named_at_once(running_swarm: SwarmUnderTest):
+    there = running_swarm
+    script = f"echo no > docs/design/T2.md\nswarm hand-in more --fast --test 1 --test 7=test_it --message\n{HAND_IN}"
+    (task,) = there.tasks(there.epic(script))
+    there.until(lambda: there.ends(task) == ["failed"])
+    said = there.heard(task).split("$ swarm ")[1]
+    for one in (
+        "- '--fast' isn't known here",
+        "- 'more' isn't known here",
+        "- --message has nothing after it",
+        "- '1' isn't a rule's number and its test",
+        "- docs/design/T2.md is protected",
+        "- the story of task 3 has no rule 7",
+        "- no test is named for rule 1",
+        "Use `swarm hand-in ",
+    ):
+        assert one in said
 
 
 def test_a_question_ends_the_run(running_swarm: SwarmUnderTest):
@@ -80,16 +98,17 @@ def test_a_coder_cannot_do_what_others_do(running_swarm: SwarmUnderTest):
 
 def test_a_run_only_acts_for_itself(opens: Opens, containers: Local):
     """No other run's socket is in its container, and nothing in a request could name another run."""
-    with opens() as there:
+    with opens(gates=ONLY_CHECK) as there:  # an epic that is merged before the other's task is done has no branch
         epics = [there.epic(f"echo {n} > {n}.txt\nswarm ticket\n{HAND_IN} --ticket 3 --run 1\n{HAND_IN}") for n in "ab"]
         tasks = [there.tasks(epic)[0] for epic in epics]
         there.until_done(*tasks)
-        runs = [job for job in containers.jobs if job.name.startswith("run-")]
-        assert len(runs) == 2
+        names = [f"run-{run}" for run, ticket in there.all("SELECT id, ticket FROM run") if ticket in tasks]
+        runs = [job for job in containers.jobs if job.name in names]
+        assert len(runs) == 6  # of a coder and two reviewers for each task
         sockets = [
             mount.source for job in runs for mount in job.mounts if mount.source.is_relative_to(there.home.sockets)
         ]
-        assert len(sockets) == 2 and sockets[0] != sockets[1]
+        assert len(sockets) == len(set(sockets)) == 6
         assert there.home.sockets not in [mount.source for job in runs for mount in job.mounts]
         for task, epic in zip(tasks, epics, strict=True):
             assert f"# Task {task}: " in there.heard(task)

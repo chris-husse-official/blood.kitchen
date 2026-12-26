@@ -26,6 +26,7 @@ from swarm_cafe.core.core import Core
 from swarm_cafe.core.shown import Task
 from swarm_cafe.home import Damaged, Home
 from swarm_cafe.providers import REAL, Provider
+from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Worktrees
 from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed
@@ -90,7 +91,9 @@ def run(
         repository = _repository(given.repository)
         home = _home(root, repository, say)
         settings = _settings(home, repository, providers)
-        if (wrong := missing(settings.gates["check"].command, repository, settings.main_branch)) is not None:
+        command = settings.gates["check"].command
+        assert command is not None  # only `verify` can be without one
+        if (wrong := missing(command, repository, settings.main_branch)) is not None:
             raise Refusal(f"check's command doesn't fit the project: {wrong}. Set gates.check.command in {home.config}")
         names = {employee.model.provider for employee in settings.employees if employee.role == CODER}
         used = [providers[name] for name in sorted(names)]
@@ -105,6 +108,7 @@ def run(
             out=out,
             err=out,
             stdin=stdin,
+            only_coders=True,
         )
         if ready != 0:
             return 1
@@ -114,9 +118,10 @@ def run(
             try:
                 place = (home.repo, home.worktrees, str(repository), settings.main_branch, settings.branch_prefix)
                 core = Core(store, clock)
-                swarm = Swarm(core, settings, home, Worktrees(*place), docker, providers, clock, say)
+                worktrees = Worktrees(*place)
+                swarm = Swarm(core, settings, home, worktrees, docker, providers, clock, say, only_coders=True)
                 swarm.recover()
-                trying = _Try(store, core, swarm, stdin, say)
+                trying = _Try(store, core, swarm, Epics(worktrees), stdin, say)
                 task = trying.task(wanted)
                 stopped = trying.until_merged(task, used)
                 return _result(store, core, home, repository, settings, task, stopped, say)
@@ -238,10 +243,11 @@ def _store(home: Home) -> Generator[Store]:
 
 
 class _Try:
-    def __init__(self, store: Store, core: Core, swarm: Swarm, stdin: TextIO, say: Callable[[str], None]):
+    def __init__(self, store: Store, core: Core, swarm: Swarm, epics: Epics, stdin: TextIO, say: Callable[[str], None]):
         self._store = store
         self._core = core
         self._swarm = swarm
+        self._epics = epics
         self._stdin = stdin
         self._say = say
 
@@ -273,6 +279,7 @@ class _Try:
         self._hand_in(i.Agree, ticket=epic, text="Yes")
         self._play()
         self._hand_in(i.RoomForEpic, ticket=epic)
+        self._epics.begin(epic)
         self._hand_in(i.CheckedAgainstMain, ticket=epic)
         self._play()
         plan = i.TaskPlan(wanted.title, wanted.text, covers=(1,))

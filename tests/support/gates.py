@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import os
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -14,6 +15,8 @@ from swarm_cafe.providers import REAL
 from swarm_cafe.repo.worktrees import Checkout
 from swarm_cafe.runner.containers import Containers
 from swarm_cafe.runner.gates import GateRun, Gates
+from swarm_cafe.runner.machine import Machine
+from swarm_cafe.scheduler.plan import Group
 from swarm_cafe.settings import read
 
 TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -30,37 +33,59 @@ class Clock:
 
 
 class Suite:
-    """The gate `check` of one swarm."""
+    """The gate `check` of one swarm. `beside`: one that belongs to the same swarm."""
 
-    def __init__(self, containers: Containers, root: Path, command: str, *, namespace: str = "default", slots: int = 1):
+    def __init__(
+        self,
+        containers: Containers,
+        root: Path,
+        command: str,
+        *,
+        namespace: str = "default",
+        slots: int = 1,
+        beside: Suite | None = None,
+    ):
         self.home = Home(root, namespace)
-        self.clock = Clock()
+        self.clock = beside.clock if beside else Clock()
+        self.level = "task"
         self.lines: list[str] = []
         self.waits: list[bool] = []
         self.stop = threading.Event()
         self.on_line: Callable[[str], None] = lambda line: None
         settings = read(f"gates: {{check: {{command: {json.dumps(command)}, slots: {slots}}}}}", REAL)
-        self.gates = Gates(containers, self.home, settings, self.clock)
+        self.gates = (
+            beside.gates
+            if beside
+            else Gates(containers, Machine(str(self.home.folder), os.environ), self.home, settings, self.clock)
+        )
         worktree = self.home.worktrees / "1"
         for folder in (worktree, self.home.repo):
             folder.mkdir(parents=True, exist_ok=True)
         (worktree / ".git").touch()
         self.checkout = Checkout(worktree, worktree / ".git", ())
 
-    def run(self, number: str = "3-1") -> GateRun:
+    def run(self, number: str = "3-1", group: Group = Group.NEW) -> GateRun:
         def heard(line: str) -> None:
             self.lines.append(line)
             self.on_line(line)
 
         return self.gates.run(
-            "check", self.checkout, TREE, number, on_line=heard, on_wait=self.waits.append, stop=self.stop
+            "check",
+            self.checkout,
+            TREE,
+            number,
+            what=f"{self.level} {number.split('-')[0]}",
+            order=(group, 0, int(number.split("-")[0])),
+            on_line=heard,
+            on_wait=self.waits.append,
+            stop=self.stop,
         )
 
     @contextmanager
-    def running(self, number: str = "3-1") -> Generator[list[GateRun]]:
+    def running(self, number: str = "3-1", group: Group = Group.NEW) -> Generator[list[GateRun]]:
         """In a thread. The list has its result afterwards."""
         results: list[GateRun] = []
-        thread = threading.Thread(target=lambda: results.append(self.run(number)))
+        thread = threading.Thread(target=lambda: results.append(self.run(number, group)))
         thread.start()
         try:
             yield results

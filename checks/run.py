@@ -27,10 +27,10 @@ from checks import records, stamp
 CORES = 12  # the most all parts together may use; less where there are fewer
 QUIET = 15.0  # seconds until a running part shows its progress again; with the pauses it stays under 20
 # what always runs also writes down what it saw of the machines, for the part that looks for gaps
-PYTEST = [sys.executable, "-m", "pytest", "-n", "6", "--seen", "pytest", "-m"]
+PYTEST = [sys.executable, "-m", "pytest", "-n", "6", "--dist", "worksteal", "--seen", "pytest", "-m"]
 
 # the tests that have no part of their own
-ALWAYS = "not tlc and not crash and not gaps and not docker and not e2e"
+ALWAYS = "not tlc and not crash and not detours and not gaps and not docker and not e2e"
 
 
 @dataclass(frozen=True)
@@ -75,6 +75,9 @@ HISTORIES = [*CODE, "docs/implementation/epics.*", "tests/support/*.py", "tests/
 # the crashes play whole epics, so they read the code and the scripted team
 CRASHED = [*CODE, "tests/support/*.py", "tests/crash/*.py", PLUGIN]
 CRASHES = [sys.executable, "-m", "pytest", "tests/crash", "-n"]
+# whole epics with the stand-in for the containers, which play them too
+DETOURED = [*CODE, "tests/support/*.py", "tests/repo/conftest.py", "tests/docker/*.py", PLUGIN]
+DETOURS = [sys.executable, "-m", "pytest", "tests/docker/test_whole_epic.py", "-n", "8", "--dist", "worksteal", "-m"]
 SEARCHES = [sys.executable, "-m", "pytest", "tests/checks/test_models.py", "-m"]
 
 PARTS: dict[str, Part] = {
@@ -89,6 +92,7 @@ PARTS: dict[str, Part] = {
     ),
     "crashes": Part([*CRASHES, "4", "-m", "crash and not slow"], 4, CRASHED, {"check"}),
     "crashes-all": Part([*CRASHES, "8", "-m", "crash"], 8, CRASHED, {"verify"}, covers="crashes"),
+    "detours": Part([*DETOURS, "detours"], 8, DETOURED, {"verify"}),
     "models": Part([*SEARCHES, "tlc and not broken and not finishes"], 4, MODELS, {"check", "verify"}),
     "finishes": Part([*SEARCHES, "finishes"], 4, MODELS, {"check", "verify"}),
     "broken": Part([*SEARCHES, "broken", "-n", "4"], 4, MODELS, {"check", "verify"}),
@@ -118,6 +122,7 @@ PARTS: dict[str, Part] = {
     # whether it passes also depends on main, which no input could say
     "approvals": Part([sys.executable, "-m", "reviews.approvals"], 1, None, {"verify"}),
     "links": Part(["just", "links-check"], 1, None, {"check", "verify"}),
+    "definitions": Part([sys.executable, "-m", "checks.definitions"], 1, None, {"check", "verify"}),
     "ruff-check": Part([sys.executable, "-m", "ruff", "check", "."], 1, None, {"check", "verify"}),
     "ruff-format": Part([sys.executable, "-m", "ruff", "format", "--check", "."], 1, None, {"check", "verify"}),
 }
