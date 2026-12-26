@@ -52,7 +52,6 @@ FAILS = {
     ],
     "Every kind of work was interrupted and repeated.": [test_no_gaps.test_work_that_is_saved_twice_is_found],
     # ---- assumptions ----
-    "an assumption can be broken": [test_models.test_a_broken_workflow_is_caught],
     "the names in the ticket workflow, the model and the code differ": [
         test_names.test_a_name_that_differs_is_found,
         test_machines.test_what_only_one_of_the_two_has_is_found,
@@ -60,6 +59,7 @@ FAILS = {
     'an assumption marked "(code)" has no test that names it': [
         test_rules.test_what_is_wrong_with_the_assumptions_is_found
     ],
+    "an assumption can be broken": [test_models.test_a_broken_workflow_is_caught],
     "an assumption can't fail: for each one, a deliberately broken workflow has to be caught": [
         test_models.test_an_assumption_that_nothing_breaks_is_found
     ],

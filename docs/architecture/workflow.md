@@ -132,9 +132,12 @@ all.
 
 `check` fails when:
 
-- an assumption can be broken
 - the names in the ticket workflow, the model and the code differ
 - an assumption marked "(code)" has no test that names it
+
+`check --full` and `verify` also fail when:
+
+- an assumption can be broken
 - an assumption can't fail: for each one, a deliberately broken workflow has to be caught
 - a history recorded by the tests isn't possible in the model
 - a step of the code differs from the model, in any state the model can reach
@@ -150,6 +153,6 @@ definition of a state or transition when you click it.
 
 - **python-statemachine** for the machines. Events that aren't possible are switched to raise an error, which isn't its
   default.
-- **TLA+ and TLC** for the assumptions. TLC needs Java, but only for `check`.
+- **TLA+ and TLC** for the assumptions. TLC needs Java, but only for `check --full` and `verify`.
 - **SQLite** in the process that already runs.
 - **React Flow** with an automatic layout for the website.

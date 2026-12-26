@@ -13,11 +13,6 @@ from checks import run, stamp
 from checks.run import Part
 
 
-@pytest.fixture(autouse=True)
-def stamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(stamp, "FOLDER", tmp_path / "stamps")
-
-
 def part(command: list[str] | Callable[[], int], cores: int = 1, inputs: list[str] | None = None) -> Part:
     return Part(command, cores, inputs, {"check"})
 
@@ -54,27 +49,22 @@ def test_a_part_that_raises_fails_with_its_traceback():
     assert "no-such-command" in "\n".join(lines)
 
 
-def test_a_fresh_part_is_skipped_and_named(tmp_path: Path):
-    (tmp_path / "input").write_text("1")
-    runs: list[int] = []
+def test_a_current_part_is_skipped_and_named_and_one_that_passes_is_told():
+    ran: list[str] = []
 
-    def counts() -> int:
-        runs.append(1)
-        return 0
+    def works(name: str) -> Callable[[], int]:
+        return lambda: ran.append(name) or 0
 
-    parts = {"counted": part(counts, inputs=[str(tmp_path / "input")])}
+    parts = {name: part(works(name), inputs=["uv.lock"]) for name in ("old", "new")} | {"light": part(works("light"))}
     lines: list[str] = []
-    assert run.run(parts, out=lines.append) == 0
-    assert run.run(parts, out=lines.append) == 0
-    assert len(runs) == 1
-    assert "counted skipped, nothing it reads has changed" in lines
-    (tmp_path / "input").write_text("2")
-    assert run.run(parts, out=lines.append) == 0
-    assert len(runs) == 2
+    told: list[str] = []
+    assert run.run(parts, current={"old"}, passed=told.append, out=lines.append) == 0
+    assert sorted(ran) == ["light", "new"] and told == ["new"]
+    assert "old skipped, nothing it reads has changed" in lines
 
 
 @pytest.mark.parametrize("change_it, code", [(False, 1), (True, 0)])
-def test_a_part_isnt_fresh_after_it_failed_or_its_inputs_changed_while_it_ran(
+def test_a_part_isnt_recorded_after_it_failed_or_its_inputs_changed_while_it_ran(
     tmp_path: Path, change_it: bool, code: int
 ):
     source = tmp_path / "input"
@@ -85,8 +75,10 @@ def test_a_part_isnt_fresh_after_it_failed_or_its_inputs_changed_while_it_ran(
             source.write_text("2")
         return code
 
-    assert run.run({"p": part(works, inputs=[str(source)])}, out=lambda _: None) == code
-    assert not stamp.fresh("p", [str(source)])
+    told: list[str] = []
+    parts = {"p": part(works, inputs=[str(source)])}
+    assert run.run(parts, passed=told.append, out=lambda _: None) == code
+    assert told == []
 
 
 def test_never_more_cores_than_allowed():
@@ -116,6 +108,37 @@ def test_never_more_cores_than_allowed():
 def test_a_part_that_needs_too_many_cores_is_refused():
     with pytest.raises(ValueError, match="big needs 13 cores"):
         run.run({"big": part(lambda: 0, cores=13)}, out=lambda _: None)
+
+
+def test_with_fewer_cores_all_parts_still_run_and_a_big_one_runs_alone():
+    lock = threading.Lock()
+    now: set[str] = set()
+    together: list[set[str]] = []
+
+    def works(name: str) -> Callable[[], int]:
+        def work() -> int:
+            with lock:
+                now.add(name)
+                together.append(set(now))
+            time.sleep(0.05)
+            with lock:
+                now.remove(name)
+            return 0
+
+        return work
+
+    wanted = {"big": 8, "bigger": 12, "small": 1, "smaller": 1}
+    parts = {name: part(works(name), cores) for name, cores in wanted.items()}
+    assert run.run(parts, cores=3, out=lambda _: None) == 0
+    assert set.union(*together) == set(wanted)
+    assert all(len(some) == 1 for some in together if some & {"big", "bigger"})
+    assert {"small", "smaller"} in together
+
+
+@pytest.mark.parametrize("may_use, planned", [(3, 3), (12, 12), (15, 12)])
+def test_the_gates_plan_with_the_cores_they_may_use(monkeypatch: pytest.MonkeyPatch, may_use: int, planned: int):
+    monkeypatch.setattr(run.os, "process_cpu_count", lambda: may_use)
+    assert run.available_cores() == planned
 
 
 def test_a_quiet_part_still_shows_progress():
@@ -152,11 +175,10 @@ def test_a_part_waits_for_those_it_comes_after(tmp_path: Path):
     second = Part(reads, 1, [str(written)], {"check"}, after={"writes", "not in this gate"})
     parts = {"reads": second, "writes": part(writes)}
     lines: list[str] = []
-    assert run.run(parts, out=lines.append) == 1
+    told: list[str] = []
+    assert run.run(parts, passed=told.append, out=lines.append) == 1
     assert any(line.startswith("reads passed") for line in lines)
-    assert stamp.fresh("reads", [str(written)])  # what it reads was only looked at when it started
-    assert run.run({"reads": second}, out=lines.append) == 0
-    assert lines[-1].startswith("reads skipped")
+    assert told == ["reads"]  # what it reads was only looked at when it started
 
 
 def test_parts_that_wait_for_each_other_are_refused():
@@ -165,32 +187,95 @@ def test_parts_that_wait_for_each_other_are_refused():
         run.run(parts, out=lambda _: None)
 
 
-def test_the_gate_and_only_choose_the_parts(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
-    ran: list[str] = []
+class Gates:
+    """Gates with parts that only note that they ran, and records that are no file."""
 
-    def named(name: str, *gates: str) -> Part:
-        def work() -> int:
-            ran.append(name)
-            return 0
+    def __init__(self, monkeypatch: pytest.MonkeyPatch):
+        self.ran: list[str] = []
+        self.saved: list[str] = []
+        self.outdated: dict[str, str] = {}
+        parts = {
+            "light": self.part("light", None, "check", "verify"),
+            "heavy": self.part("heavy", ["uv.lock"], "check", "verify"),
+            "some": self.part("some", ["uv.lock"], "check"),
+            "all": self.part("all", ["uv.lock"], "verify", covers="some"),
+        }
+        monkeypatch.setattr(run, "PARTS", parts)
+        monkeypatch.setattr(run.records, "outdated", lambda _: dict(self.outdated))
+        monkeypatch.setattr(run.records, "save", lambda names, _: self.saved.extend(names))
 
-        return Part(work, 12, None, set(gates))
+    def part(self, name: str, inputs: list[str] | None, *gates: str, covers: str | None = None) -> Part:
+        return Part(lambda: self.ran.append(name) or 0, 12, inputs, set(gates), covers=covers)
 
-    parts = {"a": named("a", "check", "verify"), "b": named("b", "verify"), "c": named("c", "check")}
-    monkeypatch.setattr(run, "PARTS", parts)
-    assert run.main(["verify"]) == 0
-    assert run.main(["check", "--only", "c,a"]) == 0
-    assert ran == ["a", "b", "a", "c"]
+    def run(self, *arguments: str) -> tuple[int, list[str]]:
+        self.ran.clear()
+        return run.main(arguments), self.ran
+
+
+@pytest.fixture
+def gates(monkeypatch: pytest.MonkeyPatch) -> Gates:
+    return Gates(monkeypatch)
+
+
+def test_check_runs_the_light_parts_and_only_says_what_is_outdated(gates: Gates, capsys: pytest.CaptureFixture[str]):
+    gates.outdated = {"some": "a.py changed", "all": "a.py changed"}
+    assert gates.run("check") == (0, ["light"])
+    said = capsys.readouterr().out
+    assert "some is outdated: a.py changed" in said and "just verify" in said
+    assert "all is outdated" not in said  # that one is for verify
+
+
+def test_a_full_gate_runs_everything_whatever_is_recorded(gates: Gates):
+    assert gates.run("check", "--full") == (0, ["light", "heavy", "some"])
+    assert gates.saved == ["heavy", "some"]
+    gates.saved.clear()
+    assert gates.run("verify", "--full") == (0, ["light", "heavy", "all"])
+    assert gates.saved == ["heavy", "all", "some"]  # one that runs all cases has run the few of check too
+
+
+def test_verify_runs_what_is_outdated(gates: Gates):
+    gates.outdated = {"all": "a.py changed"}
+    assert gates.run("verify") == (0, ["light", "all"])
+
+
+@pytest.mark.parametrize("gate, missing", [("check", "some"), ("verify", "all")])
+def test_a_pull_request_fails_when_a_part_of_its_gate_is_outdated(gates: Gates, gate: str, missing: str):
+    assert gates.run(gate, "--recorded") == (0, ["light"])
+    gates.outdated = {missing: "a.py changed"}
+    assert gates.run(gate, "--recorded") == (1, ["light"])
+
+
+@pytest.mark.parametrize("how", [[], ["--full"], ["--recorded"]])
+def test_records_that_cannot_be_read_fail_before_anything_runs(
+    gates: Gates, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], how: list[str]
+):
+    def fails(_: object) -> dict[str, str]:
+        raise run.records.RecordsFailed("take either side")
+
+    monkeypatch.setattr(run.records, "outdated", fails)
+    assert gates.run("check", *how) == (1, [])
+    assert "take either side" in capsys.readouterr().out
+
+
+def test_only_chooses_the_parts(gates: Gates, capsys: pytest.CaptureFixture[str]):
+    assert gates.run("check", "--only", "some,light") == (0, ["light", "some"])
     with pytest.raises(SystemExit) as stopped:
-        run.main(["check", "--only", "b"])
+        gates.run("check", "--only", "all")
     assert stopped.value.code == 2
-    assert "check has no part b" in capsys.readouterr().err
+    assert "check has no part all" in capsys.readouterr().err
+
+
+def test_a_part_that_covers_another_reads_the_same():
+    covering = {name: part for name, part in run.PARTS.items() if part.covers}
+    assert set(covering) == {"crashes-all", "compare-tests-all"}
+    for part in covering.values():
+        assert part.covers and part.inputs == run.PARTS[part.covers].inputs
 
 
 def test_every_input_of_a_part_exists():
     for name, part in run.PARTS.items():
         for pattern in part.inputs or []:
-            if part.after and pattern.startswith(".cache/"):
-                continue  # written by the parts it comes after, and it fails itself when that is missing
+            assert not pattern.startswith(".cache/")  # a pull request has only what is committed
             assert list(stamp.ROOT.glob(pattern)), f"{name} reads {pattern}, and there is no such file"
 
 

@@ -1,0 +1,74 @@
+# check and verify run side by side on every pull request, in the merge queue and on every push to main. Both have to
+# pass before anything gets into main. On a pull request the heavy parts don't run: dvc.lock has to say that they passed
+# with these files. Before a change gets into main, everything runs in full, whatever that file says. Neither asks a
+# model, and no job reads a secret.
+name: ci
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  # Only runs of the same pull request share a group: GitHub also drops a waiting run when another joins its group.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30 # the setup's share beside the gate's own limit
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }} # what was pushed, not GitHub's own merge commit
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: just check ${{ github.event_name == 'pull_request' && '--recorded' || '--full' }}
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 20 }}
+        env:
+          CHECK_MINUTES: 20 # the gate's own limit is for a developer's machine
+      - name: The gate changed no file
+        if: success() || failure()
+        shell: bash # with pipefail, so that a failing git status fails the step too
+        # but dvc.lock: a full run brings it up to date, and it can be outdated after a rebase onto main
+        run: git status --porcelain --untracked-files=all -- . ':!dvc.lock' | tee /dev/stderr | (! grep -q .)
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: check-logs
+          path: .cache/omc/
+          include-hidden-files: true
+          if-no-files-found: ignore
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75 # the setup's share beside the gate's own limit
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }} # what was pushed, not GitHub's own merge commit
+          fetch-depth: 0 # the design check compares with origin/main
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: just verify ${{ github.event_name == 'pull_request' && '--recorded' || '--full' }}
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 60 }}
+      - run: just design-integrity-check
+        if: github.event_name != 'push' # on main there is nothing to compare
+      - name: The gate changed no file
+        if: success() || failure()
+        shell: bash # with pipefail, so that a failing git status fails the step too
+        # but dvc.lock: a full run brings it up to date, and it can be outdated after a rebase onto main
+        run: git status --porcelain --untracked-files=all -- . ':!dvc.lock' | tee /dev/stderr | (! grep -q .)
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: verify-logs
+          path: .cache/omc/
+          include-hidden-files: true
+          if-no-files-found: ignore

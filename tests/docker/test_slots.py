@@ -44,7 +44,7 @@ Suite(docker, Path({str(tmp_path)!r}), "touch begun; sleep 300", namespace="kill
     assert taken(slots / "1.lock") and gate in containers_of(namespace)
     waiting = Suite(real, tmp_path, "echo begun")
     with waiting.running("7-1") as result:
-        until(lambda: waiting.waits)
+        until(lambda: waiting.lines)  # it hears who has the slot just after it begins to wait
         assert waiting.lines == ["waiting for a slot of check, held by killed, task 6"]
         docker("rm", "--force", gate, f"{gate}-network")
     assert result[0].ok and result[0].waited > 0

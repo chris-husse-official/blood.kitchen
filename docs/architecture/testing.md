@@ -6,8 +6,9 @@
 
 | Gate | What it runs | When |
 |---|---|---|
-| `check` | lint, unit tests, the state machines, whole epics played by scripted agents, crashes of the main epic, the connectors' test suites, TLC, and the comparison of the code with the model of a small epic | all the time |
-| `verify` | everything in `check`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, scripted agents in real containers, also when the swarm is killed | in CI, for every epic |
+| `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites | all the time |
+| `check --full` | everything in `check`, crashes of the main epic, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
+| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
@@ -15,6 +16,8 @@
   through both answers.
 - `verify` needs Docker and the internet. `check` needs neither: there, a stand-in starts the agents and gates as
   ordinary processes.
+- What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
+  they run.
 
 ## 2. When `e2e-tests` run
 
@@ -50,7 +53,7 @@ stays as it is, and at the end you get the command that fetches the result.
 - The swarm is killed after every single step of an epic and started again. The epic has to end the same way, with nothing
   lost and nothing sent twice.
 - It's really killed, after everything it saves. A crash while it recovers from the last one is tested too.
-- `check` does this for the main epic, which goes through every state but Blocked and Cancelled. `verify` does it for every
+- `check --full` does this for the main epic, which goes through every state but Blocked and Cancelled. `verify` does it for every
   detour as well: findings, questions, failures, cancelling and clashes.
 
 ## 5. Isolation
@@ -72,5 +75,23 @@ stays as it is, and at the end you get the command that fetches the result.
 ## 7. Staying fast
 
 - Proofs of migrations run when a migration is written, not in `check`. There, only their hashes are compared.
-- TLC, the deliberately broken workflows, the comparison and the crashes only run when something they read has changed.
+- `check` leaves out the heavy parts, so it can run whenever you like. It says which of them are outdated.
+- `verify` skips a heavy part while nothing it reads has changed.
 - Tests that don't depend on each other run side by side.
+
+## 8. Heavy parts and dvc.lock
+
+This is how swarm.cafe's own repository keeps its CI fast. The heavy parts are TLC, the deliberately broken workflows, the
+comparison, the replay and the crashes.
+
+- When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
+- **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is
+  outdated. `just verify` brings all of them up to date.
+- **In the merge queue**, before a change gets into `main`, everything runs in full, whatever `dvc.lock` says. So does
+  every push to `main`, and every release. A record that somebody made up is found there.
+- When `dvc.lock` has a conflict, take either side and run `just verify`.
+
+| Limit | On your machine | On a pull request | In full in CI |
+|---|---|---|---|
+| `check` | 10 minutes, also with `--full` | 10 minutes | 20 minutes |
+| `verify` | none | 30 minutes | 60 minutes |
