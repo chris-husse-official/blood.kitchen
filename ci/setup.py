@@ -1,16 +1,17 @@
-"""Protects main on GitHub: `just ci-setup`. It creates what is missing, corrects what differs, and can be repeated."""
+"""Sets up the repository on GitHub: `just ci-setup`. It corrects what is missing or differs, and can be repeated."""
 
 import json
 import re
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, cast
 
 REQUIRED_CHECKS = ("check", "verify")  # the jobs of .github/workflows/ci.yml
 GITHUB_ACTIONS = 15368  # the id of its app: only a result that it reports counts
 
-RULESET: dict[str, Any] = {
+MAIN: dict[str, Any] = {
     "name": "main",
     "target": "branch",
     "enforcement": "active",
@@ -19,7 +20,6 @@ RULESET: dict[str, Any] = {
     "rules": [
         {"type": "deletion"},
         {"type": "non_fast_forward"},
-        {"type": "required_linear_history"},
         {
             "type": "pull_request",
             "parameters": {
@@ -28,42 +28,80 @@ RULESET: dict[str, Any] = {
                 "require_code_owner_review": False,
                 "require_last_push_approval": False,
                 "required_review_thread_resolution": False,
+                "allowed_merge_methods": ["merge"],
             },
         },
         {
             "type": "required_status_checks",
             "parameters": {
-                "strict_required_status_checks_policy": False,  # the queue tests on the latest main anyway
+                "strict_required_status_checks_policy": False,  # the full run after the merge tests the latest main
                 "do_not_enforce_on_create": False,
                 "required_status_checks": [
                     {"context": name, "integration_id": GITHUB_ACTIONS} for name in REQUIRED_CHECKS
                 ],
             },
         },
-        {
-            "type": "merge_queue",
-            "parameters": {
-                "merge_method": "REBASE",
-                "grouping_strategy": "ALLGREEN",
-                "max_entries_to_build": 1,
-                "max_entries_to_merge": 1,
-                "min_entries_to_merge": 1,
-                "min_entries_to_merge_wait_minutes": 0,
-                "check_response_timeout_minutes": 90,  # more than the longest job may take
-            },
-        },
     ],
 }
 
+# the tag of a release stays what it is. The release workflow may still create new ones
+TAGS: dict[str, Any] = {
+    "name": "releases",
+    "target": "tag",
+    "enforcement": "active",
+    "bypass_actors": [],
+    "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+    "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}, {"type": "update"}],
+}
+
 SETTINGS: dict[str, Any] = {
-    "allow_merge_commit": False,
-    "allow_rebase_merge": True,
+    # one merge commit keeps the commits of a pull request together
+    "allow_merge_commit": True,
+    "allow_squash_merge": False,
+    "allow_rebase_merge": False,
+    "allow_auto_merge": True,
+    "allow_update_branch": True,
     "delete_branch_on_merge": True,
     "security_and_analysis": {
         "secret_scanning": {"status": "enabled"},
         "secret_scanning_push_protection": {"status": "enabled"},
     },
 }
+
+
+@dataclass(frozen=True)
+class Switch:
+    """A setting with an address of its own."""
+
+    name: str
+    path: str
+    want: dict[str, Any]
+    method: str = "PUT"
+    sends: bool = True  # else the request alone turns it on
+
+
+SWITCHES = [
+    Switch("Dependabot's alerts", "vulnerability-alerts", {}, sends=False),
+    Switch("Dependabot's updates", "automated-security-fixes", {"enabled": True, "paused": False}, sends=False),
+    Switch("private reports of vulnerabilities", "private-vulnerability-reporting", {"enabled": True}, sends=False),
+    Switch("releases that nobody can change", "immutable-releases", {"enabled": True}, sends=False),
+    Switch("code scanning", "code-scanning/default-setup", {"state": "configured"}, method="PATCH"),
+    Switch(
+        "actions only by commit",
+        "actions/permissions",
+        {"enabled": True, "allowed_actions": "all", "sha_pinning_required": True},
+    ),
+    Switch(
+        "workflows that may only read",
+        "actions/permissions/workflow",
+        {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
+    ),
+    Switch(
+        "approval before a stranger's pull request runs",
+        "actions/permissions/fork-pr-contributor-approval",
+        {"approval_policy": "all_external_contributors"},
+    ),
+]
 
 ORIGIN = re.compile(r"(?:https://(?:[^@/]+@)?|ssh://git@|git@)github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?")
 
@@ -101,9 +139,12 @@ def repository(call: Call) -> str:
 
 def setup(call: Call, say: Callable[[str], None]) -> None:
     name = repository(call)
-    # the settings first, because the queue can only rebase where rebase merges are allowed
+    # the settings first: the ruleset may only name a way to merge that they allow
     setup_settings(call, say, name)
-    setup_ruleset(call, say, name)
+    for switch in SWITCHES:
+        setup_switch(call, say, name, switch)
+    for ruleset in (MAIN, TAGS):
+        setup_ruleset(call, say, name, ruleset)
 
 
 def setup_settings(call: Call, say: Callable[[str], None], name: str) -> None:
@@ -115,18 +156,35 @@ def setup_settings(call: Call, say: Callable[[str], None], name: str) -> None:
     say(f"changed the settings of {name}")
 
 
-def setup_ruleset(call: Call, say: Callable[[str], None], name: str) -> None:
+def setup_switch(call: Call, say: Callable[[str], None], name: str, switch: Switch) -> None:
+    path = f"repos/{name}/{switch.path}"
+    try:
+        have = json.loads(call(["gh", "api", path], None) or "{}")
+    except subprocess.CalledProcessError:  # how GitHub says that some of them are off
+        have = None
+    if have is not None and holds(have, switch.want):
+        say(f"{switch.name}: on")
+        return
+    change = ["gh", "api", "-X", switch.method, path]
+    if switch.sends:
+        call([*change, "--input", "-"], json.dumps(switch.want))
+    else:
+        call(change, None)
+    say(f"{switch.name}: turned on")
+
+
+def setup_ruleset(call: Call, say: Callable[[str], None], name: str, ruleset: dict[str, Any]) -> None:
     path = f"repos/{name}/rulesets"
-    title = RULESET["name"]
+    title = ruleset["name"]
     rulesets = json.loads(call(["gh", "api", path], None))
     found = next((f"{path}/{one['id']}" for one in rulesets if one["name"] == title), None)
     if found is None:
-        call(["gh", "api", "-X", "POST", path, "--input", "-"], json.dumps(RULESET))
+        call(["gh", "api", "-X", "POST", path, "--input", "-"], json.dumps(ruleset))
         say(f"created the ruleset {title}")
-    elif holds(json.loads(call(["gh", "api", found], None)), RULESET):
+    elif holds(json.loads(call(["gh", "api", found], None)), ruleset):
         say(f"the ruleset {title} is right")
     else:
-        call(["gh", "api", "-X", "PUT", found, "--input", "-"], json.dumps(RULESET))
+        call(["gh", "api", "-X", "PUT", found, "--input", "-"], json.dumps(ruleset))
         say(f"changed the ruleset {title}")
 
 

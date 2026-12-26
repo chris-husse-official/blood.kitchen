@@ -5,6 +5,15 @@ Brief: `tasks/ci-and-releases.md`. Approved by the owner in the brainstorm on 20
 > **Changed by the owner on 2026-12-26, after the first run on GitHub.** `check` ran out of its 5 minutes and `verify` out of
 > its 30. The section "Heavy parts and dvc.lock" replaces everything below about limits, skip records and their cache.
 
+> **Changed by the owner again on 2026-12-26, after the merge of #4.** This replaces everything below that says otherwise:
+>
+> - There is no merge queue. A pull request is merged with GitHub's normal merge button, as a merge commit, once both gates
+>   have passed. It may be behind `main`. The merge commit fits section 8 of `docs/architecture/repository.md`.
+> - Pull requests still rely on `dvc.lock`. Everything runs in full on `main` after the merge, so what only that run finds is
+>   already in `main`. The first one took 8 and 21 minutes, against limits of 20 and 60.
+> - `just ci-setup` also protects the tags of releases and turns on the security settings (`ci/setup.py` lists them).
+>   Actions are pinned to commits, and Dependabot proposes newer ones once a month.
+
 ## Intent
 
 Nothing gets into `main` without passing `check` and `verify`, and an official release is one click.

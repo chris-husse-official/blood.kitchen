@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from ci import setup as ci_setup
-from ci.setup import RULESET, SETTINGS, holds, setup
+from ci.setup import MAIN, SETTINGS, SWITCHES, TAGS, holds, setup
 
 REPOSITORY = "repos/swarm-cafe/swarm.cafe"
 
@@ -27,6 +27,8 @@ class GitHub:
             "security_and_analysis": {"secret_scanning": {"status": "disabled"}},
         }
         self.rulesets: dict[int, dict[str, Any]] = {}
+        # Dependabot's alerts are off: GitHub answers that with an error
+        self.switches: dict[str, dict[str, Any]] = {f"/{one.path}": {} for one in SWITCHES[1:]}
         self.changes: list[list[str]] = []
 
     def __call__(self, command: list[str], given: str | None) -> str:
@@ -37,6 +39,16 @@ class GitHub:
                 assert given is not None
                 self.changes.append(command)
                 return json.dumps(self.change(method, self.inside(path), json.loads(given)))
+            case ["gh", "api", "-X", "PUT", path]:
+                self.changes.append(command)
+                (switch,) = [one for one in SWITCHES if f"/{one.path}" == self.inside(path)]
+                assert not switch.sends
+                self.switches[self.inside(path)] = switch.want
+                return ""
+            case ["gh", "api", path] if self.inside(path) == "/vulnerability-alerts":
+                if self.inside(path) not in self.switches:
+                    raise subprocess.CalledProcessError(1, command, stderr="gh: disabled (HTTP 404)")
+                return ""
             case ["gh", "api", path]:
                 return json.dumps(self.read(self.inside(path)))
             case _:
@@ -51,12 +63,18 @@ class GitHub:
             return self.settings
         if path == "/rulesets":  # the list has no rules in it
             return [{"id": number, "name": one["name"]} for number, one in self.rulesets.items()]
+        if path in self.switches:
+            return self.switches[path]
         return self.rulesets[int(path.removeprefix("/rulesets/"))]
 
     def change(self, method: str, path: str, given: dict[str, Any]) -> Any:
         if (method, path) == ("PATCH", ""):
             self.settings.update(given)
             return self.settings
+        if path in self.switches:
+            assert method == ("PATCH" if path == "/code-scanning/default-setup" else "PUT")
+            self.switches[path] = given
+            return given
         if method == "POST":
             assert path == "/rulesets"
             number = max(self.rulesets, default=100) + 1
@@ -71,60 +89,57 @@ class GitHub:
         ruleset = {**copy.deepcopy(given), "id": number, "source_type": "Repository"}
         for one in ruleset["rules"]:
             if one["type"] == "pull_request":
-                one["parameters"]["allowed_merge_methods"] = ["merge", "squash", "rebase"]
+                one["parameters"]["required_reviewers"] = []
         return ruleset
 
 
 def rule(kind: str) -> dict[str, Any]:
-    (found,) = [one for one in RULESET["rules"] if one["type"] == kind]
+    (found,) = [one for one in MAIN["rules"] if one["type"] == kind]
     return found.get("parameters", {})
 
 
-def test_the_ruleset_is_what_the_design_says():
-    assert RULESET["enforcement"] == "active" and RULESET["target"] == "branch"
-    assert RULESET["bypass_actors"] == []
-    assert RULESET["conditions"] == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}
-    kinds = {"deletion", "non_fast_forward", "required_linear_history"}
-    kinds |= {"pull_request", "required_status_checks", "merge_queue"}
-    assert {one["type"] for one in RULESET["rules"]} == kinds
+def test_main_is_protected_from_everyone():
+    assert MAIN["enforcement"] == "active" and MAIN["target"] == "branch"
+    assert MAIN["bypass_actors"] == []
+    assert MAIN["conditions"] == {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}
+    # non_fast_forward is what refuses a force push
+    kinds = {"deletion", "non_fast_forward", "pull_request", "required_status_checks"}
+    assert {one["type"] for one in MAIN["rules"]} == kinds
     assert rule("pull_request")["required_approving_review_count"] == 0
+    assert rule("pull_request")["allowed_merge_methods"] == ["merge"]
     checks = rule("required_status_checks")
-    assert checks["strict_required_status_checks_policy"] is False  # the queue tests on the latest main
+    assert checks["strict_required_status_checks_policy"] is False  # the full run on main comes after the merge
     assert checks["required_status_checks"] == [
         {"context": "check", "integration_id": 15368},  # GitHub Actions, so nobody else can report them
         {"context": "verify", "integration_id": 15368},
     ]
-    assert rule("merge_queue") == {
-        "merge_method": "REBASE",
-        "grouping_strategy": "ALLGREEN",
-        "max_entries_to_build": 1,
-        "max_entries_to_merge": 1,
-        "min_entries_to_merge": 1,
-        "min_entries_to_merge_wait_minutes": 0,
-        "check_response_timeout_minutes": 90,
-    }
 
 
-def test_the_settings_are_what_the_design_says():
-    assert SETTINGS == {
-        "allow_merge_commit": False,
-        "allow_rebase_merge": True,
-        "delete_branch_on_merge": True,
-        "security_and_analysis": {
-            "secret_scanning": {"status": "enabled"},
-            "secret_scanning_push_protection": {"status": "enabled"},
-        },
-    }
+def test_the_tag_of_a_release_can_be_created_but_never_moved_or_removed():
+    assert TAGS["enforcement"] == "active" and TAGS["target"] == "tag"
+    assert TAGS["bypass_actors"] == []
+    assert TAGS["conditions"] == {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}}
+    assert {one["type"] for one in TAGS["rules"]} == {"deletion", "non_fast_forward", "update"}
 
 
-def test_the_first_setup_creates_and_the_second_changes_nothing():
+def test_the_only_way_to_merge_is_the_one_main_allows():
+    fields = {"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}
+    ways = {way for way, field in fields.items() if SETTINGS[field]}
+    assert ways == set(rule("pull_request")["allowed_merge_methods"])
+
+
+def test_the_first_setup_turns_everything_on_and_the_second_changes_nothing():
     github, said = GitHub(), list[str]()
     setup(github, said.append)
-    assert said == ["changed the settings of swarm-cafe/swarm.cafe", "created the ruleset main"]
+    assert said[0] == "changed the settings of swarm-cafe/swarm.cafe"
+    assert said[1:-2] == [f"{one.name}: turned on" for one in SWITCHES]
+    assert said[-2:] == ["created the ruleset main", "created the ruleset releases"]
     github.changes.clear()
     said.clear()
     setup(github, said.append)
-    assert said == ["the settings of swarm-cafe/swarm.cafe are right", "the ruleset main is right"]
+    assert said[0] == "the settings of swarm-cafe/swarm.cafe are right"
+    assert said[1:-2] == [f"{one.name}: on" for one in SWITCHES]
+    assert said[-2:] == ["the ruleset main is right", "the ruleset releases is right"]
     assert github.changes == []
 
 
@@ -133,25 +148,25 @@ def test_the_first_setup_creates_and_the_second_changes_nothing():
     [
         {"enforcement": "disabled"},
         {"bypass_actors": [{"actor_type": "OrganizationAdmin", "bypass_mode": "always"}]},
-        {"rules": RULESET["rules"][1:]},
+        {"rules": MAIN["rules"][1:]},
     ],
 )
 def test_a_changed_ruleset_is_put_right_in_place(wrong: dict[str, Any]):
     github, said = GitHub(), list[str]()
     setup(github, said.append)
-    (ruleset,) = github.rulesets.values()
+    ruleset = next(one for one in github.rulesets.values() if one["name"] == "main")
     ruleset.update(wrong)
     setup(github, said.append)
-    assert said[-1] == "changed the ruleset main"
-    assert len(github.rulesets) == 1
-    assert holds(next(iter(github.rulesets.values())), RULESET)
+    assert said[-2:] == ["changed the ruleset main", "the ruleset releases is right"]
+    assert len(github.rulesets) == 2
+    assert holds(next(one for one in github.rulesets.values() if one["name"] == "main"), MAIN)
 
 
 def test_other_rulesets_are_left_alone():
     github = GitHub()
-    github.rulesets[7] = {"id": 7, "name": "tags"}
+    github.rulesets[7] = {"id": 7, "name": "another"}
     setup(github, lambda _: None)
-    assert github.rulesets[7] == {"id": 7, "name": "tags"}
+    assert github.rulesets[7] == {"id": 7, "name": "another"}
 
 
 @pytest.mark.parametrize(
