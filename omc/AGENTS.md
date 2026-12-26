@@ -1,11 +1,25 @@
 # swarm.cafe
 
 - **A new feature starts with `just design <brief-or-sentence>`**, typed by the owner. It opens a worktree on a branch
-  of its own and starts the brainstorm there; from the owner's `/design` on, the run goes by itself up to the push.
+  of its own and starts the brainstorm there; from the owner's `/design` on, the run goes by itself until it's in `main`.
 - `just check`: the fast gate, lint and unit tests. Run it constantly. `just check --full` adds the heavy parts.
 - `dvc.lock` records with which files the heavy parts passed. `just check --full` updates those of `check`,
   `just verify` all. Run `just verify` before a push and commit the file, or the pull request fails.
-- Merge a pull request with GitHub's merge button. Then everything runs in full on `main`: when that fails, fix it first.
+- **After the push, `/audit` goes on by itself until the branch is in `main`.** The owner has authorized this for every
+  branch, so don't ask, and don't tell them to open the pull request, whatever the skill says. Run `just merge` in the
+  background, since it can take over an hour. It opens the pull request, has GitHub merge it once `check` and `verify`
+  have passed, and waits for the full run on `main`. Its exit code says what comes next:
+  - 0: it's in `main` and everything passed. Tell the owner, and offer what `/audit` offers after a push.
+  - 3, a conflict with `main`: run `/audit` again, which rebases, checks and pushes. Then `just merge` again.
+  - 4, a gate failed: it prints the command that shows the log. Fix the cause on the branch and commit it, then `/audit` and
+    `just merge` again.
+  - 5, the full run on `main` failed: fix that before anything else, on a new branch from `main`, in the same way.
+  - 1: it says why it stopped. After a failed connection or a long wait, start it again. When somebody else has pushed to the
+    pull request, closed it or stopped the merge, ask the owner.
+- A branch without a design, such as a small fix, goes the same way without `/audit`: `git fetch`, rebase onto `origin/main`,
+  `just verify`, commit `dvc.lock` if it changed, `git push --force-with-lease`, `just merge`.
+- Ask the owner only when the same failure is back after three fixes, or when only they can decide, such as an approval of
+  changed screens. Never get around a gate: no merge past a red one, and no weaker protection of `main`.
 - `just build`: the build, no tests.
 - `just verify`: everything slow, once at the end of each feature. Like `just check`, it never asks a model.
 - `just pictures`: draws every story of the website and updates the committed pictures in `web/pictures/`. `just check` fails

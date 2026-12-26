@@ -90,7 +90,8 @@ comparison, the replay and the crashes.
   outdated. `just verify` brings all of them up to date.
 - **After the merge**, everything runs in full on `main`, whatever `dvc.lock` says. So does every release. A record that
   somebody made up, or two changes that don't fit together, are found there, when they are already in `main`.
-- A pull request can be merged with GitHub's merge button when `check` and `verify` have passed. It may be behind `main`.
+- `just merge` opens the pull request of a pushed branch, and GitHub merges it when `check` and `verify` have passed. It may be
+  behind `main`, but not in conflict with it. Then `just merge` waits for the full run on `main`.
 - When `dvc.lock` has a conflict, take either side and run `just verify`.
 - `just ci-setup` puts the protection of `main` and the repository's security settings in place.
 
