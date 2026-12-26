@@ -108,6 +108,15 @@ PARTS: dict[str, Part] = {
     # Docker, the machine's network and the internet can change without any file of ours
     "docker": Part([sys.executable, "-m", "pytest", "tests/docker", "-n", "4", "-m", "docker"], 4, None, {"verify"}),
     "pyright": Part([sys.executable, "-m", "pyright"], 2, None, {"check", "verify"}),
+    # light, although they read only files: a pull request would leave out a heavy part, and a changed look with it
+    "web-types": Part([sys.executable, "-m", "website", "types"], 1, None, {"check", "verify"}),
+    "web-lint": Part([sys.executable, "-m", "website", "lint"], 1, None, {"check", "verify"}),
+    "web-tests": Part([sys.executable, "-m", "website", "tests"], 2, None, {"check", "verify"}),
+    "pictures": Part(
+        [sys.executable, "-m", "website", "pictures", "check", "--workers", "4"], 4, None, {"check", "verify"}
+    ),
+    # whether it passes also depends on main, which no input could say
+    "approvals": Part([sys.executable, "-m", "reviews.approvals"], 1, None, {"verify"}),
     "links": Part(["just", "links-check"], 1, None, {"check", "verify"}),
     "ruff-check": Part([sys.executable, "-m", "ruff", "check", "."], 1, None, {"check", "verify"}),
     "ruff-format": Part([sys.executable, "-m", "ruff", "format", "--check", "."], 1, None, {"check", "verify"}),

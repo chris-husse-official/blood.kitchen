@@ -65,6 +65,7 @@ the core, the core saves it, and the workflow asks its transitions again.
 | agents of any provider and model | ACPX |
 | isolation | Docker |
 | the website | React, and React Flow for the workflow |
+| drawing and comparing the website's pictures | Storybook, Playwright, and Chromium from Nix |
 | checking the workflow | TLA+ and TLC, only in `check --full` and `verify` |
 | proving migrations | CQL, only when one is written |
 

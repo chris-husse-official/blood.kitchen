@@ -2,7 +2,7 @@
 
 **Goal:** changes that a person should see wait for you, and everything else goes through without you.
 
-**Builds on:** steps 3 to 5, and `ui-reviews`.
+**Builds on:** steps 3 to 5, and the review page, which is in `web/src/review/` already.
 
 ## Decided already
 
@@ -17,7 +17,10 @@
 - **Waiting for you:** the epic doesn't go on until you're done. Other epics aren't held up.
 - **The link:** a message in the epic's thread, such as "4 screens changed, 1 of them unexpected", and an item in Activity
   that is marked until you've answered.
-- **Reviews on the website:** a list of all open and finished ones, with their rounds.
+- **Reviews on the website:** a list of all open and finished ones, with their rounds. The page for one review exists and
+  stays as it is. It gets and saves everything through its `ReviewSource` (`web/src/review/api.ts`), so only what is behind that
+  moves: from the small server in `reviews/` to the swarm.
+- **The answers** move too, from files in `docs/reviews/screens/` to the swarm's database.
 - **Your answer:** Done without comments lets the epic go on. Comments become findings, and the epic goes back to In
   Progress.
 - **For every website project**, not only swarm.cafe: the settings say how its pictures are made and where they are.

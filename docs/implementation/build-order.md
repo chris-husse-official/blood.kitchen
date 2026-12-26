@@ -18,7 +18,6 @@
 
 - Every step has a brief in `tasks/`, named after its number.
 - Step 4 has two briefs: `step-4-chat-core` can be built while step 3 is running, and `step-4-chat` comes after both.
-- One brief without a number can be built while step 1 is running: `ui-reviews`, which has to be there before step 5.
 - The prototype is in the Git remote `prototype`, on the branch `spike/prototype`. It's only a reference, above all for the
   website's layout and its dark theme.
 - Every step brings its tests, as described in [Testing](../architecture/testing.md). From step 2 on, that includes
