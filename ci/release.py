@@ -1,53 +1,54 @@
-"""Makes an official release of the commit that is checked out: `python -m ci.release`, in the release workflow.
+"""Makes an official release of the commit that is checked out: `python -m ci.release <run number>`, in the release
+workflow.
 
 Only the standard library, because the workflow runs it without the project's packages.
 """
 
+import argparse
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 
-VERSION = re.compile(r"(v\d{4}\.\d{2}\.\d{2})(?:\.(\d+))?")
+VERSION = re.compile(r"v\d{4}\.\d{2}\.\d{2}\.\d+")
 
 Call = Callable[[list[str]], str]  # runs a command and returns what it prints, and raises when it fails
 
 
 class AlreadyReleased(Exception):
-    """The commit already has the tag of a release."""
+    """A release already contains the commit."""
 
 
 def call(command: list[str]) -> str:
     return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
-def next_version(day: date, tags: Iterable[str]) -> str:
-    """The date, and from the second release of a day on also its number."""
-    first = f"v{day:%Y.%m.%d}"
-    versions = [found for tag in tags if (found := VERSION.fullmatch(tag))]
-    numbers = [int(found[2] or 1) for found in versions if found[1] == first]
-    return f"{first}.{max(numbers) + 1}" if numbers else first
+def version(day: date, number: int) -> str:
+    return f"v{day:%Y.%m.%d}.{number}"
 
 
-def release(day: date, call: Call) -> str:
+def release(day: date, number: int, call: Call) -> str:
     commit = call(["git", "rev-parse", "HEAD"]).strip()
-    for tag in call(["git", "tag", "--points-at", "HEAD"]).splitlines():
+    # a later release counts too: else repeating an old run would make an older commit the latest release
+    for tag in call(["git", "tag", "--contains", "HEAD"]).splitlines():
         if VERSION.fullmatch(tag):
-            raise AlreadyReleased(f"this commit is already released as {tag}")
-    version = next_version(day, call(["git", "tag", "--list"]).splitlines())
+            raise AlreadyReleased(f"nothing to release: {tag} already contains this commit")
+    name = version(day, number)
     # the tag goes to the commit that was tested, even if main has moved since
-    create = ["gh", "release", "create", version, "--target", commit, "--title", f"swarm.cafe {version}"]
+    create = ["gh", "release", "create", name, "--target", commit, "--title", f"swarm.cafe {name}"]
     call([*create, "--generate-notes", "--latest"])
-    return version
+    return name
 
 
-def main() -> int:
+def main(arguments: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m ci.release", description="Releases the checked-out commit.")
+    parser.add_argument("number", type=int, help="the number of the workflow's run, the last part of the version")
+    number = parser.parse_args(arguments).number
     try:
-        print(release(datetime.now(UTC).date(), call))
-    except AlreadyReleased as refused:
-        print(refused, file=sys.stderr)
-        return 1
+        print(release(datetime.now(UTC).date(), number, call))
+    except AlreadyReleased as reason:
+        print(reason)
     return 0
 
 

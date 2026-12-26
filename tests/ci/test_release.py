@@ -4,44 +4,23 @@ from datetime import date
 
 import pytest
 
-from ci.release import AlreadyReleased, next_version, release
+from ci.release import AlreadyReleased, main, release, version
 
 DAY = date(2026, 12, 26)
 
 
-@pytest.mark.parametrize(
-    "tags, version",
-    [
-        ([], "v2026.12.26"),
-        (["v2026.12.25", "v2026.12.25.2", "v0.1.0", "something"], "v2026.12.26"),
-        (["v2026.12.26"], "v2026.12.26.2"),
-        (["v2026.12.26", "v2026.12.26.9", "v2026.12.26.2"], "v2026.12.26.10"),
-        (["v2026.12.26.10", "v2026.12.26.9"], "v2026.12.26.11"),
-        (["v2026.12.26-test", "v2026.12.260"], "v2026.12.26"),
-    ],
-)
-def test_the_version_is_the_day_and_then_counts(tags: list[str], version: str):
-    assert next_version(DAY, tags) == version
-
-
-def test_months_and_days_have_two_digits():
-    assert next_version(date(2027, 1, 5), []) == "v2027.01.05"
-
-
 class Commands:
-    """Stands in for git and gh: this commit, with these tags on it, in a repository with these tags."""
+    """Stands in for git and gh: this commit, contained in these tags."""
 
-    def __init__(self, here: list[str], tags: list[str]) -> None:
-        self.here, self.tags, self.ran = here, tags, list[list[str]]()
+    def __init__(self, tags: list[str]) -> None:
+        self.tags, self.ran = tags, list[list[str]]()
 
     def __call__(self, command: list[str]) -> str:
         self.ran.append(command)
         match command:
             case ["git", "rev-parse", "HEAD"]:
                 return "abc123\n"
-            case ["git", "tag", "--points-at", "HEAD"]:
-                return "\n".join(self.here)
-            case ["git", "tag", "--list"]:
+            case ["git", "tag", "--contains", "HEAD"]:
                 return "\n".join(self.tags)
             case ["gh", "release", "create", *_]:
                 return ""
@@ -49,19 +28,44 @@ class Commands:
                 raise AssertionError(command)
 
 
+def test_the_version_is_the_day_and_the_number_of_the_run():
+    assert version(date(2026, 12, 26), 43) == "v2026.12.26.43"
+    assert version(date(2027, 1, 5), 1) == "v2027.01.05.1"
+
+
 def test_the_tested_commit_is_released_as_the_latest_with_notes():
-    commands = Commands([], ["v2026.12.26"])
-    assert release(DAY, commands) == "v2026.12.26.2"
-    created = ["gh", "release", "create", "v2026.12.26.2", "--target", "abc123", "--title", "swarm.cafe v2026.12.26.2"]
-    assert commands.ran[-1] == [*created, "--generate-notes", "--latest"]
+    commands = Commands([])
+    assert release(DAY, 43, commands) == "v2026.12.26.43"
+    created = ["gh", "release", "create", "v2026.12.26.43", "--target", "abc123"]
+    assert commands.ran[-1] == [*created, "--title", "swarm.cafe v2026.12.26.43", "--generate-notes", "--latest"]
 
 
-def test_a_released_commit_is_refused_and_the_tag_named():
-    commands = Commands(["v2026.12.24"], ["v2026.12.24"])
-    with pytest.raises(AlreadyReleased, match="v2026.12.24"):
-        release(DAY, commands)
+def test_a_commit_that_a_release_contains_isnt_released_again():
+    commands = Commands(["v2026.12.26.41"])
+    with pytest.raises(AlreadyReleased, match="v2026.12.26.41"):
+        release(DAY, 43, commands)
     assert not any(command[0] == "gh" for command in commands.ran)
 
 
 def test_a_tag_that_is_no_version_doesnt_count_as_released():
-    assert release(DAY, Commands(["something"], ["something"])) == "v2026.12.26"
+    assert release(DAY, 43, Commands(["something", "v2026.12.26.1-test"])) == "v2026.12.26.43"
+
+
+def test_repeating_an_old_run_succeeds_and_says_why(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    commands = Commands(["v2026.12.26.41"])
+    monkeypatch.setattr("ci.release.call", commands)
+    assert main(["43"]) == 0
+    assert "v2026.12.26.41" in capsys.readouterr().out
+    assert not any(command[0] == "gh" for command in commands.ran)
+
+
+@pytest.mark.parametrize("arguments", [[], ["x"]])
+def test_without_a_number_nothing_is_released(monkeypatch: pytest.MonkeyPatch, arguments: list[str]):
+    commands = Commands([])
+    monkeypatch.setattr("ci.release.call", commands)
+    with pytest.raises(SystemExit) as stopped:
+        main(arguments)
+    assert stopped.value.code not in (0, None)
+    assert commands.ran == []

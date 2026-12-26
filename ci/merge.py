@@ -1,7 +1,8 @@
 """Brings the pushed branch into main: `just merge`.
 
-It opens the pull request, tells GitHub to merge it once both gates have passed, and waits, also for the full run on
-main afterwards. It changes nothing in the checkout: what is needed next is said, and shown by the exit code.
+It opens the pull request, tells GitHub to merge it once both gates have passed, and waits until the branch is in main.
+The full run and the release follow by themselves. It changes nothing in the checkout: what is needed next is said, and
+shown by the exit code.
 """
 
 import json
@@ -19,14 +20,13 @@ from ci.setup import REQUIRED_CHECKS, Call, call, repository
 MERGED = 0
 CONFLICT = 3  # main has changed the same lines: rebase
 FAILED = 4  # a gate failed on the pull request
-BROKEN_MAIN = 5  # merged, but the full run on main failed
 
 PAUSE = 30.0  # seconds between two looks
 LOOKS = 360  # three hours, longer than all jobs may take
 PATIENCE = 10  # looks in a row that may fail, for example without a connection
 
 PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}  # GitHub merges with these
-FIELDS = "state,mergeable,headRefOid,url,mergeCommit,statusCheckRollup,autoMergeRequest"
+FIELDS = "state,mergeable,headRefOid,url,statusCheckRollup,autoMergeRequest"
 AUTHORS = re.compile(r"^Co-Authored-By: .*\n?", re.MULTILINE)
 GENERATED = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
 
@@ -44,10 +44,7 @@ def merge(call: Call, say: Callable[[str], None], sleep: Callable[[float], None]
     head = call(["git", "rev-parse", "HEAD"], None).strip()
     look = _Looking(call, sleep, repository(call))
     number = _pull_request(look, branch, head)
-    merged = _wait_for_the_merge(look, say, number, branch, head)
-    if isinstance(merged, int):
-        return merged
-    return _wait_for_main(look, say, merged)
+    return _wait_for_the_merge(look, say, number, branch, head)
 
 
 class _Looking:
@@ -105,16 +102,16 @@ def _pull_request(look: _Looking, branch: str, head: str) -> str:
     return look.gh(*create, given=f"{text}\n").strip().rpartition("/")[2]
 
 
-def _wait_for_the_merge(look: _Looking, say: Callable[[str], None], number: str, branch: str, head: str) -> str | int:
-    """The commit on main, or why there is none. Then GitHub doesn't merge by itself any more: a later push hasn't been
-    checked here yet."""
+def _wait_for_the_merge(look: _Looking, say: Callable[[str], None], number: str, branch: str, head: str) -> int:
+    """The exit code. Without a merge, GitHub doesn't merge by itself any more: a later push hasn't been checked here
+    yet."""
     waiting = _Waiting(look, say, number, branch, head)
     try:
         ended = look.until(lambda: json.loads(look.gh("pr", "view", number, "--json", FIELDS)), waiting.decide)
     except Refused:
         waiting.give_up()
         raise
-    if isinstance(ended, int):
+    if ended != MERGED:
         waiting.give_up()
     return ended
 
@@ -129,7 +126,7 @@ class _Waiting:
     asked: bool = False  # whether GitHub was told to merge
     without: int = 0  # looks in a row at which it no longer wanted to
 
-    def decide(self, now: dict[str, Any]) -> str | int | None:
+    def decide(self, now: dict[str, Any]) -> int | None:
         url = now["url"]
         if now["headRefOid"] != self.head:
             if self.look.pushed(self.branch) == self.head:
@@ -137,7 +134,7 @@ class _Waiting:
             raise Refused(f"Somebody has pushed something else to {url}. Ask the owner.")
         if now["state"] == "MERGED":
             self.say(f"Merged: {url}")
-            return str(now["mergeCommit"]["oid"])
+            return MERGED
         if now["state"] == "CLOSED":
             raise Refused(f"Somebody has closed {url}. Ask the owner.")
         if now["mergeable"] == "CONFLICTING":
@@ -183,24 +180,6 @@ def _failed(checks: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
         for name, one in sorted(newest.items())
         if one["conclusion"] not in PASSED
     ]
-
-
-def _wait_for_main(look: _Looking, say: Callable[[str], None], commit: str) -> int:
-    say("Now everything runs in full on main.")
-
-    def decide(runs: list[dict[str, Any]]) -> int | None:
-        if not runs or runs[0]["status"] != "completed":
-            return None  # it takes a moment until the run is there
-        if runs[0]["conclusion"] == "success":
-            say("Everything has passed on main.")
-            return MERGED
-        say(
-            f"The full run on main ended with {runs[0]['conclusion']}: {runs[0]['url']}. Fix it first, on a new branch."
-        )
-        return BROKEN_MAIN
-
-    find = ["run", "list", "--workflow", "ci.yml", "--event", "push", "--commit", commit]
-    return look.until(lambda: json.loads(look.gh(*find, "--json", "status,conclusion,url")), decide)
 
 
 def main() -> int:

@@ -29,7 +29,7 @@ try-task repository task-file:
 ci-setup:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m ci.setup
 
-# Brings the pushed branch into main: opens the pull request, merges it when CI has passed, and waits for the run on main
+# Brings the pushed branch into main: opens the pull request, and has GitHub merge it when CI has passed
 merge:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m ci.merge
 

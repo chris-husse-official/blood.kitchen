@@ -8,7 +8,7 @@
 |---|---|---|
 | `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, the website's own checks and the pictures of its stories | all the time |
 | `check --full` | everything in `check`, crashes of the main epic, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
-| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push |
+| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
@@ -88,10 +88,16 @@ comparison, the replay and the crashes.
 - When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
 - **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is
   outdated. `just verify` brings all of them up to date.
-- **After the merge**, everything runs in full on `main`, whatever `dvc.lock` says. So does every release. A record that
-  somebody made up, or two changes that don't fit together, are found there, when they are already in `main`.
 - `just merge` opens the pull request of a pushed branch, and GitHub merges it when `check` and `verify` have passed. It may be
-  behind `main`, but not in conflict with it. Then `just merge` waits for the full run on `main`.
+  behind `main`, but not in conflict with it. `just merge` ends when the branch is in `main`.
+- **After the merge**, `release.yml` runs everything in full on `main`, whatever `dvc.lock` says, one run at a time. Of the
+  waiting runs only the newest stays, and it covers all merges before it. A record that somebody made up, or two changes
+  that don't fit together, are only found there, when they are already in `main`.
+- **When both gates pass**, the tested commit gets a tag and a GitHub release, `vYYYY.MM.DD.BuildNumber`: the UTC date and the
+  number of the run. Failed and replaced runs leave gaps in the numbers.
+- **When one fails**, there is no release, and merging goes on. The next green run releases everything since the last release.
+- Repeating an old run whose commit is in a release creates nothing. Don't repeat one while another is waiting, since it
+  takes the waiting one's place.
 - When `dvc.lock` has a conflict, take either side and run `just verify`.
 - `just ci-setup` puts the protection of `main` and the repository's security settings in place.
 
