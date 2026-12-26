@@ -87,9 +87,11 @@ comparison, the replay and the crashes.
 - When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
 - **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is
   outdated. `just verify` brings all of them up to date.
-- **In the merge queue**, before a change gets into `main`, everything runs in full, whatever `dvc.lock` says. So does
-  every push to `main`, and every release. A record that somebody made up is found there.
+- **After the merge**, everything runs in full on `main`, whatever `dvc.lock` says. So does every release. A record that
+  somebody made up, or two changes that don't fit together, are found there, when they are already in `main`.
+- A pull request can be merged with GitHub's merge button when `check` and `verify` have passed. It may be behind `main`.
 - When `dvc.lock` has a conflict, take either side and run `just verify`.
+- `just ci-setup` puts the protection of `main` and the repository's security settings in place.
 
 | Limit | On your machine | On a pull request | In full in CI |
 |---|---|---|---|

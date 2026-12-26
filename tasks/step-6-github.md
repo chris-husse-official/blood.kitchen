@@ -40,5 +40,4 @@ GitLab, and the other connectors. Proposals for a faster CI are step 7.
 
 ## To settle in the design
 
-- How the swarm merges into a `main` with a linear history, if `ci-and-releases` left that open.
 - Which test repository on GitHub is used, and when its tests run. You have to create it or agree to it.

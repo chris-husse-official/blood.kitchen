@@ -1,5 +1,6 @@
 """What the workflows promise, read from their files: GitHub is never asked."""
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -7,7 +8,7 @@ from typing import Any
 import yaml
 
 from checks import stamp
-from ci.setup import REQUIRED_CHECKS, RULESET
+from ci.setup import REQUIRED_CHECKS
 
 GATES = {"check": (10, 20), "verify": (30, 60)}  # the minutes on a pull request, and for everything in full
 FULL = {gate: f"just {gate} --full" for gate in GATES}
@@ -30,10 +31,14 @@ def step(job: dict[str, Any], **wanted: Any) -> dict[str, Any]:
     return found
 
 
-def test_ci_runs_for_pull_requests_the_queue_and_main():
+def checkout_of(job: dict[str, Any]) -> dict[str, Any]:
+    (found,) = [one for one in steps(job) if one.get("uses", "").startswith("actions/checkout@")]
+    return found
+
+
+def test_ci_runs_for_pull_requests_and_main():
     assert workflow("ci")["on"] == {
         "pull_request": {"branches": ["main"]},
-        "merge_group": {"types": ["checks_requested"], "branches": ["main"]},
         "push": {"branches": ["main"]},
     }
 
@@ -54,7 +59,7 @@ def test_the_jobs_are_the_two_gates_with_their_limits():
         assert job["name"] == gate  # the protection of main requires it by this name
         assert job["runs-on"] == "ubuntu-24.04"
         assert "if" not in job and "needs" not in job  # a skipped job would count as passed
-        # only a pull request may rely on dvc.lock: in the queue and on main everything runs
+        # only a pull request may rely on dvc.lock: on main everything runs
         run = step(job, run=f"just {gate} ${{{{ github.event_name == 'pull_request' && '--recorded' || '--full' }}}}")
         assert run["timeout-minutes"] == f"${{{{ github.event_name == 'pull_request' && {short} || {full} }}}}"
         assert short < full < job["timeout-minutes"]
@@ -63,7 +68,7 @@ def test_the_jobs_are_the_two_gates_with_their_limits():
 
 def test_the_commit_that_was_pushed_is_tested_not_githubs_own_merge():
     for job in workflow("ci")["jobs"].values():
-        checkout = step(job, uses="actions/checkout@v7.0.1")
+        checkout = checkout_of(job)
         assert checkout["with"] == {
             "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
             "fetch-depth": 0,
@@ -81,12 +86,6 @@ def test_the_gates_own_limit_never_ends_a_full_check_early():
     for name in ("ci", "release"):
         (ran,) = [one for one in steps(workflow(name)["jobs"]["check"]) if one.get("run", "").startswith("just check")]
         assert ran["env"] == {"CHECK_MINUTES": GATES["check"][1]}
-
-
-def test_the_queue_waits_longer_than_a_job_may_take():
-    (queue,) = [rule["parameters"] for rule in RULESET["rules"] if rule["type"] == "merge_queue"]
-    longest = max(job["timeout-minutes"] for job in workflow("ci")["jobs"].values())
-    assert queue["check_response_timeout_minutes"] > longest
 
 
 def test_verify_checks_the_design_except_on_main():
@@ -113,7 +112,7 @@ def test_a_gate_that_changes_a_file_fails(tmp_path: Path):
         assert unchanged["if"] == "success() || failure()"
         assert "git status --porcelain --untracked-files=all" in unchanged["run"]
         assert passes(unchanged, clean)
-        assert passes(unchanged, recorded)  # the queue tests on a newer main, for which it can be outdated
+        assert passes(unchanged, recorded)  # on main it can be outdated after two merges
         assert not passes(unchanged, changed)
         assert not passes(unchanged, broken)
 
@@ -125,6 +124,19 @@ def test_no_workflow_reads_a_secret_or_may_write_by_itself():
         assert workflow(file.stem)["permissions"] == {"contents": "read"}
     for job in workflow("ci")["jobs"].values():
         assert "permissions" not in job
+
+
+def test_every_action_is_pinned_to_a_commit():
+    """GitHub refuses any other, since a tag can be moved to other code. The version stands beside it for Dependabot."""
+    used = [
+        line.split("uses:")[1].strip()
+        for file in FOLDER.rglob("*.yml")
+        for line in file.read_text().splitlines()
+        if "uses:" in line and "uses: ./" not in line
+    ]
+    assert used
+    for one in used:
+        assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+", one), one
 
 
 def test_pull_requests_never_run_with_the_rights_of_main():
@@ -156,7 +168,7 @@ def test_only_the_job_that_releases_may_write_and_it_takes_the_tested_commit():
     assert [name for name, job in jobs.items() if "permissions" in job] == ["release"]
     assert jobs["release"]["permissions"] == {"contents": "write"}
     for job in jobs.values():
-        checkout = step(job, uses="actions/checkout@v7.0.1")
+        checkout = checkout_of(job)
         assert checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False}
     assert step(jobs["release"], run="uv run --no-project --python 3.14 python -m ci.release")
 

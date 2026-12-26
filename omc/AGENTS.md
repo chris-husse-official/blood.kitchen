@@ -5,6 +5,7 @@
 - `just check`: the fast gate, lint and unit tests. Run it constantly. `just check --full` adds the heavy parts.
 - `dvc.lock` records with which files the heavy parts passed. `just check --full` updates those of `check`,
   `just verify` all. Run `just verify` before a push and commit the file, or the pull request fails.
+- Merge a pull request with GitHub's merge button. Then everything runs in full on `main`: when that fails, fix it first.
 - `just build`: the build, no tests.
 - `just verify`: everything slow, once at the end of each feature. Like `just check`, it never asks a model.
 - `just e2e-tests`: a real coder builds a small task. It asks a model and costs money, so only when the owner asks for it.

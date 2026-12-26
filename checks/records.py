@@ -2,7 +2,7 @@
 
 The file is committed. So a pull request can show that its heavy parts passed, without running them again: DVC compares
 the hashes in it with the files. It proves nothing against somebody who edits it, which is why everything runs in full
-before a change gets into main.
+on main after each merge.
 """
 
 import hashlib

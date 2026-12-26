@@ -21,7 +21,7 @@ e2e-tests *args:
 try-task repository task-file:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; PYTHONPATH={{ quote(justfile_directory()) }} uv run --frozen --project {{ quote(justfile_directory()) }} python -P -m checks.try_task "$@"
 
-# Protects main on GitHub: pull requests, both gates, the merge queue. Needs an administrator, and can be repeated.
+# Sets up GitHub: how main and the releases are protected, and the security settings. Needs an administrator, and can be repeated.
 ci-setup:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m ci.setup
 
