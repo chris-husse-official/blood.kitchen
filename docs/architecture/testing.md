@@ -6,16 +6,17 @@
 
 | Gate | What it runs | When |
 |---|---|---|
-| `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites | all the time |
+| `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, the website's own checks and the pictures of its stories | all the time |
 | `check --full` | everything in `check`, crashes of the main epic, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
-| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push |
+| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
   through both answers.
-- `verify` needs Docker and the internet. `check` needs neither: there, a stand-in starts the agents and gates as
-  ordinary processes.
+- `verify` needs Docker and the internet. `check` needs no Docker: there, a stand-in starts the agents and gates as
+  ordinary processes. It needs the internet only to download the website's packages and its browser once.
+- Both need Node for the website, Nix for the browser that draws its pictures, and Git LFS for the pictures themselves.
 - What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
   they run.
 
@@ -97,3 +98,13 @@ comparison, the replay and the crashes.
 |---|---|---|---|
 | `check` | 10 minutes, also with `--full` | 10 minutes | 20 minutes |
 | `verify` | none | 30 minutes | 60 minutes |
+
+## 9. Pictures of the website
+
+- Every story has a picture in `web/pictures/`, in Git LFS. `check` draws all stories again and fails when one differs by
+  even one pixel. `just pictures` updates them.
+- The browser and the fonts come from one fixed version of nixpkgs, so every machine draws the same pictures.
+- When a branch changes pictures, you review them with `/review-screens`. Your answers are committed with the branch, in
+  `docs/reviews/screens/`.
+- `verify` fails while a changed picture has no approval or closed comment from you. An approval only holds for the two pictures
+  you saw, so a new picture on the branch or on `main` needs a new one.

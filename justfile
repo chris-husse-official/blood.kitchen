@@ -12,6 +12,10 @@ build:
 verify *args:
     @just omc gate run verify "$@"
 
+# Draws every story of the website and updates the committed pictures, web/pictures/. Needs Nix.
+pictures:
+    @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m website pictures update
+
 # Real agents on real models, only on demand. Needs Docker and CLAUDE_CODE_OAUTH_TOKEN, or a sign-in in the namespace `e2e`
 e2e-tests *args:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m pytest tests/e2e -m e2e "$@"

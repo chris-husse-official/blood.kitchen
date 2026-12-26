@@ -73,13 +73,37 @@ def test_the_commit_that_was_pushed_is_tested_not_githubs_own_merge():
             "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
             "fetch-depth": 0,
             "persist-credentials": False,
+            "lfs": True,  # the pictures of the website
         }
 
 
-def test_nothing_is_kept_between_runs():
+def test_only_the_setup_keeps_something_between_runs():
     for name in ("ci", "release"):
         for job in workflow(name)["jobs"].values():
             assert not any("actions/cache" in one.get("uses", "") for one in steps(job))
+
+
+def test_the_setup_pins_what_draws_the_pictures():
+    setup = yaml.safe_load((FOLDER / "actions/setup/action.yml").read_text())["runs"]
+    used = {name: one for one in steps(setup) for name, _, _ in [one["uses"].partition("@")]}
+    node = used["actions/setup-node"]["with"]
+    assert node["node-version-file"] == ".node-version"
+    assert (stamp.ROOT / node["cache-dependency-path"]).exists()
+    cache = used["nix-community/cache-nix-action"]["with"]
+    read = ["website/nixpkgs.json", "website/browser.py"]  # the version, and the list of the packages
+    assert f"hashFiles({', '.join(f"'{file}'" for file in read)})" in cache["primary-key"]
+    assert all((stamp.ROOT / file).exists() for file in read)
+    names = list(used)
+    assert names.index("cachix/install-nix-action") < names.index("nix-community/cache-nix-action")
+    for name in ("actions/setup-node", "cachix/install-nix-action", "nix-community/cache-nix-action"):
+        assert re.fullmatch(r"[0-9a-f]{40}", used[name]["uses"].partition("@")[2])
+
+
+def test_installing_nix_leaves_temporary_files_outside_the_home_folder():
+    """Else the containers of the tests get mounts below it, and an empty home folder to hold them."""
+    setup = yaml.safe_load((FOLDER / "actions/setup/action.yml").read_text())["runs"]
+    (nix,) = [one for one in steps(setup) if one["uses"].startswith("cachix/install-nix-action@")]
+    assert nix["env"] == {"TMPDIR": "/tmp"}
 
 
 def test_the_gates_own_limit_never_ends_a_full_check_early():
@@ -167,9 +191,12 @@ def test_only_the_job_that_releases_may_write_and_it_takes_the_tested_commit():
     jobs = workflow("release")["jobs"]
     assert [name for name, job in jobs.items() if "permissions" in job] == ["release"]
     assert jobs["release"]["permissions"] == {"contents": "write"}
-    for job in jobs.values():
+    for name, job in jobs.items():
         checkout = checkout_of(job)
-        assert checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False}
+        pictures = {"lfs": True} if name in GATES else {}
+        assert (
+            checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False} | pictures
+        )
     assert step(jobs["release"], run="uv run --no-project --python 3.14 python -m ci.release")
 
 

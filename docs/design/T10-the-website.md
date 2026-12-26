@@ -57,7 +57,8 @@
 
 ### T10.8 Look and safety
 
-- [R10.8-1] You can choose between several themes, and the browser remembers your choice.
+- [R10.8-1] The website supports themes. For now there is one, a dark one.
+  (owner 2026-12-26)
 - [R10.8-2] What an employee writes is only ever shown as a message. It can't do anything in your browser.
 - [R10.8-3] The website can only be opened on the machine the swarm runs on.
 

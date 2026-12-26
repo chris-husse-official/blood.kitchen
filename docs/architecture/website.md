@@ -9,6 +9,8 @@
   from other websites.
 - It loads the data of a page once. After that, the swarm sends it every change.
 - After a lost connection, it catches up on what it missed.
+- The review page has a small server of its own until step 5b of the [build order](../implementation/build-order.md). It
+  follows the same rules: only on your machine, and no requests from other websites.
 
 ## 2. What you can do on it
 
@@ -29,8 +31,11 @@
 | Run | what an agent did, live or afterwards |
 | Speed | every time that has a limit, and why CI and reviews fail |
 | Settings | the settings, and whether each connection works |
+| Review | every screen that a branch changes, before and after, for you to approve or comment on |
 
-Layout and themes are those of the prototype, built new.
+- The layout is the prototype's, built new.
+- There is one theme, a dark one. All colours are named values in one file, and no component has a colour of its own. So
+  another theme is another set of values for the same names.
 
 ## 4. Drawing the workflow
 
@@ -45,4 +50,6 @@ Layout and themes are those of the prototype, built new.
 ## 6. Building and testing it
 
 - The finished website is part of the installation, so it's there right after installing.
+- Every page and component has stories, which show it with made-up data. Each story has a committed picture that it has to
+  match exactly, see [Testing](testing.md#9-pictures-of-the-website).
 - Tests open every page in a real browser, with a swarm that has data in it.

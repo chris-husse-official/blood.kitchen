@@ -2,7 +2,7 @@
 
 **Goal:** you see everything the swarm knows, live, and talk to the team in the browser.
 
-**Builds on:** steps 4 and 4b, and `ui-reviews`, which brings the first components, Storybook and the review page.
+**Builds on:** steps 4 and 4b, and what `web/` has already: the first components, Storybook and the review page.
 
 ## What to build
 

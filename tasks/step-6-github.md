@@ -9,6 +9,8 @@
 - **The GitHub connector** for merge requests: open, listen, reply and merge, with its sign-in through `swarmcafe auth`.
 - **The CI agent on real projects:** rebasing, the whole suite on your machine or in the project's CI, minor fixes, and
   sending back real problems.
+- **Projects with Git LFS, like this repository:** worktrees hold the real files and new ones are committed through Git LFS,
+  although the swarm's Git ignores your settings. The containers of this repository's gates need Node, Nix and Git LFS.
 - **Release:** only the commit that passed CI, only on the `main` it was tested with, or back to CI.
 - **Reviews from outside:** requested changes become findings, questions are answered, and required approvals are waited
   for.
