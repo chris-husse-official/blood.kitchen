@@ -292,6 +292,107 @@ def test_a_finding_can_be_settled_by_a_task_that_is_done(store: Store):
         take(con, epic, "product-approved", "code_review")
 
 
+def test_only_protected_files_are_solved_and_only_once(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+    with store.transaction() as con:
+        came_in = result(con, epic, "main_in", ok=0, base=MAIN)
+        plain = finding(con, epic, came_in, conflicts='["a"]')
+        guarded = finding(con, epic, came_in, conflicts='["a", "b"]', protected='["b"]')
+    solve = "UPDATE finding SET solution = ? WHERE id = ?"
+    settle = "UPDATE finding SET settled = 'solved', settled_by = event WHERE id = ?"
+    with pytest.raises(sqlite3.IntegrityError, match="protected"), store.transaction() as con:
+        con.execute(solve, ("s1", plain))
+    with pytest.raises(sqlite3.IntegrityError, match="solution"), store.transaction() as con:
+        con.execute(settle, (guarded,))
+    with store.transaction() as con:
+        con.execute(solve, ("s1", guarded))
+        con.execute(settle, (guarded,))
+    with refused(store, "what-was-handed-in-stays") as con:
+        con.execute(solve, ("s2", guarded))
+    for column in ("conflicts", "protected"):
+        with refused(store, "what-was-handed-in-stays") as con:
+            con.execute(f"UPDATE finding SET {column} = '[]' WHERE id = ?", (guarded,))
+
+
+def test_main_that_came_in_has_a_commit(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+    with pytest.raises(sqlite3.IntegrityError), store.transaction() as con:
+        result(con, epic, "main_in", ok=1, base=MAIN)
+    with store.transaction() as con:
+        result(con, epic, "main_in", ok=1, base=MAIN, sha=SHA)
+
+
+def test_a_question_is_passed_on_and_never_comes_back(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "blocked", came_from="in_progress")
+    world.save(store)
+    with store.transaction() as con:
+        asked = con.execute("SELECT question FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+
+    def pass_on(con: sqlite3.Connection, by: str, to: str, question: int = asked) -> None:
+        insert(con, "passed_on", id=event(con), question=question, by_role=by, to_role=to, text="Not mine")
+
+    with refused(store, "only-a-question-is-passed-on") as con:
+        pass_on(con, DEV, PM, result(con, task, "failure", text="No connection"))
+    with store.transaction() as con:
+        pass_on(con, "owner", DEV)
+        pass_on(con, DEV, PM)
+    with refused(store, "a-question-never-comes-back") as con:
+        pass_on(con, PM, DEV)
+    with store.transaction() as con:
+        pass_on(con, PM, "owner")  # but you can always be asked
+
+
+def test_what_was_noted_or_seen_stays(store: Store):
+    world = World()
+    epic = world.epic("product_review")
+    task = world.task(world.story(world.epic()), "blocked", came_from="in_progress")
+    world.save(store)
+    with store.transaction() as con:
+        asked = con.execute("SELECT question FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+        visit = con.execute("SELECT visit FROM ticket WHERE id = ?", (epic,)).fetchone()[0]
+        work = event(con)
+        insert(con, "work", id=work, ticket=epic, visit=visit, role=PM, employee="Pia")
+        insert(con, "protected_change", id=event(con), ticket=epic, work=work, sha=SHA, files='["a"]')
+        insert(con, "passed_on", id=event(con), question=asked, by_role=DEV, to_role=PM, text="Not mine")
+        insert(con, "note", id=event(con), ticket=epic, role=PM, text="It's slow")
+        insert(con, "project_folder", id=event(con), files='["a"]')
+    for table in ("protected_change", "passed_on", "note", "project_folder"):
+        for change in (f"DELETE FROM {table}", f"UPDATE {table} SET id = id"):
+            with refused(store, "what-was-handed-in-stays") as con:
+                con.execute(change)
+
+
+def test_what_is_noted_passed_on_or_changed_says_what(store: Store):
+    world = World()
+    epic = world.epic("product_review")
+    task = world.task(world.story(world.epic()), "blocked", came_from="in_progress")
+    world.save(store)
+    with store.transaction() as con:
+        asked = con.execute("SELECT question FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+        visit = con.execute("SELECT visit FROM ticket WHERE id = ?", (epic,)).fetchone()[0]
+        work = event(con)
+        insert(con, "work", id=work, ticket=epic, visit=visit, role=PM, employee="Pia")
+    note = {"ticket": epic, "role": PM, "text": "It's slow"}
+    passed = {"question": asked, "by_role": DEV, "to_role": PM, "text": "Not mine"}
+    changed = {"ticket": epic, "work": work, "sha": SHA, "files": '["a"]'}
+    for table, right, wrong, check in (
+        ("note", note, {"text": ""}, "text <> ''"),
+        ("passed_on", passed, {"text": ""}, "text <> ''"),
+        ("passed_on", passed, {"to_role": DEV}, "by_role <> to_role"),
+        ("protected_change", changed, {"files": "[]"}, "files <> '[]'"),
+    ):
+        with pytest.raises(sqlite3.IntegrityError, match=re.escape(check)), store.transaction() as con:
+            insert(con, table, id=event(con), **right | wrong)
+    with store.transaction() as con:
+        for table, right in (("note", note), ("passed_on", passed), ("protected_change", changed)):
+            insert(con, table, id=event(con), **right)
+
+
 def test_a_finding_that_comes_in_settled_is_checked_too(store: Store):
     world = World()
     epic, other = world.epic("product_review"), world.epic()
@@ -578,6 +679,25 @@ def test_PlanIsFixed_is_refused(store: Store):
             version(con, fixed, covers=[1])
     with store.transaction() as con:
         ask(con, task)
+        version(con, task, covers=[1])
+
+
+def test_PlanIsFixed_looks_at_who_has_the_question_now(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    task = world.task(story, "blocked", came_from="in_progress", asked="owner")
+    world.save(store)
+
+    def pass_on(by: str, to: str) -> None:
+        with store.transaction() as con:
+            asked = con.execute("SELECT question FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+            insert(con, "passed_on", id=event(con), question=asked, by_role=by, to_role=to, text="Not mine")
+
+    pass_on("owner", DEV)
+    with store.transaction() as con:
+        version(con, task, covers=[1])
+    pass_on(DEV, PM)
+    with refused(store, "PlanIsFixed") as con:
         version(con, task, covers=[1])
 
 

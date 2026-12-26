@@ -98,7 +98,7 @@ def test_a_second_serve_says_where_the_first_is(tmp_path: Path, project: Project
 @pytest.mark.rule("R1.2-5")
 def test_settings_apply_from_the_next_start(tmp_path: Path, project: Project):
     with opened(tmp_path, project) as (there, swarmcafe):
-        one, two = there.tasks(there.epic("swarm ask dev_lead Well", "swarm ask dev_lead Well"))
+        one, two = there.tasks(there.epic("swarm ask owner Well", "swarm ask owner Well"))
         there.close()
         config = there.home.config
 
@@ -178,13 +178,9 @@ def test_it_says_one_line_for_each_thing(tmp_path: Path, project: Project):
     """Also when an agent asks something in several lines."""
     with opened(tmp_path, project) as (there, swarmcafe):
         (task,) = there.tasks(there.epic(f"echo one > one\n{HAND_IN}"))
-        there.approves = False
-        there.until(lambda: there.ends(task) == ["handed_in"])
-        there.approves = True
-        while there.play():  # both reviews, but the merge isn't started
-            pass
-        assert there.state(task) == "release"
-        (waiting,) = there.tasks(there.epic("swarm ask dev_lead \"$(printf 'What\\nnow?')\""))
+        # the last review is handed in, but the merge isn't started
+        there.until(lambda: there.state(task) == "release")
+        (waiting,) = there.tasks(there.epic("swarm ask owner \"$(printf 'What\\nnow?')\""))
         there.close()
         said = swarmcafe("serve", when={"it asked the": ctrl_c})
         lines = said.out.splitlines()

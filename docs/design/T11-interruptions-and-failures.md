@@ -13,7 +13,8 @@
 - [R11.2-2] When a provider's usage limit is reached, work waits and continues once the limit resets. The chat says
   what's waiting and until when.
 - [R11.2-3] A run that takes too long is stopped and counts as failed. A single answer or a review may take 15 minutes.
-  Building a task and CI may take longer.
+  Building a task and CI may take longer, and so may planning and starting an epic: 30 minutes, which the settings can
+  change.
 - [R11.2-4] Work that doesn't depend on a failing task carries on.
 - [R11.2-5] When the chat, the board or another connected service can't be reached, work carries on where it can, and
   everything is brought up to date afterwards.

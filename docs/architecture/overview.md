@@ -45,13 +45,14 @@ the core, the core saves it, and the workflow asks its transitions again.
 
 ## 5. Where things run
 
-- Agents run in containers, and so do gates. From there they reach the internet, and agents also the swarm's
+- Agents run in containers, and so does check. From there they reach the internet, and agents also the swarm's
   command-line tool, but no programs or services of your machine or of your local network. The only files of your
   machine they see are the worktree they were given, the project's history, which they can only read, and the package
   folders from the settings.
-- A gate also sees the folder with the machine's slots, read-only. The files in it say who holds each slot: the
-  namespace, also of other swarms, and the number of the task.
-- Only the CI agent runs directly on your machine.
+- Check also sees the folder with the machine's slots, read-only. The files in it say who holds each slot: the
+  namespace, also of other swarms, and what it's for, such as `task 7` or `epic 3`.
+- The whole suite runs directly on your machine, and so does what the CI agent has to try there. The CI agent itself is in
+  a container. See [Agents](agents.md).
 - Worktrees are on your machine and are set up before an agent starts. See [Repository](repository.md).
 
 ## 6. What it's built with

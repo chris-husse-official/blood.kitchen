@@ -118,16 +118,38 @@ class Store:
         return self._names.get(str(error))
 
 
+@contextmanager
+def reading(path: Path) -> Generator[sqlite3.Connection]:
+    """Everything as it is at one moment, also while another process has it open. Nothing can be changed."""
+    con = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, isolation_level=None)
+    try:
+        con.row_factory = sqlite3.Row
+        if con.execute("PRAGMA user_version").fetchone()[0] != _version(SCHEMA.read_text()):
+            raise OtherSchema(_OTHER.format(path))
+        con.execute("BEGIN")
+        yield con
+    finally:
+        con.close()
+
+
+_OTHER = "{} was made with other tables than this version of swarm.cafe has."
+
+
+def _version(schema: str) -> int:
+    """Until there are migrations, any other schema is refused."""
+    return zlib.crc32(schema.encode()) & 0x7FFFFFFF
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(path, isolation_level=None)
     try:
         con.row_factory = sqlite3.Row
         schema = SCHEMA.read_text()
-        version = zlib.crc32(schema.encode()) & 0x7FFFFFFF  # until there are migrations, any other schema is refused
+        version = _version(schema)
         found = con.execute("PRAGMA user_version").fetchone()[0]
         empty = con.execute("SELECT count(*) FROM sqlite_schema").fetchone()[0] == 0
         if found != version and not (empty and found == 0):
-            raise OtherSchema(f"{path} was made with other tables than this version of swarm.cafe has.")
+            raise OtherSchema(_OTHER.format(path))
         con.execute("PRAGMA journal_mode = WAL")
         con.execute("PRAGMA synchronous = FULL")
         con.execute("PRAGMA foreign_keys = ON")

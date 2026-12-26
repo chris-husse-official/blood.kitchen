@@ -15,8 +15,11 @@
 - **Every ticket's thread**, with agreeing, approving, asking for changes and answering questions in it. Until now that
   happens on the command line.
 - **Searching tickets**, together with the messages.
-- **Telling you** when the team can't solve something, when an employee fails to answer, when an epic is merged, and when
-  work waits for a usage limit. The waiting itself is there already.
+- **Telling you** when the team can't solve something, when an employee fails to answer, when an epic is merged, and
+  when work waits for a usage limit. The waiting itself is there already, and until now `serve` prints a line for each.
+- **Removing what the chat replaces:** `swarmcafe tell`, with its inbox, and the table and the module for its messages,
+  which nothing else uses. The product manager's `say` becomes a message in the chat. `swarmcafe tickets` stays until
+  the website shows the tickets (step 5).
 
 ## Not in this step
 

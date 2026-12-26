@@ -37,13 +37,19 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 
 | Who | Can |
 |---|---|
-| everyone | read tickets and threads, search, write a message, ask a question |
-| product manager | write epics and stories, set the order, change protected files, review the finished epic |
-| dev lead | write plans and tasks, review code |
-| coder | run check, hand in its work |
-| QA lead | review tests |
-| CI agent | run the whole suite, hand in its result, merge |
+| everyone | read tickets and threads, search, write a message, leave a note on a ticket, ask a question, answer one or pass it on |
+| product manager | write epics and stories, set the order, cancel, note that you agreed, start an epic, change protected files, review the finished epic |
+| dev lead | write plans and tasks, review code, replace a task |
+| coder | run check, hand in its work, with a request for CI when only the whole suite can show that it works |
+| QA lead | review tests, run check |
+| CI agent | run a command or the whole suite on the machine, hand in small fixes, hand in problems |
 | engineering manager | read the measurements, unstick tickets, propose improvements |
+
+- Only what fits its request is offered: a question can be answered only by who was asked, and an epic is started only in
+  the request to start it. Anything else is refused, with the commands that are there.
+- What has several parts, such as an epic, a plan or findings, is handed in as a file. Everything that is wrong in it is
+  named at once.
+- A protected file is committed also when check fails with it. The output goes to who plans the work.
 
 ## 6. How a request ends
 
@@ -58,12 +64,12 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 
 ## 7. The container
 
-- Every agent but the CI agent runs in a container. It has the project's tools and the command-line tool.
+- Every agent runs in a container. It has the project's tools and the command-line tool.
 - The worktree is set up on the machine before the agent starts, and mounted into the container. The agent finds the right
   branch checked out, with everything that was built before. How that works is in [Repository](repository.md).
 - The only sign-in in it is the one for the agent's model provider. No agent in a container has access to GitLab or GitHub.
 - Every run gets a new container, which is removed when the run ends. Only the worktree and the package folders stay.
-- A gate runs in a new container of its own, without any sign-in, also when an agent starts it. So it can't pass only
+- Check runs in a new container of its own, without any sign-in, also when an agent starts it. So it can't pass only
   because of what the agent changed in its own container.
 - A second container beside each one owns its network. It sets the firewall and is the only one that could change it.
   The agent or the gate only starts once the rules are set.
@@ -71,6 +77,10 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
   are looked up at public servers, because one in the local network can't be reached.
 - The image is built from the project's tools in the settings, with the swarm's own beside them. It's only built again
   when one of them changes.
-- The CI agent works directly on the machine.
+- The whole suite runs on the machine itself, as your user, because it can need Docker, a browser or a device. So do
+  the commands that the CI agent runs with the command-line tool. They work in CI's own worktree, the one that is mounted
+  into the CI agent's container.
+- What runs on the machine gets no sign-in of a model provider. When a command or the suite ends, everything that it
+  started ends with it, also what went to the background. The next start ends what a killed swarm left.
 - An agent that only reviews or answers can change files to try things out. These changes are never handed in, and are
   removed before the next request.

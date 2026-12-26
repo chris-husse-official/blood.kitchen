@@ -4,12 +4,15 @@ import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, Self
 
 import pytest
 
+from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 
 EPIC, OTHER_EPIC = 1, 2
+CLEAN_UP = ("-c", "gc.reflogExpire=now", "-c", "gc.reflogExpireUnreachable=now", "gc", "--quiet", "--prune=now")
 
 
 class Project:
@@ -23,6 +26,13 @@ class Project:
         self.save({"src/main.txt": "code\n"}, "second")
         self.git("tag", "v1")
         self.git("branch", "somebodys")
+
+    @classmethod
+    def at(cls, path: Path) -> Self:
+        """One that is there already."""
+        there = cls.__new__(cls)
+        there.path = path
+        return there
 
     def git(self, *args: str) -> str:
         variables = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
@@ -46,6 +56,13 @@ class Manager(Worktrees):
         self.repo = folder / "repo.git"
         self.folder = folder / "worktrees"
         super().__init__(self.repo, self.folder, project, main_branch, "swarm/")
+        self.follow = Epics(self)
+
+    def prepare(self, epic: int, task: int, **options: Any) -> Checkout:
+        """The epic begins with its first task, if it hasn't before."""
+        if self.central.commit(self.central.epic(epic)) is None:
+            self.follow.begin(epic)
+        return super().prepare(epic, task, **options)
 
     def build(self, task: int, files: dict[str, str], *, epic: int = EPIC, work: int | None = None) -> str:
         checkout = self.prepare(epic, task)
@@ -56,9 +73,9 @@ class Manager(Worktrees):
         assert self.refused(task, epic=epic) == []
         return self.commit(epic, task, work or task * 10, "Ada", f"Build {task}", self.tree(epic))
 
-    def refused(self, task: int, protected: tuple[str, ...] = (), *, epic: int = EPIC) -> list[str]:
+    def refused(self, task: int, protected: tuple[str, ...] = (), *, epic: int = EPIC, **options: Any) -> list[str]:
         """What a hand-in of the files as they are is told."""
-        return self.refusals(epic, task, self.tree(epic), protected)
+        return self.refusals(epic, task, self.tree(epic), protected, **options)
 
     def finish(self, task: int, *, epic: int = EPIC) -> str:
         merge = self.merge(epic, task, f"Task {task}")
@@ -72,6 +89,10 @@ class Manager(Worktrees):
         """What Git says about the central copy."""
         done = subprocess.run(["git", f"--git-dir={self.repo}", *args], check=True, capture_output=True)
         return os.fsdecode(done.stdout).strip()
+
+    def clean_up(self) -> None:
+        """What Git does by itself, only that it waits for weeks before it removes what no branch has."""
+        self.show(*CLEAN_UP)
 
     def branches(self) -> list[str]:
         return self.show("for-each-ref", "--format=%(refname:short)", "refs/heads").split()

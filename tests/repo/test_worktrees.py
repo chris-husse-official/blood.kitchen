@@ -1,9 +1,11 @@
 """Which worktree a task gets, what's in it, and how work is handed in or kept."""
 
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 
+from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import NotCheckedOut
 from tests.repo.conftest import EPIC, OTHER_EPIC, Manager, Project, nest, read, write
 
@@ -79,6 +81,34 @@ def test_a_branch_that_was_removed_stays_away(manager: Manager):
     assert manager.branches() == ["swarm/epic-1", "swarm/task-4"]
 
 
+@pytest.mark.parametrize("gone", [0, 1, 2])
+def test_a_task_is_found_again_until_nothing_of_it_is_left(
+    manager: Manager, restarted: Callable[[], Manager], monkeypatch: pytest.MonkeyPatch, gone: int
+):
+    """The swarm stops after so many of its refs are gone."""
+    commit = manager.build(3, {"b.txt": "b\n"})
+    for role in ("dev_lead", "qa_lead"):
+        manager.keep_reviewed(3, role, commit)
+    git, removed = manager.central.git, list[str]()
+    run = git.run
+
+    def stops(*args: str, **options: Any) -> bytes:
+        if args[:2] == ("update-ref", "-d"):
+            if len(removed) == gone:
+                raise GitFailed("it stops here")
+            removed.append(args[2])
+        return run(*args, **options)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(git, "run", stops)
+        with pytest.raises(GitFailed, match="it stops here"):
+            manager.drop_task(3)
+    after = restarted()
+    assert after.tasks() == [3]
+    after.drop_task(3)
+    assert after.tasks() == [] and after.show("for-each-ref", "refs/swarm") == ""
+
+
 def test_unfinished_work_is_kept_and_found_again(manager: Manager, restarted: Callable[[], Manager]):
     checkout = manager.prepare(EPIC, 3)
     assert manager.save_unfinished(EPIC, 3, 30, "Ada", "it crashed") is None
@@ -126,7 +156,7 @@ def test_BranchIsFixedAfterBuilding_nobody_but_the_coder_moves_it(manager: Manag
     manager.finish(4)
     checkout = manager.prepare(EPIC, 3, coder=False)
     write(checkout.path, {"b.txt": "changed\n"})
-    write(manager.small(3, commit), {"b.txt": "changed\n"})
+    write(manager.small(3, commit).path, {"b.txt": "changed\n"})
     manager.prepare(EPIC, 3, coder=False)
     manager.merge(EPIC, 3, "Task 3")
     assert manager.show("rev-parse", "swarm/task-3") == commit
@@ -134,9 +164,9 @@ def test_BranchIsFixedAfterBuilding_nobody_but_the_coder_moves_it(manager: Manag
 
 def test_a_small_worktree_has_only_the_source(manager: Manager):
     commit = manager.build(3, {"b.txt": "b\n", "target/x": "built"})
-    path = manager.small(3, commit)
+    path = manager.small(3, commit).path
     write(path, {"target/y": "built"})
-    assert manager.small(3, commit) == path
+    assert manager.small(3, commit).path == path
     assert sorted(file.name for file in path.iterdir()) == [".git", ".gitignore", "a.txt", "b.txt", "docs", "src"]
     manager.drop_task(3)
     assert not path.exists()
@@ -265,3 +295,93 @@ def test_an_agent_finds_an_ordinary_repository(manager: Manager, project: Projec
     write(checkout.path, {"b.txt": "b\n"})
     project.path = checkout.path  # its `git` runs as an agent's would
     assert project.git("status", "--short", "--branch") == "## swarm/task-3\n?? b.txt"
+
+
+# ---- the product manager and the reviewers --------------------------------------------------------------------------
+
+PROTECTED = ("docs/design/**",)
+
+
+def test_an_epic_begins_with_the_latest_main(manager: Manager, project: Project):
+    project.save({"c.txt": "c\n"}, "later")
+    assert manager.follow.begin(EPIC) == project.git("rev-parse", "main") == manager.newest(EPIC)
+    project.save({"d.txt": "d\n"}, "even later")
+    manager.sync()
+    assert manager.newest(EPIC) == manager.newest(EPIC, 3) != project.git("rev-parse", "main")
+    assert manager.newest(OTHER_EPIC) == project.git("rev-parse", "main")
+    assert manager.follow.begin(EPIC) == manager.newest(EPIC, 3) == project.git("rev-parse", "main")
+    assert manager.build(3, {"b.txt": "b\n"}) == manager.newest(EPIC, 3)
+
+
+def test_only_protected_files_are_committed_for_the_product_manager(manager: Manager):
+    onto = manager.follow.begin(EPIC)
+    path = manager.review(EPIC, onto).path
+    assert manager.refusals_of_protected(onto, manager.tree(EPIC), PROTECTED) == ["nothing changed"]
+    write(path, {"docs/design/T1.md": "another rule\n", "a.txt": "mine\n"})
+    (wrong,) = manager.refusals_of_protected(onto, manager.tree(EPIC), PROTECTED)
+    assert "a.txt isn't protected" in wrong
+    write(path, {"a.txt": "one\ntwo\nthree\n"})
+    tree = manager.tree(EPIC)
+    assert manager.refusals_of_protected(onto, tree, PROTECTED) == []
+    assert manager.protected(onto, tree, PROTECTED) == ["docs/design/T1.md"]
+    commit = manager.commit_protected(EPIC, 7, "Pam", "Another rule", tree)
+    assert manager.tip(EPIC) == onto  # only `advance` moves it
+    assert manager.advance(EPIC, onto, commit)
+    manager.move_to(EPIC, commit)
+    assert manager.protected(commit, manager.tree(EPIC), PROTECTED) == []
+
+
+def test_what_is_changed_in_a_review_is_removed(manager: Manager):
+    commit = manager.build(3, {"b.txt": "b\n", "target/x": "built"})
+    path = manager.review(EPIC, commit).path
+    write(path, {"b.txt": "changed\n", "new.txt": "new\n"})
+    manager.put_back(EPIC)
+    assert (path / "b.txt").read_text() == "b\n" and not (path / "new.txt").exists()
+    assert (path / "target/x").exists()
+    coder = manager.prepare(EPIC, 3)
+    write(coder.path, {"half.txt": "half\n"})
+    manager.put_back(EPIC)  # it's the coder's by now
+    assert read(coder, "half.txt") == "half\n"
+
+
+def test_a_conflict_in_protected_files_is_solved(manager: Manager, project: Project):
+    onto = manager.follow.begin(EPIC)
+    page = "docs/design/T1.md"
+    write(manager.review(EPIC, onto).path, {page: "mine\n"})
+    commit = manager.commit_protected(EPIC, 7, "Pam", "Mine", manager.tree(EPIC))
+    assert manager.advance(EPIC, onto, commit)
+    project.save({page: "theirs\n", "c.txt": "c\n"}, "On main")
+    manager.sync()
+    base = project.git("rev-parse", "main")
+    checkout = manager.follow.solve(EPIC, base)
+    assert checkout.conflicts == (page,) and read(checkout, "c.txt") == "c\n"
+    (wrong,) = manager.follow.refusals(EPIC, base, manager.tree(EPIC), (page,))
+    assert "still has conflict marks" in wrong
+    write(checkout.path, {page: "both\n", "c.txt": "mine\n"})
+    (wrong,) = manager.follow.refusals(EPIC, base, manager.tree(EPIC), (page,))
+    assert wrong.startswith("c.txt isn't one of the protected files")
+    write(checkout.path, {"c.txt": "c\n"})
+    tree = manager.tree(EPIC)
+    assert manager.follow.refusals(EPIC, base, tree, (page,)) == []
+    solution = manager.follow.solved(EPIC, 9, base, 8, "Pam", "Both", tree)
+    assert manager.show("log", "-1", "--format=%P", solution).split() == [commit, base]
+    assert manager.show("rev-parse", "refs/swarm/solved/9") == solution and manager.tip(EPIC) == commit
+
+
+def test_cis_worktree_works_after_a_git_was_killed_there(manager: Manager):
+    manager.build(3, {"new.txt": "new\n"})
+    path, commit = manager.folder / "ci", manager.newest(EPIC, 3)
+    manager.ci(path, manager.newest(EPIC))
+    for name in ("index.lock", "HEAD.lock"):
+        (manager.repo / "worktrees" / "ci" / name).touch()
+    assert read(manager.ci(path, commit), "new.txt") == "new\n"
+
+
+def test_what_was_reviewed_is_kept_until_the_task_is_over(manager: Manager):
+    first = manager.build(3, {"b.txt": "b\n", "same.txt": "same\n"})
+    manager.keep_reviewed(3, "dev_lead", first)
+    second = manager.build(3, {"b.txt": "better\n"}, work=31)
+    assert manager.changed_since(EPIC, first, second, task=True) == ["b.txt"]
+    assert manager.show("for-each-ref", "--format=%(objectname)", "refs/swarm/reviewed") == first
+    manager.finish(3)
+    assert manager.show("for-each-ref", "refs/swarm/reviewed") == ""

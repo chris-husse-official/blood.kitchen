@@ -103,6 +103,16 @@ class Writer:
         self.con.execute(f"UPDATE ticket SET {names} WHERE id = ?", [*values.values(), ticket.id])
         self.con.execute("UPDATE work SET ended = ? WHERE ticket = ? AND ended IS NULL", (self.id, ticket.id))
         self.con.execute("DELETE FROM pause WHERE ticket = ?", (ticket.id,))
+        if ticket.level == Level.EPIC and values["visit"] != ticket.visit and to != State.DONE:
+            self._give_up_merge(ticket.id)
+
+    def _give_up_merge(self, epic: int) -> None:
+        """A merge belongs to one visit of Release. The next one has a merge of its own."""
+        self.con.execute(
+            """UPDATE outbox SET given_up = ? WHERE kind = 'merge' AND sent_at IS NULL AND given_up IS NULL
+              AND json_extract(payload, '$.ticket') = ?""",
+            (self.id, epic),
+        )
 
     def send(self, key: str, kind: str, **payload: Any) -> None:
         """Something to be sent after the commit. The key makes sure that it's never sent twice."""

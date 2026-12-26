@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import pytest
 
 from checks import run, stamp
 from checks.run import Part
+
+PYTEST = [sys.executable, "-m", "pytest"]
 
 
 def part(command: list[str] | Callable[[], int], cores: int = 1, inputs: list[str] | None = None) -> Part:
@@ -313,37 +316,67 @@ def test_a_part_with_tests_runs_again_when_anything_they_import_from_the_tests_c
         assert needed <= read, f"{name} doesn't list {sorted(str(file) for file in needed - read)}"
 
 
-def collected(command: list[str], *, none: bool = False) -> list[str]:
-    """The tests that a command of pytest would run. `none`: there may be none, which pytest calls a failure."""
-    asked = [*command, "--collect-only", "-q", "-n", "0"]
-    done = subprocess.run(asked, cwd=stamp.ROOT, capture_output=True, text=True)
-    assert done.returncode == 0 or none and done.returncode == 5, done.stdout + done.stderr
-    return [line for line in done.stdout.splitlines() if "::" in line]
+# each of these commands of pytest in one process, since starting it and reading the tests is most of the work
+COLLECTS = """
+import contextlib, io, json, sys
+import pytest
+found = []
+for words in json.load(sys.stdin):
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        code = pytest.main([*words, "--collect-only", "-q", "-n", "0"])
+    found.append([code, said.getvalue()])
+print(json.dumps(found))
+"""
+
+
+def collected(*commands: list[str]) -> list[list[str]]:
+    """The tests that each of these commands of pytest would run. It may be none."""
+    assert all(command[:3] == PYTEST for command in commands)
+    asked = json.dumps([command[3:] for command in commands])
+    done = subprocess.run([sys.executable, "-c", COLLECTS], cwd=stamp.ROOT, input=asked, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    found: list[list[str]] = []
+    for code, said in json.loads(done.stdout.splitlines()[-1]):
+        assert code in (0, 5), said  # 5: there are none
+        found.append([line for line in said.splitlines() if "::" in line])
+    return found
+
+
+def with_tests(gate: str | None = None) -> list[tuple[Part, list[str]]]:
+    """The parts that run pytest, and their commands."""
+    parts = [part for part in run.PARTS.values() if gate is None or gate in part.gates]
+    return [(part, part.command) for part in parts if isinstance(part.command, list) and "pytest" in part.command]
 
 
 def test_check_needs_no_docker_and_no_gate_asks_a_model():
-    asks: dict[str, set[str]] = {"docker": set(), "e2e": set()}
-    for marker, gates in asks.items():
-        marked = set(collected([sys.executable, "-m", "pytest", "-m", marker], none=True))
-        for part in run.PARTS.values():
-            if isinstance(part.command, list) and "pytest" in part.command and marked & set(collected(part.command)):
-                gates |= part.gates
-    assert asks == {"docker": {"verify"}, "e2e": set()}
+    parts = with_tests()
+    docker, e2e, *each = collected(
+        *([*PYTEST, "-m", marker] for marker in ("docker", "e2e")), *(command for _, command in parts)
+    )
+    assert docker and e2e and all(each)
+    gates: dict[str, set[str]] = {"docker": set(), "e2e": set()}
+    for (part, _), tests in zip(parts, each, strict=True):
+        for marker, marked in (("docker", docker), ("e2e", e2e)):
+            if set(marked) & set(tests):
+                gates[marker] |= part.gates
+    assert gates == {"docker": {"verify"}, "e2e": set()}
 
 
 @pytest.mark.parametrize("gate, whole", [("check", "not slow and not docker and not e2e"), ("verify", "not e2e")])
 def test_every_test_is_in_one_part_and_no_search_in_one_that_always_runs(gate: str, whole: str):
-    always: list[str] = []
-    skipped: list[str] = []
-    for part in run.PARTS.values():
-        if gate in part.gates and isinstance(part.command, list) and "pytest" in part.command:
-            (always if part.inputs is None else skipped).extend(collected(part.command))
-    assert sorted(always + skipped) == sorted(collected([sys.executable, "-m", "pytest", "-m", whole]))
+    parts = with_tests(gate)
+    expected, *each = collected([*PYTEST, "-m", whole], *(command for _, command in parts))
+    assert all(each)
+    always = [test for (part, _), tests in zip(parts, each, strict=True) if part.inputs is None for test in tests]
+    skipped = [test for (part, _), tests in zip(parts, each, strict=True) if part.inputs is not None for test in tests]
+    assert sorted(always + skipped) == sorted(expected)
     searches = (
         "test_compare.py",
         "test_there_and_back",
         "test_saved_events_are_actions",
         "test_replay.py",
         "tests/crash/",
+        "test_a_detour_",
     )
     assert not [test for test in always if any(name in test for name in searches)]

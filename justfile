@@ -16,7 +16,7 @@ verify *args:
 pictures:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m website pictures update
 
-# Real agents on real models, only on demand. Needs Docker and CLAUDE_CODE_OAUTH_TOKEN, or a sign-in in the namespace `e2e`
+# Every role and a small epic on real models, only on demand. Needs Docker and a sign-in (tests/e2e/conftest.py)
 e2e-tests *args:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m pytest tests/e2e -m e2e "$@"
 

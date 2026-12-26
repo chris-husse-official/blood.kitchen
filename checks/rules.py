@@ -15,7 +15,7 @@ from checks import document, stamp
 from swarm_cafe.store.db import SCHEMA
 
 LIST = Path(__file__).with_name("untested.toml")
-_STEP = re.compile(r"^\| (\w+) \|", re.MULTILINE)
+_STEP = re.compile(r"^\| (\w+)(?:, \w+ part)? \|", re.MULTILINE)  # a step can be built in parts
 
 
 @dataclass(frozen=True)

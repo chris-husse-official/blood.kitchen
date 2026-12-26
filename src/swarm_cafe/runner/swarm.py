@@ -1,48 +1,123 @@
-"""The loop: it starts coders and merges, up to what the settings allow, and stops what isn't wanted any more.
+"""The loop: it starts what the scheduler says, such as agents, tests and merges, and stops what isn't wanted.
 
 Its thread is the only one that uses the core. A run and a merge have a thread each, and ask it over the `Desk`.
 """
 
+import os
 import shutil
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import Any
 
+from swarm_cafe import inbox
+from swarm_cafe.connectors.merge_requests import Approvals, Comment, Merged, News
+from swarm_cafe.connectors.stand_in import StandIn
 from swarm_cafe.core.core import Core
-from swarm_cafe.core.inputs import FailedTry, Interrupted, MergeResult, ProviderReady, RunStarted, TakeWork
+from swarm_cafe.core.inputs import (
+    ConflictSolved,
+    FailedTry,
+    FolderSeen,
+    LlmAnswer,
+    MergeResult,
+    MrApprovals,
+    MrComment,
+    NotAllowed,
+    ProviderReady,
+    RoomForEpic,
+    RunStarted,
+    TakeWork,
+    Tell,
+)
+from swarm_cafe.core.messages import Message
 from swarm_cafe.core.runs import ProviderWait, Run, Work
-from swarm_cafe.core.shown import Task
+from swarm_cafe.core.shown import InTheWay, Task
+from swarm_cafe.core.waiting import LlmQuestion
 from swarm_cafe.home import Home
-from swarm_cafe.providers import Provider
+from swarm_cafe.providers import Provider, Trouble
+from swarm_cafe.repo.epics import Epics
+from swarm_cafe.repo.folder import ProjectFolder
+from swarm_cafe.repo.folder import State as Other
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
+from swarm_cafe.runner import decide as decisions
 from swarm_cafe.runner import record
-from swarm_cafe.runner.agent import MOVED_ON, CoderRun, Ending, ended, handed_in
-from swarm_cafe.runner.containers import Containers
+from swarm_cafe.runner.agent import (
+    MOVED_ON,
+    AgentRun,
+    Ending,
+    MessagesRun,
+    because_of,
+    ended,
+    ended_without_work,
+)
+from swarm_cafe.runner.ask_model import ask_model
+from swarm_cafe.runner.ci import CiRun, ReleaseRun, TaskCiRun, open_id
+from swarm_cafe.runner.commands import listed
+from swarm_cafe.runner.containers import Containers, ContainersFailed
 from swarm_cafe.runner.desk import Desk, Shop, output
-from swarm_cafe.runner.gates import BROKE, STOPPED, Gates
-from swarm_cafe.settings import Employee, Settings
-from swarm_cafe.workflow.types import CODER, SWARM, State
+from swarm_cafe.runner.epic_work import Begin, BringIn, EpicWork, hand_in_merge, not_finished
+from swarm_cafe.runner.gates import BROKE, STOPPED, VERIFY, Gates
+from swarm_cafe.runner.machine import environment, of_namespace
+from swarm_cafe.runner.roles import IN_CI, WITHOUT_WORKTREE, Kind, kind_of, part, with_messages
+from swarm_cafe.runner.roles.coder import HANDED_IN, handed_in
+from swarm_cafe.runner.roles.product_manager import SMALL, SOLVED, found_again
+from swarm_cafe.runner.roles.shared import keep_reviewed
+from swarm_cafe.scheduler.plan import Busy, Group, Person, Snapshot, Wait, decide, order
+from swarm_cafe.settings import Settings
+from swarm_cafe.workflow.types import CI_AGENT, CODER, PRODUCT_MANAGER, SWARM, Level, State
 
 WAIT = 0.2  # seconds that the loop waits for something to happen while anything runs
 IDLE = 1.0  # and while nothing does
+LOOK_AGAIN = timedelta(seconds=30)  # at the project's folder, while something is in the way there
 SWARM_STOPPED = Ending("interrupted", "the swarm was stopped", "stopped")
+STOPPED_DECIDING = Ending("interrupted", "it was stopped, or something newer was said")
+SHORT = 200  # characters of a model's answer that couldn't be read
 CRASHED = Ending("interrupted", "the swarm ended unexpectedly", "crashed")
+HELD_UP = "Until they are gone, no new epic starts and none is merged. The swarm looks again by itself."
+UNUSABLE = (
+    "Make sure that the folder is there, and that {} isn't checked out in another worktree of it. Until it works, no "
+    "new epic starts and none is merged. The swarm looks again by itself."
+)
+CI = -1  # the worktree of CI, for the scheduler
+SERVICE = "merge_requests"  # the connector whose news is heard
+MESSAGES = "messages"  # the key of what waits when you've said something new
+NAMES: dict[Kind, str] = {
+    "start": "epic",
+    "ci": "epic in CI",
+    "messages": "answer to you",
+}  # of what waits, where the kind isn't a word for you
+GROUPS: dict[Kind, Group] = {
+    "messages": Group.ANSWER,
+    "decision": Group.MODEL,
+    "task": Group.NEW,  # or returned
+    "review": Group.REVIEW,
+    "question": Group.REVIEW,  # work that was begun waits for the answer
+    "conflict": Group.RETURNED,
+    "main": Group.CI,
+    "suite": Group.CI,
+    "ci": Group.CI,
+    "release": Group.CI,
+    "plan": Group.PLAN,
+    "start": Group.START,
+}
 
 
 @dataclass
 class _Active:
-    """What has the worktree of an epic now."""
+    """What is going on now."""
 
-    ticket: int
+    wait: Wait  # what it was before it started
     thread: threading.Thread
-    stop: threading.Event  # of a merge
-    run: CoderRun | None = None
+    stop: threading.Event  # of what the swarm does itself
+    run: AgentRun | MessagesRun | None = None
     work: int | None = None
+    question: int | None = None  # that a model decides
 
 
 class Swarm:
@@ -56,7 +131,13 @@ class Swarm:
         providers: Mapping[str, Provider],
         clock: Callable[[], datetime],
         say: Callable[[str], None],
+        *,
+        only_coders: bool = False,
     ):
+        """`only_coders`: only tasks and their merges are started, and somebody else plays all others.
+
+        Then the project's folder isn't looked at either, and the branches of epics stay.
+        """
         self._core = core
         self._settings = settings
         self._home = home
@@ -66,19 +147,41 @@ class Swarm:
         self._clock = clock
         self._say = say
         self._desk = Desk(core)
+        self._epics = Epics(worktrees)
+        assert settings.project is not None  # nothing starts without one
+        there = (Path(settings.project), settings.main_branch, worktrees.central.git, home.folder_update)
+        self._folder = ProjectFolder(*there)
+        self._looked: datetime | None = None  # when it did that last
+        self._put_off = False  # the folder was busy, so the next turn has to look
+        self._coming: tuple[str, str] | None = None  # what main would become from what, when something was in the way
+        self._half_merged: Work | None = None  # that of a merge which has begun, and stopped half way in the folder
+        self._service = StandIn(home.merge_requests, lambda new, old: self._folder.take(new, old))
+        self._heard = core.read_until(SERVICE)  # the number of the last news from there
+        self._machine = of_namespace(home, environment(os.environ, providers))
         self._shop = Shop(
             desk=self._desk,
             settings=settings,
             home=home,
             worktrees=worktrees,
+            epics=self._epics,
             containers=containers,
-            gates=Gates(containers, home, settings, clock),
+            machine=self._machine,
+            gates=Gates(containers, self._machine, home, settings, clock),
+            requests=self._service,
             clock=clock,
             say=say,
             reached=lambda point: self.reached(point),
         )
-        self._active: dict[int, _Active] = {}  # by epic
+        self._only_coders = only_coders
+        self._active: dict[str, _Active] = {}  # by the key of what waited
+        self._kinds: dict[str, Kind] = {}  # of what waits, by its key. A merge has none
+        self._begun: set[int] = set()  # epics on the latest main, which the product manager can start now
+        self._left: set[int] = set()  # tickets that can have branches
         self._said: dict[str, str] = {}  # the last line about each provider that can't be used
+        self._questions: dict[str, LlmQuestion] = {}  # that wait for a model, by their keys
+        self._new: tuple[Message, ...] = ()  # that wait for the product manager
+        self._told: set[str] = set()  # what you were told since the start
+        self._told_until = -1  # the last event that this was about
 
     def reached(self, point: str) -> None:
         """Does nothing. Tests stop the swarm here."""
@@ -87,7 +190,9 @@ class Swarm:
 
     def recover(self) -> None:
         """Ends what a killed swarm left behind. Before anything else."""
+        self._told = {one.key for one in self._core.told() if one.said}
         self._containers.clean()
+        self._machine.clean()
         shutil.rmtree(self._home.sockets, ignore_errors=True)
         self._worktrees.sync()
         for provider, wait in self._core.providers_waiting().items():
@@ -95,30 +200,93 @@ class Swarm:
                 self._core.hand_in(ProviderReady(id=f"ready-{uuid.uuid4()}", provider=provider))
         for run in self._core.open_runs():
             self._end_run_of_before(run)
-        for work in self._core.open_work():
-            if work.role == CODER:  # its run was never started
-                self._core.hand_in(_interrupted(work))
+        for work in self._core.open_work():  # it has no run
+            if self._only_coders or not self._is_half_done(work):
+                self._core.hand_in(not_finished(work, "crashed", CRASHED.why))
+            else:
+                self._half_merged = work
+        if not self._only_coders:
+            self._look(starting=True)  # which finishes an interrupted update of the folder, so main is what it became
+            self._finish_merges()
         self._core.run_until_quiet()  # a merge can be handed in without its task being Done yet
         for ticket in self._worktrees.tasks():
             task = self._core.task(ticket)
             if task is not None and task.state == State.DONE:
                 self._worktrees.drop_task(ticket)
+            else:
+                self._left.add(ticket)
+        self._left |= set(self._epics.known())
+
+    def _finish_merges(self, main: str | None = None) -> None:
+        """Main can have an epic already, and nobody has handed that in. Before anything moves: if the epic is being
+        cancelled, it would go back to CI otherwise, as if no merge had begun.
+
+        `main`: when it was fetched just now.
+        """
+        merges = self._core.sending("merge")
+        if not merges:
+            return
+        main = main or self._epics.main()
+        for merge in merges:
+            commit = merge.payload["commit"]
+            if self._worktrees.central.has(main, commit):
+                self._service.merged(merge.id, merge.ticket, commit)
+                hand_in_merge(self._core, merge)
+                self._say(f"epic {merge.ticket}: merged into {self._settings.main_branch}")
 
     def _end_run_of_before(self, run: Run) -> None:
-        task = self._core.task(run.ticket)
-        assert task is not None  # only coders have runs
-        work, file = Work(run.work, run.ticket, CODER, run.employee), Path(run.file)
-        ending = CRASHED
-        sha, said = self._worktrees.committed(task.id, work.id), record.last(file, "hand-in")
-        if sha is not None and said is not None:
-            self._core.hand_in(handed_in(work, sha, self._worktrees.branch(task.id), said))
-            ending = Ending("handed_in", "it handed in its work")
+        """What it had finished is handed in. Only what a coder had begun is kept."""
+        if run.work is None or run.ticket is None:
+            if run.question is None:
+                self._worktrees.drop_small(SMALL)
+            self._write_the_end(Path(run.file), CRASHED)
+            self._core.hand_in(ended_without_work(run.id, run.ticket, CRASHED))
+            return
+        place = self._core.place(run.ticket)
+        assert place is not None
+        work, file = Work(run.work, run.ticket, run.role, run.employee), Path(run.file)
+        if run.role == CODER and place.level == Level.TASK:
+            ending = self._end_coder(place.epic, work, file)
         else:
-            self._worktrees.save_unfinished(task.epic, task.id, work.id, work.employee, ending.why)
+            ending = self._end_other(place.epic, work, file)
+        self._worktrees.drop_small(run.ticket)
+        self._write_the_end(file, ending)
+        self._core.hand_in(ended(run.id, work, ending))
+
+    def _write_the_end(self, file: Path, ending: Ending) -> None:
         there = record.Record(file)
         there.say("ended", self._clock(), how=ending.how, why=ending.why)
         there.close()
-        self._core.hand_in(ended(task.id, run.id, work, ending))
+
+    def _end_coder(self, epic: int, work: Work, file: Path) -> Ending:
+        """Also when it was only asked something: then there is nothing to save."""
+        sha, said = self._worktrees.committed(work.ticket, work.id), record.last(file, "hand-in")
+        if sha is not None and said is not None:
+            self._core.hand_in(handed_in(work, sha, self._worktrees.branch(work.ticket), said))
+            return HANDED_IN
+        self._worktrees.save_unfinished(epic, work.ticket, work.id, work.employee, CRASHED.why)
+        return CRASHED
+
+    def _end_other(self, epic: int, work: Work, file: Path) -> Ending:
+        ending = CRASHED
+        if work.role == PRODUCT_MANAGER:
+            found = found_again(self._worktrees, epic, work, file)
+            if found is not None:
+                try:
+                    self._core.hand_in(found)
+                except NotAllowed as error:
+                    self._say(f"epic {epic}: what was changed in protected files came too late. {error}")
+                else:
+                    ending = SOLVED if isinstance(found, ConflictSolved) else CRASHED
+        shown = self._core.shown(work.ticket)
+        assert shown is not None
+        keep_reviewed(self._worktrees, shown, work.role)
+        if work.role != CI_AGENT:
+            self._worktrees.put_back(epic)
+        elif saved := self._core.saved(open_id(epic, self._core.visit(epic))):
+            # what the swarm committed for it stays, and the next one begins there
+            self._worktrees.put_branch_back(epic, saved["commit"], work.id)
+        return ending
 
     # ---- the loop ---------------------------------------------------------------------------------------------------
 
@@ -134,10 +302,13 @@ class Swarm:
     def tick(self) -> bool:
         """Starts what can start. False: nothing runs, and nothing can."""
         self._desk.work_off(WAIT if self._active else 0)
+        self._take_in_letters()
+        self._listen()  # before anything moves, since a change that somebody asks for comes before the merge
         self._core.run_until_quiet()
         self._stop_what_moved_on()
-        self._free_worktrees()
+        self._clear_away_what_is_over()
         self._start()
+        self._tell_you()
         return bool(self._active)
 
     def stop(self) -> None:
@@ -151,72 +322,330 @@ class Swarm:
             self._desk.work_off(WAIT)
         for thread in threads:
             thread.join()
+        self._service.close()
 
     def _stop_what_moved_on(self) -> None:
         for active in self._active.values():
-            if active.run is None or active.run.decided:
+            if active.question is not None and active.question not in {one.id for one in self._core.questions()}:
+                active.stop.set()  # something newer was said, for example
+            if active.work is None or active.run is not None and active.run.decided:
                 continue
-            work = self._core.work(active.ticket)
+            work = self._core.work(active.wait.ticket)
             if work is None or work.id != active.work:
-                active.run.stop(MOVED_ON)
+                active.stop.set()
+                if active.run is not None:
+                    active.run.stop(MOVED_ON)
 
-    def _free_worktrees(self) -> None:
-        for epic in self._worktrees.epics():
-            if epic not in self._active and self._core.is_final(epic):
-                self._worktrees.release(epic)
+    def _clear_away_what_is_over(self) -> None:
+        """The branches of what was cancelled, and what a finished epic leaves. A merged task does that itself."""
+        used = {active.wait.worktree for active in self._active.values()}
+        for ticket in sorted(self._left):
+            if f"ticket-{ticket}" in self._active or ticket in used or not self._core.is_final(ticket):
+                continue
+            self._left.discard(ticket)
+            there = self._core.place(ticket)
+            assert there is not None
+            try:
+                if there.level == Level.TASK:
+                    if there.state == State.CANCELLED:
+                        self._worktrees.drop_task(ticket)
+                elif self._only_coders:
+                    self._worktrees.release(ticket)
+                else:
+                    self._epics.end(ticket)
+            except (GitFailed, OSError) as error:
+                why = "what it leaves in the repository couldn't be removed. The next start tries it again"
+                self._say(f"{there.level} {ticket}: it's over, but {why}. {error}")
+
+    def _take_in_letters(self) -> None:
+        """What you wrote with `swarmcafe tell`. One that is there twice after a crash is known already."""
+        if self._only_coders:
+            return
+        for letter in inbox.read(self._home.inbox):
+            try:
+                self._core.hand_in(Tell(id=f"letter-{letter.id}", ticket=letter.ticket, text=letter.text))
+            except NotAllowed as error:
+                self._say(f"your message isn't taken, since {error}: {letter.text}")
+            self.reached("letter saved")
+            letter.file.unlink()
+
+    def _listen(self) -> None:
+        """What is new on the merge requests since the last news that was dealt with, also before a restart."""
+        for news in self._service.listen(self._heard):
+            try:
+                self._core.take_news(SERVICE, news.number, _given(news))
+            except NotAllowed as error:  # such as an approval of an epic that has gone back meanwhile
+                self._say(f"epic {news.epic}: what came from its merge request doesn't count now. {error}")
+            self._heard = news.number
+            self.reached("news saved")
+
+    # ---- the project's folder ---------------------------------------------------------------------------------------
+
+    def _look(self, *, starting: bool = False) -> bool:
+        """Whether nothing is in the way there. When that changes, it's saved and said.
+
+        While the swarm itself merges there, nobody can tell. Then the next turn looks, and nothing starts before that.
+        """
+        with self._folder.unless_busy() as free:
+            self._put_off = not free
+            return free and self._look_now(starting)
+
+    def _look_now(self, starting: bool) -> bool:
+        self._looked = self._clock()
+        project = self._settings.project
+        try:
+            found = self._folder.look()
+            self._end_half_merged()
+            if not found and self._coming is not None:
+                found = self._folder.overwritten(*self._coming)
+            files = tuple(sorted({one for one in found if not isinstance(one, Other)}))
+            others = [str(one) for one in found if isinstance(one, Other)]
+            there = InTheWay(files, "; ".join(others) or None)
+            what = f"There are uncommitted changes in {project}: {', '.join(files)}. {HELD_UP}"
+            if others:
+                what = f"In the way in {project}: {'; '.join([*others, *files])}. {HELD_UP}"
+        except (GitFailed, OSError) as error:  # nobody knows what is there, so nothing may happen to it
+            there = InTheWay(error=str(error) or type(error).__name__)
+            what = f"In the way in {project}: {there.error}. {UNUSABLE.format(self._settings.main_branch)}"
+        if not there:
+            self._coming = None
+        before = self._core.in_the_way()
+        if there != before:
+            self._core.hand_in(FolderSeen(id=f"folder-{uuid.uuid4()}", files=there.files, error=there.error))
+        if there and (starting or there != before):
+            self._say(f"engineering manager: {what}")
+        elif before and not there:
+            self._say(f"engineering manager: Nothing is in the way in {project} any more, so everything goes on.")
+        return not there
+
+    def _held_up(self, new: str, old: str) -> None:
+        """A merge found something in the way. Ignored files are only there for a look that knows what is coming."""
+        self._coming = new, old
+        self._look()
+
+    def _is_half_done(self, work: Work) -> bool:
+        """Whether this is the work of a merge whose update of the folder has begun and isn't finished."""
+        commit = self._folder.half_done()
+        merges = self._core.sending("merge") if commit is not None else []
+        return any((merge.ticket, merge.payload["commit"]) == (work.ticket, commit) for merge in merges)
+
+    def _stopped_half_way(self, work: Work) -> None:
+        """A merge couldn't go on. While its work is open, nothing cancels the epic or merges it again."""
+        self._half_merged = work
+        self._look()
+
+    def _end_half_merged(self) -> None:
+        """Once the folder's update is finished, or can't be any more since you have committed something."""
+        work = self._half_merged
+        if work is None or self._is_half_done(work):
+            return
+        main = self._epics.main()  # when that fails, the next look tries it again, and the work is still open
+        self._half_merged = None
+        there = self._core.work(work.ticket)
+        if there is not None and there.id == work.id:  # else the epic has gone back to CI, since main has moved
+            self._core.hand_in(not_finished(work, "moved_on", "the update of the project's folder is over"))
+        self._finish_merges(main)
+
+    def _look_again(self) -> None:
+        """While something is in the way, every now and then. At once when the last look was put off."""
+        if self._only_coders:
+            return
+        due = self._looked is None or self._clock() - self._looked >= LOOK_AGAIN
+        if self._put_off or due and self._core.in_the_way():
+            self._look()
 
     # ---- what starts ------------------------------------------------------------------------------------------------
 
     def _start(self) -> None:
-        """Tasks in the order of their numbers. An epic has one worktree, so only one of its tasks at a time."""
-        now = self._clock()
-        there = [
-            one
-            for one in sorted(self._core.waiting(), key=lambda one: one.ticket)
-            if one.role in (CODER, SWARM) and (one.not_before is None or one.not_before <= now)
-        ]
-        held_up: list[int] = []
-        for one in there:
-            task = self._core.task(one.ticket)
-            if task is None or task.epic in self._active:
-                continue
-            if one.role == SWARM and task.state == State.RELEASE:
-                self._start_merge(task)
-            elif one.role == CODER and task.state in (State.READY, State.IN_PROGRESS):
-                if not self._start_coder(task):
-                    held_up.append(task.id)
-        self._say_what_waits(held_up)
+        """Carries out what the scheduler says."""
+        self._look_again()
+        plan = decide(self._snapshot())
+        for start in plan.starts:
+            kind = self._kinds.get(start.wait.key)
+            if kind == "messages":
+                assert start.employee is not None
+                self._start_messages(start.wait, start.employee)
+            elif kind == "decision":
+                self._start_decision(start.wait)
+            elif start.employee is None:
+                if kind is None:
+                    self._start_merge(start.wait)
+                else:
+                    self._start_epic_work(start.wait, kind)
+            else:
+                assert kind is not None
+                self._start_agent(start.wait, kind, start.employee)
+        if plan.room is not None and self._look():
+            self._core.hand_in(RoomForEpic(id=f"room-{uuid.uuid4()}", ticket=plan.room))
+        self._say_what_waits(plan.held_up)
 
-    def _start_merge(self, task: Task) -> None:
+    def _tell_you(self) -> None:
+        """Each thing once. A usage limit and the project's folder have lines of their own, which say more."""
+        last = self._core.last_event()
+        if self._only_coders or last == self._told_until:
+            return
+        self._told_until = last
+        for one in self._core.told(self._home.option):
+            if one.key not in self._told and not one.key.startswith(("provider-", "folder-")):
+                self._say(f"for you: {one.text}")
+                if one.line is not None:
+                    self._core.sent(one.line)
+            self._told.add(one.key)
+
+    def _snapshot(self) -> Snapshot:
+        epics = self._core.open_epics()
+        places = {epic.id: epic.place for epic in epics}
+        unusable = self._waits()
+        people = tuple(
+            Person(employee.name, employee.role, employee.model.provider not in unusable)
+            for employee in self._settings.employees
+        )
+        can_start = any(person.usable and person.role == PRODUCT_MANAGER for person in people)
+        waits: list[Wait] = []
+        self._kinds = {}
+        for one in self._core.waiting():
+            there = self._core.place(one.ticket)
+            assert there is not None
+            if one.role is None:
+                continue
+            key, kind = f"ticket-{one.ticket}", kind_of(one.role, there.level, there.state)
+            role, merges = one.role, (one.role, there.level, there.state) == (SWARM, Level.TASK, State.RELEASE)
+            if not merges and (kind is None or self._only_coders and kind != "task"):
+                continue
+            if kind == "start" and can_start and one.ticket not in self._begun:
+                role = SWARM  # which makes the branch first, or brings it up to date
+            if kind == "suite" and there.level == Level.EPIC and self._suite_failed(one.ticket):
+                kind = "ci"
+            if kind in ("suite", "release"):
+                role = SWARM
+            if kind == "suite" and self._settings.gates[VERIFY].command is None:
+                continue
+            group = Group.CI if kind is None else GROUPS[kind]
+            if kind == "task" and there.state == State.IN_PROGRESS:
+                group = Group.RETURNED
+            if kind is not None:
+                self._kinds[key] = kind
+            worktree = CI if kind in IN_CI else None if kind in WITHOUT_WORKTREE else there.epic
+            place = places[there.epic]
+            where = (place, one.ticket, there.epic, worktree)
+            waits.append(Wait(key, group, role, *where, one.not_before, into_main=kind == "release"))
+        if not self._only_coders:
+            waits += self._what_you_said() + self._to_decide(places)
+        return Snapshot(
+            now=self._clock(),
+            waits=tuple(waits),
+            busy=tuple(
+                Busy(
+                    key,
+                    active.wait.role,
+                    None if active.run is None else active.run.employee.name,
+                    active.wait.worktree,
+                )
+                for key, active in self._active.items()
+            ),
+            people=people,
+            coders=self._settings.limits.coders,
+            ready=() if self._only_coders else tuple(epic.id for epic in epics if epic.needs_room),
+            starting=any(epic.starting for epic in epics),
+            in_the_way=bool(self._core.in_the_way()),
+            can_decide=self._settings.transitions.provider not in unusable,
+        )
+
+    def _what_you_said(self) -> list[Wait]:
+        """All of it at once. Whatever comes while somebody goes through it is for the next one."""
+        self._new = tuple(self._core.new_messages())
+        if not self._new:
+            return []
+        after = self._core.next_try(message=self._new[-1].id)
+        if after.given_up:
+            return []
+        self._kinds[MESSAGES] = "messages"
+        return [Wait(MESSAGES, GROUPS["messages"], PRODUCT_MANAGER, 0, 0, None, None, after.not_before)]
+
+    def _to_decide(self, places: Mapping[int, int]) -> list[Wait]:
+        """For a model, which is no employee."""
+        self._questions = {}
+        waits: list[Wait] = []
+        for question in self._core.questions():
+            after, there = self._core.next_try(question=question.id), self._core.place(question.ticket)
+            assert there is not None
+            if after.given_up:
+                continue
+            key = f"question-{question.id}"
+            self._questions[key], self._kinds[key] = question, "decision"
+            group, place = GROUPS["decision"], places[there.epic]
+            waits.append(Wait(key, group, SWARM, place, question.ticket, there.epic, None, after.not_before))
+        return waits
+
+    def _suite_failed(self, epic: int) -> bool:
+        """On exactly what the epic is now, so a CI agent goes on from there."""
+        tree = self._worktrees.central.tree(self._worktrees.tip(epic))
+        return self._core.failed_suite(epic, tree) is not None
+
+    def _start_merge(self, wait: Wait) -> None:
+        task = self._core.task(wait.ticket)
+        assert task is not None
         stop = threading.Event()
-        thread = self._thread(task, lambda: self._merge(task, stop))
-        self._active[task.epic] = _Active(task.id, thread, stop)
+        thread = self._thread(wait, f"task {task.id}", lambda: self._merge(task, order(wait), stop))
+        self._active[wait.key] = _Active(wait, thread, stop)
         thread.start()
 
-    def _start_coder(self, task: Task) -> bool:
-        """False: there is room, but no provider that can be used."""
-        coders = [active.run for active in self._active.values() if active.run is not None]
-        if len(coders) >= self._settings.limits.coders:
-            return True
-        employee = self._free_coder()
-        if employee is None:
-            return False
+    def _start_epic_work(self, wait: Wait, kind: Kind) -> None:
+        """What plain code does for an epic, or for a task in CI."""
+        if kind == "release" and not self._look():
+            return
+        given = TakeWork(id=f"take-{uuid.uuid4()}", ticket=wait.ticket, role=SWARM, employee=SWARM)
+        try:
+            self._core.hand_in(given)
+        except NotAllowed:  # it's being cancelled
+            return
+        self._core.run_until_quiet()
+        work = self._core.work(wait.ticket)
+        if work is None:
+            return
+        self.reached("epic work taken")
+        self._left.add(wait.ticket)
+        stop = threading.Event()
+        there = (self._shop, work, stop)
+        does: EpicWork
+        if kind == "start":
+            does = Begin(*there, self._begun.add)
+        elif kind == "release":
+            does = ReleaseRun(*there, self._held_up, self._folder.half_done, self._stopped_half_way)
+        elif kind == "main":
+            does = BringIn(*there, order(wait))
+        else:
+            does = (CiRun if wait.ticket == wait.epic else TaskCiRun)(*there, order(wait))
+        thread = self._thread(wait, f"{does.level} {wait.ticket}", does.run)
+        self._active[wait.key] = _Active(wait, thread, stop, work=work.id)
+        thread.start()
+
+    def _start_agent(self, wait: Wait, kind: Kind, name: str) -> None:
+        employee = next(one for one in self._settings.employees if one.name == name)
         provider = self._providers[employee.model.provider]
         secret = self._home.sign_in(provider.name)
         assert secret is not None  # else nobody can use it
-        given = TakeWork(id=f"take-{uuid.uuid4()}", ticket=task.id, role=CODER, employee=employee.name)
-        self._core.hand_in(given)
+        given = TakeWork(id=f"take-{uuid.uuid4()}", ticket=wait.ticket, role=employee.role, employee=employee.name)
+        try:
+            self._core.hand_in(given)
+        except NotAllowed:  # what was started before it has changed something, or it's being cancelled
+            return
         self._core.run_until_quiet()
-        work = self._core.work(task.id)
+        work = self._core.work(wait.ticket)
         if work is None:  # it was cancelled at the same moment
-            return True
+            return
         self.reached("taken")
-        shown = self._core.shown(task.id)
+        if kind == "start":
+            self._begun.discard(wait.ticket)  # main can move until it's started again
+        elif kind == "task":
+            assert wait.epic is not None
+            self._left |= {wait.ticket, wait.epic}
+        shown = self._core.shown(wait.ticket)
         assert shown is not None
         file = self._home.runs / f"{work.id}.ndjson"  # a piece of work has one run
         started = RunStarted(
             id=f"work-{work.id}-started",
-            ticket=task.id,
+            ticket=wait.ticket,
             work=work.id,
             provider=provider.name,
             model=employee.model.name,
@@ -224,51 +653,151 @@ class Swarm:
             file=str(file),
         )
         number = self._core.hand_in(started)
-        before = None if shown.last_run is None else record.last(Path(shown.last_run), "ended")
+        last = shown.last_run if kind == "task" else None
+        before = None if last is None else record.last(Path(last), "ended")
         note = None if before is None or before["how"] == "handed_in" else str(before["why"])
-        run = CoderRun(self._shop, task, shown, work, number, employee, provider, secret, file, note)
-        thread = self._thread(task, run.run)
-        self._active[task.epic] = _Active(task.id, thread, threading.Event(), run, work.id)
-        self._say(f"task {task.id}: {employee.name} starts, {file} has everything")
+        given_to = (shown, work, number, employee, provider, secret, file, note, order(wait))
+        run = AgentRun(self._shop, *given_to, lambda run: part(kind, run, self._shop))
+        what = f"{shown.level} {shown.id}"
+        thread = self._thread(wait, what, run.run)
+        self._active[wait.key] = _Active(wait, thread, threading.Event(), run, work.id)
+        self._say(f"{what}: {employee.name} starts, {file} has everything")
         thread.start()
-        return True
 
-    def _thread(self, task: Task, work: Callable[[], None]) -> threading.Thread:
+    def _start_messages(self, wait: Wait, name: str) -> None:
+        """The product manager goes through all that you said."""
+        employee = next(one for one in self._settings.employees if one.name == name)
+        provider = self._providers[employee.model.provider]
+        secret = self._home.sign_in(provider.name)
+        assert secret is not None  # else nobody can use it
+        id = f"messages-{uuid.uuid4().hex[:8]}"
+        file = self._home.runs / f"{id}.ndjson"
+        started = RunStarted(
+            id=f"{id}-started",
+            messages=tuple(message.id for message in self._new),
+            employee=employee.name,
+            provider=provider.name,
+            model=employee.model.name,
+            effort=employee.model.effort,
+            file=str(file),
+        )
+        number = self._core.hand_in(started)
+        self.reached("messages taken")
+        given = (self._new, number, employee, provider, secret, file)
+        run = MessagesRun(self._shop, *given, lambda run: with_messages(run, self._shop))
+        thread = self._thread(wait, run.name, run.run)
+        self._active[wait.key] = _Active(wait, thread, threading.Event(), run)
+        self._say(
+            f"{run.name}: {employee.name} goes through {_count(len(self._new), 'message')}, {file} has everything"
+        )
+        thread.start()
+
+    def _start_decision(self, wait: Wait) -> None:
+        question, model = self._questions[wait.key], self._settings.transitions
+        provider = self._providers[model.provider]
+        secret = self._home.sign_in(provider.name)
+        assert secret is not None  # else nobody can use it
+        name = f"{wait.key}-{uuid.uuid4().hex[:8]}"
+        file = self._home.runs / f"{name}.ndjson"
+        started = RunStarted(
+            id=f"{name}-started",
+            ticket=question.ticket,
+            question=question.id,
+            provider=provider.name,
+            model=model.name,
+            effort=model.effort,
+            file=str(file),
+        )
+        number = self._core.hand_in(started)
+        self.reached("decision taken")
+        stop = threading.Event()
+        there = self._core.place(question.ticket)
+        assert there is not None
+        what = f"{there.level} {question.ticket}"
+
+        def ask() -> str | Trouble:
+            how = (self._home, self._settings.tools, self._containers, file, self._clock, stop)
+            return ask_model(decisions.request(question, decisions.definitions()), name, model, provider, secret, *how)
+
+        thread = self._thread(wait, what, lambda: self._decide(question, number, what, file, ask, stop))
+        self._active[wait.key] = _Active(wait, thread, stop, question=question.id)
+        thread.start()
+
+    def _decide(
+        self,
+        question: LlmQuestion,
+        run: int,
+        what: str,
+        file: Path,
+        ask: Callable[[], str | Trouble],
+        stop: threading.Event,
+    ) -> None:
+        """Asks a model, and hands in what it says. Whatever happens, the run ends."""
+        given: LlmAnswer | None = None
+        ending = Ending("failed", "swarm.cafe has a bug")
+        try:
+            said = ask()
+            if isinstance(said, Trouble):
+                ending = STOPPED_DECIDING if stop.is_set() else because_of(said)
+            elif (answers := decisions.answers(said, question.transitions)) is None:
+                ending = Ending("failed", f"its answer isn't what was asked for: {_short(said)}")
+            else:
+                about: dict[str, Any] = {"ticket": question.ticket, "question": question.id}
+                given = LlmAnswer(id=f"run-{run}-answer", answers=answers, **about)
+                words = listed([f"{name}: {'yes' if answer else 'no'}" for name, answer in answers.items()])
+                ending = Ending("handed_in", f"a model decided {words}")
+        except (ContainersFailed, OSError) as error:
+            ending = Ending("failed", str(error))
+        except Exception as error:
+            ending = Ending("failed", f"swarm.cafe has a bug: {type(error).__name__}: {error}")
+            raise
+        finally:
+            self._desk.ask(lambda core: self._decided(core, question, run, given, ending, file))
+            self._say(f"{what}: {ending.why}")
+
+    def _decided(
+        self, core: Core, question: LlmQuestion, run: int, given: LlmAnswer | None, ending: Ending, file: Path
+    ) -> None:
+        """The answer first: when it's saved and the end isn't, the next start ends the run."""
+        if given is not None:
+            core.hand_in(given)
+            self.reached("decision saved")
+        cost = record.cost(file) if file.exists() else None
+        core.hand_in(ended_without_work(run, question.ticket, ending, cost))
+
+    def _thread(self, wait: Wait, what: str, work: Callable[[], None]) -> threading.Thread:
         def all_of_it() -> None:
             try:
                 work()
             except Exception as error:
-                self._say(f"task {task.id}: swarm.cafe has a bug: {type(error).__name__}: {error}")
+                self._say(f"{what}: swarm.cafe has a bug: {type(error).__name__}: {error}")
             finally:
-                self._desk.ask(lambda _: self._active.pop(task.epic))
+                self._desk.ask(lambda _: self._active.pop(wait.key))
 
-        return threading.Thread(target=all_of_it, name=f"task {task.id}", daemon=True)
+        return threading.Thread(target=all_of_it, name=what, daemon=True)
 
     # ---- providers --------------------------------------------------------------------------------------------------
 
-    def _coders(self) -> list[Employee]:
-        return [employee for employee in self._settings.employees if employee.role == CODER]
-
-    def _free_coder(self) -> Employee | None:
-        """The one with the fewest runs, of those whose provider can be used."""
-        waits = self._waits()
-        busy = [active.run.employee for active in self._active.values() if active.run is not None]
-        free = [employee for employee in self._coders() if employee.model.provider not in waits]
-        return min(free, key=lambda employee: busy.count(employee.name), default=None)
-
     def _waits(self) -> dict[str, ProviderWait]:
         there = self._core.providers_waiting()
-        for provider in {employee.model.provider for employee in self._coders()}:
+        used = {employee.model.provider for employee in self._settings.employees}
+        for provider in used if self._only_coders else used | {self._settings.transitions.provider}:
             if self._home.sign_in(provider) is None:
                 there[provider] = ProviderWait("sign_in", None)
         return there
 
-    def _say_what_waits(self, tasks: list[int]) -> None:
+    def _say_what_waits(self, held_up: tuple[Wait, ...]) -> None:
         """Once, until it changes."""
-        waits = self._waits() if tasks else {}
+        waits = self._waits() if held_up else {}
         said: dict[str, str] = {}
-        many = "1 task waits" if len(tasks) == 1 else f"{len(tasks)} tasks wait"
-        for provider in sorted({employee.model.provider for employee in self._coders()} & waits.keys()):
+        for provider in sorted(waits):
+            roles = {one.role for one in self._settings.employees if one.model.provider == provider}
+            decides = provider == self._settings.transitions.provider
+            many = self._how_many(
+                [wait for wait in held_up if wait.role in roles or decides and self._kinds[wait.key] == "decision"]
+            )
+            if many is None:
+                continue
             until = waits[provider].until
             if until is None:
                 how = f"run `swarmcafe auth {provider}{self._home.option}`, and then start the swarm again"
@@ -280,6 +809,14 @@ class Swarm:
                 self._say(line)
         self._said = said
 
+    def _how_many(self, held_up: list[Wait]) -> str | None:
+        """What waits, such as `1 task and 2 reviews wait`."""
+        counts = Counter(NAMES.get(kind := self._kinds[wait.key], kind) for wait in held_up)
+        if not counts:
+            return None
+        parts = [_count(count, what) for what, count in counts.items()]
+        return f"{listed(parts)} {'waits' if counts.total() == 1 else 'wait'}"
+
     def _time(self, at: datetime) -> str:
         """As a clock here shows it, with its day when that isn't today."""
         here = at.astimezone()
@@ -288,10 +825,10 @@ class Swarm:
 
     # ---- merging ----------------------------------------------------------------------------------------------------
 
-    def _merge(self, task: Task, stop: threading.Event) -> None:
+    def _merge(self, task: Task, place: tuple[int, int, int], stop: threading.Event) -> None:
         """Every try begins again. What was already done is found in the repository."""
         try:
-            merged = self._merge_it(task, stop)
+            merged = self._merge_it(task, place, stop)
         except (GitFailed, OSError) as error:
             self._merge_broke(task, str(error))
             return
@@ -301,7 +838,7 @@ class Swarm:
         if merged:
             self._clear_away(task)
 
-    def _merge_it(self, task: Task, stop: threading.Event) -> bool:
+    def _merge_it(self, task: Task, place: tuple[int, int, int], stop: threading.Event) -> bool:
         """Whether it's merged, and the core knows it."""
         shop, worktrees = self._shop, self._worktrees
         commit = worktrees.merged(task.epic, task.id)
@@ -314,7 +851,8 @@ class Swarm:
             assert merge.tree is not None
             checkout = partial(self._merged_code, task.epic, merge.commit)
             shop.reached("merge computed")
-            result = shop.check(task.id, merge.tree, checkout, partial(worktrees.tree, task.epic), stop=stop)
+            now_there = partial(worktrees.tree, task.epic)
+            result = shop.check(task.id, merge.tree, checkout, now_there, order=place, stop=stop)
             if stop.is_set() or result is not None and result.why == STOPPED:
                 return False
             if result is not None and result.why == BROKE:
@@ -365,18 +903,33 @@ class Swarm:
         self._say(f"task {task.id}: the merge failed, {why}")
 
 
+def _count(number: int, what: str) -> str:
+    return f"{number} {what if number == 1 else _several(what)}"
+
+
+def _short(text: str) -> str:
+    """Enough of it to know what it was."""
+    one_line = " ".join(text.split())
+    return one_line if len(one_line) <= SHORT else f"{one_line[:SHORT]} …"
+
+
+def _several(what: str) -> str:
+    first, *more = what.split(" ")
+    return " ".join([f"{first}s", *more])
+
+
+def _given(news: News) -> MrComment | MrApprovals | None:
+    """What the core gets of it."""
+    there: dict[str, Any] = {"id": f"merge-request-news-{news.number}", "ticket": news.epic}
+    match news.what:
+        case Comment(author, text):
+            return MrComment(**there, author=author, text=text)
+        case Approvals(commit, ok):
+            return MrApprovals(**there, sha=commit, ok=ok)
+        case Merged():
+            return None  # whoever merges it for the swarm hands that in
+
+
 def _merge_id(task: Task) -> str:
     """A merge has no work of its own: a task that is being cancelled can't be taken, but it's merged first."""
     return f"visit-{task.visit}-merge-{task.tries + 1}"
-
-
-def _interrupted(work: Work) -> Interrupted:
-    return Interrupted(
-        id=f"work-{work.id}-crashed",
-        ticket=work.ticket,
-        role=work.role,
-        employee=work.employee,
-        work=work.id,
-        reason="crashed",
-        text=CRASHED.why,
-    )

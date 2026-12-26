@@ -26,6 +26,7 @@ FINAL = ("done", "cancelled")
 WHO = {PRODUCT_MANAGER: "pm", DEV_LEAD: "dev", QA_LEAD: "qa", "ci": "ci"}  # approvals, and their names in the model
 ROLES = {name: who for who, name in WHO.items()}
 SHA, MAIN, RULE = "c1", "m1", 1
+PROTECTED = "docs/rules.md"
 MISSING = 1_000_000  # the number of a ticket that isn't there
 # Who is asked to act on an epic or a task, and could have a question
 WORKER = {
@@ -324,9 +325,10 @@ class Case:
     approval: str
     blocked: dict[int, str]  # what blocked each ticket that is Blocked
     lost: bool  # the findings stand for work that was lost with a cancelled task
+    conflict: bool  # the finding on the epic is a conflict in a protected file
 
 
-STUCK = "stuck"  # after too many follow-ups, which `ask` turns into a question for you
+STUCK = "stuck"  # after too many follow-ups or tries to start it, which `ask` turns into a question for you
 
 
 def cases(state: ModelState, shape: Shape) -> list[Case]:
@@ -343,8 +345,11 @@ def cases(state: ModelState, shape: Shape) -> list[Case]:
         approvals = ["owner", "merge_request"] if at in ("ci", "release") else ["owner"]
     blocked: dict[int, list[str]] = {}
     lost = [False]
+    conflicts = [False, True] if state.e == "in_progress" and 0 in state.findings else [False]
     if state.e == "blocked":
         blocked[where.epic] = ["needs-approval"] if at == "release" else ["ask", "clash"]
+        if at == "ready":
+            blocked[where.epic] = ["ask", "clash", STUCK]
         if at == "in_progress":
             blocked[where.epic] = ["ask", "clash", STUCK]
             along = {of for of, there in zip(state.owner, state.t, strict=True) if there == "cancelled" and of}
@@ -359,13 +364,14 @@ def cases(state: ModelState, shape: Shape) -> list[Case]:
             more = ["qa-findings-to-lead"] if state.tFrom[number - 1] == "in_progress" else []
             blocked[where.tasks[number]] = ["ask", "clash", *more]
     found: list[Case] = []
-    for n in range(max(len(choices) for choices in (written, approvals, lost, *blocked.values()))):
+    for n in range(max(len(choices) for choices in (written, approvals, lost, conflicts, *blocked.values()))):
         by = {ticket: choices[n % len(choices)] for ticket, choices in blocked.items()}
         improvement, approval, is_lost = written[n % len(written)], approvals[n % len(approvals)], lost[n % len(lost)]
+        conflict = conflicts[n % len(conflicts)]
         said = [f"ticket {ticket} blocked by {name}" for ticket, name in by.items()]
         said += ["from an improvement"] * improvement + [f"approval: {approval}"] * state.manual
-        said += ["findings from lost work"] * is_lost
-        found.append(Case(state, shape, where, ", ".join(said), improvement, approval, by, is_lost))
+        said += ["findings from lost work"] * is_lost + ["a conflict in a protected file"] * conflict
+        found.append(Case(state, shape, where, ", ".join(said), improvement, approval, by, is_lost, conflict))
     return found
 
 
@@ -491,7 +497,7 @@ class _Saving:
         in_review = (state.findings if state.verdict == "bad" else frozenset[int]()) | bad
         before = [] if self.case.lost else sorted(state.findings - in_review)
         for of in before:
-            self._found_before(of)
+            self._found_before(of, conflict=self.case.conflict and of == 0)
         closed = state.found - len(state.findings) - len(bad - state.findings)
         assert closed >= 0, f"more findings than were found: {state}"
         fixing = [k for k in self.where.tasks if k > len(self.case.shape.tasks) and state.t[k - 1] != "cancelled"]
@@ -501,7 +507,11 @@ class _Saving:
             self._settle(self._found_before(0))
         return sorted(state.findings) if self.case.lost else sorted(in_review)
 
-    def _found_before(self, of: int) -> int:
+    def _found_before(self, of: int, *, conflict: bool = False) -> int:
+        if conflict:
+            files = {"conflicts": f'["{PROTECTED}"]', "protected": f'["{PROTECTED}"]'}
+            came_in = self._result(self.where.epic, "main_in", role=SWARM, ok=0, base=MAIN)
+            return world.finding(self.con, self.where.epic, came_in, **files)
         review = {"role": PRODUCT_MANAGER, "ok": 0, "sha": SHA, "changed_tests": "[]"}
         return world.finding(self.con, self._of(of), self._result(self.where.epic, "review", **review))
 
@@ -702,6 +712,8 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.cancel(to.epic)
         case ("WorkMainConflict",):
             return to.main_conflict()
+        case ("WorkConflictSolved",):
+            return to.conflict_solved()
         case ("WorkProductOk",):
             return to.review(PRODUCT_MANAGER)
         case ("WorkProductFinds", frozenset() as where):
@@ -785,7 +797,7 @@ class _Causing:
         return [[i.RoomForEpic(id="1", ticket=self.epic), i.CheckedAgainstMain(id="2", ticket=self.epic)]]
 
     def epic_built(self) -> Ways:
-        return [[i.MainBroughtIn(id="1", ticket=self.epic, ok=True, base=MAIN)]]
+        return [[i.MainBroughtIn(id="1", ticket=self.epic, ok=True, base=MAIN, sha=SHA)]]
 
     def review(self, role: str, *found: i.Problem) -> Ways:
         return [[i.Review(id="1", ticket=self.epic, role=role, sha=SHA, findings=found)]]
@@ -831,7 +843,14 @@ class _Causing:
     # ---- work ----
 
     def main_conflict(self) -> Ways:
-        return [[i.MainBroughtIn(id="1", ticket=self.epic, ok=False, base=MAIN)]]
+        """The code doesn't fit, or it does and check fails with it."""
+        red = i.MainBroughtIn(id="1", ticket=self.epic, ok=True, base=MAIN, sha=SHA, check_failed="A test is red")
+        return [[i.MainBroughtIn(id="1", ticket=self.epic, ok=False, base=MAIN)], [red]]
+
+    def conflict_solved(self) -> Ways:
+        query = "SELECT id FROM open_finding WHERE ticket = ? AND protected <> '[]'"
+        finding = next(iter(self._findings(query, self.epic)), MISSING)
+        return [[i.ConflictSolved(id="1", ticket=self.epic, finding=finding, solution=SHA, main_is_in=True)]]
 
     def product_finds(self, where: frozenset[int]) -> Ways:
         """As findings, or by changing what they are about, with your yes."""
@@ -941,8 +960,11 @@ def _work(con: sqlite3.Connection, where: Tickets, number: int) -> Action | None
     row = con.execute("SELECT ticket, kind, role, ok FROM result WHERE id = ? AND late = 0", (number,)).fetchone()
     if row is None or row[0] != where.epic:
         return None
-    if row[1] == "main_in" and not row[3]:
-        return "WorkMainConflict", ()
+    if row[1] == "main_in":
+        found = con.execute("SELECT 1 FROM finding WHERE event = ?", (number,)).fetchone() is not None
+        if row[2] == PRODUCT_MANAGER:  # with a check that fails, one finding takes the place of the other
+            return None if found else ("WorkConflictSolved", ())
+        return ("WorkMainConflict", ()) if found else None
     if row[1] != "review" or row[2] != PRODUCT_MANAGER:
         return None
     if row[3]:

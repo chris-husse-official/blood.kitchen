@@ -1,13 +1,14 @@
 """A stand-in for ACPX, as far as inside/agent.py uses it. Like the real one, it prints all messages both ways.
 
-Each command starts the agent again and loads the session, as ACPX does when the agent is gone.
+Each command starts the agent again and loads the session, as ACPX does when the agent is gone. An agent that is a
+Python program runs in this process: starting another one each time would take most of the time of a test.
 """
 
 import argparse
+import importlib.util
 import json
 import os
-import shlex
-import subprocess
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,25 +16,30 @@ from typing import Any
 
 class Agent:
     def __init__(self, command: str):
-        self._process = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        found = re.search(r'"(/[^"]+\.py)"', command)  # the first program that it names is there on this machine
+        assert found is not None, command
+        self._agent = _loaded(Path(found[1]))
         self._number = 0
 
     def ask(self, method: str, **params: Any) -> dict[str, Any]:
         """The result. An error ends this program with exit code 1."""
         self._number += 1
         line = json.dumps({"jsonrpc": "2.0", "id": self._number, "method": method, "params": params})
-        assert self._process.stdin is not None and self._process.stdout is not None
         print(line, flush=True)
-        self._process.stdin.write(line + "\n")
-        self._process.stdin.flush()
-        for answer in self._process.stdout:
-            print(answer, end="", flush=True)
-            said = json.loads(answer)
-            if said.get("id") == self._number:
-                if "error" in said:
-                    sys.exit(1)
-                return said["result"]
-        sys.exit("the agent is gone")
+        answer = self._agent.answer(json.loads(line))
+        assert answer is not None
+        self._agent.say(answer)
+        if "error" in answer:
+            sys.exit(1)
+        return answer["result"]
+
+
+def _loaded(program: Path) -> Any:
+    found = importlib.util.spec_from_file_location(program.stem, program)
+    assert found is not None and found.loader is not None
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    return module
 
 
 def main() -> None:

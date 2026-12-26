@@ -5,8 +5,10 @@
 
 ## 1. The scheduler and the engineering manager
 
-- **The scheduler is plain code.** It runs all the time, starts work, keeps to the limits and measures. It also decides
-  when the next epic starts.
+- **The scheduler is plain code.** It runs all the time, decides what starts, keeps to the limits and measures. It also
+  decides when there is room for the next epic. The product manager then starts it.
+- **It only decides.** It gets what waits, what is going on and what the limits are as plain values, and gives back what
+  starts, in which order. The runner carries that out.
 - **The engineering manager is an agent.** It's started only when something needs judgement: a time limit was exceeded, a
   ticket isn't moving, or an epic was merged and its times are in.
 
@@ -25,9 +27,14 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
 - Every run of a gate needs a slot. The slots count for the whole machine, over all swarms and projects.
 - When all slots of a gate are taken, a run waits for one. The agent waits with it, and the record says who holds the
   slots.
-- Waiting doesn't count towards the time a gate took.
-- The gate itself holds its slot, from inside its container. So the slot is free again as soon as the gate ends, however
-  it ends. A gate that goes on after the swarm was killed keeps its slot until it's gone.
+- Within a swarm, no more runs try to get a slot than are left for it, and those are the first ones in the order of
+  section 4. When a run comes that is earlier in that order, the last one that still waits steps back, and tries again
+  after it. A run that has its slot is never interrupted for another.
+- Between swarms, whoever asks first gets the slot.
+- Waiting doesn't count towards the time a gate took, and neither does stepping back.
+- The gate itself holds its slot: check from inside its container, the whole suite from its process on the machine. So the
+  slot is free again as soon as the gate ends, however it ends. A gate that goes on after the swarm was killed keeps its
+  slot until it's gone.
 - When swarms set different numbers of slots for a gate, each keeps to its own number. Together they never run more than
   the largest one.
 - A run that gives no output for too long is stopped. How long is set for each gate.
@@ -50,14 +57,29 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
 What is close to its end goes first, so that work gets finished before new work starts. Within each group, the order of
 the epics decides. Runs waiting for a slot are served in the same order.
 
-Answers to you never wait for a coder to finish: only coders count towards the maximum number of coders.
+A task's merge into its epic's branch counts as Release, and bringing `main` into an epic that is built counts as CI. A
+conflict in protected files, which the product manager solves, comes with the tasks that came back. The epics' order is
+followed by the ticket's number.
+
+- Answers to questions between employees go with the reviews, because a ticket that is nearly done may wait for them.
+- Answers to you never wait for a coder to finish: only coders count towards the maximum number of coders.
+- An employee can have several runs at once. Of several employees with the same role, the one with the fewest runs is
+  taken.
+- Work that changes or builds something in an epic's worktree takes turns.
+- No epic is merged into `main` while something is in the way in the project's folder.
+- LLM transitions wait while the provider of their model can't be used.
 
 ## 5. When the next epic starts
 
-- There are fewer Ready tasks that can start now than free coders, and no epic is being started or planned.
-- An epic's tasks are built one after another, so each epic has at most one task that can start. Epics are started until
-  all coders are busy, with no other limit on their number.
-- The next epic is the first Ready one by priority.
+It gets room when all of this holds:
+
+- There are fewer tasks that a coder could take now than free coders.
+- No epic has room without having started, and no started one has a story that still waits for its first plan. An epic
+  or a story that is Blocked meanwhile doesn't hold up the others.
+- There are no uncommitted changes in the project's folder.
+
+An epic's tasks are built one after another, so each epic has at most one task that can start. Epics are started until
+all coders are busy, with no other limit on their number. The next epic is the first Ready one by priority.
 
 ## 6. When something fails
 
@@ -71,6 +93,11 @@ Answers to you never wait for a coder to finish: only coders count towards the m
 | the ticket moved on while an agent worked on it | the agent is stopped | no |
 
 Work for other providers goes on.
+
+The third failed try doesn't always make a ticket stuck:
+
+- **A model's decision, and your messages:** you're told. It's tried again at the next start, or once something new is said.
+- **An answer to a question:** when nobody could answer it, the question goes to you.
 
 ## 7. Measuring
 

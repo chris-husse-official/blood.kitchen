@@ -8,17 +8,25 @@ import json
 import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import timedelta
 from typing import Any
 
 from swarm_cafe.core import inputs as i
-from swarm_cafe.core import runs
+from swarm_cafe.core import messages, runs, shown
 from swarm_cafe.core.inputs import NotAllowed, need
+from swarm_cafe.core.shown import InTheWay
 from swarm_cafe.core.steps import Writer, add_finding, agree, insert, new_event, take, time_of
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.choose import choose
 from swarm_cafe.workflow.epic import not_agreed, on_latest_main, unwritten
-from swarm_cafe.workflow.shared import REVIEWERS, below, builds_on_done, unbuilt, worktree
+from swarm_cafe.workflow.shared import (
+    REVIEWERS,
+    TRIES,
+    below,
+    builds_on_done,
+    protected_conflict,
+    unbuilt,
+    worktree,
+)
 from swarm_cafe.workflow.story import uncovered
 from swarm_cafe.workflow.types import (
     CI_AGENT,
@@ -39,7 +47,6 @@ from swarm_cafe.workflow.types import (
 )
 
 L, S = Level, State
-PAUSES = (timedelta(minutes=1), timedelta(minutes=5))  # after the first failed try, and after each one that follows
 ON_MERGE_REQUEST = ("mr-findings", "mr-findings-while-waiting")
 type WorkInput = (
     i.CheckedAgainstMain
@@ -50,16 +57,20 @@ type WorkInput = (
     | i.CiResult
     | i.MergeResult
     | i.MainBroughtIn
+    | i.ConflictSolved
     | i.Ask
     | i.FailedTry
     | i.Interrupted
 )
 
-# Who works on a ticket in which state. The swarm itself merges tasks and brings main in, without an agent
+EMPLOYEES = frozenset({PRODUCT_MANAGER, DEV_LEAD, QA_LEAD, CODER, CI_AGENT, ENGINEERING_MANAGER})
+
+# Who works on a ticket in which state. The swarm itself makes an epic's branch, brings main in, runs the suite and
+# merges, without an agent
 WORKERS: dict[tuple[Level, State], frozenset[str]] = {
     (L.EPIC, S.BACKLOG): frozenset({PRODUCT_MANAGER}),
-    (L.EPIC, S.READY): frozenset({PRODUCT_MANAGER}),
-    (L.EPIC, S.IN_PROGRESS): frozenset({DEV_LEAD, SWARM}),
+    (L.EPIC, S.READY): frozenset({PRODUCT_MANAGER, SWARM}),
+    (L.EPIC, S.IN_PROGRESS): frozenset({PRODUCT_MANAGER, DEV_LEAD, SWARM}),  # `_workers` says which
     (L.STORY, S.BACKLOG): frozenset({PRODUCT_MANAGER}),
     (L.STORY, S.READY): frozenset({PRODUCT_MANAGER}),
     (L.STORY, S.IN_PROGRESS): frozenset({DEV_LEAD}),
@@ -67,9 +78,9 @@ WORKERS: dict[tuple[Level, State], frozenset[str]] = {
     (L.TASK, S.READY): frozenset({CODER}),
     (L.TASK, S.IN_PROGRESS): frozenset({CODER}),
     **{(level, state): frozenset({role}) for level in (L.EPIC, L.TASK) for state, role in REVIEWERS.items()},
-    (L.EPIC, S.CI): frozenset({CI_AGENT}),
-    (L.EPIC, S.RELEASE): frozenset({CI_AGENT}),
-    (L.TASK, S.CI): frozenset({CI_AGENT}),
+    (L.EPIC, S.CI): frozenset({CI_AGENT, SWARM}),
+    (L.EPIC, S.RELEASE): frozenset({CI_AGENT, SWARM}),
+    (L.TASK, S.CI): frozenset({CI_AGENT, SWARM}),
     (L.TASK, S.RELEASE): frozenset({SWARM}),
 }
 
@@ -84,29 +95,50 @@ def save(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[
             _reorder(con, event, given)
         case i.ProviderReady():
             runs.provider_ready(con, given)
+        case i.Tell():
+            _tell(con, event, given)
+        case i.Say():
+            messages.say(con, event, given)
+        case i.RunStarted(ticket=None):
+            runs.start(con, event, given)
+        case i.RunEnded(ticket=None):
+            runs.end(con, event, given)
+        case i.FolderSeen():
+            seen = InTheWay(tuple(sorted(set(given.files))), given.error or None)
+            if seen != shown.in_the_way(con):
+                insert(con, "project_folder", id=event, files=json.dumps(seen.files), error=seen.error)
         case _:
             _for_a_ticket(con, event, given, machines)
 
 
 def _for_a_ticket(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[Level, Machine]) -> None:
-    assert not isinstance(given, i.WriteEpic | i.MainMoved | i.Reorder | i.ProviderReady)
+    assert not isinstance(given, i.WriteEpic | i.MainMoved | i.Reorder | i.ProviderReady | i.FolderSeen)
+    assert not isinstance(given, i.Tell | i.Say) and given.ticket is not None
     facts = _load(con, given.ticket)
     match given:
         case i.Agree():
             _agree(con, event, facts, given)
         case i.RoomForEpic():
             _of_an_epic(facts, S.READY)
-            _by(given.role, ENGINEERING_MANAGER)
+            _by(given.role, SWARM)
+            there = shown.in_the_way(con)
+            need(not there, f"something is in the way, {there}")
             _result(con, event, facts, "room", role=given.role)
         case i.TakeWork():
             _take_work(con, event, facts, given)
         case i.Reply():
             _reply(con, event, facts, given)
+        case i.PassOn():
+            _pass_on(con, event, facts, given)
+        case i.Note():
+            _by(given.role, *sorted(EMPLOYEES))
+            need(given.text.strip(), "a note needs a text")
+            who = {"role": given.role, "employee": given.employee}
+            insert(con, "note", id=event, ticket=given.ticket, text=given.text, **who)
+        case i.ProtectedChanged():
+            _protected_changed(con, event, facts, given)
         case i.Approval():
-            _by(given.role, OWNER)
-            waiting = facts.ticket.blocked_by == "needs-approval" and facts.epic.approval == "owner"
-            need(waiting, "the epic doesn't wait for your approval")
-            _result(con, event, facts, "reply", role=OWNER, text=given.text, question=facts.ticket.question)
+            _approval(con, event, facts, given)
         case i.MrComment():
             _of_an_epic(facts)
             insert(con, "change_request", id=event, epic=facts.ticket.id, author=given.author, text=given.text)
@@ -201,14 +233,10 @@ def _llm_answer(con: sqlite3.Connection, event: int, facts: Facts, given: i.LlmA
 
 def _write_epic(con: sqlite3.Connection, event: int, given: i.WriteEpic) -> None:
     _by(given.role, PRODUCT_MANAGER)
-    for story in given.stories:
-        need(story.title.strip(), "a story needs a title")
-        complete = all(number > 0 and text.strip() for number, text in story.rules.items())
-        need(complete, "a rule needs a number and a text")
-    need(given.title.strip(), "an epic needs a title")
+    lacks = _wrong_texts(given)
     write = Writer(con, event)
     if given.ticket is None:
-        need(all(story.ticket is None for story in given.stories), "a new epic can't have the stories of another one")
+        _none(lacks)
         last = con.execute("SELECT coalesce(max(priority), 0) FROM ticket WHERE level = 'epic'").fetchone()[0]
         columns = {
             "priority": last + 1,
@@ -224,13 +252,9 @@ def _write_epic(con: sqlite3.Connection, event: int, given: i.WriteEpic) -> None
                 insert(con, "agreement", ticket=ticket, version=1, event=event)
         write.end(epic, epic, "created", {})
         return
-    facts = _load(con, given.ticket)
-    _of_an_epic(facts)
-    before = facts.epic.counts_as in (S.BACKLOG, S.READY)
-    in_review = facts.epic.state == S.PRODUCT_REVIEW and facts.latest("review") is None
-    need(before or in_review, "an epic and its stories only change before it starts, or during the product review")
+    facts = _changeable(con, given.ticket, lacks)
+    _none(lacks + _wrong_stories(con, facts, given.stories))
     new = [story for story in given.stories if story.ticket is None]
-    need(before or not new, "a new story can only be added before the epic starts")
     if new:
         _new_stories(con, write, facts.epic.id, new)
     if _text(con, facts.epic) != (given.title, given.text, {}):
@@ -238,16 +262,63 @@ def _write_epic(con: sqlite3.Connection, event: int, given: i.WriteEpic) -> None
     for story in given.stories:
         if story.ticket is None:
             continue
-        there = facts.tickets.get(story.ticket)
-        need(there is not None and there.level == L.STORY, f"ticket {story.ticket} is no story of this epic")
-        assert there is not None
-        if _text(con, there) == (story.title, story.text, dict(story.rules)):
-            continue
-        fits = there.counts_as in ((S.BACKLOG, S.READY) if before else (S.PRODUCT_REVIEW,))
-        need(fits, f"story {there.id} is in {there.state} and can't change any more")
-        _new_version(con, event, there.id, story.title, story.text, story.rules)
+        if _text(con, facts.tickets[story.ticket]) != (story.title, story.text, dict(story.rules)):
+            _new_version(con, event, story.ticket, story.title, story.text, story.rules)
     if new:
         write.end(facts.epic.id, facts.epic.id, "created", {})
+
+
+def _wrong_texts(given: i.WriteEpic) -> list[str]:
+    """What is wrong with what is written, wherever the epic is. The places are those of the file it comes from."""
+    wrong = [] if given.title.strip() else ["title: is empty"]
+    for at, story in enumerate(given.stories):
+        place = f"stories[{at}]"
+        if not story.title.strip():
+            wrong.append(f"{place}.title: is empty")
+        for number, text in story.rules.items():
+            if number < 1:
+                wrong.append(f"{place}.rules.{number}: a rule's number is 1 or more")
+            if not text.strip():
+                wrong.append(f"{place}.rules.{number}: is empty")
+        if given.ticket is None and story.ticket is not None:
+            wrong.append(f"{place}.ticket: a new epic can't have a story of another one, such as {story.ticket}")
+    return wrong
+
+
+def _changeable(con: sqlite3.Connection, epic: int, lacks: list[str]) -> Facts:
+    """An epic whose text can change now. `lacks`: what is wrong anyway, and is said with it."""
+    try:
+        facts = _load(con, epic)
+        _of_an_epic(facts)
+        now = _before_it_starts(facts) or facts.epic.state == S.PRODUCT_REVIEW and facts.latest("review") is None
+        need(now, "an epic and its stories only change before it starts, or during the product review")
+    except NotAllowed as error:
+        raise NotAllowed(*lacks, *(f"ticket: {problem}" for problem in error.problems)) from None
+    return facts
+
+
+def _before_it_starts(facts: Facts) -> bool:
+    return facts.epic.counts_as in (S.BACKLOG, S.READY)
+
+
+def _wrong_stories(con: sqlite3.Connection, facts: Facts, stories: Iterable[i.StoryText]) -> list[str]:
+    """Which of them can't be added to the epic or changed in it."""
+    wrong: list[str] = []
+    before = _before_it_starts(facts)
+    for at, story in enumerate(stories):
+        place = f"stories[{at}]"
+        if story.ticket is None:
+            if not before:
+                wrong.append(f"{place}: a new story can only be added before the epic starts")
+            continue
+        there = facts.tickets.get(story.ticket)
+        if there is None or there.level != L.STORY:
+            wrong.append(f"{place}.ticket: ticket {story.ticket} is no story of this epic")
+            continue
+        fits = there.counts_as in ((S.BACKLOG, S.READY) if before else (S.PRODUCT_REVIEW,))
+        if not fits and _text(con, there) != (story.title, story.text, dict(story.rules)):
+            wrong.append(f"{place}.ticket: story {there.id} is in {there.state} and can't change any more")
+    return wrong
 
 
 def _new_stories(con: sqlite3.Connection, write: Writer, epic: int, stories: Iterable[i.StoryText]) -> list[int]:
@@ -289,14 +360,46 @@ def _agree(con: sqlite3.Connection, event: int, facts: Facts, given: i.Agree) ->
     agree(con, event, facts)
 
 
+def _approval(con: sqlite3.Connection, event: int, facts: Facts, given: i.Approval) -> None:
+    _by(given.role, OWNER)
+    waiting = facts.ticket.blocked_by == "needs-approval" and facts.epic.approval == "owner"
+    need(waiting, "the epic doesn't wait for your approval")
+    _result(con, event, facts, "reply", role=OWNER, text=given.text, question=facts.ticket.question)
+
+
+def _tell(con: sqlite3.Connection, event: int, given: i.Tell) -> None:
+    """The product manager gets it in any case, also when it settles what a ticket waits for."""
+    need(given.text.strip(), "the message is empty")
+    use = None
+    if given.ticket is not None:
+        _load(con, given.ticket)
+        use = messages.use(con, given.ticket)
+    if use is not None:
+        facts = _load(con, use.ticket)
+        said: dict[str, Any] = {"id": given.id, "ticket": use.ticket, "text": given.text}
+        match use.used_as:
+            case "agreement":
+                _agree(con, event, facts, i.Agree(**said))
+            case "approval":
+                _approval(con, event, facts, i.Approval(**said))
+            case "answer":
+                _reply(con, event, facts, i.Reply(**said, role=OWNER))
+    used_as = None if use is None else use.used_as
+    insert(con, "message", id=event, ticket=given.ticket, sender=OWNER, text=given.text, used_as=used_as)
+
+
 def _reorder(con: sqlite3.Connection, event: int, given: i.Reorder) -> None:
     _by(given.role, OWNER, PRODUCT_MANAGER)
-    need(len(set(given.epics)) == len(given.epics), "an epic is in the order twice")
+    named = dict.fromkeys(given.epics)
+    wrong = [f"epic {epic} is in the order twice" for epic in named if given.epics.count(epic) > 1]
     places: dict[int, int] = {}
-    for epic in given.epics:
+    for epic in named:
         row = con.execute("SELECT priority FROM ticket WHERE id = ? AND level = 'epic'", (epic,)).fetchone()
-        need(row is not None, f"ticket {epic} isn't an epic")
-        places[epic] = row[0]
+        if row is None:
+            wrong.append(f"ticket {epic} isn't an epic")
+        else:
+            places[epic] = row[0]
+    _none(wrong)
     old, new = json.dumps(sorted(places, key=places.__getitem__)), json.dumps(given.epics)
     insert(con, "reorder", id=event, role=given.role, old_order=old, new_order=new)
     for epic, place in zip(given.epics, sorted(places.values()), strict=True):
@@ -315,38 +418,65 @@ def _plan(con: sqlite3.Connection, event: int, facts: Facts, given: i.Plan) -> N
     # while the epic is blocked, you may still accept its findings
     need(first or facts.epic.state == S.IN_PROGRESS, f"epic {facts.epic.id} is {facts.epic.state}")
     need(given.tasks, "a plan needs at least one task")
-    _check_plan(facts, parent, given.tasks, found)
+    lacks = _wrong_in_plan(facts, parent, given.tasks, found)
     missing = uncovered(facts, parent.id) - {rule for task in given.tasks for rule in task.covers}
-    need(not missing, f"no task covers rule {min(missing, default=0)}")
     left = found - {finding for task in given.tasks for finding in task.fixes}
-    need(not left, f"no task fixes finding {min(left, default=0)}")
+    lacks += [f"no task covers {_these('rule', missing)}"] if missing else []
+    lacks += [f"no task fixes {_these('finding', left)}"] if left else []
+    _none(lacks)
     write = Writer(con, event)
     _create_tasks(con, write, parent, given.tasks)
     write.end(facts.epic.id, parent.id, "created", {})
 
 
-def _check_plan(
+def _none(problems: list[str]) -> None:
+    """Refuses with all of them at once."""
+    if problems:
+        raise NotAllowed(*problems)
+
+
+def _these(what: str, numbers: Iterable[int]) -> str:
+    there = [str(number) for number in sorted(numbers)]
+    return f"{what} {there[0]}" if len(there) == 1 else f"{what}s {', '.join(there)}"
+
+
+def _wrong_in_plan(
     facts: Facts,
     parent: Ticket,
     tasks: tuple[i.TaskPlan, ...],
     fixable: set[int],
     without: frozenset[int] = frozenset(),
-) -> None:
+) -> list[str]:
+    """Everything that is wrong with the tasks themselves. A task without a title is named by its place."""
+    wrong: list[str] = []
+    where = f"{parent.level} {parent.id}"
+    after = [{on for on in task.after if 0 <= on < len(tasks)} for task in tasks]
     for place, task in enumerate(tasks):
-        need(task.title.strip(), "a task needs a title")
-        unknown = set(task.covers) - parent.rules
-        need(not unknown, f"{parent.level} {parent.id} has no rule {min(unknown, default=0)}")
-        need(set(task.fixes) <= fixable, f"{task.title} fixes a finding that isn't open on {parent.level} {parent.id}")
-        need(all(0 <= on < len(tasks) for on in task.after), f"{task.title} comes after a task that isn't in the plan")
+        name = task.title.strip() or f"tasks[{place}]"
+        if not task.title.strip():
+            wrong.append(f"{name} needs a title")
+        if unknown := set(task.covers) - parent.rules:
+            wrong.append(f"{name}: {where} has no {_these('rule', unknown)}")
+        if others := set(task.fixes) - fixable:
+            wrong.append(f"{name} fixes what isn't open on {where}: {_these('finding', others)}")
+        for on in sorted(set(task.after) - after[place]):
+            wrong.append(f"{name} comes after tasks[{on}], which isn't in the plan")
         for on in task.builds_on:
-            there = facts.tickets.get(on)
-            stands = there is not None and there.level == L.TASK and there.state != S.CANCELLED and on not in without
-            need(stands, f"{task.title} builds on {on}, which is no task of this epic that will be merged")
-        seen, following = set[int](), set(task.after)
+            if not _will_be_merged(facts, on, without):
+                wrong.append(f"{name} builds on {on}, which is no task of this epic that will be merged")
+        seen, following = set[int](), after[place]
         while following:
-            need(place not in following, f"the plan has a circle: {task.title} builds on itself")
             seen |= following
-            following = {on for other in following for on in tasks[other].after} - seen
+            following = {on for other in following for on in after[other]} - seen
+        if place in seen:
+            wrong.append(f"the plan has a circle: {name} builds on itself")
+    return wrong
+
+
+def _will_be_merged(facts: Facts, task: int, without: frozenset[int]) -> bool:
+    """Or is already. `without`: those that the plan replaces."""
+    there = facts.tickets.get(task)
+    return there is not None and there.level == L.TASK and there.state != S.CANCELLED and task not in without
 
 
 def _create_tasks(con: sqlite3.Connection, write: Writer, parent: Ticket, tasks: tuple[i.TaskPlan, ...]) -> None:
@@ -388,20 +518,26 @@ def _replace_task(con: sqlite3.Connection, event: int, facts: Facts, given: i.Re
     stay = [task for task in facts.tasks_of(parent.id) if task.id not in going and task.state != S.CANCELLED]
     freed = {finding for task in own for finding in task.fixes}
     open_ = {finding.id for finding in facts.findings_of(parent.id)}
-    _check_plan(facts, parent, given.tasks, freed | open_, frozenset(going))
+    lacks = _wrong_in_plan(facts, parent, given.tasks, freed | open_, frozenset(going))
     done = facts.tasks if parent.level == L.EPIC else facts.tasks_of(parent.id)
     replaced = given.tasks or any(task.state == S.DONE for task in done)
-    need(replaced, "another task has to take over, since none is finished yet")
+    if not replaced:
+        lacks.append("another task has to take over, since none is finished yet")
     rules = {rule for task in own for rule in task.covers} & parent.rules
     rules -= {rule for task in (*stay, *given.tasks) for rule in task.covers}
-    need(not rules, f"no other task covers rule {min(rules, default=0)}")
+    if rules:
+        lacks.append(f"no other task covers {_these('rule', rules)}")
     for finding, task in given.settled.items():
-        need(finding in freed, f"finding {finding} isn't one that the cancelled tasks were for")
+        if finding not in freed:
+            lacks.append(f"finding {finding} isn't one that the cancelled tasks were for")
         there = facts.tickets.get(task)
         fits = there is not None and there.level == L.TASK and there.state == S.DONE
-        need(fits, f"ticket {task} is no finished task of this epic")
+        if not fits:
+            lacks.append(f"ticket {task} is no finished task of this epic")
     left = freed - {finding for task in (*stay, *given.tasks) for finding in task.fixes} - set(given.settled)
-    need(not left, f"no other task fixes finding {min(left, default=0)}")
+    if left:
+        lacks.append(f"no other task fixes {_these('finding', left)}")
+    _none(lacks)
 
     _result(con, event, facts, "cancel", role=given.role, text=given.text)
     facts = stored.load(con, me.id)
@@ -421,6 +557,16 @@ def _replace_task(con: sqlite3.Connection, event: int, facts: Facts, given: i.Re
 # ---- work -----------------------------------------------------------------------------------------------------------
 
 
+def _workers(facts: Facts) -> frozenset[str]:
+    """Who works on the ticket now. A conflict in protected files comes before everything else."""
+    me = facts.ticket
+    allowed = WORKERS[me.level, me.state]
+    if (me.level, me.state) != (L.EPIC, S.IN_PROGRESS):
+        return allowed
+    first = frozenset({PRODUCT_MANAGER})
+    return first if protected_conflict(facts) else allowed - first
+
+
 def _take_work(con: sqlite3.Connection, event: int, facts: Facts, given: i.TakeWork) -> None:
     me = facts.ticket
     _open(facts)
@@ -428,7 +574,7 @@ def _take_work(con: sqlite3.Connection, event: int, facts: Facts, given: i.TakeW
         asked = facts.question.asked if facts.question is not None else None
         _by(given.role, asked or DEV_LEAD)
     else:
-        _by(given.role, *sorted(WORKERS[me.level, me.state]))
+        _by(given.role, *sorted(_workers(facts)))
     need(facts.worker is None, f"somebody is working on {me.level} {me.id} already")
     above = {me.id, me.parent, me.epic} & facts.cancelling
     need(not above, f"{me.level} {me.id} is being cancelled")
@@ -479,6 +625,9 @@ def _work(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -
             _of_an_epic(facts, S.IN_PROGRESS)
             missing = unbuilt(facts)
             need(missing is None, f"main comes in once everything is built: {missing}")
+            _main_in(given)
+        case i.ConflictSolved():
+            _solve(con, event, facts, given)
         case i.CheckedAgainstMain():
             _of_an_epic(facts, S.READY)
         case i.Ask():
@@ -489,13 +638,17 @@ def _work(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -
             need(me.state == S.BLOCKED or not _is_decided(facts), "the result is handed in already, so no try can fail")
         case i.Interrupted():
             need(facts.worker is not None, f"nobody works on {me.level} {me.id}")
-    if isinstance(given, i.Plan):
+    if isinstance(given, i.Plan | i.ConflictSolved):
         _end_pause(con, facts)
     elif not isinstance(given, i.Interrupted):
         _result(con, event, facts, **_columns(given))
     _left_behind(con, event, facts, given)
     if not isinstance(given, i.CheckResult):  # check runs after the coder's work
-        con.execute("UPDATE work SET ended = ? WHERE ticket = ? AND ended IS NULL", (event, me.id))
+        _end_work(con, event, facts)
+
+
+def _end_work(con: sqlite3.Connection, event: int, facts: Facts) -> None:
+    con.execute("UPDATE work SET ended = ? WHERE ticket = ? AND ended IS NULL", (event, facts.ticket.id))
 
 
 def _is_theirs(con: sqlite3.Connection, facts: Facts, given: WorkInput) -> None:
@@ -508,11 +661,15 @@ def _is_theirs(con: sqlite3.Connection, facts: Facts, given: WorkInput) -> None:
         )
         allowed = {facts.question.asked if facts.question is not None and facts.question.asked else DEV_LEAD}
     else:
-        allowed = set(WORKERS[me.level, me.state])
+        allowed = set(_workers(facts))
         if isinstance(given, i.CheckResult):
             allowed.add(SWARM)
         elif isinstance(given, i.MainBroughtIn) and SWARM in allowed:
             allowed = {SWARM}  # the dev lead only plans there
+        elif (me.level, me.state) == (L.EPIC, S.READY) and not isinstance(given, i.FailedTry | i.Interrupted):
+            allowed = {PRODUCT_MANAGER}  # the swarm only makes the branch
+        elif isinstance(given, i.ConflictSolved) and me.level == L.EPIC:
+            allowed = {PRODUCT_MANAGER}
     _by(given.role, *sorted(allowed))
     worker = con.execute("SELECT employee FROM work WHERE ticket = ? AND ended IS NULL", (me.id,)).fetchone()
     mine = worker is None or given.employee in (None, worker["employee"])
@@ -556,18 +713,21 @@ def _too_late(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInpu
     """The ticket has moved on, or somebody else has. What was done is kept for its old visit and moves nothing."""
     me = facts.ticket
     need(not isinstance(given, i.Plan), f"{me.level} {me.id} has moved on since this was planned")
+    need(not isinstance(given, i.ConflictSolved), f"{me.level} {me.id} has moved on since this was solved")
     _by(given.role, *sorted(late.roles))
     if isinstance(given, i.Interrupted):
         return
     if isinstance(given, i.MergeResult):
         _says_what_it_became(me, given)
+    if isinstance(given, i.MainBroughtIn):
+        _main_in(given)
     there: dict[str, Any] = {"visit": late.visit, "version": late.version, "late": 1}
     _result(con, event, facts, **_columns(given) | there)
     if isinstance(given, i.Commit):
         _checked(con, event, facts, given, **there)
     if isinstance(given, i.Review | i.CiResult):
+        _none([wrong for at, problem in enumerate(given.findings) for wrong in _incomplete(at, problem)])
         for problem in given.findings:
-            _complete(problem)
             _problem(con, event, me, problem, settled="dropped", settled_by=event)
 
 
@@ -593,12 +753,13 @@ def _columns(given: WorkInput) -> dict[str, Any]:
             values = {"kind": "merge", "ok": int(given.ok), "sha": given.sha, "base": given.base}
             return who | values | {"text": given.text, "merged": given.merged}
         case i.MainBroughtIn():
-            return who | {"kind": "main_in", "ok": int(given.ok), "base": given.base, "text": given.text}
+            values = {"kind": "main_in", "ok": int(given.ok), "base": given.base, "text": given.text}
+            return who | values | {"sha": given.sha, "output": given.check_failed}
         case i.Ask():
             return who | {"kind": "question", "asked": given.asked, "text": given.text}
         case i.FailedTry():
             return who | {"kind": "failure", "text": given.text}
-        case i.Plan() | i.Interrupted():
+        case i.Plan() | i.ConflictSolved() | i.Interrupted():
             raise TypeError(f"{type(given).__name__} is no result")
 
 
@@ -620,11 +781,16 @@ def _left_behind(con: sqlite3.Connection, event: int, facts: Facts, given: WorkI
             insert(con, "main_version", id=event, sha=given.main or given.sha)
         case i.MainBroughtIn() if not given.ok:
             what = given.text or "There is a conflict with main"
-            add_finding(con, event, me.id, what, f"main at {given.base}", "Bring main in and solve the conflict")
+            fix = "Bring main in and solve the conflict"
+            files = {"conflicts": json.dumps(given.conflicts), "protected": json.dumps(given.protected)}
+            add_finding(con, event, me.id, what, f"main at {given.base}", fix, **files)
+        case i.MainBroughtIn() if given.check_failed is not None:
+            _fails_with_main(con, event, me, given.base, given.check_failed)
         case i.FailedTry():
-            pause = PAUSES[min(facts.counts.tries, len(PAUSES) - 1)]
+            pause = runs.pause(facts.counts.tries + 1)
             query = "INSERT INTO pause VALUES (?, ?) ON CONFLICT (ticket) DO UPDATE SET until = excluded.until"
             con.execute(query, (me.id, (time_of(con, event) + pause).isoformat()))
+            _nobody_can_answer(con, event, facts, given)
         case _:
             pass
 
@@ -641,26 +807,88 @@ def _checked(con: sqlite3.Connection, event: int, facts: Facts, given: i.Commit,
 
 def _problem(con: sqlite3.Connection, event: int, me: Ticket, problem: i.Problem, **more: Any) -> None:
     values = {"needs_plan": int(problem.needs_plan)} | more
+    values |= {"conflicts": json.dumps(problem.conflicts), "protected": json.dumps(problem.protected)}
     add_finding(con, event, problem.ticket or me.id, problem.what, problem.place, problem.fix, **values)
+
+
+def _fails_with_main(con: sqlite3.Connection, event: int, me: Ticket, base: str, said: str) -> None:
+    what = f"Check fails with the latest main\n\n{said}".strip()
+    add_finding(con, event, me.id, what, f"main at {base}", "Make check pass again")
+
+
+NOT_AMONG = "a protected file that doesn't fit is among the conflicts too"
+
+
+def _fit_together(conflicts: tuple[str, ...], protected: tuple[str, ...]) -> bool:
+    return set(protected) <= set(conflicts)
+
+
+def _main_in(given: i.MainBroughtIn) -> None:
+    """Either main is in, and check may fail with it, or there was a conflict."""
+    if given.ok:
+        need(given.sha, "once main is in, it has to say which commit the epic is now")
+        need(not given.conflicts and not given.protected, "there was no conflict when it came in")
+    else:
+        need(given.check_failed is None, "check only runs once main is in")
+        need(_fit_together(given.conflicts, given.protected), NOT_AMONG)
+
+
+def _solve(con: sqlite3.Connection, event: int, facts: Facts, given: i.ConflictSolved) -> None:
+    """Saves the solution of the protected files. When nothing else was in conflict, main has come in with it."""
+    me = facts.ticket
+    _of_an_epic(facts, S.IN_PROGRESS)
+    row = con.execute(
+        """SELECT f.conflicts, f.protected, f.solution, r.base FROM finding f JOIN result r ON r.id = f.event
+          WHERE f.id = ? AND f.ticket = ? AND f.settled IS NULL AND f.protected <> '[]'""",
+        (given.finding, me.id),
+    ).fetchone()
+    need(row is not None, f"there is no conflict {given.finding} in protected files of epic {me.id}")
+    need(row["solution"] is None, f"conflict {given.finding} is solved already")
+    need(given.solution.strip(), "a solution is a commit")
+    need(given.main_is_in or given.check_failed is None, "check only runs once main is in")
+    if not given.main_is_in:
+        con.execute("UPDATE finding SET solution = ? WHERE id = ?", (given.solution, given.finding))
+        return
+    others = set(json.loads(row["conflicts"])) - set(json.loads(row["protected"]))
+    need(not others, f"main can't be in yet, since these don't fit either: {', '.join(sorted(others))}")
+    missing = unbuilt(replace(facts, findings=tuple(f for f in facts.findings if f.id != given.finding)))
+    need(missing is None, f"main comes in once everything is built: {missing}")
+    query = "UPDATE finding SET solution = ?, settled = 'solved', settled_by = ? WHERE id = ?"
+    con.execute(query, (given.solution, event, given.finding))
+    came_in = {"ok": 1, "sha": given.solution, "base": row["base"], "output": given.check_failed}
+    _result(con, event, facts, "main_in", role=given.role, employee=given.employee, **came_in)
+    if given.check_failed is not None:
+        _fails_with_main(con, event, me, row["base"], given.check_failed)
+
+
+def _protected_changed(con: sqlite3.Connection, event: int, facts: Facts, given: i.ProtectedChanged) -> None:
+    me = facts.ticket
+    query = "SELECT role, ended FROM work WHERE id = ? AND ticket = ?"
+    work = con.execute(query, (given.work, me.id)).fetchone()
+    need(work is not None, f"there is no work {given.work} on {me.level} {me.id}")
+    need(work["ended"] is None, f"work {given.work} on {me.level} {me.id} has ended")
+    _of_an_epic(facts, S.READY, S.PRODUCT_REVIEW)
+    _by(work["role"], PRODUCT_MANAGER)
+    need(given.sha.strip() and given.files, "it has to say which files changed, and in which commit")
+    values = {"sha": given.sha, "files": json.dumps(given.files), "check_failed": given.check_failed}
+    insert(con, "protected_change", id=event, ticket=me.id, work=given.work, **values)
 
 
 def _commit(con: sqlite3.Connection, facts: Facts, given: i.Commit) -> None:
     _at(facts, (L.TASK, S.IN_PROGRESS))
-    wrong = wrong_tests(con, facts, given.tests)
-    need(wrong is None, wrong or "")
+    _none(wrong_tests(con, facts, given.tests))
 
 
-def wrong_tests(con: sqlite3.Connection, facts: Facts, tests: Mapping[int, tuple[str, ...]]) -> str | None:
+def wrong_tests(con: sqlite3.Connection, facts: Facts, tests: Mapping[int, tuple[str, ...]]) -> list[str]:
     """Every rule that a task covers needs a test, named now or with an earlier commit."""
     me = facts.ticket
     assert me.parent is not None
     unknown = set(tests) - facts.tickets[me.parent].rules
-    if unknown:
-        return f"the story of task {me.id} has no rule {min(unknown)}"
+    wrong = [f"the story of task {me.id} has no {_these('rule', unknown)}"] if unknown else []
     query = "SELECT rule FROM rule_test x JOIN result r ON r.id = x.result WHERE r.ticket = ? AND r.late = 0"
     tested = {row[0] for row in con.execute(query, (me.id,))} | {rule for rule, named in tests.items() if named}
     missing = me.covers - tested
-    return f"no test is named for rule {min(missing)}" if missing else None
+    return wrong + ([f"no test is named for {_these('rule', missing)}"] if missing else [])
 
 
 def _review(con: sqlite3.Connection, facts: Facts, given: i.Review) -> None:
@@ -668,18 +896,33 @@ def _review(con: sqlite3.Connection, facts: Facts, given: i.Review) -> None:
     _at(facts, *((level, state) for level in (L.EPIC, L.TASK) for state in REVIEWERS))
     need(facts.latest("review") is None, f"{me.level} {me.id} is reviewed already")
     _is_what_was_built(con, facts, given.sha)
-    for problem in given.findings:
-        _complete(problem)
-        to_plan = me.level == L.TASK and given.role == QA_LEAD
-        need(to_plan or not problem.needs_plan, "only the QA lead sends a task's finding back to the dev lead")
-        if problem.ticket in (None, me.id):
-            continue
+    _is_the_epics_commit(con, facts, given.sha)
+    lacks = [wrong for at, problem in enumerate(given.findings) for wrong in _wrong_finding(facts, given, at, problem)]
+    missing = not_agreed(facts) if me.state == S.PRODUCT_REVIEW else None
+    _none(lacks + ([missing] if missing else []))
+
+
+def _wrong_finding(facts: Facts, given: i.Review, at: int, problem: i.Problem) -> list[str]:
+    """What is wrong with one finding of a review, each with its place in the file it comes from."""
+    me, place = facts.ticket, f"findings[{at}]"
+    wrong = _incomplete(at, problem)
+    if problem.conflicts or problem.protected:
+        wrong.append(f"{place}: only bringing main in finds a conflict, not a review")
+    if problem.needs_plan and not (me.level == L.TASK and given.role == QA_LEAD):
+        wrong.append(f"{place}.needs_plan: only the QA lead sends a task's finding back to the dev lead")
+    if problem.ticket not in (None, me.id):
         there = facts.tickets.get(problem.ticket)
-        fits = there is not None and there.level == L.STORY and there.counts_as == S.PRODUCT_REVIEW
-        need(fits, f"a finding can't be on ticket {problem.ticket}, only on the {me.level} or a story in its review")
-    if me.state == S.PRODUCT_REVIEW:
-        missing = not_agreed(facts)
-        need(missing is None, missing or "")
+        if there is None or there.level != L.STORY or there.counts_as != S.PRODUCT_REVIEW:
+            only = f"only on the {me.level} or a story in its review"
+            wrong.append(f"{place}.ticket: a finding can't be on ticket {problem.ticket}, {only}")
+    return wrong
+
+
+def _is_the_epics_commit(con: sqlite3.Connection, facts: Facts, sha: str) -> None:
+    me = facts.ticket
+    if me.level == L.EPIC:
+        newest = shown.epic_commit(con, me.id)
+        need(newest in (None, sha), f"{sha} isn't the commit of epic {me.id}, which is {newest}")
 
 
 def _with_changes(con: sqlite3.Connection, facts: Facts, given: i.Review) -> i.Review:
@@ -695,9 +938,10 @@ def _with_changes(con: sqlite3.Connection, facts: Facts, given: i.Review) -> i.R
     return replace(given, findings=(*given.findings, *more))
 
 
-def _complete(problem: i.Problem) -> None:
-    said = problem.what.strip() and problem.place.strip() and problem.fix.strip()
-    need(said, "a finding says what is wrong, where, and what would fix it")
+def _incomplete(at: int, problem: i.Problem) -> list[str]:
+    """A finding says what is wrong, where, and what would fix it."""
+    parts = {"what": problem.what, "place": problem.place, "fix": problem.fix}
+    return [f"findings[{at}].{key}: is empty" for key, text in parts.items() if not text.strip()]
 
 
 def _is_what_was_built(con: sqlite3.Connection, facts: Facts, sha: str) -> None:
@@ -734,9 +978,14 @@ def _ci(con: sqlite3.Connection, facts: Facts, given: i.CiResult) -> None:
     need(me.turn, f"it's not the turn of epic {me.id}")
     need(given.base, "it has to say which version of main the epic was tested on")
     need(given.ok or given.findings, "the real problems have to be listed")
-    for problem in given.findings:
-        _complete(problem)
-        need(problem.ticket in (None, me.id), "what CI finds belongs to the epic")
+    lacks: list[str] = []
+    for at, problem in enumerate(given.findings):
+        lacks += _incomplete(at, problem)
+        if not _fit_together(problem.conflicts, problem.protected):
+            lacks.append(f"findings[{at}].protected: {NOT_AMONG}")
+        if problem.ticket not in (None, me.id):
+            lacks.append(f"findings[{at}].ticket: what CI finds belongs to the epic")
+    _none(lacks)
 
 
 def _merge(con: sqlite3.Connection, facts: Facts, given: i.MergeResult) -> None:
@@ -757,6 +1006,48 @@ def _says_what_it_became(me: Ticket, given: i.MergeResult) -> None:
     need(me.level == L.EPIC or given.merged or not given.ok, f"the merge of task {me.id} has to say what it became")
 
 
+def _pass_on(con: sqlite3.Connection, event: int, facts: Facts, given: i.PassOn) -> None:
+    me, question = facts.ticket, facts.question
+    need(me.state == S.BLOCKED and question is not None, f"{me.level} {me.id} doesn't wait for an answer")
+    assert question is not None
+    need(me.blocked_by != "needs-approval", f"{me.level} {me.id} waits for an approval, and that isn't passed on")
+    need(me.id not in facts.answered, f"the question of {me.level} {me.id} is settled already")
+    if given.work is not None:
+        query = "SELECT 1 FROM work WHERE id = ? AND ticket = ? AND ended IS NULL"
+        there = con.execute(query, (given.work, me.id)).fetchone()
+        need(there is not None, f"work {given.work} on {me.level} {me.id} has ended")
+    _by(given.role, question.asked or DEV_LEAD)
+    known = sorted(EMPLOYEES | {OWNER})
+    need(given.to in known, f"nobody is a {given.to}: pass it on to one of {', '.join(known)}")
+    need(given.to != given.role, f"the {given.to} is asked already")
+    need(given.text.strip(), "say why somebody else has to answer it")
+    query = "SELECT 1 FROM passed_on WHERE question = ? AND by_role = ?"
+    before = given.to != OWNER and con.execute(query, (question.id, given.to)).fetchone() is not None
+    need(not before, f"the {given.to} has passed this question on, so ask somebody else, or the owner")
+    _passed_on(con, event, facts, given.role, given.to, given.text)
+    _end_work(con, event, facts)
+
+
+def _passed_on(con: sqlite3.Connection, event: int, facts: Facts, by: str, to: str, why: str) -> None:
+    me, question = facts.ticket, facts.question
+    assert question is not None
+    insert(con, "passed_on", id=event, question=question.id, by_role=by, to_role=to, text=why)
+    waits = f"an answer from the {to}: {question.text}"
+    con.execute("UPDATE ticket SET waits_for = ?, waits_since = ? WHERE id = ?", (waits, event, me.id))
+    said = {"ticket": me.id, "asked": to, "text": question.text, "by": by, "why": why}
+    insert(con, "outbox", id=f"question-{question.id}-{event}", event=event, kind="question", payload=json.dumps(said))
+    _end_pause(con, facts)
+
+
+def _nobody_can_answer(con: sqlite3.Connection, event: int, facts: Facts, given: i.FailedTry) -> None:
+    """After too many failed tries to answer a question, you are asked it."""
+    me, question = facts.ticket, facts.question
+    if me.state != S.BLOCKED or question is None or me.blocked_by == "needs-approval" or question.asked == OWNER:
+        return
+    if facts.counts.tries + 1 >= TRIES:
+        _passed_on(con, event, facts, SWARM, OWNER, given.text)
+
+
 def _reply(con: sqlite3.Connection, event: int, facts: Facts, given: i.Reply) -> None:
     me = facts.ticket
     need(me.state == S.BLOCKED and facts.question is not None, f"{me.level} {me.id} doesn't wait for an answer")
@@ -764,7 +1055,7 @@ def _reply(con: sqlite3.Connection, event: int, facts: Facts, given: i.Reply) ->
     asked = facts.question.asked or DEV_LEAD
     _by(given.role, *dict.fromkeys((asked, OWNER)))
     _result(con, event, facts, "reply", role=given.role, text=given.text, question=facts.question.id)
-    con.execute("UPDATE work SET ended = ? WHERE ticket = ? AND ended IS NULL", (event, me.id))
+    _end_work(con, event, facts)
     if given.plan is None:
         return
     _by(given.role, DEV_LEAD)
@@ -772,12 +1063,17 @@ def _reply(con: sqlite3.Connection, event: int, facts: Facts, given: i.Reply) ->
     need(changes, "a plan only changes while its task is blocked in In Progress, after a question to the dev lead")
     assert me.parent is not None
     parent, plan = facts.tickets[me.parent], given.plan
-    need(not plan.after, "a changed plan has no other tasks beside it")
-    need(not set(plan.fixes) - me.fixes, "a changed plan can't take over other findings")
-    _check_plan(facts, parent, (plan,), set(me.fixes), frozenset({me.id}))
+    lacks = ["a changed plan has no other tasks beside it"] if plan.after else []
+    if others := set(plan.fixes) - me.fixes:
+        lacks.append(f"a changed plan can't take over other findings: {_these('finding', others)}")
+    itself = frozenset({me.id})
+    lacks += _wrong_in_plan(facts, parent, (replace(plan, after=(), fixes=()),), set(), itself)
     for on in plan.builds_on:
-        need(facts.tickets[on].state == S.DONE, f"task {me.id} has started, and {on} isn't merged yet")
-    others = [t for t in facts.tasks_of(parent.id) if t.id != me.id and t.state != S.CANCELLED]
-    missing = (me.covers & parent.rules) - {rule for t in others for rule in t.covers} - set(plan.covers)
-    need(not missing, f"no task covers rule {min(missing, default=0)} any more")
+        if _will_be_merged(facts, on, itself) and facts.tickets[on].state != S.DONE:
+            lacks.append(f"task {me.id} has started, and {on} isn't merged yet")
+    beside = [t for t in facts.tasks_of(parent.id) if t.id != me.id and t.state != S.CANCELLED]
+    missing = (me.covers & parent.rules) - {rule for t in beside for rule in t.covers} - set(plan.covers)
+    if missing:
+        lacks.append(f"no task covers {_these('rule', missing)} any more")
+    _none(lacks)
     _new_plan(con, event, me.id, plan.title, plan.text, plan.builds_on, plan.covers, me.fixes)

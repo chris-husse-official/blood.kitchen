@@ -1,4 +1,4 @@
--- The database of swarm.cafe: docs/architecture/data.md, sections 1 to 5 and 8, and what still has to be sent.
+-- The database of swarm.cafe: docs/architecture/data.md, sections 1 to 6 and 8, and what still has to be sent.
 --
 -- A constraint named LikeThis protects the assumption of that name in docs/implementation/workflow.md. One named like-this
 -- protects the history and the way it's written.
@@ -144,7 +144,7 @@ CREATE TABLE result (
     'commit', 'check', 'ci', 'review', 'question', 'reply', 'approval', 'merge', 'cancel',
     'agreement',    -- what you said about an epic and its stories
     'failure',      -- work that ended without anything to hand in
-    'room',         -- the engineering manager says there is room for the epic
+    'room',         -- the swarm says there is room for the epic
     'main_checked', -- the product manager compared the epic with main
     'main_in'       -- main was brought into the epic's branch
   )),
@@ -169,7 +169,8 @@ CREATE TABLE result (
   FOREIGN KEY (ticket, version) REFERENCES version (ticket, number),
   CHECK (ok IS NOT NULL OR kind NOT IN ('check', 'ci', 'review', 'approval', 'merge', 'main_checked', 'main_in')),
   CHECK (sha IS NOT NULL OR kind = 'check' AND ok = 0 AND tree IS NOT NULL -- a hand-in that check refused
-    OR kind NOT IN ('commit', 'check', 'ci', 'review', 'approval') AND (kind <> 'merge' OR ok = 0)),
+    OR kind NOT IN ('commit', 'check', 'ci', 'review', 'approval')
+      AND (kind NOT IN ('merge', 'main_in') OR ok = 0)),
   CHECK (text IS NOT NULL OR kind NOT IN ('question', 'reply', 'agreement', 'failure')),
   CHECK (kind <> 'commit' OR branch IS NOT NULL),
   CHECK (kind <> 'review' OR role IS NOT NULL AND changed_tests IS NOT NULL), -- whether the list is complete, only a test knows
@@ -196,12 +197,18 @@ CREATE TABLE finding (
   place TEXT NOT NULL CHECK (place <> ''),
   fix TEXT NOT NULL CHECK (fix <> ''),
   needs_plan INTEGER NOT NULL DEFAULT 0 CHECK (needs_plan IN (0, 1)), -- a coder can't fix it within the plan
-  -- by you, with the review of a visit that ended in a clash, or by a task that was done already
-  settled TEXT CHECK (settled IN ('accepted', 'dropped', 'covered')),
+  -- the files that don't fit with main, and those of them that only the product manager may change
+  conflicts TEXT NOT NULL DEFAULT '[]' CHECK (json_type(conflicts) = 'array'),
+  protected TEXT NOT NULL DEFAULT '[]' CHECK (json_type(protected) = 'array'),
+  solution TEXT, -- the commit in which the product manager solved the protected ones
+  -- by you, with the review of a visit that ended in a clash, by a task that was done already, or by the solution alone
+  settled TEXT CHECK (settled IN ('accepted', 'dropped', 'covered', 'solved')),
   settled_by INTEGER REFERENCES event (id),
   covered_by INTEGER REFERENCES ticket (id), -- that task
   CHECK ((settled IS NULL) = (settled_by IS NULL)),
-  CHECK ((settled IS 'covered') = (covered_by IS NOT NULL))
+  CHECK ((settled IS 'covered') = (covered_by IS NOT NULL)),
+  CHECK (solution IS NULL OR protected <> '[]'),
+  CHECK (settled IS NOT 'solved' OR solution IS NOT NULL)
 ) STRICT;
 
 CREATE INDEX finding_event ON finding (event);
@@ -226,6 +233,48 @@ CREATE TABLE change_request (
   CHECK ((state = 'finding') = (finding IS NOT NULL))
 ) STRICT;
 
+-- Protected files that the product manager changed on an epic's branch, outside of a task.
+CREATE TABLE protected_change (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  ticket INTEGER NOT NULL REFERENCES ticket (id),
+  work INTEGER NOT NULL REFERENCES work (id),
+  sha TEXT NOT NULL,
+  files TEXT NOT NULL CHECK (json_type(files) = 'array' AND files <> '[]'),
+  check_failed TEXT -- what check said about it; NULL: it passed
+) STRICT;
+
+CREATE INDEX protected_change_ticket ON protected_change (ticket);
+
+-- A question that somebody else has to answer. The last one has it.
+CREATE TABLE passed_on (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  question INTEGER NOT NULL REFERENCES result (id),
+  by_role TEXT NOT NULL,
+  to_role TEXT NOT NULL,
+  text TEXT NOT NULL CHECK (text <> ''), -- why
+  CHECK (by_role <> to_role)
+) STRICT;
+
+CREATE INDEX passed_on_question ON passed_on (question);
+
+-- What somebody found out about a ticket. It moves nothing.
+CREATE TABLE note (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  ticket INTEGER NOT NULL REFERENCES ticket (id),
+  role TEXT NOT NULL,
+  employee TEXT,
+  text TEXT NOT NULL CHECK (text <> '')
+) STRICT;
+
+CREATE INDEX note_ticket ON note (ticket);
+
+-- The files with uncommitted changes in the project's folder, each time they are others. Before the first one: none.
+CREATE TABLE project_folder (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  files TEXT NOT NULL CHECK (json_type(files) = 'array'),
+  error TEXT CHECK (error <> '') -- what else is in the way there, such as an unfinished merge, or why nobody can look
+) STRICT;
+
 -- The versions of main we know of. The last one is the latest.
 CREATE TABLE main_version (
   id INTEGER PRIMARY KEY REFERENCES event (id),
@@ -246,11 +295,14 @@ CREATE UNIQUE INDEX OneAgentAtATime ON work (ticket) WHERE ended IS NULL;
 
 -- ---- runs -----------------------------------------------------------------------------------------------------------
 
--- An agent that was started for a piece of work. What happened in it is in its file.
+-- An agent that was started for a piece of work, or for new messages, or a model that was asked to decide something.
+-- What happened in it is in its file.
 CREATE TABLE run (
   id INTEGER PRIMARY KEY REFERENCES event (id),
-  work INTEGER NOT NULL REFERENCES work (id),
-  ticket INTEGER NOT NULL REFERENCES ticket (id),
+  work INTEGER REFERENCES work (id),
+  question INTEGER REFERENCES llm_question (id),
+  messages TEXT CHECK (json_type(messages) = 'array' AND messages <> '[]'),
+  ticket INTEGER REFERENCES ticket (id), -- NULL: messages can be about several, or about none
   employee TEXT NOT NULL,
   role TEXT NOT NULL,
   provider TEXT NOT NULL,
@@ -260,11 +312,17 @@ CREATE TABLE run (
   started TEXT NOT NULL,
   ended TEXT,
   how TEXT CHECK (how IN ('handed_in', 'asked', 'failed', 'interrupted')),
+  why TEXT, -- it failed or was interrupted, when no result of a ticket says it
   cost REAL,
-  CHECK ((ended IS NULL) = (how IS NULL))
+  CHECK ((ended IS NULL) = (how IS NULL)),
+  CHECK (ended IS NOT NULL OR why IS NULL),
+  CHECK ((work IS NOT NULL) + (question IS NOT NULL) + (messages IS NOT NULL) = 1),
+  CHECK ((messages IS NULL) = (ticket IS NOT NULL))
 ) STRICT;
 
 CREATE UNIQUE INDEX "one-open-run" ON run (work) WHERE ended IS NULL;
+CREATE UNIQUE INDEX "one-open-run-of-a-question" ON run (question) WHERE ended IS NULL;
+CREATE UNIQUE INDEX "one-open-run-of-messages" ON run (role) WHERE messages IS NOT NULL AND ended IS NULL;
 
 -- A gate that ran, such as check. A pass counts for the same content everywhere.
 CREATE TABLE gate_run (
@@ -315,6 +373,21 @@ CREATE TABLE llm_answer (
   question INTEGER NOT NULL UNIQUE REFERENCES llm_question (id),
   answers TEXT NOT NULL CHECK (json_type(answers) = 'object') -- yes or no for each transition
 ) STRICT;
+
+-- ---- messages --------------------------------------------------------------------------------------------------------
+
+-- What you told the product manager, and what it said to you. The chat replaces it.
+CREATE TABLE message (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  ticket INTEGER REFERENCES ticket (id), -- NULL: it's about none
+  sender TEXT NOT NULL CHECK (sender IN ('owner', 'product_manager')),
+  text TEXT NOT NULL CHECK (text <> ''),
+  used_as TEXT CHECK (used_as IN ('agreement', 'approval', 'answer')), -- the result with the same id says for which ticket
+  handled_by INTEGER REFERENCES run (id), -- the product manager's run that went through it, or that said it
+  CHECK (sender = 'owner' OR used_as IS NULL AND handled_by IS NOT NULL)
+) STRICT;
+
+CREATE INDEX message_new ON message (id) WHERE handled_by IS NULL;
 
 -- ---- history --------------------------------------------------------------------------------------------------------
 
@@ -367,7 +440,16 @@ CREATE TABLE outbox (
   event INTEGER NOT NULL REFERENCES event (id),
   kind TEXT NOT NULL,
   payload TEXT NOT NULL CHECK (json_valid(payload)),
-  sent_at TEXT
+  sent_at TEXT,
+  given_up INTEGER REFERENCES event (id), -- the step after which it isn't sent any more, such as a merge without success
+  CHECK (sent_at IS NULL OR given_up IS NULL)
+) STRICT, WITHOUT ROWID;
+
+-- The last news of each connector that was dealt with, so that listening goes on behind it. What that news led to is saved
+-- in the same transaction.
+CREATE TABLE connector_position (
+  connector TEXT PRIMARY KEY,
+  number INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 -- ---- views: the current version of a plan, and the findings that are still open -------------------------------------
@@ -568,7 +650,8 @@ CREATE TRIGGER version_is_allowed BEFORE INSERT ON version BEGIN
         SELECT 1 FROM ticket WHERE epic = e.id AND level = 'task' AND state NOT IN ('done', 'cancelled')));
   SELECT RAISE (ABORT, 'PlanIsFixed') FROM ticket t LEFT JOIN result q ON q.id = t.question
     WHERE t.id = NEW.ticket AND t.level = 'task' AND NEW.number > 1
-      AND NOT (t.state = 'blocked' AND t.came_from = 'in_progress' AND q.asked IS 'dev_lead');
+      AND NOT (t.state = 'blocked' AND t.came_from = 'in_progress' AND 'dev_lead' IS coalesce(
+        (SELECT to_role FROM passed_on WHERE question = q.id ORDER BY id DESC LIMIT 1), q.asked));
   -- a task has its plan from the beginning
   SELECT RAISE (ABORT, 'PlanIsFixed') FROM ticket t
     WHERE t.id = NEW.ticket AND t.level = 'task' AND NEW.number = 1
@@ -622,6 +705,15 @@ CREATE TRIGGER finding_comes_in_settled BEFORE INSERT ON finding WHEN NEW.covere
     SELECT 1 FROM ticket t JOIN ticket f ON f.epic = t.epic
     WHERE t.id = NEW.covered_by AND t.level = 'task' AND t.state = 'done' AND f.id = NEW.ticket);
 END;
+CREATE TRIGGER finding_is_solved_once BEFORE UPDATE OF solution ON finding WHEN OLD.solution IS NOT NULL BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER passed_on_is_allowed BEFORE INSERT ON passed_on BEGIN
+  SELECT RAISE (ABORT, 'only-a-question-is-passed-on')
+    WHERE NOT EXISTS (SELECT 1 FROM result WHERE id = NEW.question AND kind = 'question');
+  SELECT RAISE (ABORT, 'a-question-never-comes-back') FROM passed_on
+    WHERE question = NEW.question AND by_role = NEW.to_role AND NEW.to_role <> 'owner';
+END;
 CREATE TRIGGER rule_test_is_part_of_its_commit BEFORE INSERT ON rule_test BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays') WHERE NEW.result <> (SELECT max(id) FROM event);
 END;
@@ -659,9 +751,10 @@ CREATE TRIGGER llm_answer_d BEFORE DELETE ON llm_answer BEGIN SELECT RAISE (ABOR
 -- a run only changes once, when it ends
 CREATE TRIGGER run_u BEFORE UPDATE ON run
 WHEN OLD.ended IS NOT NULL OR NEW.ended IS NULL
-  OR (NEW.id, NEW.work, NEW.ticket, NEW.employee, NEW.role, NEW.provider, NEW.model, NEW.effort, NEW.file, NEW.started)
-    IS NOT (OLD.id, OLD.work, OLD.ticket, OLD.employee, OLD.role, OLD.provider, OLD.model, OLD.effort, OLD.file,
-      OLD.started)
+  OR (NEW.id, NEW.work, NEW.question, NEW.messages, NEW.ticket, NEW.employee, NEW.role, NEW.provider, NEW.model,
+      NEW.effort, NEW.file, NEW.started)
+    IS NOT (OLD.id, OLD.work, OLD.question, OLD.messages, OLD.ticket, OLD.employee, OLD.role, OLD.provider, OLD.model,
+      OLD.effort, OLD.file, OLD.started)
 BEGIN
   SELECT RAISE (ABORT, 'history-only-grows');
 END;
@@ -687,10 +780,45 @@ CREATE TRIGGER rule_test_u BEFORE UPDATE ON rule_test BEGIN SELECT RAISE (ABORT,
 CREATE TRIGGER rule_test_d BEFORE DELETE ON rule_test BEGIN SELECT RAISE (ABORT, 'what-was-handed-in-stays'); END;
 CREATE TRIGGER main_version_u BEFORE UPDATE ON main_version BEGIN SELECT RAISE (ABORT, 'what-was-handed-in-stays'); END;
 CREATE TRIGGER main_version_d BEFORE DELETE ON main_version BEGIN SELECT RAISE (ABORT, 'what-was-handed-in-stays'); END;
-CREATE TRIGGER finding_u BEFORE UPDATE OF id, event, ticket, what, place, fix, needs_plan ON finding BEGIN
+CREATE TRIGGER finding_u BEFORE UPDATE OF id, event, ticket, what, place, fix, needs_plan, conflicts, protected ON finding BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
 CREATE TRIGGER finding_d BEFORE DELETE ON finding BEGIN SELECT RAISE (ABORT, 'what-was-handed-in-stays'); END;
+CREATE TRIGGER protected_change_u BEFORE UPDATE ON protected_change BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER protected_change_d BEFORE DELETE ON protected_change BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER passed_on_u BEFORE UPDATE ON passed_on BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER passed_on_d BEFORE DELETE ON passed_on BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER note_u BEFORE UPDATE ON note BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER note_d BEFORE DELETE ON note BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+-- a message only changes once, when it was handled
+CREATE TRIGGER message_u BEFORE UPDATE ON message
+WHEN OLD.handled_by IS NOT NULL OR NEW.handled_by IS NULL
+  OR (NEW.id, NEW.ticket, NEW.sender, NEW.text, NEW.used_as)
+    IS NOT (OLD.id, OLD.ticket, OLD.sender, OLD.text, OLD.used_as)
+BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER message_d BEFORE DELETE ON message BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER project_folder_u BEFORE UPDATE ON project_folder BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER project_folder_d BEFORE DELETE ON project_folder BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
 CREATE TRIGGER change_request_u BEFORE UPDATE OF id, epic, author, text ON change_request BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;

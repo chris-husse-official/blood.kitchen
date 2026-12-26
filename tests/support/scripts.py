@@ -10,6 +10,7 @@ from swarm_cafe.workflow.types import (
     CI_AGENT,
     CODER,
     DEV_LEAD,
+    PRODUCT_MANAGER,
     SWARM,
     Level,
     State,
@@ -81,7 +82,7 @@ def _ci_fails(here: Here) -> i.Input:
 def _ci_passes_after_a_fix(here: Here) -> i.Input:
     ran = usually(here)
     assert isinstance(ran, i.CiResult)
-    return replace(ran, small_fixes=("An import was missing",))
+    return replace(ran, sha=here.turn, small_fixes=("An import was missing",))
 
 
 def _merge_fails(why: str) -> Do:
@@ -92,8 +93,38 @@ def _check(ok: bool, sha: Callable[[Here], str]) -> Callable[[Here], i.Input]:
     return lambda here: i.CheckResult(id="", ticket=here.me.id, role=SWARM, ok=ok, sha=sha(here))
 
 
-def _main_conflicts(here: Here) -> i.Input:
-    return i.MainBroughtIn(id="", ticket=here.me.id, ok=False, base=here.main, text="Both changed the cart")
+CART, CART_RULES = "src/cart.py", "docs/design/cart.md"
+
+
+def main_conflicts(*files: str) -> Do:
+    """`main` and the epic both changed these files. Those below `docs/` are protected."""
+    protected = tuple(file for file in files if file.startswith("docs/"))
+    what = {"text": "Both changed the cart", "conflicts": files, "protected": protected}
+    return _one(lambda here: i.MainBroughtIn(id="", ticket=here.me.id, ok=False, base=here.main, **what), SWARM)
+
+
+def _check_fails_with_main(here: Here) -> i.Input:
+    came_in = usually(here)
+    assert isinstance(came_in, i.MainBroughtIn)
+    return replace(came_in, check_failed="A test of the cart is red")
+
+
+def _solves_it_all(here: Here) -> i.Input:
+    """Nothing but protected files didn't fit, so `main` has come in with the solution."""
+    solved = usually(here)
+    assert isinstance(solved, i.ConflictSolved)
+    return replace(solved, main_is_in=True)
+
+
+def _solves_it_but_check_fails(here: Here) -> i.Input:
+    solved = _solves_it_all(here)
+    assert isinstance(solved, i.ConflictSolved)
+    return replace(solved, check_failed="A test of the cart is red")
+
+
+def passes_on(to: str) -> Do:
+    """Whoever is asked says that somebody else has to answer."""
+    return _one(lambda here: i.PassOn(id="", ticket=here.me.id, role=str(here.role), to=to, text="It isn't mine"))
 
 
 def _commits(here: Here) -> i.Input:
@@ -160,7 +191,9 @@ ci_fails, ci_passes_after_a_fix = _one(_ci_fails), _one(_ci_passes_after_a_fix)
 conflict, merge_is_blocked = _merge_fails("A conflict"), _merge_fails("A required status is missing")
 check_fails_after_the_merge = _merge_fails("Check fails on the merged code")
 commits, check_fails = _one(_commits, CODER), _one(_check(False, lambda here: here.commit), SWARM)
-main_conflicts = _one(_main_conflicts, SWARM)
+check_fails_with_main, solves_it_all = _one(_check_fails_with_main, SWARM), _one(_solves_it_all, PRODUCT_MANAGER)
+solves_it_but_check_fails = _one(_solves_it_but_check_fails, PRODUCT_MANAGER)
+begins_the_merge = _one(lambda here: i.TakeWork(id="", ticket=here.me.id, role=SWARM, employee="swarm"))
 main_moves = _one(lambda here: i.MainMoved(id="", sha=f"main after {here.turn}"), ALWAYS)
 approves_on_the_merge_request = _one(lambda here: i.MrApprovals(id="", ticket=here.me.id, sha=here.commit), ALWAYS)
 the_try_fails = _one(lambda here: i.FailedTry(id="", ticket=here.me.id, role=str(here.role), text="No connection"))
@@ -245,9 +278,22 @@ DETOURS: dict[str, Script] = {
     "a question from every state of an epic": _script(
         ONE, _asked_in("epic", _EPIC_STATES), *["epic ask", "epic answered"] * len(_EPIC_STATES)
     ),
+    "a question is passed on": _script(
+        ONE,
+        at("task 1", S.IN_PROGRESS, asks()) | at("task 1", S.BLOCKED, passes_on(PRODUCT_MANAGER)),
+        *("task ask", "task answered"),
+    ),
     # ---- stuck ----
+    "three tries to answer a question fail, and the owner is asked": _script(
+        ONE,
+        at("task 1", S.IN_PROGRESS, asks()) | at("task 1", S.BLOCKED, *[the_try_fails] * 3),
+        *("task ask", "task answered"),
+    ),
     "three tries of a task fail": _script(ONE, at("task 1", S.IN_PROGRESS, *[the_try_fails] * 3), "task ask"),
     "three tries of a story fail": _script(ONE, at("story 1", S.IN_PROGRESS, *[the_try_fails] * 3), "story ask"),
+    "three tries to start an epic fail, and the owner is asked": _script(
+        ONE, at("epic", S.READY, *[replace(the_try_fails, who=PRODUCT_MANAGER)] * 3), "epic ask", "epic answered"
+    ),
     "three tries of an epic fail": _script(ONE, at("epic", S.PRODUCT_REVIEW, *[the_try_fails] * 3), "epic ask"),
     "check fails ten times": _script(ONE, at("task 1", S.IN_PROGRESS, *[commits, check_fails] * 10), "task ask"),
     "ten rounds of review": _script(
@@ -275,7 +321,17 @@ DETOURS: dict[str, Script] = {
         at("task 1", S.RELEASE, conflict) | at("task 1", S.RELEASE, check_fails_after_the_merge, visit=2),
         *["task merge-failed"] * 2,
     ),
-    "a conflict when main comes in": _script(ONE, at("epic", S.IN_PROGRESS, main_conflicts)),
+    "a conflict when main comes in": _script(ONE, at("epic", S.IN_PROGRESS, main_conflicts(CART))),
+    "a conflict in protected files, and in others": _script(
+        ONE, at("epic", S.IN_PROGRESS, main_conflicts(CART, CART_RULES))
+    ),
+    "a conflict in protected files only": _script(
+        ONE, at("epic", S.IN_PROGRESS, main_conflicts(CART_RULES), solves_it_all)
+    ),
+    "check fails with the solution of a conflict": _script(
+        ONE, at("epic", S.IN_PROGRESS, main_conflicts(CART_RULES), solves_it_but_check_fails)
+    ),
+    "check fails with the latest main": _script(ONE, at("epic", S.IN_PROGRESS, check_fails_with_main)),
     "main moves in Release, and then the merge is blocked": _script(
         ONE,
         at("epic", S.RELEASE, main_moves) | at("epic", S.RELEASE, merge_is_blocked, visit=2),
@@ -342,12 +398,21 @@ DETOURS: dict[str, Script] = {
     ),
     "an epic is cancelled during its merge, which fails": _script(
         ONE,
-        at("epic", S.RELEASE, cancels("epic"), merge_is_blocked),
+        at("epic", S.RELEASE, begins_the_merge, cancels("epic"), merge_is_blocked),
         *("epic main-moved", "epic cancel"),
         ends=State.CANCELLED,
     ),
     "an epic is cancelled during its merge, which succeeds": _script(
-        ONE, at("epic", S.RELEASE, cancels("epic")), "epic merged"
+        ONE, at("epic", S.RELEASE, begins_the_merge, cancels("epic")), "epic merged"
+    ),
+    "an epic is cancelled while it waits for its merge": _script(
+        ONE, at("epic", S.RELEASE, cancels("epic")), "epic main-moved", "epic cancel", ends=State.CANCELLED
+    ),
+    "all stories of an epic are cancelled": _script(
+        TWO,
+        at("task 1", S.CODE_REVIEW, cancels("story 2"), cancels("story 1")),
+        *("story cancel", "story cancel", "epic cancel"),
+        ends=State.CANCELLED,
     ),
     # ---- the rest ----
     "an epic from an improvement": _script(ONE, {}, "epic proposal-approved", from_improvement=True),

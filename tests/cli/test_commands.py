@@ -1,19 +1,25 @@
 """`auth`, `check` and `remove`, and what all commands refuse."""
 
 import os
+import signal
 import stat
+import subprocess
 from collections.abc import Callable
+from itertools import takewhile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from swarm_cafe.cli import main
 from swarm_cafe.providers import REAL
+from swarm_cafe.runner.containers import Job
+from swarm_cafe.runner.machine import of_namespace
 from swarm_cafe.settings import DEFAULT, read
 from swarm_cafe.store.db import Store
 from tests.repo.conftest import Project
 from tests.support.commands import Commands, Terminal, ctrl_c
-from tests.support.swarms import SwarmUnderTest
+from tests.support.swarms import ONLY_CHECK, SwarmUnderTest
 
 
 @pytest.fixture
@@ -95,7 +101,8 @@ def test_check_says_what_is_ready_and_what_isnt(ready: Commands):
     good = ready("check")
     assert good.code == 0
     lines = [line for line in good.out.splitlines() if ": " in line]
-    assert [line.split(": ")[0] for line in lines] == ["settings", "Docker", "project", "sign-in for scripted", "tools"]
+    abouts = ["settings", "Docker", "project", "employees", "whole suite", "sign-in for scripted", "tools"]
+    assert [line.split(": ")[0] for line in lines] == abouts
     assert all(": ready" in line for line in lines)
     assert ready.machine().jobs == []
 
@@ -105,6 +112,48 @@ def test_check_says_what_is_ready_and_what_isnt(ready: Commands):
     assert bad.code == 1
     assert "sign-in for other: there is none. Run `swarmcafe auth other`" in bad.out
     assert "no such package: jsut" in bad.out and "Docker: ready" in bad.out
+
+
+def lines_to_add(said: str, begin: str) -> str:
+    """What is indented below the line that says so."""
+    below = said[said.index(begin) :].splitlines()[1:]
+    return "\n".join(takewhile(lambda line: line.startswith("  "), below)) + "\n"
+
+
+@pytest.mark.parametrize("command", ["check", "serve"])
+def test_roles_that_nobody_has_are_named_with_the_lines_to_add(ready: Commands, project: Project, command: str):
+    ada = {"name": "CI agent", "role": "coder", "provider": "scripted", "model": "one high"}
+    ready.configure(project.path, employees=[ada])
+    said = ready(command)
+    told = said.out + said.err
+    assert said.code == 1 and str(ready.home().config) in told
+    assert "employees: nobody is product_manager, dev_lead, qa_lead, ci_agent" in told
+    given = yaml.safe_load(lines_to_add(told, "employees: nobody is"))
+    assert [one["role"] for one in given] == ["product_manager", "dev_lead", "qa_lead", "ci_agent"]
+    ready.configure(project.path, employees=[ada, *given])  # they fit beside those that are there
+    assert ready("check").code == 0
+
+
+@pytest.mark.parametrize("command", ["check", "serve"])
+def test_a_missing_command_for_the_whole_suite_is_told_with_the_lines_to_add(
+    ready: Commands, project: Project, command: str
+):
+    ready.configure(project.path, gates=ONLY_CHECK)
+    said = ready(command)
+    told = said.out + said.err
+    assert said.code == 1 and str(ready.home().config) in told
+    assert "gates.verify.command: there is none" in told
+    given = yaml.safe_load(lines_to_add(told, "gates.verify.command: there is none"))
+    ready.configure(project.path, gates=ONLY_CHECK | given["gates"])
+    assert ready("check").code == 0
+
+
+def test_a_project_that_is_an_address_is_refused(ready: Commands):
+    an_address(ready)
+    how = "Merging there comes later. Give the path of a folder on this machine"
+    for command in ("check", "serve"):
+        said = ready(command)
+        assert said.code == 1 and f"project: {ADDRESS} is an address. {how}\n" in said.out + said.err
 
 
 def test_check_goes_on_after_wrong_settings(ready: Commands):
@@ -139,6 +188,22 @@ def no_project(there: Commands) -> None:
     there.configure(None)
 
 
+ADDRESS = "https://example.com/team/shop.git"
+
+
+def an_address(there: Commands) -> None:
+    there.configure(Path("/unused"))
+    config = there.home().config
+    config.write_text(config.read_text().replace("/unused", ADDRESS))
+
+
+def no_files(there: Commands) -> None:
+    """A repository like the ones on a server."""
+    folder = there.root / "shop.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(there.root.parent / "project"), str(folder)], check=True)
+    there.configure(folder)
+
+
 def no_docker(there: Commands) -> None:
     there.machine().wrong = ["Docker: it isn't running. Start Docker"]
 
@@ -169,7 +234,9 @@ def nothing(there: Commands) -> None:
 
 
 CASES: list[tuple[Callable[[Commands], None], str, str, str]] = [
-    (no_project, "serve", "project: there is none", "Give the path or the address of a Git repository in"),
+    (no_project, "serve", "project: there is none", "Give the path of a folder with a Git repository in"),
+    (an_address, "serve", f"project: {ADDRESS} is an address. Merging there comes later", "Give the path of a folder"),
+    (no_files, "serve", "is a repository without any files checked out", "Give the path of an ordinary folder"),
     (no_docker, "serve", "Docker: it isn't running", "Start Docker"),
     (no_docker, "auth scripted", "Docker: it isn't running", "Start Docker"),
     (no_sign_in, "serve", "sign-in for scripted: there is none", "Run `swarmcafe auth scripted`"),
@@ -183,7 +250,7 @@ CASES: list[tuple[Callable[[Commands], None], str, str, str]] = [
     (nothing, "auth scripted", "there was no sign-in", "Take any text"),
     (nothing, "serve --namespace a/b", "'a/b' can't be the name of a namespace", "Use letters, digits"),
     (nothing, "remove --namespace x", "there is no namespace x", "There is default"),
-    (nothing, "dance", "there is no such command", "{auth,check,serve,remove}"),
+    (nothing, "dance", "there is no such command", "{auth,check,serve,tell,tickets,remove}"),
     (nothing, "check now", "more than `check` takes", "usage: swarmcafe"),
     (nothing, "", "are required: command", "usage: swarmcafe"),
 ]
@@ -206,7 +273,7 @@ def test_every_refusal_says_how_to_fix_it(ready: Commands, case: tuple[Callable[
 
 @pytest.mark.rule("R8.1-1")
 def test_namespaces_share_nothing(tmp_path: Path, ready: Commands, project: Project):
-    ready.configure(project.path, "other", employees=[], branch_prefix="others/")
+    ready.configure(project.path, "other", branch_prefix="others/")
     assert ready("auth", "scripted", "--namespace", "other", stdin="another").code == 0
     assert ready.home().sign_in("scripted") == "right" and ready.home("other").sign_in("scripted") == "another"
     first = SwarmUnderTest(ready.root, ready.machine(), [])
@@ -254,6 +321,15 @@ def test_remove_takes_everything_and_says_what(ready: Commands, project: Project
     again = ready("remove")
     assert again.code == 1 and "there is no namespace default" in again.err
     assert not home.folder.exists()
+
+
+def test_remove_ends_what_a_killed_swarm_left_on_the_machine(ready: Commands):
+    left = of_namespace(ready.home(), os.environ).start(
+        Job("verify-1-1", ("sleep", "60"), ready.home().folder, (), {}, {}), lambda line: None
+    )
+    said = ready("remove")
+    assert said.code == 0 and "verify-1-1" in said.out
+    assert left.wait(5) == -signal.SIGKILL
 
 
 def test_remove_also_works_when_the_settings_and_tables_are_wrong(ready: Commands):

@@ -149,7 +149,7 @@ def test_an_incomplete_finding_in_a_late_result_is_refused(running: Running):
     running.hand(Review, task, role=DEV, sha=SHA, findings=(WRONG,))
     running.run()
     vague = (Problem("wrong", "", "so"),)
-    refused(running, "a finding says", Review, task, role=DEV, sha=SHA, findings=vague, visit=visit)
+    refused(running, r"findings\[0\].place: is empty", Review, task, role=DEV, sha=SHA, findings=vague, visit=visit)
 
 
 def test_a_late_review_of_an_epic_holds_up_nothing(running: Running):
@@ -265,6 +265,67 @@ def test_stories_only_change_before_the_epic_starts_or_in_the_review(running: Ru
     refused(running, "isn't an epic", WriteEpic, story, title="E", text="t")
 
 
+def problems(running: Running, kind: Callable[..., Any], ticket: int | None = None, **values: Any) -> tuple[str, ...]:
+    with pytest.raises(NotAllowed) as refusal:
+        running.hand(kind, ticket, **values)
+    return refusal.value.problems
+
+
+def test_everything_wrong_with_a_new_epic_is_named_at_once(running: Running):
+    stories = (StoryText(" ", "", {0: "x", 2: " "}), StoryText("A story", "", {1: "x"}, 7))
+    assert problems(running, WriteEpic, title="", text="", stories=stories) == (
+        "title: is empty",
+        "stories[0].title: is empty",
+        "stories[0].rules.0: a rule's number is 1 or more",
+        "stories[0].rules.2: is empty",
+        "stories[1].ticket: a new epic can't have a story of another one, such as 7",
+    )
+
+
+def test_everything_wrong_with_a_changed_epic_is_named_at_once(running: Running):
+    world = World()
+    epic = world.epic("product_review")
+    done, cancelled = world.story(epic, "product_review"), world.story(epic, "cancelled")
+    world.task(done, "done")
+    running.save(world)
+    stories = (STORY, StoryText("Other", "", {1: "x"}, 99), StoryText("Other", "", {-1: "x"}, cancelled))
+    assert problems(running, WriteEpic, epic, title="E", text="t", stories=stories) == (
+        "stories[2].rules.-1: a rule's number is 1 or more",
+        "stories[0]: a new story can only be added before the epic starts",
+        "stories[1].ticket: ticket 99 is no story of this epic",
+        f"stories[2].ticket: story {cancelled} is in cancelled and can't change any more",
+    )
+    assert problems(running, WriteEpic, 99, title="", text="t") == ("title: is empty", "ticket: there is no ticket 99")
+
+
+def test_everything_wrong_with_a_review_is_named_at_once(running: Running):
+    story = a_story(running, epic="product_review", state="product_review")
+    epic = story - 1
+    title, text = running.all("SELECT title, text FROM version WHERE ticket = ?", epic)[0]
+    changed = StoryText("A story", "Other words", {1: "Rule 1"}, story)
+    running.hand(WriteEpic, epic, title=f"{title}, new", text=text, stories=(changed,))
+    findings = (WRONG, Problem(" ", "here", "", 99, needs_plan=True), Problem("wrong", "here", "so", story + 1))
+    only = "only on the epic or a story in its review"
+    said = problems(running, Review, epic, role=PM, sha=SHA, findings=findings)
+    assert said == (
+        "findings[1].what: is empty",
+        "findings[1].fix: is empty",
+        "findings[1].needs_plan: only the QA lead sends a task's finding back to the dev lead",
+        f"findings[1].ticket: a finding can't be on ticket 99, {only}",
+        f"findings[2].ticket: a finding can't be on ticket {story + 1}, {only}",
+        f"you haven't agreed to the current version of epic {epic}, story {story}",
+    )
+
+
+def test_what_would_be_refused_can_be_asked_without_saving_anything(running: Running):
+    task = a_task(running, "code_review")
+    before = contents(running.store)
+    vague = Review(id="r", ticket=task, role=DEV, sha=SHA, findings=(Problem("", "here", ""),))
+    assert running.core.refusals(vague) == ("findings[0].what: is empty", "findings[0].fix: is empty")
+    assert running.core.refusals(Review(id="r", ticket=task, role=DEV, sha=SHA)) == ()
+    assert contents(running.store) == before
+
+
 def test_a_story_that_changes_in_the_review_is_a_finding_after_your_yes(running: Running):
     story = a_story(running, epic="product_review", state="product_review")
     epic = story - 1
@@ -299,6 +360,30 @@ def test_a_plan_that_misses_a_rule_is_refused(running: Running):
     refused(running, "at least one task", Plan, story, tasks=())
     running.hand(Plan, story, tasks=(TaskPlan("a", "", (1,)), TaskPlan("b", "", (2,))))
     refused(running, "nothing to plan", Plan, story, tasks=(TaskPlan("c", "", (1,)),))
+
+
+def test_everything_wrong_with_a_plan_is_named_at_once(running: Running):
+    story = a_story(running, rules=2)
+    wrong = (
+        TaskPlan("a", "", (1, 3, 4), fixes=(98, 99), after=(7,)),
+        TaskPlan(" ", "", (5,), builds_on=(story, 97)),
+        TaskPlan("c", "", after=(2,)),
+    )
+    with pytest.raises(NotAllowed) as refusal:
+        running.hand(Plan, story, tasks=wrong)
+    said = str(refusal.value)
+    for one in (
+        f"a: story {story} has no rules 3, 4",
+        f"a fixes what isn't open on story {story}: findings 98, 99",
+        "a comes after tasks[7], which isn't in the plan",
+        "tasks[1] needs a title",
+        f"tasks[1]: story {story} has no rule 5",
+        f"tasks[1] builds on {story}, which",
+        "tasks[1] builds on 97, which",
+        "the plan has a circle: c builds on itself",
+        "no task covers rule 2",
+    ):
+        assert one in said
 
 
 @pytest.mark.rule("R7.2-1")
@@ -338,6 +423,7 @@ def test_a_role_cannot_hand_in_what_is_not_its_own(running: Running):
     refused(running, "for the qa_lead", Commit, building, role=QA, sha=SHA, branch="b")
     refused(running, "for the coder", Plan, story, role="coder", tasks=(TaskPlan("a", "", (1,)),))
     refused(running, "for the coder", RoomForEpic, ready, role="coder")
+    refused(running, "for the engineering_manager .* but for the swarm", RoomForEpic, ready, role="engineering_manager")
     refused(running, "for the coder", WriteEpic, role="coder", title="An epic", text="")
     refused(running, "for the coder", Cancel, epic, role="coder")
     refused(running, "for the coder", ReplaceTask, reviewing, role="coder", text="too hard")
@@ -359,18 +445,19 @@ def test_no_agent_merges_a_task_or_brings_main_in(running: Running, role: str):
     refused(running, "but for the swarm", FailedTry, task, role=role, text="No connection")
     refused(running, "but for the swarm", MainBroughtIn, built, role=role, ok=True, base=MAIN)
     running.hand(FailedTry, built, role="swarm", text="No connection")
-    running.hand(MainBroughtIn, built, role="swarm", ok=True, base=MAIN)
+    running.hand(MainBroughtIn, built, role="swarm", ok=True, base=MAIN, sha=SHA)
     running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     assert {(task, "merged"), (built, "built")} <= set(running.names())
 
 
-def test_the_ci_agent_merges_an_epic(running: Running):
+@pytest.mark.parametrize("role", ["swarm", "ci_agent"])
+def test_the_swarm_or_the_ci_agent_merges_an_epic(running: Running, role: str):
     world = World()
     epic = world.epic("release")
     running.save(world)
     assert [there.role for there in running.core.waiting()] == ["ci_agent"]
-    refused(running, "but for the ci_agent", MergeResult, epic, role="swarm", ok=True, sha=SHA, base=MAIN)
-    running.hand(MergeResult, epic, role="ci_agent", ok=True, sha=SHA, base=MAIN)
+    refused(running, "but for the ci_agent or the swarm", MergeResult, epic, role=DEV, ok=True, sha=SHA, base=MAIN)
+    running.hand(MergeResult, epic, role=role, ok=True, sha=SHA, base=MAIN)
     assert running.names() == [(epic, "merged")]
 
 
@@ -380,7 +467,15 @@ def test_a_review_belongs_to_its_reviewer(running: Running):
     refused(running, "for the coder", Review, task, role="coder", sha=SHA)
     needs_plan = Problem("wrong", "here", "so", needs_plan=True)
     refused(running, "only the QA lead", Review, task, role=DEV, sha=SHA, findings=(needs_plan,))
-    refused(running, "what is wrong, where", Review, task, role=DEV, sha=SHA, findings=(Problem("wrong", "", "so"),))
+    refused(
+        running,
+        r"findings\[0\].place: is empty",
+        Review,
+        task,
+        role=DEV,
+        sha=SHA,
+        findings=(Problem("wrong", "", "so"),),
+    )
     refused(running, "can't be on ticket", Review, task, role=DEV, sha=SHA, findings=(Problem("w", "h", "s", 1),))
     running.hand(Review, task, role=DEV, sha=SHA)
     refused(running, "reviewed already", Review, task, role=DEV, sha=SHA)
@@ -404,6 +499,17 @@ def test_only_one_employee_works_on_a_ticket(running: Running):
     running.hand(Commit, task, employee="Ada", sha=SHA, branch="b", tests={1: ("t",)})
     running.hand(CheckResult, task, sha=SHA, ok=False)
     running.hand(TakeWork, task, role="coder", employee="Bob")  # any free coder can go on
+
+
+def test_all_rules_without_a_test_and_all_unknown_ones_are_named(running: Running):
+    world = World()
+    task = world.task(world.story(world.epic(), "in_progress", rules=3), "in_progress", covers=(1, 2, 3))
+    running.save(world)
+    tests = {2: ("t",), 7: ("t",), 8: ("t",)}
+    assert problems(running, Commit, task, sha=SHA, branch="b", tests=tests) == (
+        f"the story of task {task} has no rules 7, 8",
+        "no test is named for rules 1, 3",
+    )
 
 
 def test_a_task_is_only_taken_when_it_can_start(running: Running):
@@ -470,6 +576,23 @@ def test_only_what_passed_is_merged(running: Running):
     refused(running, "isn't approved", MergeResult, epic, ok=True, sha=SHA, base=MAIN)
 
 
+def test_in_ready_the_swarm_only_makes_the_branch(running: Running):
+    world = World()
+    epic = world.epic("ready")
+    world.story(epic, "ready", rules=1)
+    running.save(world)
+    running.hand(RoomForEpic, epic)
+    running.run()
+    running.hand(TakeWork, epic, role="swarm", employee="swarm")
+    refused(running, "for the product_manager", CheckedAgainstMain, epic, role="swarm", ok=True)
+    refused(running, "for the product_manager", Ask, epic, role="swarm", asked="owner", text="Still?")
+    running.hand(FailedTry, epic, role="swarm", text="No connection")
+    running.run()
+    running.hand(TakeWork, epic, role=PM, employee="Pia")
+    running.hand(CheckedAgainstMain, epic, role=PM, ok=True)
+    assert (epic, "started") in running.names()
+
+
 def test_ci_needs_the_turn_and_lists_real_problems(running: Running):
     world = World()
     epic, waiting = world.epic("ci", turn=True), world.epic("ci")
@@ -497,7 +620,7 @@ def test_work_that_passed_ci_has_no_question_and_no_failed_try(running: Running)
 def test_an_epic_that_passed_on_an_older_main_is_worked_on_again(running: Running):
     world = World()
     epic = world.epic("ci", turn=True)
-    world.story(epic, "cancelled")
+    world.task(world.story(epic, "done"), "done")
     running.save(world)
     running.hand(MainMoved, sha=MAIN)
     running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
@@ -541,6 +664,18 @@ def test_the_dev_lead_changes_the_plan_with_the_reply(running: Running):
     refused(running, "rule 1 any more", Reply, task, role=DEV, text="So", plan=TaskPlan("Better", "", covers=(2,)))
     on_waiting = TaskPlan("Better", "", covers=(1,), builds_on=(waiting,))
     refused(running, "isn't merged yet", Reply, task, role=DEV, text="So", plan=on_waiting)
+    wrong = TaskPlan("Better", "", covers=(3,), fixes=(99,), builds_on=(waiting, 98), after=(0,))
+    with pytest.raises(NotAllowed) as refusal:
+        running.hand(Reply, task, role=DEV, text="So", plan=wrong)
+    for said in (
+        "no other tasks",
+        "other findings",
+        "has no rule 3",
+        f"{waiting} isn't merged",
+        "on 98",
+        "covers rule 1",
+    ):
+        assert str(refusal.value).count(said) == 1
     running.hand(Reply, task, role=DEV, text="So", plan=plan)
     assert running.names() == [(task, "answered")]
     now = running.facts(task).ticket
@@ -578,6 +713,11 @@ def test_the_order_of_epics_can_change(running: Running):
     assert orders[-1][0] == changed
     refused(running, "twice", Reorder, epics=(first, first))
     refused(running, "isn't an epic", Reorder, epics=(first, 99))
+    assert problems(running, Reorder, epics=(first, 99, first, 98)) == (
+        f"epic {first} is in the order twice",
+        "ticket 99 isn't an epic",
+        "ticket 98 isn't an epic",
+    )
 
 
 # ---- changes on the merge request -----------------------------------------------------------------------------------

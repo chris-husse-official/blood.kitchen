@@ -53,7 +53,8 @@
 
 ### T4.6 Starting an epic
 
-- [R4.6-1] An epic is started when the engineering manager says there's room for it (T12.2).
+- [R4.6-1] An epic is started when there's room for it (T12.2).
+  (owner 2026-12-26)
 - [R4.6-2] Only the product manager moves an epic from Ready to In Progress. All its stories start with it.
 - [R4.6-3] Before that, the product manager brings the epic up to date with `main` and checks that it and its stories
   still make sense after recent merges. This happens once per epic.
@@ -70,6 +71,8 @@
 - [R4.8-1] Cancelling a ticket stops all unfinished work on it and below it at once. Only a running merge is finished
   first. The ticket stays readable.
 - [R4.8-2] Tasks that build on a cancelled task are cancelled too.
+- [R4.8-3] When all stories of an epic you agreed to are cancelled, the epic is cancelled too.
+  (owner 2026-12-26)
 
 ### T4.9 Your board
 

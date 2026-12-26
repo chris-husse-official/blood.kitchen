@@ -1,6 +1,7 @@
 """Loads what is saved about a ticket: everything its transitions look at."""
 
 import sqlite3
+from dataclasses import replace
 
 from swarm_cafe.workflow.types import (
     PRODUCT_MANAGER,
@@ -30,7 +31,8 @@ FROM result r
 """
 _FINDINGS = """
 SELECT f.id, f.ticket, f.what || ' (' || f.place || '): ' || f.fix AS text,
-  EXISTS (SELECT 1 FROM step WHERE id = f.event AND name = 'cancel') AS lost
+  EXISTS (SELECT 1 FROM step WHERE id = f.event AND name = 'cancel') AS lost,
+  f.protected <> '[]' AND f.solution IS NULL AS unsolved
 FROM open_finding f JOIN ticket t ON t.id = f.ticket
 WHERE t.epic = ? AND t.level <> 'task' AND t.state <> 'cancelled' ORDER BY f.id
 """
@@ -75,7 +77,11 @@ def load(con: sqlite3.Connection, ticket: int) -> Facts:
     results = _results(con, "WHERE r.ticket = ? AND r.visit = ? AND r.late = 0 ORDER BY r.id", (ticket, me.visit))
     question = _results(con, "WHERE r.id = ?", (me.question,)) if me.question else ()
     replies = _results(con, "WHERE r.question = ? ORDER BY r.id", (me.question,)) if me.question else ()
-    findings = tuple(Finding(f["id"], f["ticket"], f["text"], bool(f["lost"])) for f in con.execute(_FINDINGS, (epic,)))
+    passed_on = _passed_on(con, me.question)
+    findings = tuple(
+        Finding(row["id"], row["ticket"], row["text"], bool(row["lost"]), bool(row["unsolved"]))
+        for row in con.execute(_FINDINGS, (epic,))
+    )
     worker = con.execute(
         "SELECT role FROM work WHERE ticket = ? AND visit = ? AND ended IS NULL", (ticket, me.visit)
     ).fetchone()
@@ -87,7 +93,8 @@ def load(con: sqlite3.Connection, ticket: int) -> Facts:
         ticket=me,
         tickets=tickets,
         results=results,
-        question=question[0] if question else None,
+        question=replace(question[0], asked=passed_on or question[0].asked) if question else None,
+        passed_on=passed_on is not None,
         replies=replies,
         requests=_requests(con, epic) if is_epic else (),
         findings=findings,
@@ -103,6 +110,13 @@ def load(con: sqlite3.Connection, ticket: int) -> Facts:
         answers=_answers(con, me, about) if about else {},
         counts=_counts(con, me, results, bool(findings)),
     )
+
+
+def _passed_on(con: sqlite3.Connection, question: int | None) -> str | None:
+    """Who has the question now, if somebody passed it on."""
+    query = "SELECT to_role FROM passed_on WHERE question = ? ORDER BY id DESC LIMIT 1"
+    row = con.execute(query, (question,)).fetchone()
+    return None if row is None else row[0]
 
 
 def _tickets(con: sqlite3.Connection, epic: int) -> dict[int, Ticket]:
@@ -227,7 +241,10 @@ def _answers(con: sqlite3.Connection, me: Ticket, about: int) -> dict[str, bool]
 
 
 def _counts(con: sqlite3.Connection, me: Ticket, results: tuple[Result, ...], findings: bool) -> Counts:
-    since = [result for result in results if result.id > me.step]  # an answer starts the count again
+    # An answer starts the count again, and so does somebody new who is asked
+    query = "SELECT coalesce(max(id), 0) FROM passed_on WHERE question = ?"
+    start = max(me.step, con.execute(query, (me.question,)).fetchone()[0])
+    since = [result for result in results if result.id > start]
     tries = checks = 0
     for result in since:
         if result.kind == "failure":

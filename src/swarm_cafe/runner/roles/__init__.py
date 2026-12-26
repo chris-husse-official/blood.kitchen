@@ -1,0 +1,72 @@
+"""What each role does in a run, by the kind of its work."""
+
+from typing import Literal
+
+from swarm_cafe.runner.agent import AgentRun, MessagesRun, Part
+from swarm_cafe.runner.desk import Shop
+from swarm_cafe.runner.roles.ci_agent import Fixes
+from swarm_cafe.runner.roles.coder import Builds
+from swarm_cafe.runner.roles.dev_lead import Decides, Plans
+from swarm_cafe.runner.roles.product_manager import AnswersAboutEpics, GoesThroughMessages, ReviewsEpic, Solves, Starts
+from swarm_cafe.runner.roles.qa_lead import ReviewsTests
+from swarm_cafe.runner.roles.shared import Answers, Reviews
+from swarm_cafe.workflow.shared import REVIEWERS
+from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, OWNER, PRODUCT_MANAGER, QA_LEAD, SWARM, Level, State
+
+type Kind = Literal[
+    "task", "review", "plan", "start", "conflict", "question", "ci", "main", "suite", "release", "messages", "decision"
+]
+WITHOUT_WORKTREE: frozenset[Kind] = frozenset({"plan", "question", "release"})  # a small one of their own, or none
+IN_CI: frozenset[Kind] = frozenset({"suite", "ci"})  # they take turns in CI's worktree
+_KINDS: dict[tuple[str, Level, State], Kind] = {
+    (CODER, Level.TASK, State.READY): "task",
+    (CODER, Level.TASK, State.IN_PROGRESS): "task",
+    (DEV_LEAD, Level.STORY, State.IN_PROGRESS): "plan",
+    (DEV_LEAD, Level.EPIC, State.IN_PROGRESS): "plan",
+    (PRODUCT_MANAGER, Level.EPIC, State.IN_PROGRESS): "conflict",
+    (PRODUCT_MANAGER, Level.EPIC, State.READY): "start",
+    # plain code does these first. A CI agent only starts once the suite has failed on an epic
+    (CI_AGENT, Level.EPIC, State.CI): "suite",
+    (CI_AGENT, Level.TASK, State.CI): "suite",
+    (CI_AGENT, Level.EPIC, State.RELEASE): "release",
+}
+
+
+def kind_of(role: str, level: Level, state: State) -> Kind | None:
+    """What this role does for a ticket that waits for it there. None: nothing that is started for it yet."""
+    if (role, level, state) == (SWARM, Level.EPIC, State.IN_PROGRESS):
+        return "main"
+    if role in (OWNER, SWARM):
+        return None
+    if state == State.BLOCKED:
+        return "question"
+    if REVIEWERS.get(state) == role:
+        return "review"
+    return _KINDS.get((role, level, state))
+
+
+def part(kind: Kind, run: AgentRun, shop: Shop) -> Part:
+    role = run.work.role
+    match kind:
+        case "task":
+            return Builds(run, shop)
+        case "review":
+            return {PRODUCT_MANAGER: ReviewsEpic, QA_LEAD: ReviewsTests}.get(role, Reviews)(run, shop)
+        case "plan":
+            return Plans(run, shop)
+        case "start":
+            return Starts(run, shop)
+        case "conflict":
+            return Solves(run, shop)
+        case "question":
+            return {PRODUCT_MANAGER: AnswersAboutEpics, DEV_LEAD: Decides}.get(role, Answers)(run, shop)
+        case "ci":
+            return Fixes(run, shop)
+        case "messages" | "decision":
+            raise ValueError(f"{kind} isn't work on a ticket")
+        case "main" | "suite" | "release":
+            raise ValueError(f"no agent does {kind}, that's for plain code")
+
+
+def with_messages(run: MessagesRun, shop: Shop) -> Part:
+    return GoesThroughMessages(run, shop)

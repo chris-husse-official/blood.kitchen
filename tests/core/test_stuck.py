@@ -83,6 +83,20 @@ def test_three_failed_tries_also_count_for_a_story_and_an_epic(running: Running)
         asks_after(running, ticket, 3, fails, DEV, "3 tries")
 
 
+def test_an_epic_that_cannot_be_started_is_a_question_for_you(running: Running):
+    world = World()
+    epic = world.epic("ready")
+    running.save(world)
+
+    def fails() -> None:
+        running.hand(FailedTry, epic, role=PM, text="Lost the connection")
+
+    asks_after(running, epic, 3, fails, "owner", "3 tries to start it failed")
+    answer(running, epic, "owner")
+    assert running.state(epic) == "ready"
+    asks_after(running, epic, 3, fails, "owner", "3 tries to start it failed")
+
+
 @pytest.mark.rule("R6.6-1")
 def test_the_question_comes_after_ten_failed_checks_in_a_row(running: Running):
     task = a_task(running)
@@ -173,7 +187,7 @@ def follow_up(running: Running, epic: int, parent: int | None = None) -> None:
         running.run()
     running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     running.run()
-    running.hand(MainBroughtIn, epic, ok=True, base=MAIN)
+    running.hand(MainBroughtIn, epic, ok=True, base=MAIN, sha=SHA)
     running.run()
     assert running.state(epic) == "product_review"
 
@@ -204,7 +218,7 @@ def test_the_question_comes_after_three_rounds_of_follow_ups(running: Running):
     running.hand(Reply, epic, role="owner", text="Leave them, they don't matter")
     assert running.names() == [(epic, "findings-accepted")]
     assert running.facts(epic).findings == ()
-    running.hand(MainBroughtIn, epic, ok=True, base=MAIN)
+    running.hand(MainBroughtIn, epic, ok=True, base=MAIN, sha=SHA)
     assert running.names() == [(epic, "built")]  # and every review runs again
 
 

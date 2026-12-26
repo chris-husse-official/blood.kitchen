@@ -138,6 +138,7 @@ def attempts(case: Case) -> Iterator[Action]:
                 yield action, (number,) if number else ()
     everywhere = range(shape.stories + 1)
     yield "WorkMainConflict", ()
+    yield "WorkConflictSolved", ()
     yield "WorkProductOk", ()
     for size in range(1, len(everywhere) + 1):
         yield from (("WorkProductFinds", (frozenset(where),)) for where in combinations(everywhere, size))

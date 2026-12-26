@@ -11,6 +11,7 @@ import pytest
 from checks import coverage
 from tests.support.running import Running, opened
 
+MEMORY = Path("/dev/shm")  # a killed process leaves the same files there as on a disk
 SEEN = pytest.StashKey[coverage.Seen]()
 
 
@@ -28,6 +29,8 @@ def pytest_configure(config: pytest.Config) -> None:
     part = _part(config)
     if part and "PYTEST_XDIST_WORKER" not in os.environ:  # before any worker starts
         coverage.forget(part)
+    if MEMORY.is_dir():  # nearly all of these tests save a lot, and a disk is several times slower
+        os.environ.setdefault("PYTEST_DEBUG_TEMPROOT", str(MEMORY))
 
 
 @pytest.hookimpl(wrapper=True)
@@ -68,11 +71,7 @@ def running(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[Running
 
 @pytest.fixture
 def in_memory() -> Generator[Path]:
-    """A folder in memory where there is such a thing, for epics that are played again and again.
-
-    A killed process leaves the same files there as on a disk, and it's many times faster.
-    """
-    memory = Path("/dev/shm")
-    path = Path(tempfile.mkdtemp(prefix="swarm-cafe-", dir=memory if memory.is_dir() else None))
+    """A folder in memory where there is such a thing, that is gone afterwards even when the test fails."""
+    path = Path(tempfile.mkdtemp(prefix="swarm-cafe-", dir=MEMORY if MEMORY.is_dir() else None))
     yield path
     shutil.rmtree(path)

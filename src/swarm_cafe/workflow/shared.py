@@ -6,7 +6,6 @@ from swarm_cafe.workflow.types import (
     CODER,
     CODING,
     DEV_LEAD,
-    ENGINEERING_MANAGER,
     FINAL,
     OWNER,
     PRODUCT_MANAGER,
@@ -41,14 +40,25 @@ def below(facts: Facts, ticket: Ticket) -> list[Ticket]:
 
 def _cancel(facts: Facts) -> Answer:
     ticket = facts.ticket
+    why = "somebody asked to cancel it"
     if ticket.id not in facts.cancelling:
         if {ticket.parent, ticket.epic} & facts.cancelling:
             return no("it's cancelled together with the one above it")
-        return no("nobody asked to cancel it")
+        if not _lost_its_stories(facts):
+            return no("nobody asked to cancel it")
+        why = "all its stories are cancelled"
     merging = [t.id for t in below(facts, ticket) if t.state == State.RELEASE]
     if merging:
         return no(f"the merge of ticket {merging[0]} is finished first")
-    return yes("somebody asked to cancel it")
+    return yes(why)
+
+
+def _lost_its_stories(facts: Facts) -> bool:
+    """Whether nothing is left of an epic that was agreed to. Before that, it only waits for new stories."""
+    me, stories = facts.ticket, facts.stories
+    if me.level != Level.EPIC or me.counts_as == State.BACKLOG or not stories:
+        return False
+    return all(story.state == State.CANCELLED or story.id in facts.cancelling for story in stories)
 
 
 # ---- questions ------------------------------------------------------------------------------------------------------
@@ -66,6 +76,8 @@ def stuck(facts: Facts) -> tuple[str, str] | None:
             return DEV_LEAD, f"check failed {counts.checks} times in a row"
         if counts.reviews >= REVIEWS:
             return DEV_LEAD, f"it had {counts.reviews} rounds of review"
+    if counts.tries >= TRIES and at == (Level.EPIC, State.READY):
+        return OWNER, f"{counts.tries} tries to start it failed"  # nothing in it is for the dev lead yet
     if counts.tries >= TRIES:
         return DEV_LEAD, f"{counts.tries} tries failed"
     return None
@@ -164,12 +176,19 @@ def has_to_act(facts: Facts) -> str | None:
     if ticket.state == State.CI:
         return CI_AGENT if ticket.turn else None
     if ticket.state == State.READY:
-        return PRODUCT_MANAGER if facts.latest("room") else ENGINEERING_MANAGER
+        return PRODUCT_MANAGER if facts.latest("room") else SWARM
     if ticket.state == State.IN_PROGRESS:
+        if protected_conflict(facts):
+            return PRODUCT_MANAGER
         if facts.findings_of(ticket.id):
             return DEV_LEAD
         return SWARM if unbuilt(facts) is None else None
     return PRODUCT_MANAGER
+
+
+def protected_conflict(facts: Facts) -> bool:
+    """Whether main and the epic both changed a protected file. Only the product manager solves that, and first."""
+    return any(finding.unsolved for finding in facts.findings_of(facts.epic.id))
 
 
 def builds_on_done(facts: Facts) -> bool:

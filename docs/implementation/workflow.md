@@ -9,14 +9,14 @@ All three machines have these. The diagrams leave them out.
 
 | Transition | From | To | Type | Applies when |
 |---|---|---|---|---|
-| `cancel` | every state but Done and Cancelled | cancelled | code | the ticket, the one above it, or a task it builds on was cancelled, and neither it nor anything below it is in Release |
+| `cancel` | every state but Done and Cancelled | cancelled | code | the ticket, the one above it, or a task it builds on was cancelled, or all stories of an epic you agreed to were, and neither it nor anything below it is in Release |
 | `ask` | every working state but Release | blocked | code | the state's work left a question that has to be answered first |
 | `clash` | every working state but Release | blocked | code | several transitions apply, and no priority decides between them |
 | `answered` | blocked | the state the ticket came from | llm | the ticket was blocked by `ask`, `clash` or `qa-findings-to-lead`, and the reply settles it |
 
 - A working state is any state but Blocked, Done and Cancelled.
-- A stuck task leaves a question for the dev lead. An epic with 3 rounds of follow-ups leaves one for you. A clash asks
-  the dev lead.
+- A stuck ticket leaves a question for the dev lead. An epic leaves one for you after 3 failed tries to start it in Ready,
+  and after 3 rounds of follow-ups. A clash asks the dev lead.
 - In Release, every transition has a priority, so nothing can clash there, and nothing interrupts a merge.
 - Priority: `cancel` before `ask` before everything else.
 - While it's still open whether an LLM transition applies, no transition with a lower priority is taken.
@@ -33,12 +33,18 @@ All three machines have these. The diagrams leave them out.
 - A task on its own is only cancelled by the dev lead, together with a new plan. Every rule and every finding it covered has to
   be covered by other tasks or by finished ones.
 - Cancelled tickets no longer count: a story can be built and an epic reviewed without them.
+- Once you've agreed to an epic, it's cancelled when its last story is. Before that nothing changes, and the product
+  manager writes a new story.
+- An epic that waits in Release for its merge, and was cancelled, goes back to CI first and is cancelled there. Once its
+  merge has begun, that is finished first.
 
 ### How `answered` decides
 
-- **Applies when** the reply comes from the one who was asked, or from you, and the work can go on with it.
-- **Doesn't apply when** the reply asks something back, passes the question on to somebody else, or only says that an
-  answer will come.
+- **Applies when** the reply comes from the one who was asked, or from you, and the work can go on with it. Whoever a
+  question was passed on to is the one who is asked from then on.
+- **Doesn't apply when** the reply asks something back, or only says that an answer will come. Passing a question on is no
+  reply: the ticket stays Blocked, and the question never goes back to somebody who passed it on, except to you. After 3
+  failed tries to answer it, it's passed on to you.
 - **Example, applies:** "Use the existing table, no new one."
 - **Example, doesn't apply:** "Good question, let me check with Ada."
 
@@ -53,8 +59,9 @@ These hold for every ticket in every state:
 - A done or cancelled ticket stays that way. `FinalStaysFinal`
 - A blocked ticket knows the state it came from. `BlockedKnowsTheWayBack`
 - Nothing below a cancelled ticket is open. `CancelledIsClosed`
-- An epic can always still be finished, without cancelling anything. When all its stories were cancelled before you agreed
-  to it, the product manager writes a new one first. `EpicNeverStuck`, `EpicFinishes`
+- An epic can always still be finished, without anybody having to cancel anything. When all its stories were cancelled
+  before you agreed to it, the product manager writes a new one first. When they were cancelled after that, being
+  cancelled is how it finishes. `EpicNeverStuck`, `EpicFinishes`
 - Only one task of an epic at a time is in any state from In Progress to Release. `OneTaskPerWorktree`
 
 The model only knows states, not commits, plans or agents. These are kept by the code, and tests check them:
@@ -75,8 +82,9 @@ The model only knows states, not commits, plans or agents. These are kept by the
 - A review is complete before the ticket moves on. `FindingsAreComplete` (code)
 - Everything the next agent needs is on the ticket or in the branch. `NothingIsOnlyInASession` (code)
 
-The protected files only change where stories do: before the epic starts and in the product manager's review. No task is
-open then (`EpicNotStarted`, `NothingOpenInReview`).
+The protected files only change in three places. Two are where stories change: before the epic starts and in the product
+manager's review. No task is open then (`EpicNotStarted`, `NothingOpenInReview`). The third is In Progress, when they are in
+conflict with the latest `main`: only the product manager solves that, before anybody plans or builds a follow-up for it.
 
 What each role relies on most:
 
@@ -131,8 +139,9 @@ Always true here:
 
 ### Epic: ready
 
-The epic waits until the engineering manager says there's room. The product manager then brings it up to date with
-`main`, checks that it and its stories still make sense, and changes the protected files.
+The epic waits until the swarm says there's room, which it doesn't while the project's folder has uncommitted changes. Plain
+code then makes the epic's branch from the latest `main`, or brings it up to date with that. Afterwards the product manager
+checks that the epic and its stories still make sense, and changes the protected files.
 
 Leaves behind: the result of that check, and the epic's branch.
 
@@ -142,12 +151,16 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `started` | in_progress | code | the engineering manager says there is room, and the product manager checked it against `main` without a problem |
+| `started` | in_progress | code | the swarm says there is room, and the product manager checked it against `main` without a problem |
 
 ### Epic: in_progress
 
 The stories and follow-ups are built. When they're all done, the latest `main` is brought in. A conflict becomes a
-follow-up. After findings, the dev lead first turns them into follow-ups.
+follow-up, and so does a check that fails once `main` is in. After findings, the dev lead first turns them into follow-ups.
+
+When protected files are in conflict, the product manager solves those first. If nothing else was in conflict, `main` is in
+with that, and a check that fails on it becomes a follow-up too. Otherwise the dev lead plans the rest as a follow-up, which
+starts from the product manager's solution.
 
 Leaves behind: finished stories and follow-ups, and the epic's branch with the latest `main`.
 
@@ -158,7 +171,7 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `built` | product_review | code | all its stories are in `product_review`, done or cancelled, every finding is fixed by a finished task or accepted by you, and the latest `main` is in |
+| `built` | product_review | code | all its stories are in `product_review`, done or cancelled, every finding is fixed by a finished task, solved by the product manager or accepted by you, and the latest `main` is in |
 
 ### Epic: product_review
 
@@ -215,8 +228,12 @@ Always true here:
 
 ### Epic: ci
 
-The epic waits for its turn (see "Several epics"). The CI agent rebases the epic on `main` if needed, pushes it as a merge request, runs the whole suite and fixes minor
-issues itself.
+The epic waits for its turn (see "Several epics"). Plain code then rebases it on `main` if needed, opens the merge request
+and runs the whole suite. Only when the suite fails does the CI agent start. It fixes minor issues itself, and the suite
+runs again.
+
+Once a conflict with `main` was solved in the epic, a later `main` is merged into it instead of rebasing it, since a rebase
+would bring the same conflict up again. A conflict sends the epic back to In Progress either way.
 
 Leaves behind: the suite's result for the commit, the minor fixes, and any real problems.
 
@@ -229,7 +246,7 @@ Always true here:
 | Transition | To | Type | Applies when |
 |---|---|---|---|
 | `ci-passed` | release | code | it's the epic's turn, and the whole suite passed on the commit, on top of the latest `main` |
-| `ci-failed` | in_progress | code | the CI agent found a real problem, or the rebase has conflicts |
+| `ci-failed` | in_progress | code | the CI agent found a real problem, or bringing in `main` has conflicts |
 | `mr-findings` | in_progress | llm | somebody asks for a change on the merge request |
 
 Priority: `mr-findings` before `ci-failed` before `ci-passed`, so that nothing is merged while a change is asked for.
@@ -240,7 +257,8 @@ CI or while the epic waits for its approval.
 
 ### Epic: release
 
-The CI agent merges the merge request into `main`. If the project requires an approval, it waits for that first.
+Plain code merges the merge request into `main`. If the project requires an approval, it waits for that first. While the
+project's folder has uncommitted changes, the epic waits here and says which files they are.
 
 Leaves behind: the merge, or the reason it was blocked.
 
@@ -253,7 +271,7 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `main-moved` | ci | code | `main` moved, the merge is blocked, or 3 tries to merge failed |
+| `main-moved` | ci | code | `main` moved, the merge is blocked, 3 tries to merge failed, or the epic was cancelled and no merge has begun |
 | `merged` | done | code | the epic is merged into `main` |
 | `needs-approval` | blocked | code | the project requires an approval, yours or one on the merge request, and the epic hasn't got one yet that still counts |
 
@@ -537,7 +555,8 @@ there.
 
 ### Task: ci
 
-The CI agent runs the whole suite on the task's commit.
+Plain code runs the whole suite on the task's commit. No CI agent is started: a failure goes back to the coder, with the
+output.
 
 Leaves behind: the suite's result for the commit.
 

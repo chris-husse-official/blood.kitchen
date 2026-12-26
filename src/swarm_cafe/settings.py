@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from ipaddress import ip_address
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 import yaml
@@ -17,10 +17,12 @@ if TYPE_CHECKING:
     from swarm_cafe.providers import Provider
 
 DEFAULT = """\
-project: null                    # a path or an address of a Git repository
+project: null                    # the path of a folder with a Git repository
 main_branch: main
 branch_prefix: swarm/
 protected: []                    # globs, such as docs/design/**
+approval: none                   # or: owner. You approve every merge
+transitions: sonnet low          # the default provider's model that decides yes-or-no questions
 
 default_provider: claude
 providers:
@@ -30,21 +32,41 @@ providers:
       medium: opus high
       low: sonnet medium
 
-employees:
+employees:                       # at least one for each role
+  - name: product manager
+    role: product_manager
+    difficulty: high             # or: provider: claude, model: opus xhigh
+    personality: ""              # any text
+  - name: dev lead
+    role: dev_lead
+    difficulty: high
   - name: coder
     role: coder
-    difficulty: medium           # or: provider: claude, model: opus xhigh
+    difficulty: medium
+  - name: QA lead
+    role: qa_lead
+    difficulty: high
+  - name: CI agent
+    role: ci_agent
+    difficulty: medium
 
 limits:
   coders: 2                      # at once
   coder_minutes: 60
   answer_minutes: 15             # answers and reviews
+  plan_minutes: 30               # plans, and starting an epic
+  ci_minutes: 180                # what the CI agent does for an epic
 
 gates:
   check:
     command: just check
     slots: 1                     # on this machine, over all swarms
     silence_minutes: 10
+  verify:
+    command: null                # the whole suite. Has to be set
+    slots: 1
+    silence_minutes: 30
+    where: machine               # the project's own CI comes with step 6
 
 tools:
   base: debian:trixie-slim       # a Debian or Ubuntu image with the project's tools
@@ -55,6 +77,7 @@ name_servers: []                 # for containers; empty: the machine's own when
 """  # noqa: E501
 
 ROLES = (PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT, ENGINEERING_MANAGER)
+NEEDED = (PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT)  # without one of these, no epic gets to its end
 YEAR = 365 * 24 * 60  # in minutes, the longest time that can be set
 
 _FOLDER = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
@@ -85,20 +108,24 @@ class Employee:
     name: str
     role: str
     model: Model
+    personality: str = ""  # any text
 
 
 @dataclass(frozen=True)
 class Gate:
-    command: str
+    command: str | None  # None: it still has to be set, which only `verify` allows
     slots: int
     silence: timedelta  # how long it may print nothing
+    where: Literal["container", "machine"] = "container"
 
 
 @dataclass(frozen=True)
 class Limits:
     coders: int
     coder: timedelta
-    answer: timedelta
+    answer: timedelta  # also for reviews
+    plan: timedelta  # also for starting an epic
+    ci: timedelta
 
 
 @dataclass(frozen=True)
@@ -114,11 +141,18 @@ class Settings:
     main_branch: str
     branch_prefix: str
     protected: tuple[str, ...]
+    approval: Literal["none", "owner"]  # of the epics that are created from now on
+    transitions: Model  # decides yes-or-no questions
     employees: tuple[Employee, ...]
     limits: Limits
     gates: Mapping[str, Gate]
     tools: Tools
     name_servers: tuple[str, ...]
+
+    def missing_roles(self) -> list[str]:
+        """Those that an epic needs and nobody has."""
+        there = {employee.role for employee in self.employees}
+        return [role for role in NEEDED if role not in there]
 
 
 def read(text: str, providers: Mapping[str, Provider]) -> Settings:
@@ -162,11 +196,15 @@ class _Reader:
             main_branch=self.branch("main_branch", there["main_branch"], "", "be the name of a branch"),
             branch_prefix=self.branch("branch_prefix", there["branch_prefix"], "epic-1", "begin the name of a branch"),
             protected=self.texts("protected", there["protected"]),
+            approval=self.approval(there["approval"]),
+            transitions=self.transitions(there, isinstance(given, dict) and "transitions" in given),
             employees=self.employees(there),
             limits=Limits(
                 coders=self.number("limits.coders", limits["coders"]),
                 coder=self.minutes("limits.coder_minutes", limits["coder_minutes"]),
                 answer=self.minutes("limits.answer_minutes", limits["answer_minutes"]),
+                plan=self.minutes("limits.plan_minutes", limits["plan_minutes"]),
+                ci=self.minutes("limits.ci_minutes", limits["ci_minutes"]),
             ),
             gates=self.gates(there["gates"]),
             tools=Tools(
@@ -198,6 +236,31 @@ class _Reader:
             )
         return os.path.expanduser(value)
 
+    def approval(self, value: object) -> Literal["none", "owner"]:
+        if value == "owner":
+            return "owner"
+        if value != "none":
+            self.choice("approval", value, "merge_request", ("none", "owner"))
+        return "none"
+
+    def choice(self, place: str, value: object, later: str, now: tuple[str, ...]) -> None:
+        """Says what's wrong with a value that is none of `now`."""
+        text = self.text(place, value)
+        if text == later:
+            self.wrong(place, f"{text!r} comes with step 6, {_only(now)} for now")
+        elif text and text not in now:
+            self.wrong(place, f"there is no {text!r}, {_only(now)}")
+
+    def transitions(self, there: Mapping[str, Any], given: bool) -> Model:
+        """The default file names one of its own default provider. Another provider has its cheapest instead."""
+        default = there["default_provider"]
+        provider = self.providers.get(default) if isinstance(default, str) else None
+        if provider is None:  # which is said where the employees' models are looked up
+            return Model("", "", None)
+        if not given and default != _DEFAULTS["default_provider"]:
+            return provider.cheapest
+        return self.model("transitions", there["transitions"], provider) or provider.cheapest
+
     def employees(self, there: Mapping[str, Any]) -> tuple[Employee, ...]:
         difficulties = self.difficulties(there["providers"])
         default = self.text("default_provider", there["default_provider"])
@@ -207,7 +270,7 @@ class _Reader:
         found: list[Employee] = []
         for at, one in enumerate(self.items("employees", there["employees"])):
             place = f"employees[{at}]"
-            keys: dict[str, Any] = dict.fromkeys(["name", "role", "difficulty", "provider", "model"])
+            keys: dict[str, Any] = dict.fromkeys(["name", "role", "difficulty", "provider", "model", "personality"])
             given = self.group(place, one, keys)
             name = self.text(f"{place}.name", given["name"])
             if name and not _PERSON.fullmatch(name):
@@ -219,8 +282,12 @@ class _Reader:
             if role and role not in ROLES:
                 self.wrong(f"{place}.role", f"there is no {role!r}, {_only(ROLES)}")
             model = self.employees_model(place, given, default, difficulties)
+            personality = given["personality"]
+            if personality is not None and not isinstance(personality, str):
+                self.wrong(f"{place}.personality", f"{personality!r} isn't text")
+                personality = None
             if model is not None:
-                found.append(Employee(name, role, model))
+                found.append(Employee(name, role, model, (personality or "").strip()))
         return tuple(found)
 
     def employees_model(
@@ -282,19 +349,23 @@ class _Reader:
         return None
 
     def gates(self, value: object) -> dict[str, Gate]:
-        """`check` is always there. Any other gate needs its command."""
-        usual = _DEFAULTS["gates"]["check"]
+        """`check` and `verify` are always there. Any other gate needs its command."""
         found: dict[str, Gate] = {}
-        for name, given in {"check": None, **self.named("gates", value)}.items():
+        for name, given in {"check": None, "verify": None, **self.named("gates", value)}.items():
             place = f"gates.{name}"
             if not _FOLDER.fullmatch(name):
                 self.wrong("gates", _no_folder(name))
                 continue
-            gate = self.group(place, given, usual if name == "check" else {**usual, "command": _MISSING})
+            usual = _DEFAULTS["gates"].get(name, {**_DEFAULTS["gates"]["check"], "command": _MISSING})
+            gate = self.group(place, given, usual)
+            if name == "verify":
+                self.choice(f"{place}.where", gate["where"], "project", ("machine",))
+            not_yet = name == "verify" and gate["command"] is None
             found[name] = Gate(
-                command=self.text(f"{place}.command", gate["command"]),
+                command=None if not_yet else self.text(f"{place}.command", gate["command"]),
                 slots=self.number(f"{place}.slots", gate["slots"]),
                 silence=self.minutes(f"{place}.silence_minutes", gate["silence_minutes"]),
+                where="machine" if name == "verify" else "container",
             )
         return found
 

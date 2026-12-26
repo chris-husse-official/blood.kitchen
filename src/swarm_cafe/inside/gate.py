@@ -1,24 +1,31 @@
-"""Waits for a slot of a gate and runs the gate in it: gate.py <allowed> <folder> -- <command>…
+"""Waits for a slot of a gate and runs the gate in it: gate.py <allowed> <folder> <name> -- <command>…
 
 A slot is a lock on one of the files 1.lock to <allowed>.lock in the folder. It's held until this process ends, which
 also ends the container. So it's free exactly when the gate is gone.
+
+While it waits, the swarm can ask it to step back for another one, with the file <name>.back in the folder. Only it
+knows whether it has got a slot meanwhile, and then it goes on.
 """
 
 import fcntl
 import json
+import os
 import subprocess
 import sys
 import time
 from typing import IO
 
 FAILED = 10  # the command failed. Any other code but 0 means that the container broke
+STEPPED_BACK = 11  # it was asked to, and the command never ran
 PAUSE = 1.0  # seconds between two tries
 
 
 def main(arguments: list[str]) -> int:
-    allowed, folder, _, *command = arguments
-    # It stays open until the end. The command doesn't inherit it
-    number, _lock = _take(int(allowed), folder)
+    allowed, folder, name, _, *command = arguments
+    slot = _take(int(allowed), folder, f"{folder}/{name}.back")
+    if slot is None:
+        return STEPPED_BACK
+    number, _lock = slot  # it stays open until the end. The command doesn't inherit it
     _say({"swarm": "slot", "number": number})
     code = subprocess.call(command)
     if code == 0:
@@ -27,7 +34,7 @@ def main(arguments: list[str]) -> int:
     return FAILED
 
 
-def _take(allowed: int, folder: str) -> tuple[int, IO[bytes]]:
+def _take(allowed: int, folder: str, back: str) -> tuple[int, IO[bytes]] | None:
     while True:
         for number in range(1, allowed + 1):
             lock = open(f"{folder}/{number}.lock", "rb")
@@ -37,6 +44,8 @@ def _take(allowed: int, folder: str) -> tuple[int, IO[bytes]]:
             except BlockingIOError:
                 lock.close()
         _say({"swarm": "waiting"})
+        if os.path.exists(back):
+            return None
         time.sleep(PAUSE)
 
 

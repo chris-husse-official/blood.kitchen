@@ -13,6 +13,8 @@
 - **Writing messages** with formatting, suggestions for `@`, and links to tickets.
 - **`swarmcafe configure`**, which changes the same settings as the settings page, in a conversation.
 - **The installation**, with the finished website in it.
+- **Removing `swarmcafe tickets`**, since the board and the ticket's page show all that it shows. `swarmcafe tell` is
+  gone since step 4. If it isn't, it goes here too.
 
 The layout is the prototype's (`web/ui` on `prototype/spike/prototype`), in its dark theme only. The code is new, and
 reviewed like all other code. Every page and component gets its stories, and you review their pictures.

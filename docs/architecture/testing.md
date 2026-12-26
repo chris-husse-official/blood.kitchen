@@ -8,17 +8,20 @@
 |---|---|---|
 | `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, the website's own checks and the pictures of its stories | all the time |
 | `check --full` | everything in `check`, crashes of the main epic, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
-| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
+| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
   through both answers.
-- `verify` needs Docker and the internet. `check` needs no Docker: there, a stand-in starts the agents and gates as
-  ordinary processes. It needs the internet only to download the website's packages and its browser once.
+- `verify` needs Docker and the internet. `check` needs no Docker: there, a stand-in starts the agents and check as
+  ordinary processes. The scripted project's whole suite runs on the machine, as it always does. `check` needs the
+  internet only to download the website's packages and its browser once.
 - Both need Node for the website, Nix for the browser that draws its pictures, and Git LFS for the pictures themselves.
 - What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
   they run.
+- The connectors' test suites are written once for each kind of connector, and every connector of that kind passes the
+  same one. The stand-in for merge requests does so in memory and with its file.
 
 ## 2. When `e2e-tests` run
 
@@ -34,9 +37,10 @@ They test:
 
 - every LLM transition, with the examples from its definition
 - the wake-up calls, with examples of who should wake up and who shouldn't
-- every role, with a real agent that has to use its commands and hand in a complete result
+- every role, with a real agent that has to use its commands and hand in a complete result. All others are scripted. The
+  QA lead gets a test that can't fail and has to find it, and the CI agent has to tell a minor error from a real problem
 - one task, built by a real coder up to the merge into its epic's branch. When the coder asks something, the test fails
-- one small epic, built by real agents from start to finish
+- one small epic with two stories, built by real agents from your wish to `main`. You only say yes to it
 
 When a model decides wrongly in real use, that case becomes a new example.
 
@@ -51,24 +55,32 @@ stays as it is, and at the end you get the command that fetches the result.
 
 ## 4. Crashes
 
-- The swarm is killed after every single step of an epic and started again. The epic has to end the same way, with nothing
-  lost and nothing sent twice.
+- The swarm is killed after every single step of an epic and started again. The epic has to end the same way, with
+  nothing lost and nothing sent twice.
 - It's really killed, after everything it saves. A crash while it recovers from the last one is tested too.
-- `check --full` does this for the main epic, which goes through every state but Blocked and Cancelled. `verify` does it for every
-  detour as well: findings, questions, failures, cancelling and clashes.
+- `check --full` does this for the main epic, which goes through every state but Blocked and Cancelled. `verify` does it
+  for every detour as well: findings, questions, failures, cancelling and clashes.
+- The running swarm is killed too, with its agents, its Git and its CI: after everything it saves and everything it does
+  outside its database. `verify` does so in every detour. `check` only does it at a few points, to stay fast.
+- After a stop, and after a kill and a restart, nothing that CI started is left on the machine. `verify` tests that with
+  a server that was started in the background.
 
 ## 5. Isolation
 
-- From inside a container, tests try to reach your files, your services, Git's own files and the commands of other roles.
-  Every attempt has to fail.
+- From inside a container, tests try to reach your files, your services, Git's own files and the commands of other
+  roles. Every attempt has to fail.
+- Only the CI agent works on the machine. Every other role tries its commands, its worktree and its package folders, and
+  gets to none of them.
 
 ## 6. Rules and assumptions
 
-- Every rule in `docs/design` has a test that names it, or is on [a list](../../checks/untested.toml) with the reason why it
-  has none and the step of the [build order](../implementation/build-order.md) that brings one. Otherwise `check` fails. It
-  also fails when a rule on the list has a test by now.
+- Every rule in `docs/design` has a test that names it, or is on [a list](../../checks/untested.toml) with the reason
+  why it has none and the step of the [build order](../implementation/build-order.md) that brings one. Otherwise `check`
+  fails. It also fails when a rule on the list has a test by now.
+- A rule that depends on what a role decides is named by its test in `e2e-tests`.
 - Every assumption marked "(code)" has a test that names it, or is on the same list.
-- For every constraint in the database, a test writes to the database directly and tries to break it. It has to be refused.
+- For every constraint in the database, a test writes to the database directly and tries to break it. It has to be
+  refused.
 - Every assumption is either a constraint or on the list with the reason why the database can't check it.
   It has a step there when a later one will test it.
 - Every check of the [workflow](workflow.md) in sections 6 and 7 has a test that breaks something and sees it fail.
@@ -83,7 +95,7 @@ stays as it is, and at the end you get the command that fetches the result.
 ## 8. Heavy parts and dvc.lock
 
 This is how swarm.cafe's own repository keeps its CI fast. The heavy parts are TLC, the deliberately broken workflows, the
-comparison, the replay and the crashes.
+comparison, the replay, the crashes and the detours in whole epics.
 
 - When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
 - **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is

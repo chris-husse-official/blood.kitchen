@@ -18,7 +18,7 @@ from swarm_cafe.core.core import Core
 from swarm_cafe.core.handin import NotAllowed
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow import MACHINES
-from swarm_cafe.workflow.types import CODER, DEV_LEAD, FINAL, OWNER, Level, State
+from swarm_cafe.workflow.types import CODER, DEV_LEAD, FINAL, OWNER, PRODUCT_MANAGER, SWARM, Level, State
 from tests.support.played import saved
 from tests.support.running import Running, without_priority
 from tests.support.scripts import DETOURS, MAIN, SEVERAL
@@ -134,6 +134,8 @@ def test_a_ticket_is_cancelled_in_every_state_but_release(running: Running, plac
         else:
             running.hand(i.ReplaceTask, ticket, text="Planned wrongly", tasks=plan)
     else:
+        if state == S.RELEASE:  # its merge has begun
+            running.hand(i.TakeWork, ticket, role=SWARM, employee="swarm")
         running.hand(i.Cancel, ticket)
         running.run()
     assert running.state(ticket) == ("release" if state == S.RELEASE else "cancelled")
@@ -143,7 +145,7 @@ def test_a_ticket_is_cancelled_in_every_state_but_release(running: Running, plac
 WORK: dict[tuple[Level, State], Callable[[Running, int], object]] = {
     (E, S.BACKLOG): lambda r, t: r.hand(i.Agree, t, text="Yes"),
     (E, S.READY): lambda r, t: (r.hand(i.RoomForEpic, t), r.hand(i.CheckedAgainstMain, t)),
-    (E, S.IN_PROGRESS): lambda r, t: r.hand(i.MainBroughtIn, t, ok=True, base=MAIN_SHA),
+    (E, S.IN_PROGRESS): lambda r, t: r.hand(i.MainBroughtIn, t, ok=True, base=MAIN_SHA, sha=SHA),
     (E, S.PRODUCT_REVIEW): lambda r, t: r.hand(i.Review, t, role="product_manager", sha=SHA),
     (E, S.CI): lambda r, t: r.hand(i.CiResult, t, ok=True, sha=SHA, base=MAIN_SHA),
     (T, S.READY): lambda r, t: r.hand(i.TakeWork, t, role=CODER, employee="Ada"),
@@ -353,8 +355,14 @@ def repeated(folder: Path, script: Script, core: type[Repeating] = Repeating) ->
 
 
 def runs(running: Running) -> None:
-    """What only comes in when real agents and gates run: one that is stopped by a limit, and one that checks."""
+    """What only comes in when real agents and gates run: one that is stopped by a limit, and one that checks.
+
+    And what moves nothing: a message and its answer, a note, what was seen in the project's folder, and a change of
+    protected files.
+    """
     world, task = a_ticket(T, S.IN_PROGRESS)
+    epic = world.epic("ready")
+    world.story(epic, "ready")
     running.save(world)
     model: dict[str, Any] = {"provider": "claude", "model": "opus", "effort": None}
     for number, reason in enumerate(("usage_limit", None)):
@@ -369,6 +377,14 @@ def runs(running: Running) -> None:
             then = i.Interrupted(id="", ticket=task, role=CODER, reason=reason)
             running.hand(i.RunEnded, task, run=run, how="interrupted", then=then)
             running.hand(i.ProviderReady, provider="claude")
+    running.hand(i.Note, task, role=CODER, employee="Ada", text="The table has no index")
+    running.hand(i.FolderSeen, files=("notes.txt",))
+    work = running.hand(i.TakeWork, epic, role=PRODUCT_MANAGER, employee="Pia")
+    running.hand(i.ProtectedChanged, epic, work=work, sha="e1", files=("docs/design/cart.md",))
+    message = running.hand(i.Tell, text="Is it done?")
+    run = running.hand(i.RunStarted, messages=(message,), employee="Pia", file="messages.ndjson", **model)
+    running.hand(i.Say, text="Not yet", run=run)
+    running.hand(i.RunEnded, run=run, how="handed_in")
 
 
 def repeated_runs(folder: Path) -> set[type]:
@@ -395,6 +411,8 @@ def test_every_kind_of_work_is_interrupted_and_repeated(in_memory: Path):
         "three tries of a task fail",
         "approved in the chat",
         "changes wanted on the merge request",
+        "a question is passed on",
+        "a conflict in protected files only",
     ]
     scripts = [
         MAIN,

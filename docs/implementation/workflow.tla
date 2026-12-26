@@ -40,9 +40,15 @@ S(i) == IF s[i] = "blocked" THEN sFrom[i] ELSE s[i]
 T(k) == IF t[k] = "blocked" THEN tFrom[k] ELSE t[k]
 \* a task has the epic's worktree while it's being worked on, and gives it up when it's blocked
 WorktreeFree == \A k \in Tasks : t[k] \notin Coding
-AllBuilt == findings = {} /\ (\A i \in Stories : s[i] \in {"product_review"} \cup Final) /\ \A k \in TasksOf(0) : t[k] \in Final
+NothingUnbuilt == (\A i \in Stories : s[i] \in {"product_review"} \cup Final) /\ \A k \in TasksOf(0) : t[k] \in Final
+AllBuilt == findings = {} /\ NothingUnbuilt
 \* something that wasn't cancelled covers what has to be built
 Covered(i) == \E k \in (IF i = 0 THEN Tasks ELSE TasksOf(i)) : t[k] = "done"
+
+Merging(K) == \E k \in K : t[k] = "release"
+HasAStory == \E i \in Stories : s[i] # "cancelled"
+\* once an epic was agreed to, it's cancelled with its last story: `cancel` comes before its other transitions then
+MustCancel == ~HasAStory /\ E # "backlog" /\ ~Merging(Tasks) /\ e \notin Final \cup {"release"}
 
 \* ---- the limits: no condition of the workflow, they only keep the model finite. `Limited` says what they refuse -----
 Free == {k \in FollowUps : t[k] = "none"}
@@ -61,12 +67,11 @@ Init ==
   /\ owner = Owner0 /\ deps = Deps /\ findings = {} /\ found = 0 /\ setbacks = 0
 
 \* ---- epic -----------------------------------------------------------------------------------------------------------
-EpicGoes(from, to) == e = from /\ e' = to /\ verdict' = "" /\ UNCHANGED <<eFrom, storyVars, taskVars, manual>>
+EpicGoes(from, to) == e = from /\ ~MustCancel /\ e' = to /\ verdict' = "" /\ UNCHANGED <<eFrom, storyVars, taskVars, manual>>
 Calm == UNCHANGED <<findings, found, setbacks>>
 Keep == UNCHANGED <<passed, approved>>
 Restart == passed' = {} /\ approved' = FALSE
 
-HasAStory == \E i \in Stories : s[i] # "cancelled"
 EpicAgreed == EpicGoes("backlog", "ready") /\ HasAStory /\ Keep /\ Calm
 EpicProposalApproved == EpicGoes("backlog", "ready") /\ HasAStory /\ Keep /\ Calm
 EpicStarted == EpicGoes("ready", "in_progress") /\ Keep /\ Calm
@@ -91,7 +96,7 @@ EpicMerged == EpicGoes("release", "done") /\ (manual => approved) /\ Keep /\ Cal
 EpicNeedsApproval ==
   /\ e = "release" /\ manual /\ ~approved /\ e' = "blocked" /\ eFrom' = "release"
   /\ UNCHANGED <<verdict, passed, approved, storyVars, taskVars, rest>>
-Leaves(to) == e = "blocked" /\ e' = to /\ eFrom' = "" /\ UNCHANGED <<verdict, storyVars, taskVars, manual>>
+Leaves(to) == e = "blocked" /\ ~MustCancel /\ e' = to /\ eFrom' = "" /\ UNCHANGED <<verdict, storyVars, taskVars, manual>>
 EpicApproved ==         \* back through CI, which passes at once when nothing has changed
   Leaves("ci") /\ eFrom = "release" /\ approved' = TRUE /\ passed' = passed \ {"ci"} /\ Calm
 EpicChangesWanted == Leaves("in_progress") /\ eFrom = "release" /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
@@ -101,7 +106,7 @@ EpicMrFindingsWhileWaiting == Leaves("in_progress") /\ eFrom = "release" /\ Rest
 EpicFindingsAccepted == \* any that was found, but a story that lost its tasks still has to be built
   /\ Leaves("in_progress") /\ eFrom = "in_progress" /\ findings # {} /\ findings' = {} /\ \A i \in findings : Covered(i)
   /\ Keep /\ UNCHANGED <<found, setbacks>>
-EpicWorking == e \notin Final \cup {"blocked", "release"}
+EpicWorking == e \notin Final \cup {"blocked", "release"} /\ ~MustCancel
 EpicStops == EpicWorking /\ e' = "blocked" /\ eFrom' = e /\ UNCHANGED <<passed, approved, s, sFrom, taskVars, manual, found>>
 EpicAsk == EpicStops /\ verdict = "" /\ Setback /\ UNCHANGED <<verdict, sVerdict, findings>>
 EpicClash ==            \* the answer starts a new visit: a review of this one no longer counts, and neither do its findings
@@ -109,10 +114,15 @@ EpicClash ==            \* the answer starts a new visit: a review of this one n
   /\ IF e = "product_review" THEN sVerdict' = [i \in Stories |-> ""] /\ findings' = {} ELSE UNCHANGED <<sVerdict, findings>>
 EpicAnswered == Leaves(eFrom) /\ eFrom # "release" /\ Keep /\ Calm
 
-\* a conflict when the latest `main` comes in
+\* a conflict when the latest `main` comes in, or check that fails with it
 WorkMainConflict ==
   /\ e = "in_progress" /\ AllBuilt /\ Finding({0})
   /\ UNCHANGED <<epicVars, storyVars, taskVars, manual, setbacks>>
+\* only protected files didn't fit: the product manager solved them, and `main` has come in with that.
+\* When check fails with it, that finding takes the place of the conflict, so nothing changes here
+WorkConflictSolved ==
+  /\ e = "in_progress" /\ NothingUnbuilt /\ findings = {0} /\ findings' = {}
+  /\ UNCHANGED <<epicVars, storyVars, taskVars, manual, found, setbacks>>
 \* the product manager's review: it judges the stories too, so it's a step of its own. B: where the findings are, 0 for the epic
 Judge(bad) == sVerdict' = [i \in Stories |-> IF S(i) = "product_review" THEN (IF i \in bad THEN "bad" ELSE "ok") ELSE ""]
 Reviewing == e = "product_review" /\ verdict = ""
@@ -185,7 +195,6 @@ TaskAnswered(k) ==
   /\ UNCHANGED <<epicVars, storyVars, tPassed, owner, deps, rest>>
 
 \* ---- cancelling: at once, with everything unfinished below; a running merge is finished first ----------------------
-Merging(K) == \E k \in K : t[k] = "release"
 RECURSIVE Along(_)      \* K with every open task that builds on it, all the way and in every story
 Along(K) == LET more == K \cup {k \in Tasks : t[k] \in Open /\ DependsOn(k) \cap K # {}} IN IF more = K THEN K ELSE Along(more)
 Stopped(K) == [k \in Tasks |-> IF k \in K /\ t[k] \in Open THEN "cancelled" ELSE t[k]]
@@ -199,6 +208,7 @@ EpicCancel ==
   /\ t' = Stopped(Tasks) /\ Stop(Tasks) /\ Unlink({k \in Tasks : t[k] # "done"})
   /\ s' = [i \in Stories |-> IF s[i] \in Final THEN s[i] ELSE "cancelled"] /\ sFrom' = [i \in Stories |-> ""]
   /\ UNCHANGED <<verdict, passed, approved, sVerdict, owner, rest>>
+EpicEnds == MustCancel /\ EpicCancel    \* with its last story
 WithStory(i) == Along({k \in TasksOf(i) : t[k] \in Open})
 MayCancelStory(i) == s[i] \notin Final /\ ~Merging(WithStory(i))
 RoomToCancelStory(i) == Room(findings \ {i}, Losing(WithStory(i), i) \ findings, 0)
@@ -228,7 +238,7 @@ EpicSteps ==
   \/ EpicCodeApproved \/ EpicCodeFindings \/ EpicQaApproved \/ EpicQaFindings \/ EpicCiPassed \/ EpicCiFailed
   \/ EpicMrFindings \/ EpicMainMoved \/ EpicMerged \/ EpicNeedsApproval \/ EpicApproved \/ EpicMrApproved
   \/ EpicChangesWanted \/ EpicMrFindingsWhileWaiting \/ EpicFindingsAccepted \/ EpicAsk \/ EpicClash
-  \/ EpicAnswered \/ WorkMainConflict \/ WorkProductOk \/ (\E B \in SUBSET (Stories \cup {0}) : WorkProductFinds(B))
+  \/ EpicAnswered \/ WorkMainConflict \/ WorkConflictSolved \/ WorkProductOk \/ (\E B \in SUBSET (Stories \cup {0}) : WorkProductFinds(B))
   \/ WorkPlanFollowUp(0)
 StorySteps(i) ==
   \/ StoryAgreed(i) \/ StoryStarted(i) \/ StoryBuilt(i) \/ StoryProductApproved(i) \/ StoryProductFindings(i)
@@ -238,11 +248,11 @@ TaskSteps(k) ==
   \/ TaskQaFindings(k) \/ TaskQaFindingsToLead(k) \/ TaskCiPassed(k) \/ TaskCiFailed(k) \/ TaskMerged(k) \/ TaskMergeFailed(k)
   \/ TaskAsk(k) \/ TaskClash(k) \/ TaskAnswered(k) \/ (\E r \in FollowUps \cup {0} : TaskCancel(k, r))
 Progress == EpicSteps \/ (\E i \in Stories : StorySteps(i)) \/ (\E k \in Tasks : TaskSteps(k))
-\* the steps that bring an epic closer to its end: no question, no cancelling, no new finding, no setback
+\* the steps that bring an epic closer to its end: no question, no new finding, no setback, and nobody who cancels it
 ForwardStep ==
   \/ EpicAgreed \/ EpicStarted \/ EpicBuilt \/ EpicProductApproved \/ EpicProductFindings \/ EpicCodeApproved
   \/ EpicQaApproved \/ EpicCiPassed \/ EpicMerged \/ EpicNeedsApproval \/ EpicApproved \/ EpicAnswered
-  \/ WorkProductOk \/ WorkPlanFollowUp(0)
+  \/ WorkProductOk \/ WorkPlanFollowUp(0) \/ EpicEnds
   \/ \E i \in Stories :
        \/ StoryAgreed(i) \/ StoryStarted(i) \/ StoryBuilt(i) \/ StoryProductApproved(i) \/ StoryProductFindings(i)
        \/ StoryAnswered(i) \/ WorkPlan(i) \/ WorkPlanFollowUp(i)
@@ -253,7 +263,7 @@ ForwardStep ==
 NeedsAStory == e = "backlog" /\ ~HasAStory
 Next == Progress \/ EpicCancel \/ (e \in Final /\ UNCHANGED vars)
 Safe == Init /\ [][Next]_vars
-Live == Safe /\ WF_vars(Progress)
+Live == Safe /\ WF_vars(Progress \/ EpicEnds)
 
 \* the steps whose condition holds while only a limit refuses them, as <<action, arguments>>. EpicCiPassed isn't among them:
 \* a limit can only refuse that the approval is lost with it. A replacement that finds no free follow-up is listed for each of them

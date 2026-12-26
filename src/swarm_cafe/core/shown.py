@@ -1,8 +1,10 @@
 """What is saved about tickets, for those who work on them."""
 
+import json
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from swarm_cafe.workflow.types import CODER, Level, State
 
@@ -19,26 +21,107 @@ class Task:
 
 
 @dataclass(frozen=True)
+class OpenEpic:
+    id: int
+    place: int  # in the order. Epics never share one
+    needs_room: bool  # it's Ready, and nobody has said yet that there is room
+    starting: bool  # it has room and hasn't started, or it has and a story still waits for its first plan
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where a ticket is."""
+
+    epic: int
+    level: Level
+    state: State
+
+
+@dataclass(frozen=True)
+class InTheWay:
+    """What is in the way in the project's folder. False when nothing is."""
+
+    files: tuple[str, ...] = ()  # with uncommitted changes
+    error: str | None = None  # what else it is, or why nobody can look
+
+    def __bool__(self) -> bool:
+        return bool(self.files or self.error)
+
+    def __str__(self) -> str:
+        changes = f"uncommitted changes in the project's folder: {', '.join(self.files)}" if self.files else ""
+        return "; ".join(part for part in (changes, self.error and f"in the project's folder: {self.error}") if part)
+
+
+@dataclass(frozen=True)
+class Release:
+    """An epic that may be merged now."""
+
+    visit: int
+    title: str
+    sha: str  # the commit that passed
+    base: str  # the version of main it passed on
+
+
+@dataclass(frozen=True)
+class Sending:
+    """Something for another service that was begun, and nobody knows yet whether it has arrived."""
+
+    id: str
+    ticket: int
+    payload: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Conflict:
+    """Main and the epic both changed protected files, and nobody has solved that yet."""
+
+    finding: int
+    base: str  # the version of main
+    files: tuple[str, ...]
+    protected: tuple[str, ...]  # those of them that only the product manager may change
+
+
+@dataclass(frozen=True)
+class MainToBring:
+    """The version of main that a follow-up has to bring into its epic, since plain code couldn't."""
+
+    base: str
+    solution: str | None  # the commit in which the product manager solved the protected files
+    solved: tuple[str, ...]  # those files
+
+
+@dataclass(frozen=True)
 class Found:
     what: str
     place: str
     fix: str
+    id: int = field(default=0, compare=False)
+    from_ci: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
 class Reviewed:
     role: str
+    sha: str  # the commit that was reviewed
     text: str | None
     findings: tuple[Found, ...]
     new: bool  # nothing was handed in since
 
 
 @dataclass(frozen=True)
+class PassedOn:
+    by: str  # the swarm itself, when whoever was asked failed too often
+    to: str
+    why: str
+
+
+@dataclass(frozen=True)
 class Asked:
     by: str
-    role: str  # who was asked
+    role: str  # who has to answer it: the one it was passed on to last
     text: str
     replies: tuple[tuple[str, str], ...]  # who answered, and what
+    passed_on: tuple[PassedOn, ...]  # in this order
 
 
 @dataclass(frozen=True)
@@ -55,8 +138,14 @@ class Shown:
     below: tuple[tuple[int, str, State], ...]  # the tickets right below it, with their titles
     story: tuple[int, str, str] | None  # of a task that belongs to one: its number, title and text
     fixes: tuple[Found, ...]  # what a follow-up is for
+    findings: tuple[Found, ...] = field(default=(), kw_only=True)  # on an epic or a story: those that no task fixes yet
+    commit: str | None = field(default=None, kw_only=True)  # of a task: what passed check last. Else what the epic is
+    protected_failed: str | None = field(default=None, kw_only=True)  # what check says since protected files changed
+    small_fixes: tuple[str, ...] = field(default=(), kw_only=True)  # on an epic: what CI fixed itself
     reviews: tuple[Reviewed, ...]
     questions: tuple[Asked, ...]
+    notes: tuple[tuple[str, str], ...]  # who found something out about it, and what
+    reviewed: Mapping[str, str]  # by role: the commit of its last review
     failed: tuple[str, ...]  # since the last hand-in: what check, CI or the merge said when it failed
     last_run: str | None  # the file of the last coder's run
 
@@ -74,6 +163,144 @@ def task(con: sqlite3.Connection, ticket: int) -> Task | None:
     if row is None:
         return None
     return Task(ticket, row["epic"], State(row["state"]), row["title"], row["visit"], row["tries"], row["sha"])
+
+
+def open_epics(con: sqlite3.Connection) -> list[OpenEpic]:
+    """In their order. One that is Blocked, or a story that is, isn't being started: that can take days."""
+    rows = con.execute(
+        """SELECT e.id, e.priority, e.state = 'ready' AS ready,
+            EXISTS (SELECT 1 FROM result
+              WHERE ticket = e.id AND visit = e.visit AND kind = 'room' AND late = 0) AS room,
+            e.state = 'in_progress' AND EXISTS (SELECT 1 FROM ticket s
+              WHERE s.epic = e.id AND s.level = 'story' AND s.state = 'in_progress'
+                AND NOT EXISTS (SELECT 1 FROM ticket WHERE parent = s.id)) AS unplanned
+          FROM ticket e WHERE e.level = 'epic' AND e.state NOT IN ('done', 'cancelled') ORDER BY e.priority, e.id"""
+    )
+    return [
+        OpenEpic(
+            id=row["id"],
+            place=row["priority"],
+            needs_room=bool(row["ready"] and not row["room"]),
+            starting=bool(row["ready"] and row["room"] or row["unplanned"]),
+        )
+        for row in rows
+    ]
+
+
+def epic_commit(con: sqlite3.Connection, epic: int) -> str | None:
+    """The commit that an epic is now: what came onto its branch last. None: nothing we know of."""
+    row = con.execute(
+        """SELECT sha FROM (
+            SELECT id, sha FROM result WHERE ticket = :epic AND kind = 'main_in' AND ok = 1 AND late = 0
+            UNION ALL SELECT id, sha FROM protected_change WHERE ticket = :epic
+            UNION ALL SELECT r.id, r.merged FROM result r JOIN ticket t ON t.id = r.ticket
+              WHERE t.epic = :epic AND t.level = 'task' AND r.kind = 'merge' AND r.ok = 1 AND r.late = 0
+                AND r.merged IS NOT NULL
+            -- CI can have moved the branch, to a new main or with a fix. A fix is there also when it came too late
+            UNION ALL SELECT id, sha FROM result
+              WHERE ticket = :epic AND kind = 'ci' AND (late = 0 OR json_array_length(small_fixes) > 0))
+          ORDER BY id DESC LIMIT 1""",
+        {"epic": epic},
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def built(con: sqlite3.Connection, task: int) -> str | None:
+    """Its last commit that passed check, which is what is reviewed."""
+    query = (
+        "SELECT sha FROM result WHERE ticket = ? AND kind = 'check' AND ok = 1 AND late = 0 ORDER BY id DESC LIMIT 1"
+    )
+    row = con.execute(query, (task,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _protected_failed(con: sqlite3.Connection, epic: int) -> str | None:
+    """Check fails since protected files changed, until a task is merged that could have put it right."""
+    row = con.execute(
+        """SELECT check_failed FROM protected_change p WHERE ticket = :epic
+            AND id = (SELECT max(id) FROM protected_change WHERE ticket = :epic)
+            AND NOT EXISTS (SELECT 1 FROM result r JOIN ticket t ON t.id = r.ticket
+              WHERE t.epic = :epic AND t.level = 'task' AND r.id > p.id
+                AND r.kind = 'merge' AND r.ok = 1 AND r.late = 0)
+        """,
+        {"epic": epic},
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def place(con: sqlite3.Connection, ticket: int) -> Place | None:
+    row = con.execute("SELECT epic, level, state FROM ticket WHERE id = ?", (ticket,)).fetchone()
+    return None if row is None else Place(row["epic"], Level(row["level"]), State(row["state"]))
+
+
+def conflict(con: sqlite3.Connection, epic: int) -> Conflict | None:
+    row = con.execute(
+        """SELECT f.id, r.base, f.conflicts, f.protected FROM open_finding f JOIN result r ON r.id = f.event
+          WHERE f.ticket = ? AND f.protected <> '[]' AND f.solution IS NULL ORDER BY f.id LIMIT 1""",
+        (epic,),
+    ).fetchone()
+    if row is None:
+        return None
+    return Conflict(row["id"], row["base"], tuple(json.loads(row["conflicts"])), tuple(json.loads(row["protected"])))
+
+
+def main_to_bring(con: sqlite3.Connection, task: int) -> MainToBring | None:
+    """None: this task doesn't fix a conflict with main. Of several, the one with the latest main counts."""
+    row = con.execute(
+        """SELECT r.base, f.solution, f.protected FROM finding f JOIN result r ON r.id = f.event
+          WHERE f.id IN (SELECT finding FROM current_fixes WHERE task = ?)
+            AND f.conflicts <> '[]' AND r.base IS NOT NULL ORDER BY f.id DESC LIMIT 1""",
+        (task,),
+    ).fetchone()
+    if row is None:
+        return None
+    solved = () if row["solution"] is None else tuple(json.loads(row["protected"]))
+    return MainToBring(row["base"], row["solution"], solved)
+
+
+def main(con: sqlite3.Connection) -> str | None:
+    """The latest version of main that we know of."""
+    row = con.execute("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1").fetchone()
+    return None if row is None else row[0]
+
+
+def in_the_way(con: sqlite3.Connection) -> InTheWay:
+    """As it was seen last."""
+    row = con.execute("SELECT files, error FROM project_folder ORDER BY id DESC LIMIT 1").fetchone()
+    return InTheWay() if row is None else InTheWay(tuple(json.loads(row["files"])), row["error"])
+
+
+def release(con: sqlite3.Connection, epic: int) -> Release | None:
+    row = con.execute(
+        """SELECT t.visit, m.sha, m.base FROM ticket t JOIN mergeable m ON m.ticket = t.id
+          WHERE t.id = ? AND t.level = 'epic' AND t.state = 'release'""",
+        (epic,),
+    ).fetchone()
+    return None if row is None else Release(row["visit"], _text(con, epic)[0], row["sha"], row["base"])
+
+
+def listed_fixes(con: sqlite3.Connection, epic: int) -> list[str]:
+    """What CI said that it fixed itself in this epic, each time that its result was handed in."""
+    rows = con.execute("SELECT small_fixes FROM result WHERE ticket = ? AND kind = 'ci' ORDER BY id", (epic,))
+    return [fix for row in rows for fix in json.loads(row[0] or "[]")]
+
+
+def failed_suite(con: sqlite3.Connection, epic: int, tree: str) -> str | None:
+    """The file of the last run of the whole suite on exactly this content, if it failed. Before this visit of CI, or
+    before main moved, it says nothing."""
+    row = con.execute(
+        """SELECT g.ok, g.file FROM gate_run g JOIN ticket t ON t.id = g.ticket
+          WHERE g.ticket = ? AND g.gate = 'verify' AND g.tree = ? AND g.id > t.visit
+            AND g.id > (SELECT coalesce(max(id), 0) FROM main_version) ORDER BY g.id DESC LIMIT 1""",
+        (epic, tree),
+    ).fetchone()
+    return None if row is None or row["ok"] else row["file"]
+
+
+def sending(con: sqlite3.Connection, kind: str) -> list[Sending]:
+    query = "SELECT id, payload FROM outbox WHERE kind = ? AND sent_at IS NULL AND given_up IS NULL ORDER BY event, id"
+    found = [(row["id"], json.loads(row["payload"])) for row in con.execute(query, (kind,))]
+    return [Sending(id, payload["ticket"], payload) for id, payload in found]
 
 
 def is_final(con: sqlite3.Connection, ticket: int) -> bool:
@@ -97,11 +324,7 @@ def shown(con: sqlite3.Connection, ticket: int) -> Shown | None:
         "SELECT coalesce(max(id), 0) FROM result WHERE ticket = ? AND kind = 'commit' AND late = 0", (ticket,)
     ).fetchone()[0]
     below = con.execute("SELECT id, state FROM ticket WHERE parent = ? ORDER BY id", (ticket,)).fetchall()
-    fixes = con.execute(
-        "SELECT f.what, f.place, f.fix FROM current_fixes x JOIN finding f ON f.id = x.finding WHERE x.task = ? "
-        "ORDER BY f.id",
-        (ticket,),
-    )
+    fixes = _found(con, "id IN (SELECT finding FROM current_fixes WHERE task = ?)", ticket)
     failed = con.execute(
         """SELECT kind, coalesce(output, text, '') FROM result
           WHERE ticket = ? AND id > ? AND late = 0 AND ok = 0 AND kind IN ('check', 'ci', 'merge') ORDER BY id""",
@@ -112,6 +335,8 @@ def shown(con: sqlite3.Connection, ticket: int) -> Shown | None:
     last_run = con.execute(
         "SELECT file FROM run WHERE ticket = ? AND role = ? ORDER BY id DESC LIMIT 1", (ticket, CODER)
     ).fetchone()
+    reviews = _reviews(con, ticket, handed_in)
+    notes = con.execute("SELECT role, text FROM note WHERE ticket = ? ORDER BY id", (ticket,))
     return Shown(
         id=ticket,
         epic=me["epic"],
@@ -122,9 +347,15 @@ def shown(con: sqlite3.Connection, ticket: int) -> Shown | None:
         rules=rules,
         below=tuple((row["id"], _text(con, row["id"])[0], State(row["state"])) for row in below),
         story=story,
-        fixes=tuple(Found(*row) for row in fixes),
-        reviews=_reviews(con, ticket, handed_in),
+        fixes=fixes,
+        findings=_found(con, "id IN (SELECT id FROM open_finding WHERE ticket = ?)", ticket),
+        commit=built(con, ticket) if me["level"] == Level.TASK else epic_commit(con, me["epic"]),
+        protected_failed=_protected_failed(con, me["epic"]),
+        small_fixes=tuple(listed_fixes(con, ticket)) if me["level"] == Level.EPIC else (),
+        reviews=reviews,
         questions=_questions(con, ticket),
+        notes=tuple((row[0], row[1]) for row in notes),
+        reviewed={review.role: review.sha for review in reviews},
         failed=tuple(latest.values()),
         last_run=None if last_run is None else last_run[0],
     )
@@ -138,32 +369,49 @@ ORDER BY r.number
 """
 
 
+def title(con: sqlite3.Connection, ticket: int) -> str:
+    return _text(con, ticket)[0]
+
+
 def _text(con: sqlite3.Connection, ticket: int) -> tuple[str, str]:
     query = "SELECT title, text FROM version WHERE ticket = ? ORDER BY number DESC LIMIT 1"
     row = con.execute(query, (ticket,)).fetchone()
     return row["title"], row["text"]
 
 
+def _found(con: sqlite3.Connection, which: str, value: int) -> tuple[Found, ...]:
+    query = f"""SELECT what, place, fix, id, EXISTS (SELECT 1 FROM result WHERE id = f.event AND kind = 'ci') AS from_ci
+        FROM finding f WHERE {which} ORDER BY id"""
+    return tuple(Found(*row[:4], from_ci=bool(row["from_ci"])) for row in con.execute(query, (value,)))
+
+
 def _reviews(con: sqlite3.Connection, ticket: int, handed_in: int) -> tuple[Reviewed, ...]:
     rows = con.execute(
-        "SELECT id, role, text FROM result WHERE ticket = ? AND kind = 'review' AND late = 0 ORDER BY id",
+        "SELECT id, role, sha, text FROM result WHERE ticket = ? AND kind = 'review' AND late = 0 ORDER BY id",
         (ticket,),
     ).fetchall()
     found: list[Reviewed] = []
     for row in rows:
-        findings = con.execute("SELECT what, place, fix FROM finding WHERE event = ? ORDER BY id", (row["id"],))
-        said = tuple(Found(*one) for one in findings)
-        found.append(Reviewed(row["role"], row["text"], said, row["id"] > handed_in))
+        said = _found(con, "event = ?", row["id"])
+        found.append(Reviewed(row["role"], row["sha"], row["text"], said, row["id"] > handed_in))
     return tuple(found)
 
 
 def _questions(con: sqlite3.Connection, ticket: int) -> tuple[Asked, ...]:
     rows = con.execute(
-        "SELECT id, role, asked, text FROM result WHERE ticket = ? AND kind = 'question' AND late = 0 ORDER BY id",
+        "SELECT id, role, text, asked FROM result WHERE ticket = ? AND kind = 'question' AND late = 0 ORDER BY id",
         (ticket,),
     ).fetchall()
     found: list[Asked] = []
     for row in rows:
         replies = con.execute("SELECT role, text FROM result WHERE question = ? ORDER BY id", (row["id"],))
-        found.append(Asked(row["role"], row["asked"], row["text"], tuple((one[0], one[1]) for one in replies)))
+        said = tuple((one[0], one[1]) for one in replies)
+        steps = passed_on(con, row["id"])
+        asked = steps[-1].to if steps else row["asked"]
+        found.append(Asked(row["role"], asked, row["text"], said, steps))
     return tuple(found)
+
+
+def passed_on(con: sqlite3.Connection, question: int) -> tuple[PassedOn, ...]:
+    query = "SELECT by_role, to_role, text FROM passed_on WHERE question = ? ORDER BY id"
+    return tuple(PassedOn(*one) for one in con.execute(query, (question,)))

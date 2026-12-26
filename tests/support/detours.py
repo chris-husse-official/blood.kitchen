@@ -1,0 +1,580 @@
+"""Whole epics that don't go straight to main: what goes wrong inside of them, and what happens outside meanwhile.
+
+You say each wish and your yes as `swarmcafe tell` does, so everything from there on is the swarm's. What happens
+outside is decided anew after each turn, from what is saved and what is in the project's folder. So nothing gets lost
+and nothing happens twice when the swarm is killed at any moment, which `killed_everywhere` does.
+"""
+
+import json
+import os
+import pickle
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import traceback
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from checks import stamp
+from swarm_cafe import inbox
+from swarm_cafe.runner.swarm import CRASHED
+from swarm_cafe.workflow.types import OWNER
+from tests.repo.conftest import Project
+from tests.support.swarms import HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, finds, gives, says
+
+DONE, CANCELLED = "done", "cancelled"
+FIXED = "swarm hand-in --message 'Put it right'"  # there is no rule in a follow-up
+PAGE = "docs/design/T1.md"  # it's protected
+NOTES = "notes.txt"  # yours, and never committed
+AS_USUAL = "\nnext run\nas usual"
+BREAKS = f"echo no > broken\n{HAND_IN}"  # check doesn't see that, but the whole suite does
+FAILS = 'fail {"code": -32603, "message": "Something new"}'
+WRONG = finds("It's wrong", "all of it", "Make it right")
+YES = f"Yes, merge it\n\n{says({'changes-wanted': False})}"
+NOT_YET = f"Not yet, it has to be blue\n\n{says({'approved': False})}"
+
+
+@dataclass(frozen=True)
+class Detour:
+    epics: tuple[str, ...]  # your wishes, with what each role does (scripted_agent.py)
+    during: Callable[[SwarmUnderTest], None]  # after each turn
+    ends: Mapping[int, str]  # the last state of each epic. The first one is 1
+    moves: tuple[str, ...]  # transitions that some ticket has to take, else it wasn't this detour
+    failures: int = 0  # so many tries fail
+    files: Mapping[str, str | None] = field(default_factory=dict[str, str | None])  # in main. None: it isn't there
+    settings: Mapping[str, Any] = field(default_factory=dict[str, Any])
+
+
+def wish(title: str, **scripts: str) -> str:
+    """`coder` is what the coder of the story does, `epic_coder` that of its follow-ups, and so on."""
+    levels = ("epic", "story", "task")
+
+    def named(name: str) -> str:
+        level, _, role = name.partition("_")
+        return f"{level} {role}" if level in levels else name
+
+    return "\n\n".join([title, *(f"```script {named(name)}\n{lines}\n```" for name, lines in scripts.items())])
+
+
+# ---- what happens outside -------------------------------------------------------------------------------------------
+
+
+def epics(there: SwarmUnderTest) -> list[int]:
+    return [row[0] for row in there.all("SELECT id FROM ticket WHERE level = 'epic' ORDER BY id")]
+
+
+def tell_once(there: SwarmUnderTest, text: str, ticket: int | None = None) -> None:
+    query = "SELECT 1 FROM message WHERE sender = 'owner' AND text = ? AND ticket IS ?"
+    waiting = [(letter.text, letter.ticket) for letter in inbox.read(there.home.inbox)]
+    if (text, ticket) not in waiting and not there.all(query, text, ticket):
+        there.tell(text, ticket)
+
+
+def folder(there: SwarmUnderTest) -> Project:
+    assert there.settings.project is not None
+    return Project.at(Path(there.settings.project))
+
+
+def commit_once(there: SwarmUnderTest, files: dict[str, str], message: str) -> None:
+    """On main, while no epic is being merged there."""
+    project = folder(there)
+    if message not in project.git("log", "--format=%s", "main").split("\n"):
+        assert "release" not in there.states().values()
+        project.save(files, message)
+
+
+def nothing(there: SwarmUnderTest) -> None:
+    pass
+
+
+def main_gets(files: dict[str, str]) -> Callable[[SwarmUnderTest], None]:
+    """While the first epic is being built."""
+
+    def during(there: SwarmUnderTest) -> None:
+        if there.states().get(1) == "in_progress" and there.moves(1).count("built") == 0:
+            commit_once(there, files, "On main")
+
+    return during
+
+
+# A suite that waits until main has moved. Each process of it has its own file, so one that was killed doesn't count
+_HELD_UP = 'touch "$SCRIPTED/suite-$$"; while [ ! -e "$SCRIPTED/go-$$" ]; do sleep 0.02; done; sh verify.sh'
+
+
+def _main_moves_twice(there: SwarmUnderTest) -> None:
+    """The second time while the whole suite runs. After a kill it runs on that main, so then it moves once more."""
+    main_gets({"main.txt": "main's\n"})(there)
+    folder_of_suite = there.home.ci_caches / "scripted"  # it has folders of its own
+    for file in folder_of_suite.glob("suite-*"):
+        number = file.name.removeprefix("suite-")
+        if not Path("/proc", number).exists() or (go := folder_of_suite / f"go-{number}").exists():
+            continue
+        if "main-moved" not in there.moves(1):
+            commit_once(there, {f"more-{number}.txt": "main's\n"}, f"On main during {number}")
+        go.touch()
+
+
+def _approves(there: SwarmUnderTest) -> None:
+    if there.states().get(1) == "blocked":
+        tell_once(there, YES, 1)
+
+
+def _wants_changes_first(there: SwarmUnderTest) -> None:
+    if there.states().get(1) == "blocked":
+        tell_once(there, NOT_YET if there.moves(1).count("needs-approval") == 1 else YES, 1)
+
+
+def cancels(ticket: int) -> Callable[[SwarmUnderTest], None]:
+    """While a coder works on it."""
+
+    def during(there: SwarmUnderTest) -> None:
+        if "in_progress" in [there.states()[task] for task in there.tasks(1)]:
+            tell_once(there, wish("I don't need it", product_manager=f"swarm cancel {ticket} 'Nobody needs it'"))
+
+    return during
+
+
+def _answers_the_question(there: SwarmUnderTest) -> None:
+    for one in there.core.waiting():
+        if one.role == OWNER and there.state(one.ticket) == "blocked":
+            tell_once(there, "Like this", one.ticket)
+
+
+def _accepts_the_findings(there: SwarmUnderTest) -> None:
+    if there.states().get(1) == "blocked":
+        tell_once(there, f"Leave those, they don't matter\n\n{says({'answered': False})}", 1)
+
+
+def _edits(there: SwarmUnderTest, *, until: bool) -> None:
+    """Something of yours is in the folder from the reviews on, `until` that. Nobody else touches it."""
+    notes, yours = folder(there).path / NOTES, there.home.folder / "yours"  # what you did last, also before a kill
+    last = yours.read_text() if yours.exists() else None
+    if last == "wrote it":
+        assert notes.exists() and notes.read_text() == "mine\n", f"somebody changed {NOTES}"
+        if until:
+            notes.unlink()
+            yours.write_text("removed it")
+    elif last is None and there.states().get(1) in ("code_review", "qa_review"):
+        notes.write_text("mine\n")
+        yours.write_text("wrote it")
+
+
+def _waits_for_the_folder(there: SwarmUnderTest) -> None:
+    """You only remove it when the merge is held up. If it never is, the file is still there at the end."""
+    seen = NOTES in there.core.in_the_way().files
+    _edits(there, until=seen and there.states().get(1) == "release" and there.core.open_work() == [])
+
+
+def _cancels_in_release(there: SwarmUnderTest) -> None:
+    _edits(there, until=there.states().get(1) == CANCELLED)
+    if there.states().get(1) == "release":
+        tell_once(there, wish("I don't need it", product_manager="swarm cancel 1 'Nobody needs it'"))
+
+
+# ---- the detours ----------------------------------------------------------------------------------------------------
+
+ONE_DONE = {1: DONE}
+_problem = {"what": "It's broken", "tests": ["test_all"], "place": "broken", "fix": "Remove it", "check": "Look for it"}
+PROBLEMS = f'{gives("problems.json", {"problems": [_problem]})}\nswarm problems "$HOME/problems.json"'
+_blue = {"ticket": 2, "title": "All of it", "text": "What it does", "rules": {"1": "It works", "2": "It's blue"}}
+_AGREED = "swarm agreed 'Make it blue'\nswarm review --text Fine"
+# with its new text the epic needs another script: whoever goes on after a crash finds that one
+_new = {"ticket": 1, "title": "A cart", "text": wish("It is blue", product_manager=_AGREED), "stories": [_blue]}
+_CHANGES_THE_STORY = f'{gives("epic.json", _new)}\nswarm epic "$HOME/epic.json"\n{_AGREED}'
+
+DETOURS: Mapping[str, Detour] = {
+    # ---- main ----
+    "main moves": Detour(
+        (wish("A cart"),),
+        _main_moves_twice,
+        ONE_DONE,
+        ("main-moved",),
+        files={"main.txt": "main's\n"},
+        settings={"gates": {**ONLY_CHECK, "verify": {"command": _HELD_UP}}},
+    ),
+    "a conflict with main": Detour(
+        (wish("A cart", story_coder=f"echo mine > one\n{HAND_IN}", epic_coder=f"echo both > one\n{FIXED}"),),
+        main_gets({"one": "main's\n"}),
+        ONE_DONE,
+        ("built",),
+        files={"one": "both\n"},
+    ),
+    "a conflict in protected files": Detour(
+        (
+            wish(
+                "A cart",
+                epic_product_manager=f"echo mine > {PAGE}\nswarm protect --message Mine\nswarm start{AS_USUAL}",
+            ),
+        ),
+        main_gets({PAGE: "main's\n"}),
+        ONE_DONE,
+        ("built",),
+        files={PAGE: "mine\nmain's\n"},
+    ),
+    "check fails with main": Detour(
+        (wish("A cart", story_coder=f"echo > left\n{HAND_IN}", epic_coder=f"rm -f left\n{FIXED}"),),
+        main_gets({"right": "main's\n"}),
+        ONE_DONE,
+        ("built",),
+        files={"left": None, "right": "main's\n"},
+    ),
+    # ---- findings ----
+    "findings in every review": Detour(
+        (
+            wish(
+                "A cart",
+                story_qa_lead=WRONG + AS_USUAL,
+                task_dev_lead=WRONG + AS_USUAL,
+                epic_product_manager=f"as usual\nnext run\n{WRONG}{AS_USUAL}",
+                epic_dev_lead=f"as usual\nnext run\n{WRONG}{AS_USUAL}",  # first it plans what the one before found
+                epic_qa_lead=WRONG + AS_USUAL,
+            ),
+        ),
+        nothing,
+        ONE_DONE,
+        ("code-findings", "qa-findings", "product-findings"),
+    ),
+    "a finding that needs a new plan": Detour(
+        (wish("A cart", story_qa_lead=finds("No", "all of it", "Plan it", needs_plan=True) + AS_USUAL),),
+        nothing,
+        ONE_DONE,
+        ("qa-findings-to-lead", "answered"),
+    ),
+    "a story changes in the review": Detour(
+        (wish("A cart", epic_product_manager=f"as usual\nnext run\n{_CHANGES_THE_STORY}"),),
+        nothing,
+        ONE_DONE,
+        ("product-findings",),
+    ),
+    "three rounds of follow-ups that you accept": Detour(
+        (wish("A cart", epic_qa_lead="\nnext run\n".join([WRONG] * 4) + AS_USUAL),),
+        _accepts_the_findings,
+        ONE_DONE,
+        ("ask", "findings-accepted"),
+    ),
+    # ---- questions ----
+    "a question that is passed on": Detour(
+        (
+            wish(
+                "A cart",
+                story_coder=f"swarm ask qa_lead 'How is it tested?'{AS_USUAL}",
+                story_qa_lead=f"swarm pass dev_lead 'It is about the code'{AS_USUAL}",
+            ),
+        ),
+        nothing,
+        ONE_DONE,
+        ("ask", "answered"),
+    ),
+    "an answerer that fails three times": Detour(
+        (
+            wish(
+                "A cart",
+                story_coder=f"swarm ask dev_lead 'Which one?'{AS_USUAL}",
+                task_dev_lead="\nnext run\n".join([FAILS] * 3) + AS_USUAL,
+            ),
+        ),
+        _answers_the_question,
+        ONE_DONE,
+        ("ask", "answered"),
+        failures=3,
+    ),
+    "a stuck task": Detour(
+        (wish("A cart", story_coder="\nnext run\n".join([FAILS] * 3) + AS_USUAL),),
+        nothing,
+        ONE_DONE,
+        ("ask", "answered"),
+        failures=3,
+    ),
+    # ---- CI ----
+    "a minor fix in CI": Detour((wish("A cart", story_coder=BREAKS),), nothing, ONE_DONE, ("ci-passed",)),
+    "a real problem in CI": Detour(
+        (wish("A cart", story_coder=BREAKS, epic_ci_agent=PROBLEMS, epic_coder=f"rm broken\n{FIXED}"),),
+        nothing,
+        ONE_DONE,
+        ("ci-failed",),
+    ),
+    "a task whose CI fails once": Detour(
+        (wish("A cart", story_coder=f"{BREAKS} --require-ci\nnext run\nrm broken; echo fine > fine\n{HAND_IN}"),),
+        nothing,
+        ONE_DONE,
+        ("qa-approved-to-ci", "ci-failed"),
+    ),
+    # ---- approvals ----
+    "an approval": Detour(
+        (wish("A cart"),), _approves, ONE_DONE, ("needs-approval", "approved"), settings={"approval": "owner"}
+    ),
+    "changes wanted instead of an approval": Detour(
+        (wish("A cart"),),
+        _wants_changes_first,
+        ONE_DONE,
+        ("changes-wanted", "approved"),
+        settings={"approval": "owner"},
+    ),
+    # ---- cancelling, and the project's folder ----
+    "a cancelled epic": Detour((wish("A cart", story_coder=HOLD),), cancels(1), {1: CANCELLED}, ("cancel",)),
+    "all stories are cancelled": Detour((wish("A cart", story_coder=HOLD),), cancels(2), {1: CANCELLED}, ("cancel",)),
+    "a cancellation in Release": Detour(
+        (wish("A cart"),), _cancels_in_release, {1: CANCELLED}, ("ci-passed", "main-moved", "cancel")
+    ),
+    "uncommitted changes in the folder": Detour((wish("A cart"),), _waits_for_the_folder, ONE_DONE, ("merged",)),
+}
+
+
+# ---- playing them ---------------------------------------------------------------------------------------------------
+
+
+def play(
+    there: SwarmUnderTest, detour: Detour, outside: Callable[[Callable[[], None]], None] = lambda do: do()
+) -> None:
+    """Until every epic has ended, and nothing is left to do. `outside` calls everything that isn't the swarm's."""
+
+    def over() -> bool:
+        known = epics(there)
+        return len(known) == len(detour.epics) and all(there.state(one) in (DONE, CANCELLED) for one in known)
+
+    def happens() -> None:
+        you_talk(there, detour)
+        detour.during(there)
+
+    def turn() -> bool:
+        outside(happens)
+        if there.tick():
+            return False
+        if over():
+            return True
+        there.move_clock(1)  # it may wait for a try, or for its next look at the folder
+        return False
+
+    there.until(turn)
+
+
+def you_talk(there: SwarmUnderTest, detour: Detour) -> None:
+    """Your wishes, one after the other, and your yes to each epic."""
+    known = epics(there)
+    if len(known) < len(detour.epics):
+        tell_once(there, detour.epics[len(known)])
+    for epic in known:
+        if there.state(epic) == "backlog":
+            tell_once(there, "Yes, like that", epic)
+
+
+def is_as_it_should_be(there: SwarmUnderTest, detour: Detour) -> None:
+    """At the end, however often it was killed on its way: nothing is lost, and nothing was done or sent twice."""
+    states, project = there.states(), folder(there)
+    known = epics(there)
+    assert {number: states[epic] for number, epic in enumerate(known, 1)} == detour.ends
+    assert set(states.values()) <= {DONE, CANCELLED}
+    done = [epic for epic in known if states[epic] == DONE]
+    moves = {row[0] for row in there.all("SELECT name FROM move")}
+    assert set(detour.moves) <= moves, moves
+    # each epic is in main once, and nothing of the others is
+    merges = project.git("log", "--merges", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main")
+    assert sorted(map(int, merges.split())) == done
+    assert project.git("status", "--porcelain") == "" and project.git("symbolic-ref", "--short", "HEAD") == "main"
+    for name, text in {"broken": None, NOTES: None, **detour.files}.items():
+        file = project.path / name
+        assert (file.read_text() if file.exists() else None) == text, name
+    merged = [request.epic for request in there.service.opened() if request.merged is not None]
+    assert sorted(merged) == done
+    # everything that you said was taken up once, and every epic is said to be done
+    yours = there.all("SELECT text, ticket FROM message WHERE sender = 'owner'")
+    assert len(yours) == len(set(yours))
+    for epic in done:
+        assert len([one for one in there.says if re.match(rf"for you: epic {epic}, .* is merged into main", one)]) == 1
+    assert there.core.new_messages() == [] and list(there.home.inbox.iterdir()) == []
+    answers = "SELECT count(*) FROM message WHERE sender = 'product_manager' AND text LIKE 'It''s epic%'"
+    assert there.one(answers) == len(known)
+    assert there.one("SELECT count(*) FROM result WHERE kind = 'failure'") == detour.failures
+    # nothing is still going on, or left behind
+    assert there.core.open_runs() == [] and there.core.open_work() == [] and there.core.sending("merge") == []
+    assert there.git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm") == ""
+    assert there.worktrees.epics() == [] and not there.home.folder_update.exists()
+
+
+# ---- killed after everything ----------------------------------------------------------------------------------------
+
+
+class _Said(list[str]):
+    """What the swarm says, also in all lives before this one."""
+
+    def __init__(self, file: Path):
+        super().__init__(json.loads(line) for line in (file.read_text().splitlines() if file.exists() else ()))
+        self._file = file
+
+    def append(self, line: str) -> None:
+        super().append(line)
+        with self._file.open("a") as file:
+            file.write(json.dumps(line) + "\n")
+
+
+def killed_everywhere(there: SwarmUnderTest, name: str) -> int:
+    """Plays it, and gives it SIGKILL after everything that is saved and at every point that it reaches, but only once
+    for the same thing with all tickets in the same states. Each time it's started again, and goes on from there.
+
+    Gives back how often. Afterwards `there` is closed.
+    """
+    there.close()
+    file = there.home.folder / "killed"
+    file.write_bytes(pickle.dumps((there.root, there.containers, there.namespace, name)))
+    code = f"from tests.support.detours import lives; lives({str(file)!r})"
+    done = subprocess.run([sys.executable, "-c", code], cwd=stamp.ROOT, capture_output=True, text=True, timeout=900)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-5000:]
+    there.says[:] = _Said(there.home.folder / "said")
+    return int(done.stdout.splitlines()[-1])
+
+
+def lives(file: str) -> None:
+    """One after the other, each in a process of its own, forked from this one so that nothing is loaded again."""
+    root, containers, namespace, name = pickle.loads(Path(file).read_bytes())
+    kills = 0
+    while True:
+        sys.stdout.flush()
+        process = os.fork()
+        if process == 0:
+            code = 1
+            try:
+                there = SwarmUnderTest(root, containers, _Said(Path(file).with_name("said")), namespace=namespace)
+                _Life(there, Path(file).parent).live(DETOURS[name])
+                code = 0
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(code)
+        _, status = os.waitpid(process, 0)
+        if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL:
+            kills += 1
+            continue
+        if status != 0:
+            sys.exit(f"it ended with {status} after {kills} kills")
+        print(kills)
+        return
+
+
+# what tells one row from another, and is the same whenever it happens again: tickets keep their numbers in a detour,
+# but all that comes from a try has others in the next one, and so do times and commits
+_TELLING = (
+    *("ticket", "epic", "level", "state", "name", "from_state", "to_state", "role", "kind", "who", "ok", "how"),
+    *("settled", "sender", "used_as", "gate", "reason", "provider", "by_role", "to_role"),
+)
+_ID = re.compile(r"\b(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|[0-9]+)\b")
+
+
+def without_ids(text: str) -> str:
+    """With `#` for each UUID, commit or number in it, and for the first part of a UUID."""
+    return _ID.sub("#", text)
+
+
+class Changes:
+    """What each commit changed: the tables, what was done there, and what tells one row from another."""
+
+    def __init__(self, con: sqlite3.Connection):
+        self._con = con
+        con.execute("CREATE TEMP TABLE changed (id INTEGER PRIMARY KEY, what TEXT NOT NULL)")
+        for (table,) in con.execute("SELECT name FROM main.sqlite_schema WHERE type = 'table'").fetchall():
+            columns = [row["name"] for row in con.execute(f'PRAGMA main.table_info("{table}")')]
+            for done, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+                parts = [f"'{done.lower()} {table}'"]
+                if done == "UPDATE":
+                    news = [f"iif(NEW.{one} IS NULL, ' {one} gone', ' {one}')" for one in columns]
+                    parts += [f"iif(OLD.{one} IS NEW.{one}, '', {new})" for one, new in zip(columns, news, strict=True)]
+                parts += [f"coalesce(' {one}=' || {row}.{one}, '')" for one in _TELLING if one in columns]
+                if table == "result":
+                    parts.append(f"coalesce(' asked=' || {row}.asked, '')")
+                if table == "project_folder":
+                    parts.append(f"' ' || {row}.files")
+                if table == "event":
+                    parts.append(f"' ' || coalesce({row}.input, '')")
+                if table == "outbox":
+                    parts.append(f"coalesce(' ticket=' || json_extract({row}.payload, '$.ticket'), '')")
+                con.execute(
+                    f"CREATE TEMP TRIGGER changed_{table}_{done} AFTER {done} ON main.{table} "
+                    f"BEGIN INSERT INTO changed (what) VALUES ({' || '.join(parts)}); END"
+                )
+
+    def names(self) -> list[str]:
+        """The name of the commit that was just made, with the states of all tickets. None when it changed nothing."""
+        rows = [row[0] for row in self._con.execute("SELECT what FROM changed ORDER BY id")]
+        if not rows:
+            return []
+        self._con.execute("DELETE FROM changed")
+        what = dict.fromkeys(without_ids(one) if one.startswith("insert event") else one for one in rows)
+        return [f"saved {'; '.join(what)} | {states_of(self._con)}"]
+
+
+def states_of(con: sqlite3.Connection) -> str:
+    return " ".join(f"{row[0]}:{row[1]}" for row in con.execute("SELECT id, state FROM ticket ORDER BY id"))
+
+
+class _Life:
+    """It ends at the first thing that none before it has died of."""
+
+    def __init__(self, there: SwarmUnderTest, notes: Path):
+        self._there = there
+        self._died_of, self._ahead = notes / "died-of", notes / "ahead"
+        self._known = set(self._died_of.read_text().splitlines()) if self._died_of.exists() else set[str]()
+        self._alone = threading.RLock()  # it never dies while something happens outside
+        self._changes: Changes | None = None
+        self._states = ""
+
+    def live(self, detour: Detour) -> None:
+        there = self._there
+        if self._ahead.exists():
+            there.clock.ahead = pickle.loads(self._ahead.read_bytes())
+        there.at = self._comes_to
+        there.on_commit = self._committed
+        there.open()
+        _forget_what_crashed(there)
+        play(there, detour, self._outside)
+        there.close()
+
+    def _outside(self, do: Callable[[], None]) -> None:
+        with self._alone:
+            self._ahead.write_bytes(pickle.dumps(self._there.clock.ahead))
+            do()
+
+    def _committed(self) -> None:
+        con = self._there.store._con  # pyright: ignore[reportPrivateUsage]
+        self._states = states_of(con)
+        if self._changes is None:  # the first one of each life saves the moves that exist
+            self._changes = Changes(con)
+            self._dies_of(f"saved the moves that exist | {self._states}")
+        for name in self._changes.names():
+            self._dies_of(name)
+
+    def _comes_to(self, point: str) -> None:
+        self._dies_of(f"{point} | {self._states}")
+
+    def _dies_of(self, this: str) -> None:
+        """Unless one before it has."""
+        with self._alone:
+            if this not in self._known:
+                with self._died_of.open("a") as file:
+                    file.write(this + "\n")
+                os.kill(os.getpid(), signal.SIGKILL)
+
+
+# what ends a piece of work, in the IDs of what is handed in. Whoever crashes after that isn't asked again
+_FINAL = ("review", "commit", "ask", "answer", "pass", "plan", "replace", "start", "solved", "ci")
+
+
+def _forget_what_crashed(there: SwarmUnderTest) -> None:
+    """Whoever does it again does what the one that crashed was to do, and not what comes in the run after that."""
+    given = {row[0] for row in there.all("SELECT input FROM event WHERE input LIKE 'work-%'")}
+    counted: dict[str, int] = {}
+    for ticket, role, work, file in there.all("SELECT ticket, role, work, file FROM run WHERE work IS NOT NULL"):
+        ends = [json.loads(line) for line in Path(file).read_text().splitlines() if '"ended"' in line]
+        crashed = not ends or CRASHED.why in json.dumps(ends[-1])
+        finished = any(re.match(rf"work-{work}-(?:{'|'.join(_FINAL)})(?:-|$)", one) for one in given)
+        counted[f"{ticket}-{role}"] = counted.get(f"{ticket}-{role}", 0) + (finished or not crashed)
+    for name, number in counted.items():
+        for caches in (there.home.caches, there.home.ci_caches):
+            for file in (caches / "scripted").glob(f"{name}-*"):
+                if int(file.name.removeprefix(f"{name}-")) >= number:
+                    file.unlink()

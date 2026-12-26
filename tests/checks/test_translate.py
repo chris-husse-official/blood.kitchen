@@ -98,9 +98,8 @@ def test_every_action_has_a_cause(store: Store):
             for action in sorted(actions):
                 arguments = {"TaskCancel": (2, 0), "WorkProductFinds": (frozenset({0}),)}.get(action)
                 if arguments is None:
-                    arguments = (
-                        () if action.startswith("Epic") or action in ("WorkMainConflict", "WorkProductOk") else (1,)
-                    )
+                    alone = ("WorkMainConflict", "WorkConflictSolved", "WorkProductOk")
+                    arguments = () if action.startswith("Epic") or action in alone else (1,)
                 if action in clashes:
                     with pytest.raises(LookupError, match=action):
                         translate.causes(case, (action, arguments), con)
@@ -113,6 +112,8 @@ def test_what_the_model_does_not_tell_apart_is_a_database_each():
     assert [case.from_improvement for case in translate.cases(first, SMALL)] == [False, True]
     waiting = replace(BUILDING, e="blocked", eFrom="release", s=("done",), sFrom=("",), t=("done", "done", "none"))
     assert [case.approval for case in translate.cases(waiting, SMALL)] == ["owner", "merge_request"]
+    starting = replace(first, e="blocked", eFrom="ready", s=("ready",))
+    assert [case.blocked[1] for case in translate.cases(starting, SMALL)] == ["ask", "clash", "stuck"]
     asked = replace(BUILDING, t=("done", "blocked", "none"), tFrom=("", "in_progress", ""))
     assert [case.blocked[4] for case in translate.cases(asked, SMALL)] == ["ask", "clash", "qa-findings-to-lead"]
 
@@ -126,6 +127,8 @@ def test_saved_events_are_actions(small: Graph, tmp_path: Path):
     with comparing.store.nothing_stays() as con:
         for case in translate.save(working, SMALL, con):
             for action in wanted:
+                if case.conflict and action[0] == "WorkPlanFollowUp":
+                    continue  # the product manager comes first
                 (given,) = translate.causes(case, action, con)
                 assert comparing.attempt(con, case, action, given).actions == (action,)
             ((commit, check),) = translate.causes(case, wanted[0], con)

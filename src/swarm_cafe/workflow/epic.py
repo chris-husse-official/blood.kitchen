@@ -34,10 +34,12 @@ def unwritten(facts: Facts) -> str | None:
 
 
 def not_agreed(facts: Facts) -> str | None:
-    for ticket in [facts.epic, *facts.stories]:
-        if ticket.state != S.CANCELLED and not ticket.agreed:
-            return f"you haven't agreed to the current version of {ticket.level} {ticket.id}"
-    return None
+    missing = [
+        f"{ticket.level} {ticket.id}"
+        for ticket in [facts.epic, *facts.stories]
+        if ticket.state != S.CANCELLED and not ticket.agreed
+    ]
+    return f"you haven't agreed to the current version of {', '.join(missing)}" if missing else None
 
 
 # ---- before it starts -----------------------------------------------------------------------------------------------
@@ -65,7 +67,7 @@ def _proposal_approved(facts: Facts) -> Answer:
 def _started(facts: Facts) -> Answer:
     checked = facts.latest("main_checked")
     if facts.latest("room") is None:
-        return no("the engineering manager hasn't said that there is room")
+        return no("the swarm hasn't said that there is room")
     if checked is None or not checked.ok:
         return no("the product manager hasn't compared it with main, or found a problem")
     missing = not_agreed(facts)
@@ -146,6 +148,8 @@ def _change_asked_for(facts: Facts) -> Answer:
 
 def _main_moved(facts: Facts) -> Answer:
     passed, merge = facts.passed.get("ci"), facts.latest("merge")
+    if facts.ticket.id in facts.cancelling and facts.worker is None:
+        return yes("it's being cancelled, and no merge has begun")
     if passed is not None and not on_latest_main(facts, passed.base):
         return yes("main has moved")
     if merge is not None and not merge.ok:
@@ -206,6 +210,7 @@ def _change_asked_for_while_waiting(facts: Facts) -> Answer:
 def _findings_accepted(facts: Facts) -> Answer:
     question = facts.question
     after_follow_ups = question is not None and (question.role, question.asked) == (SWARM, OWNER)
+    after_follow_ups = after_follow_ups and not facts.passed_on
     if facts.ticket.blocked_by != "ask" or facts.ticket.came_from != S.IN_PROGRESS or not after_follow_ups:
         return no("it wasn't blocked after too many follow-ups")
     if not any(reply.role == OWNER for reply in facts.replies):

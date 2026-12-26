@@ -118,7 +118,11 @@ def _common(ticket: Ticket) -> Iterator[Facts]:
 def _epics(state: State) -> Iterator[Facts]:
     task = replace(TICKET, id=TASK, level=Level.TASK, state=S.DONE)
     for (blocked_by, came_from), approval, improvement, turn, story in itertools.product(
-        _places(state), ("none", "owner", "merge_request"), (False, True), (False, True), (S.PRODUCT_REVIEW, S.DONE)
+        _places(state),
+        ("none", "owner", "merge_request"),
+        (False, True),
+        (False, True),
+        (S.PRODUCT_REVIEW, S.DONE, S.CANCELLED),
     ):
         epic = replace(TICKET, state=state, blocked_by=blocked_by, came_from=came_from)
         epic = replace(epic, approval=approval, from_improvement=improvement, turn=turn)

@@ -81,12 +81,10 @@ def question(con: sqlite3.Connection, ticket: int, asked: str = DEV, **values: A
     return result(con, ticket, "question", role="coder", asked=asked, text="How?", **values)
 
 
-def finding(con: sqlite3.Connection, ticket: int, source: int) -> int:
-    row = con.execute(
-        "INSERT INTO finding (event, ticket, what, place, fix) VALUES (?, ?, 'wrong', 'here', 'so') RETURNING id",
-        (source, ticket),
-    ).fetchone()
-    return row[0]
+def finding(con: sqlite3.Connection, ticket: int, source: int, **values: Any) -> int:
+    said = {"what": "wrong", "place": "here", "fix": "so"}
+    insert(con, "finding", event=source, ticket=ticket, **said | values)
+    return con.execute("SELECT max(id) FROM finding").fetchone()[0]
 
 
 def version(

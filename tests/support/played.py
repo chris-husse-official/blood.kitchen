@@ -45,7 +45,8 @@ def check(played: Played) -> None:
     sent = "SELECT event, json_extract(payload, '$.ticket') FROM outbox WHERE kind = 'moved' ORDER BY 1, 2"
     assert played.all(sent) == played.all("SELECT step, ticket FROM move ORDER BY 1, 2")
     blocked = "SELECT count(*) FROM move WHERE to_state = 'blocked'"
-    assert played.all("SELECT count(*) FROM outbox WHERE kind = 'question'") == played.all(blocked)
+    ((asked,), (passed_on,)) = (*played.all(blocked), *played.all("SELECT count(*) FROM passed_on"))
+    assert played.all("SELECT count(*) FROM outbox WHERE kind = 'question'") == [(asked + passed_on,)]
 
 
 TIMES = {

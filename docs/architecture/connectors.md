@@ -79,9 +79,14 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
 | `listen` | report approvals, comments, requested changes, the results of the project's CI, and whether it can be merged |
 | `reply` | answer a comment |
 | `merge` | merge it |
+| `merged` | take note that `main` has the epic already, when the swarm was killed during `merge` |
 
-- The CI agent opens the merge request when the epic's turn in CI comes. Before that, nobody outside the swarm sees the
-  code.
+- Plain code opens the merge request when the epic's turn in CI comes, before the suite runs, and updates it after each
+  fix. Before that, nobody outside the swarm sees the code.
+- Plain code merges it too. It names the commit that passed and the `main` it was tested with. If `main` is another one by
+  then, nothing is merged.
+- A project that is a folder on your machine has no such service. A stand-in takes its place: it keeps the merge requests
+  in a small file of the namespace, and merging moves `main` in the project's folder. Nobody comments or approves there.
 - When somebody asks for changes, the epic goes back to In Progress, and their comments become findings.
 - A comment that only asks something is answered on the merge request.
 - Who has to approve is up to the product and its settings. The connector only reports whether the approvals are there.
@@ -128,8 +133,13 @@ The source sees stages, not the states of the workflow. The settings map each st
 
 ## 7. Rules for every connector
 
-- **Nothing twice.** Every write carries an ID of ours, so repeating it after a crash changes nothing.
-- **Nothing missed.** `listen` continues where it stopped.
+- **Nothing twice.** Every write carries an ID of ours, so repeating it after a crash changes nothing. For a merge
+  request, it's made of the epic, its visit and what is done, such as `epic-7-visit-3-merge`. What is about to be written
+  is saved before, and that it's done afterwards. So the next start knows what to repeat. Only `open` can come again with
+  the same ID and something new, such as the commit after a fix in CI. The merge request is then updated to that.
+- **Nothing missed.** `listen` continues where it stopped, also after a restart or a crash. What was refused isn't handed in
+  again.
 - **Checked at the start.** A connector says at once if it lacks access, or if a mapped status doesn't exist.
 - **One test suite per role.** Every connector of a role has to pass the same tests. swarm.cafe itself is tested with
-  simple connectors in memory, without any real service.
+  simple connectors, without any real service. The stand-in for merge requests passes these tests both in memory and with
+  its file.
