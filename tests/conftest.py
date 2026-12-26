@@ -1,0 +1,78 @@
+"""What all tests share, and the plugin that writes down what they see of the machines (checks/coverage.py)."""
+
+import os
+import shutil
+import tempfile
+from collections.abc import Generator
+from pathlib import Path
+
+import pytest
+
+from checks import coverage
+from tests.support.running import Running, opened
+
+SEEN = pytest.StashKey[coverage.Seen]()
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--seen", metavar="<part>", help="save what the tests of this part of a gate saw of the machines")
+
+
+def _part(config: pytest.Config) -> str | None:
+    """The part of a gate that these tests are. Only listing them says nothing about the machines."""
+    return None if config.option.collectonly else config.getoption("--seen")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.stash[SEEN] = coverage.Seen()
+    part = _part(config)
+    if part and "PYTEST_XDIST_WORKER" not in os.environ:  # before any worker starts
+        coverage.forget(part)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, object]:
+    with coverage.watch(session.config.stash[SEEN]):
+        return (yield)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """What reads what all others saw comes last."""
+    items.sort(key=lambda item: item.get_closest_marker("gaps") is not None)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    part = _part(session.config)
+    if part:
+        coverage.save(session.config.stash[SEEN], part, os.environ.get("PYTEST_XDIST_WORKER", "main"))
+
+
+@pytest.fixture
+def seen(request: pytest.FixtureRequest) -> coverage.Seen:
+    """What the tests before this one saw. In a part of its own, that's what the part before it left behind."""
+    alone = all(item.get_closest_marker("gaps") for item in request.session.items)
+    if alone:
+        return coverage.joined("pytest")
+    if "PYTEST_XDIST_WORKER" in os.environ:
+        pytest.fail("With -n, each process only sees its own tests. Leave out -n, or run `-m gaps` afterwards.")
+    return request.config.stash[SEEN]
+
+
+@pytest.fixture
+def running(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[Running]:
+    """A test fails when the database refused something, unless it has the marker `refusals`."""
+    with opened(tmp_path / "swarm.db", refusals=request.node.get_closest_marker("refusals") is not None) as running:
+        yield running
+
+
+@pytest.fixture
+def in_memory() -> Generator[Path]:
+    """A folder in memory where there is such a thing, for epics that are played again and again.
+
+    A killed process leaves the same files there as on a disk, and it's many times faster.
+    """
+    memory = Path("/dev/shm")
+    path = Path(tempfile.mkdtemp(prefix="swarm-cafe-", dir=memory if memory.is_dir() else None))
+    yield path
+    shutil.rmtree(path)

@@ -23,11 +23,13 @@ applies.
   Blocked, and the dev lead is told which transitions clashed.
 
 A clash should practically never happen. It points to a weakness in the workflow, and is recorded as a bug in it. It
-can't
-be ruled out entirely, because nothing guarantees that only one transition applies.
+can't be ruled out entirely, because nothing guarantees that only one transition applies.
+
+When the dev lead has answered, the ticket starts the state it was in again, with a new visit. What was handed in before
+no longer counts, so the same clash can't come right back.
 
 A transition only counts what was done since the ticket came into its state. An old review or an old commit never moves a
-ticket again. Coming back from Blocked continues where the ticket was, so nothing done before is lost.
+ticket again. Coming back from Blocked after a question continues where the ticket was, so nothing done before is lost.
 
 Something new is: work has finished or failed, a message has arrived, a related ticket has moved, or the swarm has
 started.
@@ -46,7 +48,10 @@ Each type is a plugin that answers one question: does this transition apply?
 
 - An LLM transition can have conditions in code. The model is only asked when they hold.
 - All LLM transitions that are possible at that moment are asked in one model call, with a yes or no for each.
-- The answers are saved before the machine uses them.
+- The answers are saved before the machine uses them. One that comes when the ticket has moved on, or when what was asked
+  about has changed, is kept and never used.
+- While an LLM transition waits for its answer, no transition with a lower priority is taken. So CI can't pass an epic
+  while it's still open whether somebody asked for a change. One with a higher priority doesn't wait.
 - A model never names the next state, and it never moves a ticket.
 
 ## 4. Defining the workflow
@@ -68,7 +73,12 @@ defined there, and nothing moves a ticket that isn't.
 
 - Tickets, their states, the state a blocked ticket came from, and everything the transitions look at are saved in
   SQLite.
-- A new state and its line in the ticket's history are saved together, or not at all.
+- What somebody hands in is saved first, in a transaction of its own.
+- Taking a transition is one step, and one step is one transaction: the core loads what is saved, asks the transitions, and
+  saves the new state of every ticket that moves, its line in the history and everything that has to be sent. All of it is
+  saved, or nothing.
+- After a step, every open ticket that may move now is asked again, until nothing moves any more. The order is always the
+  same, so the same work gives the same history, even with a crash in between.
 - After a restart, every machine is restored from its saved state and asks its transitions again.
 - Work that was interrupted starts again. So all work has to be safe to repeat: merging a branch that's already merged
   changes nothing.
@@ -95,6 +105,10 @@ While the tests run:
 - Every state was saved and restored, and a blocked ticket still found its way back.
 - Every kind of work was interrupted and repeated.
 
+The tests write down which transitions were asked, taken and refused, and `check` looks for gaps when they have ended.
+One transition is never taken: `cancel` from Release, since a merge that is running is finished first. The tests show that it
+doesn't apply there.
+
 LLM transitions run with scripted answers in `check` and `verify`. Only `e2e-tests` ask real models, with the examples from
 the transition's definition (see [Testing](testing.md)).
 
@@ -109,6 +123,10 @@ all.
   stories and tasks. A second model, [epics.tla](../implementation/epics.tla), does the same for several epics on their
   way into `main`.
 - What the model can't see, such as commits or agents, is marked "(code)" and checked by tests instead.
+- The code is compared with the model step by step. For every state of a small epic, the database is put into that state,
+  and the core has to take every step that the model allows there, with the same result, and no other.
+- Whole epics, played by scripted agents, record their steps, and TLC replays them. That finds what the comparison can't:
+  something left over from earlier that changes a later step.
 - When an assumption can be broken, TLC shows the shortest way there. Then the workflow changes or the assumption does,
   never only the model.
 
@@ -119,6 +137,7 @@ all.
 - an assumption marked "(code)" has no test that names it
 - an assumption can't fail: for each one, a deliberately broken workflow has to be caught
 - a history recorded by the tests isn't possible in the model
+- a step of the code differs from the model, in any state the model can reach
 
 The model assumes that each transition decides correctly. That is what the tests in section 6 are for.
 
