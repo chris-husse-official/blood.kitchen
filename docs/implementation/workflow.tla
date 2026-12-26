@@ -1,9 +1,14 @@
 ---- MODULE workflow ----
-\* The model of the ticket workflow (workflow.md): one epic, two stories, three planned tasks and two follow-ups.
-\* Actions are named after the transitions, invariants after the ones in workflow.md.
+\* The model of the ticket workflow (workflow.md): one epic with its stories and tasks.
+\* Actions are named after the transitions, invariants after the ones in workflow.md. `Work…` is work that is handed in.
 EXTENDS Naturals, FiniteSets
-CONSTANTS
-  MaxFindings,          \* how many findings an epic can have, at most 2
+CONSTANTS               \* the shape of the epic, and the limits that keep the model finite
+  Stories, Tasks,       \* both numbered from 1; every story has a task that isn't a follow-up
+  FollowUps,            \* the tasks that don't exist until something is found
+  Deps,                 \* which task builds on which, as <<task, the one it builds on>>
+  RequiresCI,           \* the tasks tagged Require CI
+  Owner0,               \* the story of each task, 0 for a follow-up
+  MaxFindings,          \* how many findings an epic can have
   Bounded               \* TRUE: at most one other setback in total, for EpicFinishes
 
 VARIABLES
@@ -14,19 +19,16 @@ VARIABLES
   s, sFrom, sVerdict,   \* the same for each story
   t, tFrom, tPassed,    \* the same for each task
   owner,                \* the story of a task, 0 for the epic itself
+  deps,                 \* Deps, without the unplanned tasks' links to what was cancelled before they were planned
   findings,             \* findings that are not a task yet, by the story they belong to (0: the epic)
   found, setbacks       \* counters that keep the model finite
-vars == <<e, eFrom, verdict, passed, manual, approved, s, sFrom, sVerdict, t, tFrom, tPassed, owner, findings, found, setbacks>>
+vars == <<e, eFrom, verdict, passed, manual, approved, s, sFrom, sVerdict, t, tFrom, tPassed, owner, deps, findings, found, setbacks>>
 epicVars == <<e, eFrom, verdict, passed, approved>>
 storyVars == <<s, sFrom, sVerdict>>
-taskVars == <<t, tFrom, tPassed, owner>>
+taskVars == <<t, tFrom, tPassed, owner, deps>>
 rest == <<manual, findings, found, setbacks>>
 
-Stories == {1, 2}
-Tasks == 1..5
-FollowUps == {4, 5}
-DependsOn(k) == IF k = 2 THEN {1} ELSE {}
-RequiresCI == {3}
+DependsOn(k) == {d[2] : d \in {x \in deps : x[1] = k}}
 Final == {"done", "cancelled"}
 Coding == {"in_progress", "code_review", "qa_review", "ci", "release"}
 Open == Coding \cup {"ready", "blocked"}
@@ -38,14 +40,25 @@ S(i) == IF s[i] = "blocked" THEN sFrom[i] ELSE s[i]
 T(k) == IF t[k] = "blocked" THEN tFrom[k] ELSE t[k]
 \* a task has the epic's worktree while it's being worked on, and gives it up when it's blocked
 WorktreeFree == \A k \in Tasks : t[k] \notin Coding
-Setback == IF Bounded THEN setbacks < 1 /\ setbacks' = setbacks + 1 ELSE setbacks' = setbacks
-Finding(i) == found < MaxFindings /\ found' = found + 1 /\ findings' = findings \cup {i}
+AllBuilt == findings = {} /\ (\A i \in Stories : s[i] \in {"product_review"} \cup Final) /\ \A k \in TasksOf(0) : t[k] \in Final
+\* something that wasn't cancelled covers what has to be built
+Covered(i) == \E k \in (IF i = 0 THEN Tasks ELSE TasksOf(i)) : t[k] = "done"
+
+\* ---- the limits: no condition of the workflow, they only keep the model finite. `Limited` says what they refuse -----
+Free == {k \in FollowUps : t[k] = "none"}
+NextFree == CHOOSE k \in Free : \A l \in Free : k <= l
+\* every open finding has a follow-up left that can fix it: `kept` stay open, `new` are added, `used` follow-ups are created
+Room(kept, new, used) == found + Cardinality(new) <= MaxFindings /\ Cardinality(kept \cup new) + used <= Cardinality(Free)
+RoomFor(B) == Room(findings, B \ findings, 0)
+MaySetBack == Bounded => setbacks < 1
+Setback == MaySetBack /\ setbacks' = IF Bounded THEN setbacks + 1 ELSE setbacks
+Finding(B) == RoomFor(B) /\ found' = found + Cardinality(B \ findings) /\ findings' = findings \cup B
 
 Init ==
   /\ e = "backlog" /\ eFrom = "" /\ verdict = "" /\ passed = {} /\ manual \in BOOLEAN /\ approved = FALSE
   /\ s = [i \in Stories |-> "backlog"] /\ sFrom = [i \in Stories |-> ""] /\ sVerdict = [i \in Stories |-> ""]
   /\ t = [k \in Tasks |-> "none"] /\ tFrom = [k \in Tasks |-> ""] /\ tPassed = [k \in Tasks |-> {}]
-  /\ owner = <<1, 1, 2, 0, 0>> /\ findings = {} /\ found = 0 /\ setbacks = 0
+  /\ owner = Owner0 /\ deps = Deps /\ findings = {} /\ found = 0 /\ setbacks = 0
 
 \* ---- epic -----------------------------------------------------------------------------------------------------------
 EpicGoes(from, to) == e = from /\ e' = to /\ verdict' = "" /\ UNCHANGED <<eFrom, storyVars, taskVars, manual>>
@@ -53,26 +66,25 @@ Calm == UNCHANGED <<findings, found, setbacks>>
 Keep == UNCHANGED <<passed, approved>>
 Restart == passed' = {} /\ approved' = FALSE
 
-EpicAgreed == EpicGoes("backlog", "ready") /\ Keep /\ Calm
-EpicProposalApproved == EpicGoes("backlog", "ready") /\ Keep /\ Calm
+HasAStory == \E i \in Stories : s[i] # "cancelled"
+EpicAgreed == EpicGoes("backlog", "ready") /\ HasAStory /\ Keep /\ Calm
+EpicProposalApproved == EpicGoes("backlog", "ready") /\ HasAStory /\ Keep /\ Calm
 EpicStarted == EpicGoes("ready", "in_progress") /\ Keep /\ Calm
-EpicBuilt ==
-  /\ EpicGoes("in_progress", "product_review") /\ Keep /\ Calm
-  /\ findings = {} /\ \A i \in Stories : s[i] \in {"product_review"} \cup Final /\ \A k \in TasksOf(0) : t[k] \in Final
+EpicBuilt == EpicGoes("in_progress", "product_review") /\ AllBuilt /\ Keep /\ Calm
 EpicProductApproved ==
   /\ EpicGoes("product_review", "code_review") /\ verdict = "ok" /\ \A i \in Stories : s[i] \in Final
   /\ passed' = passed \cup {"pm"} /\ UNCHANGED approved /\ Calm
 EpicProductFindings == EpicGoes("product_review", "in_progress") /\ verdict = "bad" /\ Restart /\ Calm
 EpicCodeApproved == EpicGoes("code_review", "qa_review") /\ passed' = passed \cup {"dev"} /\ UNCHANGED approved /\ Calm
-EpicCodeFindings == EpicGoes("code_review", "in_progress") /\ Restart /\ Finding(0) /\ UNCHANGED setbacks
+EpicCodeFindings == EpicGoes("code_review", "in_progress") /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
 EpicQaApproved == EpicGoes("qa_review", "ci") /\ passed' = passed \cup {"qa"} /\ UNCHANGED approved /\ Calm
-EpicQaFindings == EpicGoes("qa_review", "in_progress") /\ Restart /\ Finding(0) /\ UNCHANGED setbacks
+EpicQaFindings == EpicGoes("qa_review", "in_progress") /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
 EpicCiPassed ==         \* the approval is lost when the CI agent had to fix something
   /\ EpicGoes("ci", "release") /\ passed' = passed \cup {"ci"} /\ UNCHANGED <<findings, found>>
   /\ \/ UNCHANGED <<approved, setbacks>>
      \/ approved /\ approved' = FALSE /\ Setback
-EpicCiFailed == EpicGoes("ci", "in_progress") /\ Restart /\ Finding(0) /\ UNCHANGED setbacks
-EpicMrFindings == EpicGoes("ci", "in_progress") /\ Restart /\ Finding(0) /\ UNCHANGED setbacks
+EpicCiFailed == EpicGoes("ci", "in_progress") /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
+EpicMrFindings == EpicGoes("ci", "in_progress") /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
 EpicMainMoved ==
   EpicGoes("release", "ci") /\ passed' = passed \ {"ci"} /\ Setback /\ UNCHANGED <<approved, findings, found>>
 EpicMerged == EpicGoes("release", "done") /\ (manual => approved) /\ Keep /\ Calm
@@ -82,23 +94,35 @@ EpicNeedsApproval ==
 Leaves(to) == e = "blocked" /\ e' = to /\ eFrom' = "" /\ UNCHANGED <<verdict, storyVars, taskVars, manual>>
 EpicApproved ==         \* back through CI, which passes at once when nothing has changed
   Leaves("ci") /\ eFrom = "release" /\ approved' = TRUE /\ passed' = passed \ {"ci"} /\ Calm
-EpicChangesWanted == Leaves("in_progress") /\ eFrom = "release" /\ Restart /\ Finding(0) /\ UNCHANGED setbacks
-EpicMrApproved == EpicApproved                  \* the same steps, decided on the merge request
-EpicMrFindingsWhileWaiting == EpicChangesWanted
-EpicFindingsAccepted ==
-  /\ Leaves("in_progress") /\ eFrom = "in_progress" /\ findings # {} /\ findings' = {}
+EpicChangesWanted == Leaves("in_progress") /\ eFrom = "release" /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
+\* the same steps, decided on the merge request. They have bodies of their own, or TLC would report their twins' names
+EpicMrApproved == Leaves("ci") /\ eFrom = "release" /\ approved' = TRUE /\ passed' = passed \ {"ci"} /\ Calm
+EpicMrFindingsWhileWaiting == Leaves("in_progress") /\ eFrom = "release" /\ Restart /\ Finding({0}) /\ UNCHANGED setbacks
+EpicFindingsAccepted == \* any that was found, but a story that lost its tasks still has to be built
+  /\ Leaves("in_progress") /\ eFrom = "in_progress" /\ findings # {} /\ findings' = {} /\ \A i \in findings : Covered(i)
   /\ Keep /\ UNCHANGED <<found, setbacks>>
-EpicAsk ==              \* `clash` has the same effect
-  /\ e \notin Final \cup {"blocked", "release"} /\ verdict = "" /\ e' = "blocked" /\ eFrom' = e /\ Setback
-  /\ UNCHANGED <<verdict, passed, approved, storyVars, taskVars, manual, findings, found>>
+EpicWorking == e \notin Final \cup {"blocked", "release"}
+EpicStops == EpicWorking /\ e' = "blocked" /\ eFrom' = e /\ UNCHANGED <<passed, approved, s, sFrom, taskVars, manual, found>>
+EpicAsk == EpicStops /\ verdict = "" /\ Setback /\ UNCHANGED <<verdict, sVerdict, findings>>
+EpicClash ==            \* the answer starts a new visit: a review of this one no longer counts, and neither do its findings
+  /\ EpicStops /\ Setback /\ verdict' = ""
+  /\ IF e = "product_review" THEN sVerdict' = [i \in Stories |-> ""] /\ findings' = {} ELSE UNCHANGED <<sVerdict, findings>>
 EpicAnswered == Leaves(eFrom) /\ eFrom # "release" /\ Keep /\ Calm
 
-\* the product manager's review, the only work that has to be a step of its own: it judges the stories too
+\* a conflict when the latest `main` comes in
+WorkMainConflict ==
+  /\ e = "in_progress" /\ AllBuilt /\ Finding({0})
+  /\ UNCHANGED <<epicVars, storyVars, taskVars, manual, setbacks>>
+\* the product manager's review: it judges the stories too, so it's a step of its own. B: where the findings are, 0 for the epic
 Judge(bad) == sVerdict' = [i \in Stories |-> IF S(i) = "product_review" THEN (IF i \in bad THEN "bad" ELSE "ok") ELSE ""]
-Reviewing == e = "product_review" /\ verdict = "" /\ UNCHANGED <<e, eFrom, passed, approved, s, sFrom, taskVars, manual, setbacks>>
-WorkProductOk == Reviewing /\ verdict' = "ok" /\ Judge({}) /\ UNCHANGED <<findings, found>>
-WorkProductFinds == Reviewing /\ verdict' = "bad" /\ Judge({}) /\ Finding(0)
-WorkStoryChanges(i) == Reviewing /\ S(i) = "product_review" /\ verdict' = "bad" /\ Judge({i}) /\ Finding(i)
+Reviewing == e = "product_review" /\ verdict = ""
+WorkProductOk ==
+  /\ Reviewing /\ verdict' = "ok" /\ Judge({})
+  /\ UNCHANGED <<e, eFrom, passed, approved, s, sFrom, taskVars, rest>>
+MayFind(B) == Reviewing /\ B # {} /\ \A i \in B \ {0} : S(i) = "product_review"
+WorkProductFinds(B) ==
+  /\ MayFind(B) /\ verdict' = "bad" /\ Judge(B) /\ Finding(B)
+  /\ UNCHANGED <<e, eFrom, passed, approved, s, sFrom, taskVars, manual, setbacks>>
 
 \* ---- story ----------------------------------------------------------------------------------------------------------
 StoryGoes(i, from, to) ==
@@ -108,29 +132,32 @@ StoryAgreed(i) == StoryGoes(i, "backlog", "ready") /\ E # "backlog"
 StoryStarted(i) == StoryGoes(i, "ready", "in_progress") /\ E \notin {"backlog", "ready"}
 StoryBuilt(i) ==
   /\ StoryGoes(i, "in_progress", "product_review") /\ i \notin findings
-  /\ (\A k \in Planned(i) : t[k] # "none") /\ (\A k \in TasksOf(i) : t[k] \in Final)
+  /\ (\A k \in Planned(i) : t[k] # "none") /\ (\A k \in TasksOf(i) : t[k] \in Final) /\ Covered(i)
 StoryProductApproved(i) == StoryGoes(i, "product_review", "done") /\ sVerdict[i] = "ok"
 StoryProductFindings(i) == StoryGoes(i, "product_review", "in_progress") /\ sVerdict[i] = "bad" /\ E = "in_progress"
-StoryAsk(i) ==
-  /\ s[i] \notin Final \cup {"blocked"} /\ s' = [s EXCEPT ![i] = "blocked"] /\ sFrom' = [sFrom EXCEPT ![i] = s[i]] /\ Setback
+StoryWorking(i) == s[i] \notin Final \cup {"blocked"}
+StoryStops(i) ==        \* what the product manager said about it belongs to the epic's review, and stays
+  /\ StoryWorking(i) /\ s' = [s EXCEPT ![i] = "blocked"] /\ sFrom' = [sFrom EXCEPT ![i] = s[i]]
   /\ UNCHANGED <<epicVars, sVerdict, taskVars, manual, findings, found>>
+StoryAsk(i) == StoryStops(i) /\ Setback
+StoryClash(i) == StoryStops(i) /\ Setback
 StoryAnswered(i) ==
   /\ s[i] = "blocked" /\ s' = [s EXCEPT ![i] = sFrom[i]] /\ sFrom' = [sFrom EXCEPT ![i] = ""]
   /\ UNCHANGED <<epicVars, sVerdict, taskVars, rest>>
 
 \* the dev lead's planning
-WorkPlan(i) ==
+WorkPlan(i) ==          \* a task can only build on one that is planned already, or together with it
   /\ s[i] = "in_progress" /\ \E k \in Planned(i) : t[k] = "none"
+  /\ \A k \in Planned(i) : \A d \in DependsOn(k) : d \in Planned(i) \/ t[d] # "none"
   /\ t' = [k \in Tasks |-> IF k \in Planned(i) THEN "ready" ELSE t[k]]
-  /\ UNCHANGED <<epicVars, storyVars, tFrom, tPassed, owner, rest>>
+  /\ UNCHANGED <<epicVars, storyVars, tFrom, tPassed, owner, deps, rest>>
 WorkPlanFollowUp(i) ==
   /\ i \in findings /\ e = "in_progress" /\ (IF i = 0 THEN TRUE ELSE s[i] = "in_progress")
-  /\ LET k == IF t[4] = "none" THEN 4 ELSE 5
-     IN t[k] = "none" /\ t' = [t EXCEPT ![k] = "ready"] /\ owner' = [owner EXCEPT ![k] = i]
-  /\ findings' = findings \ {i} /\ UNCHANGED <<epicVars, storyVars, tFrom, tPassed, manual, found, setbacks>>
+  /\ t' = [t EXCEPT ![NextFree] = "ready"] /\ owner' = [owner EXCEPT ![NextFree] = i]
+  /\ findings' = findings \ {i} /\ UNCHANGED <<epicVars, storyVars, tFrom, tPassed, deps, manual, found, setbacks>>
 
 \* ---- task -----------------------------------------------------------------------------------------------------------
-TaskGoes(k, from, to) == t[k] = from /\ t' = [t EXCEPT ![k] = to] /\ UNCHANGED <<epicVars, storyVars, tFrom, owner, manual, findings, found>>
+TaskGoes(k, from, to) == t[k] = from /\ t' = [t EXCEPT ![k] = to] /\ UNCHANGED <<epicVars, storyVars, tFrom, owner, deps, manual, findings, found>>
 Forward(k, who) == tPassed' = [tPassed EXCEPT ![k] = @ \cup who] /\ UNCHANGED setbacks
 Back(k) == tPassed' = [tPassed EXCEPT ![k] = {}] /\ Setback
 TaskTake(k) == TaskGoes(k, "ready", "in_progress") /\ Forward(k, {}) /\ WorktreeFree /\ \A d \in DependsOn(k) : t[d] = "done"
@@ -142,46 +169,74 @@ TaskQaApprovedToCi(k) == TaskGoes(k, "qa_review", "ci") /\ Forward(k, {"qa"}) /\
 TaskQaFindings(k) == TaskGoes(k, "qa_review", "in_progress") /\ Back(k)
 TaskQaFindingsToLead(k) ==     \* counts as blocked in In Progress: the dev lead changes the plan
   /\ t[k] = "qa_review" /\ t' = [t EXCEPT ![k] = "blocked"] /\ tFrom' = [tFrom EXCEPT ![k] = "in_progress"] /\ Back(k)
-  /\ UNCHANGED <<epicVars, storyVars, owner, manual, findings, found>>
+  /\ UNCHANGED <<epicVars, storyVars, owner, deps, manual, findings, found>>
 TaskCiPassed(k) == TaskGoes(k, "ci", "release") /\ Forward(k, {"ci"})
 TaskCiFailed(k) == TaskGoes(k, "ci", "in_progress") /\ Back(k)
 TaskMerged(k) == TaskGoes(k, "release", "done") /\ Forward(k, {})
 TaskMergeFailed(k) == TaskGoes(k, "release", "in_progress") /\ Back(k)
-TaskAsk(k) ==
-  /\ t[k] \in Open \ {"blocked", "release"} /\ t' = [t EXCEPT ![k] = "blocked"] /\ tFrom' = [tFrom EXCEPT ![k] = t[k]] /\ Setback
-  /\ UNCHANGED <<epicVars, storyVars, tPassed, owner, manual, findings, found>>
+TaskWorking(k) == t[k] \in Open \ {"blocked", "release"}
+TaskStops(k) ==
+  /\ TaskWorking(k) /\ t' = [t EXCEPT ![k] = "blocked"] /\ tFrom' = [tFrom EXCEPT ![k] = t[k]]
+  /\ UNCHANGED <<epicVars, storyVars, tPassed, owner, deps, manual, findings, found>>
+TaskAsk(k) == TaskStops(k) /\ Setback
+TaskClash(k) == TaskStops(k) /\ Setback
 TaskAnswered(k) ==
   /\ t[k] = "blocked" /\ (tFrom[k] \in Coding => WorktreeFree) /\ t' = [t EXCEPT ![k] = tFrom[k]] /\ tFrom' = [tFrom EXCEPT ![k] = ""]
-  /\ UNCHANGED <<epicVars, storyVars, tPassed, owner, rest>>
+  /\ UNCHANGED <<epicVars, storyVars, tPassed, owner, deps, rest>>
 
 \* ---- cancelling: at once, with everything unfinished below; a running merge is finished first ----------------------
 Merging(K) == \E k \in K : t[k] = "release"
-Stop(K) == t' = [k \in Tasks |-> IF k \in K /\ t[k] \in Open THEN "cancelled" ELSE t[k]] /\ tFrom' = [k \in Tasks |-> IF k \in K THEN "" ELSE tFrom[k]]
+RECURSIVE Along(_)      \* K with every open task that builds on it, all the way and in every story
+Along(K) == LET more == K \cup {k \in Tasks : t[k] \in Open /\ DependsOn(k) \cap K # {}} IN IF more = K THEN K ELSE Along(more)
+Stopped(K) == [k \in Tasks |-> IF k \in K /\ t[k] \in Open THEN "cancelled" ELSE t[k]]
+Stop(K) == tFrom' = [k \in Tasks |-> IF k \in K THEN "" ELSE tFrom[k]] /\ UNCHANGED tPassed
+\* what isn't planned yet won't build on tasks that will never be merged
+Unlink(K) == deps' = {d \in deps : t[d[1]] # "none" \/ d[2] \notin K}
+\* a finding for every other story that loses a task: what is missing there has to be planned
+Losing(K, i) == {owner[k] : k \in K} \ {i}
 EpicCancel ==
-  /\ e \notin Final \cup {"release"} /\ ~Merging(Tasks) /\ e' = "cancelled" /\ eFrom' = "" /\ Stop(Tasks)
+  /\ e \notin Final \cup {"release"} /\ ~Merging(Tasks) /\ e' = "cancelled" /\ eFrom' = ""
+  /\ t' = Stopped(Tasks) /\ Stop(Tasks) /\ Unlink({k \in Tasks : t[k] # "done"})
   /\ s' = [i \in Stories |-> IF s[i] \in Final THEN s[i] ELSE "cancelled"] /\ sFrom' = [i \in Stories |-> ""]
-  /\ UNCHANGED <<verdict, passed, approved, sVerdict, tPassed, owner, rest>>
+  /\ UNCHANGED <<verdict, passed, approved, sVerdict, owner, rest>>
+WithStory(i) == Along({k \in TasksOf(i) : t[k] \in Open})
+MayCancelStory(i) == s[i] \notin Final /\ ~Merging(WithStory(i))
+RoomToCancelStory(i) == Room(findings \ {i}, Losing(WithStory(i), i) \ findings, 0)
 StoryCancel(i) ==
-  /\ s[i] \notin Final /\ ~Merging(TasksOf(i)) /\ Stop(TasksOf(i)) /\ findings' = findings \ {i}
-  /\ s' = [s EXCEPT ![i] = "cancelled"] /\ sFrom' = [sFrom EXCEPT ![i] = ""]
-  /\ UNCHANGED <<epicVars, sVerdict, tPassed, owner, manual, found, setbacks>>
-TaskCancel(k) ==
-  /\ t[k] \in Open /\ ~Merging({k}) /\ Stop({k} \cup {j \in Tasks : k \in DependsOn(j)})
-  /\ UNCHANGED <<epicVars, storyVars, tPassed, owner, rest>>
+  LET K == WithStory(i)
+      lose == Losing(K, i)
+  IN /\ MayCancelStory(i) /\ RoomToCancelStory(i)
+     /\ t' = Stopped(K) /\ Stop(K) /\ Unlink(K \cup {k \in Planned(i) : t[k] = "none"})
+     /\ findings' = (findings \ {i}) \cup lose /\ found' = found + Cardinality(lose \ findings)
+     /\ s' = [s EXCEPT ![i] = "cancelled"] /\ sFrom' = [sFrom EXCEPT ![i] = ""]
+     /\ UNCHANGED <<epicVars, sVerdict, owner, manual, setbacks>>
+\* the dev lead changes the plan. r = 0: what's done covers it already, otherwise r is the task that replaces it
+MayCancelTask(k, r) == t[k] \in Open \ {"release"} /\ IF r = 0 THEN Covered(owner[k]) ELSE \A l \in Free : r \in Free /\ r <= l
+RoomToCancelTask(k, r) == Room(findings, Losing(Along({k}), owner[k]) \ findings, IF r = 0 THEN 0 ELSE 1)
+TaskCancel(k, r) ==
+  LET K == Along({k})
+      lose == Losing(K, owner[k])
+  IN /\ MayCancelTask(k, r) /\ RoomToCancelTask(k, r)
+     /\ t' = [j \in Tasks |-> IF j = r THEN "ready" ELSE Stopped(K)[j]] /\ Stop(K) /\ Unlink(K)
+     /\ owner' = [j \in Tasks |-> IF j = r THEN owner[k] ELSE owner[j]]
+     /\ findings' = findings \cup lose /\ found' = found + Cardinality(lose \ findings)
+     /\ UNCHANGED <<epicVars, storyVars, manual, setbacks>>
 
 \* ---- everything together --------------------------------------------------------------------------------------------
 EpicSteps ==
   \/ EpicAgreed \/ EpicProposalApproved \/ EpicStarted \/ EpicBuilt \/ EpicProductApproved \/ EpicProductFindings
   \/ EpicCodeApproved \/ EpicCodeFindings \/ EpicQaApproved \/ EpicQaFindings \/ EpicCiPassed \/ EpicCiFailed
   \/ EpicMrFindings \/ EpicMainMoved \/ EpicMerged \/ EpicNeedsApproval \/ EpicApproved \/ EpicMrApproved
-  \/ EpicChangesWanted \/ EpicMrFindingsWhileWaiting \/ EpicFindingsAccepted \/ EpicAsk \/ EpicAnswered \/ WorkProductOk \/ WorkProductFinds \/ WorkPlanFollowUp(0)
+  \/ EpicChangesWanted \/ EpicMrFindingsWhileWaiting \/ EpicFindingsAccepted \/ EpicAsk \/ EpicClash
+  \/ EpicAnswered \/ WorkMainConflict \/ WorkProductOk \/ (\E B \in SUBSET (Stories \cup {0}) : WorkProductFinds(B))
+  \/ WorkPlanFollowUp(0)
 StorySteps(i) ==
   \/ StoryAgreed(i) \/ StoryStarted(i) \/ StoryBuilt(i) \/ StoryProductApproved(i) \/ StoryProductFindings(i)
-  \/ StoryAsk(i) \/ StoryAnswered(i) \/ StoryCancel(i) \/ WorkStoryChanges(i) \/ WorkPlan(i) \/ WorkPlanFollowUp(i)
+  \/ StoryAsk(i) \/ StoryClash(i) \/ StoryAnswered(i) \/ StoryCancel(i) \/ WorkPlan(i) \/ WorkPlanFollowUp(i)
 TaskSteps(k) ==
   \/ TaskTake(k) \/ TaskBuilt(k) \/ TaskCodeApproved(k) \/ TaskCodeFindings(k) \/ TaskQaApproved(k) \/ TaskQaApprovedToCi(k)
   \/ TaskQaFindings(k) \/ TaskQaFindingsToLead(k) \/ TaskCiPassed(k) \/ TaskCiFailed(k) \/ TaskMerged(k) \/ TaskMergeFailed(k)
-  \/ TaskAsk(k) \/ TaskAnswered(k) \/ TaskCancel(k)
+  \/ TaskAsk(k) \/ TaskClash(k) \/ TaskAnswered(k) \/ (\E r \in FollowUps \cup {0} : TaskCancel(k, r))
 Progress == EpicSteps \/ (\E i \in Stories : StorySteps(i)) \/ (\E k \in Tasks : TaskSteps(k))
 \* the steps that bring an epic closer to its end: no question, no cancelling, no new finding, no setback
 ForwardStep ==
@@ -194,9 +249,34 @@ ForwardStep ==
   \/ \E k \in Tasks :
        \/ TaskTake(k) \/ TaskBuilt(k) \/ TaskCodeApproved(k) \/ TaskQaApproved(k) \/ TaskQaApprovedToCi(k)
        \/ TaskCiPassed(k) \/ TaskMerged(k) \/ TaskAnswered(k)
+\* the product manager has to write a new story first. The model leaves that out, since its shape is fixed
+NeedsAStory == e = "backlog" /\ ~HasAStory
 Next == Progress \/ EpicCancel \/ (e \in Final /\ UNCHANGED vars)
 Safe == Init /\ [][Next]_vars
 Live == Safe /\ WF_vars(Progress)
+
+\* the steps whose condition holds while only a limit refuses them, as <<action, arguments>>. EpicCiPassed isn't among them:
+\* a limit can only refuse that the approval is lost with it. A replacement that finds no free follow-up is listed for each of them
+If(holds, action, arguments) == IF holds THEN {<<action, arguments>>} ELSE {}
+Limited ==
+  LET full == ~RoomFor({0})
+      calm == ~MaySetBack
+  IN If(full /\ e = "code_review", "EpicCodeFindings", <<>>) \cup If(full /\ e = "qa_review", "EpicQaFindings", <<>>)
+     \cup If(full /\ e = "ci", "EpicCiFailed", <<>>) \cup If(full /\ e = "ci", "EpicMrFindings", <<>>)
+     \cup If(full /\ e = "blocked" /\ eFrom = "release", "EpicChangesWanted", <<>>)
+     \cup If(full /\ e = "blocked" /\ eFrom = "release", "EpicMrFindingsWhileWaiting", <<>>)
+     \cup If(full /\ e = "in_progress" /\ AllBuilt, "WorkMainConflict", <<>>)
+     \cup UNION {If(MayFind(B) /\ ~RoomFor(B), "WorkProductFinds", <<B>>) : B \in SUBSET (Stories \cup {0})}
+     \cup UNION {If(MayCancelStory(i) /\ ~RoomToCancelStory(i), "StoryCancel", <<i>>) : i \in Stories}
+     \cup UNION {If(MayCancelTask(k, r) /\ ~RoomToCancelTask(k, r), "TaskCancel", <<k, r>>) : k \in Tasks, r \in FollowUps \cup {0}}
+     \cup If(calm /\ e = "release", "EpicMainMoved", <<>>)
+     \cup If(calm /\ EpicWorking /\ verdict = "", "EpicAsk", <<>>) \cup If(calm /\ EpicWorking, "EpicClash", <<>>)
+     \cup UNION {If(calm /\ StoryWorking(i), a, <<i>>) : i \in Stories, a \in {"StoryAsk", "StoryClash"}}
+     \cup UNION {If(calm /\ TaskWorking(k), a, <<k>>) : k \in Tasks, a \in {"TaskAsk", "TaskClash"}}
+     \cup UNION {If(calm /\ t[k] = "code_review", "TaskCodeFindings", <<k>>) : k \in Tasks}
+     \cup UNION {If(calm /\ t[k] = "qa_review", a, <<k>>) : k \in Tasks, a \in {"TaskQaFindings", "TaskQaFindingsToLead"}}
+     \cup UNION {If(calm /\ t[k] = "ci", "TaskCiFailed", <<k>>) : k \in Tasks}
+     \cup UNION {If(calm /\ t[k] = "release", "TaskMergeFailed", <<k>>) : k \in Tasks}
 
 \* ---- invariants: tickets -------------------------------------------------------------------------------------------
 FinalStaysFinal == [][
@@ -210,8 +290,8 @@ CancelledIsClosed ==
   /\ e = "cancelled" => \A i \in Stories : s[i] \in Final
   /\ e = "cancelled" => \A k \in Tasks : t[k] \notin Open
   /\ \A i \in Stories : s[i] = "cancelled" => \A k \in TasksOf(i) : t[k] \notin Open
-EpicNeverStuck == e \in Final \/ ENABLED ForwardStep
-EpicFinishes == <>(e \in Final)
+EpicNeverStuck == e \in Final \/ NeedsAStory \/ ENABLED ForwardStep
+EpicFinishes == <>(e \in Final \/ NeedsAStory)
 \* ---- invariants: epic states ---------------------------------------------------------------------------------------
 EpicNotStarted == E \in {"backlog", "ready"} => (\A k \in Tasks : t[k] = "none") /\ \A i \in Stories : S(i) \in {"backlog", "ready", "cancelled"}
 OldApprovalsAreGone == E = "in_progress" => passed = {} /\ ~approved
@@ -229,7 +309,8 @@ ManualNeedsApproval == e = "done" /\ manual => approved
 StoryNotStarted == \A i \in Stories : S(i) \in {"backlog", "ready"} => TasksOf(i) = {}
 StoryBuildsInItsEpic == \A i \in Stories : S(i) = "in_progress" => E = "in_progress"
 StoryBuiltIsClosed == \A i \in Stories : S(i) \in {"product_review", "done"} => \A k \in TasksOf(i) : t[k] \in Final
-StoryChangesOnlyInReview == [][\A i \in Stories : WorkStoryChanges(i) => E = "product_review" /\ \A k \in Tasks : t[k] \notin Open]_vars
+StoryChangesOnlyInReview == [][
+  \A B \in SUBSET (Stories \cup {0}) : B # {0} /\ WorkProductFinds(B) => E = "product_review" /\ \A k \in Tasks : t[k] \notin Open]_vars
 \* ---- invariants: task states ---------------------------------------------------------------------------------------
 TaskBuildsInItsStory == \A k \in Tasks : t[k] \in Open => E = "in_progress" /\ (IF owner[k] = 0 THEN TRUE ELSE S(owner[k]) = "in_progress")
 DependencyIsMerged == \A k \in Tasks : T(k) \in Coding => \A d \in DependsOn(k) : t[d] = "done"

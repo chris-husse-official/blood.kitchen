@@ -12,17 +12,26 @@ All three machines have these. The diagrams leave them out.
 | `cancel` | every state but Done and Cancelled | cancelled | code | the ticket, the one above it, or a task it builds on was cancelled, and neither it nor anything below it is in Release |
 | `ask` | every working state but Release | blocked | code | the state's work left a question that has to be answered first |
 | `clash` | every working state but Release | blocked | code | several transitions apply, and no priority decides between them |
-| `answered` | blocked | the state the ticket came from | llm | the ticket was blocked by `ask` or `clash`, and the reply settles it |
+| `answered` | blocked | the state the ticket came from | llm | the ticket was blocked by `ask`, `clash` or `qa-findings-to-lead`, and the reply settles it |
 
 - A working state is any state but Blocked, Done and Cancelled.
 - A stuck task leaves a question for the dev lead. An epic with 3 rounds of follow-ups leaves one for you. A clash asks
-  the
-  dev lead.
+  the dev lead.
 - In Release, every transition has a priority, so nothing can clash there, and nothing interrupts a merge.
-- Priority: `cancel` before everything else.
+- Priority: `cancel` before `ask` before everything else.
+- While it's still open whether an LLM transition applies, no transition with a lower priority is taken.
+- After `ask`, `answered` continues the same visit, so nothing done before is lost.
+- After `clash`, it starts the state again with a new visit. What was handed in during the old one no longer counts, and
+  neither do the findings of a review from it. Findings from earlier stay open. What the product manager says about a story
+  belongs to the epic's review, so a new visit of the story doesn't lose it.
+- After `qa-findings-to-lead`, it starts a new visit in In Progress, and the task is built again from the new plan.
 - A blocked task gives up its epic's worktree. After the answer it goes back only once the worktree is free. Until then the
   answer is saved, and the task stays Blocked.
 - A merge that is running is finished first. `cancel` applies after that.
+- Cancelling a ticket cancels everything unfinished below it, and every task that builds on a cancelled one, all the way and
+  in other stories too. A story that loses a task this way stays In Progress, and the dev lead plans what is missing.
+- A task on its own is only cancelled by the dev lead, together with a new plan. Every rule and every finding it covered has to
+  be covered by other tasks or by finished ones.
 - Cancelled tickets no longer count: a story can be built and an epic reviewed without them.
 
 ### How `answered` decides
@@ -44,7 +53,8 @@ These hold for every ticket in every state:
 - A done or cancelled ticket stays that way. `FinalStaysFinal`
 - A blocked ticket knows the state it came from. `BlockedKnowsTheWayBack`
 - Nothing below a cancelled ticket is open. `CancelledIsClosed`
-- An epic can always still be finished, without cancelling anything. `EpicNeverStuck`, `EpicFinishes`
+- An epic can always still be finished, without cancelling anything. When all its stories were cancelled before you agreed
+  to it, the product manager writes a new one first. `EpicNeverStuck`, `EpicFinishes`
 - Only one task of an epic at a time is in any state from In Progress to Release. `OneTaskPerWorktree`
 
 The model only knows states, not commits, plans or agents. These are kept by the code, and tests check them:
@@ -116,8 +126,8 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `agreed` | ready | llm | the epic doesn't come from an improvement you approved, and you agreed to it and its stories |
-| `proposal-approved` | ready | code | it comes from an improvement you approved, and the product manager has written it |
+| `agreed` | ready | llm | the epic doesn't come from an improvement you approved, you agreed to it and its stories, and at least one of them isn't cancelled |
+| `proposal-approved` | ready | code | it comes from an improvement you approved, and the product manager has written it, with at least one story that isn't cancelled |
 
 ### Epic: ready
 
@@ -153,7 +163,9 @@ Always true here:
 ### Epic: product_review
 
 The product manager reviews every story and checks that the epic does what it says, with all stories working together.
-If a story has to change, this is where it happens, after your yes. After follow-ups, only what changed.
+If a story has to change, this is where it happens, after your yes. After follow-ups, only what changed. The product
+manager judges whether what you said is a yes, and only hands in a clear one. The same goes for a change in Ready, and in
+Backlog for an epic that comes from an improvement.
 
 Leaves behind: a review, and changed stories.
 
@@ -222,6 +234,10 @@ Always true here:
 
 Priority: `mr-findings` before `ci-failed` before `ci-passed`, so that nothing is merged while a change is asked for.
 
+A change asked for on the merge request belongs to the epic, not to a visit. It stays open until an answer says that it isn't
+one, or until it has become a finding. In Release it doesn't interrupt the merge. If the merge doesn't go through, it's taken up in
+CI or while the epic waits for its approval.
+
 ### Epic: release
 
 The CI agent merges the merge request into `main`. If the project requires an approval, it waits for that first.
@@ -237,12 +253,15 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `main-moved` | ci | code | `main` moved, or the merge is blocked |
+| `main-moved` | ci | code | `main` moved, the merge is blocked, or 3 tries to merge failed |
 | `merged` | done | code | the epic is merged into `main` |
-| `needs-approval` | blocked | code | the project requires an approval, yours or one on the merge request, and there is none that still counts |
+| `needs-approval` | blocked | code | the project requires an approval, yours or one on the merge request, and the epic hasn't got one yet that still counts |
 
 Priority: `merged` before `main-moved` before `needs-approval`, so you only approve what has passed CI on the latest
 `main`.
+
+An approval given on the merge request before the epic asks for it counts too. `mr-approved` then follows right after
+`needs-approval`, and CI passes at once when nothing has changed.
 
 ### Epic: blocked
 
@@ -256,12 +275,14 @@ Leaves behind: the reply.
 | `mr-approved` | ci | code | the epic waits for approval on the merge request, and all that are needed are there |
 | `changes-wanted` | in_progress | llm | the epic waits for your approval, and you want something changed first |
 | `mr-findings-while-waiting` | in_progress | llm | the epic waits for an approval, and somebody asks for a change on the merge request |
-| `findings-accepted` | in_progress | llm | it was blocked after 3 rounds of follow-ups, the open findings come from a review, and you accept them |
+| `findings-accepted` | in_progress | llm | it was blocked after 3 rounds of follow-ups, and you accept the open findings. They can come from a review, from CI or from `main`, but none may stand for work that was lost with a cancelled task |
 
 An approval no longer counts once the epic went back to In Progress, or when the CI agent had to fix something after it.
 
-Priority: `changes-wanted` and `mr-findings-while-waiting` before `approved` and `mr-approved`, and `answered` before `findings-accepted`, so nothing you still want
-changed is merged.
+Priority: `changes-wanted` before `mr-findings-while-waiting` before `approved` and `mr-approved`, so nothing you still want
+changed is merged. When both changes are asked for, the findings from both are kept.
+
+Priority: `answered` before `findings-accepted`, so a finding you want fixed isn't dropped.
 
 ### Epic: done
 
@@ -310,7 +331,7 @@ Nothing more happens. The epic stays readable.
 #### Epic: `findings-accepted`
 
 - **Applies when** you said that the open findings may stay as they are. The stories and the epic are then built
-  without them, and every review runs again.
+  without them, and every review runs again. CI still has to pass.
 - **Doesn't apply when** you said how to fix any of them. That is `answered`.
 - **Example, applies:** "Leave those, they don't matter."
 - **Example, doesn't apply:** "Leave the first one, but fix the second."
@@ -319,7 +340,8 @@ Nothing more happens. The epic stays readable.
 
 Any number of epics can be In Progress or in review. Only one at a time goes through CI and Release.
 
-- When it's no epic's turn, the first epic in CI by priority gets it. It keeps it until it's merged, fails or is Blocked.
+- When it's no epic's turn, the first epic in CI by priority gets it. It keeps it until it's merged, goes back to In
+  Progress, is Blocked or is cancelled.
 - An epic that waits for an approval gives up its turn. After the approval it goes through CI again, which passes at
   once if neither the epic nor `main` has changed.
 - So while it's an epic's turn, `main` only moves when somebody outside the swarm changes it.
@@ -328,7 +350,7 @@ Always true, checked by a [model of three epics](epics.tla):
 
 - Only the epic whose turn it is can be in Release. `OneEpicAtATime`
 - An epic is merged into the version of `main` it passed CI on. `MergedOnLatestMain`
-- Every epic gets through, also while another one waits for an approval. `WaitingHoldsUpNobody`
+- Every epic that isn't cancelled gets through, also while another one waits for an approval. `WaitingHoldsUpNobody`
 
 ## Story
 
@@ -386,7 +408,7 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `built` | product_review | code | the dev lead has finished planning, all tasks are done or cancelled, and every finding is fixed by one of them or accepted by you |
+| `built` | product_review | code | the dev lead has finished planning, all tasks are done or cancelled, and every rule and every finding is covered by a task that wasn't cancelled, or the finding was accepted by you |
 
 ### Story: product_review
 
@@ -548,7 +570,7 @@ Always true here:
 | Transition | To | Type | Applies when |
 |---|---|---|---|
 | `merged` | done | code | the task is merged into the epic's branch |
-| `merge-failed` | in_progress | code | there was a conflict, or check failed on the merged code |
+| `merge-failed` | in_progress | code | there was a conflict, check failed on the merged code, or the merge failed 3 times |
 
 Priority: `merged` before `merge-failed`.
 

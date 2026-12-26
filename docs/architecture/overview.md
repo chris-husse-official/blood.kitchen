@@ -39,7 +39,8 @@ the core, the core saves it, and the workflow asks its transitions again.
 
 - An agent uses a small command-line tool: read a ticket, hand in a result, ask a question, search, write a message.
 - The core checks every command. Each role can only do what it's there for: a coder can't change a story.
-- An agent only acts on what it was started for. A command that comes too late, because the run was stopped, is refused.
+- An agent only acts on what it was started for. What is handed in too late, because the ticket has moved on, is
+  saved with its old visit and moves nothing.
 - Agents never reach the database or a connector.
 
 ## 5. Where things run

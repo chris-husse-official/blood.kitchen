@@ -13,7 +13,8 @@
   and only the model provider's sign-in.
 - **Starting agents** through ACPX, with the provider and model from the settings. What an agent does is recorded while it
   runs.
-- **The command-line tool** for agents, with what each role may do. Late commands are refused.
+- **The command-line tool** for agents, with what each role may do. What is handed in too late is saved
+  with its old visit and moves nothing.
 - **Gates with slots** for the whole machine, over all swarms and projects.
 - **Failures:** runs that take too long, repeating with growing pauses, and usage limits.
 - **`just e2e-tests`:** its first test is a real coder that builds a task. Always Sonnet with medium effort at most. In CI, they only

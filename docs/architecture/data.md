@@ -23,7 +23,11 @@ Epics, stories and tasks are the same kind of record.
 
 - Every time a ticket enters a state, a new visit starts. What is done there belongs to that visit.
 - Transitions only look at the current visit. That is how old results never move a ticket again.
-- Going to Blocked and coming back continues the same visit.
+- After a question, coming back from Blocked continues the same visit, so nothing done before is lost.
+- After a clash, or after findings that need a new plan, the answer starts a new visit. What was handed in before no longer
+  counts.
+- What is handed in for an earlier visit is saved with that visit and moves nothing.
+  Only a late plan isn't saved: it would create tasks, so it goes back to the dev lead with the reason.
 
 ## 4. Results
 
@@ -39,6 +43,11 @@ Epics, stories and tasks are the same kind of record.
 
 ## 5. History
 
+- Everything that is saved is an **event** with a number that only grows: something handed in, a question to a model, its
+  answer, an epic getting its turn, or a step. So all of it has one order.
+- What is handed in carries an ID from its sender. When the same one comes twice, it's saved once.
+- A **step** is one transition that was taken. It can move several tickets, such as a cancelled story with its tasks, and
+  each of them gets its own line in the history.
 - Every transition that was taken is saved: when, from where to where, which transitions were asked, what each answered,
   and why.
 - For an LLM transition, that includes what the model was given and what it said.
@@ -76,7 +85,7 @@ Epics, stories and tasks are the same kind of record.
 The database is the last protection: even a mistake in the core can't save something that must never be true.
 
 - Every assumption of the [ticket workflow](../implementation/workflow.md) that the database can check is a constraint in
-  the schema, with the assumption's name.
+  the schema, with the assumption's name. When it refuses something, it says that name.
 
 | What it protects | How |
 |---|---|
@@ -85,10 +94,14 @@ The database is the last protection: even a mistake in the core can't save somet
 | nothing points to something that doesn't exist | foreign key |
 | every value has its type | `STRICT` tables |
 | what never changes: history, messages, old versions, finished tickets | trigger |
+| only defined transitions change a state, and never without a line in the history | trigger, and a table of the transitions, filled from the code at every start |
+| what spans several tickets, such as "nothing below a cancelled ticket is open" | trigger on the step, which is saved last |
 
-- What spans several tickets, such as "nothing below a cancelled ticket is open", is checked before a change is saved. If
-  it isn't true, nothing of the change is saved.
-- A refused change is a bug in the core. It's recorded with everything that led to it, and the ticket is stuck.
+- If one of these isn't true, nothing of the change is saved.
+- A refused change is a bug in the core. It's recorded with the name of the assumption, the transition and everything it was
+  decided on.
+- After a refused step, the ticket stays where it was and is stuck, with the bug as what it waits for. It's tried again
+  after a restart, because only changed code can help. Other tickets go on.
 
 ## 11. Changing the schema
 

@@ -1,0 +1,917 @@
+"""One test for each assumption the database protects: data that breaks it, and the nearest change that's right."""
+
+import re
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from checks import document, rules
+from swarm_cafe.store.db import SCHEMA, Refused, Store
+from tests.support.world import (
+    DEV,
+    MAIN,
+    PM,
+    SHA,
+    WORKFLOW,
+    World,
+    agree,
+    ask,
+    begin_step,
+    contents,
+    create,
+    defined_moves,
+    end_step,
+    event,
+    finding,
+    insert,
+    move,
+    passes,
+    question,
+    result,
+    take,
+    version,
+)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Generator[Store]:
+    with Store.open(tmp_path / "swarm.db") as store:
+        store.allow(defined_moves())
+        yield store
+
+
+@contextmanager
+def refused(store: Store, name: str) -> Generator[sqlite3.Connection]:
+    before = contents(store)
+    with pytest.raises(Refused) as error, store.transaction() as con:
+        yield con
+    assert error.value.assumption == name
+    assert contents(store) == before
+
+
+def state(store: Store, ticket: int) -> str:
+    with store.transaction() as con:
+        return con.execute("SELECT state FROM ticket WHERE id = ?", (ticket,)).fetchone()[0]
+
+
+# ---- a single row, and at most one ----------------------------------------------------------------------------------
+
+
+def test_BlockedKnowsTheWayBack_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "in_progress")
+    world.save(store)
+    with refused(store, "BlockedKnowsTheWayBack") as con:
+        take(con, task, "ask", "blocked", question=question(con, task))
+    with store.transaction() as con:
+        ask(con, task)
+    with refused(store, "BlockedKnowsTheWayBack") as con:  # and it only goes back to there
+        take(con, task, "answered", "code_review")
+    with store.transaction() as con:
+        take(con, task, "answered", "in_progress")
+
+
+def test_BlockedKnowsTheWayBack_is_the_state_it_really_left(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    task, waiting = world.task(story, "qa_review"), world.task(story)
+    world.save(store)
+    with refused(store, "BlockedKnowsTheWayBack") as con:
+        take(con, waiting, "ask", "blocked", came_from="in_progress", question=question(con, waiting))
+    with refused(store, "BlockedKnowsTheWayBack") as con:  # findings for the dev lead lead back to In Progress
+        take(con, task, "qa-findings-to-lead", "blocked", came_from="qa_review", question=question(con, task))
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ?", (task,))
+        take(con, task, "qa-findings-to-lead", "blocked", came_from="in_progress", question=question(con, task))
+
+
+@pytest.mark.rule("R6.4-1")
+def test_OneTaskPerWorktree_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    first, second = world.task(story, "in_progress"), world.task(story)
+    world.save(store)
+    with refused(store, "OneTaskPerWorktree") as con:
+        take(con, second, "take", "in_progress")
+    with store.transaction() as con:
+        ask(con, first)
+        take(con, second, "take", "in_progress")
+
+
+def test_OneEpicAtATime_is_refused(store: Store):
+    world = World()
+    first, second = world.epic("ci", turn=True), world.epic("ci")
+    world.save(store)
+    with refused(store, "OneEpicAtATime") as con:
+        con.execute("UPDATE ticket SET turn = 1 WHERE id = ?", (second,))
+    with refused(store, "OneEpicAtATime") as con:  # Release needs the turn
+        passes(con, second, "ci")
+        take(con, second, "ci-passed", "release")
+    with refused(store, "OneEpicAtATime") as con:  # and In Progress gives it up
+        con.execute("DELETE FROM passed WHERE ticket = ?", (first,))
+        take(con, first, "ci-failed", "in_progress")
+    with store.transaction() as con:
+        con.execute("UPDATE ticket SET turn = 0 WHERE id = ?", (first,))
+        con.execute("UPDATE ticket SET turn = 1 WHERE id = ?", (second,))
+        passes(con, second, "ci")
+        take(con, second, "ci-passed", "release")
+
+
+def test_OneAgentAtATime_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "in_progress")
+    world.save(store)
+
+    def work(con: sqlite3.Connection, employee: str) -> int:
+        visit = con.execute("SELECT visit FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+        started = event(con)
+        insert(con, "work", id=started, ticket=task, visit=visit, role="coder", employee=employee)
+        return started
+
+    with store.transaction() as con:
+        first = work(con, "Ada")
+    with refused(store, "OneAgentAtATime") as con:
+        work(con, "Bob")
+    with store.transaction() as con:
+        con.execute("UPDATE work SET ended = ? WHERE id = ?", (event(con), first))
+        work(con, "Bob")
+
+
+# ---- moves ----------------------------------------------------------------------------------------------------------
+
+
+def test_FinalStaysFinal_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    done, open_ = world.task(story, "done"), world.task(story)
+    world.save(store)
+    with refused(store, "FinalStaysFinal") as con:
+        con.execute("DELETE FROM passed WHERE ticket = ?", (done,))
+        take(con, done, "take", "in_progress")
+    with store.transaction() as con:
+        take(con, open_, "take", "in_progress")
+
+
+def test_EpicReleaseIsUndisturbed_is_refused(store: Store):
+    world = World()
+    epic = world.epic("release")
+    world.save(store)
+    with refused(store, "EpicReleaseIsUndisturbed") as con:
+        take(con, epic, "cancel", "cancelled", turn=0)
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+        take(con, epic, "main-moved", "ci")
+
+
+def test_TaskReleaseIsUndisturbed_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "release")
+    world.save(store)
+    with refused(store, "TaskReleaseIsUndisturbed") as con:
+        take(con, task, "cancel", "cancelled")
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ?", (task,))
+        take(con, task, "merge-failed", "in_progress")
+
+
+# ---- several tickets ------------------------------------------------------------------------------------------------
+
+
+def test_CancelledIsClosed_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    task = world.task(story)
+    world.save(store)
+    with refused(store, "CancelledIsClosed") as con:
+        take(con, story, "cancel", "cancelled")
+    with store.transaction() as con:
+        step = begin_step(con)
+        move(con, step, story, "cancel", "cancelled")
+        move(con, step, task, "cancel", "cancelled")
+        end_step(con, step, story, "cancel")
+
+
+def test_EpicNotStarted_is_refused(store: Store):
+    world = World()
+    epic = world.epic("ready")
+    story = world.story(epic, "ready")
+    world.save(store)
+    with refused(store, "EpicNotStarted") as con:
+        take(con, story, "started", "in_progress")
+    with refused(store, "EpicNotStarted") as con:
+        create(con, "task", epic)
+    with store.transaction() as con:
+        take(con, epic, "started", "in_progress")
+        take(con, story, "started", "in_progress")
+
+
+def test_NothingOpenInReview_is_refused(store: Store):
+    world = World()
+    epic = world.epic()
+    follow_up = world.task(epic)
+    world.save(store)
+    with refused(store, "NothingOpenInReview") as con:
+        take(con, epic, "built", "product_review")
+    with store.transaction() as con:
+        take(con, follow_up, "cancel", "cancelled")
+        take(con, epic, "built", "product_review")
+
+
+def test_StoriesBuiltForReview_is_refused(store: Store):
+    world = World()
+    epic = world.epic()
+    story = world.story(epic)
+    world.save(store)
+    with refused(store, "StoriesBuiltForReview") as con:
+        take(con, epic, "built", "product_review")
+    with store.transaction() as con:
+        take(con, story, "cancel", "cancelled")
+        take(con, epic, "built", "product_review")
+
+
+def test_StoriesSettledAfterReview_is_refused(store: Store):
+    world = World()
+    epic = world.epic("product_review")
+    story = world.story(epic, "product_review")
+    world.task(story, "done")
+    world.save(store)
+    with refused(store, "StoriesSettledAfterReview") as con:
+        passes(con, epic, PM)
+        take(con, epic, "product-approved", "code_review")
+    with store.transaction() as con:
+        passes(con, epic, PM)
+        take(con, story, "product-approved", "done")
+        take(con, epic, "product-approved", "code_review")
+
+
+@pytest.mark.parametrize("fixed", ["open", "cancelled", "done", "accepted"])
+def test_StoriesSettledAfterReview_counts_findings(store: Store, fixed: str):
+    world = World()
+    epic = world.epic("product_review")
+    world.finding(epic, [world.task(epic, fixed)] if fixed in {"cancelled", "done"} else [])
+    world.save(store)
+
+    def approve(con: sqlite3.Connection) -> None:
+        if fixed == "accepted":
+            con.execute("UPDATE finding SET settled = 'accepted', settled_by = ?", (event(con),))
+        passes(con, epic, PM)
+        take(con, epic, "product-approved", "code_review")
+
+    if fixed in {"open", "cancelled"}:
+        with refused(store, "StoriesSettledAfterReview") as con:
+            approve(con)
+    else:
+        with store.transaction() as con:
+            approve(con)
+
+
+def test_a_finding_can_be_settled_by_a_task_that_is_done(store: Store):
+    world = World()
+    epic, other = world.epic("product_review"), world.epic()
+    done, cancelled, elsewhere = world.task(epic, "done"), world.task(epic, "cancelled"), world.task(other, "done")
+    building = world.task(other)
+    world.finding(epic)
+    world.save(store)
+
+    def settle(con: sqlite3.Connection, task: int | None, how: str = "covered") -> None:
+        values = (how, task, event(con))
+        con.execute("UPDATE finding SET settled = ?, covered_by = ?, settled_by = ?", values)
+
+    for task in (cancelled, elsewhere, building):
+        with refused(store, "finding-is-covered-by-a-done-task") as con:
+            settle(con, task)
+    for how, task in (("covered", None), ("accepted", done)):  # it names the task, and nothing else does
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"), store.transaction() as con:
+            settle(con, task, how)
+    with store.transaction() as con:
+        settle(con, done)
+        passes(con, epic, PM)
+        take(con, epic, "product-approved", "code_review")
+
+
+def test_a_finding_that_comes_in_settled_is_checked_too(store: Store):
+    world = World()
+    epic, other = world.epic("product_review"), world.epic()
+    done, cancelled, elsewhere = world.task(epic, "done"), world.task(epic, "cancelled"), world.task(other, "done")
+    building = world.task(other)
+    world.save(store)
+
+    def settled(con: sqlite3.Connection, task: int) -> None:
+        now = event(con)
+        con.execute(
+            """INSERT INTO finding (event, ticket, what, place, fix, settled, covered_by, settled_by)
+              VALUES (?, ?, 'wrong', 'here', 'so', 'covered', ?, ?)""",
+            (now, epic, task, now),
+        )
+
+    for task in (cancelled, elsewhere, building):
+        with refused(store, "finding-is-covered-by-a-done-task") as con:
+            settled(con, task)
+    with store.transaction() as con:
+        settled(con, done)
+
+
+def test_StoryNotStarted_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic(), "ready")
+    world.save(store)
+    with refused(store, "StoryNotStarted") as con:
+        create(con, "task", story, covers=[1])
+    with store.transaction() as con:
+        take(con, story, "started", "in_progress")
+        create(con, "task", story, covers=[1])
+
+
+def test_StoryBuildsInItsEpic_is_refused(store: Store):
+    world = World()
+    epic = world.epic("product_review")
+    story = world.story(epic, "product_review")
+    world.task(story, "done")
+    world.save(store)
+    with refused(store, "StoryBuildsInItsEpic") as con:
+        take(con, story, "product-findings", "in_progress")
+    with store.transaction() as con:
+        take(con, epic, "product-findings", "in_progress")
+        take(con, story, "product-findings", "in_progress")
+
+
+def test_StoryBuiltIsClosed_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    world.task(story, "done")
+    task = world.task(story)
+    world.save(store)
+    with refused(store, "StoryBuiltIsClosed") as con:
+        take(con, story, "built", "product_review")
+    with store.transaction() as con:
+        take(con, task, "cancel", "cancelled")
+        take(con, story, "built", "product_review")
+
+
+def test_TaskBuildsInItsStory_is_refused(store: Store):
+    world = World()
+    epic = world.epic()
+    built, building = world.story(epic, "product_review"), world.story(epic)
+    world.task(built, "done")
+    world.save(store)
+    with refused(store, "TaskBuildsInItsStory") as con:
+        create(con, "task", built, covers=[1])
+    with store.transaction() as con:
+        create(con, "task", building, covers=[1])
+
+
+def test_DependencyIsMerged_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    first = world.task(story)
+    second = world.task(story, builds_on=[first])
+    world.save(store)
+    with refused(store, "DependencyIsMerged") as con:
+        take(con, second, "take", "in_progress")
+    with store.transaction() as con:
+        take(con, first, "take", "in_progress")
+
+
+def test_a_task_can_be_taken_once_what_it_builds_on_is_done(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    first = world.task(story, "done")
+    second = world.task(story, builds_on=[first])
+    world.save(store)
+    with store.transaction() as con:
+        take(con, second, "take", "in_progress")
+    assert state(store, second) == "in_progress"
+
+
+@pytest.mark.rule("R7.1-3")
+def test_EpicReviewedInOrder_is_refused(store: Store):
+    world = World()
+    epic = world.epic("code_review")
+    world.save(store)
+    with refused(store, "EpicReviewedInOrder") as con:
+        take(con, epic, "code-approved", "qa_review")
+    with store.transaction() as con:
+        passes(con, epic, DEV)
+        take(con, epic, "code-approved", "qa_review")
+
+
+def test_TaskReviewedInOrder_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "code_review")
+    world.save(store)
+    with refused(store, "TaskReviewedInOrder") as con:
+        take(con, task, "code-approved", "qa_review")
+    with store.transaction() as con:
+        passes(con, task, DEV)
+        take(con, task, "code-approved", "qa_review")
+
+
+@pytest.mark.rule("R6.5-2")
+def test_TaskReviewedInOrder_includes_CI_where_it_is_required(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "ci", requires_ci=True)
+    world.save(store)
+    with refused(store, "TaskReviewedInOrder") as con:
+        take(con, task, "ci-passed", "release")
+    with store.transaction() as con:
+        passes(con, task, "ci")
+        take(con, task, "ci-passed", "release")
+
+
+@pytest.mark.rule("R7.4-3")
+def test_OldApprovalsAreGone_is_refused(store: Store):
+    world = World()
+    epic = world.epic("code_review")
+    world.save(store)
+    with refused(store, "OldApprovalsAreGone") as con:
+        take(con, epic, "code-findings", "in_progress")
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ?", (epic,))
+        take(con, epic, "code-findings", "in_progress")
+
+
+@pytest.mark.rule("R7.4-4")
+def test_ManualNeedsApproval_is_refused(store: Store):
+    world = World()
+    epic = world.epic("release", approval="owner")
+    world.save(store)
+    with refused(store, "ManualNeedsApproval") as con:
+        result(con, epic, "merge", ok=1, sha=SHA, base=MAIN)
+        take(con, epic, "merged", "done", turn=0)
+    with store.transaction() as con:
+        passes(con, epic, "approval")
+        result(con, epic, "merge", ok=1, sha=SHA, base=MAIN)
+        take(con, epic, "merged", "done", turn=0)
+
+
+def test_PlanCoversTheStory_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic(), rules=2)
+    task = world.task(story, covers=[1])
+    world.save(store)
+    with refused(store, "PlanCoversTheStory") as con:
+        take(con, task, "take", "in_progress")
+    with store.transaction() as con:
+        create(con, "task", story, covers=[2])
+        take(con, task, "take", "in_progress")
+
+
+def test_EveryRuleHasATest_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic(), rules=2)
+    task = world.task(story, "done", tested=False)
+    world.save(store)
+
+    def tested(con: sqlite3.Connection, *rules: int) -> None:
+        commit = result(con, task, "commit", sha=SHA, branch="task")
+        for rule in rules:
+            insert(con, "rule_test", result=commit, story=story, rule=rule, test=f"test_{rule}")
+
+    with refused(store, "EveryRuleHasATest") as con:
+        tested(con, 1)
+        take(con, story, "built", "product_review")
+    with store.transaction() as con:
+        tested(con, 1, 2)
+        take(con, story, "built", "product_review")
+
+
+def test_EveryRuleHasATest_waits_for_a_rule_that_came_in_the_review(store: Store):
+    world = World()
+    epic = world.epic("product_review")
+    story = world.story(epic, "product_review")
+    world.task(story, "done")
+    world.save(store)
+    with store.transaction() as con:
+        agree(con, story, version(con, story, rules=[1, 2]))
+        take(con, epic, "product-findings", "in_progress")
+        take(con, story, "product-findings", "in_progress")
+    with refused(store, "EveryRuleHasATest") as con:
+        take(con, story, "built", "product_review")
+
+
+def test_EveryRuleHasATest_holds_back_a_story_that_got_a_rule_in_the_review(store: Store):
+    world = World()
+    story = world.story(world.epic("product_review"), "product_review")
+    world.task(story, "done")
+    world.save(store)
+    with store.transaction() as con:
+        agree(con, story, version(con, story, rules=[1, 2]))
+    with refused(store, "EveryRuleHasATest") as con:
+        take(con, story, "product-approved", "done")
+    with store.transaction() as con:
+        agree(con, story, version(con, story, rules=[1]))
+        take(con, story, "product-approved", "done")
+
+
+def test_YouAgreedToThisVersion_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic(), "ready", agreed=False)
+    world.save(store)
+    with refused(store, "YouAgreedToThisVersion") as con:
+        take(con, story, "started", "in_progress")
+    with store.transaction() as con:
+        agree(con, story)
+        take(con, story, "started", "in_progress")
+
+
+def test_YouAgreedToThisVersion_needs_a_new_yes_for_a_new_version(store: Store):
+    world = World()
+    epic = world.epic("ready")
+    world.save(store)
+    with refused(store, "YouAgreedToThisVersion") as con:
+        version(con, epic)
+        take(con, epic, "started", "in_progress")
+    with store.transaction() as con:
+        agree(con, epic, version(con, epic))
+        take(con, epic, "started", "in_progress")
+
+
+@pytest.mark.rule("R4.4-6")
+def test_EveryWaitHasAReason_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    nothing = {"waits_for": None, "waits_since": None}
+    with refused(store, "EveryWaitHasAReason") as con:
+        take(con, task, "take", "in_progress", **nothing)
+    with refused(store, "EveryWaitHasAReason") as con:  # Blocked waits for a question
+        take(con, task, "ask", "blocked", came_from="ready")
+    with store.transaction() as con:  # or somebody is working on it
+        step = begin_step(con)
+        move(con, step, task, "take", "in_progress", **nothing)
+        insert(con, "work", id=step, ticket=task, visit=step, role="coder", employee="Ada")
+        end_step(con, step, task, "take")
+
+
+# ---- content --------------------------------------------------------------------------------------------------------
+
+
+def test_StoryChangesOnlyInReview_is_refused(store: Store):
+    world = World()
+    building, reviewed = world.epic(), world.epic("product_review")
+    story, in_review = world.story(building), world.story(reviewed, "product_review")
+    done = world.story(reviewed, "done")
+    for built in (in_review, done):
+        world.task(built, "done")
+    world.save(store)
+    for fixed in (building, story, done):
+        with refused(store, "StoryChangesOnlyInReview") as con:
+            version(con, fixed, rules=[1])
+    with refused(store, "StoryChangesOnlyInReview") as con:  # a new story is a change too
+        create(con, "story", building, rules=[1])
+    with store.transaction() as con:
+        version(con, in_review, rules=[1])
+
+
+def test_PlanIsFixed_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    task = world.task(story, "in_progress")
+    asks_owner = world.task(story, "blocked", came_from="in_progress", asked="owner")
+    waiting = world.task(story)
+    world.save(store)
+    for fixed in (task, asks_owner, waiting):
+        with refused(store, "PlanIsFixed") as con:
+            version(con, fixed, covers=[1])
+    with store.transaction() as con:
+        ask(con, task)
+        version(con, task, covers=[1])
+
+
+def test_PlanIsFixed_from_the_step_that_creates_the_task(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+    with store.transaction() as con:
+        bare = create(con, "task", epic, plan=False)
+    with refused(store, "PlanIsFixed") as con:
+        version(con, bare)
+    with store.transaction() as con:
+        create(con, "task", epic)
+
+
+def test_PlanHasNoCycle_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    first = world.task(story, "blocked", came_from="in_progress")
+    second = world.task(story, builds_on=[first])
+    third = world.task(story, builds_on=[second])
+    other = world.task(story, "done")
+    world.save(store)
+    for circle in (first, second, third):
+        with refused(store, "PlanHasNoCycle") as con:
+            version(con, first, covers=[1], builds_on=[circle])
+    with store.transaction() as con:
+        version(con, first, covers=[1], builds_on=[other])
+
+
+def test_MergedIsWhatPassed_is_refused(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    task = world.task(story, "release")
+    world.save(store)
+    with refused(store, "MergedIsWhatPassed") as con:
+        result(con, task, "merge", ok=1, sha="another")
+    with refused(store, "MergedIsWhatPassed") as con:  # nothing is done without its merge
+        take(con, task, "merged", "done")
+    with store.transaction() as con:
+        result(con, task, "merge", ok=1, sha=SHA)
+        take(con, task, "merged", "done")
+
+
+def test_MergedOnLatestMain_is_refused(store: Store):
+    world = World()
+    epic = world.epic("release")
+    world.save(store)
+    with refused(store, "MergedOnLatestMain") as con:
+        result(con, epic, "merge", ok=1, sha=SHA, base="m2")
+    with store.transaction() as con:
+        result(con, epic, "merge", ok=1, sha=SHA, base=MAIN)
+
+
+def test_MergedOnLatestMain_also_counts_for_a_merge_of_another_visit(store: Store):
+    world = World()
+    epic = world.epic("release")
+    world.save(store)
+    with store.transaction() as con:  # it's only kept
+        old = con.execute("SELECT min(id) FROM step").fetchone()[0]
+        result(con, epic, "merge", visit=old, ok=1, sha=SHA, base="m2")
+    with refused(store, "MergedOnLatestMain") as con:
+        take(con, epic, "merged", "done", turn=0)
+    with store.transaction() as con:
+        result(con, epic, "merge", ok=1, sha=SHA, base=MAIN)
+        take(con, epic, "merged", "done", turn=0)
+
+
+@pytest.mark.rule("R7.1-4")
+def test_FindingsAreComplete_is_refused(store: Store):
+    world = World()
+    epic = world.epic("code_review")
+    world.save(store)
+
+    def review(con: sqlite3.Connection) -> int:
+        return result(con, epic, "review", role=DEV, ok=0, sha=SHA, changed_tests="[]")
+
+    with refused(store, "FindingsAreComplete") as con:  # it has findings, and doesn't say which
+        review(con)
+        con.execute("DELETE FROM passed WHERE ticket = ?", (epic,))
+        take(con, epic, "code-findings", "in_progress")
+    with store.transaction() as con:
+        reviewed = review(con)
+        finding(con, epic, reviewed)
+        finding(con, epic, reviewed)
+        con.execute("DELETE FROM passed WHERE ticket = ?", (epic,))
+        take(con, epic, "code-findings", "in_progress")
+    with refused(store, "FindingsAreComplete") as con:  # and none comes later
+        finding(con, epic, reviewed)
+
+
+# ---- steps and history ----------------------------------------------------------------------------------------------
+
+
+def test_a_state_change_without_history_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    with refused(store, "no-state-without-a-step") as con:
+        con.execute("UPDATE ticket SET state = 'in_progress' WHERE id = ?", (task,))
+    with refused(store, "no-state-without-history") as con:
+        step = begin_step(con)
+        con.execute("UPDATE ticket SET state = 'in_progress', step = ?, visit = ? WHERE id = ?", (step, step, task))
+    with refused(store, "history-is-what-happened") as con:
+        step = begin_step(con)
+        insert(con, "move", step=step, ticket=task, name="take", from_state="ready", to_state="in_progress")
+        end_step(con, step, task, "take")
+    before = contents(store)
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"), store.transaction() as con:
+        move(con, begin_step(con), task, "take", "in_progress")  # the row of the step is missing
+    assert contents(store) == before
+
+
+def test_a_line_that_did_not_happen_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    for made_up in ("in_progress", ""):
+        with refused(store, "history-is-what-happened") as con:
+            step = begin_step(con)
+            insert(con, "move", step=step, ticket=task, name="x", from_state=made_up, to_state="code_review")
+            move(con, step, task, "take", "in_progress")
+            end_step(con, step, task, "take")
+    with refused(store, "history-is-what-happened") as con:  # a new ticket comes from nowhere
+        insert(con, "move", step=begin_step(con), ticket=99, name="take", from_state="ready", to_state="in_progress")
+
+
+def test_a_step_is_over_once_it_is_written(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    with refused(store, "history-only-grows") as con:
+        step = begin_step(con)
+        move(con, step, task, "take", "in_progress")
+        end_step(con, step, task, "take")
+        move(con, step, task, "built", "code_review")
+
+
+def test_a_step_moves_a_ticket_by_its_own_name(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    with refused(store, "history-is-what-happened") as con:  # nothing moved
+        end_step(con, begin_step(con), task, "take")
+    with refused(store, "history-is-what-happened") as con:
+        step = begin_step(con)
+        move(con, step, task, "take", "in_progress")
+        end_step(con, step, task, "built")
+
+
+def test_a_step_moves_only_tickets_of_its_epic(store: Store):
+    world = World()
+    first, second = world.epic("ready"), world.epic("ready")
+    world.save(store)
+    with refused(store, "one-epic-in-a-step") as con:
+        step = begin_step(con)
+        move(con, step, first, "started", "in_progress")
+        end_step(con, step, second, "started")
+
+
+@pytest.mark.rule("R4.8-1")
+def test_history_cannot_be_changed_or_removed(store: Store):
+    world = World()
+    epic = world.epic("code_review")
+    world.save(store)
+    for table in ("step", "move", "event"):
+        with refused(store, "history-only-grows") as con:
+            con.execute(f"DELETE FROM {table}")
+    for change in ("UPDATE step SET name = 'x'", "UPDATE move SET name = 'x'", "UPDATE event SET at = 'x'"):
+        with refused(store, "history-only-grows") as con:
+            con.execute(change)
+    with store.transaction() as con:
+        insert(con, "turn", id=event(con), epic=epic)
+        insert(con, "reorder", id=event(con), role=PM, old_order="[1]", new_order="[1]")
+    for change in (
+        "DELETE FROM turn",
+        "UPDATE turn SET id = 1",
+        "DELETE FROM reorder",
+        "UPDATE reorder SET role = 'x'",
+    ):
+        with refused(store, "history-only-grows") as con:
+            con.execute(change)
+    with refused(store, "history-only-grows") as con:
+        con.execute("REPLACE INTO step SELECT * FROM step")
+    for change in ("DELETE FROM result", "UPDATE result SET ok = 0", "UPDATE version SET text = 'x'"):
+        with refused(store, "what-was-handed-in-stays") as con:
+            con.execute(change)
+    with refused(store, "tickets-are-kept") as con:
+        con.execute("DELETE FROM ticket WHERE id = ?", (epic,))
+
+
+def test_a_version_is_written_at_once(store: Store):
+    world = World()
+    story = world.story(world.epic("backlog"), "backlog")
+    world.save(store)
+    with refused(store, "what-was-handed-in-stays") as con:
+        event(con)
+        insert(con, "rule", story=story, version=1, number=2, text="One more")
+
+
+def test_a_move_that_is_not_defined_is_refused(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    with refused(store, "move-is-defined") as con:
+        take(con, task, "take", "code_review")
+    with refused(store, "move-is-defined") as con:
+        take(con, task, "built", "in_progress")
+    with store.transaction() as con:
+        take(con, task, "take", "in_progress")
+
+
+def test_a_new_state_is_a_new_visit(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()))
+    world.save(store)
+    with store.transaction() as con:
+        old = con.execute("SELECT visit FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+    with refused(store, "a-new-state-is-a-new-visit") as con:
+        take(con, task, "take", "in_progress", visit=old)
+    with store.transaction() as con:
+        ask(con, task)
+        take(con, task, "answered", "ready", visit=old)
+
+
+def test_an_approval_needs_its_result(store: Store):
+    world = World()
+    task = world.task(world.story(world.epic()), "code_review")
+    world.save(store)
+    with refused(store, "approval-has-a-result") as con:
+        reviewed = result(con, task, "review", role=DEV, ok=0, sha=SHA, changed_tests="[]")
+        insert(con, "passed", ticket=task, who=DEV, result=reviewed)
+    with refused(store, "approval-has-a-result") as con:
+        before = passes(con, task, DEV)
+        passes(con, task, "ci")
+        con.execute("UPDATE passed SET result = ? WHERE who = 'ci'", (before,))
+
+
+def test_a_new_ticket_starts_in_a_step_and_at_the_beginning(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+
+    def ticket(con: sqlite3.Connection, step: int, **values: int | str) -> None:
+        there = {"id": 9, "level": "task", "parent": epic, "epic": epic, "state": "ready", "visit": step, "step": step}
+        insert(con, "ticket", **there | values)
+
+    def line(con: sqlite3.Connection, step: int, to: str = "ready") -> None:
+        insert(con, "move", step=step, ticket=9, name="created", from_state="", to_state=to)
+
+    with store.transaction() as con:
+        old = con.execute("SELECT max(id) FROM step").fetchone()[0]
+    with refused(store, "no-state-without-a-step") as con:
+        ticket(con, old)
+    with refused(store, "no-state-without-history") as con:
+        ticket(con, begin_step(con))
+    with refused(store, "move-is-defined") as con:
+        step = begin_step(con)
+        line(con, step, "in_progress")
+        ticket(con, step, state="in_progress")
+    with refused(store, "a-new-state-is-a-new-visit") as con:
+        step = begin_step(con)
+        line(con, step)
+        ticket(con, step, visit=old)
+
+
+def test_a_ticket_stays_in_its_epic(store: Store):
+    world = World()
+    first, second = world.epic(), world.epic()
+    story, other = world.story(first), world.story(second)
+    task, foreign = world.task(story), world.task(other)
+    world.save(store)
+    with refused(store, "ticket-is-in-its-epic") as con:
+        create(con, "story", story)
+    with refused(store, "ticket-is-in-its-epic") as con:
+        create(con, "task", task)
+    with refused(store, "ticket-is-in-its-epic") as con:
+        create(con, "task", story, covers=[1], builds_on=[foreign])
+    with refused(store, "ticket-is-in-its-epic") as con:
+        con.execute("UPDATE ticket SET parent = ? WHERE id = ?", (other, task))
+    with store.transaction() as con:
+        create(con, "task", story, covers=[1], builds_on=[task])
+
+
+def test_versions_count_up(store: Store):
+    world = World()
+    epic = world.epic("backlog")
+    world.save(store)
+    with refused(store, "versions-count-up") as con:
+        insert(con, "version", ticket=epic, number=3, event=event(con), title="Third", text="after the first")
+
+
+def test_a_whole_epic_is_cancelled_in_one_step(store: Store):
+    world = World()
+    epic = world.epic()
+    first, second = world.story(epic), world.story(epic)
+    done = world.task(first, "done")
+    tasks = [world.task(first, "in_progress"), world.task(second), world.task(epic, "blocked", came_from="ready")]
+    world.save(store)
+    with store.transaction() as con:
+        step = begin_step(con)
+        for ticket in (epic, first, second, *tasks):
+            move(con, step, ticket, "cancel", "cancelled")
+        end_step(con, step, epic, "cancel")
+    assert {state(store, ticket) for ticket in (epic, first, second, *tasks)} == {"cancelled"}
+    assert state(store, done) == "done"
+
+
+@pytest.mark.parametrize("level", ["epic", "story", "task"])
+def test_a_world_can_have_a_ticket_in_every_state(tmp_path: Path, level: str):
+    machine = document.read(WORKFLOW).machines[level]  # pyright: ignore[reportArgumentType]
+    places = [(at, None) for at in machine.states if at != "blocked"]
+    # a ticket is only blocked in a state that leads there; from Release, that's an epic waiting for its approval
+    places += [("blocked", at) for of, at, _, to in sorted(defined_moves()) if (of, to) == (level, "blocked")]
+    places = list(dict.fromkeys(places))
+    for number, (at, came_from) in enumerate(places):
+        world = World()
+        if level == "epic":
+            world.epic(at, came_from=came_from)
+        else:
+            before = {"backlog", "ready"} if level == "story" else set[str]()
+            epic = world.epic("ready" if (came_from or at) in before else "in_progress")
+            if level == "story":
+                story = world.story(epic, at, came_from=came_from)
+                if (came_from or at) in {"product_review", "done"}:
+                    world.task(story, "done")
+            else:
+                world.task(world.story(epic), at, came_from=came_from)
+        with Store.open(tmp_path / f"{number}.db") as store:
+            store.allow(defined_moves())
+            world.save(store)
+
+
+def test_a_constraint_is_named_after_an_assumption_or_like_this():
+    schema = SCHEMA.read_text()
+    others = rules.refusals(schema) - rules.constraints(schema)
+    assert all(re.fullmatch(r"[a-z-]+", name) for name in others)

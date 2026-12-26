@@ -6,8 +6,8 @@
 
 | Gate | What it runs | When |
 |---|---|---|
-| `check` | lint, unit tests, the state machines, the connectors' test suites, TLC | all the time |
-| `verify` | everything in `check`, whole epics from start to finish, the website in a real browser, real containers and worktrees | in CI, for every epic |
+| `check` | lint, unit tests, the state machines, whole epics played by scripted agents, crashes of the main epic, the connectors' test suites, TLC, and the comparison of the code with the model of a small epic | all the time |
+| `verify` | everything in `check`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, real containers and worktrees | in CI, for every epic |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
@@ -42,6 +42,9 @@ When a model decides wrongly in real use, that case becomes a new example.
 
 - The swarm is killed after every single step of an epic and started again. The epic has to end the same way, with nothing
   lost and nothing sent twice.
+- It's really killed, after everything it saves. A crash while it recovers from the last one is tested too.
+- `check` does this for the main epic, which goes through every state but Blocked and Cancelled. `verify` does it for every
+  detour as well: findings, questions, failures, cancelling and clashes.
 
 ## 5. Isolation
 
@@ -50,15 +53,17 @@ When a model decides wrongly in real use, that case becomes a new example.
 
 ## 6. Rules and assumptions
 
-- Every rule in `docs/design` has a test that names it, or is on a list with the reason why it can't be tested. Otherwise
-  `check` fails.
-- Every assumption marked "(code)" has a test that names it.
+- Every rule in `docs/design` has a test that names it, or is on [a list](../../checks/untested.toml) with the reason why it
+  has none and the step of the [build order](../implementation/build-order.md) that brings one. Otherwise `check` fails. It
+  also fails when a rule on the list has a test by now.
+- Every assumption marked "(code)" has a test that names it, or is on the same list.
 - For every constraint in the database, a test writes to the database directly and tries to break it. It has to be refused.
-- Every assumption is either a constraint, checked before saving, or on a list with the reason why the database can't check
-  it.
+- Every assumption is either a constraint or on the list with the reason why the database can't check it.
+  It has a step there when a later one will test it.
+- Every check of the [workflow](workflow.md) in sections 6 and 7 has a test that breaks something and sees it fail.
 
 ## 7. Staying fast
 
 - Proofs of migrations run when a migration is written, not in `check`. There, only their hashes are compared.
-- TLC and the deliberately broken workflows only run when the workflow or its models have changed.
+- TLC, the deliberately broken workflows, the comparison and the crashes only run when something they read has changed.
 - Tests that don't depend on each other run side by side.
