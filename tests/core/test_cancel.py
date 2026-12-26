@@ -50,7 +50,7 @@ def test_a_running_merge_is_finished_first(running: Running):
     with pytest.raises(NotAllowed, match="being cancelled"):
         running.hand(TakeWork, ready, role="coder", employee="Ada")
     running.restart()  # the request is saved
-    running.hand(MergeResult, merging, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, merging, role="swarm", ok=True, sha=SHA, merged="m1")
     assert running.names() == [(merging, "merged"), (story, "cancel")]
     assert states(running, epic, story, merging, ready) == ["in_progress", "cancelled", "done", "cancelled"]
 

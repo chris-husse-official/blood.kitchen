@@ -26,10 +26,15 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
 - When all slots of a gate are taken, a run waits for one. The agent waits with it, and the record says who holds the
   slots.
 - Waiting doesn't count towards the time a gate took.
-- A slot is free again as soon as its run ends, however it ends, a crash included.
+- The gate itself holds its slot, from inside its container. So the slot is free again as soon as the gate ends, however
+  it ends. A gate that goes on after the swarm was killed keeps its slot until it's gone.
+- When swarms set different numbers of slots for a gate, each keeps to its own number. Together they never run more than
+  the largest one.
 - A run that gives no output for too long is stopped. How long is set for each gate.
-- A full pass is saved for its commit, and the gate isn't run again for the same commit.
-- An agent starts a gate through the swarm's command-line tool, which takes the slot. That's the only way to run one.
+- A full pass is saved for the content it ran on, and the gate isn't run again for the same content, whichever commit
+  has it. When files changed while the gate ran, a pass isn't saved, since nobody knows what it passed on.
+- An agent starts a gate through the swarm's command-line tool, and then waits for its result. That's the only way to
+  run one.
 - Tests an agent runs one by one while it's coding need no slot.
 - Gates that run in the project's own CI need no slot on the machine.
 
@@ -56,9 +61,16 @@ Answers to you never wait for a coder to finish: only coders count towards the m
 
 ## 6. When something fails
 
-- A run that takes too long is stopped and counts as failed.
-- A failed run is tried again, with growing pauses. After three failures the ticket is stuck.
-- When a provider's usage limit is reached, only work for that provider waits, until the limit resets.
+| What happened | What is done | Counts as a try |
+|---|---|---|
+| the time was up, the agent ended without a result, its container broke | tried again after 1 minute, then after 5. The third time the ticket is stuck | yes |
+| a lost connection, a busy provider | the same, once the agent's own tries are over | yes |
+| a usage limit | all work for that provider waits until the reset, or 15 minutes if it doesn't say when | no |
+| a sign-in that is refused | all work for that provider waits until the next start | no |
+| the swarm was stopped or killed | it goes on at the next start | no |
+| the ticket moved on while an agent worked on it | the agent is stopped | no |
+
+Work for other providers goes on.
 
 ## 7. Measuring
 

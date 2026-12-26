@@ -12,8 +12,10 @@ from typing import Any
 
 from statemachine.exceptions import TransitionNotAllowed
 
-from swarm_cafe.core import handin
-from swarm_cafe.core.inputs import Input, MainMoved, Reorder
+from swarm_cafe.core import handin, runs, shown
+from swarm_cafe.core.inputs import Input, MainMoved, ProviderReady, Reorder
+from swarm_cafe.core.runs import ProviderWait, Run, Work
+from swarm_cafe.core.shown import Shown, Task
 from swarm_cafe.core.steps import Step, insert, new_event, take
 from swarm_cafe.store import facts as stored
 from swarm_cafe.store.db import Refused, Store
@@ -42,6 +44,7 @@ class Waiting:
     role: str | None  # who has to act; None: it waits for other tickets, or for a model
     reason: str
     since: datetime
+    not_before: datetime | None = None  # after a failed try: when the next one may start
 
 
 class Core:
@@ -64,7 +67,7 @@ class Core:
 
     def hand_in(self, given: Input) -> int:
         """Saves it and gives back its number. It moves nothing yet. `NotAllowed` says why something isn't taken."""
-        ticket = None if isinstance(given, MainMoved | Reorder) else given.ticket
+        ticket = None if isinstance(given, MainMoved | Reorder | ProviderReady) else given.ticket
         try:
             with self._store.transaction() as con:
                 known = con.execute("SELECT id FROM event WHERE input = ?", (given.id,)).fetchone()
@@ -250,16 +253,17 @@ class Core:
         with self._store.transaction() as con:
             asked = {question.ticket: question for question in self._open_questions(con)}
             rows = con.execute(
-                """SELECT t.id, t.waits_for, v.at FROM ticket t
+                """SELECT t.id, t.waits_for, v.at, p.until FROM ticket t LEFT JOIN pause p ON p.ticket = t.id
                   JOIN ticket e ON e.id = t.epic JOIN event v ON v.id = t.waits_since
                   WHERE t.state NOT IN ('done', 'cancelled')
                     AND NOT EXISTS (SELECT 1 FROM work WHERE ticket = t.id AND ended IS NULL)
                   ORDER BY e.priority, e.id, t.id"""
             ).fetchall()
-            for ticket, reason, at in rows:
+            for ticket, reason, at, until in rows:
+                not_before = None if until is None else datetime.fromisoformat(until)
                 if ticket in asked:
                     names = " and ".join(asked[ticket].transitions)
-                    found.append(Waiting(ticket, None, f"a model to decide {names}", asked[ticket].since))
+                    found.append(Waiting(ticket, None, f"a model to decide {names}", asked[ticket].since, not_before))
                     continue
                 facts = stored.load(con, ticket)
                 role = None if ticket in self._refused else has_to_act(facts)
@@ -269,8 +273,54 @@ class Core:
                         reason = choice.waits_for or reason
                     elif ticket in facts.answered:
                         reason = choice.asked["answered"].reason
-                found.append(Waiting(ticket, role, reason, datetime.fromisoformat(at)))
+                found.append(Waiting(ticket, role, reason, datetime.fromisoformat(at), not_before))
         return found
+
+    # ---- work and runs ----------------------------------------------------------------------------------------------
+
+    def work(self, ticket: int) -> Work | None:
+        """The work on this ticket that hasn't ended. `take` ends that of a Ready task, and starts the next one."""
+        with self._store.transaction() as con:
+            return runs.open_work(con, ticket)
+
+    def open_work(self) -> list[Work]:
+        with self._store.transaction() as con:
+            return runs.all_open_work(con)
+
+    def open_runs(self) -> list[Run]:
+        with self._store.transaction() as con:
+            return runs.open_runs(con)
+
+    def passed(self, gate: str, command: str, tree: str) -> bool:
+        """Whether this gate, with this command, has passed on exactly this content before."""
+        with self._store.transaction() as con:
+            return runs.passed(con, gate, command, tree)
+
+    def providers_waiting(self) -> dict[str, ProviderWait]:
+        """The providers that can't be used now, by their names."""
+        with self._store.transaction() as con:
+            return runs.providers_waiting(con, self._clock())
+
+    # ---- what is saved about a ticket --------------------------------------------------------------------------------
+
+    def task(self, ticket: int) -> Task | None:
+        """None: it's no task."""
+        with self._store.transaction() as con:
+            return shown.task(con, ticket)
+
+    def is_final(self, ticket: int) -> bool:
+        with self._store.transaction() as con:
+            return shown.is_final(con, ticket)
+
+    def shown(self, ticket: int) -> Shown | None:
+        """All that somebody who works on it gets to see. None: there is no such ticket."""
+        with self._store.transaction() as con:
+            return shown.shown(con, ticket)
+
+    def wrong_tests(self, ticket: int, tests: Mapping[int, tuple[str, ...]]) -> str | None:
+        """Why a commit that names these tests, by their rules, would be refused."""
+        with self._store.transaction() as con:
+            return handin.wrong_tests(con, stored.load(con, ticket), tests)
 
     def _now(self) -> str:
         return self._clock().isoformat()
@@ -284,4 +334,6 @@ def _broken(error: Exception) -> str:
 def _plain(value: object) -> object:
     if isinstance(value, frozenset | set):
         return sorted(value)  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if isinstance(value, datetime):
+        return value.isoformat()
     raise TypeError(f"{value!r} can't be saved")

@@ -352,6 +352,41 @@ def repeated(folder: Path, script: Script, core: type[Repeating] = Repeating) ->
     return repeating.kinds
 
 
+def runs(running: Running) -> None:
+    """What only comes in when real agents and gates run: one that is stopped by a limit, and one that checks."""
+    world, task = a_ticket(T, S.IN_PROGRESS)
+    running.save(world)
+    model: dict[str, Any] = {"provider": "claude", "model": "opus", "effort": None}
+    for number, reason in enumerate(("usage_limit", None)):
+        work = running.hand(i.TakeWork, task, role=CODER, employee="Ada")
+        run = running.hand(i.RunStarted, task, work=work, file=f"{number}.ndjson", **model)
+        if reason is None:
+            ran: dict[str, Any] = {"waited": 0.0, "seconds": 1.0, "file": "g.log"}
+            running.hand(i.GateEnded, task, run=run, gate="check", command="just check", tree="t1", ok=True, **ran)
+            running.hand(i.Interrupted, task, role=CODER, work=work, reason="stopped")
+            running.hand(i.RunEnded, task, run=run, how="interrupted")
+        else:
+            then = i.Interrupted(id="", ticket=task, role=CODER, reason=reason)
+            running.hand(i.RunEnded, task, run=run, how="interrupted", then=then)
+            running.hand(i.ProviderReady, provider="claude")
+
+
+def repeated_runs(folder: Path) -> set[type]:
+    folder.mkdir()
+    plain, again = Running(folder / "expected.db"), Running(folder / "swarm.db")
+    repeating = Repeating(again.store, again._clock, again.machines)
+    repeating.kinds = set()
+    again.core = repeating
+    try:
+        for running in (plain, again):
+            runs(running)
+        assert saved(again.store) == saved(plain.store)
+    finally:
+        plain.store.close()
+        again.store.close()
+    return repeating.kinds
+
+
 def test_every_kind_of_work_is_interrupted_and_repeated(in_memory: Path):
     names = [
         "a task isn't needed any more",
@@ -368,6 +403,7 @@ def test_every_kind_of_work_is_interrupted_and_repeated(in_memory: Path):
         SEVERAL["somebody else moves main"],
     ]
     kinds = [kind for n, script in enumerate(scripts) for kind in repeated(in_memory / str(n), script)]
+    kinds += repeated_runs(in_memory / "runs")
     assert set(kinds) == set(get_args(i.Input.__value__))
 
 

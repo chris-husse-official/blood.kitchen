@@ -12,4 +12,13 @@ build:
 verify *args:
     @just omc gate run verify "$@"
 
+# Real agents on real models, only on demand. Needs Docker and CLAUDE_CODE_OAUTH_TOKEN, or a sign-in in the namespace `e2e`
+e2e-tests *args:
+    @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m pytest tests/e2e -m e2e "$@"
+
+# Have a real coder build one task in a repository of yours. The first line of the file is the task's title
+[no-cd]
+try-task repository task-file:
+    @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; PYTHONPATH={{ quote(justfile_directory()) }} uv run --frozen --project {{ quote(justfile_directory()) }} python -P -m checks.try_task "$@"
+
 import 'omc/omc.just'

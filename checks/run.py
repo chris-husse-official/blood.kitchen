@@ -20,6 +20,9 @@ QUIET = 15.0  # seconds until a running part shows its progress again; with the 
 # what always runs also writes down what it saw of the machines, for the part that looks for gaps
 PYTEST = [sys.executable, "-m", "pytest", "-n", "6", "--seen", "pytest", "-m"]
 
+# the tests that have no part of their own
+ALWAYS = "not tlc and not crash and not gaps and not docker and not e2e"
+
 
 @dataclass(frozen=True)
 class Part:
@@ -69,8 +72,8 @@ CRASHES = [sys.executable, "-m", "pytest", "tests/crash", "-n"]
 SEARCHES = [sys.executable, "-m", "pytest", "tests/checks/test_models.py", "-m"]
 
 PARTS: dict[str, Part] = {
-    "pytest": Part([*PYTEST, "not slow and not tlc and not crash and not gaps"], 6, None, {"check"}),
-    "pytest-all": Part([*PYTEST, "not tlc and not crash and not gaps"], 6, None, {"verify"}),
+    "pytest": Part([*PYTEST, f"not slow and {ALWAYS}"], 6, None, {"check"}),
+    "pytest-all": Part([*PYTEST, ALWAYS], 6, None, {"verify"}),
     "gaps": Part(
         [sys.executable, "-m", "pytest", "tests/checks/test_no_gaps.py", "-m", "gaps"],
         1,
@@ -96,6 +99,8 @@ PARTS: dict[str, Part] = {
         [*CODE, "docs/implementation/epics.*", "tests/support/*.py", REPLAYED, PLUGIN],
         {"check", "verify"},
     ),
+    # Docker, the machine's network and the internet can change without any file of ours
+    "docker": Part([sys.executable, "-m", "pytest", "tests/docker", "-n", "4", "-m", "docker"], 4, None, {"verify"}),
     "pyright": Part([sys.executable, "-m", "pyright"], 2, None, {"check", "verify"}),
     "links": Part(["just", "links-check"], 1, None, {"check", "verify"}),
     "ruff-check": Part([sys.executable, "-m", "ruff", "check", "."], 1, None, {"check", "verify"}),

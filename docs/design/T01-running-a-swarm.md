@@ -8,6 +8,9 @@
 - [R1.1-3] `swarmcafe check` says whether the settings and sign-ins are ready to use.
 - [R1.1-4] `swarmcafe serve` starts the swarm.
 - [R1.1-5] When a command refuses to do something, it says what's wrong and how to fix it.
+- [R1.1-6] `swarmcafe remove` removes a namespace and everything in it. While its swarm is running, it refuses and says
+  so.
+  (owner 2026-12-26)
 
 ### T1.2 Starting
 

@@ -47,8 +47,10 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 
 ## 6. How a request ends
 
-- A request for work ends when its result is handed in. The core checks that the result is complete, and says what is
-  missing if it isn't.
+- A request for work ends when its result is handed in, or a question. The core checks that the result is complete, and
+  says what is missing if it isn't.
+- Check belongs to a coder's hand-in. If it fails, nothing is handed in: the coder gets its output and goes on in the
+  same session. If it fails ten times in a row, the task is stuck and the run ends.
 - An agent that stops without handing in a result is reminded once, in the same session. If there's still none, the run
   has failed. What happens then is in [Scheduling](scheduling.md).
 - An agent that was woken up for new messages is finished when it has gone through them. Unless it was tagged or has to
@@ -60,6 +62,15 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 - The worktree is set up on the machine before the agent starts, and mounted into the container. The agent finds the right
   branch checked out, with everything that was built before. How that works is in [Repository](repository.md).
 - The only sign-in in it is the one for the agent's model provider. No agent in a container has access to GitLab or GitHub.
+- Every run gets a new container, which is removed when the run ends. Only the worktree and the package folders stay.
+- A gate runs in a new container of its own, without any sign-in, also when an agent starts it. So it can't pass only
+  because of what the agent changed in its own container.
+- A second container beside each one owns its network. It sets the firewall and is the only one that could change it.
+  The agent or the gate only starts once the rules are set.
+- The rules refuse every address of the machine, all private networks and IPv6. The rest of the internet is open. Names
+  are looked up at public servers, because one in the local network can't be reached.
+- The image is built from the project's tools in the settings, with the swarm's own beside them. It's only built again
+  when one of them changes.
 - The CI agent works directly on the machine.
 - An agent that only reviews or answers can change files to try things out. These changes are never handed in, and are
   removed before the next request.

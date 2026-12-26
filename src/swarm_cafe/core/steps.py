@@ -4,6 +4,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from swarm_cafe.workflow import chart
@@ -65,6 +66,10 @@ def new_event(con: sqlite3.Connection, at: str, source: str | None = None) -> in
     return con.execute("INSERT INTO event (at, input) VALUES (?, ?) RETURNING id", (at, source)).fetchone()[0]
 
 
+def time_of(con: sqlite3.Connection, event: int) -> datetime:
+    return datetime.fromisoformat(con.execute("SELECT at FROM event WHERE id = ?", (event,)).fetchone()[0])
+
+
 def add_finding(con: sqlite3.Connection, event: int, ticket: int, what: str, place: str, fix: str, **more: Any) -> int:
     values = {"event": event, "ticket": ticket, "what": what, "place": place, "fix": fix} | more
     insert(con, "finding", **values)
@@ -97,6 +102,7 @@ class Writer:
         names = ", ".join(f"{column} = ?" for column in values)
         self.con.execute(f"UPDATE ticket SET {names} WHERE id = ?", [*values.values(), ticket.id])
         self.con.execute("UPDATE work SET ended = ? WHERE ticket = ? AND ended IS NULL", (self.id, ticket.id))
+        self.con.execute("DELETE FROM pause WHERE ticket = ?", (ticket.id,))
 
     def send(self, key: str, kind: str, **payload: Any) -> None:
         """Something to be sent after the commit. The key makes sure that it's never sent twice."""
@@ -224,7 +230,11 @@ class _Taking:
         self.con.execute("DELETE FROM passed WHERE ticket = ? AND who LIKE ?", (self.facts.ticket.id, who))
 
     def _lose_approval_if_fixed(self) -> None:
-        """Any run since the approval counts, also one that has to be repeated, or that was before a clash."""
+        """Any run since the approval counts, also one that has to be repeated, or that was before a clash.
+
+        Even a late one counts, the only exception to "a late result counts for nothing": its fixes are on the branch,
+        and nobody has approved them.
+        """
         self.con.execute(
             """DELETE FROM passed WHERE ticket = ? AND who = 'approval' AND EXISTS (
               SELECT 1 FROM result r WHERE r.ticket = passed.ticket AND r.id > passed.result

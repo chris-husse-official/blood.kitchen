@@ -479,10 +479,10 @@ Always true here:
 
 ### Task: in_progress
 
-A coder builds the task or fixes what came back, and check runs on the result. A task that came back waits here for any
-free coder, who takes it before new tasks.
+A coder builds the task or fixes what came back. Check runs when it hands in, and only what passes is committed. A task
+that came back waits here for any free coder, who takes it before new tasks.
 
-Leaves behind: a commit, the result of check, or a question.
+Leaves behind: a commit with the check it passed, a failed check, or a question.
 
 Always true here:
 

@@ -133,7 +133,8 @@ def test_every_name_in_the_schema_is_read_however_it_is_written():
     schema = """
       CONSTRAINT row_is_right CHECK (a > 0), -- CONSTRAINT NotThisOne
       CREATE UNIQUE INDEX only_one ON ticket (epic);
+      CREATE UNIQUE INDEX "one-of-these" ON ticket (epic);
       SELECT RAISE (ABORT, 'Never_Again'); SELECT RAISE(ABORT, 'like-this');
     """
-    assert rules.refusals(schema) == {"row_is_right", "only_one", "Never_Again", "like-this"}
+    assert rules.refusals(schema) == {"row_is_right", "only_one", "one-of-these", "Never_Again", "like-this"}
     assert rules.constraints(schema) == set()

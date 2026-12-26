@@ -15,7 +15,8 @@
 - **The limit of 10 messages** between employees without a word from you.
 - **`#instructions`** in every session.
 - **Every ticket's thread**, with agreeing, approving, asking for changes and answering questions in it.
-- **Telling you** when the team can't solve something, and when an epic is merged.
+- **Telling you** when the team can't solve something, when an epic is merged, and when work waits for a usage limit. The
+  waiting itself is there already.
 
 ## Not in this step
 
@@ -24,7 +25,7 @@ The website, and any external chat. Until step 5 you read and write on the comma
 ## Documents
 
 - `docs/architecture/chat.md`, `data.md` (section 6), `agents.md` (sections 4 to 6)
-- Rules: T3.1, T3.2, T3.3, T3.4, T3.5, T3.6, T4.2, T4.7, T5.1, T5.2, T5.3, T5.4, T5.5, T7.4, T11.3
+- Rules: T3.1, T3.2, T3.3, T3.4, T3.5, T3.6, T4.2, T4.7, T5.1, T5.2, T5.3, T5.4, T5.5, T7.4, R11.2-2, T11.3
 
 ## Done when
 

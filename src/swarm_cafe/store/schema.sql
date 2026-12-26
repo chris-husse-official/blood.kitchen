@@ -1,4 +1,4 @@
--- The database of swarm.cafe: docs/architecture/data.md, sections 1 to 5, and what still has to be sent.
+-- The database of swarm.cafe: docs/architecture/data.md, sections 1 to 5 and 8, and what still has to be sent.
 --
 -- A constraint named LikeThis protects the assumption of that name in docs/implementation/workflow.md. One named like-this
 -- protects the history and the way it's written.
@@ -152,6 +152,8 @@ CREATE TABLE result (
   employee TEXT,
   ok INTEGER CHECK (ok IN (0, 1)), -- passed, approved, merged, or without a problem
   sha TEXT, -- the commit it's about, or that was made
+  tree TEXT, -- the content that check ran on: Git's id of the whole tree
+  merged TEXT, -- the commit that a task became on the epic's branch
   branch TEXT,
   base TEXT, -- the version of main: what CI ran on, what was brought in, or what the epic was merged into
   text TEXT,
@@ -162,10 +164,12 @@ CREATE TABLE result (
   asked TEXT, -- the role a question is for
   question INTEGER REFERENCES result (id), -- the one a reply answers
   place TEXT CHECK (place IN ('chat', 'merge_request')), -- where an approval was given
+  late INTEGER NOT NULL DEFAULT 0 CHECK (late IN (0, 1)), -- its work had ended already, so it's only kept
 
   FOREIGN KEY (ticket, version) REFERENCES version (ticket, number),
   CHECK (ok IS NOT NULL OR kind NOT IN ('check', 'ci', 'review', 'approval', 'merge', 'main_checked', 'main_in')),
-  CHECK (sha IS NOT NULL OR kind NOT IN ('commit', 'check', 'ci', 'review', 'approval') AND (kind <> 'merge' OR ok = 0)),
+  CHECK (sha IS NOT NULL OR kind = 'check' AND ok = 0 AND tree IS NOT NULL -- a hand-in that check refused
+    OR kind NOT IN ('commit', 'check', 'ci', 'review', 'approval') AND (kind <> 'merge' OR ok = 0)),
   CHECK (text IS NOT NULL OR kind NOT IN ('question', 'reply', 'agreement', 'failure')),
   CHECK (kind <> 'commit' OR branch IS NOT NULL),
   CHECK (kind <> 'review' OR role IS NOT NULL AND changed_tests IS NOT NULL), -- whether the list is complete, only a test knows
@@ -239,6 +243,58 @@ CREATE TABLE work (
 ) STRICT;
 
 CREATE UNIQUE INDEX OneAgentAtATime ON work (ticket) WHERE ended IS NULL;
+
+-- ---- runs -----------------------------------------------------------------------------------------------------------
+
+-- An agent that was started for a piece of work. What happened in it is in its file.
+CREATE TABLE run (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  work INTEGER NOT NULL REFERENCES work (id),
+  ticket INTEGER NOT NULL REFERENCES ticket (id),
+  employee TEXT NOT NULL,
+  role TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effort TEXT, -- NULL: the provider's own default
+  file TEXT NOT NULL,
+  started TEXT NOT NULL,
+  ended TEXT,
+  how TEXT CHECK (how IN ('handed_in', 'asked', 'failed', 'interrupted')),
+  cost REAL,
+  CHECK ((ended IS NULL) = (how IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX "one-open-run" ON run (work) WHERE ended IS NULL;
+
+-- A gate that ran, such as check. A pass counts for the same content everywhere.
+CREATE TABLE gate_run (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  ticket INTEGER NOT NULL REFERENCES ticket (id),
+  run INTEGER REFERENCES run (id), -- the one that asked for it
+  gate TEXT NOT NULL,
+  command TEXT NOT NULL,
+  tree TEXT NOT NULL,
+  ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+  waited REAL NOT NULL, -- seconds until it had a slot
+  seconds REAL NOT NULL, -- without the waiting
+  file TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX gate_run_tree ON gate_run (tree);
+
+-- A ticket whose last try failed, and when the next one may start.
+CREATE TABLE pause (
+  ticket INTEGER PRIMARY KEY REFERENCES ticket (id),
+  until TEXT NOT NULL
+) STRICT;
+
+-- A provider that can't be used now.
+CREATE TABLE provider_wait (
+  provider TEXT PRIMARY KEY,
+  reason TEXT NOT NULL CHECK (reason IN ('usage_limit', 'sign_in')),
+  until TEXT, -- NULL: until somebody signs in again
+  CHECK ((reason = 'sign_in') = (until IS NULL))
+) STRICT, WITHOUT ROWID;
 
 -- ---- what models decide ---------------------------------------------------------------------------------------------
 
@@ -331,7 +387,7 @@ CREATE VIEW open_finding AS SELECT f.* FROM finding f
 -- the commit that may be merged: the one that passed CI, or QA Review where CI isn't required
 CREATE VIEW mergeable AS SELECT t.id AS ticket, t.level, t.visit, r.sha, r.base FROM ticket t
   JOIN passed p ON p.ticket = t.id AND p.who = iif(t.level = 'epic' OR t.requires_ci, 'ci', 'qa_lead')
-  JOIN result r ON r.id = p.result;
+  JOIN result r ON r.id = p.result AND r.late = 0;
 
 -- ---- moving a ticket ------------------------------------------------------------------------------------------------
 -- SQLite doesn't say in which order it runs several triggers, so each table has one, with its checks in order.
@@ -462,11 +518,12 @@ CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
       AND NOT EXISTS (SELECT 1 FROM passed WHERE ticket = e.id AND who = 'approval');
   SELECT RAISE (ABORT, 'MergedIsWhatPassed') FROM ticket t
     WHERE t.step = NEW.id AND t.state = 'done' AND t.level <> 'story' AND NOT EXISTS (
-      SELECT 1 FROM result r JOIN mergeable m USING (ticket, sha) WHERE r.ticket = t.id AND r.kind = 'merge' AND r.ok = 1);
+      SELECT 1 FROM result r JOIN mergeable m USING (ticket, sha) WHERE r.ticket = t.id AND r.kind = 'merge'
+        AND r.ok = 1 AND r.late = 0);
   SELECT RAISE (ABORT, 'MergedOnLatestMain') FROM ticket e
     WHERE e.step = NEW.id AND e.state = 'done' AND e.level = 'epic' AND NOT EXISTS (
       SELECT 1 FROM result r JOIN mergeable m USING (ticket, sha, base)
-      WHERE r.ticket = e.id AND r.kind = 'merge' AND r.ok = 1);
+      WHERE r.ticket = e.id AND r.kind = 'merge' AND r.ok = 1 AND r.late = 0);
 
   -- "before the first one starts": a task that was cancelled later still counts here
   SELECT RAISE (ABORT, 'PlanCoversTheStory') FROM ticket t JOIN current_rule r ON r.story = t.parent
@@ -480,7 +537,7 @@ CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
         SELECT max(v.number) FROM version v WHERE v.ticket = s.id AND (s.state = 'done' OR v.event < (
           SELECT max(step) FROM move WHERE ticket = s.id AND to_state = 'product_review' AND name <> 'answered')))
       AND NOT EXISTS (
-        SELECT 1 FROM rule_test x JOIN result c ON c.id = x.result JOIN ticket t ON t.id = c.ticket
+        SELECT 1 FROM rule_test x JOIN result c ON c.id = x.result AND c.late = 0 JOIN ticket t ON t.id = c.ticket
         WHERE x.story = s.id AND x.rule = r.number AND t.state <> 'cancelled');
   SELECT RAISE (ABORT, 'YouAgreedToThisVersion') FROM ticket t
     WHERE t.epic = NEW.epic
@@ -542,8 +599,8 @@ CREATE TRIGGER builds_on_is_allowed BEFORE INSERT ON builds_on BEGIN
     SELECT task FROM below);
 END;
 
--- A merge that comes in after its visit is only kept. It moves nothing.
-CREATE TRIGGER merge_is_allowed BEFORE INSERT ON result WHEN NEW.kind = 'merge' AND NEW.ok = 1 BEGIN
+-- A merge that comes in too late is only kept. It moves nothing.
+CREATE TRIGGER merge_is_allowed BEFORE INSERT ON result WHEN NEW.kind = 'merge' AND NEW.ok = 1 AND NEW.late = 0 BEGIN
   SELECT RAISE (ABORT, 'MergedIsWhatPassed') FROM ticket t
     WHERE t.id = NEW.ticket AND t.visit = NEW.visit AND t.state = 'release'
       AND NOT EXISTS (SELECT 1 FROM mergeable WHERE ticket = t.id AND sha = NEW.sha);
@@ -571,7 +628,7 @@ END;
 
 CREATE TRIGGER passed_has_a_result BEFORE INSERT ON passed BEGIN
   SELECT RAISE (ABORT, 'approval-has-a-result') WHERE NOT EXISTS (
-    SELECT 1 FROM result r WHERE r.id = NEW.result AND r.ticket = NEW.ticket AND r.ok = 1
+    SELECT 1 FROM result r WHERE r.id = NEW.result AND r.ticket = NEW.ticket AND r.ok = 1 AND r.late = 0
       AND CASE NEW.who
         WHEN 'ci' THEN r.kind = 'ci'
         WHEN 'approval' THEN r.kind = 'approval'
@@ -598,6 +655,19 @@ CREATE TRIGGER llm_question_u BEFORE UPDATE ON llm_question BEGIN SELECT RAISE (
 CREATE TRIGGER llm_question_d BEFORE DELETE ON llm_question BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
 CREATE TRIGGER llm_answer_u BEFORE UPDATE ON llm_answer BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
 CREATE TRIGGER llm_answer_d BEFORE DELETE ON llm_answer BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+
+-- a run only changes once, when it ends
+CREATE TRIGGER run_u BEFORE UPDATE ON run
+WHEN OLD.ended IS NOT NULL OR NEW.ended IS NULL
+  OR (NEW.id, NEW.work, NEW.ticket, NEW.employee, NEW.role, NEW.provider, NEW.model, NEW.effort, NEW.file, NEW.started)
+    IS NOT (OLD.id, OLD.work, OLD.ticket, OLD.employee, OLD.role, OLD.provider, OLD.model, OLD.effort, OLD.file,
+      OLD.started)
+BEGIN
+  SELECT RAISE (ABORT, 'history-only-grows');
+END;
+CREATE TRIGGER run_d BEFORE DELETE ON run BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER gate_run_u BEFORE UPDATE ON gate_run BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER gate_run_d BEFORE DELETE ON gate_run BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
 
 CREATE TRIGGER version_u BEFORE UPDATE ON version BEGIN SELECT RAISE (ABORT, 'what-was-handed-in-stays'); END;
 CREATE TRIGGER version_d BEFORE DELETE ON version BEGIN SELECT RAISE (ABORT, 'what-was-handed-in-stays'); END;
