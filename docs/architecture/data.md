@@ -63,7 +63,7 @@ Epics, stories and tasks are the same kind of record.
   and why.
 - For an LLM transition, that includes what the model was given and what it said.
 - The history only grows. Nothing in it is changed or removed.
-- The website draws a ticket's way from it, and `check` compares it with the model of the workflow.
+- The website draws a ticket's way from it, and `check --full` and `verify` compare it with the model of the workflow.
 
 ## 6. Conversations
 

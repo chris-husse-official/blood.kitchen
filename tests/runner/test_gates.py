@@ -28,7 +28,7 @@ def test_a_second_run_waits_for_the_slot(tmp_path: Path):
     with first.running("3-1") as one:
         begun(first)
         with second.running("4-1") as two:
-            until(lambda: second.waits)
+            until(lambda: second.lines)  # it hears who has the slot just after it begins to wait
             assert second.lines == [HELD]
             assert not two
             (first.checkout.path / "go").touch()

@@ -2,7 +2,9 @@
 
 - **A new feature starts with `just design <brief-or-sentence>`**, typed by the owner. It opens a worktree on a branch
   of its own and starts the brainstorm there; from the owner's `/design` on, the run goes by itself up to the push.
-- `just check`: the fast gate, lint and unit tests. Run it constantly.
+- `just check`: the fast gate, lint and unit tests. Run it constantly. `just check --full` adds the heavy parts.
+- `dvc.lock` records with which files the heavy parts passed. `just check --full` updates those of `check`,
+  `just verify` all. Run `just verify` before a push and commit the file, or the pull request fails.
 - `just build`: the build, no tests.
 - `just verify`: everything slow, once at the end of each feature. Like `just check`, it never asks a model.
 - `just e2e-tests`: a real coder builds a small task. It asks a model and costs money, so only when the owner asks for it.

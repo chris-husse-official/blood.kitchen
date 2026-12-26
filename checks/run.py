@@ -1,21 +1,30 @@
-"""Runs the parts of a gate side by side: `python -m checks.run check|verify [--only <part>,…]`."""
+"""Runs the parts of a gate side by side: `python -m checks.run check|verify [--full | --recorded | --only <part>,…]`.
+
+The parts that name what they read are the heavy ones. dvc.lock remembers with which files they passed (records.py).
+`check` leaves them out and only says which are outdated, `verify` runs the outdated ones.
+
+--full      runs everything, whatever dvc.lock says
+--recorded  runs no heavy part, and fails when one is outdated: for pull requests, which rely on dvc.lock
+"""
 
 import argparse
+import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import TextIOBase
 from typing import TextIO, override
 
-from checks import stamp
+from checks import records, stamp
 
-CORES = 12  # what all parts together may use
+CORES = 12  # the most all parts together may use; less where there are fewer
 QUIET = 15.0  # seconds until a running part shows its progress again; with the pauses it stays under 20
 # what always runs also writes down what it saw of the machines, for the part that looks for gaps
 PYTEST = [sys.executable, "-m", "pytest", "-n", "6", "--seen", "pytest", "-m"]
@@ -28,14 +37,15 @@ ALWAYS = "not tlc and not crash and not gaps and not docker and not e2e"
 class Part:
     command: list[str] | Callable[[], int]
     cores: int
-    inputs: list[str] | None  # globs of everything it reads; None: it always runs
+    inputs: list[str] | None  # globs of everything a heavy part reads; None: it's light, and always runs
     gates: set[str]
     after: set[str] = field(default_factory=set[str])  # it starts when these have ended, if they run at all
+    covers: str | None = None  # the part that has passed too when this one has
 
 
 # it's loaded with all tests, and wraps functions of the core while they run
 PLUGIN = "tests/conftest.py"
-# all that the searches of the models read; they have parts of their own, which are skipped while it's unchanged
+# all that the searches of the models read
 MODELS = [
     PLUGIN,
     "docs/implementation/*.tla",
@@ -51,6 +61,7 @@ CODE = [
     "checks/*.py",
     "tests/support/world.py",
     "uv.lock",
+    ".python-version",
 ]
 # the tests of the comparison. They search the model too, one after another, since the search itself takes 4 cores
 COMPARED = ["tests/checks/test_compare.py", "tests/checks/test_translate.py"]
@@ -59,13 +70,8 @@ COMPARES = [sys.executable, "-m", "pytest", *COMPARED, "-m"]
 # the tests of the replay play a few epics of their own
 REPLAYED = "tests/checks/test_replay.py"
 REPLAYS = [sys.executable, "-m", "pytest", REPLAYED, "-m", "tlc"]
-# all that the replay itself reads. How a history came about doesn't matter, only what is in it
-HISTORIES = [
-    ".cache/checks/histories/*.json",
-    "docs/implementation/*.tla",
-    *(f"checks/{name}.py" for name in ("names", "replay", "shapes", "tlc")),
-    "tests/support/scripts.py",
-]
+# the histories themselves aren't committed, so this is all that they come from, and the models
+HISTORIES = [*CODE, "docs/implementation/epics.*", "tests/support/*.py", "tests/epics/*.py", PLUGIN]
 # the crashes play whole epics, so they read the code and the scripted team
 CRASHED = [*CODE, "tests/support/*.py", "tests/crash/*.py", PLUGIN]
 CRASHES = [sys.executable, "-m", "pytest", "tests/crash", "-n"]
@@ -82,12 +88,12 @@ PARTS: dict[str, Part] = {
         {"pytest", "pytest-all"},
     ),
     "crashes": Part([*CRASHES, "4", "-m", "crash and not slow"], 4, CRASHED, {"check"}),
-    "crashes-all": Part([*CRASHES, "8", "-m", "crash"], 8, CRASHED, {"verify"}),
+    "crashes-all": Part([*CRASHES, "8", "-m", "crash"], 8, CRASHED, {"verify"}, covers="crashes"),
     "models": Part([*SEARCHES, "tlc and not broken and not finishes"], 4, MODELS, {"check", "verify"}),
     "finishes": Part([*SEARCHES, "finishes"], 4, MODELS, {"check", "verify"}),
     "broken": Part([*SEARCHES, "broken", "-n", "4"], 4, MODELS, {"check", "verify"}),
     "compare-tests": Part([*COMPARES, "tlc and not slow"], 4, COMPARES_READ, {"check"}),
-    "compare-tests-all": Part([*COMPARES, "tlc"], 4, COMPARES_READ, {"verify"}),
+    "compare-tests-all": Part([*COMPARES, "tlc"], 4, COMPARES_READ, {"verify"}, covers="compare-tests"),
     "compare": Part([sys.executable, "-m", "checks.compare", "small"], 8, CODE, {"check", "verify"}),
     "compare-larger": Part([sys.executable, "-m", "checks.compare", "larger"], 8, CODE, {"verify"}),
     "replay": Part(
@@ -120,17 +126,34 @@ def _say(line: str) -> None:
     print(line, flush=True)
 
 
+def _forget(name: str) -> None:
+    pass
+
+
+def available_cores() -> int:
+    """The cores to plan with: those this process may use, which can be fewer than the machine has."""
+    return min(CORES, os.process_cpu_count() or 1)
+
+
 def run(
     parts: Mapping[str, Part],
     *,
+    current: Collection[str] = (),
+    passed: Callable[[str], None] = _forget,
+    cores: int = CORES,
     out: Callable[[str], None] = _say,
     clock: Callable[[], float] = time.monotonic,
     pause: float = 1.0,
 ) -> int:
-    """Runs all parts, whatever fails, and shows the output of the failed ones at the end."""
+    """Runs all parts, whatever fails, and shows the output of the failed ones at the end.
+
+    The heavy parts in `current` are skipped. `passed` hears of each heavy part that passed, unless what it reads has
+    changed meanwhile. A part that wants more than `cores` gets all of them, and so runs alone.
+    """
     for name, part in parts.items():
         if part.cores > CORES:
             raise ValueError(f"{name} needs {part.cores} cores, and there are {CORES}")
+    takes = {name: min(part.cores, cores) for name, part in parts.items()}
     waiting = dict(parts)
     running: dict[str, _Running] = {}
     failed: dict[str, str] = {}
@@ -141,13 +164,13 @@ def run(
             for name, part in list(waiting.items()):
                 if part.after & (waiting.keys() | running.keys()):
                     continue
-                if sum(parts[other].cores for other in running) + part.cores > CORES:
+                if sum(takes[other] for other in running) + takes[name] > cores:
                     continue
                 del waiting[name]
-                digest = None if part.inputs is None else stamp.digest(part.inputs)
-                if part.inputs is not None and stamp.fresh(name, part.inputs):
+                if name in current:
                     out(f"{name} skipped, nothing it reads has changed")
                     continue
+                digest = None if part.inputs is None else stamp.digest(part.inputs)
                 running[name] = _Running(now, now, digest)
                 threading.Thread(target=_work, args=(name, part, running[name].lines, finished), daemon=True).start()
             for name, part in running.items():
@@ -168,7 +191,7 @@ def run(
                 out(f"{name} passed in {seconds}{_last(done.lines)}")
                 inputs = parts[name].inputs
                 if inputs is not None and done.digest is not None and stamp.digest(inputs) == done.digest:
-                    stamp.save(name, done.digest)
+                    passed(name)
             else:
                 out(f"{name} failed in {seconds}")
                 failed[name] = "\n".join([f"{name} failed with exit code {code}:", *done.lines])
@@ -263,10 +286,22 @@ def _output_of_each_thread() -> Generator[None]:
         sys.stdout, sys.stderr = before
 
 
+def _heavy() -> dict[str, list[str]]:
+    return {name: part.inputs for name, part in PARTS.items() if part.inputs is not None}
+
+
+def _save(name: str) -> None:
+    covers = PARTS[name].covers
+    records.save([name, covers] if covers else [name], _heavy())
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m checks.run")
     parser.add_argument("gate", choices=["check", "verify"])
-    parser.add_argument("--only", metavar="<part>,…", help="run only these parts")
+    how = parser.add_mutually_exclusive_group()
+    how.add_argument("--full", action="store_true", help=f"run everything, whatever {records.LOCK} says")
+    how.add_argument("--recorded", action="store_true", help=f"fail when a heavy part is outdated in {records.LOCK}")
+    how.add_argument("--only", metavar="<part>,…", help="run only these parts")
     options = parser.parse_args(arguments)
     parts = {name: part for name, part in PARTS.items() if options.gate in part.gates}
     if options.only:
@@ -275,8 +310,30 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if name not in parts:
                 parser.error(f"{options.gate} has no part {name}, only {', '.join(parts)}")
         parts = {name: part for name, part in parts.items() if name in only}
-    return run(parts)
+        return run(parts, passed=_save, cores=available_cores())
+    try:  # first, so that a broken file doesn't only show at the end of a long run
+        outdated = {name: why for name, why in records.outdated(_heavy()).items() if name in parts}
+    except records.RecordsFailed as failed:
+        _say(str(failed))
+        return 1
+    if options.full:
+        return run(parts, passed=_save, cores=available_cores())
+    if options.gate == "verify" and not options.recorded:
+        current = {name for name, part in parts.items() if part.inputs is not None and name not in outdated}
+        return run(parts, current=current, passed=_save, cores=available_cores())
+    code = run({name: part for name, part in parts.items() if part.inputs is None}, cores=available_cores())
+    for name, why in outdated.items():
+        _say(f"{name} is outdated: {why}")
+    if outdated:
+        _say(f"Before you push, run `just verify` and commit {records.LOCK}.")
+    return 1 if outdated and options.recorded else code
+
+
+def _stopped(*_: object) -> None:
+    _say("Stopped before it was done. If it ran out of time, see the limit in omc/bin.")
+    os._exit(1)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _stopped)
     sys.exit(main())

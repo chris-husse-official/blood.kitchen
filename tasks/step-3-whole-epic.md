@@ -24,6 +24,8 @@
 - **Bringing in `main`**, and conflicts as work for a coder.
 - **A stand-in for GitHub** on the machine: a merge request can be opened, reviewed, approved and merged. It's the
   connector in memory that tests use from then on.
+- **`e2e-tests` on demand in CI**, as a workflow of its own. `just e2e-tests` runs them, with Docker and the secret
+  `CLAUDE_CODE_OAUTH_TOKEN`, which `check` and `verify` can't read.
 
 ## Not in this step
 
