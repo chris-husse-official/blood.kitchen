@@ -7,19 +7,22 @@
 | Gate | What it runs | When |
 |---|---|---|
 | `check` | lint, unit tests, the state machines, whole epics played by scripted agents, crashes of the main epic, the connectors' test suites, TLC, and the comparison of the code with the model of a small epic | all the time |
-| `verify` | everything in `check`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, real containers and worktrees | in CI, for every epic |
+| `verify` | everything in `check`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, scripted agents in real containers, also when the swarm is killed | in CI, for every epic |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
   through both answers.
+- `verify` needs Docker and the internet. `check` needs neither: there, a stand-in starts the agents and gates as
+  ordinary processes.
 
 ## 2. When `e2e-tests` run
 
 - An epic that changes how models or agents work has to pass them in CI: how agents are started, their instructions and
   commands, the definitions of LLM transitions, or the wake-up calls.
 - Whether an epic does that is decided by code, from a list of the files where these things are.
-- Otherwise they only run when somebody starts them.
+- Otherwise they only run when somebody starts them, with `just e2e-tests`.
+- They take their sign-in from `CLAUDE_CODE_OAUTH_TOKEN` or from the namespace `e2e`. Without one they fail, and say so.
 - They always use Sonnet with medium effort at most, and lower effort where that's enough. The models in the swarm's
   settings don't matter for them.
 
@@ -28,9 +31,13 @@ They test:
 - every LLM transition, with the examples from its definition
 - the wake-up calls, with examples of who should wake up and who shouldn't
 - every role, with a real agent that has to use its commands and hand in a complete result
+- one task, built by a real coder up to the merge into its epic's branch. When the coder asks something, the test fails
 - one small epic, built by real agents from start to finish
 
 When a model decides wrongly in real use, that case becomes a new example.
+
+`just try-task <repository> <task-file>` has a real coder build a task of yours in the same way. The repository itself
+stays as it is, and at the end you get the command that fetches the result.
 
 ## 3. Scripted agents
 

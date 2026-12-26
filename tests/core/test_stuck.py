@@ -171,7 +171,7 @@ def follow_up(running: Running, epic: int, parent: int | None = None) -> None:
     for role in (DEV, QA):
         running.hand(Review, task, role=role, sha=SHA)
         running.run()
-    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     running.run()
     running.hand(MainBroughtIn, epic, ok=True, base=MAIN)
     running.run()

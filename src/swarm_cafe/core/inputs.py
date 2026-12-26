@@ -5,6 +5,7 @@ Each has an id from its caller. The same id twice is the same input, and the sec
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 
 from swarm_cafe.workflow.types import (
@@ -16,6 +17,15 @@ from swarm_cafe.workflow.types import (
     PRODUCT_MANAGER,
     SWARM,
 )
+
+
+class NotAllowed(Exception):
+    """This can't be handed in, for the reason it says."""
+
+
+def need(holds: object, reason: str) -> None:
+    if not holds:
+        raise NotAllowed(reason)
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,7 @@ class _Work(_Input):
     role: str
     employee: str | None = None
     visit: int | None = None  # the visit the work was started in; None: the current one
+    work: int | None = None  # the id of the work it was started for, which says its visit too; None: the open one
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -119,6 +130,15 @@ class Plan(_Work):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Checked:
+    """Check passed on exactly this commit."""
+
+    tree: str  # Git's id of the content it ran on
+    output: str | None = None
+    seconds: float | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class Commit(_Work):
     """The coder is finished."""
 
@@ -128,12 +148,16 @@ class Commit(_Work):
     text: str | None = None
     tests: Mapping[int, tuple[str, ...]] = field(default_factory=dict[int, tuple[str, ...]])  # by rule
     requires_ci: bool = False  # the coder asks for a CI run
+    check: Checked | None = None  # None: its result comes later, as a `CheckResult`
 
 
 @dataclass(frozen=True, kw_only=True)
 class CheckResult(_Work):
+    """Without a commit it's a hand-in that check refused."""
+
     ok: bool
-    sha: str
+    sha: str | None = None
+    tree: str | None = None  # Git's id of the content it ran on
     role: str = CODER
     output: str | None = None
     seconds: float | None = None
@@ -169,6 +193,7 @@ class MergeResult(_Work):
     sha: str | None = None  # what was merged
     base: str | None = None  # the version of main an epic was merged into
     main: str | None = None  # what main is afterwards; None: the merged commit itself
+    merged: str | None = None  # the commit that a task became on the epic's branch
     role: str = CI_AGENT
     text: str | None = None
 
@@ -259,6 +284,56 @@ class FailedTry(_Work):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Interrupted(_Work):
+    """The work ended for a reason that says nothing about it. It's no try."""
+
+    reason: Literal["stopped", "crashed", "usage_limit", "sign_in", "moved_on"]
+    text: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunStarted(_Input):
+    """An agent was started for a piece of work. The number this gets is the run's."""
+
+    ticket: int
+    work: int
+    provider: str
+    model: str
+    effort: str | None
+    file: str  # what happens in it
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunEnded(_Input):
+    ticket: int
+    run: int
+    how: Literal["handed_in", "asked", "failed", "interrupted"]
+    cost: float | None = None
+    then: FailedTry | Interrupted | None = None  # what its work ends with, saved together with the end of the run
+    provider_until: datetime | None = None  # when the usage limit is over, if the provider said so
+
+
+@dataclass(frozen=True, kw_only=True)
+class GateEnded(_Input):
+    ticket: int
+    gate: str
+    command: str
+    tree: str  # Git's id of the content it ran on
+    ok: bool
+    waited: float  # seconds until it had a slot
+    seconds: float  # without the waiting
+    file: str
+    run: int | None = None  # the run that asked for it
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProviderReady(_Input):
+    """Work for this provider can go on, whatever it waited for."""
+
+    provider: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class LlmAnswer(_Input):
     """What a model said to one of `Core.questions`. One that comes too late is kept, and moves nothing."""
 
@@ -297,6 +372,11 @@ type Input = (
     | Cancel
     | ReplaceTask
     | FailedTry
+    | Interrupted
+    | RunStarted
+    | RunEnded
+    | GateEnded
+    | ProviderReady
     | LlmAnswer
     | Reorder
 )

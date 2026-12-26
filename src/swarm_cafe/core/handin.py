@@ -7,11 +7,14 @@ made in, and moves nothing.
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Any
 
 from swarm_cafe.core import inputs as i
-from swarm_cafe.core.steps import Writer, add_finding, agree, insert, take
+from swarm_cafe.core import runs
+from swarm_cafe.core.inputs import NotAllowed, need
+from swarm_cafe.core.steps import Writer, add_finding, agree, insert, new_event, take, time_of
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.choose import choose
 from swarm_cafe.workflow.epic import not_agreed, on_latest_main, unwritten
@@ -36,6 +39,7 @@ from swarm_cafe.workflow.types import (
 )
 
 L, S = Level, State
+PAUSES = (timedelta(minutes=1), timedelta(minutes=5))  # after the first failed try, and after each one that follows
 ON_MERGE_REQUEST = ("mr-findings", "mr-findings-while-waiting")
 type WorkInput = (
     i.CheckedAgainstMain
@@ -48,6 +52,7 @@ type WorkInput = (
     | i.MainBroughtIn
     | i.Ask
     | i.FailedTry
+    | i.Interrupted
 )
 
 # Who works on a ticket in which state. The swarm itself merges tasks and brings main in, without an agent
@@ -69,15 +74,6 @@ WORKERS: dict[tuple[Level, State], frozenset[str]] = {
 }
 
 
-class NotAllowed(Exception):
-    """This can't be handed in, for the reason it says."""
-
-
-def need(holds: object, reason: str) -> None:
-    if not holds:
-        raise NotAllowed(reason)
-
-
 def save(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[Level, Machine]) -> None:
     match given:
         case i.WriteEpic():
@@ -86,12 +82,14 @@ def save(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[
             insert(con, "main_version", id=event, sha=given.sha)
         case i.Reorder():
             _reorder(con, event, given)
+        case i.ProviderReady():
+            runs.provider_ready(con, given)
         case _:
             _for_a_ticket(con, event, given, machines)
 
 
 def _for_a_ticket(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[Level, Machine]) -> None:
-    assert not isinstance(given, i.WriteEpic | i.MainMoved | i.Reorder)
+    assert not isinstance(given, i.WriteEpic | i.MainMoved | i.Reorder | i.ProviderReady)
     facts = _load(con, given.ticket)
     match given:
         case i.Agree():
@@ -126,6 +124,14 @@ def _for_a_ticket(con: sqlite3.Connection, event: int, given: i.Input, machines:
             _llm_answer(con, event, facts, given)
         case i.ReplaceTask():
             _replace_task(con, event, facts, given, machines[L.TASK])
+        case i.RunStarted():
+            runs.start(con, event, given)
+        case i.RunEnded():
+            then = runs.end(con, event, given)
+            if then is not None:
+                _work(con, event, facts, then)
+        case i.GateEnded():
+            runs.gate_ended(con, event, given)
         case _:
             _work(con, event, facts, given)
 
@@ -164,6 +170,12 @@ def _of_an_epic(facts: Facts, *states: State) -> None:
 def _result(con: sqlite3.Connection, event: int, facts: Facts, kind: str, **values: Any) -> None:
     there = {"ticket": facts.ticket.id, "visit": facts.ticket.visit, "version": facts.ticket.version or None}
     insert(con, "result", id=event, kind=kind, **there | values)
+    if kind != "failure" and not values.get("late"):
+        _end_pause(con, facts)
+
+
+def _end_pause(con: sqlite3.Connection, facts: Facts) -> None:
+    con.execute("DELETE FROM pause WHERE ticket = ?", (facts.ticket.id,))
 
 
 # ---- what a model decided --------------------------------------------------------------------------------------------
@@ -435,12 +447,16 @@ def _take_work(con: sqlite3.Connection, event: int, facts: Facts, given: i.TakeW
 
 def _work(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -> None:
     me = facts.ticket
-    if given.visit is not None and given.visit != me.visit:
-        _too_late(con, event, facts, given)
+    if isinstance(given, i.CheckResult):
+        need(given.sha or given.tree, "a check says what it ran on: a commit, or the content")
+        need(given.sha or not given.ok, "check only passes on a commit")
+    late = _late(con, facts, given)
+    if late is not None:
+        _too_late(con, event, facts, given, late)
         return
     _open(facts)
     _is_theirs(con, facts, given)
-    may_have_both = isinstance(given, i.CheckResult | i.FailedTry)
+    may_have_both = isinstance(given, i.CheckResult | i.FailedTry | i.Interrupted)
     need(may_have_both or facts.open_question is None, "there is an open question, and work never has both")
     match given:
         case i.Plan():
@@ -455,7 +471,8 @@ def _work(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -
         case i.CheckResult():
             _at(facts, (L.TASK, S.IN_PROGRESS))
             commit = facts.latest("commit")
-            need(commit is not None and commit.sha == given.sha, f"{given.sha} isn't the last commit of task {me.id}")
+            fits = given.sha is None or commit is not None and commit.sha == given.sha
+            need(fits, f"{given.sha} isn't the last commit of task {me.id}")
         case i.MergeResult():
             _merge(con, facts, given)
         case i.MainBroughtIn():
@@ -470,7 +487,11 @@ def _work(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -
         case i.FailedTry():
             # in Blocked it's the answer that failed, and the result is why somebody was asked
             need(me.state == S.BLOCKED or not _is_decided(facts), "the result is handed in already, so no try can fail")
-    if not isinstance(given, i.Plan):
+        case i.Interrupted():
+            need(facts.worker is not None, f"nobody works on {me.level} {me.id}")
+    if isinstance(given, i.Plan):
+        _end_pause(con, facts)
+    elif not isinstance(given, i.Interrupted):
         _result(con, event, facts, **_columns(given))
     _left_behind(con, event, facts, given)
     if not isinstance(given, i.CheckResult):  # check runs after the coder's work
@@ -481,7 +502,10 @@ def _is_theirs(con: sqlite3.Connection, facts: Facts, given: WorkInput) -> None:
     """Whether this role works on the ticket in its state, and nobody else is doing it."""
     me = facts.ticket
     if me.state == S.BLOCKED:
-        need(isinstance(given, i.FailedTry), f"{me.level} {me.id} is blocked until its question is answered")
+        need(
+            isinstance(given, i.FailedTry | i.Interrupted),
+            f"{me.level} {me.id} is blocked until its question is answered",
+        )
         allowed = {facts.question.asked if facts.question is not None and facts.question.asked else DEV_LEAD}
     else:
         allowed = set(WORKERS[me.level, me.state])
@@ -495,21 +519,52 @@ def _is_theirs(con: sqlite3.Connection, facts: Facts, given: WorkInput) -> None:
     need(mine, f"somebody else is working on {me.level} {me.id}")
 
 
-def _too_late(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -> None:
-    """The ticket has moved on. What was done is kept for its old visit and moves nothing."""
+@dataclass(frozen=True)
+class _Late:
+    """The work that something was handed in for too late."""
+
+    visit: int
+    version: int | None  # of the ticket, when it was done
+    roles: frozenset[str]  # who can have done it
+
+
+def _late(con: sqlite3.Connection, facts: Facts, given: WorkInput) -> _Late | None:
+    """None: what is handed in belongs to the current visit, and to work that hasn't ended."""
     me = facts.ticket
-    assert given.visit is not None
+    if given.work is not None:
+        query = "SELECT visit, role, ended FROM work WHERE id = ? AND ticket = ?"
+        work = con.execute(query, (given.work, me.id)).fetchone()
+        need(work is not None, f"there is no work {given.work} on {me.level} {me.id}")
+        if work["ended"] is None:  # a ticket that moves on ends it
+            return None
+        query = "SELECT max(number) FROM version WHERE ticket = ? AND event < ?"
+        version = con.execute(query, (me.id, work["ended"])).fetchone()[0]
+        return _Late(work["visit"], version, frozenset({work["role"], SWARM}))
+    if given.visit is None or given.visit == me.visit:
+        return None
     was_there = con.execute("SELECT 1 FROM move WHERE ticket = ? AND step = ?", (me.id, given.visit)).fetchone()
     need(was_there is not None and given.visit < me.visit, f"{me.level} {me.id} has no visit {given.visit}")
-    need(not isinstance(given, i.Plan), f"{me.level} {me.id} has moved on since this was planned")
     roles = {role for (level, _), there in WORKERS.items() if level == me.level for role in there}
-    _by(given.role, *sorted(roles | {SWARM}))
     # Blocked after a question belongs to the visit, also when the answer changed the plan
     query = """SELECT max(number) FROM version WHERE ticket = :ticket AND event < (
         SELECT min(step) FROM move WHERE ticket = :ticket AND step > :visit AND name NOT IN ('ask', 'answered'))"""
     version = con.execute(query, {"ticket": me.id, "visit": given.visit}).fetchone()[0]
-    columns: dict[str, Any] = _columns(given) | {"visit": given.visit, "version": version}
-    _result(con, event, facts, **columns)
+    return _Late(given.visit, version, frozenset(roles | {SWARM}))
+
+
+def _too_late(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput, late: _Late) -> None:
+    """The ticket has moved on, or somebody else has. What was done is kept for its old visit and moves nothing."""
+    me = facts.ticket
+    need(not isinstance(given, i.Plan), f"{me.level} {me.id} has moved on since this was planned")
+    _by(given.role, *sorted(late.roles))
+    if isinstance(given, i.Interrupted):
+        return
+    if isinstance(given, i.MergeResult):
+        _says_what_it_became(me, given)
+    there: dict[str, Any] = {"visit": late.visit, "version": late.version, "late": 1}
+    _result(con, event, facts, **_columns(given) | there)
+    if isinstance(given, i.Commit):
+        _checked(con, event, facts, given, **there)
     if isinstance(given, i.Review | i.CiResult):
         for problem in given.findings:
             _complete(problem)
@@ -526,7 +581,7 @@ def _columns(given: WorkInput) -> dict[str, Any]:
             return who | {"kind": "commit", "sha": given.sha, "branch": given.branch, "text": given.text}
         case i.CheckResult():
             ran = {"output": given.output, "seconds": given.seconds}
-            return who | ran | {"kind": "check", "ok": int(given.ok), "sha": given.sha}
+            return who | ran | {"kind": "check", "ok": int(given.ok), "sha": given.sha, "tree": given.tree}
         case i.Review():
             tests = json.dumps(given.changed_tests)
             values = {"kind": "review", "ok": int(not given.findings), "sha": given.sha, "text": given.text}
@@ -536,15 +591,15 @@ def _columns(given: WorkInput) -> dict[str, Any]:
             return who | ran | {"kind": "ci", "ok": int(given.ok), "sha": given.sha, "base": given.base}
         case i.MergeResult():
             values = {"kind": "merge", "ok": int(given.ok), "sha": given.sha, "base": given.base}
-            return who | values | {"text": given.text}
+            return who | values | {"text": given.text, "merged": given.merged}
         case i.MainBroughtIn():
             return who | {"kind": "main_in", "ok": int(given.ok), "base": given.base, "text": given.text}
         case i.Ask():
             return who | {"kind": "question", "asked": given.asked, "text": given.text}
         case i.FailedTry():
             return who | {"kind": "failure", "text": given.text}
-        case i.Plan():
-            raise TypeError("a plan is no result")
+        case i.Plan() | i.Interrupted():
+            raise TypeError(f"{type(given).__name__} is no result")
 
 
 def _left_behind(con: sqlite3.Connection, event: int, facts: Facts, given: WorkInput) -> None:
@@ -557,6 +612,7 @@ def _left_behind(con: sqlite3.Connection, event: int, facts: Facts, given: WorkI
                     insert(con, "rule_test", result=event, story=me.parent, rule=rule, test=test)
             if given.requires_ci:
                 con.execute("UPDATE ticket SET requires_ci = 1 WHERE id = ?", (me.id,))
+            _checked(con, event, facts, given)
         case i.Review() | i.CiResult():
             for problem in given.findings:
                 _problem(con, event, me, problem)
@@ -565,8 +621,22 @@ def _left_behind(con: sqlite3.Connection, event: int, facts: Facts, given: WorkI
         case i.MainBroughtIn() if not given.ok:
             what = given.text or "There is a conflict with main"
             add_finding(con, event, me.id, what, f"main at {given.base}", "Bring main in and solve the conflict")
+        case i.FailedTry():
+            pause = PAUSES[min(facts.counts.tries, len(PAUSES) - 1)]
+            query = "INSERT INTO pause VALUES (?, ?) ON CONFLICT (ticket) DO UPDATE SET until = excluded.until"
+            con.execute(query, (me.id, (time_of(con, event) + pause).isoformat()))
         case _:
             pass
+
+
+def _checked(con: sqlite3.Connection, event: int, facts: Facts, given: i.Commit, **there: Any) -> None:
+    """The check that came together with a commit is a result of its own, right after it."""
+    if given.check is None:
+        return
+    who: dict[str, Any] = {"id": given.id, "ticket": given.ticket, "role": given.role, "employee": given.employee}
+    ran: dict[str, Any] = {"tree": given.check.tree, "output": given.check.output, "seconds": given.check.seconds}
+    columns = _columns(i.CheckResult(**who, **ran, ok=True, sha=given.sha))
+    _result(con, new_event(con, time_of(con, event).isoformat()), facts, **columns | there)
 
 
 def _problem(con: sqlite3.Connection, event: int, me: Ticket, problem: i.Problem, **more: Any) -> None:
@@ -575,14 +645,22 @@ def _problem(con: sqlite3.Connection, event: int, me: Ticket, problem: i.Problem
 
 
 def _commit(con: sqlite3.Connection, facts: Facts, given: i.Commit) -> None:
-    me = facts.ticket
     _at(facts, (L.TASK, S.IN_PROGRESS))
+    wrong = wrong_tests(con, facts, given.tests)
+    need(wrong is None, wrong or "")
+
+
+def wrong_tests(con: sqlite3.Connection, facts: Facts, tests: Mapping[int, tuple[str, ...]]) -> str | None:
+    """Every rule that a task covers needs a test, named now or with an earlier commit."""
+    me = facts.ticket
     assert me.parent is not None
-    unknown = set(given.tests) - facts.tickets[me.parent].rules
-    need(not unknown, f"the story of task {me.id} has no rule {min(unknown, default=0)}")
-    query = "SELECT rule FROM rule_test x JOIN result r ON r.id = x.result WHERE r.ticket = ?"
-    tested = {row[0] for row in con.execute(query, (me.id,))} | {rule for rule, tests in given.tests.items() if tests}
-    need(me.covers <= tested, f"no test is named for rule {min(me.covers - tested, default=0)}")
+    unknown = set(tests) - facts.tickets[me.parent].rules
+    if unknown:
+        return f"the story of task {me.id} has no rule {min(unknown)}"
+    query = "SELECT rule FROM rule_test x JOIN result r ON r.id = x.result WHERE r.ticket = ? AND r.late = 0"
+    tested = {row[0] for row in con.execute(query, (me.id,))} | {rule for rule, named in tests.items() if named}
+    missing = me.covers - tested
+    return f"no test is named for rule {min(missing)}" if missing else None
 
 
 def _review(con: sqlite3.Connection, facts: Facts, given: i.Review) -> None:
@@ -626,7 +704,8 @@ def _is_what_was_built(con: sqlite3.Connection, facts: Facts, sha: str) -> None:
     """A task is reviewed and tested on the commit that passed check."""
     if facts.ticket.level != L.TASK:
         return
-    query = "SELECT sha FROM result WHERE ticket = ? AND kind = 'check' AND ok = 1 AND id < ? ORDER BY id DESC LIMIT 1"
+    query = """SELECT sha FROM result WHERE ticket = ? AND kind = 'check' AND ok = 1 AND late = 0 AND id < ?
+        ORDER BY id DESC LIMIT 1"""
     row = con.execute(query, (facts.ticket.id, facts.ticket.visit)).fetchone()
     need(row is None or row[0] == sha, f"{sha} isn't the commit that passed check")
 
@@ -668,9 +747,14 @@ def _merge(con: sqlite3.Connection, facts: Facts, given: i.MergeResult) -> None:
     passed = con.execute("SELECT sha, base FROM mergeable WHERE ticket = ?", (me.id,)).fetchone()
     if passed is None or passed["sha"] != given.sha:
         raise NotAllowed(f"{given.sha} isn't the commit that passed")
+    _says_what_it_became(me, given)
     if me.level == L.EPIC:
         need(passed["base"] == given.base, f"the epic passed CI on {passed['base']}, not on {given.base}")
         need(me.approval == "none" or "approval" in facts.passed, "the merge isn't approved yet")
+
+
+def _says_what_it_became(me: Ticket, given: i.MergeResult) -> None:
+    need(me.level == L.EPIC or given.merged or not given.ok, f"the merge of task {me.id} has to say what it became")
 
 
 def _reply(con: sqlite3.Connection, event: int, facts: Facts, given: i.Reply) -> None:

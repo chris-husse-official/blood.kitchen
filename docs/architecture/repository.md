@@ -7,7 +7,10 @@
 ## 1. The worktree manager
 
 - The worktree manager is part of the runner. It's plain code and runs on the machine, outside every container.
-- It keeps one central copy of each project's repository, and regularly fetches `main` from GitLab or GitHub.
+- It keeps one central copy of each project's repository. The project can be any Git repository: a folder on your
+  machine, a public address, or one over SSH with your own keys. Only merging an epic needs GitLab or GitHub
+  (section 9).
+- It fetches `main` when the swarm starts and whenever an epic starts.
 - All worktrees belong to this copy, so a new one never clones the repository again.
 - Only the worktree manager creates worktrees, switches branches, commits, merges and pushes. Agents never do.
 
@@ -29,9 +32,13 @@
 - The worktree stays on the machine's disk and is mounted into the container. Nothing is copied.
 - It has the same path in the container as on the machine, and its files belong to the same user. So the CI agent, which
   works directly on the machine, can go on in the same worktree.
-- An agent can read the repository's history, but Git's own files are read-only for it. Otherwise it could leave a hook or
-  a setting there that then runs on the machine.
+- An agent can read the repository's history, but Git's own files are read-only for it: the central copy, and the `.git`
+  file in the worktree that points to it. Otherwise it could leave a hook or a setting there that then runs on the
+  machine.
 - For the same reason, the worktree manager never takes Git settings or hooks from a worktree.
+- The package folders from the project's settings, such as Cargo's, are mounted at the machine's path too. With another
+  path, everything would be built again.
+- A gate's container gets the same worktree and the same folders as an agent's.
 
 ## 4. Branches
 
@@ -46,16 +53,27 @@
 
 ## 5. Handing in work
 
-- When an agent hands in its work, the worktree manager commits what changed in the worktree to the task's branch. The
-  agent writes the commit message.
+- When a coder hands in its work, check runs on the worktree first. Only when it passes, the worktree manager commits
+  exactly what was checked to the task's branch. The agent writes the commit message.
 - Work is only accepted from the agent that currently has the worktree.
-- A change to a protected file is refused unless it comes from the product manager.
+- A change to a protected file is refused unless it comes from the product manager. So are a Git repository inside the
+  project, unless Git ignores it, conflict marks, and a hand-in without any change.
+- When a coder's run ends without a hand-in, what it changed is committed to the task's branch too, marked as
+  unfinished. The next coder goes on from there. What a reviewer changed is thrown away.
+- If the epic's branch has moved since, it comes into the task's branch before a coder starts. A conflict is left in the
+  files for that coder.
 
 ## 6. Merging a task
 
 - Plain code does this, without an agent.
 - The task is merged, check runs on the result, and only then does the epic's branch move. If something fails, the epic's
   branch stays as it was.
+- That check runs in a container of its own too, in the epic's worktree, without an agent and without any sign-in. It
+  isn't run again when it has passed on the same content before, which is so whenever the epic's branch hasn't moved
+  since the hand-in.
+- After a conflict or a failed check, the task goes back to a coder with what was said. So it does when files changed
+  while check ran, since what would be merged isn't what passed. When the merge couldn't be tried at all, for example
+  because Docker isn't running, it's tried again as it is.
 - Each task becomes one commit on the epic's branch.
 
 ## 7. Bringing in `main`

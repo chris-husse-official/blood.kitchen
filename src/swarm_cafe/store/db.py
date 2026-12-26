@@ -16,7 +16,12 @@ CREATED = [("epic", "", "created", "backlog"), ("story", "", "created", "backlog
 
 
 class StoreInUse(Exception):
-    """Another process has opened this database."""
+    """Another process has opened this database. `holder` is what that one says about itself, or ''."""
+
+    def __init__(self, path: Path, holder: str):
+        who = f" ({holder})" if holder else ""
+        super().__init__(f"{path} is already open in another process{who}. Only one can use it at a time.")
+        self.holder = holder
 
 
 class OtherSchema(Exception):
@@ -31,6 +36,24 @@ class Refused(Exception):
         self.assumption = assumption
 
 
+def take_lock(path: Path, holder: str) -> IO[str]:
+    """Nobody else can open this database until the lock is closed. Raises `StoreInUse`."""
+    file = Path(f"{path}.lock")
+    lock = file.open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.truncate(0)
+        lock.write(holder)
+        lock.flush()
+    except BlockingIOError:
+        lock.close()
+        raise StoreInUse(path, file.read_text()) from None
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
 class Store:
     """An open database. Use `open`, not the constructor."""
 
@@ -41,14 +64,10 @@ class Store:
         self._names = _names(con)
 
     @classmethod
-    def open(cls, path: Path, *, on_commit: Callable[[], None] = lambda: None) -> Self:
-        """`on_commit` runs after every transaction that was saved."""
-        lock = Path(f"{path}.lock").open("a")
+    def open(cls, path: Path, *, on_commit: Callable[[], None] = lambda: None, holder: str = "") -> Self:
+        """`on_commit` runs after every transaction that was saved. `holder` tells others who has the lock."""
+        lock = take_lock(path, holder)
         try:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise StoreInUse(f"{path} is already open in another process. Only one can use it at a time.") from None
             con = _connect(path)
             try:
                 return cls(con, lock, on_commit)
@@ -129,6 +148,6 @@ def _names(con: sqlite3.Connection) -> dict[str, str]:
             for check in re.findall(r"CONSTRAINT (\w+) CHECK", sql):
                 names[f"CHECK constraint failed: {check}"] = check
         elif kind == "index" and sql is not None and sql.startswith("CREATE UNIQUE INDEX"):
-            columns = ", ".join(f"{table}.{row['name']}" for row in con.execute(f"PRAGMA index_info({name})"))
+            columns = ", ".join(f"{table}.{row['name']}" for row in con.execute(f'PRAGMA index_info("{name}")'))
             names[f"UNIQUE constraint failed: {columns}"] = name
     return names

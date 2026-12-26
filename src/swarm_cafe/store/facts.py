@@ -34,7 +34,8 @@ SELECT f.id, f.ticket, f.what || ' (' || f.place || '): ' || f.fix AS text,
 FROM open_finding f JOIN ticket t ON t.id = f.ticket
 WHERE t.epic = ? AND t.level <> 'task' AND t.state <> 'cancelled' ORDER BY f.id
 """
-# An approval there doesn't count any more once the epic was In Progress again, or the CI agent had to fix something
+# An approval there doesn't count any more once the epic was In Progress again, or the CI agent had to fix something.
+# A late CI run counts for that too, unlike any other late result: its fixes are on the branch, and nobody approved them
 _ON_MERGE_REQUEST = """
 WHERE r.id = (
   SELECT max(id) FROM result WHERE ticket = :epic AND kind = 'approval' AND place = 'merge_request'
@@ -71,7 +72,7 @@ def load(con: sqlite3.Connection, ticket: int) -> Facts:
     epic: int = row[0]
     tickets = _tickets(con, epic)
     me = tickets[ticket]
-    results = _results(con, "WHERE r.ticket = ? AND r.visit = ? ORDER BY r.id", (ticket, me.visit))
+    results = _results(con, "WHERE r.ticket = ? AND r.visit = ? AND r.late = 0 ORDER BY r.id", (ticket, me.visit))
     question = _results(con, "WHERE r.id = ?", (me.question,)) if me.question else ()
     replies = _results(con, "WHERE r.question = ? ORDER BY r.id", (me.question,)) if me.question else ()
     findings = tuple(Finding(f["id"], f["ticket"], f["text"], bool(f["lost"])) for f in con.execute(_FINDINGS, (epic,)))
@@ -198,7 +199,8 @@ def _written(con: sqlite3.Connection, epic: int) -> int:
 def _judgement(con: sqlite3.Connection, story: Ticket) -> Judgement | None:
     """The review of the epic since the story was built, unless its visit ended in a clash or it came too late."""
     query = """
-        SELECT r.id FROM result r WHERE r.ticket = :epic AND r.kind = 'review' AND r.role = :role AND r.id > :entered
+        SELECT r.id FROM result r WHERE r.ticket = :epic AND r.kind = 'review' AND r.role = :role AND r.late = 0
+          AND r.id > :entered
           AND NOT EXISTS (SELECT 1 FROM move m WHERE m.ticket = :epic AND m.name NOT IN ('ask', 'answered')
             AND m.step > r.visit AND m.step < r.id)
           AND 'clash' IS NOT (SELECT name FROM move WHERE ticket = :epic AND step > r.id ORDER BY step LIMIT 1)
@@ -248,7 +250,7 @@ def _counts(con: sqlite3.Connection, me: Ticket, results: tuple[Result, ...], fi
     if me.step == me.visit:  # it has just come back, and nobody was asked since
         merges = con.execute(
             """SELECT count(*) FROM result r JOIN move m ON m.ticket = r.ticket AND m.step = :visit
-              WHERE r.ticket = :task AND r.kind = 'failure' AND m.name = 'merge-failed'
+              WHERE r.ticket = :task AND r.kind = 'failure' AND r.late = 0 AND m.name = 'merge-failed'
                 AND r.visit = (SELECT max(step) FROM move WHERE ticket = :task AND step < :visit)""",
             {"task": me.id, "visit": me.visit},
         ).fetchone()[0]

@@ -877,7 +877,7 @@ def test_task_ci_failed_does_not_apply(running: Running):
 @pytest.mark.rule("R4.4-5")
 def test_task_merged_applies(running: Running):
     task = a_task(running, "release")
-    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     assert running.applies(task, "merged")
 
 
@@ -905,5 +905,5 @@ def test_task_merge_failed_applies_after_three_failed_tries(running: Running):
 
 def test_task_merge_failed_does_not_apply(running: Running):
     task = a_task(running, "release")
-    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     assert not running.applies(task, "merge-failed")

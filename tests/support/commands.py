@@ -1,0 +1,175 @@
+"""The commands of `swarmcafe` as somebody types them, with scripted agents and a stand-in for Docker."""
+
+import io
+import os
+import pickle
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TextIO
+
+from checks import stamp
+from swarm_cafe.cli import run
+from swarm_cafe.home import Home
+from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed, Job, Process
+from swarm_cafe.runner.docker import Docker
+from swarm_cafe.runner.network import name_servers
+from swarm_cafe.settings import Settings, Tools
+from tests.support.containers import Local
+from tests.support.gates import Clock
+from tests.support.swarms import Scripted, scripted, settings_for
+
+
+class Machine(Local):
+    """What Docker does for one namespace, and what can be wrong with it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wrong: list[str] = []
+        self.unbuildable = ""
+        self.stuck = False  # it doesn't end what it's told to
+        self.images = ["the image"]
+
+    def problems(self) -> list[str]:
+        return self.wrong
+
+    def build(self, tools: Tools) -> None:
+        if self.unbuildable:
+            raise BuildFailed(self.unbuildable)
+
+    def start(self, job: Job, on_line: Callable[[str], None]) -> Process:
+        process = super().start(job, on_line)
+        if self.stuck:
+            process.kill = lambda: time.sleep(60)
+        return process
+
+    def clean(self) -> list[str]:
+        if self.wrong:
+            raise ContainersFailed("it isn't running. Start Docker")
+        return super().clean()
+
+    def remove_images(self) -> list[str]:
+        removed, self.images = self.images, []
+        return removed
+
+
+@dataclass(frozen=True)
+class Ended:
+    code: int
+    out: str
+    err: str
+
+
+class Screen(io.StringIO):
+    """Does something the first time that a text is printed."""
+
+    def __init__(self, reactions: Mapping[str, Callable[[], object]]):
+        super().__init__()
+        self._reactions = dict(reactions)
+
+    def write(self, text: str, /) -> int:
+        for awaited in [awaited for awaited in self._reactions if awaited in text]:
+            self._reactions.pop(awaited)()
+        return super().write(text)
+
+
+class Terminal(io.StringIO):
+    """Where somebody types."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class Commands:
+    def __init__(self, root: Path, machine: Machine | None = None):
+        self.root = root
+        self.machines = {"default": machine or Machine()}
+        self.clock = Clock()
+
+    def machine(self, namespace: str = "default") -> Machine:
+        return self.machines.setdefault(namespace, Machine())
+
+    def home(self, namespace: str = "default") -> Home:
+        return Home(self.root, namespace)
+
+    def configure(self, project: Path | None, namespace: str = "default", **others: object) -> None:
+        home = self.home(namespace)
+        home.folder.mkdir(parents=True, exist_ok=True)
+        home.config.write_text(settings_for(project, **others))
+
+    def __call__(
+        self, *arguments: str, stdin: str | TextIO = "", when: Mapping[str, Callable[[], object]] | None = None
+    ) -> Ended:
+        """`when` something is printed, something happens."""
+        out, err = Screen(when or {}), io.StringIO()
+        typed = io.StringIO(stdin) if isinstance(stdin, str) else stdin
+        code = self._run(list(arguments), out, err, typed)
+        return Ended(code, out.getvalue(), err.getvalue())
+
+    def containers(self, namespace: str, settings: Settings) -> Containers:
+        return self.machine(namespace)
+
+    def providers(self, namespace: str) -> dict[str, Scripted]:
+        return scripted(Home(self.root.parent / "agents", "default"))
+
+    @contextmanager
+    def serving(self, namespace: str = "default") -> Generator[subprocess.Popen[str]]:
+        """`serve` in a process of its own."""
+        file = self.root.parent / "commands"
+        file.write_bytes(pickle.dumps(self))
+        code = f"from tests.support.commands import serve; serve({str(file)!r}, {namespace!r})"
+        command = [sys.executable, "-c", code]
+        with subprocess.Popen(command, cwd=stamp.ROOT, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                yield process
+            finally:
+                process.kill()
+
+    def serve(self, namespace: str) -> int:
+        return self._run(["serve", "--namespace", namespace], sys.stdout, sys.stderr, sys.stdin)
+
+    def _run(self, arguments: list[str], out: TextIO, err: TextIO, stdin: TextIO) -> int:
+        named = arguments.index("--namespace") + 1 if "--namespace" in arguments else None
+        providers = self.providers("default" if named is None else arguments[named])
+        return run(
+            arguments,
+            root=self.root,
+            containers=self.containers,
+            providers=providers,
+            clock=self.clock,
+            out=out,
+            err=err,
+            stdin=stdin,
+        )
+
+
+class RealCommands(Commands):
+    """With Docker. The scripted agents are where the containers of a namespace see them."""
+
+    def containers(self, namespace: str, settings: Settings) -> Containers:
+        return Docker(namespace, name_servers(settings.name_servers), (os.getuid(), os.getgid()))
+
+    def providers(self, namespace: str) -> dict[str, Scripted]:
+        return scripted(self.home(namespace))
+
+
+def serve(file: str, namespace: str) -> None:
+    sys.exit(pickle.loads(Path(file).read_bytes()).serve(namespace))
+
+
+def ctrl_c() -> None:
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def read_until(process: subprocess.Popen[str], text: str) -> str:
+    """The line with it."""
+    assert process.stdout is not None
+    for line in process.stdout:
+        if text in line:
+            return line
+    raise AssertionError(f"it ended without saying {text!r}")

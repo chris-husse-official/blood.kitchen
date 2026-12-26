@@ -5,5 +5,7 @@
 - `just check`: the fast gate, lint and unit tests. Run it constantly.
 - `just build`: the build, no tests.
 - `just verify`: everything slow, once at the end of each feature. Like `just check`, it never asks a model.
+- `just e2e-tests`: a real coder builds a small task. It asks a model and costs money, so only when the owner asks for it.
+- `just try-task <repository> <task-file>`: the same with a task and a repository of your own, which stays as it is.
 - What the product promises is in `docs/design`, how it's built in `docs/architecture`, and the workflow and the build
   order in `docs/implementation`.

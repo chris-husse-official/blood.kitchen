@@ -2,17 +2,20 @@
 
 from collections.abc import Generator
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from checks import names, shapes, translate
-from checks.compare import Comparing, Graph, graph
+from checks.compare import Comparing, Graph, Kept, graph
 from checks.shapes import SMALL
 from checks.translate import Action, ModelState
-from swarm_cafe.core.inputs import CheckResult, Commit
+from swarm_cafe.core.core import Core
+from swarm_cafe.core.inputs import CheckResult, Commit, MainBroughtIn, Review
 from swarm_cafe.store.db import Store
 from swarm_cafe.workflow import MACHINES
+from swarm_cafe.workflow.types import PRODUCT_MANAGER
 
 LABEL = (
     r"/\\ approved = FALSE\n/\\ deps = {<<2, 1>>}\n/\\ manual = TRUE\n/\\ e = \"in_progress\"\n/\\ s = <<\"blocked\">>"
@@ -129,3 +132,18 @@ def test_saved_events_are_actions(small: Graph, tmp_path: Path):
             assert isinstance(commit, Commit) and isinstance(check, CheckResult)
             number = comparing.core.hand_in(commit)
             assert translate.event(con, translate.tickets(con, SMALL), number) is None
+
+
+def test_what_came_too_late_is_no_action(tmp_path: Path):
+    with Kept.open(tmp_path / "swarm.db") as store:
+        core = Core(store, lambda: datetime(2026, 1, 1, tzinfo=UTC))
+        with store.nothing_stays() as con:
+            for case in translate.save(BUILDING, SMALL, con):
+                where = translate.tickets(con, SMALL)
+                (first,) = con.execute("SELECT min(step) FROM move WHERE ticket = ?", (where.epic,)).fetchone()
+                review = Review(id="review", ticket=where.epic, visit=first, role=PRODUCT_MANAGER, sha="c1")
+                main = MainBroughtIn(id="main", ticket=where.epic, visit=first, ok=False, base="m1", text="a conflict")
+                for given in (review, main):
+                    number = core.hand_in(given)
+                    assert con.execute("SELECT late FROM result WHERE id = ?", (number,)).fetchone()[0] == 1
+                    assert translate.event(con, where, number) is None, case.name

@@ -360,7 +360,7 @@ def test_no_agent_merges_a_task_or_brings_main_in(running: Running, role: str):
     refused(running, "but for the swarm", MainBroughtIn, built, role=role, ok=True, base=MAIN)
     running.hand(FailedTry, built, role="swarm", text="No connection")
     running.hand(MainBroughtIn, built, role="swarm", ok=True, base=MAIN)
-    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     assert {(task, "merged"), (built, "built")} <= set(running.names())
 
 

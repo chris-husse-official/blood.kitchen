@@ -227,7 +227,8 @@ class _Loading:
     def _review(self) -> tuple[int, bool] | None:
         """The last one of the epic that came in while it was being reviewed."""
         row = self.con.execute(
-            """SELECT id, ok FROM result r WHERE ticket = ? AND kind = 'review' AND role = ? AND NOT EXISTS (
+            """SELECT id, ok FROM result r WHERE ticket = ? AND kind = 'review' AND role = ? AND late = 0
+              AND NOT EXISTS (
                 SELECT 1 FROM move m WHERE m.ticket = r.ticket AND m.name NOT IN ('ask', 'answered')
                   AND m.step > r.visit AND m.step < r.id)
               ORDER BY id DESC LIMIT 1""",
@@ -882,7 +883,10 @@ class _Causing:
         return [[i.CiResult(id="1", ticket=self.tasks[k], ok=ok, sha=SHA)]]
 
     def task_merge(self, k: int, ok: bool) -> Ways:
-        return [[i.MergeResult(id="1", ticket=self.tasks[k], role=SWARM, ok=ok, sha=SHA if ok else None)]]
+        merged = "m1" if ok else None
+        return [
+            [i.MergeResult(id="1", ticket=self.tasks[k], role=SWARM, ok=ok, sha=SHA if ok else None, merged=merged)]
+        ]
 
     def replace(self, k: int, by: int) -> Ways:
         """By a new task, or by one that is finished."""
@@ -934,7 +938,7 @@ def event(con: sqlite3.Connection, where: Tickets, number: int) -> Action | None
 
 
 def _work(con: sqlite3.Connection, where: Tickets, number: int) -> Action | None:
-    row = con.execute("SELECT ticket, kind, role, ok FROM result WHERE id = ?", (number,)).fetchone()
+    row = con.execute("SELECT ticket, kind, role, ok FROM result WHERE id = ? AND late = 0", (number,)).fetchone()
     if row is None or row[0] != where.epic:
         return None
     if row[1] == "main_in" and not row[3]:

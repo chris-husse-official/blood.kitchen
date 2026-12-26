@@ -105,7 +105,7 @@ def test_the_other_tickets_are_asked_in_a_fixed_order(tmp_path: Path):
     dependant = world.task(second, builds_on=[task])
     in_ci = world.epic("ci")
     running.save(world)
-    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     steps = running.run()
     assert [(step.ticket, step.name) for step in steps] == [(task, "merged")]
     # it was asked itself, and is finished. Then its parent, what builds on it, the epic's other tasks, the epics in CI
@@ -310,7 +310,7 @@ def test_an_open_question_holds_up_no_other_ticket(running: Running):
     running.hand(Agree, other, text="Hm")
     assert running.core.run_until_quiet() == []
     assert [question.ticket for question in running.core.questions()] == [other]
-    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA)
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
     assert [(step.ticket, step.name) for step in running.core.run_until_quiet()] == [
         (task, "merged"),
         (story, "built"),

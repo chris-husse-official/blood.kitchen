@@ -45,8 +45,12 @@ the core, the core saves it, and the workflow asks its transitions again.
 
 ## 5. Where things run
 
-- Agents run in containers. From there they reach the internet and the swarm's command-line tool, but no programs or
-  services of your machine. The only files they see there are those of the worktree they were given.
+- Agents run in containers, and so do gates. From there they reach the internet, and agents also the swarm's
+  command-line tool, but no programs or services of your machine or of your local network. The only files of your
+  machine they see are the worktree they were given, the project's history, which they can only read, and the package
+  folders from the settings.
+- A gate also sees the folder with the machine's slots, read-only. The files in it say who holds each slot: the
+  namespace, also of other swarms, and the number of the task.
 - Only the CI agent runs directly on your machine.
 - Worktrees are on your machine and are set up before an agent starts. See [Repository](repository.md).
 
@@ -57,6 +61,7 @@ the core, the core saves it, and the workflow asks its transitions again.
 | all parts but the website | Python |
 | the state machines | python-statemachine |
 | the data | SQLite |
+| the settings | YAML, read with PyYAML |
 | agents of any provider and model | ACPX |
 | isolation | Docker |
 | the website | React, and React Flow for the workflow |

@@ -34,12 +34,23 @@ Epics, stories and tasks are the same kind of record.
 | Result | What is saved |
 |---|---|
 | commit | the branch, the commit, and what the coder says about it |
-| check, CI | the commit, passed or failed, the output, and how long it took |
+| check | the commit, the content it ran on, passed or failed, the output, and how long it took |
+| CI | the commit, passed or failed, the output, and how long it took |
 | review | the commit, the reviewer's role, approved or not, and the changed tests |
 | finding | what is wrong, where, what would fix it, and what became of it: fixed by a task, or accepted by you |
 | question | who asks, who is asked, the text, and the answer |
 | approval | who gave it, where, and for which commit |
-| merge | the commit, and what it was merged into |
+| merge | the commit, what it was merged into, and for a task the commit it became on the epic's branch |
+
+- **The content** is Git's ID of the whole tree. Two commits with the same files have the same one.
+- A coder's commit and the check that passed on it are handed in together. A hand-in that check refused is saved as a
+  failed check with its content and without a commit. A check that passed always has a commit.
+- A result belongs to the piece of work it was started for. If that work has ended, the result is **late**, also when
+  the ticket is still in the same visit, for example because somebody else has taken it since. A late result is saved
+  with the visit of its work and marked as late. It moves nothing and counts for nothing.
+  There is one exception: a late CI run that passed with small fixes still cancels the epic's approval. Its fixes are
+  on the branch, and nobody has approved them.
+- Work that was interrupted leaves no result.
 
 ## 5. History
 
@@ -72,13 +83,25 @@ Epics, stories and tasks are the same kind of record.
 
 - Every run: the employee, the role, the ticket or thread, the provider and model, start and end, how it ended, and what
   it cost.
+- Every run of a gate: the ticket, the agent's run that asked for it, the gate and its command, the content it ran on,
+  whether it passed, how long it waited for a slot, how long it took, and its file. A pass counts for the same gate,
+  command and content.
+- Three kinds of gate runs aren't saved, because they say nothing about the content: one that was stopped, one whose
+  container broke, and one that passed while files changed. Only their log stays.
+- An agent's run is saved when it starts and once more when it ends, together with what its work ends with. A gate's run
+  is saved when it ends. After that, neither changes.
+- When a failed ticket may be tried again, and which providers can't be used, why and until when.
 - What happened during a run is a file of its own next to the database, because it can get large.
 - Runs and their files are kept until you remove them.
 
 ## 9. Settings and sign-ins
 
-- Settings are a file you can read and edit. The website changes the same file.
-- Sign-ins are kept apart from the settings, and never in the project's repository.
+- Everything of a namespace is in the folder `~/.swarmcafe/<namespace>`, outside the project's repository.
+- Settings are a file there you can read and edit, `config.yaml`. The website changes the same file.
+- A new namespace gets the file with all defaults. What you leave out of it has its default too.
+- A list of your own replaces the default one. Nothing of the default list is added to it.
+- It's read once, at the start. Everything wrong in it is reported together, each with its place and what is allowed.
+- Sign-ins are kept apart from the settings, in `sign-ins.json`, which only you can read.
 
 ## 10. What the database refuses
 

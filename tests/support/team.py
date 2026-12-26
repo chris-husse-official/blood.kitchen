@@ -189,7 +189,7 @@ def usually(here: Here) -> i.Input:
         case Level.EPIC, State.RELEASE:
             return i.MergeResult(**there, ok=True, sha=here.commit, base=here.base, main=f"main after {here.turn}")
         case Level.TASK, State.RELEASE:
-            return i.MergeResult(**there, role=SWARM, ok=True, sha=here.commit)
+            return i.MergeResult(**there, role=SWARM, ok=True, sha=here.commit, merged=f"m-{here.commit}")
         case _, State.BLOCKED:
             return _answer(here, there)
         case _, state if state in REVIEWERS:
@@ -411,7 +411,8 @@ class _Team:
             done = sum(task.state == State.DONE for task in facts.tasks)
             return f"epic {me.id} with {done} tasks", ""
         kind = "commit" if me.state == State.IN_PROGRESS else "check"
-        query = "SELECT sha FROM result WHERE ticket = ? AND kind = ? AND ok IS NOT 0 ORDER BY id DESC LIMIT 1"
+        query = """SELECT sha FROM result WHERE ticket = ? AND kind = ? AND ok IS NOT 0 AND late = 0
+          ORDER BY id DESC LIMIT 1"""
         row = execute(query, (me.id, kind)).fetchone()
         return (row[0] if row else ""), ""
 

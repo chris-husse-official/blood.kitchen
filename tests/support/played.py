@@ -48,6 +48,16 @@ def check(played: Played) -> None:
     assert played.all("SELECT count(*) FROM outbox WHERE kind = 'question'") == played.all(blocked)
 
 
+TIMES = {
+    ("event", "at"),
+    ("outbox", "sent_at"),
+    ("run", "started"),
+    ("run", "ended"),
+    ("pause", "until"),
+    ("provider_wait", "until"),
+}
+
+
 def saved(store: Store) -> dict[str, list[tuple[Any, ...]]]:
     """Everything that is in the database, apart from the times: the clock of a test starts again with every core."""
     with store.transaction() as con:
@@ -56,7 +66,7 @@ def saved(store: Store) -> dict[str, list[tuple[Any, ...]]]:
         return {
             table: [tuple(row) for row in con.execute(f"SELECT {', '.join(names)} FROM {table}")]
             for table in tables
-            if (names := [name for name in columns[table] if name not in ("at", "sent_at")])
+            if (names := [name for name in columns[table] if (table, name) not in TIMES])
         }
 
 

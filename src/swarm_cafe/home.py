@@ -1,0 +1,137 @@
+"""The folder of a namespace, with its settings, its sign-ins and everything else it keeps."""
+
+import json
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import cast
+
+from swarm_cafe.settings import DEFAULT
+
+_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+_SLOTS = "slots"
+
+
+class BadName(Exception):
+    pass
+
+
+class Damaged(Exception):
+    """The file with the sign-ins can't be read. What is in it is never said."""
+
+
+class Home:
+    def __init__(self, root: Path, namespace: str):
+        if not _NAME.fullmatch(namespace):
+            allowed = "Use letters, digits, -, _ and ., and no . at the start"
+            raise BadName(f"{namespace!r} can't be the name of a namespace. {allowed}")
+        if namespace == _SLOTS:
+            raise BadName(f"{namespace!r} can't be the name of a namespace. That folder belongs to all namespaces")
+        self.root = root
+        self.namespace = namespace
+
+    @property
+    def folder(self) -> Path:
+        return self.root / self.namespace
+
+    @property
+    def option(self) -> str:
+        """What a command needs to be about this namespace."""
+        return "" if self.namespace == "default" else f" --namespace {self.namespace}"
+
+    @property
+    def config(self) -> Path:
+        return self.folder / "config.yaml"
+
+    @property
+    def database(self) -> Path:
+        return self.folder / "swarm.db"
+
+    @property
+    def runs(self) -> Path:
+        return self.folder / "runs"
+
+    @property
+    def sockets(self) -> Path:
+        """A folder for each run that is going on, with the socket its agent reaches the swarm by."""
+        return self.folder / "sockets"
+
+    @property
+    def gates(self) -> Path:
+        return self.folder / "gates"
+
+    @property
+    def repo(self) -> Path:
+        """The central copy."""
+        return self.folder / "repo.git"
+
+    @property
+    def worktrees(self) -> Path:
+        return self.folder / "worktrees"
+
+    @property
+    def caches(self) -> Path:
+        return self.folder / "cache"
+
+    @property
+    def slots(self) -> Path:
+        """The machine's, which all namespaces share."""
+        return self.root / _SLOTS
+
+    def create(self) -> bool:
+        """Whether the settings are new."""
+        if self.config.exists():
+            return False
+        self._write(self.config, DEFAULT, 0o644)
+        return True
+
+    def remove(self) -> None:
+        for path, folders, _ in os.walk(self.folder):
+            for name in folders:
+                folder = Path(path, name)
+                if not folder.is_symlink():
+                    folder.chmod(0o700)  # some tools make their package folders read-only
+        shutil.rmtree(self.folder)
+
+    def sign_in(self, provider: str) -> str | None:
+        """Raises `Damaged`, and so does `save_sign_in`."""
+        return self._sign_ins().get(provider)
+
+    def save_sign_in(self, provider: str, secret: str) -> None:
+        self._write(self._secrets, json.dumps({**self._sign_ins(), provider: secret}, indent=2) + "\n", 0o600)
+
+    @property
+    def _secrets(self) -> Path:
+        return self.folder / "sign-ins.json"
+
+    def _sign_ins(self) -> dict[str, str]:
+        try:
+            found: object = json.loads(self._secrets.read_text())
+        except FileNotFoundError:
+            return {}
+        except ValueError:
+            found = None
+        if isinstance(found, dict):
+            there = cast(dict[str, object], found)
+            sign_ins = {name: secret for name, secret in there.items() if isinstance(secret, str)}
+            if len(sign_ins) == len(there):
+                return sign_ins
+        again = f"Remove it, and sign in again with `swarmcafe auth <provider>{self.option}`"
+        raise Damaged(f"{self._secrets} is damaged. {again}")
+
+    def _write(self, path: Path, text: str, mode: int) -> None:
+        """All of it or nothing, and nobody else can read it at any moment."""
+        self.folder.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=self.folder, prefix=f".{path.name}-")  # with mode 0600
+        try:
+            with os.fdopen(handle, "w") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            os.chmod(name, mode)
+            os.replace(name, path)
+        except BaseException:
+            os.unlink(name)
+            raise

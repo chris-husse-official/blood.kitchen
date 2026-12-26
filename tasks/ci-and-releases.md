@@ -14,11 +14,12 @@
 ## What to build
 
 - **The CI workflow:** `check` and `verify` side by side on the pull request's head commit, each with its time limit. No job
-  asks a model or reads a secret. A gate that changes a file fails.
+  asks a model or reads a secret. A gate that changes a file fails. `verify` needs Docker and the internet.
 - **The protection of `main`**, as apuntalo's ruleset has it: only pull requests, both checks required and run on the latest
   `main`, a linear history, no force push, no deletion, and no exceptions for anyone.
 - **The release workflow:** both gates once more on the commit, then the next version's tag and the release with its notes.
-- **`e2e-tests` on demand** as a workflow of its own, once step 2 has them.
+- **`e2e-tests` on demand** as a workflow of its own. `just e2e-tests` runs them, with Docker and the secret
+  `CLAUDE_CODE_OAUTH_TOKEN`.
 
 ## What is there already
 

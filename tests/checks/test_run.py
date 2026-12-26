@@ -228,15 +228,25 @@ def test_a_part_with_tests_runs_again_when_anything_they_import_from_the_tests_c
         assert needed <= read, f"{name} doesn't list {sorted(str(file) for file in needed - read)}"
 
 
-def collected(command: list[str]) -> list[str]:
-    """The tests that a command of pytest would run."""
+def collected(command: list[str], *, none: bool = False) -> list[str]:
+    """The tests that a command of pytest would run. `none`: there may be none, which pytest calls a failure."""
     asked = [*command, "--collect-only", "-q", "-n", "0"]
     done = subprocess.run(asked, cwd=stamp.ROOT, capture_output=True, text=True)
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == 0 or none and done.returncode == 5, done.stdout + done.stderr
     return [line for line in done.stdout.splitlines() if "::" in line]
 
 
-@pytest.mark.parametrize("gate, whole", [("check", "not slow"), ("verify", "")])
+def test_check_needs_no_docker_and_no_gate_asks_a_model():
+    asks: dict[str, set[str]] = {"docker": set(), "e2e": set()}
+    for marker, gates in asks.items():
+        marked = set(collected([sys.executable, "-m", "pytest", "-m", marker], none=True))
+        for part in run.PARTS.values():
+            if isinstance(part.command, list) and "pytest" in part.command and marked & set(collected(part.command)):
+                gates |= part.gates
+    assert asks == {"docker": {"verify"}, "e2e": set()}
+
+
+@pytest.mark.parametrize("gate, whole", [("check", "not slow and not docker and not e2e"), ("verify", "not e2e")])
 def test_every_test_is_in_one_part_and_no_search_in_one_that_always_runs(gate: str, whole: str):
     always: list[str] = []
     skipped: list[str] = []
@@ -249,6 +259,6 @@ def test_every_test_is_in_one_part_and_no_search_in_one_that_always_runs(gate: s
         "test_there_and_back",
         "test_saved_events_are_actions",
         "test_replay.py",
-        "test_crash",
+        "tests/crash/",
     )
     assert not [test for test in always if any(name in test for name in searches)]
