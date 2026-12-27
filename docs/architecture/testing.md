@@ -7,8 +7,8 @@
 | Gate | What it runs | When |
 |---|---|---|
 | `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, the website's own checks and the pictures of its stories | all the time |
-| `check --full` | everything in `check`, crashes of the main epic, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
-| `verify` | everything in `check --full`, crashes of every other scripted epic, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
+| `check --full` | everything in `check`, crashes of the main epic and of a conversation in the chat, the whole way from a wish in the chat to `main` once, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
+| `verify` | everything in `check --full`, crashes of every other scripted epic, that whole way, killed after everything that it saves, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
@@ -29,18 +29,25 @@
   commands, the definitions of LLM transitions, or the wake-up calls.
 - Whether an epic does that is decided by code, from a list of the files where these things are.
 - Otherwise they only run when somebody starts them, with `just e2e-tests`.
-- They take their sign-in from `CLAUDE_CODE_OAUTH_TOKEN` or from the namespace `e2e`. Without one they fail, and say so.
+- They take their sign-in from `CLAUDE_CODE_OAUTH_TOKEN` when it's set, as in CI. Otherwise they use the one that Claude
+  Code has on this machine, so you don't have to do anything. They only read it, anew for each test, and never save or
+  renew it. Without one, or when it would end sooner than a test usually takes, that test fails before it begins and
+  says so.
 - They always use Sonnet with medium effort at most, and lower effort where that's enough. The models in the swarm's
   settings don't matter for them.
 
 They test:
 
 - every LLM transition, with the examples from its definition
-- the wake-up calls, with examples of who should wake up and who shouldn't
+- the wake-up calls, with other messages than the examples in [Chat](chat.md#3-first-step-who-has-to-wake-up): at least
+  one for each of them, and some calls with several threads at once
+- the chat, with real employees: whoever always has to answer does, one that has nothing to say stays silent, a wish in
+  `#product` becomes an epic, and a comment on a story changes it. The product manager only asks you about the product,
+  and a coder asks the dev lead about the implementation
 - every role, with a real agent that has to use its commands and hand in a complete result. All others are scripted. The
   QA lead gets a test that can't fail and has to find it, and the CI agent has to tell a minor error from a real problem
 - one task, built by a real coder up to the merge into its epic's branch. When the coder asks something, the test fails
-- one small epic with two stories, built by real agents from your wish to `main`. You only say yes to it
+- one small epic with two stories, built by real agents from your wish in the chat to `main`. You only say yes to it
 
 When a model decides wrongly in real use, that case becomes a new example.
 
@@ -62,6 +69,9 @@ stays as it is, and at the end you get the command that fetches the result.
   for every detour as well: findings, questions, failures, cancelling and clashes.
 - The running swarm is killed too, with its agents, its Git and its CI: after everything it saves and everything it does
   outside its database. `verify` does so in every detour. `check` only does it at a few points, to stay fast.
+- One way has all that is said on it too: a comment on a story, questions to you, one that you pass on, and a coder that
+  answers while all coders are busy. Each message has to be there once and be handled once, however often it was killed.
+- A conversation is also killed on its own, without tickets, and once more while it recovers.
 - After a stop, and after a kill and a restart, nothing that CI started is left on the machine. `verify` tests that with
   a server that was started in the background.
 

@@ -23,8 +23,7 @@ def test_how_claude_is_started():
     assert CLAUDE.secret_variable == "CLAUDE_CODE_OAUTH_TOKEN"
 
 
-def test_how_to_sign_in_to_claude_and_how_that_is_tried():
-    assert "`claude setup-token`" in CLAUDE.how_to_sign_in
+def test_how_a_sign_in_to_claude_is_tried():
     assert CLAUDE.cheapest == Model("claude", "sonnet", "low")
     assert trial.REQUEST == "Reply with OK"
 

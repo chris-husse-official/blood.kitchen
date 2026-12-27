@@ -1,6 +1,5 @@
 """What each role can do with `swarm`, and what comes of it."""
 
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -10,20 +9,39 @@ import pytest
 from swarm_cafe.core.runs import Work
 from swarm_cafe.core.shown import Shown
 from swarm_cafe.home import Home
-from swarm_cafe.runner.agent import AgentRun, MessagesRun, Session
+from swarm_cafe.runner.agent import AgentRun, ChatRun, Session
 from swarm_cafe.runner.desk import Shop
-from swarm_cafe.runner.roles import part, with_messages
+from swarm_cafe.runner.roles import in_chat, part
 from swarm_cafe.runner.tool import Request
 from swarm_cafe.settings import Employee, Model, read
-from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD, Level, State
+from swarm_cafe.workflow.types import (
+    CI_AGENT,
+    CODER,
+    DEV_LEAD,
+    ENGINEERING_MANAGER,
+    PRODUCT_MANAGER,
+    QA_LEAD,
+    Level,
+    State,
+)
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
-from tests.support.swarms import APPROVE, HAND_IN, SwarmUnderTest, finds, gives, scripted, settings_for, team
+from tests.support.swarms import (
+    APPROVE,
+    HAND_IN,
+    SwarmUnderTest,
+    finds,
+    gives,
+    says,
+    scripted,
+    settings_for,
+    team,
+)
 
 ONE = f"echo one > one\n{HAND_IN}"
-EVERYONE = {"ticket", "note", "ask", "answer", "pass"}
+EVERYONE = {"ticket", "note", "ask", "answer", "pass", "message", "thread", "search", "react"}
 CAN = {
-    PRODUCT_MANAGER: EVERYONE | {"epic", "order", "cancel", "protect", "start", "review", "agreed", "say"},
+    PRODUCT_MANAGER: EVERYONE | {"epic", "order", "cancel", "protect", "start", "review", "agreed"},
     DEV_LEAD: EVERYONE | {"plan", "review", "replace"},
     CODER: EVERYONE | {"check", "hand-in"},
     QA_LEAD: EVERYONE | {"review", "check"},
@@ -67,9 +85,8 @@ def answers(tmp_path: Path, role: str, verb: str) -> list[str]:
             (1, 1, 1), lambda run, kind=kind: part(kind, run, shop),
         )  # fmt: skip
         runs.append(run)
-    if role == PRODUCT_MANAGER:
-        given = ((), 7, employee, nobody, "secret", tmp_path / "messages")
-        runs.append(MessagesRun(shop, *given, lambda run: with_messages(run, shop)))
+    given = ((), 7, employee, nobody, "secret", tmp_path / "chat", ())
+    runs.append(ChatRun(shop, *given, lambda run: in_chat(run, shop)))
     return [run._handle(Request(verb, {"words": []})).text for run in runs]  # pyright: ignore[reportPrivateUsage]
 
 
@@ -164,76 +181,6 @@ def test_a_plan_of_a_changed_protected_file_gets_checks_output(opens: Opens):
         there.until(lambda: there.ends(epic + 1, DEV_LEAD) == ["handed_in"])
         request = there.requests(epic + 1, role=DEV_LEAD)[0]
         assert "bad is there" in request and "The first task has to make check pass again" in request
-
-
-def messages(lines: str) -> str:
-    return f"Hello\n\n```script product_manager\n{lines}\n```"
-
-
-def heard(there: SwarmUnderTest) -> str:
-    """What the commands of the last run about messages printed."""
-    file = there.one("SELECT file FROM run WHERE messages IS NOT NULL ORDER BY id DESC LIMIT 1")
-    lines = [json.loads(line) for line in Path(file).read_text().splitlines() if line]
-    updates = [line["params"]["update"] for line in lines if line.get("method") == "session/update"]
-    return "".join(one["content"]["text"] for one in updates if "content" in one)
-
-
-def test_what_a_message_can_lead_to(running_swarm: SwarmUnderTest):
-    """All of it in one run, which ends when nothing is left to do."""
-    there = running_swarm
-    first, second = there.written(), there.written()
-    lines = [
-        f"swarm order {second} {first}",
-        "swarm note Late",
-        f"swarm note {first} 'The shop closes at 8'",
-        "swarm say",
-        "swarm say 999 Hello",
-        f"swarm say {first} 'Not before May'",
-        "swarm say 'Both are written'",
-        f"swarm agreed {second} 'Build the second one'",
-        "swarm agreed 'Yes'",
-        f"swarm cancel {first} 'Nobody needs it'",
-        "swarm start",
-        "swarm ticket 1 | head -1",
-    ]
-    there.tell(messages("\n".join(lines)))
-    there.until(lambda: not there.tick() and there.state(first) == "cancelled")
-    said = heard(there)
-    for refused in ("swarm note <number>", "swarm say <number>", "there is no ticket 999", "swarm agreed <epic>"):
-        assert refused in said
-    assert "That isn't for this request: start" in said and "# Epic 1: An epic" in said
-    assert there.all("SELECT ticket, text FROM message WHERE sender = 'product_manager' ORDER BY id") == [
-        (first, "Not before May"),
-        (None, "Both are written"),
-    ]
-    assert there.all("SELECT ticket, text FROM note") == [(first, "The shop closes at 8")]
-    assert there.all("SELECT how FROM run WHERE messages IS NOT NULL") == [("handed_in",)]
-    assert f"product manager, about {first}: Not before May" in there.says
-    there.until(lambda: there.state(second) != "backlog")  # a model said that it was a yes
-
-
-def test_messages_that_nobody_can_answer_wait_and_you_are_told(running_swarm: SwarmUnderTest):
-    there = running_swarm
-    fails = 'fail {"code": -32603, "message": "Broken"}'
-    there.tell(messages(f"{fails}\nnext run\n{fails}\nnext run\n{fails}\nnext run\nswarm say Hello"))
-    ends = "SELECT how FROM run WHERE messages IS NOT NULL"
-    for number in (1, 2, 3):
-        there.until(lambda number=number: not there.tick() and there.all(ends) == [("failed",)] * number)
-        there.move_clock(6)
-    there.until(lambda: not there.tick())
-    assert len(there.all(ends)) == 3 and len(there.core.new_messages()) == 1
-    assert len([line for line in there.says if line.startswith("for you: The product manager couldn't answer")]) == 1
-    there.close()  # the next start tries it again
-    there.restart()
-    there.until(lambda: there.core.new_messages() == [])
-
-
-def test_a_letter_that_cant_be_taken_is_said_and_gone(running_swarm: SwarmUnderTest):
-    there = running_swarm
-    there.tell("Is it done?", 999)
-    there.until(lambda: not there.tick())
-    assert [line for line in there.says if "isn't taken" in line and "999" in line and "Is it done?" in line]
-    assert list(there.home.inbox.iterdir()) == [] and there.core.new_messages() == []
 
 
 @pytest.mark.rule("R4.6-2", "R4.6-4")
@@ -573,6 +520,25 @@ def test_a_question_is_passed_on_but_not_back(running_swarm: SwarmUnderTest):
     assert "swarm pass <role>" in there.heard(task, 0, QA_LEAD)
     assert "the qa_lead has passed this question on" in there.heard(task, 0, DEV_LEAD)
     assert there.results(task, "reply") == [(None, "With a test")]
+
+
+@pytest.mark.parametrize("passes", [False, True])
+def test_an_engineering_manager_that_you_tag_answers_or_passes_it_on(opens: Opens, passes: bool):
+    """Nobody can ask it anything with a command, but you can give it a question that you were asked."""
+    ada = {"name": "Ada", "role": "coder", "provider": "scripted", "model": "one"}
+    boss = {"name": "Max", "role": ENGINEERING_MANAGER, "provider": "scripted", "model": "one"}
+    scripts = {
+        "coder": f"swarm ask owner Which\nnext run\n{ONE}",
+        ENGINEERING_MANAGER: "swarm pass dev_lead 'It is about the code'" if passes else "swarm answer 'The old one'",
+        "dev_lead": f"swarm answer 'The old one'\nnext run\n{APPROVE}" if passes else APPROVE,
+    }
+    with opens(employees=[ada, boss, *team()]) as there:
+        (task,) = there.tasks(there.epic(scripts))
+        there.until(lambda: there.state(task) == "blocked")
+        there.you(f"#{task}", f"@max decide that\n\n{says({'answered': False})}")
+        there.until_done(task)
+        assert there.ends(task, ENGINEERING_MANAGER) == ["handed_in"]
+        assert there.results(task, "reply")[-1][1] == "The old one"
 
 
 def test_a_stuck_task_is_the_dev_leads_to_decide(running_swarm: SwarmUnderTest):

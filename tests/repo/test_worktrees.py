@@ -1,6 +1,7 @@
 """Which worktree a task gets, what's in it, and how work is handed in or kept."""
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -156,7 +157,7 @@ def test_BranchIsFixedAfterBuilding_nobody_but_the_coder_moves_it(manager: Manag
     manager.finish(4)
     checkout = manager.prepare(EPIC, 3, coder=False)
     write(checkout.path, {"b.txt": "changed\n"})
-    write(manager.small(3, commit).path, {"b.txt": "changed\n"})
+    write(manager.small("3", commit).path, {"b.txt": "changed\n"})
     manager.prepare(EPIC, 3, coder=False)
     manager.merge(EPIC, 3, "Task 3")
     assert manager.show("rev-parse", "swarm/task-3") == commit
@@ -164,12 +165,43 @@ def test_BranchIsFixedAfterBuilding_nobody_but_the_coder_moves_it(manager: Manag
 
 def test_a_small_worktree_has_only_the_source(manager: Manager):
     commit = manager.build(3, {"b.txt": "b\n", "target/x": "built"})
-    path = manager.small(3, commit).path
+    path = manager.small("3", commit).path
     write(path, {"target/y": "built"})
-    assert manager.small(3, commit).path == path
+    assert manager.small("3", commit).path == path
     assert sorted(file.name for file in path.iterdir()) == [".git", ".gitignore", "a.txt", "b.txt", "docs", "src"]
     manager.drop_task(3)
     assert not path.exists()
+
+
+def test_two_small_worktrees_of_one_ticket(manager: Manager):
+    commit = manager.build(3, {"b.txt": "b\n"})
+    first, second = manager.small("chat-1", commit), manager.small("chat-2", commit)
+    write(first.path, {"b.txt": "changed\n"})
+    assert first.path != second.path and read(second, "b.txt") == "b\n"
+    manager.drop_small("chat-1")
+    assert not first.path.exists() and second.path.exists()
+    assert read(manager.small("chat-1", commit), "b.txt") == "b\n"
+
+
+def test_a_small_worktree_with_the_files_of_somebody_who_is_working(manager: Manager):
+    """What isn't committed is there as it is, but nothing that Git ignores."""
+    commit = manager.build(3, {"b.txt": "b\n", "gone.txt": "g\n"})
+    working = manager.prepare(EPIC, 3).path
+    write(working, {"b.txt": "half\n", "new/c.txt": "c\n", "target/x": "built"})
+    (working / "gone.txt").unlink()
+
+    def status(path: Path) -> str:
+        return manager.central.git.run("status", "--porcelain", "-uall", worktree=path).decode()
+
+    before = status(working)
+    copy = manager.small("chat-1", commit, files_of=working)
+    assert (read(copy, "b.txt"), read(copy, "new/c.txt")) == ("half\n", "c\n")
+    assert not (copy.path / "target").exists() and not (copy.path / "gone.txt").exists()
+    assert status(copy.path) == before == " M b.txt\n D gone.txt\n?? new/c.txt\n"
+    write(copy.path, {"b.txt": "tried out\n", "new/c.txt": "tried out\n", "d.txt": "d\n"})
+    manager.drop_small("chat-1")
+    assert status(working) == before and (working / "b.txt").read_text() == "half\n"
+    assert (working / "target/x").read_text() == "built" and not (working / "d.txt").exists()
 
 
 def test_a_git_repository_left_in_a_folder_of_the_project_is_removed(manager: Manager):
@@ -385,3 +417,13 @@ def test_what_was_reviewed_is_kept_until_the_task_is_over(manager: Manager):
     assert manager.show("for-each-ref", "--format=%(objectname)", "refs/swarm/reviewed") == first
     manager.finish(3)
     assert manager.show("for-each-ref", "refs/swarm/reviewed") == ""
+
+
+def test_a_copy_has_the_commit_and_the_files_of_whoever_is_working(manager: Manager):
+    there = manager.prepare(EPIC, 3)
+    write(there.path, {"a.txt": "changed\n", "new.txt": "new\n", "target/x": "built"})
+    copy = manager.copy("chat-1", there.path)
+    assert read(copy, "a.txt") == "changed\n" and read(copy, "new.txt") == "new\n"
+    assert not (copy.path / "target").exists()  # nothing that Git ignores
+    write(copy.path, {"a.txt": "mine\n"})
+    assert read(there, "a.txt") == "changed\n"

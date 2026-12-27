@@ -78,11 +78,19 @@ class Screen(io.StringIO):
         return super().write(text)
 
 
-class Terminal(io.StringIO):
+class Terminal:
     """Where somebody types."""
 
-    def isatty(self) -> bool:
-        return True
+    def __init__(self) -> None:
+        self._hands, its = os.openpty()
+        self.stdin = os.fdopen(its)
+
+    def type(self, text: str) -> None:
+        os.write(self._hands, text.encode())
+
+    def close(self) -> None:
+        self.stdin.close()
+        os.close(self._hands)
 
 
 class Commands:

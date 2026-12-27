@@ -3,6 +3,7 @@
 import fcntl
 import re
 import sqlite3
+import time
 import zlib
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
@@ -36,12 +37,26 @@ class Refused(Exception):
         self.assumption = assumption
 
 
+def in_use(path: Path) -> bool:
+    """Whether a process has this database open now."""
+    try:
+        lock = Path(f"{path}.lock").open()
+    except FileNotFoundError:
+        return False
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def take_lock(path: Path, holder: str) -> IO[str]:
     """Nobody else can open this database until the lock is closed. Raises `StoreInUse`."""
     file = Path(f"{path}.lock")
     lock = file.open("a")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock(lock)
         lock.truncate(0)
         lock.write(holder)
         lock.flush()
@@ -52,6 +67,17 @@ def take_lock(path: Path, holder: str) -> IO[str]:
         lock.close()
         raise
     return lock
+
+
+def _lock(lock: IO[str]) -> None:
+    """Tries it for a moment, since `in_use` has it for an instant too."""
+    for _ in range(5):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(0.01)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class Store:
@@ -132,6 +158,18 @@ def reading(path: Path) -> Generator[sqlite3.Connection]:
         con.close()
 
 
+@contextmanager
+def empty() -> Generator[sqlite3.Connection]:
+    """What a database has before the first start, in memory."""
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        con.row_factory = sqlite3.Row
+        con.executescript(SCHEMA.read_text())
+        yield con
+    finally:
+        con.close()
+
+
 _OTHER = "{} was made with other tables than this version of swarm.cafe has."
 
 
@@ -167,7 +205,7 @@ def _names(con: sqlite3.Connection) -> dict[str, str]:
     names: dict[str, str] = {}
     for kind, name, table, sql in con.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema").fetchall():
         if kind == "table":
-            for check in re.findall(r"CONSTRAINT (\w+) CHECK", sql):
+            for check in re.findall(r'CONSTRAINT "?([\w-]+)"? CHECK', sql):
                 names[f"CHECK constraint failed: {check}"] = check
         elif kind == "index" and sql is not None and sql.startswith("CREATE UNIQUE INDEX"):
             columns = ", ".join(f"{table}.{row['name']}" for row in con.execute(f'PRAGMA index_info("{name}")'))

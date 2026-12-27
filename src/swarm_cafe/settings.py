@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from swarm_cafe.chat.team import GENERAL, HUMAN, INSTRUCTIONS, MANAGER, Team, can_be_tagged, tag_of
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, PRODUCT_MANAGER, QA_LEAD
 
 if TYPE_CHECKING:
@@ -50,12 +51,17 @@ employees:                       # at least one for each role
     role: ci_agent
     difficulty: medium
 
+channels:                        # everyone is in #general
+  product: [product manager]
+  dev: [dev lead, coder, QA lead, CI agent]
+
 limits:
   coders: 2                      # at once
   coder_minutes: 60
   answer_minutes: 15             # answers and reviews
   plan_minutes: 30               # plans, and starting an epic
   ci_minutes: 180                # what the CI agent does for an epic
+  thread_messages: 50            # between employees without a word from you
 
 gates:
   check:
@@ -81,6 +87,7 @@ NEEDED = (PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT)  # without one of
 YEAR = 365 * 24 * 60  # in minutes, the longest time that can be set
 
 _FOLDER = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+_CHANNEL = re.compile(r"[a-z][a-z0-9-]*")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BRANCH = re.compile(r"(?!HEAD$|.*(\.\.|//|/\.|\.lock(/|$)))[A-Za-z0-9_]([A-Za-z0-9._/-]*[A-Za-z0-9_-])?")
 _PERSON = re.compile(r"[^<>\x00-\x1f\x7f]*[^<>\s\x00-\x1f\x7f][^<>\x00-\x1f\x7f]*")  # Git's authors have no < and >
@@ -144,6 +151,7 @@ class Settings:
     approval: Literal["none", "owner"]  # of the epics that are created from now on
     transitions: Model  # decides yes-or-no questions
     employees: tuple[Employee, ...]
+    team: Team  # the same employees, as the chat knows them
     limits: Limits
     gates: Mapping[str, Gate]
     tools: Tools
@@ -184,6 +192,7 @@ class _Reader:
     def __init__(self, providers: Mapping[str, Provider]):
         self.providers = providers
         self.problems: list[str] = []
+        self.names: list[str] = []  # of all employees, also of those with something wrong
 
     def settings(self, given: object) -> Settings:
         if given is not None and not isinstance(given, dict):
@@ -191,6 +200,7 @@ class _Reader:
         there = self.group("", cast(object, given), _DEFAULTS)
         limits = self.group("limits", there["limits"], _DEFAULTS["limits"])
         tools = self.group("tools", there["tools"], _DEFAULTS["tools"])
+        employees = self.employees(there)
         return Settings(
             project=self.project(there["project"]),
             main_branch=self.branch("main_branch", there["main_branch"], "", "be the name of a branch"),
@@ -198,7 +208,12 @@ class _Reader:
             protected=self.texts("protected", there["protected"]),
             approval=self.approval(there["approval"]),
             transitions=self.transitions(there, isinstance(given, dict) and "transitions" in given),
-            employees=self.employees(there),
+            employees=employees,
+            team=Team.of(
+                {employee.name: employee.role for employee in employees},
+                self.channels(there["channels"]),
+                self.number("limits.thread_messages", limits["thread_messages"]),
+            ),
             limits=Limits(
                 coders=self.number("limits.coders", limits["coders"]),
                 coder=self.minutes("limits.coder_minutes", limits["coder_minutes"]),
@@ -266,7 +281,6 @@ class _Reader:
         default = self.text("default_provider", there["default_provider"])
         if default and default not in self.providers:
             self.wrong("default_provider", f"there is no provider {default!r}, {_only(self.providers)}")
-        names: set[str] = set()
         found: list[Employee] = []
         for at, one in enumerate(self.items("employees", there["employees"])):
             place = f"employees[{at}]"
@@ -275,10 +289,10 @@ class _Reader:
             name = self.text(f"{place}.name", given["name"])
             if name and not _PERSON.fullmatch(name):
                 self.wrong(f"{place}.name", f"{name!r} isn't allowed, a name has no line breaks and no < or >")
-            if name and name in names:
-                self.wrong(f"{place}.name", f"{name!r} is there twice")
-            names.add(name)
             role = self.text(f"{place}.role", given["role"])
+            if name and _PERSON.fullmatch(name):
+                self.tag(f"{place}.name", name, role)
+            self.names.append(name)
             if role and role not in ROLES:
                 self.wrong(f"{place}.role", f"there is no {role!r}, {_only(ROLES)}")
             model = self.employees_model(place, given, default, difficulties)
@@ -289,6 +303,43 @@ class _Reader:
             if model is not None:
                 found.append(Employee(name, role, model, (personality or "").strip()))
         return tuple(found)
+
+    def tag(self, place: str, name: str, role: str) -> None:
+        """Everybody is called by a tag of their own, which comes from the name."""
+        tag = tag_of(name)
+        same = next((other for other in self.names if tag_of(other) == tag), None)
+        if name in self.names:
+            self.wrong(place, f"{name!r} is there twice")
+        elif same is not None:
+            self.wrong(place, f"{name!r} has the same tag as {same!r}, @{tag}")
+        elif tag == HUMAN:
+            self.wrong(place, f"{name!r} isn't allowed, @{HUMAN} is you")
+        elif tag == tag_of(MANAGER) and role in ROLES and role != ENGINEERING_MANAGER:
+            self.wrong(place, f"{name!r} isn't allowed for a {role}, only for the {ENGINEERING_MANAGER}")
+        elif not can_be_tagged(name):
+            self.wrong(place, f"{name!r} can't be tagged, so use letters, digits, spaces and hyphens")
+
+    def channels(self, value: object) -> dict[str, tuple[str, ...]]:
+        """Those of the default file name its own employees. Whoever of them isn't there is left out."""
+        found: dict[str, tuple[str, ...]] = {}
+        for channel, given in self.named("channels", value).items():
+            place = f"channels.{channel}"
+            if channel == GENERAL:
+                self.wrong(place, "is always there, with everyone in it. Leave it out")
+            elif channel == INSTRUCTIONS:
+                self.wrong(place, "is always there, and only you write in it. Leave it out")
+            elif not _CHANNEL.fullmatch(channel):
+                only = "only lowercase letters, digits and - can be in it, and it begins with a letter"
+                self.wrong("channels", f"{channel!r} can't be the name of a channel, {only}")
+            else:
+                usual = given == _DEFAULTS["channels"].get(channel)
+                names = self.texts(place, given)
+                for at, name in enumerate(names):
+                    if name and name not in self.names and not usual:
+                        there = tuple(one for one in self.names if one)
+                        self.wrong(f"{place}[{at}]", f"there is no employee {name!r}, {_only(there)}")
+                found[channel] = tuple(name for name in dict.fromkeys(names) if name in self.names)
+        return found
 
     def employees_model(
         self, place: str, given: Mapping[str, Any], default: str, difficulties: Mapping[str, Mapping[str, Model | None]]

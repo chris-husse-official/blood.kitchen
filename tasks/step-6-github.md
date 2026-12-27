@@ -13,7 +13,7 @@ stand-in takes the place of GitHub.
 
 ## What to build
 
-- **The GitHub connector** for merge requests, with its sign-in through `swarmcafe auth`. It has to do what the stand-in
+- **The GitHub connector** for merge requests, with its sign-in through `swarmcafe login`. It has to do what the stand-in
   does: `open`, `listen`, `reply`, `merge` and `merged`. The last one takes note that `main` has the epic already, when
   the swarm was killed during `merge`.
 - **Projects that are an address**, which `check` and `serve` refuse until now: fetching `main` from there, pushing an

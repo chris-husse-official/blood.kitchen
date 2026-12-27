@@ -14,10 +14,11 @@
 
 ## 2. What you can do on it
 
-- You can write messages, change the settings, and read everything else. Tickets are only changed by asking for it in the
-  chat, so the board has no buttons for that and its cards can't be moved.
+- You can write messages in the chat and on tickets, change the settings, and read everything else. Tickets are only
+  changed by asking for it there, so the board has no buttons for that and its cards can't be moved.
 - A message takes the same way as one from a connector: the core checks it, saves it and asks the workflow.
-- With an external chat, the core refuses messages from the website. So being read-only doesn't depend on a hidden box.
+- You can always write, whatever chat or board is connected. The website shows what is connected, and what you write is
+  sent there as well (see [Connectors](connectors.md#1-the-idea)).
 
 ## 3. The pages
 

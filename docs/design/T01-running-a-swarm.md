@@ -2,8 +2,9 @@
 
 ### T1.1 Commands
 
-- [R1.1-1] `swarmcafe auth` signs in to a provider, a chat, a board or another service, checks that it works, and
-  remembers it.
+- [R1.1-1] `swarmcafe login` signs in to a provider, a chat, a board or another service, checks that it works, and
+  remembers it. It does the whole sign-in itself, so you don't have to get or copy anything.
+  (owner 2026-12-27)
 - [R1.1-2] `swarmcafe configure` helps you write and change the swarm's settings in a conversation.
 - [R1.1-3] `swarmcafe check` says whether the settings and sign-ins are ready to use.
 - [R1.1-4] `swarmcafe serve` starts the swarm.

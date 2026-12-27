@@ -1,13 +1,14 @@
 """The settings file of a namespace: what it means, and what is refused."""
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
 import pytest
 import yaml
 
+from swarm_cafe.chat.team import Member
 from swarm_cafe.providers import REAL, Provider, Trouble
 from swarm_cafe.settings import DEFAULT, Employee, Gate, Model, Wrong, read
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, PRODUCT_MANAGER, QA_LEAD
@@ -18,8 +19,13 @@ class Scripted:
     models = ("script",)
     efforts = ()
     secret_variable = "SCRIPTED_TOKEN"
-    how_to_sign_in = "You don't have to"
     cheapest = Model("scripted", "script", None)
+
+    def login(self, show: Callable[[str], None], ask: Callable[[str], str]) -> str:
+        return "a token"
+
+    def ready_to_login(self) -> None:
+        pass
 
     def agent(self, model: Model) -> list[str]:
         return ["scripted", model.name]
@@ -274,6 +280,82 @@ def test_what_is_wrong_says_where_and_what_would_be_right(change: str, says: str
 def test_two_employees_cant_have_one_name():
     one = {"name": "Ada", "role": "coder", "difficulty": "low"}
     assert problems(changed(f"employees={[one, one]}")) == ("employees[1].name: 'Ada' is there twice",)
+
+
+def people(*names: str, role: str = CODER) -> str:
+    """A change that makes these the only employees."""
+    return f"employees={[{'name': name, 'role': role, 'difficulty': 'low'} for name in names]}"
+
+
+@pytest.mark.rule("R3.1-1", "R3.1-2")
+def test_channels_and_who_is_in_them():
+    team = read(DEFAULT, REAL).team
+    everyone = ("product manager", "dev lead", "coder", "QA lead", "CI agent")
+    assert team.channels == {
+        "general": everyone,
+        "product": ("product manager",),
+        "dev": ("dev lead", "coder", "QA lead", "CI agent"),
+        "instructions": (),
+    }
+    assert team.limit == 50
+    assert team.members[3] == Member("QA lead", QA_LEAD, "qa-lead")
+    own = read(changed("channels={'help-2': ['coder', 'dev lead', 'coder']}", "limits.thread_messages=7"), REAL).team
+    assert own.channels == {"general": everyone, "help-2": ("coder", "dev lead"), "instructions": ()}
+    assert own.limit == 7
+
+
+def test_the_default_channels_leave_out_who_isnt_there():
+    """Also when they are written out, as in the file of a new namespace. Beside one of your own too."""
+    left = ("dev lead", "coder")
+    for text in (
+        changed(people(*left)),
+        yaml.safe_dump({"employees": yaml.safe_load(changed(people(*left)))["employees"]}),
+    ):
+        channels = read(text, REAL).team.channels
+        assert (channels["product"], channels["dev"]) == ((), left)
+    more = read(changed(people(*left), "channels.help=['coder']"), REAL).team.channels
+    assert (more["dev"], more["help"]) == (left, ("coder",))
+
+
+def test_the_tag_of_an_employee():
+    team = read(changed(people("Jörg  Müller", "Dr. Ada", "engineering manager", role=ENGINEERING_MANAGER)), REAL).team
+    assert [member.tag for member in team.members] == ["jörg-müller", "dr.-ada", "engineering-manager"]
+    assert team.tagged("JÖRG-MÜLLER") == team.members[0]
+    assert team.tagged("coder") is None
+    assert team.tagged("human") is None
+
+
+ONLY = "only lowercase letters, digits and - can be in it, and it begins with a letter"
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ("channels={'general': ['coder']}", "channels.general: is always there, with everyone in it. Leave it out"),
+        ("channels={'instructions': []}", "channels.instructions: is always there, and only you write in it"),
+        ("channels={'Dev': ['coder']}", f"channels: 'Dev' can't be the name of a channel, {ONLY}"),
+        ("channels={'2nd': ['coder']}", f"channels: '2nd' can't be the name of a channel, {ONLY}"),
+        ("channels={'dev': ['cook']}", "channels.dev[0]: there is no employee 'cook', only product manager, dev lead"),
+        ("channels={'dev': 'coder'}", "channels.dev: 'coder' isn't a list"),
+        ("channels=['dev']", "channels: ['dev'] isn't a group of settings"),
+        ("limits.thread_messages=0", "limits.thread_messages: 0 isn't allowed, it has to be 1 or more"),
+        (people("QA lead", "qa-lead"), "employees[1].name: 'qa-lead' has the same tag as 'QA lead', @qa-lead"),
+        (people("Human"), "employees[0].name: 'Human' isn't allowed, @human is you"),
+        (people("Ada (night)"), "employees[0].name: 'Ada (night)' can't be tagged, so use letters, digits"),
+        (
+            people("Engineering Manager"),
+            "employees[0].name: 'Engineering Manager' isn't allowed for a coder, only for the engineering_manager",
+        ),
+    ],
+)
+def test_what_is_wrong_with_channels_and_names(change: str, says: str):
+    (problem,) = problems(changed(change))
+    assert says in problem
+
+
+def test_your_own_channel_names_only_who_is_there():
+    text = changed(people("coder"), "channels={'dev': ['coder', 'CI agent']}")
+    assert problems(text) == ("channels.dev[1]: there is no employee 'CI agent', only coder",)
 
 
 def test_all_problems_come_at_once():

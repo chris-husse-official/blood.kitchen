@@ -4,22 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from swarm_cafe import inbox
+from swarm_cafe.chat.chat import Place, Post
+from swarm_cafe.chat.team import HUMAN
 from swarm_cafe.core.core import Core
-from swarm_cafe.core.inputs import CiResult, FolderSeen, Note, Review, TakeWork, Tell
+from swarm_cafe.core.inputs import CiResult, FolderSeen, Note, Review, TakeWork
 from swarm_cafe.store.db import Store, StoreInUse, take_lock
 from tests.repo.conftest import Project
 from tests.support.commands import Commands, ctrl_c, read_until
 from tests.support.gates import Clock
 from tests.support.world import MAIN, PM, SHA, World
-
-
-@pytest.fixture
-def ready(swarmcafe: Commands, project: Project) -> Commands:
-    project.save({"verify.sh": "true"}, "a whole suite")
-    swarmcafe.configure(project.path)
-    swarmcafe.home().save_sign_in("scripted", "right")
-    return swarmcafe
 
 
 def test_it_lists_open_epics_and_what_they_wait_for(ready: Commands):
@@ -73,14 +66,20 @@ def test_one_ticket_with_everything_said_about_it(ready: Commands):
         shown = core.shown(epic)
         assert shown is not None
         core.hand_in(Note(id="note", ticket=epic, role=PM, employee="Pam", text="The shop closes at 8"))
-        core.hand_in(Tell(id="tell", ticket=epic, text="Zwei\nZeilen"))
+        core.chat.hand_in(Post("one", HUMAN, Place(ticket=epic), "Zwei\nZeilen"))
+        core.chat.hand_in(Post("two", HUMAN, Place(ticket=story), "On the story"))
+        core.chat.hand_in(Post("three", HUMAN, Place(ticket=epic), "Danke"))
         core.hand_in(Review(id="review", ticket=epic, role=PM, sha=shown.commit or SHA, text="It does what it says"))
         core.run_until_quiet()
     said = ready("tickets", str(epic))
     assert said.code == 0
     for part in (shown.title, shown.text, f"- {story}: ", "It does what it says", "The shop closes at 8"):
         assert part in said.out
-    assert "Zwei\n" in said.out and "Zeilen" in said.out
+    # it ends with what was written on it, and on no other ticket
+    _, talk = said.out.split(f"\n\nTicket {epic}, {shown.title}:\n")
+    first, second = talk.split(" You:\n")[1:]
+    assert first.startswith("    Zwei\n    Zeilen\n") and second == "    Danke\n" and "On the story" not in said.out
+    assert "\nTicket " not in ready("tickets", str(story + 1)).out
     wrong = ready("tickets", "999")
     assert wrong.code == 1 and "there is no ticket 999" in wrong.err
     wrong = ready("tickets", "carts")
@@ -106,7 +105,7 @@ def test_nothing_is_there_yet(swarmcafe: Commands, project: Project):
     assert said.code == 1 and "there is no namespace default" in said.err
     swarmcafe.configure(project.path)
     said = swarmcafe("tickets")
-    assert said.code == 0 and "no tickets yet" in said.out
+    assert said.code == 0 and "no tickets yet" in said.out and 'swarmcafe chat write "#product"' in said.out
     assert not swarmcafe.home().database.exists()
     with Store.open(swarmcafe.home().database):
         pass
@@ -114,20 +113,42 @@ def test_nothing_is_there_yet(swarmcafe: Commands, project: Project):
     assert said.code == 0 and "There is no open epic" in said.out
 
 
+def test_a_first_wish_goes_where_you_can_write(swarmcafe: Commands, project: Project):
+    swarmcafe.configure(project.path, channels={"dev": []})
+    said = swarmcafe("tickets").out
+    assert 'swarmcafe chat write "#general"' in said and "#product" not in said
+    swarmcafe.home().config.write_text("channels: 7\n")  # nobody knows which channels there are
+    assert 'swarmcafe chat write "#product"' in swarmcafe("tickets").out
+
+
 def test_it_only_reads_and_works_while_serve_runs(ready: Commands):
     home = ready.home()
     with ready.serving() as serving:
         read_until(serving, "is running")
-        inbox.put(home.inbox, None, "I'd like a cart", "1")
-        read_until(serving, "It's epic")
+        assert ready("chat", "write", "#product", "I'd like a cart").code == 0
+        read_until(serving, "for you: epic 1, I'd like a cart,")
         lock = Path(f"{home.database}.lock").read_text()
         with pytest.raises(StoreInUse):
             take_lock(home.database, "somebody else")
         said = ready("tickets")
         assert said.code == 0 and "I'd like a cart" in said.out
-        assert ready("tell", "1", "What does it cost?").code == 0
         assert Path(f"{home.database}.lock").read_text() == lock
     before = home.database.read_bytes()
     assert ready("tickets").code == 0 and ready("tickets", "1").code == 0
     assert home.database.read_bytes() == before
     assert ready("serve", when={"is running": ctrl_c}).code == 0
+
+
+@pytest.mark.rule("R4.2-1")
+def test_a_wish_that_was_written_while_nothing_ran_is_there(ready: Commands):
+    assert ready("chat", "write", "#product", "I'd like a cart").code == 0
+    said = ready("serve", when={"for you: epic 1, ": ctrl_c})
+    assert said.code == 0, said.err
+    said = ready("tickets")
+    assert "I'd like a cart" in said.out and "backlog" in said.out and 'swarmcafe chat write "#1"' in said.out
+
+
+def test_its_help_says_how_long_it_is_there(swarmcafe: Commands, capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit):
+        swarmcafe("tickets", "--help")
+    assert "Until there is a website" in capsys.readouterr().out

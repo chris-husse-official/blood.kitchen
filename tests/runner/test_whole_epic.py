@@ -2,20 +2,38 @@
 
 import pytest
 
-from swarm_cafe.workflow.types import OWNER, PRODUCT_MANAGER
+from swarm_cafe.chat.team import HUMAN
 from tests.repo.conftest import Project
-from tests.runner.conftest import each_kill
+from tests.runner.conftest import Opens, each_kill
 from tests.support.containers import Local
-from tests.support.swarms import HAND_IN, HOLD, SwarmUnderTest
+from tests.support.detours import (
+    SAID_ON_THE_WAY,
+    THE_WHOLE_WAY,
+    WAY,
+    is_as_it_should_be,
+    killed_everywhere,
+    play,
+)
+from tests.support.swarms import HAND_IN, HOLD, SwarmUnderTest, does
 
 WISH, YES = "I'd like a cart\n\nIt can be empty.", "Yes, like that"
 # all that it reaches until it has written the epic, and from your yes on. Some are reached for both messages
-WRITTEN = ["letter saved", "messages taken", "container started", "agent works", "epic written", "said"]
+WRITTEN = [
+    "letter saved",
+    "session taken",
+    "container started",
+    "agent works",
+    "epic written",
+    "message sent",
+    "session saved",
+]
 BUILT = [
     "letter saved",
-    "messages taken",
     "decision taken",
     "decision saved",
+    "session taken",
+    "message sent",
+    "session saved",
     "epic work taken",
     "epic begun",
     "taken",
@@ -36,6 +54,7 @@ BUILT = [
     "main has it",
     "merge handed in",
     "news saved",
+    "told",
 ]
 
 
@@ -54,14 +73,17 @@ def is_the_same_as_ever(there: SwarmUnderTest, project: Project, before: str) ->
     assert project.git("log", "-1", "--format=%P", "main").split()[0] == before
     assert len(project.git("rev-list", "--merges", "main").split()) == 1
     assert len(there.service.opened()) == 1
-    query = "SELECT m.sender, m.text, r.how FROM message m JOIN run r ON r.id = m.handled_by ORDER BY m.id"
-    said = there.all("SELECT sender, text FROM message ORDER BY id")
-    assert said == [(OWNER, WISH), (PRODUCT_MANAGER, said[1][1]), (OWNER, YES)] and "It's epic" in said[1][1]
-    assert [row[:2] for row in there.all(query)] == said
-    assert [how for sender, _, how in there.all(query) if sender == OWNER] == ["handed_in"] * 2
+    said = there.all("SELECT author, text FROM chat_message WHERE told IS NULL ORDER BY id")
+    assert said == [(HUMAN, WISH), ("Pam", said[1][1]), (HUMAN, YES), ("Pam", "Fine")] and "It's epic" in said[1][1]
+    assert there.all("SELECT author, thread, told FROM chat_message WHERE told IS NOT NULL") == [
+        ("Pam", there.one("SELECT min(id) FROM chat_message"), f"merged-{epic}")
+    ]
+    query = """SELECT m.text, h.employee, r.how FROM chat_handled h JOIN chat_message m ON m.id = h.message
+      JOIN run r ON r.id = h.run WHERE m.author = ? ORDER BY m.id"""
+    assert there.all(query, HUMAN) == [(WISH, "Pam", "handed_in"), (YES, "Pam", "handed_in")]
     assert there.one("SELECT count(*) FROM llm_answer") == 1
     assert there.all("SELECT id FROM result WHERE kind = 'failure'") == [] and there.core.open_runs() == []
-    assert list(there.home.inbox.iterdir()) == []
+    assert list(there.home.chat.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -75,14 +97,14 @@ def is_the_same_as_ever(there: SwarmUnderTest, project: Project, before: str) ->
 @pytest.mark.rule("R11.1-3")
 def test_killed_at(running_swarm: SwarmUnderTest, containers: Local, project: Project, stage: str, point: str):
     there, before = running_swarm, project.git("rev-parse", "main")
-    there.tell(WISH)
+    there.you("#product", WISH)
     if stage == "written":
         there.kill(point)
         there.restart()
         assert containers.left() == []
     until_quiet(there)
     (epic,) = there.states().keys() - {2}
-    there.tell(YES, epic)
+    there.you(f"#{epic}", YES)
     if stage == "built":
         there.kill(point)
         there.restart()
@@ -96,11 +118,11 @@ def test_it_is_killed_at_every_point(running_swarm: SwarmUnderTest, project: Pro
     there, before = running_swarm, project.git("rev-parse", "main")
     reached: list[str] = []
     there.at = reached.append
-    there.tell(WISH)
+    there.you("#product", WISH)
     until_quiet(there)
     assert set(reached) == set(WRITTEN)
     reached.clear()
-    there.tell(YES, 1)
+    there.you("#1", YES)
     until_merged(there, 1)
     assert set(reached) - {"container started", "agent works"} == set(BUILT)
     is_the_same_as_ever(there, project, before)
@@ -124,14 +146,85 @@ def test_a_merge_right_before_a_kill_is_still_said_once(running_swarm: SwarmUnde
 @pytest.mark.rule("R11.1-3")
 def test_what_you_say_while_the_product_manager_is_busy_comes_next(running_swarm: SwarmUnderTest):
     there = running_swarm
-    there.tell(f"First\n\n```script product_manager\n{HOLD}\nswarm say One\n```")
+    there.you("#product", f"First\n\n{does(f'swarm message {{here}} One\n{HOLD}')}")
     there.until_held()
-    there.tell("Second\n\n```script product_manager\nswarm say Two\n```")
-    there.tell("Third\n\n```script product_manager\nswarm say Three\n```")
-    there.until(lambda: len(there.core.new_messages()) == 3)
+    thread = str(there.one("SELECT min(id) FROM chat_message"))
+    for number, text in (("Two", "Second"), ("Three", "Third")):
+        there.you(thread, f"{text}\n\n{does(f'swarm message {{here}} {number}')}")
+    there.until(lambda: len(there.all("SELECT id FROM chat_message")) == 4)
+    assert len(there.sessions("Pam")) == 1
     there.let_go()
     until_quiet(there)
-    query = "SELECT text FROM message WHERE sender = 'product_manager' ORDER BY id"
-    assert [row[0] for row in there.all(query)] == ["One", "Two", "Three"]
+    said = there.all("SELECT text FROM chat_message WHERE author = 'Pam' ORDER BY id")
+    assert said == [("One",), ("Two",), ("Three",)] and len(there.sessions("Pam")) == 2
     assert [row[0] for row in there.all("SELECT how FROM run ORDER BY id")] == ["handed_in"] * 2
-    assert there.core.new_messages() == []
+    assert there.core.chat.sessions() == []
+
+
+# ---- with all that is said on the way -------------------------------------------------------------------------------
+
+# where something was done outside the database, so it's killed there in any case. Before some of the other points
+# something was saved. It's killed there too, and then the next start can go on behind them
+OUTSIDE = {
+    *("container started", "agent works", "epic begun", "gate runs", "committed", "merge computed", "branch moved"),
+    *("main computed", "main is in", "main has it"),
+}
+TALKED = {"asked", "call taken", "call saved"}  # what it reaches beside all of the above
+
+
+def is_said_once(there: SwarmUnderTest) -> None:
+    """What was said and by whom, and that everybody who was woken up for it has handled it."""
+    query = """SELECT coalesce('#' || ticket, '#' || channel), author, text FROM chat_message"""
+    said = [
+        (where, author, text.partition(". ")[0] if "is merged into main" in text else text)
+        for where, author, text in there.all(query)
+    ]
+    assert sorted(said) == sorted(SAID_ON_THE_WAY)
+    assert there.all("SELECT m.thread FROM chat_epic e JOIN chat_message m ON m.id = e.message") == [
+        (there.one("SELECT id FROM chat_message WHERE text = 'A cart'"),)
+    ]
+    assert there.all("SELECT to_role, by_role FROM passed_on") == [("dev_lead", "owner")]
+    assert there.all("SELECT ticket, used_as FROM chat_message WHERE used_as IS NOT NULL ORDER BY id") == [
+        (1, "agreement"),
+        (3, "answer"),
+        (3, "answer"),
+    ]
+    unhandled = """SELECT w.message, w.employee FROM chat_wake w WHERE w.dropped IS NULL AND NOT EXISTS (
+        SELECT 1 FROM chat_handled WHERE message = w.message AND employee = w.employee)"""
+    assert there.all(unhandled) == []
+
+
+@pytest.mark.crash
+@pytest.mark.rule("R4.2-8", "R4.7-3", "R4.7-4", "R5.5-3")
+def test_the_whole_way_in_the_chat(opens: Opens):
+    """From a wish to `main`, with a comment on the story, two questions, and a coder that answers while it works."""
+    with opens(**WAY.settings) as there:
+        reached: list[str] = []
+        there.at = reached.append
+        there.patience = 120  # for all of it
+        play(there, WAY)
+        is_as_it_should_be(there, WAY)
+        is_said_once(there)
+        assert set(reached) == {*WRITTEN, *BUILT} | TALKED
+        # the only coder that may work was at it, from before its answer until after
+        work, session = (
+            there.all(f"SELECT started, ended FROM run WHERE employee = 'Ada' AND {which} ORDER BY id")[0]
+            for which in ("work IS NOT NULL", "chat = 'session'")
+        )
+        assert work[0] < session[0] < session[1] < work[1]
+
+
+@pytest.mark.crash
+@pytest.mark.slow
+@pytest.mark.rule("R11.1-1", "R11.1-2", "R11.1-3")
+def test_the_whole_way_survives_every_kill(opens: Opens, containers: Local):
+    """After everything that it saves, and at every point that it reaches."""
+    with opens(**WAY.settings) as there:
+        kills = killed_everywhere(there, THE_WHOLE_WAY)
+        print(f"killed {kills} times")
+        points = {line.partition(" | ")[0] for line in (there.home.folder / "died-of").read_text().splitlines()}
+        assert points >= OUTSIDE
+        there.restart()
+        assert kills > 100 and containers.left() == []
+        is_as_it_should_be(there, WAY)
+        is_said_once(there)

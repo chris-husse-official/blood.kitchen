@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 HIDDEN = "•••"
+TAIL = 1 << 20  # bytes at the end of a file in which its last part is looked for
 
 
 class Record:
@@ -97,3 +98,46 @@ def cost(path: Path) -> float | None:
                 except ValueError:
                     continue
     return found
+
+
+def end(path: Path, most: int) -> str:
+    """What the agent said and did last, in at most so many characters. The run can still be going on."""
+    try:
+        with path.open("rb") as file:
+            size = file.seek(0, os.SEEK_END)
+            file.seek(max(size - TAIL, 0))
+            lines = file.read().decode(errors="replace").split("\n")
+    except FileNotFoundError:
+        return ""
+    parts: list[str] = []
+    speaking = False
+    for line in lines:
+        try:
+            read = json.loads(line)
+        except ValueError, RecursionError:
+            continue  # the first one can be cut, and the last one is perhaps still being written
+        what, said = _happened(cast(dict[str, Any], read)) if isinstance(read, dict) else ("", "")
+        if not said:
+            continue
+        if what == "said" and speaking:
+            parts[-1] += said
+        elif what == "said" or not parts or parts[-1] != said:  # a command is there again with each news about it
+            parts.append(said)
+        speaking = what == "said"
+    text = "\n".join(part.strip("\n") for part in parts)
+    return text if len(text) <= most else f"…{text[-most:]}"
+
+
+def _happened(line: dict[str, Any]) -> tuple[str, str]:
+    """`said` or `did`, and that in words. Nothing of what is only between the swarm and the agent."""
+    if "swarm" in line:
+        return "did", f"({line['swarm']} {'passed' if line['ok'] else 'failed'})" if "ok" in line else ""
+    try:
+        update = line["params"]["update"]
+        if update["sessionUpdate"] == "agent_message_chunk":
+            return "said", str(update["content"]["text"])
+        if update["sessionUpdate"] in ("tool_call", "tool_call_update"):
+            return "did", f"({' '.join(str(update['title']).split())})" if update.get("title") else ""
+    except KeyError, TypeError:
+        pass
+    return "", ""

@@ -137,7 +137,7 @@ def test_each_commit_has_a_name_of_its_own(running: Running):
     ("id", "name"),
     [
         (f"take-{uuid.UUID(int=0xFACE << 100)}", "take-#"),
-        ("messages-deadbeef-started", "messages-#-started"),
+        ("session-deadbeef-started", "session-#-started"),
         ("work-12-protect-" + "ab12" * 10, "work-#-protect-#"),
         ("a-bad-face-1-added", "a-bad-face-#-added"),
     ],

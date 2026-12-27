@@ -92,6 +92,7 @@ class WriteEpic(_Input):
     source: str | None = None
     from_improvement: bool = False
     approval: Literal["none", "owner", "merge_request"] = "none"
+    wished_in: int | None = None  # a message. The epic is linked to its thread, or to the ticket it's on
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -260,6 +261,7 @@ class Reply(_Input):
     role: str
     text: str
     plan: TaskPlan | None = None
+    employee: str | None = None  # None: you
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -271,6 +273,7 @@ class PassOn(_Input):
     to: str
     text: str  # why
     work: int | None = None
+    employee: str | None = None  # None: you
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -353,16 +356,24 @@ class Interrupted(_Work):
 
 @dataclass(frozen=True, kw_only=True)
 class RunStarted(_Input):
-    """An agent was started for a piece of work or for new messages, or a model was asked to decide something.
+    """An agent was started for a piece of work, or a model was asked to decide something.
 
-    It's about exactly one of the three. The number this gets is the run's.
+    It's about exactly one of the two. The number this gets is the run's. `Chat` starts those of the chat.
     """
 
-    ticket: int | None = None  # None: it's about messages
+    ticket: int
     work: int | None = None
     question: int | None = None  # one of `Core.questions`
-    messages: tuple[int, ...] = ()
-    employee: str | None = None  # who goes through the messages. Whose work it is, the work says
+    provider: str
+    model: str
+    effort: str | None
+    file: str  # what happens in it
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunFacts:
+    """With what a call or a session of the chat runs. `Chat` starts and ends those."""
+
     provider: str
     model: str
     effort: str | None
@@ -371,9 +382,7 @@ class RunStarted(_Input):
 
 @dataclass(frozen=True, kw_only=True)
 class RunEnded(_Input):
-    """The messages of a run stay new, unless it ended with `handed_in`."""
-
-    ticket: int | None = None  # that of the run
+    ticket: int | None = None  # that of the run. None: it's one of the chat
     run: int
     how: Literal["handed_in", "asked", "failed", "interrupted"]
     cost: float | None = None
@@ -420,23 +429,6 @@ class Reorder(_Input):
     role: str = PRODUCT_MANAGER
 
 
-@dataclass(frozen=True, kw_only=True)
-class Tell(_Input):
-    """What you say to the product manager. When its ticket waits for you, it counts as your answer too."""
-
-    ticket: int | None = None  # None: a wish, or anything else
-    text: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class Say(_Input):
-    """What the product manager says to you."""
-
-    ticket: int | None = None
-    text: str
-    run: int  # the one that goes through your messages
-
-
 type Input = (
     WriteEpic
     | Agree
@@ -471,6 +463,4 @@ type Input = (
     | ProviderReady
     | LlmAnswer
     | Reorder
-    | Tell
-    | Say
 )

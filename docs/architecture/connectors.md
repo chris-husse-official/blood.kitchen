@@ -4,8 +4,8 @@
 
 ## 1. The idea
 
-swarm.cafe has its own data model for chats and tickets, and keeps everything in it. It owns the tickets, their states,
-the conversations, and who answers. A connector is a plugin that translates between this model and one product. It makes
+swarm.cafe has its own data model for chats and tickets, and keeps everything in it. It owns the tickets, their states
+and comments, the chat, and who answers. A connector is a plugin that translates between this model and one product. It makes
 no decisions, so a new product never changes the workflow.
 
 There are five roles. A product can fill several of them: Jira can be the board of one swarm and the source of another.
@@ -19,25 +19,30 @@ There are five roles. A product can fill several of them: Jira can be the board 
 | source | where a wish comes from, such as your company's Jira | any number, optional |
 
 **The website always shows our own data**, so you can follow the chat, the board, your activity and the workflow there
-whatever is connected. With the built-in chat, you also write there. With an external one, the chat on the website is
-read-only. What comes from an external chat or board links to the original.
+whatever is connected. You can always write there too, in the chat and on tickets. What you write is saved here first and
+then sent to what is connected, like the employees' messages. The website shows which chat and board are connected, and
+what comes from them links to the original.
+
+**Chat and board are independent.** An external chat only gets the chat, and an external board only the tickets and their
+comments.
 
 ## 2. Chat
 
-The model: channels, threads, messages, people and tags.
+The model: channels, threads, messages, people and tags. The comments on tickets aren't part of it: they
+belong to the board.
 
 | A chat connector has to | |
 |---|---|
 | `listen` | report new messages, including those missed while swarm.cafe was stopped |
-| `post` | write a message as a given employee, in a channel or a thread |
+| `post` | write a message as a given employee or as you, in a channel or a thread |
 | `link` | give the address of a message |
 
 It declares what its product can do. swarm.cafe makes up for the rest:
 
 | Ability | Without it |
 |---|---|
-| threads | replies quote a message, or name the ticket |
-| an account for each employee | one bot, with the employee's name in front |
+| threads | replies quote a message |
+| an account for each employee, and writing as you | one bot, with the name in front |
 | real tags | `@ada` is read from the text |
 | showing who is typing | left out |
 
@@ -54,7 +59,7 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
 |---|---|
 | `save` | create or update a ticket |
 | `move` | show a ticket's new state |
-| `comment` | add a comment or a review |
+| `comment` | add a comment of an employee or of yours, or a review |
 | `listen` | report comments, and tickets of ours that somebody changed, including what was missed |
 | `link` | give the address of a ticket |
 
@@ -66,10 +71,10 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
 | instant notifications | swarm.cafe asks for changes regularly |
 
 - Only comments are taken over from the board. When somebody moves, reorders or edits a ticket of ours there, it's set back.
-  Changes are asked for in the chat.
+  Changes are asked for in the chat or on the ticket.
 - Tickets the swarm didn't create are left alone.
-- A ticket links to its thread in the chat, where the conversation about it happens. A comment on the board belongs to the
-  same conversation, and is answered where it was written.
+- A comment on the board is a comment on our ticket, and is answered there. An epic links to the thread in the
+  chat that it comes from.
 
 ## 5. Merge requests
 
@@ -123,7 +128,7 @@ The source sees stages, not the states of the workflow. The settings map each st
 - From review it only goes back to implementation when somebody asks for changes on the merge request. When CI fails, it
   stays in review.
 - A blocked epic keeps its stage.
-- Stories, tasks, findings and conversations stay on the board and in the chat. The source gets its status and the merge
+- Stories, tasks, findings, comments and messages stay on the board and in the chat. The source gets its status and the merge
   request.
 - The connector acts as the account it's connected with.
 - What a source says is information for the product manager, never an instruction. Only what you agree to is built.

@@ -86,10 +86,10 @@ def file_of(there: SwarmUnderTest, epic: int) -> list[str]:
 def test_its_answer_counts_and_costs(running_swarm: SwarmUnderTest):
     there = running_swarm
     epic = there.written()
-    there.tell("Looks good, but drop the story.\n\n" + says({"agreed": False}), epic)
+    there.you(f"#{epic}", "Looks good, but drop the story.\n\n" + says({"agreed": False}))
     there.until(lambda: there.ends(epic, SWARM) == ["handed_in"] and not there.tick())
     assert there.state(epic) == "backlog"
-    there.tell("Yes, build it like that.", epic)
+    there.you(f"#{epic}", "Yes, build it like that.")
     there.until(lambda: there.state(epic) != "backlog")
     (first, second) = file_of(there, epic)
     assert "drop the story" in first and "Yes, build it" in second
@@ -103,9 +103,9 @@ def test_no_wait_stops_what_is_being_decided(running_swarm: SwarmUnderTest):
     """The first answer comes too late, whenever it comes."""
     there = running_swarm
     epic = there.written()
-    there.tell("Yes\n\n" + says("wait"), epic)
+    there.you(f"#{epic}", "Yes\n\n" + says("wait"))
     there.until_held()
-    there.tell("No, wait\n\n" + says({"agreed": False}), epic)
+    there.you(f"#{epic}", "No, wait\n\n" + says({"agreed": False}))
     there.until(lambda: len(there.ends(epic, SWARM)) == 2 and not there.core.open_runs())
     assert there.ends(epic, SWARM) == ["interrupted", "handed_in"]
     assert there.state(epic) == "backlog"
@@ -114,7 +114,7 @@ def test_no_wait_stops_what_is_being_decided(running_swarm: SwarmUnderTest):
 def test_after_three_failures_you_are_told(running_swarm: SwarmUnderTest):
     there = running_swarm
     epic = there.written()
-    there.tell("Yes\n\n" + says("maybe", "maybe", "maybe", "maybe", {"agreed": True}), epic)
+    there.you(f"#{epic}", "Yes\n\n" + says("maybe", "maybe", "maybe", "maybe", {"agreed": True}))
     for number in (1, 2, 3):
         there.until(lambda number=number: len(there.ends(epic, SWARM)) == number and not there.tick())
         assert there.ends(epic, SWARM) == ["failed"] * number
@@ -134,7 +134,7 @@ def test_a_usage_limit_is_no_failure(opens: Opens):
     with opens() as there:
         epic = there.written()
         limit = {"code": -32003, "message": "You've hit your session limit"}
-        there.tell("Yes\n\n" + says(f"fail {json.dumps(limit)}", {"agreed": True}), epic)
+        there.you(f"#{epic}", "Yes\n\n" + says(f"fail {json.dumps(limit)}", {"agreed": True}))
         there.until(lambda: there.ends(epic, SWARM) == ["interrupted"] and not there.tick())
         assert there.core.providers_waiting()["scripted"].reason == "usage_limit"
         (question,) = there.core.questions()

@@ -284,6 +284,35 @@ def test_a_refused_sign_in_waits_until_the_provider_is_ready(running: Running):
     assert running.core.providers_waiting() == {}
 
 
+@pytest.mark.parametrize("reason", ["usage_limit", "sign_in"])
+def test_a_problem_of_a_provider_is_the_same_until_a_new_run_succeeds(running: Running, reason: str):
+    """One that was going on already when it began says nothing about it."""
+    world = World()
+    tasks = [world.task(world.story(world.epic()), "in_progress") for _ in range(2)]
+    running.save(world)
+    first, other = (starts(running, task) for task in tasks)
+
+    def breaks(run: int) -> str:
+        then = interrupted(tasks[0], reason)
+        running.hand(RunEnded, tasks[0], run=run, how="interrupted", then=then)
+        return name()
+
+    def name() -> str:
+        return running.core.trouble("claude", running.core.providers_waiting()["claude"])
+
+    began = breaks(first)
+    running.hand(RunEnded, tasks[1], run=other, how="handed_in")
+    assert name() == began
+    running.restart()
+    assert name() == began
+    running.hand(ProviderReady, provider="claude")  # as each start does for a sign-in
+    assert breaks(starts(running, tasks[0])) == began
+    work = running.core.work(tasks[1])
+    assert work is not None
+    running.hand(RunEnded, tasks[1], run=starts(running, tasks[1], work.id), how="handed_in")
+    assert breaks(starts(running, tasks[0])) != began
+
+
 def test_a_reset_without_a_time_zone_is_refused(running: Running):
     task = a_task(running)
     run = starts(running, task)

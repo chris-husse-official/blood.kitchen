@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,6 +23,7 @@ from tests.support.world import (
     begin_step,
     contents,
     create,
+    create_in,
     defined_moves,
     end_step,
     event,
@@ -345,6 +347,8 @@ def test_a_question_is_passed_on_and_never_comes_back(store: Store):
         pass_on(con, PM, DEV)
     with store.transaction() as con:
         pass_on(con, PM, "owner")  # but you can always be asked
+        pass_on(con, "owner", DEV)  # and ask anybody
+        pass_on(con, DEV, "owner")
 
 
 def test_what_was_noted_or_seen_stays(store: Store):
@@ -1029,6 +1033,176 @@ def test_a_world_can_have_a_ticket_in_every_state(tmp_path: Path, level: str):
         with Store.open(tmp_path / f"{number}.db") as store:
             store.allow(defined_moves())
             world.save(store)
+
+
+# ---- the chat -------------------------------------------------------------------------------------------------------
+
+
+def message(con: sqlite3.Connection, author: str = "human", **where: Any) -> int:
+    """In a thread of its own in #dev, unless `where` says otherwise."""
+    number = event(con)
+    there = {"channel": "dev", "thread": number} if not where.keys() & {"channel", "thread", "ticket"} else {}
+    insert(con, "chat_message", id=number, author=author, text="Hello", **there | where)
+    return number
+
+
+def test_a_message_stays(store: Store):
+    with store.transaction() as con:
+        one = message(con)
+        insert(con, "chat_tag", message=one, employee="coder", wakes=1)
+        insert(con, "chat_reaction", message=one, author="coder", emoji="👍")
+    for change in (
+        "UPDATE chat_message SET text = 'x'",
+        "UPDATE chat_message SET used_as = 'answer'",
+        "DELETE FROM chat_message",
+        "UPDATE chat_tag SET wakes = 0",
+        "DELETE FROM chat_tag",
+        "UPDATE chat_reaction SET emoji = 'x'",
+        "DELETE FROM chat_reaction",
+        "REPLACE INTO chat_reaction SELECT * FROM chat_reaction",
+    ):
+        with refused(store, "a-message-stays") as con:
+            con.execute(change)
+    with refused(store, "a-message-stays") as con:  # a tag is written together with its message
+        event(con)
+        insert(con, "chat_tag", message=one, employee="dev lead", wakes=1)
+
+
+def test_a_message_has_one_place(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+    with store.transaction() as con:
+        thread = message(con)
+        message(con, channel="dev", thread=thread)
+        message(con, ticket=epic)
+    wrong: list[dict[str, Any]] = [
+        {"channel": "dev", "thread": thread, "ticket": epic},
+        {"channel": "dev"},
+        {"ticket": epic, "channel": "dev"},
+        {"ticket": None},
+    ]
+    for where in wrong:
+        with refused(store, "a-message-has-one-place") as con:
+            message(con, **where)
+
+
+def test_a_thread_stays_in_its_channel(store: Store):
+    with store.transaction() as con:
+        thread = message(con)
+        answer = message(con, channel="dev", thread=thread)
+    with refused(store, "a-thread-stays-in-its-channel") as con:
+        message(con, channel="general", thread=thread)
+    with refused(store, "a-thread-stays-in-its-channel") as con:  # and it's named after its first message
+        message(con, channel="dev", thread=answer)
+
+
+def test_a_correction_is_by_the_same_author(store: Store):
+    world = World()
+    epic, other = world.epic(), world.epic()
+    world.save(store)
+    with store.transaction() as con:
+        thread, on_ticket = message(con), message(con, ticket=epic)
+        message(con, channel="dev", thread=thread, replaces=thread)
+        message(con, ticket=epic, replaces=on_ticket)
+    cases: list[tuple[str, dict[str, Any], int]] = [
+        ("coder", {"channel": "dev", "thread": thread}, thread),
+        ("human", {}, thread),
+        ("human", {"ticket": epic}, thread),
+        ("human", {"ticket": other}, on_ticket),
+    ]
+    for author, where, replaces in cases:
+        with refused(store, "a-correction-is-by-the-same-author") as con:
+            message(con, author, **where, replaces=replaces)
+
+
+def a_run(con: sqlite3.Connection, chat: str = "session", **more: Any) -> int:
+    number = event(con)
+    who = {"employee": "coder", "role": "coder", "provider": "claude", "model": "sonnet"}
+    insert(con, "run", id=number, chat=chat, **who, file="run.ndjson", started="2026-01-01T00:00:00+00:00", **more)
+    return number
+
+
+ENDED = "UPDATE run SET ended = '2026-01-01T01:00:00+00:00', how = 'handed_in' WHERE id = ?"
+
+
+def test_one_call_at_a_time(store: Store):
+    with store.transaction() as con:
+        call = a_run(con, "call")
+        a_run(con)
+        a_run(con)
+    with refused(store, "one-call-at-a-time") as con:
+        a_run(con, "call")
+    with store.transaction() as con:
+        con.execute(ENDED, (call,))
+        a_run(con, "call")
+
+
+def test_one_session_in_a_thread(store: Store):
+    with store.transaction() as con:
+        run = a_run(con)
+        insert(con, "chat_holds", employee="coder", place=1, run=run)
+        insert(con, "chat_holds", employee="coder", place=-1, run=run)  # a ticket with the same number
+        insert(con, "chat_holds", employee="dev lead", place=1, run=run)
+    with refused(store, "one-session-in-a-thread") as con:
+        insert(con, "chat_holds", employee="coder", place=1, run=a_run(con))
+    with store.transaction() as con:
+        con.execute(ENDED, (run,))
+        insert(con, "chat_holds", employee="coder", place=1, run=a_run(con))
+
+
+def test_a_run_in_the_chat_is_about_nothing_else(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+    with pytest.raises(sqlite3.IntegrityError), store.transaction() as con:
+        a_run(con, ticket=epic)
+    with pytest.raises(sqlite3.IntegrityError), store.transaction() as con:
+        a_run(con, "talk")
+
+
+def test_where_an_epic_comes_from_stays(store: Store):
+    world = World()
+    old = world.epic()
+    world.save(store)
+    with store.transaction() as con:
+        wish = message(con)
+        step, epic = begin_step(con), old + 1
+        create_in(con, step, epic, "epic", None, epic, priority=9)
+        version(con, epic, source=step)
+        insert(con, "chat_epic", epic=epic, message=wish)
+        end_step(con, step, epic, "created")
+    with refused(store, "what-was-handed-in-stays") as con:  # it's written together with the epic
+        insert(con, "chat_epic", epic=old, message=wish)
+    for change in ("UPDATE chat_epic SET message = 0", "DELETE FROM chat_epic"):
+        with refused(store, "what-was-handed-in-stays") as con:
+            con.execute(change)
+
+
+def test_who_woke_up_and_what_was_shown_stays(store: Store):
+    with store.transaction() as con:
+        one, run = message(con), a_run(con)
+        insert(con, "chat_wake", message=one, employee="coder", why="tag")
+        insert(con, "chat_shown", run=run, message=one)
+        insert(con, "chat_called", run=run, message=one)
+        insert(con, "chat_handled", employee="coder", message=one, run=run)
+    for change in (
+        "UPDATE chat_wake SET why = 'always'",
+        "DELETE FROM chat_wake",
+        "UPDATE chat_shown SET run = 0",
+        "DELETE FROM chat_shown",
+        "UPDATE chat_called SET run = 0",
+        "DELETE FROM chat_called",
+        "UPDATE chat_handled SET run = 0",
+        "DELETE FROM chat_handled",
+        "UPDATE run SET chat = 'call'",
+    ):
+        with refused(store, "history-only-grows") as con:
+            con.execute(change)
+    with store.transaction() as con:  # only dropping it is possible, and once
+        con.execute("UPDATE chat_wake SET dropped = ?", (one,))
+    with refused(store, "history-only-grows") as con:
+        con.execute("UPDATE chat_wake SET dropped = ?", (run,))
 
 
 def test_a_constraint_is_named_after_an_assumption_or_like_this():

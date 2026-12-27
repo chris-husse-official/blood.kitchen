@@ -6,8 +6,8 @@ line of it is a command for the shell, in the project's folder. `next turn` ends
 with that error. A role without a block says yes to everything: it starts, plans one task, builds, approves, answers.
 `as usual` is what it does then.
 
-What the owner says can have such blocks too. In one for the product manager is what they do with that message. Without
-it a wish becomes an epic, and other messages get no answer. The epic and its story both get the blocks of the wish, but
+What the owner writes can have such blocks too. A wish begins a thread in #product. Without a block for whoever answers
+it, it becomes an epic. The epic and its story both get the blocks of the wish, but
 ```script epic qa_lead only is in the epic, and ```script story qa_lead in the story. What begins with ```script task
 goes on from the story to its task, as the coder's and the QA lead's do. A follow-up only gets the coder's.
 
@@ -15,7 +15,13 @@ A file script-<ticket>-<role> beside this program comes before a block. A real a
 about it, then sees nothing of it.
 
 In a block for the `model` is what it answers when it has to decide what was said: JSON with what isn't a yes, `wait`,
-or the answer as it is. Without it that is yes to all.
+or the answer as it is. Without it that is yes to all. When it's asked who has to wake up for messages, a line
+`wakes: dev-lead, coder` in a message says it, and without one it's nobody. A block for the `model` works there too.
+
+An employee that was woken up in the chat does what a block of `sh` in a new message says, when it has to answer that
+message or its tag is in the line `wakes:`. `{here}` stands for the number of the message. What it has sent already in a
+session that broke off isn't sent again. Without a block, it answers "Fine" when it has to. For the product manager a
+block ```script product_manager does the same, and "Fine" follows when it sends no message.
 
 A request of nobody only shows whether the sign-in is right: any is, but `wrong`, `busy` and `used-up`. It only needs
 Python, so it also runs in a container.
@@ -126,28 +132,48 @@ def spent(session: str, amount: float) -> None:
 
 def decision(text: str) -> str:
     """What a model says about all that was said until now. The last thing counts."""
-    yes = dict.fromkeys(json.loads(text.strip().splitlines()[-1]), True)
+    form = json.loads(text.strip().splitlines()[-1])
+    if any(isinstance(value, list) for value in form.values()):
+        return wake_ups(text, form)
+    yes = dict.fromkeys(form, True)
     last = re.split(r"^(?:The .* (?:said about the ticket|replied)|On the merge request):$", text, flags=re.MULTILINE)[
         -1
     ]
     block = re.search(r"^    ```script model\n(.*?)^    ```", last, re.MULTILINE | re.DOTALL)
     if block is None:
         return json.dumps(yes)
-    chosen = this_run(textwrap.dedent(block[1]), f"model-{hashlib.sha256(text.encode()).hexdigest()[:16]}").strip()
+    return as_told(textwrap.dedent(block[1]), text, yes)
+
+
+def wake_ups(text: str, nobody: dict[str, list[str]]) -> str:
+    """Who has to wake up, as the new messages say it."""
+    chosen, scripts = dict(nobody), list[str]()
+    for number, said in re.findall(r"^Message (\d+), new, .*:\n\n((?:    .*\n|\n)*)", text, re.MULTILINE):
+        said = textwrap.dedent(said)
+        names = re.search(r"^wakes: (.*)$", said, re.MULTILINE)
+        chosen[number] = [name.strip() for name in names[1].split(",")] if names else []
+        scripts += re.findall(r"^```script model\n(.*?)^```", said, re.MULTILINE | re.DOTALL)
+    # counted by the script, since another message can be in the next try
+    return as_told(scripts[0], scripts[0], chosen) if scripts else json.dumps(chosen)
+
+
+def as_told(script: str, name: str, usual: dict[str, Any]) -> str:
+    """What the block of a model says for this one of the requests with this name."""
+    chosen = this_run(script, f"model-{hashlib.sha256(name.encode()).hexdigest()[:16]}").strip()
     if chosen.startswith("fail "):
         raise Failed(json.loads(chosen.removeprefix("fail ")))
     if chosen == "wait":
         Path(os.environ["SCRIPTED"], "held").touch()
         while not Path(os.environ["SCRIPTED"], "go").exists():
             time.sleep(0.02)
-        return json.dumps(yes)
-    return json.dumps(yes | json.loads(chosen)) if chosen.startswith("{") else chosen
+        return json.dumps(usual)
+    return json.dumps(usual | json.loads(chosen)) if chosen.startswith("{") else chosen
 
 
 def turns(text: str) -> list[list[str]]:
     """What this run does. Which one it is, is counted in a folder that outlives the containers."""
-    if "\n## The new messages\n" in text:
-        return messages(text)
+    if "\n## What is new\n" in text:
+        return session(text)
     who, ticket = ROLE.search(text), re.search(r"^# (?:Epic|Story|Task) (\d+): ", text, re.MULTILINE)
     assert who and ticket, "the request has no ticket"
     role = who[1].lower().replace(" ", "_")
@@ -182,33 +208,64 @@ def in_turns(script: str) -> list[list[str]]:
     return [[line for line in turn.splitlines() if line.strip()] for turn in script.split("next turn\n")]
 
 
-def messages(text: str) -> list[list[str]]:
-    """What the product manager does with what the owner said. What a run did that broke off isn't done again."""
-    new = text.partition("\n## The new messages\n")[2].partition("\n## ")[0]
+def session(text: str) -> list[list[str]]:
+    """What an employee does about all that is new for it in the chat."""
+    who, role = re.match(r"You are (.*?), an? ", text), ROLE.search(text)
+    assert who and role
+    manager = role[1] == "product manager"
+    blocks = "sh|script product_manager" if manager else "sh"
+    tag = re.sub(r"\s+", "-", who[1].casefold())
+    new = text.partition("\n## What is new\n")[2].partition("\n## ")[0]
     done = text.partition("\n## What is done already\n")[2].partition("\n## ")[0]
     todo: list[list[str]] = [[]]
-    for about, block in re.findall(r"^The owner(.*):\n\n((?:    .*\n|\n)*)", new + "\n", re.MULTILINE):
-        said = textwrap.dedent(block).strip()
-        script = re.search(r"^```script product_manager\n(.*?)^```", said, re.MULTILINE | re.DOTALL)
-        if script is not None:
-            name = f"messages-{hashlib.sha256(said.encode()).hexdigest()[:16]}"
-            first, *others = in_turns(this_run(script[1], name))
-            todo[-1] += first
-            todo += others
-        elif not about:
-            todo[-1] += wish(said, done)
+    for thread in re.split(r"^### ", new + "\n", flags=re.MULTILINE)[1:]:
+        answer: list[str] = []
+        for number, about, block in re.findall(
+            r"^Message (\d+) from .*? \((new.*)\):\n\n((?:    .*\n|\n)*)", thread, re.MULTILINE
+        ):
+            said, must = textwrap.dedent(block), "you have to answer it" in about
+            names = re.search(r"^wakes: (.*)$", said, re.MULTILINE)
+            called = names is not None and tag in [name.strip() for name in names[1].split(",")]
+            script = re.search(rf"^```(?:{blocks})\n(.*?)^```", said, re.MULTILINE | re.DOTALL)
+            wishes = manager and thread.startswith(f"Thread {number} in #product")
+            if wishes and must and script is None:
+                todo[-1] += wish(said, number, done)
+            elif script is not None and (must or called):
+                name = f"chat-{hashlib.sha256((tag + said).encode()).hexdigest()[:16]}"
+                first, *others = in_turns(this_run(script[1].replace("{here}", number), name))
+                todo[-1] += [line for line in first if not is_sent(line, done)]
+                todo += others
+                if "```sh\n" not in said and "swarm message" not in script[1]:
+                    answer = fine(number)
+            elif must:  # what was written meanwhile changes nothing
+                answer = fine(number)
+        todo[-1] += answer
     return todo
 
 
-def wish(said: str, done: str) -> list[str]:
+def fine(number: str) -> list[str]:
+    return [f"swarm message {number} Fine || swarm message {number} Fine"]
+
+
+def is_sent(line: str, done: str) -> bool:
+    """Whether a session that broke off has sent this message."""
+    if not line.startswith("swarm message "):
+        return False
+    return any(one.endswith(f": {shlex.split(line)[-1]}") for one in done.splitlines())
+
+
+def wish(said: str, number: str, done: str) -> list[str]:
+    """It becomes an epic, and its thread says so. What a session that broke off did isn't done again."""
+    title = said.strip().splitlines()[0]
     story = {"title": "All of it", "text": blocks_of("story", said, without="epic"), "rules": {"1": "It works"}}
     text = blocks_of("epic", said, without="story|task")
-    epic = shlex.quote(json.dumps({"title": said.splitlines()[0], "text": text, "stories": [story]}))
-    write = (
-        [] if "- It wrote epic" in done else [f'printf %s {epic} > "$HOME/epic.json"', 'swarm epic "$HOME/epic.json"']
-    )
-    answer = [] if "- It said" in done else ['swarm say "It\'s epic, as you wanted. Do you agree to it?"']
-    return [*write, *answer]
+    epic = shlex.quote(json.dumps({"title": title, "text": text, "stories": [story]}))
+    file = f'"$HOME/epic-{number}.json"'
+    write = [f"printf %s {epic} > {file}", f"swarm epic {file} --for {number}"]
+    if re.search(rf"^- It wrote epic \d+: {re.escape(title)}$", done, re.MULTILINE):
+        write = []
+    say = f'swarm message {number} "It\'s epic, as you wanted. Do you agree to it?"'
+    return [*write, *([] if f" in thread {number} of #" in done else [f"{say} || {say}"])]
 
 
 def blocks_of(level: str, text: str, *, without: str) -> str:

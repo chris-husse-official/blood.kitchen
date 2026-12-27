@@ -10,7 +10,8 @@
 - **One external board**, with changes made there by hand set back, and comments taken over.
 - **One notifier.**
 - **One source**, such as your company's Jira: fetching a ticket with what explains it, and following the epic.
-- **The website with external tools:** the chat becomes read-only, and everything links to its original.
+- **The website with external tools:** it shows what is connected, and everything links to its original. You can still write
+  in the chat and on tickets there, and what you write is sent to the connected chat or board.
 
 Each of these can be a piece of work of its own.
 

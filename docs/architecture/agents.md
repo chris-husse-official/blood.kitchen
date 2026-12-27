@@ -26,7 +26,18 @@
 - its role's instructions, and its name and personality
 - the project's own instructions from the repository, and everything you wrote in `#instructions`
 - its request: the ticket with its plan, reviews and answers, or the new messages (see [Chat](chat.md))
+- how to talk to the others: the commands of the chat, and that only a tag makes sure somebody answers
 - what it has to hand in at the end
+
+An employee that was woken up in the chat gets a request of its own:
+
+- every thread, and every ticket's comments, with something new for it. What is new is marked, and so is what it has to
+  answer
+- the tickets that the new messages are on, refer to or have settled something for, and the epics that come from their
+  threads. The product manager also gets a list of the open epics
+- what each of your new messages has settled, or why it counts for nothing
+- who is in the team, by their tags, and in which channels it can start a thread
+- what an earlier session has already done for the same messages, if one broke off. So nothing is said twice
 
 It looks up everything else itself. The roles' instructions come with swarm.cafe, and a project can add its own for each
 role.
@@ -37,7 +48,7 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 
 | Who | Can |
 |---|---|
-| everyone | read tickets and threads, search, write a message, leave a note on a ticket, ask a question, answer one or pass it on |
+| everyone | read tickets and threads, search, write a message, react to one, leave a note on a ticket, ask a question, answer one or pass it on |
 | product manager | write epics and stories, set the order, cancel, note that you agreed, start an epic, change protected files, review the finished epic |
 | dev lead | write plans and tasks, review code, replace a task |
 | coder | run check, hand in its work, with a request for CI when only the whole suite can show that it works |
@@ -47,6 +58,13 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 
 - Only what fits its request is offered: a question can be answered only by who was asked, and an epic is started only in
   the request to start it. Anything else is refused, with the commands that are there.
+- The chat's commands are there in every request: write a message, read a thread, search, react. In a session for the
+  chat there are only two more: read a ticket, and leave a note on one. So nothing is built or decided there.
+- The product manager can also write and change epics, set their order, cancel one and note that you agreed in such a
+  session. It names the epic each time. For a new one it names the message that it comes from only when the session is
+  about several threads or tickets.
+- A message goes to a channel, into a thread or onto a ticket. When it isn't sent, the agent is told why, or what others
+  wrote meanwhile.
 - What has several parts, such as an epic, a plan or findings, is handed in as a file. Everything that is wrong in it is
   named at once.
 - A protected file is committed also when check fails with it. The output goes to who plans the work.
@@ -59,8 +77,12 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
   same session. If it fails ten times in a row, the task is stuck and the run ends.
 - An agent that stops without handing in a result is reminded once, in the same session. If there's still none, the run
   has failed. What happens then is in [Scheduling](scheduling.md).
-- An agent that was woken up for new messages is finished when it has gone through them. Unless it was tagged or has to
-  answer, it can decide to say nothing.
+- An agent that was woken up for new messages is finished when it has gone through them and stops. Unless it was tagged
+  or has to answer, it can decide to say nothing.
+- If it stops while a message still needs its answer, it's reminded once too, with the numbers of these messages. If it
+  stops again without one, the session has failed. A message in the same thread or on the same ticket is an answer.
+- What it sent before its session failed or broke off stays. The swarm's next start ends the sessions that a killed
+  swarm left, and they are tried again.
 
 ## 7. The container
 

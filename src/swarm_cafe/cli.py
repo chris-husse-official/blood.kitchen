@@ -1,11 +1,11 @@
 """`swarmcafe`: signing in, checking what is ready, serving and removing a namespace, and talking to its swarm."""
 
 import argparse
-import getpass
 import os
 import platform
 import queue
 import re
+import select
 import signal
 import sqlite3
 import sys
@@ -20,11 +20,19 @@ from itertools import count
 from pathlib import Path
 from typing import NoReturn, TextIO, override
 
-from swarm_cafe import inbox
-from swarm_cafe.core import messages, shown, waiting
+from swarm_cafe import letters
+from swarm_cafe.chat import reading as chat
+from swarm_cafe.chat import saving, search, waking
+from swarm_cafe.chat.reading import Message, Place
+from swarm_cafe.chat.saving import Post, React, Seen
+from swarm_cafe.chat.search import FoundTicket
+from swarm_cafe.chat.team import HUMAN, Team, for_wishes
+from swarm_cafe.chat.text import tags
+from swarm_cafe.core import shown, waiting
+from swarm_cafe.core import told as known
 from swarm_cafe.core.core import Core
 from swarm_cafe.home import BadName, Damaged, Home
-from swarm_cafe.providers import REAL, Provider
+from swarm_cafe.providers import REAL, NoLogin, Provider
 from swarm_cafe.repo.central import is_address
 from swarm_cafe.repo.folder import ProjectFolder
 from swarm_cafe.repo.git import GitFailed
@@ -39,12 +47,14 @@ from swarm_cafe.runner.network import name_servers
 from swarm_cafe.runner.swarm import Swarm
 from swarm_cafe.runner.trial import trial
 from swarm_cafe.settings import Settings, Wrong, read
-from swarm_cafe.store.db import OtherSchema, Store, StoreInUse, reading, take_lock
+from swarm_cafe.store.db import OtherSchema, Store, StoreInUse, empty, in_use, reading, take_lock
 from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.types import SWARM, Level, State
 
 SAID = 50  # so many messages are shown, the last ones
 MODEL = "a model to decide"  # how it begins what a ticket waits for when that is a model
+THREADS = 20  # of a channel are shown, the latest ones
+FOUND = 50  # so many results of a search are shown, the newest ones
 STOPPED = 130  # the exit code of a program that Ctrl-C ended
 
 
@@ -88,14 +98,14 @@ def run(
         home = Home(root, given.namespace)
         command = _Command(home, containers, providers, clock, out, stdin, only_coders)
         match given.command:
-            case "auth":
-                return command.auth(given.provider)
+            case "login":
+                return command.login(given.provider)
             case "check":
                 return command.check()
             case "serve":
                 return command.serve()
-            case "tell":
-                return command.tell(given.words)
+            case "chat":
+                return command.chat(given.words, given.replaces)
             case "tickets":
                 return command.tickets(given.number)
             case _:
@@ -124,28 +134,28 @@ class _Parser(argparse.ArgumentParser):
 def _parsed(arguments: list[str]) -> argparse.Namespace:
     parser = _parser()
     words: list[str] = []
-    if arguments[:1] == ["tell"]:
-        arguments, words = _options_and_text(arguments)
+    if arguments[:1] == ["chat"]:
+        arguments, words = _options_and_text(arguments, ("--namespace", "--replaces"))
     given, others = parser.parse_known_args(arguments)
     if others:  # never repeated, since one can be a token
-        token = " It asks for the token, so leave that out." if given.command == "auth" else ""
+        token = " It never takes a token there, so leave that out." if given.command == "login" else ""
         parser.refuse(f"that's more than `{given.command}` takes.{token}")
-    if given.command == "tell":
+    if given.command == "chat":
         given.words = words
     return given
 
 
-def _options_and_text(arguments: list[str]) -> tuple[list[str], list[str]]:
-    """What you say can begin with `-` too, so only exactly the options of `tell` are options."""
+def _options_and_text(arguments: list[str], valued: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """What you write can begin with `-` too, so only exactly the options are options. `valued`: they have a value."""
     options, words, rest = arguments[:1], list[str](), arguments[1:]
     while rest:
         word = rest.pop(0)
         if word == "--":
             words += rest
             break
-        if word in ("-h", "--help") or re.fullmatch(r"--namespace=\S*", word):
+        if word in ("-h", "--help") or any(re.fullmatch(rf"{one}=\S*", word) for one in valued):
             options.append(word)
-        elif word == "--namespace":
+        elif word in valued:
             options += [word, *rest[:1]]
             rest = rest[1:]
         else:
@@ -153,31 +163,53 @@ def _options_and_text(arguments: list[str]) -> tuple[list[str], list[str]]:
     return options, words
 
 
+_CHAT = """\
+  swarmcafe chat                            what's new for you, and which threads have stopped
+  swarmcafe chat read "#dev"                the latest threads of a channel
+  swarmcafe chat read 42                    the thread of message 42
+  swarmcafe chat read "#12"                 the comments on ticket 12
+  swarmcafe chat write "#dev" "<text>"      a new thread
+  swarmcafe chat write 42 "<text>"          an answer in the thread of message 42
+  swarmcafe chat write "#12" "<text>"       a comment on ticket 12
+  swarmcafe chat write 42 --replaces 57 "<text>"
+                                            a correction of message 57
+  swarmcafe chat react 42 👍
+  swarmcafe chat search "<words>"           messages and tickets that have all the words"""
+
+
 def _parser() -> _Parser:
     every = _Parser(add_help=False)
     every.add_argument("--namespace", default="default", help="which swarm it's about, `default` without it")
     parser = _Parser(prog="swarmcafe", description="A team of agents that builds your tickets")
     commands = parser.add_subparsers(dest="command", required=True)
-    auth = commands.add_parser("auth", parents=[every], help="sign in to a provider")
-    auth.add_argument("provider", help="such as claude")
+    login = commands.add_parser(
+        "login",
+        parents=[every],
+        help="sign in to a provider",
+        description="Signs in to a provider, checks that it works, and remembers it. At a terminal it does the whole "
+        "sign-in with you. Otherwise it reads a token from standard input.",
+    )
+    login.add_argument("provider", help="such as claude")
     commands.add_parser("check", parents=[every], help="say whether the settings and sign-ins are ready")
     commands.add_parser("serve", parents=[every], help="start the swarm")
-    chat = "Until there is a chat"
-    tell = commands.add_parser(
-        "tell",
+    talk = commands.add_parser(
+        "chat",
         parents=[every],
-        help="say something to the product manager",
-        description=f"{chat}: says something to the product manager, such as what you'd like to have. It also works "
-        "while the swarm runs.",
-        usage="%(prog)s [-h] [--namespace NAMESPACE] [number] <text>",
+        help="read and write in the chat, and comments on tickets",
+        description="Until there is a website: reads and writes in the chat, and comments on tickets. It also works "
+        "while the swarm runs.\n\n" + _CHAT,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="%(prog)s [-h] [--namespace NAMESPACE] [read | write | react | search] ...",
     )
-    tell.add_argument("words", nargs="*", metavar="[number] <text>", help="the ticket it's about, and what you say")
+    talk.add_argument("words", nargs="*", help=argparse.SUPPRESS)
+    talk.add_argument("--replaces", metavar="<message>", help="with `write`: the message of yours that it corrects")
     tickets = commands.add_parser(
         "tickets",
         parents=[every],
         help="show the epics and what waits for you",
-        description=f"{chat}: shows the epics that aren't finished, what they wait for, and what you have to know. "
-        "With a number it shows everything about that ticket. It also works while the swarm runs.",
+        description="Until there is a website: shows the epics that aren't finished, what they wait for, and what you "
+        "have to know. With a number it shows everything about that ticket, and what was written on it. It also works "
+        "while the swarm runs.",
     )
     tickets.add_argument("number", nargs="?", help="a ticket")
     commands.add_parser("remove", parents=[every], help="remove a namespace and everything in it")
@@ -219,14 +251,14 @@ class _Command:
             self._out.write(" ".join(text.splitlines()) + "\n")
             self._out.flush()
 
-    # ---- auth -------------------------------------------------------------------------------------------------------
+    # ---- login ------------------------------------------------------------------------------------------------------
 
-    def auth(self, name: str) -> int:
+    def login(self, name: str) -> int:
         provider = self._providers.get(name)
         if provider is None:
             # the word isn't repeated, since it can be the token
             there = ", ".join(self._providers)
-            raise Refusal(f"there is no such provider, only {there}. The token is asked for afterwards")
+            raise Refusal(f"there is no such provider, only {there}. Give only its name, and never a token")
         self._create()
         settings, wrong = self._read()
         if settings is None:
@@ -235,14 +267,19 @@ class _Command:
         if problems := containers.problems():
             raise Refusal("\n".join(problems))
         self._home.sign_in(name)  # a damaged file is refused before anything is asked
-        self._say(f"{provider.how_to_sign_in}.")
-        secret = self._secret(provider)
-        if problems := self._build(containers, settings):
+        given = None if self._stdin.isatty() else self._given(name)
+        if given is None:
+            try:
+                provider.ready_to_login()
+            except NoLogin as missing:
+                raise Refusal(str(missing)) from None
+        if problems := self._build(containers, settings):  # before you sign in, so a failure doesn't cost you that
             raise Refusal("\n".join(problems))
+        secret = self._at_the_terminal(provider) if given is None else given
         self._say(f"Trying it with a short request to {provider.cheapest.name}.")
         trouble = trial(provider, secret, self._home, settings.tools, containers, self._clock)
         if trouble is not None and trouble.kind == "sign_in":
-            raise Refusal(f"{name} refused this sign-in, so it isn't saved: {trouble.text}\n{provider.how_to_sign_in}")
+            raise Refusal(f"{name} refused this sign-in, so it isn't saved: {trouble.text}\n{self._how(name)}")
         if trouble is not None and trouble.kind == "passing":
             raise Refusal(f"the sign-in couldn't be tried, so it isn't saved: {trouble.text}\nTry it again later")
         self._home.save_sign_in(name, secret)
@@ -251,17 +288,32 @@ class _Command:
         self._say(f"The sign-in for {name} works, and it's saved.{but}")
         return 0
 
-    def _secret(self, provider: Provider) -> str:
+    def _at_the_terminal(self, provider: Provider) -> str:
+        asked = False
+
+        def ask(question: str) -> str:
+            nonlocal asked
+            if not asked:
+                self._say(question)
+                asked = True
+            return self._stdin.readline() if select.select([self._stdin], [], [], 0)[0] else ""
+
         try:
-            given = getpass.getpass("Token (it isn't shown): ") if self._stdin.isatty() else self._stdin.read()
-        except EOFError:  # Ctrl-D
-            given = ""
-        secret = "".join(given.split())  # a long one can come in several lines
+            return provider.login(self._say, ask)
+        except NoLogin as refused:
+            raise Refusal(str(refused)) from None
+
+    def _given(self, name: str) -> str:
+        secret = "".join(self._stdin.read().split())  # a long one can come in several lines
         if not secret:
-            raise Refusal(f"there was no sign-in. {provider.how_to_sign_in}")
+            raise Refusal(f"there was no token on standard input. {self._how(name)}")
         if not (secret.isascii() and secret.isprintable()):
-            raise Refusal(f"that isn't a sign-in, it has characters that none can have. {provider.how_to_sign_in}")
+            raise Refusal(f"that isn't a token, it has characters that none can have. {self._how(name)}")
         return secret
+
+    def _how(self, name: str) -> str:
+        again = f"Run `swarmcafe login {name}{self._home.option}` at a terminal"
+        return f"{again}, or give it a token on standard input"
 
     # ---- check ------------------------------------------------------------------------------------------------------
 
@@ -302,7 +354,7 @@ class _Command:
             about = f"sign-in for {provider}"
             try:
                 there = self._home.sign_in(provider) is not None
-                how = f"Run `swarmcafe auth {provider}{self._home.option}`"
+                how = f"Run `swarmcafe login {provider}{self._home.option}`"
                 missing = [] if there else [f"{about}: there is none. {how}"]
             except Damaged as damaged:
                 missing = [f"{about}: {damaged}"]
@@ -359,7 +411,7 @@ class _Command:
                     raise Refusal("\n".join(problems))
                 assert settings is not None and settings.project is not None  # else there was a problem
                 worktrees = self._worktrees(settings, settings.project)
-                core = Core(store, self._clock)
+                core = Core(store, self._clock, team=settings.team)
                 there = (self._home, worktrees, containers, self._providers, self._clock, self._say)
                 swarm = Swarm(core, settings, *there)
                 swarm.recover()
@@ -376,45 +428,174 @@ class _Command:
         self._say("Stopped. The next start goes on from here.")
         return 0
 
-    # ---- talking to it, until there is a chat -----------------------------------------------------------------------
+    # ---- the chat, until there is a website -------------------------------------------------------------------------
 
-    def tell(self, words: list[str]) -> int:
+    def chat(self, words: list[str], replaces: str | None) -> int:
         self._has_to_exist()
-        how = f'Use `swarmcafe tell{self._home.option} "<text>"`, with the number of a ticket before the text if '
-        how += "it's about one"
-        match words:
-            case [number, text] if number.isdecimal():
-                ticket = int(number)
-            case [text] if not text.isdecimal():
-                ticket = None
-            case [] | [_]:
-                raise Refusal(f"the text is missing. {how}")
-            case _:
-                raise Refusal(f"that's more than one text. Put the text in quotes. {how}")
-        if not text.strip():
-            raise Refusal(f"the text is empty. {how}")
         try:
-            text.encode()
+            "".join(words).encode()
         except UnicodeEncodeError:
-            raise Refusal("the text has something that isn't UTF-8. Write it again without that") from None
-        if ticket is not None:
-            with self._saved() as con:
-                self._can_be_told(con, ticket)
-        inbox.put(self._home.inbox, ticket, text, uuid.uuid4().hex)
-        self._say(
-            "The product manager gets it as soon as the swarm runs. If it doesn't run now, start it with "
-            f"`swarmcafe serve{self._home.option}`. The answer is in what that prints, and in "
-            f"`swarmcafe tickets{self._home.option}{'' if ticket is None else f' {ticket}'}`."
-        )
+            raise Refusal("there is something in it that isn't UTF-8. Write it again without that") from None
+        if replaces is not None and words[:1] != ["write"]:
+            raise Refusal(f"--replaces is only for `swarmcafe chat{self._home.option} write`")
+        settings, wrong = self._read()
+        if settings is None:
+            raise Refusal("\n".join(wrong))
+        match words:
+            case []:
+                self._news(settings.team)
+            case ["read", where]:
+                self._read_there(settings.team, where)
+            case ["write", where, text]:
+                self._write(settings.team, where, text, replaces)
+            case ["react", message, emoji]:
+                with self._saved() as con:
+                    given = React(_new_id(), HUMAN, self._message(con, message), emoji)
+                    self._can_be_taken(con, settings.team, given)
+                self._send(given)
+            case ["search", *some] if " ".join(some).strip():
+                self._search(" ".join(some))
+            case [("read" | "write" | "react" | "search") as what, *others]:
+                raise Refusal(self._misused(what, len(others)))
+            case _:
+                how = "After it comes read, write, react or search, or nothing to see what's new for you"
+                raise Refusal(f"`swarmcafe chat{self._home.option}` can't do that. {how}")
         return 0
 
-    def _can_be_told(self, con: sqlite3.Connection | None, ticket: int) -> None:
-        self._known(con, ticket)
-        assert con is not None  # else no ticket is known
-        if several := messages.several(con, ticket):
-            asks = "\n".join(f"  {id}: {' '.join(question.split())}" for id, question in several)
-            how = f'Answer one at a time, such as `swarmcafe tell{self._home.option} {several[0][0]} "<your answer>"`'
-            raise Refusal(f"several tickets of epic {ticket} ask you something:\n{asks}\n{how}")
+    def _misused(self, what: str, words: int) -> str:
+        after, meant = _AFTER[what]
+        if what == "write" and words == 1:
+            wrong = "the text is missing"
+        elif words > 1:
+            wrong = f"that's more than `{what}` takes"
+        else:
+            wrong = f"something is missing after `{what}`"
+        return f"{wrong}. Use `swarmcafe chat{self._home.option} {what} {after}`, with {meant}"
+
+    def _news(self, team: Team) -> None:
+        coming = self._coming()  # first, so nothing is missed that the swarm takes in meanwhile
+        with self._chat() as con:
+            new = _unread(con, coming)
+            written = {given.place for given in coming if isinstance(given, Post)}
+            stopped = [place for place in waking.stopped(con, team) if place not in written]
+            parts: list[str] = []
+            if len(new) > SAID:
+                parts.append(f"The last {SAID} of {len(new)} new messages:")
+            by_place: dict[Place, list[Message]] = {}
+            for message in new[-SAID:]:
+                by_place.setdefault(message.place, []).append(message)
+            parts += [_conversation(con, place, messages) for place, messages in by_place.items()]
+            if stopped:
+                lines = [f"- {_where(con, place)}, which begins:\n{_beginning(con, place)}" for place in stopped]
+                why = f"Employees have written {team.limit} messages or more there since your last one"
+                parts.append(f"These have stopped. {why}. Write there, and they go on:\n" + "\n".join(lines))
+        self._show(parts or ["There is nothing new for you."])
+
+    def _read_there(self, team: Team, where: str) -> None:
+        coming = self._coming()
+        with self._chat() as con:
+            place = self._place(con, where)
+            if place.channel is not None and place.thread is None:
+                self._show(self._threads(con, team, place.channel))
+                return
+            messages = chat.messages(con, place)
+            self._show([_conversation(con, place, messages)] if messages else [f"Nobody has written {place} yet."])
+            unread = any(message.place == place for message in _unread(con, coming))
+        if unread:
+            seen = Seen(_new_id(), place, messages[-1].id)
+            letters.put(self._home.chat, letters.packed(seen), seen.id)
+
+    def _threads(self, con: sqlite3.Connection, team: Team, channel: str) -> list[str]:
+        """The beginning and the end of each. So none of them counts as read."""
+        threads = chat.threads(con, channel, THREADS)
+        if not threads:
+            if channel not in team.channels:
+                there = ", ".join(f"#{one}" for one in team.channels)
+                raise Refusal(f"there is no channel #{channel}, only {there}")
+            return [f"Nobody has written in #{channel} yet."]
+        parts: list[str] = []
+        for one in threads:
+            lines = [_message(one.first)]
+            if one.answers > 1:
+                lines.append(f"  … {one.answers - 1} more")
+            if one.answers:
+                lines.append(_message(one.last))
+            parts.append("\n".join([f"{_head(con, one.first.place)}", *lines]))
+        return [*parts, f"`swarmcafe chat{self._home.option} read <number>` shows all of a thread."]
+
+    def _write(self, team: Team, where: str, text: str, replaces: str | None) -> None:
+        with self._saved() as con:
+            corrected = None if replaces is None else self._message(con, replaces)
+            given = Post(_new_id(), HUMAN, self._place(con, where), text, corrected)
+            self._can_be_taken(con, team, given)
+        self._send(given)
+
+    def _search(self, words: str) -> None:
+        with self._chat() as con:
+            found = search.find(con, words, FOUND)
+            parts = [
+                f"{one.level.capitalize()} {one.id}: {one.title}\n{_indented(one.text)}"
+                if isinstance(one, FoundTicket)
+                else _conversation(con, one.place, [one])
+                for one in found
+            ]
+        self._show(parts or ["Nothing has all these words."])
+
+    def _place(self, con: sqlite3.Connection | None, where: str) -> Place:
+        """`#dev` is a channel, `#12` a ticket, and a number is where that message is."""
+        if re.fullmatch(r"#[0-9]+", where):
+            number = _number(where[1:])
+            self._known(con, number)
+            return Place(ticket=number)
+        if where.startswith("#"):
+            return Place(channel=where[1:])
+        if not re.fullmatch(r"[0-9]+", where):
+            how = 'Give a channel or a ticket in quotes, such as "#general" or "#12", or the number of a message'
+            raise Refusal(f"{where!r} is no place in the chat. {how}")
+        message = self._message(con, where)
+        place = None if con is None else chat.place_of(con, message)
+        assert place is not None  # else there was no such message
+        return place
+
+    def _message(self, con: sqlite3.Connection | None, number: str) -> int:
+        if not re.fullmatch(r"[0-9]+", number):
+            raise Refusal(f"{number!r} isn't the number of a message, such as 42")
+        message = _number(number)
+        if con is None or chat.place_of(con, message) is None:
+            how = f'`swarmcafe chat{self._home.option} read "#general"` shows the latest ones there'
+            raise Refusal(f"there is no message {message}. {how}")
+        return message
+
+    def _can_be_taken(self, con: sqlite3.Connection | None, team: Team, given: Post | React) -> None:
+        if why := saving.refusal(con, team, given):
+            raise Refusal(why)
+
+    def _send(self, given: Post | React) -> None:
+        letters.put(self._home.chat, letters.packed(given), given.id)
+        if in_use(self._home.database):
+            self._say("The swarm takes it in now.")
+        else:
+            how = f"`swarmcafe serve{self._home.option}` starts it"
+            self._say(f"The next start of the swarm takes it in. {how}.")
+
+    def _coming(self) -> list[Post | React | Seen]:
+        """What you wrote and read, and the swarm hasn't taken in yet."""
+        return [letters.unpacked(letter) for letter in letters.read(self._home.chat)]
+
+    @contextmanager
+    def _chat(self) -> Generator[sqlite3.Connection]:
+        """What is saved, and nothing before the first start."""
+        with self._saved() as con:
+            if con is not None:
+                yield con
+                return
+        with empty() as con:
+            yield con
+
+    def _show(self, parts: list[str]) -> None:
+        self._out.write("\n\n".join(parts) + "\n")
+
+    # ---- tickets, until there is a website ---------------------------------------------------------------------------
 
     def _known(self, con: sqlite3.Connection | None, ticket: int) -> None:
         # a number that is longer than any that SQLite has isn't one of a ticket either
@@ -427,16 +608,19 @@ class _Command:
         self._has_to_exist()
         if number is not None and not number.isdecimal():
             raise Refusal(f"a ticket has a number. `swarmcafe tickets{self._home.option}` shows which there are")
+        settings = self._read()[0] if number is None else None
+        team = None if settings is None else settings.team
         with self._saved() as con:
             if number is not None:
                 self._known(con, int(number))
                 assert con is not None  # else no ticket is known
                 parts = _all_about(con, int(number))
             elif con is None:
-                how = f'Say what you\'d like to have: `swarmcafe tell{self._home.option} "<what you want>"`'
+                write = f'`swarmcafe chat{self._home.option} write "#{for_wishes(team)}" "<what you want>"`'
+                how = f"Say what you'd like to have: {write}"
                 parts = [f"There are no tickets yet. {how}."]
             else:
-                parts = _overview(con, self._clock(), self._home.option)
+                parts = _overview(con, self._clock(), self._home.option, team)
         self._out.write("\n\n".join(parts) + "\n")
         return 0
 
@@ -550,18 +734,88 @@ class _Command:
             yield store
 
 
+# ---- what `chat` shows ----------------------------------------------------------------------------------------------
+
+_WHERE = 'a channel or a ticket in quotes, such as "#dev" or "#12", or the number of a message'
+_AFTER = {  # what comes after each, and what that is
+    "read": ("<where>", _WHERE),
+    "write": ('<where> "<text>"', f"{_WHERE}, and the text in quotes too"),
+    "react": ("<message> <emoji>", "the number of a message and an emoji, such as 👍"),
+    "search": ('"<words>"', "the words that a message or a ticket has to have"),
+}
+
+
+def _conversation(con: sqlite3.Connection, place: Place, messages: list[Message]) -> str:
+    """These messages of a thread or a ticket."""
+    return "\n".join([_head(con, place), *map(_message, messages)])
+
+
+def _head(con: sqlite3.Connection, place: Place) -> str:
+    where = _where(con, place)
+    return f"{where[0].upper()}{where[1:]}:"
+
+
+def _beginning(con: sqlite3.Connection, place: Place) -> str:
+    """The first line of its first message."""
+    return _indented(chat.messages(con, place)[0].text.strip().splitlines()[0])
+
+
+def _where(con: sqlite3.Connection, place: Place) -> str:
+    if place.ticket is not None:
+        return f"ticket {place.ticket}, {shown.title(con, place.ticket)}"
+    return f"thread {place.thread} of #{place.channel}"
+
+
+def _message(message: Message) -> str:
+    more = ["for you"] if message.author != HUMAN and HUMAN in tags(message.text) else []
+    if message.replaces is not None:
+        more.append(f"replaces {message.replaces}")
+    if message.replaced_by is not None:
+        more.append(f"replaced by {message.replaced_by}")
+    if message.woken:
+        more.append(f"woken up: {', '.join(message.woken)}")
+    more += [f"{emoji} {_name(author)}" for author, emoji in message.reactions]
+    about = f" ({'; '.join(more)})" if more else ""
+    at = f"{message.at.astimezone():%Y-%m-%d %H:%M}"
+    return f"{message.id} {at} {_name(message.author)}{about}:\n{_indented(message.text)}"
+
+
+def _name(author: str) -> str:
+    return "You" if author == HUMAN else author
+
+
+def _indented(text: str) -> str:
+    return "\n".join(f"    {line}" for line in text.splitlines())
+
+
+def _unread(con: sqlite3.Connection, coming: list[Post | React | Seen]) -> list[Message]:
+    """What is new for you, without what you have read since the swarm took something in."""
+    until: dict[Place, int] = {}
+    for given in coming:
+        if isinstance(given, Seen):
+            until[given.place] = max(given.until, until.get(given.place, 0))
+    return [message for message in chat.new_for_you(con) if message.id > until.get(message.place, 0)]
+
+
+def _number(digits: str) -> int:
+    """One that is longer than any number of a message or ticket is cut to one that nothing has either."""
+    return int(digits[:18])
+
+
+def _new_id() -> str:
+    return f"chat-{uuid.uuid4().hex}"
+
+
 # ---- what `tickets` shows -------------------------------------------------------------------------------------------
 
 
-def _overview(con: sqlite3.Connection, now: datetime, option: str) -> list[str]:
+def _overview(con: sqlite3.Connection, now: datetime, option: str, team: Team | None) -> list[str]:
     refused = _refused(con)
     waits = {one.ticket: one for one in waiting.waiting(con, MACHINES, refused)}
     parts = [_epic(con, epic.id, waits) for epic in shown.open_epics(con)]
-    told = [f"- {one.text}" for one in messages.told(con, MACHINES, refused, now, option)]
+    told = [f"- {one.text}" for one in known.told(con, MACHINES, refused, now, option, team)]
     if told:
         parts.append("What you have to know:\n" + "\n".join(told))
-    if said := messages.conversation(con, None, SAID):
-        parts.append(f"What was said about no ticket:\n{request.conversation(said)}")
     return parts if shown.open_epics(con) else ["There is no open epic.", *parts]
 
 
@@ -595,14 +849,15 @@ _WORKS = "SELECT w.ticket, w.employee FROM work w JOIN ticket t ON t.id = w.tick
 
 def _refused(con: sqlite3.Connection) -> list[int]:
     """The tickets whose step the database refused. Only the swarm that runs knows them, but it has saved why."""
-    return [row[0] for row in con.execute("SELECT id FROM ticket WHERE waits_for GLOB ?", (f"{messages.BUG}*",))]
+    return [row[0] for row in con.execute("SELECT id FROM ticket WHERE waits_for GLOB ?", (f"{known.BUG}*",))]
 
 
 def _all_about(con: sqlite3.Connection, ticket: int) -> list[str]:
     there = shown.shown(con, ticket)
     assert there is not None
-    said = messages.conversation(con, ticket, SAID)
-    return [request.ticket(there), *([f"## What was said about it\n\n{request.conversation(said)}"] if said else [])]
+    place = Place(ticket=ticket)
+    said = chat.messages(con, place)
+    return [request.ticket(there), *([_conversation(con, place, said)] if said else [])]
 
 
 def _holder(command: str) -> str:

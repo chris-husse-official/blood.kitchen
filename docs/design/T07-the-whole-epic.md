@@ -32,10 +32,12 @@
 - [R7.4-3] If the rebase or the merge of `main` has conflicts, the epic goes back to implementation and through every step
   after it again.
   (owner 2026-12-26)
-- [R7.4-4] A project can require an approval before the merge: yours in the chat, or your colleagues' on the merge
-  request.
-- [R7.4-5] When an epic is merged, the product manager tells you in the chat. The epic is closed, and what you want next
-  is a new epic.
+- [R7.4-4] A project can require an approval before the merge: yours in the chat or on the epic, or your colleagues' on
+  the merge request.
+  (owner 2026-12-27)
+- [R7.4-5] When an epic is merged, the product manager tells you in the chat or on the epic. The epic is closed, and
+  what you want next is a new epic.
+  (owner 2026-12-27)
 - [R7.4-6] One epic at a time goes through CI and Release, in priority order. An epic that waits for an approval lets
   the next one through.
 - [R7.4-7] When somebody asks for changes on the merge request, the epic goes back to In Progress.

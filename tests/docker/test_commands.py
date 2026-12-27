@@ -24,10 +24,10 @@ def test_the_commands_from_start_to_end(tmp_path: Path, project: Project):
         swarmcafe.configure(project.path, name)
 
         said = swarmcafe("check", *option)
-        assert said.code == 1 and f"swarmcafe auth scripted --namespace {name}" in said.out
-        said = swarmcafe("auth", "scripted", *option, stdin="wrong\n")
+        assert said.code == 1 and f"swarmcafe login scripted --namespace {name}" in said.out
+        said = swarmcafe("login", "scripted", *option, stdin="wrong\n")
         assert said.code == 1 and "Authentication required" in said.err and home.sign_in("scripted") is None
-        said = swarmcafe("auth", "scripted", *option, stdin="right\n")
+        said = swarmcafe("login", "scripted", *option, stdin="right\n")
         assert (said.code, said.err) == (0, "") and home.sign_in("scripted") == "right"
         said = swarmcafe("check", *option)
         ready = [line.split(": ready")[0] for line in said.out.splitlines() if ": ready" in line]

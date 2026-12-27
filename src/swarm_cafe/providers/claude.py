@@ -12,11 +12,11 @@ How its errors read. No spike has seen a usage limit yet:
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from swarm_cafe.providers import Trouble
+from swarm_cafe.providers import Trouble, claude_login
 from swarm_cafe.settings import Model
 
 _SIGN_IN = -32000
@@ -34,8 +34,13 @@ class Claude:
     models = ("fable", "opus", "sonnet", "haiku")
     efforts = ("low", "medium", "high", "xhigh", "max")
     secret_variable = "CLAUDE_CODE_OAUTH_TOKEN"
-    how_to_sign_in = "Run `claude setup-token` in another terminal, and give the token that it prints"
     cheapest = Model("claude", "sonnet", "low")
+
+    def login(self, show: Callable[[str], None], ask: Callable[[str], str]) -> str:
+        return claude_login.login(show, ask)
+
+    def ready_to_login(self) -> None:
+        claude_login.program()
 
     def agent(self, model: Model) -> list[str]:
         return ["--model", model.name, "claude"]

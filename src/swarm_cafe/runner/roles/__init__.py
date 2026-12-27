@@ -2,19 +2,32 @@
 
 from typing import Literal
 
-from swarm_cafe.runner.agent import AgentRun, MessagesRun, Part
+from swarm_cafe.runner.agent import AgentRun, ChatRun, Part
 from swarm_cafe.runner.desk import Shop
+from swarm_cafe.runner.roles.chat import Chats
 from swarm_cafe.runner.roles.ci_agent import Fixes
 from swarm_cafe.runner.roles.coder import Builds
 from swarm_cafe.runner.roles.dev_lead import Decides, Plans
-from swarm_cafe.runner.roles.product_manager import AnswersAboutEpics, GoesThroughMessages, ReviewsEpic, Solves, Starts
+from swarm_cafe.runner.roles.product_manager import AnswersAboutEpics, ChatsAboutEpics, ReviewsEpic, Solves, Starts
 from swarm_cafe.runner.roles.qa_lead import ReviewsTests
 from swarm_cafe.runner.roles.shared import Answers, Reviews
 from swarm_cafe.workflow.shared import REVIEWERS
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, OWNER, PRODUCT_MANAGER, QA_LEAD, SWARM, Level, State
 
 type Kind = Literal[
-    "task", "review", "plan", "start", "conflict", "question", "ci", "main", "suite", "release", "messages", "decision"
+    "task",
+    "review",
+    "plan",
+    "start",
+    "conflict",
+    "question",
+    "ci",
+    "main",
+    "suite",
+    "release",
+    "decision",
+    "wake",
+    "session",
 ]
 WITHOUT_WORKTREE: frozenset[Kind] = frozenset({"plan", "question", "release"})  # a small one of their own, or none
 IN_CI: frozenset[Kind] = frozenset({"suite", "ci"})  # they take turns in CI's worktree
@@ -62,11 +75,12 @@ def part(kind: Kind, run: AgentRun, shop: Shop) -> Part:
             return {PRODUCT_MANAGER: AnswersAboutEpics, DEV_LEAD: Decides}.get(role, Answers)(run, shop)
         case "ci":
             return Fixes(run, shop)
-        case "messages" | "decision":
+        case "decision" | "wake" | "session":
             raise ValueError(f"{kind} isn't work on a ticket")
         case "main" | "suite" | "release":
             raise ValueError(f"no agent does {kind}, that's for plain code")
 
 
-def with_messages(run: MessagesRun, shop: Shop) -> Part:
-    return GoesThroughMessages(run, shop)
+def in_chat(run: ChatRun, shop: Shop) -> Part:
+    """The same for every role but the product manager."""
+    return ChatsAboutEpics(run, shop) if run.employee.role == PRODUCT_MANAGER else Chats(run, shop)

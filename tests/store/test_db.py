@@ -1,11 +1,13 @@
+import fcntl
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
-from swarm_cafe.store.db import OtherSchema, Refused, Store, StoreInUse
+from swarm_cafe.store.db import OtherSchema, Refused, Store, StoreInUse, in_use
 from tests.support.world import World, defined_moves, event, take
 
 OPENS = """
@@ -119,3 +121,27 @@ def test_only_the_moves_of_the_last_start_are_defined(tmp_path: Path):
         store.allow(move for move in defined_moves() if move[2] != "started")
         with pytest.raises(Refused, match="move-is-defined"), store.transaction() as con:
             take(con, epic, "started", "in_progress")
+
+
+def test_whether_it_is_in_use(tmp_path: Path):
+    """Asking neither makes a file nor takes it from who has it."""
+    path = tmp_path / "swarm.db"
+    assert not in_use(path) and list(tmp_path.iterdir()) == []
+    with Store.open(path, holder="the first"):
+        assert in_use(path)
+        with pytest.raises(StoreInUse, match="the first"):
+            Store.open(path)
+    assert not in_use(path)
+    Store.open(path).close()
+
+
+def test_a_look_at_the_lock_keeps_nobody_out(tmp_path: Path):
+    """`in_use` has it for an instant, and somebody can open the database just then."""
+    path = tmp_path / "swarm.db"
+    Store.open(path).close()
+    with Path(f"{path}.lock").open() as looking:
+        fcntl.flock(looking, fcntl.LOCK_SH)
+        done = threading.Timer(0.01, lambda: fcntl.flock(looking, fcntl.LOCK_UN))
+        done.start()
+        Store.open(path).close()
+        done.join()

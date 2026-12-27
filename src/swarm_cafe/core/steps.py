@@ -66,6 +66,12 @@ def new_event(con: sqlite3.Connection, at: str, source: str | None = None) -> in
     return con.execute("INSERT INTO event (at, input) VALUES (?, ?) RETURNING id", (at, source)).fetchone()[0]
 
 
+def known(con: sqlite3.Connection, source: str) -> int | None:
+    """The event of an input that came before."""
+    row = con.execute("SELECT id FROM event WHERE input = ?", (source,)).fetchone()
+    return None if row is None else row[0]
+
+
 def time_of(con: sqlite3.Connection, event: int) -> datetime:
     return datetime.fromisoformat(con.execute("SELECT at FROM event WHERE id = ?", (event,)).fetchone()[0])
 

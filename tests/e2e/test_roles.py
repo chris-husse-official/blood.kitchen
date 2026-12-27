@@ -27,11 +27,12 @@ PASSES_WITHOUT = re.compile(
 def test_the_product_manager_writes_an_epic(opens: Opens):
     """Every story has rules and says what it doesn't include. Then the owner is asked for a yes."""
     with opens(PRODUCT_MANAGER) as there:
-        there.tell(
+        there.you(
+            "#product",
             "I'd like to give discounts: `python3 -m shop --discount 10 tea=1000` takes 10 percent off the total and "
             "rounds it down to whole cents. Only whole numbers from 0 to 100 are fine, everything else is refused with "
             "a message. It isn't about discounts on single items. The command should also say how many items are in "
-            "the cart, in a line before the total. That's all, so please write it down without asking me anything."
+            "the cart, in a line before the total. That's all, so please write it down without asking me anything.",
         )
         there.until_handed_in(PRODUCT_MANAGER)
         [(epic, state)] = there.all("SELECT id, state FROM ticket WHERE level = 'epic'")
@@ -45,7 +46,7 @@ def test_the_product_manager_writes_an_epic(opens: Opens):
             assert LEAVES_OUT.search(text), text
         rules = " ".join(row[0] for row in there.all("SELECT text FROM rule"))
         assert "100" in rules and "discount" in rules.lower()
-        assert there.all("SELECT text FROM message WHERE sender = 'product_manager'")
+        assert len(there.said("#product")) > 1  # it says so in the thread
 
 
 @pytest.mark.rule("R7.1-2")

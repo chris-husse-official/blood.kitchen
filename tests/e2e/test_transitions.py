@@ -1,27 +1,16 @@
 """A model decides each LLM transition as its definition says, on Sonnet with low effort."""
 
-import secrets
-import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from swarm_cafe.core.waiting import LlmQuestion
-from swarm_cafe.home import Home
-from swarm_cafe.providers import REAL
 from swarm_cafe.runner import decide
-from swarm_cafe.runner.ask_model import ask_model
-from swarm_cafe.settings import Tools
-from tests.docker.conftest import own_namespace
-from tests.e2e.conftest import VARIABLE, Hidden
+from tests.e2e.conftest import Asks
 
-pytestmark = pytest.mark.e2e
-
-TOOLS = Tools("debian:trixie-slim", (), {})
-type Asks = Callable[[str], str]
+pytestmark = [pytest.mark.e2e, pytest.mark.lasts(5)]
 
 
 def _owner(text: str) -> dict[str, Any]:
@@ -55,27 +44,6 @@ MOMENTS: dict[str, tuple[tuple[str, ...], Callable[[str], dict[str, Any]]]] = {
     ),
 }
 NOTHING: dict[str, Any] = {"said": [], "question": None, "replies": [], "merge_request": [], "findings": []}
-
-
-@pytest.fixture(scope="module")
-def asks(tmp_path_factory: pytest.TempPathFactory, sign_in: Hidden) -> Generator[Asks]:
-    """Gives back what the model answers."""
-    folder = tmp_path_factory.mktemp("transitions")
-    provider = REAL["claude"]
-    with own_namespace() as (containers, name):
-        home = Home(folder, name)
-        home.create()
-        containers.build(TOOLS)
-
-        def ask(request: str) -> str:
-            number = f"asked-{secrets.token_hex(4)}"
-            who = (provider.cheapest, provider, sign_in[VARIABLE])
-            where = (home, TOOLS, containers, Path(folder, f"{number}.ndjson"))
-            said = ask_model(request, number, *who, *where, lambda: datetime.now(UTC), threading.Event())
-            assert isinstance(said, str), said
-            return said
-
-        yield ask
 
 
 @pytest.mark.parametrize("example", ["applies", "not"])

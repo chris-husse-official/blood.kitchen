@@ -8,14 +8,17 @@ import shutil
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from swarm_cafe import inbox
+from swarm_cafe import letters
+from swarm_cafe.chat.chat import Place, Post, React, RunFacts, Seen, SessionWait
+from swarm_cafe.chat.team import GENERAL
+from swarm_cafe.chat.waking import handed_in_by
 from swarm_cafe.connectors.merge_requests import Approvals, Comment, Merged, News
 from swarm_cafe.connectors.stand_in import StandIn
 from swarm_cafe.core.core import Core
@@ -32,11 +35,10 @@ from swarm_cafe.core.inputs import (
     RoomForEpic,
     RunStarted,
     TakeWork,
-    Tell,
 )
-from swarm_cafe.core.messages import Message
 from swarm_cafe.core.runs import ProviderWait, Run, Work
 from swarm_cafe.core.shown import InTheWay, Task
+from swarm_cafe.core.told import Told
 from swarm_cafe.core.waiting import LlmQuestion
 from swarm_cafe.home import Home
 from swarm_cafe.providers import Provider, Trouble
@@ -46,12 +48,12 @@ from swarm_cafe.repo.folder import State as Other
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 from swarm_cafe.runner import decide as decisions
-from swarm_cafe.runner import record
+from swarm_cafe.runner import record, wake
 from swarm_cafe.runner.agent import (
     MOVED_ON,
     AgentRun,
+    ChatRun,
     Ending,
-    MessagesRun,
     because_of,
     ended,
     ended_without_work,
@@ -64,13 +66,13 @@ from swarm_cafe.runner.desk import Desk, Shop, output
 from swarm_cafe.runner.epic_work import Begin, BringIn, EpicWork, hand_in_merge, not_finished
 from swarm_cafe.runner.gates import BROKE, STOPPED, VERIFY, Gates
 from swarm_cafe.runner.machine import environment, of_namespace
-from swarm_cafe.runner.roles import IN_CI, WITHOUT_WORKTREE, Kind, kind_of, part, with_messages
+from swarm_cafe.runner.roles import IN_CI, WITHOUT_WORKTREE, Kind, in_chat, kind_of, part
 from swarm_cafe.runner.roles.coder import HANDED_IN, handed_in
-from swarm_cafe.runner.roles.product_manager import SMALL, SOLVED, found_again
+from swarm_cafe.runner.roles.product_manager import SOLVED, found_again
 from swarm_cafe.runner.roles.shared import keep_reviewed
 from swarm_cafe.scheduler.plan import Busy, Group, Person, Snapshot, Wait, decide, order
 from swarm_cafe.settings import Settings
-from swarm_cafe.workflow.types import CI_AGENT, CODER, PRODUCT_MANAGER, SWARM, Level, State
+from swarm_cafe.workflow.types import CI_AGENT, CODER, ENGINEERING_MANAGER, PRODUCT_MANAGER, SWARM, Level, State
 
 WAIT = 0.2  # seconds that the loop waits for something to happen while anything runs
 IDLE = 1.0  # and while nothing does
@@ -86,15 +88,17 @@ UNUSABLE = (
 )
 CI = -1  # the worktree of CI, for the scheduler
 SERVICE = "merge_requests"  # the connector whose news is heard
-MESSAGES = "messages"  # the key of what waits when you've said something new
+WAKE = "wake"  # the key of what waits when a model has to say who wakes up
 NAMES: dict[Kind, str] = {
     "start": "epic",
     "ci": "epic in CI",
-    "messages": "answer to you",
+    "wake": "wake-up call",
+    "session": "answer in the chat",
 }  # of what waits, where the kind isn't a word for you
 GROUPS: dict[Kind, Group] = {
-    "messages": Group.ANSWER,
     "decision": Group.MODEL,
+    "wake": Group.MODEL,
+    "session": Group.REVIEW,  # or the first one of all, when a message of yours started it
     "task": Group.NEW,  # or returned
     "review": Group.REVIEW,
     "question": Group.REVIEW,  # work that was begun waits for the answer
@@ -115,7 +119,7 @@ class _Active:
     wait: Wait  # what it was before it started
     thread: threading.Thread
     stop: threading.Event  # of what the swarm does itself
-    run: AgentRun | MessagesRun | None = None
+    run: AgentRun | ChatRun | None = None
     work: int | None = None
     question: int | None = None  # that a model decides
 
@@ -178,8 +182,9 @@ class Swarm:
         self._begun: set[int] = set()  # epics on the latest main, which the product manager can start now
         self._left: set[int] = set()  # tickets that can have branches
         self._said: dict[str, str] = {}  # the last line about each provider that can't be used
+        self._waited: dict[str, ProviderWait] = {}  # what was told in the chat about each of them
         self._questions: dict[str, LlmQuestion] = {}  # that wait for a model, by their keys
-        self._new: tuple[Message, ...] = ()  # that wait for the product manager
+        self._sessions: dict[str, SessionWait] = {}  # that could start, by their keys
         self._told: set[str] = set()  # what you were told since the start
         self._told_until = -1  # the last event that this was about
 
@@ -236,9 +241,16 @@ class Swarm:
 
     def _end_run_of_before(self, run: Run) -> None:
         """What it had finished is handed in. Only what a coder had begun is kept."""
+        if run.chat == "call":
+            self._write_the_end(Path(run.file), CRASHED)
+            self._core.chat.end_call(run.id, ended_without_work(run.id, None, CRASHED), None)
+            return
+        if run.chat == "session":
+            self._worktrees.drop_small(handed_in_by(run.id).removesuffix("-"))
+            self._write_the_end(Path(run.file), CRASHED)
+            self._core.chat.end_session(run.id, ended_without_work(run.id, None, CRASHED))
+            return
         if run.work is None or run.ticket is None:
-            if run.question is None:
-                self._worktrees.drop_small(SMALL)
             self._write_the_end(Path(run.file), CRASHED)
             self._core.hand_in(ended_without_work(run.id, run.ticket, CRASHED))
             return
@@ -249,7 +261,7 @@ class Swarm:
             ending = self._end_coder(place.epic, work, file)
         else:
             ending = self._end_other(place.epic, work, file)
-        self._worktrees.drop_small(run.ticket)
+        self._worktrees.drop_small(str(run.ticket))
         self._write_the_end(file, ending)
         self._core.hand_in(ended(run.id, work, ending))
 
@@ -358,14 +370,15 @@ class Swarm:
                 self._say(f"{there.level} {ticket}: it's over, but {why}. {error}")
 
     def _take_in_letters(self) -> None:
-        """What you wrote with `swarmcafe tell`. One that is there twice after a crash is known already."""
+        """What you wrote with a command. One that is there twice after a crash is known already."""
         if self._only_coders:
             return
-        for letter in inbox.read(self._home.inbox):
+        for letter in letters.read(self._home.chat):
+            given = letters.unpacked(letter)
             try:
-                self._core.hand_in(Tell(id=f"letter-{letter.id}", ticket=letter.ticket, text=letter.text))
-            except NotAllowed as error:
-                self._say(f"your message isn't taken, since {error}: {letter.text}")
+                self._core.chat.hand_in(given)
+            except NotAllowed as error:  # such as a channel that isn't in the settings since this start
+                self._say(_not_taken(given, error))
             self.reached("letter saved")
             letter.file.unlink()
 
@@ -462,11 +475,13 @@ class Swarm:
         plan = decide(self._snapshot())
         for start in plan.starts:
             kind = self._kinds.get(start.wait.key)
-            if kind == "messages":
+            if kind == "session":
                 assert start.employee is not None
-                self._start_messages(start.wait, start.employee)
+                self._start_session(start.wait, start.employee)
             elif kind == "decision":
                 self._start_decision(start.wait)
+            elif kind == "wake":
+                self._start_wake(start.wait)
             elif start.employee is None:
                 if kind is None:
                     self._start_merge(start.wait)
@@ -480,16 +495,21 @@ class Swarm:
         self._say_what_waits(plan.held_up)
 
     def _tell_you(self) -> None:
-        """Each thing once. A usage limit and the project's folder have lines of their own, which say more."""
+        """Each thing once, here and in the chat. A usage limit and the project's folder have their own lines here."""
         last = self._core.last_event()
         if self._only_coders or last == self._told_until:
             return
         self._told_until = last
         for one in self._core.told(self._home.option):
-            if one.key not in self._told and not one.key.startswith(("provider-", "folder-")):
+            if one.key in self._told or one.key.startswith("provider-"):  # which `_say_what_waits` tells
+                continue
+            if one.place is not None:
+                self._core.chat.tell(one)
+                self.reached("told")
+            if not one.key.startswith("folder-"):
                 self._say(f"for you: {one.text}")
-                if one.line is not None:
-                    self._core.sent(one.line)
+            if one.line is not None:
+                self._core.sent(one.line)
             self._told.add(one.key)
 
     def _snapshot(self) -> Snapshot:
@@ -528,9 +548,11 @@ class Swarm:
             worktree = CI if kind in IN_CI else None if kind in WITHOUT_WORKTREE else there.epic
             place = places[there.epic]
             where = (place, one.ticket, there.epic, worktree)
-            waits.append(Wait(key, group, role, *where, one.not_before, into_main=kind == "release"))
+            asked = kind == "question"
+            who: dict[str, Any] = {"person": self._core.chat.asked(one.ticket) if asked else None, "counts": not asked}
+            waits.append(Wait(key, group, role, *where, one.not_before, into_main=kind == "release", **who))
         if not self._only_coders:
-            waits += self._what_you_said() + self._to_decide(places)
+            waits += self._who_woke_up() + self._who_wakes_up() + self._to_decide(places)
         return Snapshot(
             now=self._clock(),
             waits=tuple(waits),
@@ -540,6 +562,7 @@ class Swarm:
                     active.wait.role,
                     None if active.run is None else active.run.employee.name,
                     active.wait.worktree,
+                    active.wait.counts,
                 )
                 for key, active in self._active.items()
             ),
@@ -551,16 +574,28 @@ class Swarm:
             can_decide=self._settings.transitions.provider not in unusable,
         )
 
-    def _what_you_said(self) -> list[Wait]:
-        """All of it at once. Whatever comes while somebody goes through it is for the next one."""
-        self._new = tuple(self._core.new_messages())
-        if not self._new:
+    def _who_wakes_up(self) -> list[Wait]:
+        """One call for all messages that wait for that."""
+        call = self._core.chat.call()
+        if call is None:
             return []
-        after = self._core.next_try(message=self._new[-1].id)
-        if after.given_up:
-            return []
-        self._kinds[MESSAGES] = "messages"
-        return [Wait(MESSAGES, GROUPS["messages"], PRODUCT_MANAGER, 0, 0, None, None, after.not_before)]
+        self._kinds[WAKE] = "wake"
+        return [Wait(WAKE, GROUPS["wake"], SWARM, 0, 0, None, None, call.not_before)]
+
+    def _who_woke_up(self) -> list[Wait]:
+        """Each employee with something new in the chat, but for threads where another session of it is."""
+        self._sessions = {}
+        waits: list[Wait] = []
+        for one in self._core.chat.sessions():
+            member = self._core.chat.team.named(one.employee)
+            assert member is not None  # only employees of the team wake up
+            # it can have several, and no two are about the same message
+            key = f"session-{one.employee}-{one.messages[0].id}"
+            self._sessions[key], self._kinds[key] = one, "session"
+            group = Group.ANSWER if one.by_you else GROUPS["session"]
+            who: dict[str, Any] = {"person": one.employee, "counts": False}
+            waits.append(Wait(key, group, member.role, 0, 0, None, None, one.not_before, **who))
+        return waits
 
     def _to_decide(self, places: Mapping[int, int]) -> list[Wait]:
         """For a model, which is no employee."""
@@ -664,106 +699,138 @@ class Swarm:
         self._say(f"{what}: {employee.name} starts, {file} has everything")
         thread.start()
 
-    def _start_messages(self, wait: Wait, name: str) -> None:
-        """The product manager goes through all that you said."""
+    def _start_session(self, wait: Wait, name: str) -> None:
+        """An employee goes through what is new for it in the chat."""
+        there = self._sessions[wait.key]
         employee = next(one for one in self._settings.employees if one.name == name)
         provider = self._providers[employee.model.provider]
         secret = self._home.sign_in(provider.name)
         assert secret is not None  # else nobody can use it
-        id = f"messages-{uuid.uuid4().hex[:8]}"
-        file = self._home.runs / f"{id}.ndjson"
-        started = RunStarted(
-            id=f"{id}-started",
-            messages=tuple(message.id for message in self._new),
-            employee=employee.name,
-            provider=provider.name,
-            model=employee.model.name,
-            effort=employee.model.effort,
-            file=str(file),
-        )
-        number = self._core.hand_in(started)
-        self.reached("messages taken")
-        given = (self._new, number, employee, provider, secret, file)
-        run = MessagesRun(self._shop, *given, lambda run: with_messages(run, self._shop))
+        id, file = self._new_request("session")
+        model = employee.model
+        facts = RunFacts(provider=provider.name, model=model.name, effort=model.effort, file=str(file))
+        number = self._core.chat.start_session(f"{id}-started", facts, name, [message.id for message in there.messages])
+        self.reached("session taken")
+        there_too = [active.run for active in self._active.values() if isinstance(active.run, AgentRun)]
+        works = tuple(run for run in there_too if run.employee.name == name)
+        given = (there.messages, number, employee, provider, secret, file, works)
+        run = ChatRun(self._shop, *given, lambda run: in_chat(run, self._shop))
         thread = self._thread(wait, run.name, run.run)
         self._active[wait.key] = _Active(wait, thread, threading.Event(), run)
-        self._say(
-            f"{run.name}: {employee.name} goes through {_count(len(self._new), 'message')}, {file} has everything"
-        )
+        self._say(f"{run.name}: reads {_count(len(there.messages), 'new message')}, {file} has everything")
         thread.start()
 
     def _start_decision(self, wait: Wait) -> None:
-        question, model = self._questions[wait.key], self._settings.transitions
+        question = self._questions[wait.key]
+        about: dict[str, Any] = {"ticket": question.ticket, "question": question.id}
+        name, file = self._new_request(wait.key)
+        number = self._core.hand_in(RunStarted(id=f"{name}-started", **about, **self._facts(file)))
+        self.reached("decision taken")
+        there = self._core.place(question.ticket)
+        assert there is not None
+
+        def read(said: str) -> tuple[LlmAnswer, str] | None:
+            answers = decisions.answers(said, question.transitions)
+            if answers is None:
+                return None
+            words = listed([f"{name}: {'yes' if answer else 'no'}" for name, answer in answers.items()])
+            return LlmAnswer(id=f"run-{number}-answer", answers=answers, **about), f"a model decided {words}"
+
+        def save(core: Core, given: LlmAnswer | None, ending: Ending, cost: float | None) -> None:
+            """The answer first: when it's saved and the end isn't, the next start ends the run."""
+            if given is not None:
+                core.hand_in(given)
+                self.reached("decision saved")
+            core.hand_in(ended_without_work(number, question.ticket, ending, cost))
+
+        what, request = f"{there.level} {question.ticket}", decisions.request(question, decisions.definitions())
+        self._ask_a_model(wait, what, request, name, file, STOPPED_DECIDING, read, save, question=question.id)
+
+    def _start_wake(self, wait: Wait) -> None:
+        """Asks who has to wake up for all that waits for that, unless nobody could."""
+        chat = self._core.chat
+        call = chat.call()
+        assert call is not None  # nothing has changed since it was found
+        asked = wake.gather(call.messages, chat.followers, chat.messages, chat.team)
+        if not any(one.candidates for one in asked):
+            chat.pass_over(f"nobody-{uuid.uuid4()}", [message.id for message in call.messages])
+            return
+        name, file = self._new_request(WAKE)
+        number = chat.start_call(f"{name}-started", RunFacts(**self._facts(file)))
+        self.reached("call taken")
+
+        def read(said: str) -> tuple[Mapping[int, Sequence[str]], str] | None:
+            chosen = wake.answers(said, asked)
+            if chosen is None:
+                return None
+            names = list(dict.fromkeys(name for one in chosen.values() for name in one))
+            who = f"{listed(names)} {'has' if len(names) == 1 else 'have'}" if names else "nobody has"
+            return chosen, f"{who} to wake up for {_count(len(chosen), 'new message')}"
+
+        def save(core: Core, chosen: Mapping[int, Sequence[str]] | None, ending: Ending, cost: float | None) -> None:
+            core.chat.end_call(number, ended_without_work(number, None, ending, cost), chosen)
+            self.reached("call saved")
+
+        self._ask_a_model(wait, "chat", wake.request(asked), name, file, SWARM_STOPPED, read, save)
+
+    def _new_request(self, key: str) -> tuple[str, Path]:
+        """The name of a run without a ticket, and its file."""
+        name = f"{key}-{uuid.uuid4().hex[:8]}"
+        return name, self._home.runs / f"{name}.ndjson"
+
+    def _facts(self, file: Path) -> dict[str, Any]:
+        """What is saved about a short request to a model."""
+        model = self._settings.transitions
+        return {"provider": model.provider, "model": model.name, "effort": model.effort, "file": str(file)}
+
+    def _ask_a_model[T](
+        self,
+        wait: Wait,
+        what: str,
+        request: str,
+        name: str,
+        file: Path,
+        stopped: Ending,
+        read: Callable[[str], tuple[T, str] | None],
+        save: Callable[[Core, T | None, Ending, float | None], None],
+        *,
+        question: int | None = None,
+    ) -> None:
+        """In a thread of its own. Whatever happens, `save` ends the run.
+
+        `read`: what an answer means, and that in words. None: it isn't what was asked for.
+        """
+        model, stop = self._settings.transitions, threading.Event()
         provider = self._providers[model.provider]
         secret = self._home.sign_in(provider.name)
         assert secret is not None  # else nobody can use it
-        name = f"{wait.key}-{uuid.uuid4().hex[:8]}"
-        file = self._home.runs / f"{name}.ndjson"
-        started = RunStarted(
-            id=f"{name}-started",
-            ticket=question.ticket,
-            question=question.id,
-            provider=provider.name,
-            model=model.name,
-            effort=model.effort,
-            file=str(file),
-        )
-        number = self._core.hand_in(started)
-        self.reached("decision taken")
-        stop = threading.Event()
-        there = self._core.place(question.ticket)
-        assert there is not None
-        what = f"{there.level} {question.ticket}"
 
-        def ask() -> str | Trouble:
-            how = (self._home, self._settings.tools, self._containers, file, self._clock, stop)
-            return ask_model(decisions.request(question, decisions.definitions()), name, model, provider, secret, *how)
+        def ask() -> None:
+            given: T | None = None
+            ending = Ending("failed", "swarm.cafe has a bug")
+            try:
+                how = (self._home, self._settings.tools, self._containers, file, self._clock, stop)
+                said = ask_model(request, name, model, provider, secret, *how)
+                if isinstance(said, Trouble):
+                    ending = stopped if stop.is_set() else because_of(said)
+                elif (found := read(said)) is None:
+                    ending = Ending("failed", f"its answer isn't what was asked for: {_short(said)}")
+                else:
+                    given, words = found
+                    ending = Ending("handed_in", words)
+            except (ContainersFailed, OSError) as error:
+                ending = Ending("failed", str(error))
+            except Exception as error:
+                ending = Ending("failed", f"swarm.cafe has a bug: {type(error).__name__}: {error}")
+                raise
+            finally:
+                cost = record.cost(file) if file.exists() else None
+                self._desk.ask(lambda core: save(core, given, ending, cost))
+                self._say(f"{what}: {ending.why}")
 
-        thread = self._thread(wait, what, lambda: self._decide(question, number, what, file, ask, stop))
-        self._active[wait.key] = _Active(wait, thread, stop, question=question.id)
+        thread = self._thread(wait, what, ask)
+        self._active[wait.key] = _Active(wait, thread, stop, question=question)
         thread.start()
-
-    def _decide(
-        self,
-        question: LlmQuestion,
-        run: int,
-        what: str,
-        file: Path,
-        ask: Callable[[], str | Trouble],
-        stop: threading.Event,
-    ) -> None:
-        """Asks a model, and hands in what it says. Whatever happens, the run ends."""
-        given: LlmAnswer | None = None
-        ending = Ending("failed", "swarm.cafe has a bug")
-        try:
-            said = ask()
-            if isinstance(said, Trouble):
-                ending = STOPPED_DECIDING if stop.is_set() else because_of(said)
-            elif (answers := decisions.answers(said, question.transitions)) is None:
-                ending = Ending("failed", f"its answer isn't what was asked for: {_short(said)}")
-            else:
-                about: dict[str, Any] = {"ticket": question.ticket, "question": question.id}
-                given = LlmAnswer(id=f"run-{run}-answer", answers=answers, **about)
-                words = listed([f"{name}: {'yes' if answer else 'no'}" for name, answer in answers.items()])
-                ending = Ending("handed_in", f"a model decided {words}")
-        except (ContainersFailed, OSError) as error:
-            ending = Ending("failed", str(error))
-        except Exception as error:
-            ending = Ending("failed", f"swarm.cafe has a bug: {type(error).__name__}: {error}")
-            raise
-        finally:
-            self._desk.ask(lambda core: self._decided(core, question, run, given, ending, file))
-            self._say(f"{what}: {ending.why}")
-
-    def _decided(
-        self, core: Core, question: LlmQuestion, run: int, given: LlmAnswer | None, ending: Ending, file: Path
-    ) -> None:
-        """The answer first: when it's saved and the end isn't, the next start ends the run."""
-        if given is not None:
-            core.hand_in(given)
-            self.reached("decision saved")
-        cost = record.cost(file) if file.exists() else None
-        core.hand_in(ended_without_work(run, question.ticket, ending, cost))
 
     def _thread(self, wait: Wait, what: str, work: Callable[[], None]) -> threading.Thread:
         def all_of_it() -> None:
@@ -787,27 +854,45 @@ class Swarm:
         return there
 
     def _say_what_waits(self, held_up: tuple[Wait, ...]) -> None:
-        """Once, until it changes."""
+        """Once, until it changes. In the chat only once until it's over, since how much waits changes all the time."""
         waits = self._waits() if held_up else {}
         said: dict[str, str] = {}
         for provider in sorted(waits):
-            roles = {one.role for one in self._settings.employees if one.model.provider == provider}
+            theirs = [one for one in self._settings.employees if one.model.provider == provider]
+            roles, names = {one.role for one in theirs}, {one.name for one in theirs}
             decides = provider == self._settings.transitions.provider
             many = self._how_many(
-                [wait for wait in held_up if wait.role in roles or decides and self._kinds[wait.key] == "decision"]
+                [
+                    wait
+                    for wait in held_up
+                    if (wait.role in roles if wait.person is None else wait.person in names)
+                    or decides
+                    and self._kinds[wait.key] in ("decision", "wake")
+                ]
             )
             if many is None:
                 continue
             until = waits[provider].until
             if until is None:
-                how = f"run `swarmcafe auth {provider}{self._home.option}`, and then start the swarm again"
+                how = f"run `swarmcafe login {provider}{self._home.option}`, and then start the swarm again"
                 said[provider] = f"{provider}: there is no sign-in that works, {many}. To go on, {how}"
+                self._tell_what_waits(provider, waits[provider], f"{said[provider]}.")
             else:
                 said[provider] = f"{provider}: the usage limit is reached, {many} until {self._time(until)}"
+                how = "Then it goes on by itself. Employees whose model is from another provider don't have to wait"
+                self._tell_what_waits(provider, waits[provider], f"{said[provider]}. {how}.")
         for provider, line in said.items():
             if self._said.get(provider) != line:
                 self._say(line)
         self._said = said
+        self._waited = {provider: wait for provider, wait in self._waited.items() if provider in said}
+
+    def _tell_what_waits(self, provider: str, wait: ProviderWait, text: str) -> None:
+        if self._only_coders or self._waited.get(provider) == wait:
+            return
+        key = f"provider-{self._core.trouble(provider, wait)}"
+        self._core.chat.tell(Told(key, text, place=Place(GENERAL), author=ENGINEERING_MANAGER))
+        self._waited[provider] = wait
 
     def _how_many(self, held_up: list[Wait]) -> str | None:
         """What waits, such as `1 task and 2 reviews wait`."""
@@ -901,6 +986,16 @@ class Swarm:
         given = FailedTry(id=_merge_id(task), ticket=task.id, role=SWARM, text=why)
         self._desk.ask(lambda core: core.hand_in(given))
         self._say(f"task {task.id}: the merge failed, {why}")
+
+
+def _not_taken(given: Post | React | Seen, why: NotAllowed) -> str:
+    match given:
+        case Post():
+            return f"your message isn't taken, since {why}: {given.text}"
+        case React():
+            return f"your reaction {given.emoji} isn't taken, since {why}"
+        case Seen():
+            return f"what you have read isn't saved, since {why}"
 
 
 def _count(number: int, what: str) -> str:

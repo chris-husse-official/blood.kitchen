@@ -117,7 +117,7 @@ def run(
         with _store(home) as store:
             try:
                 place = (home.repo, home.worktrees, str(repository), settings.main_branch, settings.branch_prefix)
-                core = Core(store, clock)
+                core = Core(store, clock, team=settings.team)
                 worktrees = Worktrees(*place)
                 swarm = Swarm(core, settings, home, worktrees, docker, providers, clock, say, only_coders=True)
                 swarm.recover()
@@ -223,7 +223,7 @@ def _sign_in(home: Home, provider: Provider, variables: Mapping[str, str]) -> No
 
 
 def _how_to_sign_in(provider: Provider) -> str:
-    return f"Set {provider.secret_variable}, or run `swarmcafe auth {provider.name}`, and try again"
+    return f"Set {provider.secret_variable}, or run `swarmcafe login {provider.name}`, and try again"
 
 
 @contextmanager

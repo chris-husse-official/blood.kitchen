@@ -47,10 +47,10 @@ def request(question: LlmQuestion, definitions: Mapping[str, Definition]) -> str
     parts.append("## What was said\n\nThe last thing counts most, since it can take back what came before.")
     given = question.given
     if given["question"]:
-        parts.append(f"The question was:\n\n{_block(given['question'])}")
-    parts += [f"The owner said about the ticket:\n\n{_block(text)}" for text in given["said"]]
-    parts += [f"The {_who(one['from'])} replied:\n\n{_block(one['text'])}" for one in given["replies"]]
-    parts += [f"On the merge request:\n\n{_block(text)}" for text in given["merge_request"]]
+        parts.append(f"The question was:\n\n{block(given['question'])}")
+    parts += [f"The owner said about the ticket:\n\n{block(text)}" for text in given["said"]]
+    parts += [f"The {_who(one['from'])} replied:\n\n{block(one['text'])}" for one in given["replies"]]
+    parts += [f"On the merge request:\n\n{block(text)}" for text in given["merge_request"]]
     if given["findings"]:
         found = "\n".join(f"- {' '.join(text.split())}" for text in given["findings"])
         parts.append(f"These findings are still open:\n\n{found}")
@@ -66,24 +66,27 @@ def _who(role: str) -> str:
     return NAMES.get(role, role.replace("_", " "))
 
 
-def _block(text: str) -> str:
+def block(text: str) -> str:
     """Indented, since the text can look like a part of the request."""
     return "\n".join(f"    {line}" for line in text.splitlines())
 
 
 def answers(text: str, transitions: tuple[str, ...]) -> dict[str, bool] | None:
     """Yes or no for each of them. None: it's anything else than what was asked for, so nobody guesses what it means."""
+    there = object_in(text)
+    if there is None or set(there) != set(transitions) or not all(isinstance(value, bool) for value in there.values()):
+        return None
+    return cast(dict[str, bool], there)
+
+
+def object_in(text: str) -> dict[str, object] | None:
+    """The JSON object that an answer is, alone or in one block. None: it's anything else, or has a name twice."""
     fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", text.strip(), re.DOTALL)
     try:
         found: object = json.loads(fenced[1] if fenced else text, object_pairs_hook=_once)
     except ValueError, RecursionError:
         return None
-    if not isinstance(found, dict):
-        return None
-    there = cast(dict[str, object], found)
-    if set(there) != set(transitions) or not all(isinstance(value, bool) for value in there.values()):
-        return None
-    return cast(dict[str, bool], there)
+    return cast(dict[str, object], found) if isinstance(found, dict) else None
 
 
 def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

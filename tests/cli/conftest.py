@@ -26,3 +26,12 @@ def swarmcafe(tmp_path: Path) -> Generator[Commands]:
         for machine in there.machines.values():
             machine.wrong = []
             machine.clean()
+
+
+@pytest.fixture
+def ready(swarmcafe: Commands, project: Project) -> Commands:
+    """Everything that `serve` needs."""
+    project.save({"verify.sh": "true"}, "a whole suite")
+    swarmcafe.configure(project.path)
+    swarmcafe.home().save_sign_in("scripted", "right")
+    return swarmcafe

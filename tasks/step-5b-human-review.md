@@ -15,7 +15,7 @@
 - **The new role**, with its instructions and commands. It looks at what an epic changes and decides whether you have to
   see it, what exactly, and why.
 - **Waiting for you:** the epic doesn't go on until you're done. Other epics aren't held up.
-- **The link:** a message in the epic's thread, such as "4 screens changed, 1 of them unexpected", and an item in Activity
+- **The link:** a comment on the epic, such as "4 screens changed, 1 of them unexpected", and an item in Activity
   that is marked until you've answered.
 - **Reviews on the website:** a list of all open and finished ones, with their rounds. The page for one review exists and
   stays as it is. It gets and saves everything through its `ReviewSource` (`web/src/review/api.ts`), so only what is behind that

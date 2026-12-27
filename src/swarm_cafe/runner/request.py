@@ -1,16 +1,23 @@
 """What an agent is told, and how a ticket looks to it."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from pathlib import Path
 
-from swarm_cafe.core.messages import Message
+from swarm_cafe.chat import reading
+from swarm_cafe.chat.reading import Place
+from swarm_cafe.chat.search import Found as FoundInChat
+from swarm_cafe.chat.search import FoundTicket
+from swarm_cafe.chat.team import HUMAN, INSTRUCTIONS, Team
 from swarm_cafe.core.shown import Conflict, Found, Reviewed, Shown
 from swarm_cafe.repo.epics import Misfits
-from swarm_cafe.runner.commands import NAMES, named
+from swarm_cafe.runner.commands import NAMES, called, listed, named
 from swarm_cafe.settings import Employee
-from swarm_cafe.workflow.types import CODER, OWNER, SWARM, Level
+from swarm_cafe.workflow.types import CODER, SWARM, Level
 
 TEXTS = Path(__file__).with_name("texts")
+FIRST, LAST = 5, 20  # so many messages of a long thread are given, from its beginning and from its end
 
 
 def coder(
@@ -143,69 +150,181 @@ def question(employee: Employee, there: Shown) -> str:
     return _asked(employee, what, there)
 
 
-def messages(
+# ---- the chat -------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class News:
+    """A thread, or a ticket with comments, that has something new for an employee."""
+
+    place: Place
+    title: str | None  # of the ticket
+    messages: Sequence[reading.Message]  # all of them
+    new: AbstractSet[int]
+    must: AbstractSet[int]  # those that it has to answer
+    outcomes: Mapping[int, str]  # what new ones of the owner have settled, in words
+    epics: Sequence[int]  # that come from there
+
+
+@dataclass(frozen=True)
+class Working:
+    """What an employee is doing in another session while it answers in the chat."""
+
+    ticket: Shown
+    end: str  # of what it said and did until now
+    copied: bool  # whether the files are those that it has there
+
+
+def chat(
     employee: Employee,
-    new: Sequence[Message],
-    before: Sequence[Message],
+    team: Team,
+    news: Sequence[News],
     about: Sequence[Shown],
-    epics: Sequence[Shown],
     begun: Sequence[str],
+    epics: Sequence[Shown] | None = None,
+    work: Working | None = None,
 ) -> str:
-    """`before`: what was said until now. `about`: the tickets of the new ones. `begun`: what was done for them already
-    in a run that broke off."""
+    """`about`: the tickets that the new messages are on or refer to. `begun`: what was done for them already in
+    sessions that broke off. `epics`: all that are open, for who puts them in order. `work`: what it does meanwhile."""
     what = (
-        "Go through these new messages of the owner, the first one first, and do what each of them asks for. A wish "
-        "becomes an epic with its stories. Answer with `swarm say` what needs an answer, and stop when nothing is left "
-        "to do or to say. The files here are only for reading."
+        "Go through the messages and comments that are new for you, and do about them what you think is right. Where "
+        "it says that you have to answer, do that in the same thread or on the same ticket. Stop when nothing is "
+        "left to do or to say."
     )
-    said = "\n\n".join(_new_message(one) for one in new)
-    parts = [*_who(employee), f"## Your request\n\n{what}", f"## The new messages\n\n{said}"]
+    threads = "\n\n".join(_news(one, employee.name, team) for one in news)
+    parts = [*_who(employee, chatting=True), f"## Your request\n\n{what}", f"## What is new\n\n{threads}"]
     if begun:
         done = "\n".join(f"- It {' '.join(one.split())}" for one in begun)
         parts.append(
-            "## What is done already\n\nAnother run began with these messages, and broke off. What it did before that "
-            f"counts, so don't do it again:\n\n{done}"
+            "## What is done already\n\nAnother session of yours began with these messages, and broke off. What it did "
+            f"before that counts, so don't do it again:\n\n{done}"
         )
-    if before:
-        lines = "\n\n".join(f"{_sender(one)}:\n\n{_block(one.text)}" for one in before)
-        parts.append(f"## What was said before\n\n{lines}")
-    parts.append("## The epics that aren't finished, in their order\n\n" + (_listed(epics) or "There are none."))
-    return _together([*parts, *(f"{ticket(there)}" for there in about)])
+    if work is not None:
+        parts.append(_working(work))
+    others = "\n".join(
+        f"- `@{one.tag}`: {called(one.name, one.role)}" for one in team.members if one.name != employee.name
+    )
+    own = [name for name, names in team.channels.items() if employee.name in names and name != INSTRUCTIONS]
+    channels = ", ".join(f"#{name}" for name in own)
+    parts.append(f"## The team\n\n- `@{HUMAN}`: the owner\n{others}\n\nYou start threads in: {channels}")
+    if epics is not None:
+        lines = "\n".join(f"- {one.id}: {one.title} ({one.state.replace('_', ' ')})" for one in epics)
+        parts.append("## The epics that aren't finished, in their order\n\n" + (lines or "There are none."))
+    return _together([*parts, *map(ticket, about)])
 
 
-def _listed(tickets: Sequence[Shown]) -> str:
-    return "\n".join(f"- {one.id}: {one.title} ({one.state.replace('_', ' ')})" for one in tickets)
-
-
-def _new_message(message: Message) -> str:
-    parts = [f"{_sender(message)}:", _block(message.text)]
-    if message.used_as is not None:
-        waited = {
-            "agreement": "an agreement to",
-            "approval": "an approval of",
-            "answer": "an answer to the question of",
-        }
-        parts.append(
-            f"This counts as {waited[message.used_as]} ticket {message.used_for} already, and it's being decided "
-            "whether it settles that. So leave that alone, and look at what else it says."
+def _working(there: Working) -> str:
+    me = there.ticket
+    said = (
+        f"## You're working at the same time\n\nIn another session you're working on {me.level} {me.id}, {me.title}. "
+        "It goes on while you answer here, so don't do its work here, and hand nothing in for it."
+    )
+    if there.copied:
+        said += (
+            " The files here are a copy of the files there as they are now, also with what isn't committed yet. What "
+            "you change here doesn't get there."
         )
+    return f"{said} This is the end of what you've said and done there:\n\n{_block(there.end)}" if there.end else said
+
+
+def meanwhile(ticket: Shown, said: Sequence[reading.Message], me: str, team: Team) -> str:
+    """For whoever is working on the ticket, with the reply to a command."""
+    return (
+        f"This was written on {ticket.level} {ticket.id} while you're working on it. Take it into account. If it "
+        f"needs an answer, that's for another session.\n\n{messages(said, {}, me, team)}"
+    )
+
+
+def with_instructions(request: str, wanted: Sequence[str]) -> str:
+    """What the owner wrote in `#instructions` comes last. It applies to everybody, whatever they do."""
+    if not wanted:
+        return request
+    said = "\n\n".join(_block(one) for one in wanted)
+    return f"{request.rstrip()}\n\n## What the owner wants from everybody\n\n{said}\n"
+
+
+def _news(there: News, me: str, team: Team) -> str:
+    """Of a long thread the beginning and the end, and what has to be answered wherever it is."""
+    count, parts, left = len(there.messages), [f"### {_heading(there.place, there.title)}"], 0
+    if there.epics:
+        what = "Epic" if len(there.epics) == 1 else "Epics"
+        comes = "comes" if len(there.epics) == 1 else "come"
+        parts.append(f"{what} {listed([str(epic) for epic in there.epics])} {comes} from here.")
+    for number, one in enumerate(there.messages):
+        if number < FIRST or number >= count - LAST or one.id in there.must:
+            if left:
+                parts.append(_left_out(left, there.place))
+            left = 0
+            parts.append(message(one, me, team, new=one.id in there.new, must=one.id in there.must))
+            if one.id in there.outcomes:
+                parts.append(there.outcomes[one.id])
+        else:
+            left += 1
+    return "\n\n".join(parts)  # the last ones are never left out
+
+
+def _left_out(count: int, place: Place) -> str:
+    which = place.thread if place.ticket is None else f'"#{place.ticket}"'
+    return f"({count} more {'message' if count == 1 else 'messages'}, `swarm thread {which}` shows all)"
+
+
+def thread(
+    place: Place, title: str | None, said: Sequence[reading.Message], outcomes: Mapping[int, str], me: str, team: Team
+) -> str:
+    """All of it, for `swarm thread`."""
+    if not said:
+        return f"Nobody has written {place} yet."
+    return f"{_heading(place, title)}\n\n{messages(said, outcomes, me, team)}"
+
+
+def messages(said: Sequence[reading.Message], outcomes: Mapping[int, str], me: str, team: Team) -> str:
+    """`outcomes`: what they settled, by their numbers."""
+    parts: list[str] = []
+    for one in said:
+        parts += [message(one, me, team), *([outcomes[one.id]] if one.id in outcomes else [])]
     return "\n\n".join(parts)
 
 
-def _sender(message: Message) -> str:
-    about = "" if message.ticket is None else f", about ticket {message.ticket}"
-    return f"{'The owner' if message.sender == OWNER else 'You'}{about}"
-
-
-def conversation(said: Sequence[Message]) -> str:
-    """As you read it."""
-    who = [
-        (f"{one.at.astimezone():%Y-%m-%d %H:%M}", "You" if one.sender == OWNER else NAMES[one.sender]) for one in said
-    ]
-    about = ["" if one.ticket is None else f", about {one.ticket}" for one in said]
-    return "\n".join(
-        f"{at} {name}{ticket}:\n{_block(one.text)}" for (at, name), ticket, one in zip(who, about, said, strict=True)
+def _heading(place: Place, title: str | None) -> str:
+    return (
+        f"Thread {place.thread} in #{place.channel}" if place.ticket is None else f"On ticket {place.ticket}: {title}"
     )
+
+
+def found(there: Sequence[FoundInChat], me: str, team: Team) -> str:
+    """For `swarm search`."""
+    said: list[str] = []
+    for one in there:
+        if isinstance(one, FoundTicket):
+            said.append(f"{one.level.capitalize()} {one.id}: {one.title}\n\n{_block(one.text)}")
+        else:
+            where = str(one.place)
+            said.append(f"{where[0].upper()}{where[1:]}: {message(one, me, team)}")
+    return "\n\n".join(said) or "Nothing has all these words."
+
+
+def message(one: reading.Message, me: str, team: Team, *, new: bool = False, must: bool = False) -> str:
+    """With its number, as `me` reads it."""
+
+    def who(name: str) -> str:
+        if name in (HUMAN, me):
+            return "the owner" if name == HUMAN else "you"
+        member = team.named(name)
+        return called(name, None if member is None else member.role)
+
+    about = ["new"] if new else []
+    if must:
+        about.append("you have to answer it")
+    if one.replaces is not None:
+        about.append(f"replaces {one.replaces}")
+    if one.replaced_by is not None:
+        about.append(f"replaced by {one.replaced_by}")
+    about += [f"{emoji} from {who(name)}" for name, emoji in one.reactions]
+    more = f" ({'; '.join(about)})" if about else ""
+    return f"Message {one.id} from {who(one.author)}{more}:\n\n{_block(one.text)}"
+
+
+# ---- the parts of all of them ---------------------------------------------------------------------------------------
 
 
 def _asked(employee: Employee, what: str, there: Shown, *more: str) -> str:
@@ -214,12 +333,15 @@ def _asked(employee: Employee, what: str, there: Shown, *more: str) -> str:
     return _together([*parts, *_around(there)])
 
 
-def _who(employee: Employee, *, building: bool = True) -> list[str]:
-    """Name and personality come first, then what the role is about."""
+def _who(employee: Employee, *, building: bool = True, chatting: bool = False) -> list[str]:
+    """Name and personality come first, then what the role is about, and how to talk to the others."""
     parts = [f"You are {employee.name}, {named(employee.role)} in a team that builds software.", employee.personality]
     text = TEXTS / f"{employee.role}.md"
     if text.exists() and (building or employee.role != CODER):  # a coder who is only asked something needs none of it
         parts.append(text.read_text())
+    if chatting:
+        parts.append((TEXTS / "chat.md").read_text())
+    parts.append((TEXTS / "talk.md").read_text())
     return [part for part in parts if part]
 
 

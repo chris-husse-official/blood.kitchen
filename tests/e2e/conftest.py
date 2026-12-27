@@ -5,8 +5,11 @@ only one that costs anything, and what it gets to see is the same each time.
 """
 
 import os
+import secrets
+import threading
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -16,34 +19,60 @@ import yaml
 from swarm_cafe.core.inputs import StoryText
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL
+from swarm_cafe.runner.ask_model import ask_model
+from swarm_cafe.runner.docker import Docker
+from swarm_cafe.settings import Tools
 from swarm_cafe.workflow.types import OWNER
 from tests.docker.conftest import own_namespace
 from tests.repo.conftest import Project
 from tests.support import shop
+from tests.support.machines_sign_in import FILE, VARIABLE, NoSignIn, only_in_memory, token
 from tests.support.swarms import SECRET, TEAM, SwarmUnderTest
 
-VARIABLE = "CLAUDE_CODE_OAUTH_TOKEN"
 MODEL = "sonnet medium"
 ROLES = {**TEAM, "Ada": "coder"}
+NO_PROJECT = Tools("debian:trixie-slim", (), {})
+type Asks = Callable[[str], str]
 
 
-class Hidden(dict[str, str]):
-    """Pytest shows the arguments of a failed test."""
-
-    def __repr__(self) -> str:
-        return "a sign-in"
+@pytest.fixture
+def sign_in(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """As a variable, and read anew for each test. It's in no file but the one it comes from."""
+    lasts = request.node.get_closest_marker("lasts")
+    minutes = timedelta(minutes=lasts.args[0] if lasts else 20)
+    try:
+        found = token(os.environ, FILE, datetime.now(UTC), minutes)
+    except NoSignIn as none:
+        pytest.fail(str(none), pytrace=False)
+    only_in_memory(monkeypatch, "claude")
+    return {VARIABLE: found}
 
 
 @pytest.fixture(scope="session")
-def sign_in() -> Hidden:
-    yours = Home(Path.home() / ".swarmcafe", "e2e")
-    found = os.environ.get(VARIABLE) or yours.sign_in("claude")
-    if not found:
-        pytest.fail(
-            f"There is no sign-in for Claude: {VARIABLE} isn't set, and {yours.folder} has none. Set the variable, or "
-            "run `swarmcafe auth claude --namespace e2e`"
-        )
-    return Hidden({VARIABLE: found})
+def without_project(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple[Home, Docker]]:
+    """Where `asks` asks."""
+    with own_namespace() as (containers, name):
+        home = Home(tmp_path_factory.mktemp("asked"), name)
+        home.create()
+        containers.build(NO_PROJECT)
+        yield home, containers
+
+
+@pytest.fixture
+def asks(without_project: tuple[Home, Docker], sign_in: dict[str, str]) -> Asks:
+    """Gives back what a model answers to one short request, on Sonnet with low effort."""
+    home, containers = without_project
+    provider = REAL["claude"]
+
+    def ask(request: str) -> str:
+        number = f"asked-{secrets.token_hex(4)}"
+        who = (provider.cheapest, provider, sign_in[VARIABLE])
+        where = (home, NO_PROJECT, containers, home.root / f"{number}.ndjson")
+        said = ask_model(request, number, *who, *where, lambda: datetime.now(UTC), threading.Event())
+        assert isinstance(said, str), said
+        return said
+
+    return ask
 
 
 class RealTeam(SwarmUnderTest):
@@ -58,7 +87,7 @@ class RealTeam(SwarmUnderTest):
         super().until(happened, seconds)
 
     def until_handed_in(self, role: str, ticket: int | None = None) -> None:
-        """What the first run of this role for the ticket was for. Without a ticket, it's the one with your messages."""
+        """What the first run of this role for the ticket was for. Without a ticket, it's one in the chat."""
         query = "SELECT how, file FROM run WHERE role = ? AND ticket IS ? ORDER BY id LIMIT 1"
         self.until(lambda: any(how for how, _ in self.all(query, role, ticket)))
         [(how, file)] = self.all(query, role, ticket)
@@ -87,7 +116,7 @@ class Opens(Protocol):
 
 
 @pytest.fixture
-def opens(tmp_path: Path, sign_in: Hidden) -> Opens:
+def opens(tmp_path: Path, sign_in: dict[str, str]) -> Opens:
     """A swarm on the shop, in which these roles are real."""
 
     @contextmanager
@@ -112,6 +141,7 @@ def opens(tmp_path: Path, sign_in: Hidden) -> Opens:
                     )
                     for name, role in ROLES.items()
                 ],
+                "channels": {"product": ["Pam"], "dev": ["Dev", "Ada", "Quinn", "Cy"]},
                 "gates": {"check": {"command": "sh check.sh"}, "verify": {"command": "sh verify.sh"}},
                 "tools": {"caches": {"SCRIPTED": "scripted"}},
             }

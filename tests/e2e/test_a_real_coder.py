@@ -17,7 +17,7 @@ from swarm_cafe.runner.docker import Docker
 from swarm_cafe.runner.network import name_servers
 from swarm_cafe.settings import Settings
 from swarm_cafe.store.db import Store
-from tests.e2e.conftest import MODEL, Hidden
+from tests.e2e.conftest import MODEL
 from tests.repo.conftest import Project
 from tests.support import rust
 
@@ -30,7 +30,7 @@ Give `Cart` in `src/lib.rs` the method `above(&self, price: u32) -> usize`. It s
 
 
 @pytest.mark.e2e
-def test_a_real_coder_builds_a_task(tmp_path: Path, sign_in: Hidden):
+def test_a_real_coder_builds_a_task(tmp_path: Path, sign_in: dict[str, str]):
     project = Project(tmp_path / f"cart-{secrets.token_hex(4)}")  # the namespace is named after it
     project.git("rm", "--quiet", "-r", ".")
     project.save(rust.files(), "a cart")
