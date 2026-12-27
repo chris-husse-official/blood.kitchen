@@ -4,6 +4,8 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from checks.shapes import TODAY, Shape, TaskShape
+from swarm_cafe.chat.chat import Place, Post, React
+from swarm_cafe.chat.team import HUMAN, Team
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.handin import WORKERS
 from swarm_cafe.workflow.types import (
@@ -11,6 +13,7 @@ from swarm_cafe.workflow.types import (
     CODER,
     DEV_LEAD,
     PRODUCT_MANAGER,
+    QA_LEAD,
     SWARM,
     Level,
     State,
@@ -26,6 +29,7 @@ from tests.support.team import (
     Act,
     Do,
     EpicScript,
+    Given,
     Here,
     Moment,
     Script,
@@ -480,3 +484,55 @@ SEVERAL: dict[str, Script] = {
         first_ends=State.CANCELLED,
     ),
 }
+
+
+# ---- the recorded databases -----------------------------------------------------------------------------------------
+
+
+def writes(author: str, text: str, *, channel: str | None = None, on: str | None = None, answers: bool = False) -> Do:
+    """A message in a channel or on a ticket. `answers`: in the thread of the message before it."""
+
+    def gives(here: Here) -> list[Given]:
+        thread = here.messages[-1] if answers else None
+        place = Place(channel, thread) if on is None else Place(ticket=here.names[on])
+        return [Post("", author, place, text)]
+
+    return Do(gives, ALWAYS)
+
+
+def reacts(author: str, emoji: str) -> Do:
+    """To the last message."""
+    return Do(lambda here: [React("", author, here.messages[-1], emoji)], ALWAYS)
+
+
+def _ada_asks(here: Here) -> i.Input:
+    """With her name, so that it's a message on the ticket too."""
+    return i.Ask(id="", ticket=here.me.id, role=CODER, asked=DEV_LEAD, text="Which table?", employee="Ada")
+
+
+# This never changes: databases of old versions were recorded in the middle of it, and tests go on with it from there
+# (recorded.py). What newer versions should show as well needs a script of its own.
+RECORDED = Script(
+    (EpicScript(Shape(2, (TaskShape(1), TaskShape(1, (1,)), TaskShape(2, (1,), True)), 6, 8)),),
+    at(
+        "epic",
+        S.BACKLOG,
+        writes(HUMAN, "The cart forgets what's in it — can we fix that? 🛒", channel="product"),
+        writes(
+            "product manager", "Yes, I've written an epic. @dev-lead, is a day enough?", channel="product", answers=True
+        ),
+        reacts(HUMAN, "👍"),
+    )
+    | at(
+        "task 1", S.IN_PROGRESS, writes("Ada", "@dev-lead It isn't in the plan, but there's an old index.", on="task 1")
+    )
+    | at("task 1", S.CODE_REVIEW, finds())
+    | at("task 2", S.IN_PROGRESS, _one(_ada_asks, ALWAYS))
+    | at("task 2", S.BLOCKED, reacts("dev lead", "👀"))
+    | at("epic", S.PRODUCT_REVIEW, finds("story 1"))
+    | at("epic", S.CI, writes(HUMAN, "How long does that take?", on="epic")),
+    team=Team.of(
+        {"product manager": PRODUCT_MANAGER, "dev lead": DEV_LEAD, "Ada": CODER, "QA lead": QA_LEAD},
+        {"product": ["product manager"], "dev": ["dev lead", "Ada", "QA lead"]},
+    ),
+)

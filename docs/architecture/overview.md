@@ -70,7 +70,7 @@ answer what a ticket waits for. Then both are saved together. See [Chat](chat.md
 | the website | React, and React Flow for the workflow |
 | drawing and comparing the website's pictures | Storybook, Playwright, and Chromium from Nix |
 | checking the workflow | TLA+ and TLC, only in `check --full` and `verify` |
-| proving migrations | CQL, only when one is written |
+| proving migrations | CQL, which uses the prover E, only where proofs run |
 
 ## 7. The other documents
 

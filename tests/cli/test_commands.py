@@ -220,8 +220,9 @@ def no_text(there: Commands) -> None:
 
 
 def other_tables(there: Commands) -> None:
+    """From before step 4."""
     with Store.open(there.home().database) as store, store.transaction() as con:
-        con.execute("PRAGMA user_version = 7")
+        con.execute("PRAGMA user_version = 12345678")
 
 
 def nothing(there: Commands) -> None:

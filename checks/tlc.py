@@ -1,15 +1,14 @@
 """Runs TLC, the model checker for TLA+, in a fixed version."""
 
-import hashlib
-import os
 import re
 import shutil
 import subprocess
 import tempfile
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from checks.download import DownloadFailed, fetch
 
 ROOT = Path(__file__).resolve().parent.parent
 URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
@@ -100,28 +99,11 @@ def run(
 
 def verified_jar() -> Path:
     """TLC's jar, downloaded when it isn't there yet. Its checksum is verified every time."""
-    if JAR.exists():
-        _verify(JAR)
-        return JAR
-    JAR.parent.mkdir(parents=True, exist_ok=True)
-    handle, name = tempfile.mkstemp(prefix=f"{JAR.name}.", dir=JAR.parent)
-    new = Path(name)
     try:
-        with os.fdopen(handle, "wb") as file, urllib.request.urlopen(URL, timeout=30) as response:
-            shutil.copyfileobj(response, file)
-        _verify(new)
-        new.replace(JAR)
-    except OSError as error:
-        raise TlcError(f"TLC couldn't be downloaded from {URL}: {error}") from error
-    finally:
-        new.unlink(missing_ok=True)
+        fetch(URL, JAR, SHA256)
+    except DownloadFailed as error:
+        raise TlcError(str(error)) from error
     return JAR
-
-
-def _verify(jar: Path) -> None:
-    found = hashlib.sha256(jar.read_bytes()).hexdigest()
-    if found != SHA256:
-        raise TlcError(f"{jar} has the checksum {found}, not {SHA256}. Nothing was started.")
 
 
 def _start(command: list[str], folder: Path, on_line: Callable[[str], None]) -> tuple[int, str]:

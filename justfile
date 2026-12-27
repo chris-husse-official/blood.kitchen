@@ -16,6 +16,14 @@ verify *args:
 pictures:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m website pictures update
 
+# Makes the migration for a changed src/swarm_cafe/store/schema.sql: drafts it, proves it with CQL and tries it on fuzzed data
+migration *args:
+    @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m migrations.make "$@"
+
+# What CI's job `migrations` runs: proves every migration anew, and migrates fuzzed and recorded databases. Makes none
+prove-all-migrations *args:
+    @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m migrations.prove_all "$@"
+
 # Every role and a small epic on real models, only on demand. Needs Docker, and Claude Code signed in on this machine
 e2e-tests *args:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m pytest tests/e2e -m e2e "$@"

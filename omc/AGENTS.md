@@ -7,8 +7,8 @@
   `just verify` all. Run `just verify` before a push and commit the file, or the pull request fails.
 - **After the push, `/audit` goes on by itself until the branch is in `main`.** The owner has authorized this for every
   branch, so don't ask, and don't tell them to open the pull request, whatever the skill says. Run `just merge` in the
-  background. It opens the pull request, has GitHub merge it once `check` and `verify` have passed, and ends when the
-  branch is in `main`. Its exit code says what comes next:
+  background. It opens the pull request, has GitHub merge it once `check`, `verify` and `migrations` have passed, and ends
+  when the branch is in `main`. Its exit code says what comes next:
   - 0: it's in `main`. Tell the owner, and say that the full run and the release follow by themselves. Don't wait for them.
     Offer what `/audit` offers after a push.
   - 3, a conflict with `main`: run `/audit` again, which rebases, checks and pushes. Then `just merge` again.
@@ -22,7 +22,12 @@
 - Ask the owner only when the same failure is back after three fixes, or when only they can decide, such as an approval of
   changed screens. Never get around a gate: no merge past a red one, and no weaker protection of `main`.
 - `just build`: the build, no tests.
-- `just verify`: everything slow, once at the end of each feature. Like `just check`, it never asks a model.
+- `just verify`: everything slow but the proofs of the migrations, once at the end of each feature. Like `just check`, it
+  never asks a model.
+- `just migration`: run it yourself after every change of `src/swarm_cafe/store/schema.sql`, and commit what it makes. It makes
+  the migration, proves it and tries it. `just verify` proves and tries no migration. When you forget it, `check` fails, on the
+  pull request too. A wrong proof makes the job `migrations` fail there.
+- `just prove-all-migrations`: what that job runs. It makes no migration. You only need it to repeat a failure of the job.
 - `just pictures`: draws every story of the website and updates the committed pictures in `web/pictures/`. `just check` fails
   when a story no longer looks like its picture.
 - **A branch that changes pictures is reviewed by the owner**, with `/review-screens` after its last task and before

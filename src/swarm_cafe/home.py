@@ -50,6 +50,11 @@ class Home:
         return self.folder / "swarm.db"
 
     @property
+    def copies(self) -> Path:
+        """Of the database, each from before a migration. Only you remove one."""
+        return self.folder / "copies"
+
+    @property
     def runs(self) -> Path:
         return self.folder / "runs"
 

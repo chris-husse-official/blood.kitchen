@@ -20,6 +20,7 @@ from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFail
 from swarm_cafe.runner.docker import Docker
 from swarm_cafe.runner.network import name_servers
 from swarm_cafe.settings import Settings, Tools
+from swarm_cafe.store.versions import CHAIN
 from tests.support.containers import Local
 from tests.support.gates import Clock
 from tests.support.swarms import Scripted, scripted, settings_for
@@ -98,6 +99,7 @@ class Commands:
         self.root = root
         self.machines = {"default": machine or Machine()}
         self.clock = Clock()
+        self.chain = CHAIN
 
     def machine(self, namespace: str = "default") -> Machine:
         return self.machines.setdefault(namespace, Machine())
@@ -153,6 +155,7 @@ class Commands:
             out=out,
             err=err,
             stdin=stdin,
+            chain=self.chain,
         )
 
 

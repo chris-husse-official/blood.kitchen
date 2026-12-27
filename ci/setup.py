@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
-REQUIRED_CHECKS = ("check", "verify")  # the jobs of .github/workflows/ci.yml
+REQUIRED_CHECKS = ("check", "verify", "migrations")  # the jobs of .github/workflows/ci.yml
 GITHUB_ACTIONS = 15368  # the id of its app: only a result that it reports counts
 
 MAIN: dict[str, Any] = {
