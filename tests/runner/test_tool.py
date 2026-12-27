@@ -83,17 +83,15 @@ def test_a_question_ends_the_run(running_swarm: SwarmUnderTest):
 
 
 def test_a_coder_cannot_do_what_others_do(running_swarm: SwarmUnderTest):
-    others, later = ("plan", "review", "merge", "epic", "verify"), ("message", "search")
-    script = "\n".join(f"swarm {verb} something" for verb in (*others, *later, "dance"))
+    others = ("plan", "review", "merge", "epic", "verify")
+    script = "\n".join(f"swarm {verb} something" for verb in (*others, "dance"))
     (task,) = running_swarm.tasks(running_swarm.epic(script))
     running_swarm.until(lambda: running_swarm.ends(task) == ["failed"])
     said = running_swarm.heard(task)
     for verb in others:
         assert f"Your role can't do that: {verb}. " in said
-    for verb in later:
-        assert f"This comes later: {verb}. " in said
     assert "There is no command 'dance'" in said
-    assert said.count("(exit code 1)") == 8
+    assert said.count("(exit code 1)") == 6
 
 
 def test_a_run_only_acts_for_itself(opens: Opens, containers: Local):
@@ -120,7 +118,10 @@ def test_only_tickets_of_its_epic(running_swarm: SwarmUnderTest):
     there = running_swarm
     other = there.epic("true")
     there.cancel(other)
-    epic = there.epic("swarm ticket 4\nswarm ticket 5\nswarm ticket 1\nswarm ticket 3\nswarm ticket 99\nswarm ticket x")
+    epic = there.epic(
+        "swarm ticket 4\nswarm ticket 5\nswarm ticket 1\nswarm ticket 3\nswarm ticket 99\nswarm ticket x\n"
+        f"swarm ticket {2**63}\nswarm note {2**63} Hello"
+    )
     assert epic == 4
     (task,) = there.tasks(epic)
     there.until(lambda: there.ends(task) == ["failed"])
@@ -128,7 +129,8 @@ def test_only_tickets_of_its_epic(running_swarm: SwarmUnderTest):
     assert "# Epic 4: An epic" in said and "- 5: A story (in progress)" in said and "# Story 5: A story" in said
     for number in (1, 3, 99):
         assert f"There is no ticket {number} in your epic." in said
-    assert "Use `swarm ticket`" in said
+    assert said.count("Use `swarm ticket`") == 2
+    assert f"there is no ticket {2**63} in your epic" in said and there.all("SELECT * FROM note") == []
 
 
 # ---- the socket -----------------------------------------------------------------------------------------------------

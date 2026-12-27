@@ -22,7 +22,8 @@
 
 - [R6.3-1] A review is attached to the task, with its result and its list of findings.
 - [R6.3-2] Each finding says what is wrong, where, and what would fix it.
-- [R6.3-3] The task's thread is for talking. It doesn't repeat the findings.
+- [R6.3-3] The task's comments are for talking. They don't repeat the findings.
+  (owner 2026-12-27)
 
 ### T6.4 Merging
 

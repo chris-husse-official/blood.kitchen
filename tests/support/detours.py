@@ -1,6 +1,6 @@
 """Whole epics that don't go straight to main: what goes wrong inside of them, and what happens outside meanwhile.
 
-You say each wish and your yes as `swarmcafe tell` does, so everything from there on is the swarm's. What happens
+You say each wish and your yes as `swarmcafe chat` does, so everything from there on is the swarm's. What happens
 outside is decided anew after each turn, from what is saved and what is in the project's folder. So nothing gets lost
 and nothing happens twice when the swarm is killed at any moment, which `killed_everywhere` does.
 """
@@ -21,11 +21,14 @@ from pathlib import Path
 from typing import Any
 
 from checks import stamp
-from swarm_cafe import inbox
+from swarm_cafe import letters
+from swarm_cafe.chat.chat import Post
+from swarm_cafe.chat.team import GENERAL, HUMAN, PRODUCT
 from swarm_cafe.runner.swarm import CRASHED
 from swarm_cafe.workflow.types import OWNER
 from tests.repo.conftest import Project
-from tests.support.swarms import HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, finds, gives, says
+from tests.support.swarms import HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, does, finds, gives, says
+from tests.support.world import TABLES
 
 DONE, CANCELLED = "done", "cancelled"
 FIXED = "swarm hand-in --message 'Put it right'"  # there is no rule in a follow-up
@@ -48,6 +51,7 @@ class Detour:
     failures: int = 0  # so many tries fail
     files: Mapping[str, str | None] = field(default_factory=dict[str, str | None])  # in main. None: it isn't there
     settings: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    ready: Callable[[SwarmUnderTest], bool] = lambda there: True  # whether you agree to an epic in Backlog now
 
 
 def wish(title: str, **scripts: str) -> str:
@@ -68,11 +72,13 @@ def epics(there: SwarmUnderTest) -> list[int]:
     return [row[0] for row in there.all("SELECT id FROM ticket WHERE level = 'epic' ORDER BY id")]
 
 
-def tell_once(there: SwarmUnderTest, text: str, ticket: int | None = None) -> None:
-    query = "SELECT 1 FROM message WHERE sender = 'owner' AND text = ? AND ticket IS ?"
-    waiting = [(letter.text, letter.ticket) for letter in inbox.read(there.home.inbox)]
-    if (text, ticket) not in waiting and not there.all(query, text, ticket):
-        there.tell(text, ticket)
+def tell_once(there: SwarmUnderTest, text: str, ticket: int | None = None, channel: str = PRODUCT) -> None:
+    """On that ticket, or as a new thread in this channel."""
+    query = "SELECT 1 FROM chat_message WHERE author = ? AND text = ? AND ticket IS ?"
+    waiting = [letters.unpacked(letter) for letter in letters.read(there.home.chat)]
+    known = [(one.text, one.place.ticket) for one in waiting if isinstance(one, Post)]
+    if (text, ticket) not in known and not there.all(query, HUMAN, text, ticket):
+        there.you(f"#{channel if ticket is None else ticket}", text)
 
 
 def folder(there: SwarmUnderTest) -> Project:
@@ -325,6 +331,82 @@ DETOURS: Mapping[str, Detour] = {
 }
 
 
+# ---- the whole way in the chat --------------------------------------------------------------------------------------
+
+
+def _says(text: str) -> str:
+    """What an employee does to say this about a message, also when somebody else has written there meanwhile."""
+    say = f"swarm message {{here}} '{text}'"
+    return does(f"{say} || {say}")
+
+
+_BUILDS = "\nnext run\n".join(
+    [f"{HOLD}\nswarm ask owner 'Which table?'", "swarm ask owner 'Which colour?'", f"echo blue > colour\n{HAND_IN}"]
+)
+# only what you say about the story brings the coder's part into it
+_story = {"ticket": 2, "title": "All of it", "text": wish("Without prices", coder=_BUILDS), "rules": {"1": "It works"}}
+_changed = {"ticket": 1, "title": "A cart", "text": "A cart", "stories": [_story]}
+_CHANGES = f'{gives("epic.json", _changed)}\nswarm epic "$HOME/epic.json"'
+_WITHOUT = "swarm message {here} 'Without prices now'"
+WITHOUT_PRICES = f"No prices, please\n\n{does(f'{_CHANGES}\n{_WITHOUT} || {_WITHOUT}')}"
+HOW_FAR = f"How far is it?\n\n{_says('Half of it is there')}"
+DECIDE = f"@dev decide that\n\n{says({'answered': False})}"
+BLUE = f"Blue\n\n{_says('Then they go on')}"
+TESTED = f"Do we test empty carts?\nwakes: quinn\n\n{_says('Yes, all of them')}"
+
+
+def _was_handled(there: SwarmUnderTest, text: str) -> bool:
+    query = "SELECT 1 FROM chat_handled h JOIN chat_message m ON m.id = h.message WHERE m.author = ? AND m.text = ?"
+    return bool(there.all(query, HUMAN, text))
+
+
+def _talks(there: SwarmUnderTest) -> None:
+    """You comment on the story before you agree. You ask the coder something while it works, and it asks you twice."""
+    states, scripts = there.states(), there.home.caches / "scripted"
+    if states.get(1) == "backlog":
+        tell_once(there, WITHOUT_PRICES, 2)
+    if states.get(3) == "in_progress" and (scripts / "held").exists():
+        tell_once(there, HOW_FAR, 3)
+        if _was_handled(there, HOW_FAR):
+            there.let_go()
+    if any(one.ticket == 3 and one.role == OWNER for one in there.core.waiting()):
+        first = there.moves(3).count("ask") == 1
+        tell_once(there, DECIDE if first else BLUE, 3)
+        tell_once(there, TESTED, channel=GENERAL)
+
+
+THE_WHOLE_WAY = "the whole way in the chat"
+WAY = Detour(
+    (wish("A cart"),),
+    _talks,
+    ONE_DONE,
+    ("agreed", "ask", "answered", "merged"),
+    files={"colour": "blue\n"},
+    settings={"limits": {"coders": 1}},
+    ready=lambda there: _was_handled(there, WITHOUT_PRICES),
+)
+# all that is said on the way, where it's said and by whom
+SAID_ON_THE_WAY = [
+    ("#product", HUMAN, "A cart"),
+    ("#product", "Pam", "It's epic, as you wanted. Do you agree to it?"),
+    ("#product", "Pam", "epic 1, A cart, is merged into main"),
+    ("#1", HUMAN, "Yes, like that"),
+    ("#1", "Pam", "Fine"),
+    ("#2", HUMAN, WITHOUT_PRICES),
+    ("#2", "Pam", "Without prices now"),
+    ("#3", HUMAN, HOW_FAR),
+    ("#3", "Ada", "Half of it is there"),
+    ("#3", "Ada", "@human Which table?"),
+    ("#3", HUMAN, DECIDE),
+    ("#3", "Dev", "Like this"),
+    ("#3", "Ada", "@human Which colour?"),
+    ("#3", HUMAN, BLUE),
+    ("#3", "Dev", "Then they go on"),
+    ("#general", HUMAN, TESTED),
+    ("#general", "Quinn", "Yes, all of them"),
+]
+
+
 # ---- playing them ---------------------------------------------------------------------------------------------------
 
 
@@ -359,7 +441,7 @@ def you_talk(there: SwarmUnderTest, detour: Detour) -> None:
     if len(known) < len(detour.epics):
         tell_once(there, detour.epics[len(known)])
     for epic in known:
-        if there.state(epic) == "backlog":
+        if there.state(epic) == "backlog" and detour.ready(there):
             tell_once(there, "Yes, like that", epic)
 
 
@@ -382,12 +464,14 @@ def is_as_it_should_be(there: SwarmUnderTest, detour: Detour) -> None:
     merged = [request.epic for request in there.service.opened() if request.merged is not None]
     assert sorted(merged) == done
     # everything that you said was taken up once, and every epic is said to be done
-    yours = there.all("SELECT text, ticket FROM message WHERE sender = 'owner'")
+    yours = there.all("SELECT text, ticket FROM chat_message WHERE author = ?", HUMAN)
     assert len(yours) == len(set(yours))
     for epic in done:
         assert len([one for one in there.says if re.match(rf"for you: epic {epic}, .* is merged into main", one)]) == 1
-    assert there.core.new_messages() == [] and list(there.home.inbox.iterdir()) == []
-    answers = "SELECT count(*) FROM message WHERE sender = 'product_manager' AND text LIKE 'It''s epic%'"
+    assert there.core.chat.sessions() == [] and list(there.home.chat.iterdir()) == []
+    left = "SELECT text FROM chat_message WHERE author = ? AND id NOT IN (SELECT message FROM chat_handled)"
+    assert there.all(left, HUMAN) == []
+    answers = "SELECT count(*) FROM chat_message WHERE author = 'Pam' AND text LIKE 'It''s epic%'"
     assert there.one(answers) == len(known)
     assert there.one("SELECT count(*) FROM result WHERE kind = 'failure'") == detour.failures
     # nothing is still going on, or left behind
@@ -439,7 +523,7 @@ def lives(file: str) -> None:
             code = 1
             try:
                 there = SwarmUnderTest(root, containers, _Said(Path(file).with_name("said")), namespace=namespace)
-                _Life(there, Path(file).parent).live(DETOURS[name])
+                _Life(there, Path(file).parent).live(WAY if name == THE_WHOLE_WAY else DETOURS[name])
                 code = 0
             except BaseException:
                 traceback.print_exc()
@@ -461,7 +545,7 @@ def lives(file: str) -> None:
 # but all that comes from a try has others in the next one, and so do times and commits
 _TELLING = (
     *("ticket", "epic", "level", "state", "name", "from_state", "to_state", "role", "kind", "who", "ok", "how"),
-    *("settled", "sender", "used_as", "gate", "reason", "provider", "by_role", "to_role"),
+    *("settled", "author", "used_as", "chat", "employee", "why", "gate", "reason", "provider", "by_role", "to_role"),
 )
 _ID = re.compile(r"\b(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|[0-9]+)\b")
 
@@ -477,7 +561,7 @@ class Changes:
     def __init__(self, con: sqlite3.Connection):
         self._con = con
         con.execute("CREATE TEMP TABLE changed (id INTEGER PRIMARY KEY, what TEXT NOT NULL)")
-        for (table,) in con.execute("SELECT name FROM main.sqlite_schema WHERE type = 'table'").fetchall():
+        for (table,) in con.execute(f"{TABLES} AND type = 'table'").fetchall():  # a virtual one takes no trigger
             columns = [row["name"] for row in con.execute(f'PRAGMA main.table_info("{table}")')]
             for done, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
                 parts = [f"'{done.lower()} {table}'"]

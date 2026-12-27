@@ -10,11 +10,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from swarm_cafe.chat.search import index_ticket
 from swarm_cafe.core import inputs as i
-from swarm_cafe.core import messages, runs, shown
+from swarm_cafe.core import runs, shown, waiting
 from swarm_cafe.core.inputs import NotAllowed, need
 from swarm_cafe.core.shown import InTheWay
 from swarm_cafe.core.steps import Writer, add_finding, agree, insert, new_event, take, time_of
+from swarm_cafe.core.waiting import Use
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.choose import choose
 from swarm_cafe.workflow.epic import not_agreed, on_latest_main, unwritten
@@ -95,12 +97,6 @@ def save(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[
             _reorder(con, event, given)
         case i.ProviderReady():
             runs.provider_ready(con, given)
-        case i.Tell():
-            _tell(con, event, given)
-        case i.Say():
-            messages.say(con, event, given)
-        case i.RunStarted(ticket=None):
-            runs.start(con, event, given)
         case i.RunEnded(ticket=None):
             runs.end(con, event, given)
         case i.FolderSeen():
@@ -113,7 +109,7 @@ def save(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[
 
 def _for_a_ticket(con: sqlite3.Connection, event: int, given: i.Input, machines: Mapping[Level, Machine]) -> None:
     assert not isinstance(given, i.WriteEpic | i.MainMoved | i.Reorder | i.ProviderReady | i.FolderSeen)
-    assert not isinstance(given, i.Tell | i.Say) and given.ticket is not None
+    assert given.ticket is not None
     facts = _load(con, given.ticket)
     match given:
         case i.Agree():
@@ -251,7 +247,12 @@ def _write_epic(con: sqlite3.Connection, event: int, given: i.WriteEpic) -> None
             for ticket in created:
                 insert(con, "agreement", ticket=ticket, version=1, event=event)
         write.end(epic, epic, "created", {})
+        if given.wished_in is not None:
+            there = con.execute("SELECT 1 FROM chat_message WHERE id = ?", (given.wished_in,)).fetchone()
+            need(there is not None, f"there is no message {given.wished_in} that the epic could come from")
+            insert(con, "chat_epic", epic=epic, message=given.wished_in)
         return
+    need(given.wished_in is None, "only a new epic comes from a message")
     facts = _changeable(con, given.ticket, lacks)
     _none(lacks + _wrong_stories(con, facts, given.stories))
     new = [story for story in given.stories if story.ticket is None]
@@ -337,6 +338,7 @@ def _new_version(
     insert(con, "version", ticket=ticket, number=number, event=event, title=title, text=text)
     for rule, words in (rules or {}).items():
         insert(con, "rule", story=ticket, version=number, number=rule, text=words)
+    index_ticket(con, ticket)
     return number
 
 
@@ -367,25 +369,26 @@ def _approval(con: sqlite3.Connection, event: int, facts: Facts, given: i.Approv
     _result(con, event, facts, "reply", role=OWNER, text=given.text, question=facts.ticket.question)
 
 
-def _tell(con: sqlite3.Connection, event: int, given: i.Tell) -> None:
-    """The product manager gets it in any case, also when it settles what a ticket waits for."""
-    need(given.text.strip(), "the message is empty")
-    use = None
-    if given.ticket is not None:
-        _load(con, given.ticket)
-        use = messages.use(con, given.ticket)
-    if use is not None:
-        facts = _load(con, use.ticket)
-        said: dict[str, Any] = {"id": given.id, "ticket": use.ticket, "text": given.text}
-        match use.used_as:
-            case "agreement":
-                _agree(con, event, facts, i.Agree(**said))
-            case "approval":
-                _approval(con, event, facts, i.Approval(**said))
-            case "answer":
-                _reply(con, event, facts, i.Reply(**said, role=OWNER))
-    used_as = None if use is None else use.used_as
-    insert(con, "message", id=event, ticket=given.ticket, sender=OWNER, text=given.text, used_as=used_as)
+def settle(con: sqlite3.Connection, event: int, ticket: int, text: str, id: str) -> Use | None:
+    """Saves what you wrote about this ticket as what it waits for. None: it waits for nothing that you could settle."""
+    use = waiting.use(con, ticket)
+    if use is None:
+        return None
+    facts = _load(con, use.ticket)
+    said: dict[str, Any] = {"id": id, "ticket": use.ticket, "text": text}
+    match use.used_as:
+        case "agreement":
+            _agree(con, event, facts, i.Agree(**said))
+        case "approval":
+            _approval(con, event, facts, i.Approval(**said))
+        case "answer":
+            _reply(con, event, facts, i.Reply(**said, role=OWNER))
+    return use
+
+
+def pass_on(con: sqlite3.Connection, event: int, ticket: int, to: str, text: str) -> None:
+    """You are asked, and want this role to answer it instead. The event is that of what led to it."""
+    _pass_on(con, event, _load(con, ticket), i.PassOn(id="", ticket=ticket, role=OWNER, to=to, text=text))
 
 
 def _reorder(con: sqlite3.Connection, event: int, given: i.Reorder) -> None:
@@ -1022,7 +1025,8 @@ def _pass_on(con: sqlite3.Connection, event: int, facts: Facts, given: i.PassOn)
     need(given.to != given.role, f"the {given.to} is asked already")
     need(given.text.strip(), "say why somebody else has to answer it")
     query = "SELECT 1 FROM passed_on WHERE question = ? AND by_role = ?"
-    before = given.to != OWNER and con.execute(query, (question.id, given.to)).fetchone() is not None
+    yours = OWNER in (given.role, given.to)  # you can always be asked, and ask anybody
+    before = not yours and con.execute(query, (question.id, given.to)).fetchone() is not None
     need(not before, f"the {given.to} has passed this question on, so ask somebody else, or the owner")
     _passed_on(con, event, facts, given.role, given.to, given.text)
     _end_work(con, event, facts)
@@ -1054,7 +1058,8 @@ def _reply(con: sqlite3.Connection, event: int, facts: Facts, given: i.Reply) ->
     assert facts.question is not None
     asked = facts.question.asked or DEV_LEAD
     _by(given.role, *dict.fromkeys((asked, OWNER)))
-    _result(con, event, facts, "reply", role=given.role, text=given.text, question=facts.question.id)
+    who = {"role": given.role, "employee": given.employee}
+    _result(con, event, facts, "reply", **who, text=given.text, question=facts.question.id)
     _end_work(con, event, facts)
     if given.plan is None:
         return

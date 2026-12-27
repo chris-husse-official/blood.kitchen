@@ -1,10 +1,10 @@
 """A whole swarm on a project of a test, with scripted agents: only the containers can be a stand-in.
 
 What each role does is in the text of its ticket (scripted_agent.py), and without that it says yes. What the models
-decide is in what you say (`says`), and without that it's yes too. You talk to the swarm as `swarmcafe tell` does.
+decide is in what you say (`says`), and without that it's yes too. You talk to the swarm as `swarmcafe chat` does.
 
 `written`, `agreed` and `epic` are shortcuts: they give the core what you, the product manager and a model would have
-said until then, and `epic` its plan too, so none of them is asked. A test that is about that part begins with `tell`.
+said until then, and `epic` its plan too, so none of them is asked. A test that is about that part begins with `you`.
 """
 
 import json
@@ -27,7 +27,10 @@ from typing import Any
 import yaml
 
 from checks import stamp
-from swarm_cafe import inbox
+from swarm_cafe import letters
+from swarm_cafe.chat import reading
+from swarm_cafe.chat.chat import Place, Post
+from swarm_cafe.chat.team import HUMAN
 from swarm_cafe.connectors.stand_in import StandIn
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.core import Core
@@ -69,12 +72,18 @@ class Scripted:
     models = ("one",)
     efforts = ("low", "high")
     secret_variable = "SCRIPTED_SIGN_IN"
-    how_to_sign_in = "Take any text but `wrong`"
 
     def __init__(self, name: str, folder: Path):
         self.name = name
         self.cheapest = Model(name, "one", "low")
         self._agent = folder / "scripted_agent.py"
+
+    def login(self, show: Callable[[str], None], ask: Callable[[str], str]) -> str:
+        show(f"Somebody agrees that {self.name} is used")
+        return "agreed"
+
+    def ready_to_login(self) -> None:
+        pass
 
     def agent(self, model: Model) -> list[str]:
         # the CI agent's container has other package folders
@@ -119,7 +128,7 @@ class SwarmUnderTest:
         settings = self.settings = read(self.home.config.read_text(), providers)
         assert settings.project is not None
         self.store = Store.open(self.home.database, on_commit=lambda: self.on_commit())
-        self.core = Core(self.store, self.clock)
+        self.core = Core(self.store, self.clock, team=settings.team)
         there = (self.home.repo, self.home.worktrees, settings.project, settings.main_branch, settings.branch_prefix)
         self.worktrees = Worktrees(*there)
         given = (self.core, settings, self.home, self.worktrees, self.containers, providers, self.clock)
@@ -232,14 +241,22 @@ class SwarmUnderTest:
     def reorder(self, *epics: int) -> None:
         self._hand(i.Reorder, epics=epics)
 
-    def tell(self, text: str, ticket: int | None = None) -> None:
-        inbox.put(self.home.inbox, ticket, text, uuid.uuid4().hex)
+    def you(self, where: str, text: str) -> None:
+        """In the chat, as `swarmcafe chat write` does: `#general`, `#12` for ticket 12, or `42` for that thread."""
+        given = Post(uuid.uuid4().hex, HUMAN, self._place(where), text)
+        letters.put(self.home.chat, letters.packed(given), given.id)
+
+    def _place(self, where: str) -> Place:
+        name = where.removeprefix("#")
+        if name == where:
+            return Place(self.one("SELECT channel FROM chat_message WHERE id = ?", int(where)), int(where))
+        return Place(ticket=int(name)) if name.isdecimal() else Place(name)
 
     def answer(self, ticket: int, text: str = "Like this") -> None:
-        self.tell(text, ticket)
+        self.you(f"#{ticket}", text)
 
     def approve(self, epic: int, text: str = "Yes") -> None:
-        self.tell(text, epic)
+        self.you(f"#{epic}", text)
 
     def cancel(self, epic: int) -> None:
         self._hand(i.Cancel, ticket=epic)
@@ -281,21 +298,41 @@ class SwarmUnderTest:
             row[0] for row in self.all("SELECT how FROM run WHERE ticket = ? AND role = ? ORDER BY id", ticket, role)
         ]
 
+    def said(self, where: str) -> list[tuple[str, str]]:
+        """Who wrote what there, the first message first. A place is as for `you`."""
+        place = self._place(where)
+        with self.store.transaction() as con:
+            return [(message.author, message.text) for message in reading.messages(con, place)]
+
+    def sessions(self, employee: str) -> list[int]:
+        """The runs in which it was woken up in the chat."""
+        query = "SELECT id FROM run WHERE chat = 'session' AND employee = ? ORDER BY id"
+        return [row[0] for row in self.all(query, employee)]
+
+    def told_in(self, run: int) -> list[str]:
+        """What its agent was told in each turn."""
+        return _asked(self._lines_of(self.one("SELECT file FROM run WHERE id = ?", run)))
+
+    def heard_in(self, run: int) -> str:
+        """What its agent's commands printed."""
+        return _printed(self._lines_of(self.one("SELECT file FROM run WHERE id = ?", run)))
+
     def lines(self, ticket: int, run: int = -1, role: str = CODER) -> list[dict[str, Any]]:
         """The file of a run, the last one if nothing else is said."""
         files = self.all("SELECT file FROM run WHERE ticket = ? AND role = ? ORDER BY id", ticket, role)
-        return [json.loads(line) for line in Path(files[run][0]).read_text().splitlines() if line]
+        return self._lines_of(files[run][0])
+
+    @staticmethod
+    def _lines_of(file: str) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in Path(file).read_text().splitlines() if line]
 
     def requests(self, ticket: int, run: int = -1, role: str = CODER) -> list[str]:
         """What the agent was told in each turn."""
-        asked = [line["params"] for line in self.lines(ticket, run, role) if line.get("method") == "session/prompt"]
-        return [one["prompt"][0]["text"] for one in asked]
+        return _asked(self.lines(ticket, run, role))
 
     def heard(self, ticket: int, run: int = -1, role: str = CODER) -> str:
         """What the agent's commands printed."""
-        lines = self.lines(ticket, run, role)
-        updates = [line["params"]["update"] for line in lines if line.get("method") == "session/update"]
-        return "".join(one["content"]["text"] for one in updates if "content" in one)
+        return _printed(self.lines(ticket, run, role))
 
     def gates(self, task: int, gate: str = "check") -> list[int]:
         query = "SELECT ok FROM gate_run WHERE ticket = ? AND gate = ? ORDER BY id"
@@ -330,6 +367,21 @@ class SwarmUnderTest:
 
     def files(self, commit: str) -> list[str]:
         return self.git("ls-tree", "-r", "--name-only", commit).split("\n")
+
+
+def _asked(lines: list[dict[str, Any]]) -> list[str]:
+    asked = [line["params"] for line in lines if line.get("method") == "session/prompt"]
+    return [one["prompt"][0]["text"] for one in asked]
+
+
+def _printed(lines: list[dict[str, Any]]) -> str:
+    updates = [line["params"]["update"] for line in lines if line.get("method") == "session/update"]
+    return "".join(one["content"]["text"] for one in updates if "content" in one)
+
+
+def does(lines: str) -> str:
+    """A part of a message in the chat, with what the employee does that it's for."""
+    return f"```sh\n{lines}\n```"
 
 
 def plan(script: str | Mapping[str, str]) -> str:

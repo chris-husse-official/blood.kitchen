@@ -1,0 +1,283 @@
+"""What you have to know, and in words what somebody has handed in. It only reads, so it works beside the swarm."""
+
+import json
+import sqlite3
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+
+from swarm_cafe.chat.reading import Place
+from swarm_cafe.chat.team import GENERAL, HUMAN, Team, for_wishes, tag_of
+from swarm_cafe.core import runs, shown
+from swarm_cafe.core.waiting import questions, waits_for_you
+from swarm_cafe.store import facts as stored
+from swarm_cafe.workflow.epic import not_agreed, unwritten
+from swarm_cafe.workflow.shared import TRIES
+from swarm_cafe.workflow.types import (
+    ENGINEERING_MANAGER,
+    PRODUCT_MANAGER,
+    SWARM,
+    Facts,
+    Level,
+    Machine,
+    State,
+)
+
+MERGED = 5  # so many epics are told as merged, the last ones
+TOLD = "told-"  # how the ID begins of what is written in the chat, before its key
+BUG = "swarm.cafe has a bug"  # how the reason begins of a ticket whose step the database refused
+
+
+@dataclass(frozen=True)
+class Told:
+    """Something you have to know, for as long as it holds. The key is another one when it happens again."""
+
+    key: str
+    text: str
+    line: str | None = None  # what the outbox has for it, when it's only said once. It's sent when you were told
+    said: bool = False  # already, when it's only said once
+    place: Place | None = None  # where it's written in the chat. None: whoever asks you says it there
+    author: str = PRODUCT_MANAGER  # the role of who says it there
+
+
+def told(
+    con: sqlite3.Connection,
+    machines: Mapping[Level, Machine],
+    refused: Collection[int],
+    now: datetime,
+    option: str,
+    team: Team | None,
+    stopped: Sequence[Place] = (),
+) -> list[Told]:
+    """`option`: what a command needs to be about this namespace. `stopped`: where employees have reached the limit.
+
+    `team`: None when the settings can't be read, and then every employee counts as one of it.
+    """
+    return [
+        *_merged(con, option, team),
+        *_asked(con, machines, refused, option),
+        *_undecided(con, machines, refused, option),
+        *_nobody_woke_up(con, option),
+        *_nobody_answered(con, option, team),
+        *_stopped(con, stopped, option),
+        *_providers(con, now),
+        *_folder(con),
+    ]
+
+
+def _merged(con: sqlite3.Connection, option: str, team: Team | None) -> list[Told]:
+    query = """SELECT t.id, o.id, o.sent_at IS NOT NULL FROM ticket t
+      LEFT JOIN outbox o ON o.id = 'moved-' || t.step || '-' || t.id
+      WHERE t.level = 'epic' AND t.state = 'done' ORDER BY t.step DESC LIMIT ?"""
+    epics = [tuple(row) for row in con.execute(query, (MERGED,))][::-1]
+    write = f'`swarmcafe chat{option} write "#{for_wishes(team)}" "<what you want>"`'
+    how = f"What you want next is a new epic: {write}."
+    return [
+        Told(f"merged-{epic}", f"{_named(con, epic)} is merged into main. {how}", line, bool(said), _home(con, epic))
+        for epic, line, said in epics
+    ]
+
+
+def _home(con: sqlite3.Connection, epic: int) -> Place:
+    """Where it comes from, or else the epic itself."""
+    query = "SELECT m.* FROM chat_epic e JOIN chat_message m ON m.id = e.message WHERE e.epic = ?"
+    row = con.execute(query, (epic,)).fetchone()
+    return Place(ticket=epic) if row is None else _place(row)
+
+
+def _place(row: sqlite3.Row) -> Place:
+    return Place(row["channel"], row["thread"], row["ticket"])
+
+
+def _asked(
+    con: sqlite3.Connection, machines: Mapping[Level, Machine], refused: Collection[int], option: str
+) -> list[Told]:
+    """What waits for you, unless you've said something about it that is still being decided."""
+    deciding = {question.ticket for question in questions(con, machines, refused)}
+    rows = con.execute(
+        """SELECT t.id, t.waits_for FROM ticket t JOIN ticket e ON e.id = t.epic
+          WHERE t.state NOT IN ('done', 'cancelled') ORDER BY e.priority, e.id, t.id"""
+    ).fetchall()
+    found: list[Told] = []
+    for ticket, reason in rows:
+        if ticket in refused or (reason or "").startswith(BUG):
+            how = "It stays as it is until swarm.cafe is started again, with a version that doesn't have this bug."
+            text = f"{_named(con, ticket)} can't go on: {reason}. {how}"
+            found.append(Told(f"bug-{ticket}-{reason}", text, place=Place(ticket=ticket)))
+        elif ticket not in deciding:
+            found += _asks_you(con, stored.load(con, ticket), option)
+    return found
+
+
+def _asks_you(con: sqlite3.Connection, facts: Facts, option: str) -> list[Told]:
+    me = facts.ticket
+    name, how = _named(con, me.id), f'`swarmcafe chat{option} write "#{me.id}" "<your answer>"`'
+    missing = not_agreed(facts) if me.level == Level.EPIC and unwritten(facts) is None else None
+    if missing is not None and me.state in (State.BACKLOG, State.READY, State.PRODUCT_REVIEW):
+        query = (
+            "SELECT max(v.event) FROM version v JOIN ticket t ON t.id = v.ticket WHERE t.epic = ? AND level <> 'task'"
+        )
+        written = con.execute(query, (me.id,)).fetchone()[0]
+        what = "is written" if me.state == State.BACKLOG else "was changed"
+        read = f"Read it with `swarmcafe tickets{option} {me.id}`, and say yes or what should be different: {how}."
+        return [Told(f"agree-{me.id}-{written}", f"{name} {what}, and it waits until you agree to it. {read}")]
+    waits = waits_for_you(facts)
+    if waits not in ("approval", "answer"):
+        return []
+    assert facts.question is not None
+    key, here = f"question-{facts.question.id}", Place(ticket=me.id)
+    if waits == "approval":
+        what = "has passed everything, and waits for your approval before it's merged"
+        return [Told(key, f"{name} {what}. Say yes or what should be different first: {how}.", place=here)]
+    by = "the swarm" if facts.question.role == SWARM else f"the {(facts.question.role or '').replace('_', ' ')}"
+    there = shown.passed_on(con, facts.question.id)
+    why = f" The {there[-1].by.replace('_', ' ')} passed it on to you: {there[-1].why}." if there else ""
+    if there and there[-1].by == SWARM:
+        why = f" Whoever was asked first couldn't answer: {there[-1].why}."
+    text = f"{name} waits for your answer. It's {by} who asks: {facts.question.text}{why} Answer: {how}."
+    by_the_swarm = SWARM in (facts.question.role, *(one.by for one in there[-1:]))  # else an employee wrote it there
+    # you can pass it on, and be asked again
+    return [Told(f"{key}-{len(there)}", text, place=here if by_the_swarm else None)]
+
+
+def _undecided(
+    con: sqlite3.Connection, machines: Mapping[Level, Machine], refused: Collection[int], option: str
+) -> list[Told]:
+    found: list[Told] = []
+    for question in questions(con, machines, refused):
+        failed = runs.failed(con, question.id)
+        if len(failed) >= TRIES:
+            what = f"The model couldn't decide {TRIES} times what was said about it: {failed[-1].why}"
+            write = f'`swarmcafe chat{option} write "#{question.ticket}" "<your answer>"`'
+            how = f"say it in other words: {write}"
+            text = f"{_named(con, question.ticket)} waits. {what}. To go on, {how}. Or start the swarm again"
+            here = Place(ticket=question.ticket)
+            found.append(Told(f"undecided-{question.id}", f"{text}, which tries it again.", place=here))
+    return found
+
+
+def _nobody_woke_up(con: sqlite3.Connection, option: str) -> list[Told]:
+    """The last call to a model failed, and so did all others about each of its messages, too often."""
+    last = "SELECT max(id) FROM run WHERE chat = 'call' AND how IN ('handed_in', 'failed')"
+    rows = con.execute(
+        f"""SELECT m.id, m.text, r.why, (SELECT count(*) FROM chat_shown o JOIN run f ON f.id = o.run
+            WHERE o.message = m.id AND f.chat = 'call' AND f.how = 'failed') AS failed
+          FROM run r JOIN chat_shown s ON s.run = r.id JOIN chat_message m ON m.id = s.message
+          WHERE r.id = ({last}) AND r.how = 'failed' ORDER BY m.id"""
+    ).fetchall()
+    if not rows or min(row["failed"] for row in rows) < TRIES:
+        return []
+    what = f"A model couldn't say {TRIES} times who has to wake up for new messages in the chat: {rows[-1]['why']}"
+    waits = "\n".join(f"- {row['text']}" for row in rows)
+    how = f'start the swarm again, or write something new: `swarmcafe chat{option} write "#general" "<anything>"`'
+    text = f"{what}. Nobody answers these until then:\n{waits}\nTo try it again, {how}."
+    return [_about_the_swarm(f"nobody-woke-up-{rows[-1]['id']}", text)]
+
+
+def _about_the_swarm(key: str, text: str) -> Told:
+    """And about no ticket."""
+    return Told(key, text, place=Place(GENERAL), author=ENGINEERING_MANAGER)
+
+
+def _nobody_answered(con: sqlite3.Connection, option: str, team: Team | None) -> list[Told]:
+    """All sessions of an employee about these messages failed, and too often. It's told in each of their threads.
+
+    Who isn't in the team any more is left out, since nobody can write to it.
+    """
+    every = con.execute(
+        """SELECT w.employee, m.id, m.channel, m.thread, m.ticket, m.text, count(*) AS failed, max(r.id) AS last
+          FROM chat_wake w JOIN chat_message m ON m.id = w.message JOIN chat_shown s ON s.message = m.id
+            JOIN run r ON r.id = s.run AND r.chat = 'session' AND r.employee = w.employee AND r.how = 'failed'
+          WHERE w.dropped IS NULL
+            AND NOT EXISTS (SELECT 1 FROM chat_handled WHERE employee = w.employee AND message = m.id)
+          GROUP BY w.employee, m.id ORDER BY m.id"""
+    ).fetchall()
+    rows = [row for row in every if team is None or team.named(row["employee"])]
+    found: list[Told] = []
+    for last, place in sorted({(row["last"], _place(row)) for row in rows}, key=lambda one: one[0]):
+        there = [row for row in rows if (row["last"], _place(row)) == (last, place)]
+        if min(row["failed"] for row in there) < TRIES:
+            continue
+        name, why = there[0]["employee"], con.execute("SELECT why FROM run WHERE id = ?", (last,)).fetchone()[0]
+        waits = "\n".join(f"- {row['text']}" for row in there)
+        again = f'`swarmcafe chat{option} write {there[-1]["id"]} "@{tag_of(name)} <anything>"`'
+        text = f"{name} couldn't answer {place} {TRIES} times: {why}. These messages wait until then:\n{waits}"
+        how = f"To try it again, start the swarm again, or write to {name} again: {again}."
+        # without the run, since each start of the swarm tries it again, and it's still the same problem
+        key = f"nobody-answered-{tag_of(name)}-{there[-1]['id']}"
+        found.append(Told(key, f"{text}\n{how}", place=place))
+    return found
+
+
+def _stopped(con: sqlite3.Connection, places: Sequence[Place], option: str) -> list[Told]:
+    """Once for each time that you've written nothing there for so long."""
+    found: list[Told] = []
+    for place in places:
+        which, number = ("thread", place.thread) if place.ticket is None else ("ticket", place.ticket)
+        query = f"SELECT coalesce(max(id), 0) FROM chat_message WHERE {which} = ? AND author = ?"
+        key = f"limit-{which}-{number}-{con.execute(query, (number, HUMAN)).fetchone()[0]}"
+        said = con.execute("SELECT 1 FROM event WHERE input = ?", (f"{TOLD}{key}",)).fetchone() is not None
+        where = number if place.ticket is None else f'"#{number}"'
+        what = f"The employees have written so much {place} without a word from you that nobody wakes up any more"
+        how = f'To let them go on there, write something: `swarmcafe chat{option} write {where} "<anything>"`'
+        text = f"{what}. The work on tickets goes on. {how}."
+        found.append(Told(key, text, said=said, place=place, author=ENGINEERING_MANAGER))
+    return found
+
+
+def _providers(con: sqlite3.Connection, now: datetime) -> list[Told]:
+    found: list[Told] = []
+    for provider, wait in runs.providers_waiting(con, now).items():
+        if wait.until is None:
+            text = "the sign-in was refused, and all its work waits. Sign in again, and then start the swarm again."
+        else:
+            text = f"the usage limit is reached. All its work waits until {wait.until.astimezone():%Y-%m-%d %H:%M}."
+        found.append(_about_the_swarm(f"provider-{runs.trouble(con, provider, wait)}", f"{provider}: {text}"))
+    return found
+
+
+def _folder(con: sqlite3.Connection) -> list[Told]:
+    there = shown.in_the_way(con)
+    if not there:
+        return []
+    # while you work there, it's other files each time, and still the same problem
+    clean = "SELECT coalesce(max(id), 0) FROM project_folder WHERE files = '[]' AND error IS NULL"
+    since = con.execute(f"SELECT min(id) FROM project_folder WHERE id > ({clean})").fetchone()[0]
+    how = "Until that is gone, no new epic starts and none is merged. Commit your changes, or put them away."
+    return [_about_the_swarm(f"folder-{since}", f"Something is in the way in the project's folder: {there}. {how}")]
+
+
+def _named(con: sqlite3.Connection, ticket: int) -> str:
+    there = shown.place(con, ticket)
+    assert there is not None
+    return f"{there.level} {ticket}, {shown.title(con, ticket)},"
+
+
+# ---- what somebody has done -----------------------------------------------------------------------------------------
+
+
+def done_by(con: sqlite3.Connection, begins: str) -> list[str]:
+    """In words, all that was handed in with an ID that begins like this."""
+    events = con.execute("SELECT id FROM event WHERE input GLOB ? ORDER BY id", (f"{begins}*",)).fetchall()
+    return [one for (event,) in events for one in _done_with(con, event)]
+
+
+def _done_with(con: sqlite3.Connection, event: int) -> list[str]:
+    """What was handed in there, in words."""
+    query = """SELECT t.id, t.level, v.title, v.number FROM version v JOIN ticket t ON t.id = v.ticket
+        WHERE v.event = ? ORDER BY t.id"""
+    written = con.execute(query, (event,)).fetchall()
+    if written and (written[0]["level"], written[0]["number"]) == (Level.EPIC, 1):
+        return [f"wrote epic {written[0]['id']}: {written[0]['title']}"]
+    done = [f"wrote a new version of {row['level']} {row['id']}: {row['title']}" for row in written]
+    for table, what in (("result", "kind"), ("note", "'note'")):
+        for ticket, kind, text in con.execute(f"SELECT ticket, {what}, text FROM {table} WHERE id = ?", (event,)):
+            said = {"cancel": "cancelled ticket", "agreement": "handed in the owner's yes to epic"}
+            done.append(f"{said.get(kind, 'left a note on ticket')} {ticket}: {text}")
+    for (order,) in con.execute("SELECT new_order FROM reorder WHERE id = ?", (event,)):
+        done.append(f"put these epics in this order: {', '.join(map(str, json.loads(order)))}")
+    query = "SELECT channel, thread, ticket, text FROM chat_message WHERE id = ?"
+    for channel, thread, ticket, text in con.execute(query, (event,)):
+        where = f"on ticket {ticket}" if channel is None else f"in thread {thread} of #{channel}"
+        done.append(f"wrote message {event}, {f'in #{channel}' if thread == event else where}: {text}")
+    return done

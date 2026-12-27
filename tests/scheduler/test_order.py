@@ -6,9 +6,9 @@ from datetime import timedelta
 
 import pytest
 
-from swarm_cafe.scheduler.plan import Busy, Group, decide, order
-from swarm_cafe.workflow.types import PRODUCT_MANAGER, SWARM
-from tests.scheduler.conftest import NOW, started, there, wait
+from swarm_cafe.scheduler.plan import Busy, Group, Person, Wait, decide, order
+from swarm_cafe.workflow.types import CODER, PRODUCT_MANAGER, SWARM
+from tests.scheduler.conftest import NOW, TEAM, started, there, wait
 
 
 @pytest.mark.rule("R4.5-1", "R6.1-1", "R6.1-6")
@@ -59,6 +59,17 @@ def test_what_is_going_on_doesnt_start_again():
     assert started(decide(there(answer, busy=(Busy(answer.key, PRODUCT_MANAGER, PRODUCT_MANAGER, None),)))) == []
 
 
+def test_a_wake_up_call_goes_with_what_a_model_decides():
+    """It needs nobody of the team, no worktree and no coder, and waits when that model can't be used."""
+    call = Wait("wake", Group.MODEL, SWARM, 0, 0, None, None, None)
+    waits = (wait(4, Group.CI), wait(3, Group.MODEL, place=1), call, wait(2, Group.ANSWER))
+    plan = decide(there(*waits, coders=0))
+    assert started(plan) == [2, 0, 3, 4] and plan.starts[1].employee is None
+    assert started(decide(there(call, busy=(Busy("wake", SWARM, None, None),)))) == []
+    plan = decide(replace(there(*waits), can_decide=False))
+    assert started(plan) == [2, 4] and plan.held_up == (call, waits[1])
+
+
 @pytest.mark.rule("R7.4-8")
 def test_no_merge_into_main_while_something_is_in_the_way():
     """The rest of CI and Release goes on."""
@@ -66,3 +77,42 @@ def test_no_merge_into_main_while_something_is_in_the_way():
     assert started(decide(there(*waits))) == [1, 2]
     plan = decide(replace(there(*waits), in_the_way=True))
     assert started(plan) == [2] and plan.held_up == ()
+
+
+# ---- sessions of the chat --------------------------------------------------------------------------------------------
+
+ADA, BOB = Person("Ada", CODER, True), Person("Bob", CODER, True)
+BUSY = Busy("ticket-9", CODER, "Ada", 7)
+
+
+def session(name: str, group: Group = Group.ANSWER) -> Wait:
+    return Wait(f"session-{name}", group, CODER, 0, 0, None, None, None, person=name, counts=False)
+
+
+def test_a_session_of_yours_comes_first_and_others_with_the_reviews():
+    yours, among_them = session("Ada"), session("Bob", Group.REVIEW)
+    waits = (wait(1, Group.CI), among_them, wait(2, Group.RETURNED), wait(3, Group.MODEL), yours)
+    plan = decide(there(*waits, people=(*TEAM, ADA, BOB)))
+    assert [start.wait for start in plan.starts] == [yours, waits[3], waits[0], among_them, waits[2]]
+
+
+@pytest.mark.rule("R5.1-1")
+def test_a_coders_session_starts_while_every_coder_is_busy():
+    """And it takes no coder away from the tasks."""
+    people = (*TEAM, ADA)
+    plan = decide(there(session("Ada"), wait(1), busy=(BUSY,), people=people, coders=1))
+    assert [(start.wait.key, start.employee) for start in plan.starts] == [("session-Ada", "Ada")]
+    talks = replace(BUSY, key="session-Ada", worktree=None, counts=False)
+    assert started(decide(there(wait(1), busy=(talks,), people=people, coders=1))) == [1]
+    assert decide(replace(there(session("Ada"), busy=(talks,), people=people, coders=1), ready=(5,))).room == 5
+
+
+def test_a_session_is_for_its_employee_and_no_other():
+    """Also when another one has fewer runs. It waits when just that provider can't be used."""
+    people = (*TEAM, ADA, BOB)
+    (start,) = decide(there(session("Ada"), busy=(BUSY,), people=people)).starts
+    assert start.employee == "Ada"
+    waits = session("Ada")
+    plan = decide(there(waits, people=(*TEAM, replace(ADA, usable=False), BOB)))
+    assert plan.starts == () and plan.held_up == (waits,)
+    assert decide(there(waits, people=(*TEAM, BOB))).starts == ()  # it has left the team

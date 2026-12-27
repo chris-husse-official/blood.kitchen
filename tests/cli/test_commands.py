@@ -1,4 +1,4 @@
-"""`auth`, `check` and `remove`, and what all commands refuse."""
+"""`login` without a terminal, `check` and `remove`, and what all commands refuse."""
 
 import os
 import signal
@@ -18,7 +18,7 @@ from swarm_cafe.runner.machine import of_namespace
 from swarm_cafe.settings import DEFAULT, read
 from swarm_cafe.store.db import Store
 from tests.repo.conftest import Project
-from tests.support.commands import Commands, Terminal, ctrl_c
+from tests.support.commands import Commands, ctrl_c
 from tests.support.swarms import ONLY_CHECK, SwarmUnderTest
 
 
@@ -30,65 +30,60 @@ def ready(swarmcafe: Commands, project: Project) -> Commands:
     return swarmcafe
 
 
-# ---- auth -----------------------------------------------------------------------------------------------------------
+# ---- login ----------------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.rule("R1.1-1")
-def test_auth_tries_the_sign_in_before_it_saves_it(swarmcafe: Commands, project: Project):
+def test_login_tries_the_sign_in_before_it_saves_it(swarmcafe: Commands, project: Project):
     swarmcafe.configure(project.path)
     home = swarmcafe.home()
-    wrong = swarmcafe("auth", "scripted", stdin="wrong\n")
+    wrong = swarmcafe("login", "scripted", stdin="wrong\n")
     assert wrong.code == 1 and home.sign_in("scripted") is None
-    assert "Authentication required" in wrong.err and "Take any text but" in wrong.err
+    assert "Authentication required" in wrong.err and "Run `swarmcafe login scripted` at a terminal" in wrong.err
     assert "Authentication required: wrong" not in wrong.err + wrong.out  # that's the token
-    good = swarmcafe("auth", "scripted", stdin="  right\n")
+    good = swarmcafe("login", "scripted", stdin="  right\n")
     assert good.code == 0 and good.err == ""
     assert home.sign_in("scripted") == "right" and "right" not in good.out
-    assert good.out.startswith("Take any text but `wrong`")
     (job, _) = swarmcafe.machine().jobs
     assert "wrong" not in str(job)
     assert list(home.sockets.iterdir()) == []
 
 
-def test_auth_keeps_the_old_sign_in_when_the_new_one_is_wrong(ready: Commands):
-    assert ready("auth", "scripted", stdin="wrong").code == 1
+def test_login_keeps_the_old_sign_in_when_the_new_one_is_wrong(ready: Commands):
+    assert ready("login", "scripted", stdin="wrong").code == 1
     assert ready.home().sign_in("scripted") == "right"
 
 
 @pytest.mark.parametrize("given", ["scripted my-token", "scripted --token=my-token", "--token my-token"])
 def test_a_token_in_the_command_isnt_repeated(ready: Commands, given: str):
-    said = ready("auth", *given.split())
+    said = ready("login", *given.split())
     assert said.code == 1 and "my-token" not in said.out + said.err
-    assert "asks for the token" in said.err
+    assert "never takes a token there" in said.err
 
 
-@pytest.mark.parametrize("given", ["auth my-token", "my-token", "--help=my-token", "--=my-token"])
+@pytest.mark.parametrize("given", ["login my-token", "my-token", "--help=my-token", "--=my-token"])
 def test_a_token_in_the_wrong_place_isnt_repeated(ready: Commands, given: str):
     said = ready(*given.split())
     assert said.code == 1 and said.err != "" and "my-token" not in said.out + said.err
 
 
-def test_ctrl_d_instead_of_a_token(ready: Commands, monkeypatch: pytest.MonkeyPatch):
-    def ctrl_d(prompt: str) -> str:
-        raise EOFError
-
-    monkeypatch.setattr("getpass.getpass", ctrl_d)
-    said = ready("auth", "scripted", stdin=Terminal())
-    assert said.code == 1 and "there was no sign-in. Take any text" in said.err
+def test_auth_is_no_command_any_more(ready: Commands):
+    said = ready("auth", "scripted", stdin="another")
+    assert said.code == 1 and "there is no such command" in said.err and "{login,check" in said.err
     assert ready.home().sign_in("scripted") == "right"
 
 
-def test_auth_needs_no_project(swarmcafe: Commands):
+def test_login_needs_no_project(swarmcafe: Commands):
     swarmcafe.configure(None)
-    assert swarmcafe("auth", "scripted", stdin="right").code == 0
+    assert swarmcafe("login", "scripted", stdin="right").code == 0
 
 
-def test_auth_when_the_provider_is_busy_or_used_up(ready: Commands):
+def test_login_when_the_provider_is_busy_or_used_up(ready: Commands):
     """A used-up limit belongs to somebody, so the sign-in is right. Of a busy provider nobody knows."""
-    busy = ready("auth", "scripted", stdin="busy")
+    busy = ready("login", "scripted", stdin="busy")
     assert busy.code == 1 and "Overloaded" in busy.err and "again" in busy.err
     assert ready.home().sign_in("scripted") == "right"
-    used_up = ready("auth", "scripted", stdin="used-up")
+    used_up = ready("login", "scripted", stdin="used-up")
     assert used_up.code == 0 and "limit" in used_up.out
     assert ready.home().sign_in("scripted") == "used-up"
 
@@ -110,7 +105,7 @@ def test_check_says_what_is_ready_and_what_isnt(ready: Commands):
     ready.machine().unbuildable = "no such package: jsut"
     bad = ready("check")
     assert bad.code == 1
-    assert "sign-in for other: there is none. Run `swarmcafe auth other`" in bad.out
+    assert "sign-in for other: there is none. Run `swarmcafe login other`" in bad.out
     assert "no such package: jsut" in bad.out and "Docker: ready" in bad.out
 
 
@@ -238,19 +233,19 @@ CASES: list[tuple[Callable[[Commands], None], str, str, str]] = [
     (an_address, "serve", f"project: {ADDRESS} is an address. Merging there comes later", "Give the path of a folder"),
     (no_files, "serve", "is a repository without any files checked out", "Give the path of an ordinary folder"),
     (no_docker, "serve", "Docker: it isn't running", "Start Docker"),
-    (no_docker, "auth scripted", "Docker: it isn't running", "Start Docker"),
-    (no_sign_in, "serve", "sign-in for scripted: there is none", "Run `swarmcafe auth scripted`"),
+    (no_docker, "login scripted", "Docker: it isn't running", "Start Docker"),
+    (no_sign_in, "serve", "sign-in for scripted: there is none", "Run `swarmcafe login scripted`"),
     (damaged_sign_ins, "serve", "sign-ins.json is damaged", "Remove it"),
-    (damaged_sign_ins, "auth scripted", "sign-ins.json is damaged", "Remove it"),
+    (damaged_sign_ins, "login scripted", "sign-ins.json is damaged", "Remove it"),
     (wrong_settings, "serve", "limits.coders: 0 isn't allowed", "it has to be 1 or more"),
-    (wrong_settings, "auth scripted", "limits.coders: 0 isn't allowed", "it has to be 1 or more"),
+    (wrong_settings, "login scripted", "limits.coders: 0 isn't allowed", "it has to be 1 or more"),
     (no_text, "serve", "isn't text in UTF-8", "Save "),
     (other_tables, "serve", "made with other tables", "`swarmcafe remove --namespace default`"),
-    (nothing, "auth nobody", "there is no such provider", "only scripted, other"),
-    (nothing, "auth scripted", "there was no sign-in", "Take any text"),
+    (nothing, "login nobody", "there is no such provider", "only scripted, other"),
+    (nothing, "login scripted", "there was no token on standard input", "Run `swarmcafe login scripted` at a terminal"),
     (nothing, "serve --namespace a/b", "'a/b' can't be the name of a namespace", "Use letters, digits"),
     (nothing, "remove --namespace x", "there is no namespace x", "There is default"),
-    (nothing, "dance", "there is no such command", "{auth,check,serve,tell,tickets,remove}"),
+    (nothing, "dance", "there is no such command", "{login,check,serve,chat,tickets,remove}"),
     (nothing, "check now", "more than `check` takes", "usage: swarmcafe"),
     (nothing, "", "are required: command", "usage: swarmcafe"),
 ]
@@ -274,7 +269,7 @@ def test_every_refusal_says_how_to_fix_it(ready: Commands, case: tuple[Callable[
 @pytest.mark.rule("R8.1-1")
 def test_namespaces_share_nothing(tmp_path: Path, ready: Commands, project: Project):
     ready.configure(project.path, "other", branch_prefix="others/")
-    assert ready("auth", "scripted", "--namespace", "other", stdin="another").code == 0
+    assert ready("login", "scripted", "--namespace", "other", stdin="another").code == 0
     assert ready.home().sign_in("scripted") == "right" and ready.home("other").sign_in("scripted") == "another"
     first = SwarmUnderTest(ready.root, ready.machine(), [])
     first.open()

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from swarm_cafe.providers import REAL
-from swarm_cafe.runner.commands import ASKED, EVERYONE, OWN
+from swarm_cafe.runner.commands import ASKED, CHAT, EVERYONE, OWN
 from swarm_cafe.runner.request import TEXTS
 from swarm_cafe.runner.roles import forms
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
@@ -63,6 +63,12 @@ def test_a_text_has_the_commands_of_its_role_and_no_others(role: str):
     never = {"answer", "pass"} if role == CODER or role not in ASKED else set[str]()
     said = set(re.findall(r"`swarm ([\w-]+)", text_of(role)))
     assert said == {*EVERYONE, *OWN[role]} - never
+
+
+def test_the_texts_about_the_chat_have_its_commands():
+    """Every request has the first one, and that of a session the other one too."""
+    assert set(re.findall(r"`swarm ([\w-]+)", text_of("talk"))) == set(CHAT)
+    assert set(re.findall(r"`swarm ([\w-]+)", text_of("chat"))) == {"ticket", "note"}
 
 
 @pytest.mark.parametrize("role", ROLES)

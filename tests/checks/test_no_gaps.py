@@ -357,7 +357,7 @@ def repeated(folder: Path, script: Script, core: type[Repeating] = Repeating) ->
 def runs(running: Running) -> None:
     """What only comes in when real agents and gates run: one that is stopped by a limit, and one that checks.
 
-    And what moves nothing: a message and its answer, a note, what was seen in the project's folder, and a change of
+    And what moves nothing: a note, what was seen in the project's folder, and a change of
     protected files.
     """
     world, task = a_ticket(T, S.IN_PROGRESS)
@@ -381,10 +381,6 @@ def runs(running: Running) -> None:
     running.hand(i.FolderSeen, files=("notes.txt",))
     work = running.hand(i.TakeWork, epic, role=PRODUCT_MANAGER, employee="Pia")
     running.hand(i.ProtectedChanged, epic, work=work, sha="e1", files=("docs/design/cart.md",))
-    message = running.hand(i.Tell, text="Is it done?")
-    run = running.hand(i.RunStarted, messages=(message,), employee="Pia", file="messages.ndjson", **model)
-    running.hand(i.Say, text="Not yet", run=run)
-    running.hand(i.RunEnded, run=run, how="handed_in")
 
 
 def repeated_runs(folder: Path) -> set[type]:

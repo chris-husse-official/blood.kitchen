@@ -14,6 +14,9 @@ WORKFLOW = Path(__file__).resolve().parents[2] / "docs/implementation/workflow.m
 FIRST = {"epic": "backlog", "story": "backlog", "task": "ready"}
 AT = "2026-01-01T00:00:00+00:00"
 SHA = "c1"
+# with the index of the search, but without the tables that SQLite keeps its parts in
+TABLES = """SELECT name FROM pragma_table_list
+  WHERE schema = 'main' AND type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%'"""
 MAIN = "m1"
 
 PM, DEV, QA = "product_manager", "dev_lead", "qa_lead"
@@ -369,5 +372,5 @@ class World:
 def contents(store: Store) -> str:
     """Everything that is saved."""
     with store.transaction() as con:
-        tables = [row[0] for row in con.execute("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")]
+        tables = [row[0] for row in con.execute(f"{TABLES} ORDER BY name")]
         return json.dumps({table: [list(row) for row in con.execute(f"SELECT * FROM {table}")] for table in tables})

@@ -179,6 +179,22 @@ def test_a_question_is_printed_and_its_answer_reaches_the_coder(trying: Trying, 
     assert len(with_answer) == 1
 
 
+def test_the_coder_can_write_and_react(trying: Trying, project: Project):
+    home = trying.configure(project)
+    react = "swarm react $(swarm message '#general' Hello | tr -dc 0-9) 👍"
+    lines = f"swarm message '#3' 'It is nearly done'\n{react}\necho one > one\n{HAND_IN}"
+    said = trying(project.path, "A title\n" + plan(lines))
+    assert said.code == 0, said.out
+    there = SwarmUnderTest(trying.root, trying.containers, [], namespace=home.namespace)
+    there.open()
+    assert there.all("SELECT author, text FROM chat_message WHERE told IS NULL ORDER BY id") == [
+        ("Ada", "It is nearly done"),
+        ("Ada", "Hello"),
+    ]
+    assert there.all("SELECT author, emoji FROM chat_reaction") == [("Ada", "👍")]
+    there.close()
+
+
 def test_without_an_answer_it_goes_on_the_next_time(trying: Trying, project: Project):
     trying.configure(project)
     task = "A title\n" + plan(f"echo one > one\nswarm ask dev_lead 'Which colour?'\nnext run\n{HAND_IN}")
@@ -208,7 +224,7 @@ def test_the_sign_in_comes_from_the_namespace_default(trying: Trying, project: P
     home = trying.configure(project)
     trying.variables = {}
     said = trying(project.path, "A title")
-    assert said.code == 1 and "SCRIPTED_SIGN_IN" in said.out and "swarmcafe auth scripted" in said.out
+    assert said.code == 1 and "SCRIPTED_SIGN_IN" in said.out and "swarmcafe login scripted" in said.out
     Home(trying.root, "default").save_sign_in("scripted", "yours")
     assert trying(project.path, "A title\n" + plan(f"echo one > one\n{HAND_IN}")).code == 0
     assert home.sign_in("scripted") == "yours"

@@ -8,12 +8,13 @@
 - [R5.1-3] A new message in a channel is seen by every employee in that channel.
 - [R5.1-4] Employees behave like people: they answer when they're tagged, or when they have something to say.
 - [R5.1-5] Some messages always get an answer, even without a tag:
+  (owner 2026-12-27)
 
 | Where you write | Who answers |
 |---|---|
-| `#product`, or the thread of an epic or story | the product manager |
-| the thread of a task that no coder is working on | the dev lead |
-| the thread of a task a coder is working on | that coder |
+| `#product`, an epic or a story | the product manager |
+| a task that no coder is working on | the dev lead |
+| a task a coder is working on | that coder |
 
 ### T5.2 Who you talk to
 
@@ -29,12 +30,17 @@
 ### T5.4 Employees among themselves
 
 - [R5.4-1] Employees tag each other when they need something.
-- [R5.4-2] After 10 messages between employees in a thread without a word from you, they stop and tell you.
+- [R5.4-2] The limit on messages between employees in a thread without a word from you is only there against endless
+  loops. It's a setting, 50 by default. When a thread reaches it, nobody is woken up there until you write again, and
+  you're told.
+  (owner 2026-12-27)
 
 ### T5.5 Questions that block work
 
-- [R5.5-1] An employee that can't go on asks in the ticket's thread. It asks a colleague first, and you only for what no
-  colleague can know.
-- [R5.5-2] The answer in that thread lets the work continue.
+- [R5.5-1] An employee that can't go on asks in a comment on the ticket. It asks a colleague first, and you only for
+  what no colleague can know.
+  (owner 2026-12-27)
+- [R5.5-2] The answer in the comments lets the work continue.
+  (owner 2026-12-27)
 - [R5.5-3] Whoever is asked can pass the question on by tagging someone else.
 - [R5.5-4] When an employee fails to answer, you're told, with the reason.

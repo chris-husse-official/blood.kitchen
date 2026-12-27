@@ -91,9 +91,9 @@ class Home:
         return self.folder / "ci-cache"
 
     @property
-    def inbox(self) -> Path:
-        """What you told the product manager, as long as the swarm hasn't taken it in."""
-        return self.folder / "inbox"
+    def chat(self) -> Path:
+        """What you wrote in the chat with a command, as long as the swarm hasn't taken it in."""
+        return self.folder / "chat"
 
     @property
     def merge_requests(self) -> Path:
@@ -143,7 +143,7 @@ class Home:
             sign_ins = {name: secret for name, secret in there.items() if isinstance(secret, str)}
             if len(sign_ins) == len(there):
                 return sign_ins
-        again = f"Remove it, and sign in again with `swarmcafe auth <provider>{self.option}`"
+        again = f"Remove it, and sign in again with `swarmcafe login <provider>{self.option}`"
         raise Damaged(f"{self._secrets} is damaged. {again}")
 
     def _write(self, path: Path, text: str, mode: int) -> None:

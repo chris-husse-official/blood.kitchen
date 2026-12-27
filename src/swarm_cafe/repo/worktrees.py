@@ -149,16 +149,28 @@ class Worktrees:
                 self._git.run("update-index", "-z", "--index-info", index=index, input=gone + entry)
             return self._git.run("write-tree", index=index).decode().strip()
 
-    def small(self, ticket: int, commit: str) -> Checkout:
-        """Only the source, for runs that read. It's there until `drop_small`."""
-        path = self._folder / f"small-{ticket}"
+    def small(self, name: str, commit: str, files_of: Path | None = None) -> Checkout:
+        """Only the source, for runs that read. It's there until `drop_small`.
+
+        `files_of`: a worktree in which somebody is working on this commit. The files are as they are there now, but
+        without what Git ignores.
+        """
+        path = self._folder / f"small-{name}"
         with self._lock:
             self._create(path, commit)
+        if files_of is not None:
+            self._git.run("read-tree", "--reset", "-u", self.tree_of(files_of), worktree=path)
+            self._git.run("reset", "--quiet", "--mixed", worktree=path)  # so that Git shows what isn't committed
         return Checkout(path, path / ".git", ())
 
-    def drop_small(self, ticket: int) -> None:
+    def copy(self, name: str, path: Path) -> Checkout:
+        """A small one with the commit and the files that this worktree has now, while somebody is working there."""
+        commit = self._git.run("rev-parse", "--verify", "HEAD^{commit}", worktree=path).decode().strip()
+        return self.small(name, commit, files_of=path)
+
+    def drop_small(self, name: str) -> None:
         with self._lock:
-            self._remove(self._folder / f"small-{ticket}")
+            self._remove(self._folder / f"small-{name}")
 
     # ---- CI ---------------------------------------------------------------------------------------------------------
 

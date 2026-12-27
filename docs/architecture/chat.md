@@ -6,68 +6,186 @@
 ## 1. The way of a message
 
 1. The message is saved, whichever chat it came from.
-2. If it belongs to a ticket, the workflow asks its transitions first. So whoever answers already knows what the message
-   changed.
+2. If you wrote it where a ticket waits for you, it's first decided what it settles. So whoever answers already knows
+   what the message changed. How that works is below.
 3. It's decided who has to wake up.
 4. Everyone who was woken up reads what is new and decides what to do about it.
+
+What one of your messages can settle:
+
+- On a ticket it's your agreement to an epic in Backlog, your approval in Review, or the answer to a question. On an epic
+  it can also be the answer to the question of a ticket below it.
+- In a thread it can only be for an epic that comes from there. An epic comes from a thread, or from the comments on
+  another ticket, when the product manager wrote it because of a message there. It names that message, once, when it
+  writes the epic.
+- When several tickets could be meant, the message counts for none of them. Whoever answers is told which ones wait, and
+  asks.
+- It's saved for what it counts as together with the message. A model then decides whether it really settles that. Until
+  then no session starts at that place, for anybody. Whoever answers is told what was decided, and the ticket's state.
+- After three failed tries of the model the sessions start anyway, and are told that nothing is decided.
+
+Until there is a website, you read and write with `swarmcafe chat`, whether the swarm runs or not:
+
+- It reads the database without changing it. What you write, and up to where you have read, it leaves as files in the
+  namespace's folder. The swarm takes them in, in the order they were written, and removes each once it's saved.
+- Each file has an ID, so one that is still there after a crash counts once.
+- What can't be taken is refused before a file is written, by the same rules that the swarm has. When something becomes
+  wrong only later, such as a channel that is gone after a restart, `serve` says it.
 
 ## 2. Who follows what
 
 - In a channel: all its employees.
-- In a thread: everyone who wrote there or was tagged there. In a ticket's thread, that includes whoever is working on the
-  ticket.
+- In a thread: its channel's employees, and everyone who wrote there or was tagged there.
+- Of a ticket's comments: only those who wrote there or were tagged there, and whoever is working on the ticket. They're
+  shown on the ticket and in no channel.
+- A tag is the employee's name in upper or lower case, with a hyphen for each space, such as `@qa-lead`. It only counts at
+  the beginning of a word and outside of code. `@human` is you, and wakes nobody.
+- The settings refuse an employee whose name can't be written as a tag, such as "Ada (night)".
+- `#12` refers to ticket 12, also only outside of code.
+- An employee starts threads in its own channels and in `#general`. It can answer in any thread and write on any ticket.
+- A channel that isn't in the settings any more can still be read and searched, but takes no new message.
 
 ## 3. First step: who has to wake up
 
 | Message | Who wakes up | How it's decided |
 |---|---|---|
 | anyone's, with a tag | the tagged employee, at once | code |
-| yours, where somebody always answers (T5.1) | that employee, at once | code |
+| yours, where somebody always answers (T5.1) | that employee, once it's decided what it settles | code |
 | yours, any other | whoever it may concern | a model, at once |
 | an employee's, without a tag | whoever it may concern | a model, at most once a minute |
 
+- A message with a tag never needs a model, also when the tag wakes nobody: your own `@human`, or the author's.
+- Somebody always answers in `#product`, and on a ticket: the product manager in `#product` and on an epic or a story,
+  and on a task the coder that works on it, or else the dev lead. If a message settled something, it's the state after
+  that which counts. Of several employees with the role, the one with the fewest runs answers.
+- A reply never waits for the work. When a task has gone back to In Progress and no coder has taken it up again yet, the
+  dev lead answers, also when a coder had it before. That stays so when a coder takes the task right after.
+- A message in `#instructions` and a reaction wake nobody.
 - An employee that expects a reaction has to tag. Its role's instructions say so.
 - Untagged messages of employees are collected. Once a minute at most, one model call goes through all of them, over all
   threads of the swarm. When there are none, there is no call.
 - A call for one of your messages takes along what has been collected so far.
-- The model only answers who has to wake up. It gets the new messages, a little of what was said before, and who follows
-  the thread, with their roles. The usual answer is "nobody".
-- It's the default provider's model for simple work.
+- Only one call runs at a time. A message of yours that comes meanwhile gets the next one, at once.
+- The minute counts from the start of the last call, which is saved, so a restart doesn't shorten it. When the clock was
+  put back and that start lies in the future, it counts from when that is noticed.
+- A call that failed is tried again after 1 minute and after 5. After the third time, the next start or a new message
+  tries again. A new message of yours never waits. A call that was interrupted is no failed try.
+- For whom a message was, by a tag or by which call, is saved. An employee that isn't in the settings any more is never
+  woken up.
+- The model only answers who has to wake up. It gets the new messages by thread, up to 5 messages before them, and who
+  follows the thread, with their roles. The usual answer is "nobody".
+- An answer that leaves out a message, or names somebody who doesn't follow the thread or wrote the message, is a failed
+  try. After the third one you're told.
+- When only the authors themselves follow the threads of all new messages, no model is asked, and nobody wakes up.
+- It's the model that also decides LLM transitions, and while its provider can't be used, calls wait.
+
+When you ask something, somebody wakes up, and usually only one. When it's unclear who, it's the product manager. Between
+employees it's nobody, unless a message clearly needs somebody who isn't tagged. The model gets these examples:
+
+| # | Where | Who writes what | Who wakes up |
+|---|---|---|---|
+| 1 | `#general` | you: "The login page is slow." | product manager |
+| 2 | `#general` | you: "Why do we use SQLite and not Postgres?" | dev lead |
+| 3 | `#general` | you: "Do we test what happens when the disk is full?" | QA lead |
+| 4 | `#general` | you: "What is everyone working on?" | everyone in the channel |
+| 5 | `#general` | you: "Nice work today, thanks!" | nobody |
+| 6 | a thread where the dev lead just explained something to you | you: "And what if two of them run at once?" | dev lead |
+| 7 | the same thread | you: "Ok, makes sense." | nobody |
+| 8 | `#dev` | coder: "The cache is in, check takes 40 seconds now." | nobody |
+| 9 | `#dev` | coder: "The plan says to delete the old table, but the import still reads it." | dev lead |
+| 10 | `#dev` | coder: "I turned off the upload test, it fails now and then." | QA lead |
+| 11 | a thread of the dev lead and a coder | dev lead: "Agreed, then we do it that way." | nobody |
+| 12 | `#dev`, with the product manager in it | QA lead: "The story doesn't say what happens to orders without an address." | product manager |
 
 ## 4. Second step: what is relevant for me
 
 - An employee that was woken up gets one session, with everything that is new for it since it last looked, over all its
   channels and threads.
+- New is what others wrote in all that it follows and it hasn't handled in an earlier session.
 - It decides for itself what is relevant: it answers, does something about it, or does nothing.
-- Then all of it counts as read, so nothing wakes it up twice.
+- Then all of it counts as handled, so nothing wakes it up twice.
+- A session that failed or was interrupted handles nothing. It's tried again like a call, for each employee on its own.
+  After the third time, the next start or something new that wakes it up tries again.
 - An employee has only one session at a time for a thread. What is written there meanwhile comes right after. Its other
   threads don't have to wait for that.
-- If somebody wrote in the thread while an employee was preparing its answer, it's shown that first and decides again. So
-  nobody repeats what was just said.
+- If somebody wrote in the thread while an employee was preparing its answer, the answer isn't saved. The employee is
+  shown what is new and decides again. So nobody repeats what was just said.
+- A message of yours that a model still has to decide about isn't shown to a session that is already running, and doesn't
+  hold up its answer. The next session gets it, together with what it settled.
 
 ## 5. Writing to an employee that's working
 
-- It answers in a second session, which can see what the first one has done so far. So you never wait for the work to end.
-- The working session gets the message together with its next command to the swarm, so it can take it into account.
+- It answers in a second session, so you never wait for the work to end. That session reads the end of what the first one
+  has said and done so far. When the messages are about the same epic, or about no ticket, it also has a copy of the
+  first one's files, with what isn't committed yet. What it changes there doesn't get into the work.
+- The working session gets what others write on its ticket together with the reply to its next command to the swarm, each
+  message once, so it can take it into account.
+- Only the session in the chat answers a message, and only there it counts as handled.
 
 ## 6. Limits
 
-- The core counts the employees' messages in a thread since your last one. After 10, nobody is woken up there any more, not
-  even by a tag, and you're told. Your next message starts the count again.
+- The core counts the employees' messages in a thread, or on a ticket, since your last one. At `limits.thread_messages`,
+  50 by default, nobody is woken up there any more, not even by a tag, and you're told. Reactions don't count.
+- Your next message starts the count again, and the tags that waited wake up whom they name.
+- What is written there meanwhile waits for no call and comes along in no session. A session that is already running may
+  still post. Other threads go on.
 - When an employee was tagged or has to answer and fails to, you're told why.
+- What you're told (section 11) doesn't count.
 
 ## 7. What a session gets to read
 
-- The thread, its ticket, and everything you wrote in `#instructions`.
-- If a thread is very long, it gets the beginning and the latest part, and can look up the rest.
+- The thread, its ticket, the epics that come from it, and everything you wrote in `#instructions`. A message there that
+  was replaced is left out. The instructions are part of every agent's request, also outside of the chat.
+- If a thread is very long, it gets the first 5 messages and the last 20, and can look up the rest. A message that it
+  has to answer is never left out.
 
 ## 8. Messages don't change
 
 - A message can't be changed, because others may already have answered it or worked with it.
 - To correct one, write a new message that links to the old one and says that it replaces it. It's handled like any other
-  new message.
+  new message. Only the author can do that, and in the same thread or on the same ticket.
+- Tags and reactions don't change either. The same reaction of somebody to a message counts once.
+- A reaction that isn't an emoji is refused.
 - If a message is changed in an external chat, the swarm ignores that.
 
 ## 9. Search
 
 - Messages and tickets are searched with SQLite's full-text search, by you on the website and by employees with a command.
+- Found is what has all the words, the newest first. Upper case and accents don't matter, so `Muller` finds `Müller`.
+- Whatever is typed is taken as words, never as search syntax.
+- A ticket is found by its title and its latest text, rules or plan. The index changes together with the ticket.
+
+## 10. Questions about tickets
+
+- A question that an agent asks about its ticket, the answer to it, and passing it on are each one message on the ticket.
+  It's saved together with what it does to the ticket.
+- A question and passing it on tag whoever is asked: of several employees with the role, the one with the fewest runs.
+  That one answers, unless it isn't in the settings any more. Then anybody with the role does.
+- That tag starts no session in the chat. The question is work for the one who is tagged, so it's answered once.
+- A question to you tags `@human`, and is new for you.
+- You pass a question on by tagging an employee in what you write there, when a model says that it's no answer. The first
+  one you tag is asked, instead of being woken up, and any others are woken up as usual. If the model decides on several
+  of your messages at once, the last one with a tag counts, and none of them wakes up the one who is asked.
+  You can also give it back to whoever passed it to you, which an employee can't.
+- When the model says that it's an answer, it is one, and whoever is tagged is woken up as usual.
+- When you tag whoever asked, you want to know more. The question stays yours, and the one who asked is woken up.
+
+## 11. What you're told
+
+| What | Where | Who says it |
+|---|---|---|
+| an epic is merged | in the thread or on the ticket that it comes from, or else on the epic | product manager |
+| an epic waits for your approval | on the epic | product manager |
+| the team can't solve something, or a model can't decide what you said | on the ticket | product manager |
+| an employee failed to answer | in that thread or on that ticket | product manager |
+| the employees reached the limit on messages | in that thread or on that ticket | engineering manager |
+| a usage limit is reached or a sign-in is refused, with how much waits and until when | in `#general` | engineering manager |
+| something is in the way in the project's folder | in `#general` | engineering manager |
+| no model could say who has to wake up | in `#general` | engineering manager |
+
+- It says what happened, what that holds up, and what you can do.
+- Each problem is one message, also after a restart. When it was over and comes back, it's told again. A provider's
+  problem is over when a run that was started after it began succeeds.
+- It wakes nobody and needs no model, so it also works while no model can be asked.
+- What an employee asks you is its own message, also whether you agree to an epic. Nothing is written beside it.
+- `serve` prints all of it too.

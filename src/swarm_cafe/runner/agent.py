@@ -12,6 +12,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
+from swarm_cafe.chat import reading
+from swarm_cafe.chat.chat import Place, Post, React
+from swarm_cafe.chat.waking import handed_in_by
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import (
     Ask,
@@ -26,13 +29,13 @@ from swarm_cafe.core.inputs import (
     Review,
     RunEnded,
 )
-from swarm_cafe.core.messages import Message, handed_in_by
 from swarm_cafe.core.runs import Work
 from swarm_cafe.core.shown import Shown
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout
-from swarm_cafe.runner.commands import Misused, Refused, listed, refusal, reminder
+from swarm_cafe.runner import request
+from swarm_cafe.runner.commands import Misused, Refused, answer_reminder, listed, refusal, reminder
 from swarm_cafe.runner.containers import ContainersFailed, Job, Mount, Running, workplace
 from swarm_cafe.runner.desk import Shop
 from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, GateRun
@@ -60,7 +63,7 @@ class Ending:
 
 
 MOVED_ON = Ending("interrupted", "the ticket has moved on", "moved_on")
-ANSWERED = Ending("handed_in", "the product manager went through your messages")
+WENT_THROUGH = Ending("handed_in", "went through what is new")
 
 
 class Part(Protocol):
@@ -87,7 +90,7 @@ class Part(Protocol):
 
 
 class Session:
-    """An agent in its container, whatever it's for. What that is, `AgentRun` and `MessagesRun` say."""
+    """An agent in its container, whatever it's for. What that is, its subclasses say."""
 
     name: str  # what it's for, as you read it
     key: str  # begins the ID of all that it hands in, and names its folder
@@ -96,9 +99,9 @@ class Session:
 
     def __init__(self, shop: Shop, number: int, employee: Employee, provider: Provider, secret: str, file: Path):
         self.employee = employee
+        self.number = number
         self.record = Record(file, secret)
         self._shop = shop
-        self._number = number
         self._provider = provider
         self._secret = secret
         self._started = shop.clock()
@@ -129,6 +132,9 @@ class Session:
         """What the core gets at the end."""
         raise NotImplementedError
 
+    def _save_end(self, core: Core, given: RunEnded) -> None:
+        core.hand_in(given)
+
     def _stopped_by_itself(self) -> Reply:
         """Its turn has ended, and it hasn't said that it's finished."""
         raise NotImplementedError
@@ -138,6 +144,11 @@ class Session:
     @property
     def decided(self) -> bool:
         return self._ending is not None
+
+    @property
+    def checkout(self) -> Checkout | None:
+        """Where it works. None: that isn't ready yet."""
+        return self._checkout
 
     def stop(self, ending: Ending) -> None:
         """Doesn't wait for it."""
@@ -160,12 +171,13 @@ class Session:
     def _work_on_it(self) -> None:
         shop = self._shop
         self._checkout = checkout = self._part.workplace()
-        self._request = self._part.request()
+        wanted = shop.desk.ask(lambda core: core.chat.instructions())
+        self._request = request.with_instructions(self._part.request(), wanted)
         mounts, variables = workplace(checkout, shop.home, shop.settings.tools, self._part.caches)
         socket = shop.home.sockets / self.key / Path(SOCKET).name
         model = self.employee.model
         job = Job(
-            name=f"run-{self._number}",
+            name=f"run-{self.number}",
             command=(PYTHON, f"{INSIDE}/agent.py", model.effort or "", *self._provider.agent(model)),
             folder=checkout.path,
             mounts=(*mounts, Mount(socket.parent, target=Path(SOCKET).parent)),
@@ -215,7 +227,7 @@ class Session:
         except OSError as error:
             shop.say(f"{self.name}: the end of its run couldn't be written. {error}")
         given = self._ended(ending)
-        shop.desk.ask(lambda core: core.hand_in(given))
+        shop.desk.ask(lambda core: self._save_end(core, given))
         shop.say(f"{self.name}: {_said(ending)}")
 
     def _decide(self, ending: Ending) -> None:
@@ -300,7 +312,13 @@ class Session:
                 reply = Reply(False, str(error))
             except GitFailed as error:
                 reply = Reply(False, f"The files can't be read as they are. {error}")
-            return replace(reply, text="\n".join([*self._slots, "", reply.text])) if self._slots else reply
+            if self._slots:
+                reply = replace(reply, text="\n".join([*self._slots, "", reply.text]))
+            return reply if reply.ends or self._ending is not None else self._with_news(reply)
+
+    def _with_news(self, reply: Reply) -> Reply:
+        """What it has to know beside what the command says."""
+        return reply
 
     # ---- for its part -----------------------------------------------------------------------------------------------
 
@@ -363,6 +381,19 @@ class Session:
         with self.undecided() as goes_on:
             return self._ask(given, save) if goes_on else (None, False)
 
+    def write(self, given: Post | React) -> int | None:
+        """In the chat. Gives back its number, or None when the run is over. `NotAllowed` says why it isn't taken."""
+
+        def save(core: Core) -> int | None:
+            return core.chat.hand_in(given) if self._is_mine(core) else None
+
+        with self.undecided() as goes_on:
+            return self._shop.desk.ask(save) if goes_on else None
+
+    def read(self, place: Place) -> list[reading.Message]:
+        """All that was written there."""
+        return self._shop.desk.ask(lambda core: core.chat.messages(place))
+
     def _ask[T](self, given: Input, save: Callable[[Core], T]) -> T:
         try:
             return self._shop.desk.ask(save)
@@ -402,6 +433,7 @@ class AgentRun(Session):
         self.before = before
         self._order = order
         self._reminded = False
+        self._read_until = number  # what was written on its ticket up to this event
         self._part = part(self)
 
     def _is_mine(self, core: Core) -> bool:
@@ -409,7 +441,7 @@ class AgentRun(Session):
         return work is not None and work.id == self.work.id
 
     def _ended(self, ending: Ending) -> RunEnded:
-        return ended(self._number, self.work, ending, self._cost)
+        return ended(self.number, self.work, ending, self._cost)
 
     def _stopped_by_itself(self) -> Reply:
         if self._reminded:
@@ -419,6 +451,20 @@ class AgentRun(Session):
         self._trouble = None
         self.record.say("reminded", self._shop.clock())
         return Reply(True, reminder(self._part.commands))
+
+    def _with_news(self, reply: Reply) -> Reply:
+        """What others have written on the ticket meanwhile. Another session answers that."""
+        new = self._shop.desk.ask(self._take_new)
+        if not new:
+            return reply
+        said = request.meanwhile(self.ticket, new, self.employee.name, self._shop.settings.team)
+        return replace(reply, text=f"{reply.text}\n\n{said}".lstrip())
+
+    def _take_new(self, core: Core) -> list[reading.Message]:
+        """Each message is taken once."""
+        new = core.chat.written_on(self.ticket.id, self._read_until, self.employee.name)
+        self._read_until = max((message.id for message in new), default=self._read_until)
+        return new
 
     def check(self, tree: str) -> tuple[GateRun | None, str]:
         return self.gate(CHECK, tree, lambda: self._shop.worktrees.tree(self.ticket.epic))
@@ -459,7 +505,7 @@ class AgentRun(Session):
             checkout,
             now,
             order=self._order,
-            run=self._number,
+            run=self.number,
             on_line=on_line,
             on_wait=on_wait,
             stop=self._over,
@@ -477,26 +523,33 @@ class AgentRun(Session):
         return result, after
 
 
-class MessagesRun(Session):
-    """For what you told the product manager. It ends when the agent has nothing left to do or to say."""
+class ChatRun(Session):
+    """For an employee that was woken up in the chat. It ends when nothing is left to do or to say."""
 
     def __init__(
         self,
         shop: Shop,
-        messages: tuple[Message, ...],
+        messages: tuple[reading.Message, ...],
         number: int,
         employee: Employee,
         provider: Provider,
         secret: str,
         file: Path,
-        part: Callable[[MessagesRun], Part],
+        works: tuple[AgentRun, ...],
+        part: Callable[[ChatRun], Part],
     ):
+        """`messages`: what is new for it. `works`: what the employee is working on at the same time."""
         super().__init__(shop, number, employee, provider, secret, file)
-        self.name = "your messages"
+        self.name = f"{employee.name} in the chat"
         self.key = handed_in_by(number).removesuffix("-")
         self.messages = messages
-        self.number = number
+        self.works = works
+        self._reminded = False
         self._part = part(self)
+
+    def read(self, place: Place) -> list[reading.Message]:
+        """It has seen it then, and has to answer what is for it there."""
+        return self._shop.desk.ask(lambda core: core.chat.read(self.number, place))
 
     def _is_mine(self, core: Core) -> bool:
         return True  # nothing that happens to a ticket ends it
@@ -504,9 +557,23 @@ class MessagesRun(Session):
     def _ended(self, ending: Ending) -> RunEnded:
         return ended_without_work(self.number, None, ending, self._cost)
 
+    def _save_end(self, core: Core, given: RunEnded) -> None:
+        core.chat.end_session(self.number, given)
+        self._shop.reached("session saved")
+
     def _stopped_by_itself(self) -> Reply:
-        self._decide(ANSWERED)
-        return OVER
+        left = [message.id for message in self._shop.desk.ask(lambda core: core.chat.unanswered(self.number))]
+        if not left:
+            self._decide(WENT_THROUGH)
+            return OVER
+        if self._reminded:
+            which = listed([str(number) for number in left])
+            self._decide(Ending("failed", f"it stopped without an answer to message {which}, also after a reminder"))
+            return OVER
+        self._reminded = True
+        self._trouble = None
+        self.record.say("reminded", self._shop.clock())
+        return Reply(True, answer_reminder(left))
 
 
 # ---- what the core gets, also after a crash -------------------------------------------------------------------------
@@ -531,7 +598,7 @@ def ended(run: int, work: Work, ending: Ending, cost: float | None = None) -> Ru
 
 
 def ended_without_work(run: int, ticket: int | None, ending: Ending, cost: float | None = None) -> RunEnded:
-    """Of a run about messages, or of a model that had to decide something about a ticket."""
+    """Of a run in the chat, or of a model that had to decide something about a ticket."""
     return RunEnded(
         id=f"run-{run}-ended",
         ticket=ticket,

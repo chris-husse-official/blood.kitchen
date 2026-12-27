@@ -19,7 +19,7 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
 
 | What | Limited by |
 |---|---|
-| coders | the maximum number of coders in the settings |
+| coders that build | the maximum number of coders in the settings. A coder that answers in the chat, or a question on a ticket, doesn't count |
 | gates | how many runs of each gate may go on at once on the machine, set for each gate, and one where nothing is set |
 
 ## 3. Gates
@@ -62,12 +62,19 @@ conflict in protected files, which the product manager solves, comes with the ta
 followed by the ticket's number.
 
 - Answers to questions between employees go with the reviews, because a ticket that is nearly done may wait for them.
-- Answers to you never wait for a coder to finish: only coders count towards the maximum number of coders.
+  Whoever is tagged in the question answers it, and nobody else of that role takes it. A coder that answers one doesn't
+  count as a coder at work.
+- An employee's session for the chat is an answer to you when one of your messages woke it up. Otherwise it goes
+  with the reviews.
+- Such a session is for one certain employee, so nobody else of its role takes it. It waits only while that employee's
+  provider can't be used. It doesn't count as a coder at work, also when it's a coder's.
+- Answers to you never wait for a coder to finish: only coders that build count towards the maximum number of coders.
 - An employee can have several runs at once. Of several employees with the same role, the one with the fewest runs is
   taken.
 - Work that changes or builds something in an epic's worktree takes turns.
 - No epic is merged into `main` while something is in the way in the project's folder.
-- LLM transitions wait while the provider of their model can't be used.
+- LLM transitions and wake-up calls wait while the provider of their model can't be used.
+- There is at most one wake-up call at a time. When one is due is in [Chat](chat.md).
 
 ## 5. When the next epic starts
 
@@ -96,7 +103,10 @@ Work for other providers goes on.
 
 The third failed try doesn't always make a ticket stuck:
 
-- **A model's decision, and your messages:** you're told. It's tried again at the next start, or once something new is said.
+- **A model's decision, and a wake-up call:** you're told. It's tried again at the next start, or once
+  something new is said.
+- **An employee's session in the chat:** you're told who couldn't answer, and why. It's tried again at the next start,
+  or once something new wakes that employee up.
 - **An answer to a question:** when nobody could answer it, the question goes to you.
 
 ## 7. Measuring

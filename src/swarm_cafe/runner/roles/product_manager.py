@@ -1,6 +1,6 @@
 """The product manager starts epics, reviews them when they're built, and alone changes protected files."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -11,35 +11,31 @@ from swarm_cafe.core.inputs import (
     Cancel,
     CheckedAgainstMain,
     ConflictSolved,
-    Note,
     ProtectedChanged,
     Reorder,
-    Say,
 )
-from swarm_cafe.core.messages import Message
 from swarm_cafe.core.runs import Work
 from swarm_cafe.core.shown import Conflict, Shown
 from swarm_cafe.repo.epics import Misfits
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 from swarm_cafe.runner import record, request
-from swarm_cafe.runner.agent import OVER, AgentRun, Command, Ending, MessagesRun, Session
-from swarm_cafe.runner.commands import Misused, Problems, Refused, split
+from swarm_cafe.runner.agent import OVER, AgentRun, ChatRun, Command, Ending, Session
+from swarm_cafe.runner.commands import Misused, Problems, Refused, as_number, split
 from swarm_cafe.runner.desk import Shop, output
 from swarm_cafe.runner.gates import BROKE, STOPPED
 from swarm_cafe.runner.roles import forms
+from swarm_cafe.runner.roles.chat import Chats
 from swarm_cafe.runner.roles.shared import ASK, Answers, Does, InTheEpic, Reviews, no_result, only_file, the_message
 from swarm_cafe.runner.tool import Reply
 from swarm_cafe.workflow.types import PRODUCT_MANAGER
 
+EPIC = "Use `swarm epic <file>`. `--for <message>` says which message a new one comes from."
 ORDER = "Use `swarm order <epic> <epic>…`, the first one first. They swap their places."
 CANCEL = 'Use `swarm cancel <number> "<why>"`, for an epic or a story.'
 START = "`swarm start` takes nothing else. When something has to be settled first, use `swarm ask`."
 PROTECT = 'Use `swarm protect --message "<what you changed>"`.'
-SAY = 'Use `swarm say "<text>"`, or `swarm say <number> "<text>"` about a ticket.'
 AGREED = 'Use `swarm agreed <epic> "<the owner\'s words>"`, only when that was a clear yes.'
-NOTE = 'Use `swarm note <number> "<text>"`.'
-SMALL = 0  # the small worktree for messages, as others have the number of their ticket. No ticket has this one
 PLANNED = "A coder will have to put that right"
 WITH_A_FINDING = "A coder puts that right only when your review has a finding for it, so hand one in"
 SOLVED = Ending("handed_in", "the product manager solved the conflict in the protected files")
@@ -48,16 +44,32 @@ SOLVED = Ending("handed_in", "the product manager solved the conflict in the pro
 class Epics:
     """What the product manager can do with epics in every request."""
 
-    def __init__(self, run: Session, shop: Shop):
+    def __init__(self, run: Session, shop: Shop, wishes: Sequence[int] = ()):
+        """`wishes`: one new message of each place that it's about, where a new epic can come from."""
         self._run = run
         self._shop = shop
+        self._wishes = wishes
         self.commands: Mapping[str, Command] = {"epic": self._epic, "order": self._order, "cancel": self._cancel}
 
     def _epic(self, words: list[str]) -> Reply:
         run, shop = self._run, self._shop
-        there = forms.epic(run.file(only_file(words, "Use `swarm epic <file>`.")))
+        wrong = Problems(EPIC)
+        alone, given = split(wrong, words, "--for")
+        wished_in = None
+        for value in given.get("--for", [])[-1:]:
+            wished_in = as_number(value)
+            if wished_in is None:
+                wrong.misused(f"{value!r} isn't the number of a message")
+        wrong.done()
+        there = forms.epic(run.file(only_file(alone, EPIC)))
+        if there.ticket is None and wished_in is None and self._wishes:
+            if len(self._wishes) > 1:
+                wrong.misused("this session is about several threads or tickets, so say which message it comes from")
+            wrong.done()
+            wished_in = self._wishes[0]
         # which approval it needs is decided now, and later settings don't change it
-        event, goes_on = run.hand_on(replace(there, id=run.id("epic"), approval=shop.settings.approval))
+        values = {"id": run.id("epic"), "approval": shop.settings.approval, "wished_in": wished_in}
+        event, goes_on = run.hand_on(replace(there, **values))
         if event is None or not goes_on:
             return OVER
         shop.reached("epic written")
@@ -70,10 +82,10 @@ class Epics:
 
     def _order(self, words: list[str]) -> Reply:
         run, wrong = self._run, Problems(ORDER)
-        wrong.misused(*(f"{word!r} isn't the number of an epic" for word in words if not word.isdecimal()))
+        wrong.misused(*(f"{word!r} isn't the number of an epic" for word in words if as_number(word) is None))
         if len(words) < 2:
             wrong.misused("an order needs two epics or more")
-        epics = tuple(int(word) for word in words if word.isdecimal())
+        epics = tuple(number for word in words if (number := as_number(word)) is not None)
         given = Reorder(id=run.id("order"), epics=epics, role=PRODUCT_MANAGER)
         wrong.add(*run.refusals(given))
         wrong.done()
@@ -81,9 +93,10 @@ class Epics:
         return OVER if event is None else Reply(True, f"They come in this order now: {', '.join(words)}.")
 
     def _cancel(self, words: list[str]) -> Reply:
-        if not words or not words[0].isdecimal():
+        number = as_number(words[0]) if words else None
+        if number is None:
             raise Misused(CANCEL)
-        run, number, why, wrong = self._run, int(words[0]), " ".join(words[1:]).strip(), Problems(CANCEL)
+        run, why, wrong = self._run, " ".join(words[1:]).strip(), Problems(CANCEL)
         if not why:
             wrong.misused("the reason is missing")
         given = Cancel(id=run.id("cancel"), ticket=number, role=PRODUCT_MANAGER, text=why)
@@ -299,100 +312,27 @@ class Solves(InTheEpic):
             return run.hand_in(given, SOLVED, f"It's solved.{said_of_it}".rstrip("."))
 
 
-class GoesThroughMessages:
-    """What the owner said, about any ticket or about none. It's finished when nothing is left to do or to say."""
+class ChatsAboutEpics(Chats):
+    """In the chat: a wish becomes an epic, and the owner's yes is handed in."""
 
-    def __init__(self, run: MessagesRun, shop: Shop):
-        self.limit = shop.settings.limits.answer
-        self.caches = shop.home.caches
-        self.commands: Mapping[str, Command] = {
-            "say": self._say,
-            "agreed": self._agreed,
-            **Epics(run, shop).commands,
-            "ticket": self._ticket,
-            "note": self._note,
-        }
-        self._run = run
-        self._shop = shop
-        about = {message.ticket for message in run.messages}
-        self._about = about.pop() if len(about) == 1 else None  # the ticket of all of them
+    def __init__(self, run: ChatRun, shop: Shop):
+        super().__init__(run, shop)
+        about_epics = Epics(run, shop, [*{message.place: message.id for message in run.messages}.values()])
+        self.commands = {**self.commands, **about_epics.commands, "agreed": self._agreed}
 
-    def workplace(self) -> Checkout:
-        """On the epic's branch when all of them are about one that has a branch."""
-        worktrees, epics = self._shop.worktrees, self._shop.desk.ask(self._epics)
-        only = next(iter(epics)) if len(epics) == 1 else None
-        branch = None if only is None else worktrees.central.commit(worktrees.central.epic(only))
-        return worktrees.small(SMALL, branch or self._shop.epics.main())
-
-    def _epics(self, core: Core) -> set[int | None]:
-        """That the messages are about. None: one is about no ticket."""
-        places = [None if one.ticket is None else core.place(one.ticket) for one in self._run.messages]
-        return {None if place is None else place.epic for place in places}
-
-    def request(self) -> str:
-        new = self._run.messages
-
-        def look(core: Core) -> tuple[list[Message], list[Shown], list[Shown], list[str]]:
-            before = {one.id: one for about in {None, *self._epics(core)} for one in core.conversation(about)}
-            for one in new:
-                before.pop(one.id, None)
-            numbers = sorted({one.ticket for one in new if one.ticket is not None})
-            about, epics = (
-                [there for ticket in tickets if (there := core.shown(ticket)) is not None]
-                for tickets in (numbers, [epic.id for epic in core.open_epics()])
-            )
-            return [before[id] for id in sorted(before)], about, epics, core.begun([one.id for one in new])
-
-        return request.messages(self._run.employee, new, *self._shop.desk.ask(look))
-
-    def over(self, ending: Ending) -> None:
-        self._shop.worktrees.drop_small(SMALL)
-
-    def _say(self, words: list[str]) -> Reply:
-        number, text = self._numbered(words, SAY)
-        ticket = self._about if number is None else number
-        given = Say(id=self._run.id("say"), ticket=ticket, text=text, run=self._run.number)
-        event, _ = self._run.hand_on(given)
-        if event is None:
-            return OVER
-        self._shop.reached("said")
-        self._shop.say(f"product manager{'' if ticket is None else f', about {ticket}'}: {text}")
-        return Reply(True, "The owner sees it.")
+    def epics(self, core: Core) -> list[Shown] | None:
+        return [there for epic in core.open_epics() if (there := core.shown(epic.id)) is not None]
 
     def _agreed(self, words: list[str]) -> Reply:
-        number, text = self._numbered(words, AGREED)
-        if number is None:
+        """Nobody knows here which epic is meant, so it comes first."""
+        number = as_number(words[0].removeprefix("#")) if words else None
+        text = " ".join(words[1:]).strip()
+        if number is None or not text:
             raise Misused(AGREED)
         event, _ = self._run.hand_on(Agree(id=self._run.id("agreed"), ticket=number, text=text))
-        return (
-            OVER if event is None else Reply(True, f"It's noted that the owner agreed to epic {number} as it is now.")
-        )
-
-    def _ticket(self, words: list[str]) -> Reply:
-        if len(words) != 1 or not words[0].isdecimal():
-            return Reply(False, "Use `swarm ticket <number>`.")
-        there = self._shop.desk.ask(lambda core: core.shown(int(words[0])))
-        return Reply(False, f"There is no ticket {words[0]}.") if there is None else Reply(True, request.ticket(there))
-
-    def _note(self, words: list[str]) -> Reply:
-        number, text = self._numbered(words, NOTE)
-        ticket = self._about if number is None else number
-        if ticket is None:
-            raise Misused(NOTE)
-        who: dict[str, Any] = {"role": PRODUCT_MANAGER, "employee": self._run.employee.name}
-        event, _ = self._run.hand_on(Note(id=self._run.id("note"), ticket=ticket, text=text, **who))
-        return (
-            OVER if event is None else Reply(True, f"It's noted on ticket {ticket}. Everybody who works on it sees it.")
-        )
-
-    @staticmethod
-    def _numbered(words: list[str], usage: str) -> tuple[int | None, str]:
-        """A text, and the ticket before it if there is one."""
-        number = int(words[0]) if len(words) > 1 and words[0].isdecimal() else None
-        text = " ".join(words if number is None else words[1:]).strip()
-        if not text:
-            raise Misused(usage)
-        return number, text
+        if event is None:
+            return OVER
+        return Reply(True, f"It's noted that the owner agreed to epic {number} as it is now.")
 
 
 # ---- what the core gets, also after a crash -------------------------------------------------------------------------

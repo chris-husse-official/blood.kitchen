@@ -12,7 +12,7 @@ from swarm_cafe.runner.desk import Shop
 from swarm_cafe.runner.roles import forms
 from swarm_cafe.runner.roles.shared import Answers, Does, one_file, only_file
 from swarm_cafe.runner.tool import Reply
-from swarm_cafe.workflow.types import DEV_LEAD, Level
+from swarm_cafe.workflow.types import Level
 
 ANSWER = 'Use `swarm answer "<your answer>" [--plan <file>]`.'
 
@@ -23,13 +23,13 @@ class Plans(Does):
         self.commands = {"plan": self._plan, **self.commands}
 
     def workplace(self) -> Checkout:
-        return self.shop.worktrees.small(self.ticket.id, self.shop.worktrees.newest(self.epic))
+        return self.shop.worktrees.small(str(self.ticket.id), self.shop.worktrees.newest(self.epic))
 
     def request(self) -> str:
         return request.plan(self.run.employee, self.ticket)
 
     def over(self, ending: Ending) -> None:
-        self.shop.worktrees.drop_small(self.ticket.id)
+        self.shop.worktrees.drop_small(str(self.ticket.id))
 
     def _plan(self, words: list[str]) -> Reply:
         tasks = forms.plan(self.run.file(only_file(words, "Use `swarm plan <file>`.")))
@@ -60,7 +60,7 @@ class Decides(Answers):
                 if others:
                     wrong.add("the plan of a task that goes on has exactly one task. Use `swarm replace` for others")
                     plan = None
-        answer = Answered(id=self._id("answer"), ticket=self.ticket.id, role=DEV_LEAD, text=text, plan=plan)
+        answer = Answered(id=self._id("answer"), ticket=self.ticket.id, text=text, plan=plan, **self.who)
         wrong.add(*self.run.refusals(answer))
         wrong.done()
         return self.answered(answer)

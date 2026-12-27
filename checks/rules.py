@@ -56,7 +56,7 @@ def tests(folder: Path = stamp.ROOT / "tests") -> Marked:
 def refusals(schema: str) -> set[str]:
     """The name of everything that the database refuses, however it's written."""
     schema = re.sub(r"--.*", "", schema)
-    named = re.findall(r"""RAISE\s*\(ABORT, '([^']+)'\)|CONSTRAINT (\w+)|UNIQUE INDEX "?([\w-]+)""", schema)
+    named = re.findall(r"""RAISE\s*\(ABORT, '([^']+)'\)|CONSTRAINT "?([\w-]+)|UNIQUE INDEX "?([\w-]+)""", schema)
     return {name for found in named for name in found if name}
 
 

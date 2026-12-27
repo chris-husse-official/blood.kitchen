@@ -43,8 +43,8 @@ All three machines have these. The diagrams leave them out.
 - **Applies when** the reply comes from the one who was asked, or from you, and the work can go on with it. Whoever a
   question was passed on to is the one who is asked from then on.
 - **Doesn't apply when** the reply asks something back, or only says that an answer will come. Passing a question on is no
-  reply: the ticket stays Blocked, and the question never goes back to somebody who passed it on, except to you. After 3
-  failed tries to answer it, it's passed on to you.
+  reply: the ticket stays Blocked, and the question never goes back to somebody who passed it on, except to you, or by
+  you. After 3 failed tries to answer it, it's passed on to you.
 - **Example, applies:** "Use the existing table, no new one."
 - **Example, doesn't apply:** "Good question, let me check with Ada."
 

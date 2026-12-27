@@ -72,9 +72,17 @@ REPLAYED = "tests/checks/test_replay.py"
 REPLAYS = [sys.executable, "-m", "pytest", REPLAYED, "-m", "tlc"]
 # the histories themselves aren't committed, so this is all that they come from, and the models
 HISTORIES = [*CODE, "docs/implementation/epics.*", "tests/support/*.py", "tests/epics/*.py", PLUGIN]
-# the crashes play whole epics, so they read the code and the scripted team
-CRASHED = [*CODE, "tests/support/*.py", "tests/crash/*.py", PLUGIN]
-CRASHES = [sys.executable, "-m", "pytest", "tests/crash", "-n"]
+# the crashes play whole epics and a conversation, so they read the code and the scripted team. In one of them the whole
+# swarm runs, which also reads its texts
+CRASHED_TOO = ["tests/chat/test_crashes.py", "tests/runner/test_whole_epic.py"]
+CRASHED = [
+    *CODE,
+    *("src/**/*.md", "src/**/*.toml", "src/**/*.sh"),
+    *("tests/support/*.py", "tests/crash/*.py", *CRASHED_TOO),
+    *("tests/repo/conftest.py", "tests/runner/conftest.py", "tests/chat/conftest.py"),
+    PLUGIN,
+]
+CRASHES = [sys.executable, "-m", "pytest", "tests/crash", *CRASHED_TOO, "-n"]
 # whole epics with the stand-in for the containers, which play them too
 DETOURED = [*CODE, "tests/support/*.py", "tests/repo/conftest.py", "tests/docker/*.py", PLUGIN]
 DETOURS = [sys.executable, "-m", "pytest", "tests/docker/test_whole_epic.py", "-n", "8", "--dist", "worksteal", "-m"]

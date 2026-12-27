@@ -295,14 +295,15 @@ CREATE UNIQUE INDEX OneAgentAtATime ON work (ticket) WHERE ended IS NULL;
 
 -- ---- runs -----------------------------------------------------------------------------------------------------------
 
--- An agent that was started for a piece of work, or for new messages, or a model that was asked to decide something.
+-- An agent that was started for a piece of work or for the chat, or a model that was asked to decide
+-- something. In the chat, a call asks a model who has to wake up, and a session is an employee that was woken up.
 -- What happened in it is in its file.
 CREATE TABLE run (
   id INTEGER PRIMARY KEY REFERENCES event (id),
   work INTEGER REFERENCES work (id),
   question INTEGER REFERENCES llm_question (id),
-  messages TEXT CHECK (json_type(messages) = 'array' AND messages <> '[]'),
-  ticket INTEGER REFERENCES ticket (id), -- NULL: messages can be about several, or about none
+  chat TEXT CHECK (chat IN ('call', 'session')),
+  ticket INTEGER REFERENCES ticket (id), -- NULL: the chat can be about several, or about none
   employee TEXT NOT NULL,
   role TEXT NOT NULL,
   provider TEXT NOT NULL,
@@ -316,13 +317,13 @@ CREATE TABLE run (
   cost REAL,
   CHECK ((ended IS NULL) = (how IS NULL)),
   CHECK (ended IS NOT NULL OR why IS NULL),
-  CHECK ((work IS NOT NULL) + (question IS NOT NULL) + (messages IS NOT NULL) = 1),
-  CHECK ((messages IS NULL) = (ticket IS NOT NULL))
+  CHECK ((work IS NOT NULL) + (question IS NOT NULL) + (chat IS NOT NULL) = 1),
+  CHECK ((chat IS NULL) = (ticket IS NOT NULL))
 ) STRICT;
 
 CREATE UNIQUE INDEX "one-open-run" ON run (work) WHERE ended IS NULL;
 CREATE UNIQUE INDEX "one-open-run-of-a-question" ON run (question) WHERE ended IS NULL;
-CREATE UNIQUE INDEX "one-open-run-of-messages" ON run (role) WHERE messages IS NOT NULL AND ended IS NULL;
+CREATE UNIQUE INDEX "one-call-at-a-time" ON run (chat) WHERE chat = 'call' AND ended IS NULL;
 
 -- A gate that ran, such as check. A pass counts for the same content everywhere.
 CREATE TABLE gate_run (
@@ -354,6 +355,12 @@ CREATE TABLE provider_wait (
   CHECK ((reason = 'sign_in') = (until IS NULL))
 ) STRICT, WITHOUT ROWID;
 
+-- When the last problem of a provider began. It's the same one until a run that was started after that succeeds.
+CREATE TABLE provider_trouble (
+  provider TEXT PRIMARY KEY,
+  began INTEGER NOT NULL REFERENCES event (id) -- the end of the first run that had it
+) STRICT, WITHOUT ROWID;
+
 -- ---- what models decide ---------------------------------------------------------------------------------------------
 
 -- All LLM transitions that are possible at one moment are one question.
@@ -374,20 +381,113 @@ CREATE TABLE llm_answer (
   answers TEXT NOT NULL CHECK (json_type(answers) = 'object') -- yes or no for each transition
 ) STRICT;
 
--- ---- messages --------------------------------------------------------------------------------------------------------
+-- ---- the chat -------------------------------------------------------------------------------------------------------
 
--- What you told the product manager, and what it said to you. The chat replaces it.
-CREATE TABLE message (
+-- It's in a thread of a channel, whose number is that of its first message, or a comment on a ticket.
+CREATE TABLE chat_message (
   id INTEGER PRIMARY KEY REFERENCES event (id),
-  ticket INTEGER REFERENCES ticket (id), -- NULL: it's about none
-  sender TEXT NOT NULL CHECK (sender IN ('owner', 'product_manager')),
+  channel TEXT,
+  thread INTEGER REFERENCES chat_message (id),
+  ticket INTEGER REFERENCES ticket (id),
+  author TEXT NOT NULL, -- 'human' or the name of an employee
   text TEXT NOT NULL CHECK (text <> ''),
+  replaces INTEGER REFERENCES chat_message (id),
   used_as TEXT CHECK (used_as IN ('agreement', 'approval', 'answer')), -- the result with the same id says for which ticket
-  handled_by INTEGER REFERENCES run (id), -- the product manager's run that went through it, or that said it
-  CHECK (sender = 'owner' OR used_as IS NULL AND handled_by IS NOT NULL)
+  told TEXT, -- the key of what you're told with it, once
+  run INTEGER REFERENCES run (id), -- the one that wrote it
+  CONSTRAINT "a-message-has-one-place" CHECK (
+    (channel IS NULL) = (thread IS NULL) AND (channel IS NULL) <> (ticket IS NULL)
+  )
 ) STRICT;
 
-CREATE INDEX message_new ON message (id) WHERE handled_by IS NULL;
+CREATE INDEX chat_message_thread ON chat_message (thread);
+CREATE INDEX chat_message_channel ON chat_message (channel);
+CREATE INDEX chat_message_ticket ON chat_message (ticket);
+CREATE INDEX chat_message_replaces ON chat_message (replaces);
+CREATE INDEX chat_message_author ON chat_message (author);
+CREATE INDEX chat_message_used ON chat_message (ticket) WHERE used_as IS NOT NULL;
+
+-- Where an epic comes from: the thread of this message, or the ticket it's on. In that thread your yes
+-- counts for the epic too. What you say on that ticket is only about the ticket itself.
+CREATE TABLE chat_epic (
+  epic INTEGER PRIMARY KEY REFERENCES ticket (id),
+  message INTEGER NOT NULL REFERENCES chat_message (id)
+) STRICT;
+
+CREATE INDEX chat_epic_message ON chat_epic (message);
+
+CREATE TABLE chat_tag (
+  message INTEGER NOT NULL REFERENCES chat_message (id),
+  employee TEXT NOT NULL, -- or 'human'
+  wakes INTEGER NOT NULL CHECK (wakes IN (0, 1)),
+  PRIMARY KEY (message, employee)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX chat_tag_employee ON chat_tag (employee);
+
+-- Who has to wake up for a message. It's over once that employee has handled the message.
+CREATE TABLE chat_wake (
+  message INTEGER NOT NULL REFERENCES chat_message (id),
+  employee TEXT NOT NULL,
+  why TEXT NOT NULL CHECK (why IN ('tag', 'always', 'model')), -- 'always': somebody always answers there
+  call INTEGER REFERENCES run (id), -- the one that chose it
+  dropped INTEGER REFERENCES event (id), -- what made it needless
+  PRIMARY KEY (employee, message),
+  CHECK ((why = 'model') = (call IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX chat_wake_message ON chat_wake (message);
+
+-- What a call is about, or what a session got to read.
+CREATE TABLE chat_shown (
+  run INTEGER NOT NULL REFERENCES run (id),
+  message INTEGER NOT NULL REFERENCES chat_message (id),
+  PRIMARY KEY (run, message)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX chat_shown_message ON chat_shown (message);
+
+-- The messages for which it's settled who has to wake up without a tag, and in which call a model said so. No model is
+-- asked when nobody could wake up, or when it's a question or an answer that a ticket's own work goes on with.
+CREATE TABLE chat_called (
+  message INTEGER PRIMARY KEY REFERENCES chat_message (id),
+  run INTEGER REFERENCES run (id) -- NULL: no model was asked
+) STRICT;
+
+-- What an employee has gone through, and in which session. Everything else that it follows is new for it.
+CREATE TABLE chat_handled (
+  employee TEXT NOT NULL,
+  message INTEGER NOT NULL REFERENCES chat_message (id),
+  run INTEGER NOT NULL REFERENCES run (id),
+  PRIMARY KEY (employee, message)
+) STRICT, WITHOUT ROWID;
+
+-- The threads and tickets of the open sessions.
+CREATE TABLE chat_holds (
+  employee TEXT NOT NULL,
+  place INTEGER NOT NULL, -- the number of a thread, or that of a ticket below zero
+  run INTEGER NOT NULL REFERENCES run (id)
+) STRICT;
+
+CREATE UNIQUE INDEX "one-session-in-a-thread" ON chat_holds (employee, place);
+
+CREATE TABLE chat_reaction (
+  message INTEGER NOT NULL REFERENCES chat_message (id),
+  author TEXT NOT NULL,
+  emoji TEXT NOT NULL CHECK (emoji <> ''),
+  PRIMARY KEY (message, author, emoji)
+) STRICT, WITHOUT ROWID;
+
+-- Up to where you have read a thread or the comments on a ticket.
+CREATE TABLE chat_seen (
+  thread INTEGER UNIQUE REFERENCES chat_message (id),
+  ticket INTEGER UNIQUE REFERENCES ticket (id),
+  until INTEGER NOT NULL REFERENCES chat_message (id),
+  CHECK ((thread IS NULL) <> (ticket IS NULL))
+) STRICT;
+
+-- The words of each message, by its number, and of the latest version of each ticket, by its number below zero.
+CREATE VIRTUAL TABLE chat_search USING fts5 (title, text, tokenize = 'unicode61 remove_diacritics 2');
 
 -- ---- history --------------------------------------------------------------------------------------------------------
 
@@ -712,7 +812,7 @@ CREATE TRIGGER passed_on_is_allowed BEFORE INSERT ON passed_on BEGIN
   SELECT RAISE (ABORT, 'only-a-question-is-passed-on')
     WHERE NOT EXISTS (SELECT 1 FROM result WHERE id = NEW.question AND kind = 'question');
   SELECT RAISE (ABORT, 'a-question-never-comes-back') FROM passed_on
-    WHERE question = NEW.question AND by_role = NEW.to_role AND NEW.to_role <> 'owner';
+    WHERE question = NEW.question AND by_role = NEW.to_role AND NEW.to_role <> 'owner' AND NEW.by_role <> 'owner';
 END;
 CREATE TRIGGER rule_test_is_part_of_its_commit BEFORE INSERT ON rule_test BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays') WHERE NEW.result <> (SELECT max(id) FROM event);
@@ -728,6 +828,37 @@ CREATE TRIGGER passed_has_a_result BEFORE INSERT ON passed BEGIN
       END);
 END;
 CREATE TRIGGER passed_stays BEFORE UPDATE ON passed BEGIN SELECT RAISE (ABORT, 'approval-has-a-result'); END;
+
+-- ---- the chat -------------------------------------------------------------------------------------------------------
+
+CREATE TRIGGER chat_message_is_allowed BEFORE INSERT ON chat_message BEGIN
+  SELECT RAISE (ABORT, 'a-thread-stays-in-its-channel') WHERE NEW.thread <> NEW.id AND NOT EXISTS (
+    SELECT 1 FROM chat_message WHERE id = NEW.thread AND thread = id AND channel = NEW.channel);
+  SELECT RAISE (ABORT, 'a-correction-is-by-the-same-author') WHERE NEW.replaces IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM chat_message
+    WHERE id = NEW.replaces AND author = NEW.author AND thread IS NEW.thread AND ticket IS NEW.ticket);
+END;
+
+-- A tag is written together with its message, and where an epic comes from together with the epic.
+CREATE TRIGGER chat_tag_is_part_of_its_message BEFORE INSERT ON chat_tag BEGIN
+  SELECT RAISE (ABORT, 'a-message-stays') WHERE NEW.message <> (SELECT max(id) FROM event);
+END;
+CREATE TRIGGER chat_epic_is_part_of_its_epic BEFORE INSERT ON chat_epic BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays') FROM version
+    WHERE ticket = NEW.epic AND number = 1 AND event <> (SELECT max(id) FROM event);
+END;
+
+-- Who follows a thread or a ticket's comments, besides the employees of the channel. You are in it too.
+CREATE VIEW chat_follows AS
+  SELECT author AS employee, thread, ticket FROM chat_message
+  UNION ALL
+  SELECT t.employee, m.thread, m.ticket FROM chat_tag t JOIN chat_message m ON m.id = t.message
+  UNION ALL
+  SELECT employee, NULL, ticket FROM work WHERE ended IS NULL;
+
+CREATE TRIGGER run_lets_go AFTER UPDATE OF ended ON run WHEN NEW.ended IS NOT NULL BEGIN
+  DELETE FROM chat_holds WHERE run = NEW.id;
+END;
 
 -- ---- what never changes ---------------------------------------------------------------------------------------------
 
@@ -751,10 +882,10 @@ CREATE TRIGGER llm_answer_d BEFORE DELETE ON llm_answer BEGIN SELECT RAISE (ABOR
 -- a run only changes once, when it ends
 CREATE TRIGGER run_u BEFORE UPDATE ON run
 WHEN OLD.ended IS NOT NULL OR NEW.ended IS NULL
-  OR (NEW.id, NEW.work, NEW.question, NEW.messages, NEW.ticket, NEW.employee, NEW.role, NEW.provider, NEW.model,
-      NEW.effort, NEW.file, NEW.started)
-    IS NOT (OLD.id, OLD.work, OLD.question, OLD.messages, OLD.ticket, OLD.employee, OLD.role, OLD.provider, OLD.model,
-      OLD.effort, OLD.file, OLD.started)
+  OR (NEW.id, NEW.work, NEW.question, NEW.chat, NEW.ticket, NEW.employee, NEW.role, NEW.provider,
+      NEW.model, NEW.effort, NEW.file, NEW.started)
+    IS NOT (OLD.id, OLD.work, OLD.question, OLD.chat, OLD.ticket, OLD.employee, OLD.role, OLD.provider,
+      OLD.model, OLD.effort, OLD.file, OLD.started)
 BEGIN
   SELECT RAISE (ABORT, 'history-only-grows');
 END;
@@ -802,15 +933,10 @@ END;
 CREATE TRIGGER note_d BEFORE DELETE ON note BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
--- a message only changes once, when it was handled
-CREATE TRIGGER message_u BEFORE UPDATE ON message
-WHEN OLD.handled_by IS NOT NULL OR NEW.handled_by IS NULL
-  OR (NEW.id, NEW.ticket, NEW.sender, NEW.text, NEW.used_as)
-    IS NOT (OLD.id, OLD.ticket, OLD.sender, OLD.text, OLD.used_as)
-BEGIN
+CREATE TRIGGER chat_epic_u BEFORE UPDATE ON chat_epic BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
-CREATE TRIGGER message_d BEFORE DELETE ON message BEGIN
+CREATE TRIGGER chat_epic_d BEFORE DELETE ON chat_epic BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
 CREATE TRIGGER project_folder_u BEFORE UPDATE ON project_folder BEGIN
@@ -825,3 +951,23 @@ END;
 CREATE TRIGGER change_request_d BEFORE DELETE ON change_request BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
+CREATE TRIGGER chat_message_u BEFORE UPDATE ON chat_message BEGIN SELECT RAISE (ABORT, 'a-message-stays'); END;
+CREATE TRIGGER chat_message_d BEFORE DELETE ON chat_message BEGIN SELECT RAISE (ABORT, 'a-message-stays'); END;
+CREATE TRIGGER chat_tag_u BEFORE UPDATE ON chat_tag BEGIN SELECT RAISE (ABORT, 'a-message-stays'); END;
+CREATE TRIGGER chat_tag_d BEFORE DELETE ON chat_tag BEGIN SELECT RAISE (ABORT, 'a-message-stays'); END;
+CREATE TRIGGER chat_reaction_u BEFORE UPDATE ON chat_reaction BEGIN SELECT RAISE (ABORT, 'a-message-stays'); END;
+CREATE TRIGGER chat_reaction_d BEFORE DELETE ON chat_reaction BEGIN SELECT RAISE (ABORT, 'a-message-stays'); END;
+CREATE TRIGGER chat_shown_u BEFORE UPDATE ON chat_shown BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER chat_shown_d BEFORE DELETE ON chat_shown BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER chat_called_u BEFORE UPDATE ON chat_called BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER chat_called_d BEFORE DELETE ON chat_called BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER chat_handled_u BEFORE UPDATE ON chat_handled BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+CREATE TRIGGER chat_handled_d BEFORE DELETE ON chat_handled BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;
+-- a wake-up only changes once, when it's dropped
+CREATE TRIGGER chat_wake_u BEFORE UPDATE ON chat_wake
+WHEN OLD.dropped IS NOT NULL OR NEW.dropped IS NULL
+  OR (NEW.message, NEW.employee, NEW.why, NEW.call) IS NOT (OLD.message, OLD.employee, OLD.why, OLD.call)
+BEGIN
+  SELECT RAISE (ABORT, 'history-only-grows');
+END;
+CREATE TRIGGER chat_wake_d BEFORE DELETE ON chat_wake BEGIN SELECT RAISE (ABORT, 'history-only-grows'); END;

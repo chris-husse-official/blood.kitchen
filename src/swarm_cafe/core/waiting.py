@@ -1,17 +1,23 @@
-"""What every open ticket waits for, and what a model has to decide. It only reads, so it works beside the swarm."""
+"""What every open ticket waits for, what you can settle there, and what a model has to decide.
+
+It only reads, so it works beside the swarm.
+"""
 
 import json
 import sqlite3
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from swarm_cafe.core import shown
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.choose import choose
+from swarm_cafe.workflow.epic import unwritten
 from swarm_cafe.workflow.shared import has_to_act
-from swarm_cafe.workflow.types import Level, Machine, State
+from swarm_cafe.workflow.types import OWNER, Facts, Level, Machine, State
+
+type UsedAs = Literal["agreement", "approval", "answer"]
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,63 @@ class Waiting:
     reason: str
     since: datetime
     not_before: datetime | None = None  # after a failed try: when the next one may start
+
+
+@dataclass(frozen=True)
+class Use:
+    """What a message of yours counts as, and for which ticket."""
+
+    used_as: UsedAs
+    ticket: int
+
+
+# ---- what you can settle --------------------------------------------------------------------------------------------
+
+
+def use(con: sqlite3.Connection, ticket: int) -> Use | None:
+    """What a message on this ticket settles now, once a model has looked at it. None: nothing."""
+    facts = stored.load(con, ticket)
+    own = waits_for_you(facts)
+    if own is not None:
+        return Use(own, ticket)
+    below = _asks_you_below(con, facts)
+    return Use("answer", below[0][0]) if len(below) == 1 else None
+
+
+def several(con: sqlite3.Connection, ticket: int) -> list[tuple[int, str]]:
+    """The tickets below an epic that ask you something, when nobody can know which one a message to it is for."""
+    facts = stored.load(con, ticket)
+    below = _asks_you_below(con, facts)
+    return below if waits_for_you(facts) is None and len(below) > 1 else []
+
+
+def waits_for_you(facts: Facts) -> UsedAs | None:
+    me = facts.ticket
+    if me.state == State.BLOCKED:
+        if me.blocked_by == "needs-approval":
+            return "approval" if facts.epic.approval == "owner" else None
+        asked = facts.question.asked if facts.question is not None else None
+        return "answer" if asked == OWNER and me.id not in facts.answered else None
+    # once it's Ready, a yes to what changed counts at once. So the product manager judges it, and not a model
+    backlog = me.level == Level.EPIC and me.state == State.BACKLOG and not me.from_improvement
+    return "agreement" if backlog and unwritten(facts) is None else None
+
+
+def _asks_you_below(con: sqlite3.Connection, facts: Facts) -> list[tuple[int, str]]:
+    if facts.ticket.level != Level.EPIC:
+        return []
+    found: list[tuple[int, str]] = []
+    for one in facts.tickets.values():
+        if one.id == facts.ticket.id or one.state != State.BLOCKED:
+            continue
+        there = stored.load(con, one.id)
+        if waits_for_you(there) == "answer":
+            assert there.question is not None
+            found.append((one.id, there.question.text or ""))
+    return found
+
+
+# ---- what is open ---------------------------------------------------------------------------------------------------
 
 
 def questions(

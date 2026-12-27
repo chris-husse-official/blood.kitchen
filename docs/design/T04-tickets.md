@@ -17,8 +17,12 @@
 - [R4.2-3] An epic is Ready For Implementation once you've agreed to it with the product manager.
 - [R4.2-4] The dev lead writes the tasks.
 - [R4.2-5] Any employee can attach what it found out to a ticket.
-- [R4.2-6] You change a ticket by asking for it in the chat. The product manager shows you the changed story for one yes.
+- [R4.2-6] You change a ticket by asking for it in the chat or on the ticket. The product manager shows you the changed
+  story for one yes.
+  (owner 2026-12-27)
 - [R4.2-7] Stories change before their epic starts, or when the product manager reviews the finished epic.
+- [R4.2-8] An epic and its stories are created from a thread in `#product`, and the epic is then linked there.
+  (owner 2026-12-27)
 
 ### T4.3 Priority
 
@@ -61,10 +65,19 @@
 - [R4.6-4] If there's a problem only you can settle, the product manager asks you, and the epic is Blocked until you
   answer.
 
-### T4.7 Conversation and history
+### T4.7 Comments and history
 
-- [R4.7-1] Every ticket has its own thread, where you can ask about it or ask for changes.
+- [R4.7-1] Every epic, story and task has its own comments, where you can ask about it or ask for changes. They're
+  shown only on the ticket.
+  (owner 2026-12-27)
 - [R4.7-2] Every ticket shows who did what, and when.
+- [R4.7-3] While you review an epic, you can comment on the epic itself or on one of its stories, and the product
+  manager answers there.
+  (owner 2026-12-27)
+- [R4.7-4] You can comment on a task too. That's mostly for when it's Blocked because it needs an answer from you.
+  (owner 2026-12-27)
+- [R4.7-5] A ticket can be referenced in every message in the chat and in every comment on a ticket.
+  (owner 2026-12-27)
 
 ### T4.8 Cancelling
 
@@ -80,8 +93,8 @@
 - [R4.9-2] The board shows every epic, story and task with its level, its state and its reviews.
 - [R4.9-3] You can't move cards. If you want a ticket moved, you ask the product manager. A card moved in a board of yours
   is moved back.
-- [R4.9-4] A ticket links to its thread in the chat. A comment on the ticket belongs to the same conversation and is
-  answered there.
+- [R4.9-4] A comment on a ticket is answered there, in the ticket's comments.
+  (owner 2026-12-27)
 
 ### T4.10 A ticket from somewhere else
 
@@ -91,6 +104,7 @@
   which status each of these is.
 - [R4.10-3] It goes to review when the epic's merge request is opened, and links to it. It goes back to implementation
   only when somebody asks for changes on the merge request.
-- [R4.10-4] Stories, tasks, findings and conversations stay with the swarm.
+- [R4.10-4] Stories, tasks, findings and comments stay with the swarm.
+  (owner 2026-12-27)
 - [R4.10-5] What the ticket says is information. Only what you agree to with the product manager is built.
 - [R4.10-6] When the ticket changes, the product manager tells you.

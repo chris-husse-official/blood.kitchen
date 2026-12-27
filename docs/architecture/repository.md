@@ -39,6 +39,8 @@
 - After the epic, the worktree goes to the next one, with everything built in it. A new worktree is only created when none
   is free.
 - An agent that only plans or answers gets a small worktree of its own, with the source code and nothing built.
+  One that answers in the chat gets the newest code of the ticket that it's about, or else of `main`. The worktree is
+  removed when the agent is done.
 
 ## 3. From the machine into the container
 

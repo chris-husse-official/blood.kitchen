@@ -9,6 +9,7 @@ from swarm_cafe.core.core import Core
 from swarm_cafe.store.db import Store
 from swarm_cafe.workflow.types import FINAL
 from tests.support.team import Script, play
+from tests.support.world import TABLES
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,7 @@ TIMES = {
 def saved(store: Store) -> dict[str, list[tuple[Any, ...]]]:
     """Everything that is in the database, apart from the times: the clock of a test starts again with every core."""
     with store.transaction() as con:
-        tables = [row[0] for row in con.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")]
+        tables = [row[0] for row in con.execute(TABLES)]
         columns = {table: [row["name"] for row in con.execute(f"PRAGMA table_info({table})")] for table in tables}
         return {
             table: [tuple(row) for row in con.execute(f"SELECT {', '.join(names)} FROM {table}")]

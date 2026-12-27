@@ -390,7 +390,7 @@ def test_a_refused_sign_in_says_what_to_do(running_swarm: SwarmUnderTest):
     there.until(lambda: there.ends(task) and not there.tick())
     assert [line for line in there.says if line.startswith("scripted: ")] == [
         (
-            "scripted: there is no sign-in that works, 1 task waits. To go on, run `swarmcafe auth scripted`, "
+            "scripted: there is no sign-in that works, 1 task waits. To go on, run `swarmcafe login scripted`, "
             "and then start the swarm again"
         )
     ]
@@ -406,7 +406,7 @@ def test_what_to_do_about_a_sign_in_names_the_namespace(opens: Opens):
     with opens(namespace="shop") as there:
         (task,) = there.tasks(there.epic(REFUSED))
         there.until(lambda: there.ends(task) and not there.tick())
-        assert "run `swarmcafe auth scripted --namespace shop`, and then" in "\n".join(there.says)
+        assert "run `swarmcafe login scripted --namespace shop`, and then" in "\n".join(there.says)
 
 
 def test_a_question_keeps_the_unfinished_work(running_swarm: SwarmUnderTest):

@@ -7,7 +7,7 @@ to it (see [Overview](overview.md)).*
 
 Epics, stories and tasks are the same kind of record.
 
-- Every ticket has a level, a parent, a title, a text, a state and a thread.
+- Every ticket has a level, a parent, a title, a text, a state and comments.
 - A blocked ticket also has the state it came from, and the question it waits for.
 - An epic has a place in the order, and may have a source, such as `SHOP-412`.
 - A task has a plan, the tasks it builds on, the rules of the story it covers, and whether it requires CI.
@@ -77,12 +77,19 @@ Epics, stories and tasks are the same kind of record.
 ## 6. Conversations
 
 - Channels, their employees, threads, messages, tags and reactions.
-- Every ticket has one thread.
-- What you have read, and what in Activity still waits for your answer.
+- A message is either in a thread of a channel, which is named after its first message, or a comment on a ticket. Both
+  are saved in the same way, whatever chat or board is connected.
+- With each tag, whether it wakes up whom it names.
+- Up to where you have read each thread and each ticket's comments, and what in Activity still waits for your answer.
+- Who had to wake up for a message, by a tag or by which call to a model.
+- For which messages it's settled who wakes up without a tag, by a call or because nobody could.
+- What each call was about and each session got to read, and the threads that an open session holds.
 - What an employee has handled, and in which run. A message is new until then.
 - Something you say can settle what a ticket waits for: your agreement, your approval or your answer. That is saved
   together with the message, and a model decides what it means.
-- A message never changes once it's saved. If it's changed or deleted in an external chat, our copy stays as it was.
+- From which message an epic comes. So a yes in that thread is found to be for that epic.
+- A message never changes once it's saved, and neither do its tags and reactions. If it's changed or deleted in an external
+  chat, our copy stays as it was.
 
 ## 7. The outside world
 
@@ -94,8 +101,9 @@ Epics, stories and tasks are the same kind of record.
 
 ## 8. Runs
 
-- Every run: the employee, the role, the ticket or thread, the provider and model, start and end, how it ended, and what
-  it cost. It's about one piece of work, about new messages, or about one decision of a model.
+- Every run: the employee, the role, the provider and model, start and end, how it ended, and what it cost. It's about one
+  piece of work on a ticket, about one decision of a model for a ticket, or about messages: a call that asks who has to
+  wake up, or a session of an employee. Those messages can be in several threads and on several tickets.
 - Every run of a gate: the ticket, the agent's run that asked for it, the gate and its command, the content it ran on,
   whether it passed, how long it waited for a slot, how long it took, and its file. A pass counts for the same gate,
   command and content.
@@ -104,7 +112,8 @@ Epics, stories and tasks are the same kind of record.
 - When the whole suite passes while files change, it's saved as failed. The end of its log names the files.
 - An agent's run is saved when it starts and once more when it ends, together with what its work ends with. A gate's run
   is saved when it ends. After that, neither changes.
-- When a failed ticket may be tried again, and which providers can't be used, why and until when.
+- When a failed ticket may be tried again, and which providers can't be used, why and until when. Also when the last
+  problem of a provider began.
 - What happened during a run is a file of its own next to the database, because it can get large.
 - Runs and their files are kept until you remove them.
 
@@ -116,6 +125,12 @@ Epics, stories and tasks are the same kind of record.
 - A list of your own replaces the default one. Nothing of the default list is added to it.
 - It's read once, at the start. Everything wrong in it is reported together, each with its place and what is allowed.
 - Sign-ins are kept apart from the settings, in `sign-ins.json`, which only you can read.
+- `swarmcafe login claude` runs `claude setup-token` in a pseudo-terminal, which opens your browser. It takes the token
+  out of what the program draws, tries it with a short request and saves it. The token is never shown.
+- The program gets a settings folder of its own, which goes afterwards, and only the environment variables that it needs.
+  So the sign-in that Claude Code has on this machine stays as it is.
+- When no browser opens, `login` shows the link and takes the code that the page gives you. After 10 minutes it gives up.
+- Without a terminal, `login` reads a token from standard input.
 
 ## 10. What the database refuses
 

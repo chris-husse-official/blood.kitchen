@@ -7,7 +7,7 @@
 
 | Part | What it does | What it never does |
 |---|---|---|
-| core | keeps all data, runs the workflow, writes the history | talk to a model or an outside service |
+| core, with the chat | keeps all data, runs the workflow, writes the history | talk to a model or an outside service |
 | scheduler | decides what runs next, within the limits | change a ticket |
 | runner | sets up worktrees, starts agents, isolates them, records what they do | decide what they work on |
 | connectors | translate to and from the chat, the board, merge requests and sources | make decisions |
@@ -16,6 +16,7 @@
 ## 2. One process, one database
 
 - All five parts run in one process, with one SQLite database. Only agents and test runs are separate.
+- The chat, with the comments on tickets, is a part of the core with a package of its own.
 - Only the core writes to the database, and only the workflow moves a ticket. So nothing can get past the workflow.
 - When an LLM transition has to be decided, the core saves the question and waits, like for any other work. The runner
   asks the model, and the core saves the answer.
@@ -28,12 +29,13 @@ A review that has just been finished, as an example:
 2. The core saves the review, the new state, the history and everything that has to be sent out. All of it is saved
    together, or nothing is.
 3. The scheduler sees that there is new work, and the runner starts the next agent.
-4. The connectors send what is waiting: the board moves the card, and the chat gets a message.
+4. The connectors send what is waiting: the board moves the card and shows the review.
 
 After a crash, this continues where it stopped. What wasn't sent yet is sent then.
 
 What comes from outside takes the same way in: a connector hands a message, a comment or a merge request's review to
-the core, the core saves it, and the workflow asks its transitions again.
+the core, the core saves it, and the workflow asks its transitions again. What you write in the chat or on a ticket can
+answer what a ticket waits for. Then both are saved together. See [Chat](chat.md).
 
 ## 4. How agents reach the swarm
 
@@ -78,7 +80,7 @@ the core, the core saves it, and the workflow asks its transitions again.
 | [Data](data.md) | what is saved |
 | [Agents](agents.md) | how agents work on tickets |
 | [Repository](repository.md) | worktrees, branches and merges |
-| [Chat](chat.md) | how messages reach the employees, and who answers |
+| [Chat](chat.md) | how messages in the chat and on tickets reach the employees, and who answers |
 | [Scheduling](scheduling.md) | what runs when, and what limits it |
 | [Website](website.md) | how it's connected, and what it's made of |
 | [Testing](testing.md) | how swarm.cafe itself is tested |

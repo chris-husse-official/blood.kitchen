@@ -1,6 +1,6 @@
 """What the swarm has to know about a provider of models. Everything else about it is ACPX's job."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -15,6 +15,10 @@ class Trouble:
     kind: Literal["usage_limit", "sign_in", "passing"]
     text: str
     until: datetime | None  # when a usage limit is over, if the provider says it
+
+
+class NoLogin(Exception):
+    """Why nobody can sign in: what's wrong and what is possible."""
 
 
 class Provider(Protocol):
@@ -32,9 +36,16 @@ class Provider(Protocol):
         """The environment variable that gives an agent its sign-in."""
         ...
 
-    @property
-    def how_to_sign_in(self) -> str:
-        """Where you get what `swarmcafe auth` asks for."""
+    def login(self, show: Callable[[str], None], ask: Callable[[str], str]) -> str:
+        """Does the whole sign-in with somebody at a terminal, and gives what it's signed in with.
+
+        Raises `NoLogin` with what's wrong and what is possible. `show` prints a line. `ask` puts its question once and
+        never waits: it gives the line that was typed since then, with its end, or nothing.
+        """
+        ...
+
+    def ready_to_login(self) -> None:
+        """Raises `NoLogin` when this machine lacks what `login` needs, so that nobody waits for anything before."""
         ...
 
     @property
@@ -51,6 +62,6 @@ class Provider(Protocol):
         ...
 
 
-from swarm_cafe.providers.claude import Claude  # noqa: E402  it needs `Trouble` from above
+from swarm_cafe.providers.claude import Claude  # noqa: E402  it needs `Trouble` and `NoLogin` from above
 
 REAL: dict[str, Provider] = {"claude": Claude()}

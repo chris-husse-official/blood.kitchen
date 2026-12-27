@@ -6,15 +6,20 @@
   fast the team is, and the settings. It does so whatever chat or board is connected.
 - [R10.1-2] Everything on it updates by itself.
 - [R10.1-3] It shows which swarm you're looking at.
-- [R10.1-4] When the swarm uses an external chat, the chat on the website is read-only.
+- [R10.1-4] You can always write on the website, in the chat and on tickets, whatever chat or board is connected.
+  (owner 2026-12-27)
 - [R10.1-5] What comes from an external chat or board links to the original.
+- [R10.1-6] When an external chat or board is connected, the website shows that, and what you write on the website also
+  appears there: in an external chat only the chat, on an external board only the tickets and their comments.
+  (owner 2026-12-27)
 
 ### T10.2 Activity
 
 - [R10.2-1] Activity is at the top of the sidebar. It's one list of everything that's relevant to you, most recent
   first.
-- [R10.2-2] It holds messages that tag you, replies in threads you're part of, the product manager's questions, blocked
-  epics, proposals, releases waiting for your approval, and merged epics.
+- [R10.2-2] It holds messages that tag you, replies in threads you're part of, new comments on tickets, the product
+  manager's questions, blocked epics, proposals, releases waiting for your approval, and merged epics.
+  (owner 2026-12-27)
 - [R10.2-3] Items that need an answer from you are marked until you've given it.
 - [R10.2-4] The sidebar shows how many items are new.
 - [R10.2-5] Opening an item takes you to the message or ticket, where you can answer.
@@ -46,8 +51,10 @@
 ### T10.6 A ticket
 
 - [R10.6-1] Opening a card shows the ticket next to the board: its text, what it belongs to, what's below it, its
-  reviews, its history and its thread.
-- [R10.6-2] You can write in its thread right there, unless the chat is read-only.
+  reviews, its history and its comments.
+  (owner 2026-12-27)
+- [R10.6-2] You can always write a comment right there.
+  (owner 2026-12-27)
 - [R10.6-3] A review shows its result and its list of findings.
 - [R10.6-4] The history links to the records of every run that worked on the ticket (T11.4).
 

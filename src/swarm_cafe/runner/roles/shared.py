@@ -10,10 +10,11 @@ from swarm_cafe.core.shown import Shown
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 from swarm_cafe.runner import request
 from swarm_cafe.runner.agent import OVER, AgentRun, Command, Ending
-from swarm_cafe.runner.commands import ASKED, NAMES, Misused, Problems, split
+from swarm_cafe.runner.commands import ASKED, NAMES, Misused, Problems, as_number, split
 from swarm_cafe.runner.desk import Shop, output
 from swarm_cafe.runner.gates import BROKE, STOPPED, GateRun
 from swarm_cafe.runner.roles import forms
+from swarm_cafe.runner.roles.chat import ChatCommands
 from swarm_cafe.runner.tool import Reply
 from swarm_cafe.workflow.types import PRODUCT_MANAGER, Level
 
@@ -40,14 +41,19 @@ class Does:
             "work": run.work.id,
             **self.who,
         }  # whoever hands something in
-        self.commands: Mapping[str, Command] = {"ticket": self._ticket, "note": self._note, "ask": self._ask}
+        self.commands: Mapping[str, Command] = {
+            "ticket": self._ticket,
+            "note": self._note,
+            "ask": self._ask,
+            **ChatCommands(run, shop).commands,
+        }
 
     # ---- its commands -----------------------------------------------------------------------------------------------
 
     def _ticket(self, words: list[str]) -> Reply:
-        if len(words) > 1 or words and not words[0].isdecimal():
+        number = as_number(words[0]) if words else self.ticket.id
+        if len(words) > 1 or number is None:
             return Reply(False, "Use `swarm ticket`, or `swarm ticket <number>` for another one of your epic.")
-        number = int(words[0]) if words else self.ticket.id
         there = self.shop.desk.ask(lambda core: core.shown(number))
         if there is None or not self.sees(there.epic):
             return Reply(False, f"There is no ticket {number} in your epic.")
@@ -58,17 +64,18 @@ class Does:
         return epic == self.epic or self.run.work.role == PRODUCT_MANAGER
 
     def _note(self, words: list[str]) -> Reply:
-        number = self.ticket.id
+        said, number = str(self.ticket.id), self.ticket.id
         if len(words) > 1 and words[0].isdecimal():
-            number, words = int(words[0]), words[1:]
+            said, number, words = words[0], as_number(words[0]), words[1:]
         text = " ".join(words).strip()
         wrong = Problems(NOTE)
         if not text:
             wrong.misused("the text is missing")
-        place = self.shop.desk.ask(lambda core: core.place(number))
+        place = None if number is None else self.shop.desk.ask(lambda core: core.place(number))
         if place is None or not self.sees(place.epic):
-            wrong.add(f"there is no ticket {number} in your epic")
+            wrong.add(f"there is no ticket {said} in your epic")
         wrong.done()
+        assert number is not None  # else there is no such ticket
         event, _ = self.run.hand_on(Note(id=self.run.id("note"), ticket=number, text=text, **self.who))
         return (
             OVER if event is None else Reply(True, f"It's noted on ticket {number}. Everybody who works on it sees it.")
@@ -241,13 +248,13 @@ class Answers(Does):
     def workplace(self) -> Checkout:
         me = self.ticket
         commit = self.shop.worktrees.newest(self.epic, me.id if me.level == Level.TASK else None)
-        return self.shop.worktrees.small(me.id, commit)
+        return self.shop.worktrees.small(str(me.id), commit)
 
     def request(self) -> str:
         return request.question(self.run.employee, self.ticket)
 
     def over(self, ending: Ending) -> None:
-        self.shop.worktrees.drop_small(self.ticket.id)
+        self.shop.worktrees.drop_small(str(self.ticket.id))
 
     def _answer(self, words: list[str]) -> Reply:
         wrong = Problems(ANSWER)
@@ -256,7 +263,7 @@ class Answers(Does):
         if not text:
             wrong.misused("the answer is missing")
         wrong.done()
-        return self.answered(Answered(id=self._id("answer"), ticket=self.ticket.id, role=self.run.work.role, text=text))
+        return self.answered(Answered(id=self._id("answer"), ticket=self.ticket.id, text=text, **self.who))
 
     def answered(self, given: Answered) -> Reply:
         ending = Ending("handed_in", f"the {NAMES[given.role]} answered: {given.text}")
@@ -265,7 +272,7 @@ class Answers(Does):
     def _pass(self, words: list[str]) -> Reply:
         to, why = self.somebody(words, PASS)
         work = self.run.work
-        given = PassOn(id=self._id("pass"), ticket=self.ticket.id, role=work.role, to=to, text=why, work=work.id)
+        given = PassOn(id=self._id("pass"), to=to, text=why, **self.by)
         ending = Ending("handed_in", f"the {NAMES[work.role]} passed the question on to the {to}: {why}")
         return self.run.hand_in(given, ending, "It's passed on")
 

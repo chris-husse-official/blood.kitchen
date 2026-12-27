@@ -5,17 +5,20 @@ It never asks a model. What one has to decide is saved as a question, and the an
 
 import json
 import sqlite3
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 from statemachine.exceptions import TransitionNotAllowed
 
-from swarm_cafe.core import handin, messages, runs, shown, waiting
+from swarm_cafe.chat import questions, waking
+from swarm_cafe.chat.chat import Chat, Post, React, Seen
+from swarm_cafe.chat.team import NOBODY, Team
+from swarm_cafe.core import handin, runs, shown, told, waiting
 from swarm_cafe.core.inputs import FolderSeen, Input, MainMoved, NotAllowed, ProviderReady, Reorder
-from swarm_cafe.core.messages import BUG, Message, Told
 from swarm_cafe.core.runs import NextTry, ProviderWait, Run, Work
 from swarm_cafe.core.shown import (
     Conflict,
@@ -28,7 +31,8 @@ from swarm_cafe.core.shown import (
     Shown,
     Task,
 )
-from swarm_cafe.core.steps import Step, insert, new_event, take
+from swarm_cafe.core.steps import Step, insert, known, new_event, take
+from swarm_cafe.core.told import BUG, Told
 from swarm_cafe.core.waiting import LlmQuestion, Waiting
 from swarm_cafe.store import facts as stored
 from swarm_cafe.store.db import Refused, Store
@@ -51,12 +55,16 @@ class Core:
         store: Store,
         clock: Callable[[], datetime],
         machines: Mapping[Level, Machine] = MACHINES,
+        team: Team = NOBODY,
     ):
         self._store = store
         self._clock = clock
         self._machines = machines
         self._refused: set[int] = set()  # tickets whose step the database refused; only changed code can help
         self._quiet: set[int] = set()  # epics where nothing moves until something new comes in
+        # what a model still has to decide holds up whoever answers the message that it's about
+        deciding = partial(waiting.questions, machines=machines, refused=self._refused)
+        self.chat = Chat(store, clock, team, self._quiet.clear, deciding, self._recorded)
         store.allow(move for machine in machines.values() for move in machine.moves())
         self._began_after = self.last_event()  # what failed before that is tried again
 
@@ -64,7 +72,7 @@ class Core:
 
     def hand_in(self, given: Input) -> int:
         """Saves it and gives back its number. It moves nothing yet. `NotAllowed` says why something isn't taken."""
-        with self._recorded(given), self._store.transaction() as con:
+        with self._recorded(given, lambda _: _ticket_of(given)), self._store.transaction() as con:
             event = self._save(con, given)
         self._quiet.clear()
         return event
@@ -75,7 +83,7 @@ class Core:
         `NotAllowed` says why it isn't taken. It was read all the same, so it never counts later.
         """
         refused: NotAllowed | None = None
-        with self._recorded(given), self._store.transaction() as con:
+        with self._recorded(given, lambda _: _ticket_of(given)), self._store.transaction() as con:
             if given is not None:
                 con.execute("SAVEPOINT news")
                 try:
@@ -98,25 +106,27 @@ class Core:
 
     def _save(self, con: sqlite3.Connection, given: Input) -> int:
         """Gives back its number, the first one when it's known already."""
-        known = con.execute("SELECT id FROM event WHERE input = ?", (given.id,)).fetchone()
-        if known is not None:
-            return known[0]
+        if (first := known(con, given.id)) is not None:
+            return first
         event = new_event(con, self._now(), given.id)
         handin.save(con, event, given, self._machines)
+        questions.write(con, event, self.chat.team, given)
         return event
 
     @contextmanager
-    def _recorded(self, given: Input | None) -> Generator[None]:
-        """What the database refuses is a bug, and is saved with the ticket it was about."""
+    def _recorded(
+        self, given: Input | Post | React | Seen | Told | None, about: Callable[[sqlite3.Connection], int | None]
+    ) -> Generator[None]:
+        """What the database refuses is a bug, and is saved with the ticket it was about, if there is one."""
         try:
             yield
         except (Refused, sqlite3.IntegrityError) as error:
-            if given is None or isinstance(given, MainMoved | Reorder | ProviderReady | FolderSeen):
-                raise
-            if given.ticket is not None:
+            if given is not None:
                 with self._store.transaction() as con:
-                    if con.execute("SELECT 1 FROM ticket WHERE id = ?", (given.ticket,)).fetchone():
-                        self._record(con, given.ticket, error, type(given).__name__, asdict(given))
+                    ticket = about(con)
+                    if con.execute("SELECT 1 FROM ticket WHERE id = ?", (ticket,)).fetchone():
+                        assert ticket is not None
+                        self._record(con, ticket, error, type(given).__name__, asdict(given))
             raise
 
     def refusals(self, given: Input) -> tuple[str, ...]:
@@ -279,33 +289,18 @@ class Core:
         with self._store.transaction() as con:
             return waiting.waiting(con, self._machines, self._refused)
 
-    # ---- messages ---------------------------------------------------------------------------------------------------
-
-    def new_messages(self) -> list[Message]:
-        """Yours that the product manager hasn't gone through yet, the first one first."""
-        with self._store.transaction() as con:
-            return messages.new(con)
-
-    def conversation(self, ticket: int | None, last: int = 50) -> list[Message]:
-        """What you and the product manager said about a ticket and those below it. None: about no ticket."""
-        with self._store.transaction() as con:
-            return messages.conversation(con, ticket, last)
-
-    def begun(self, new: Sequence[int]) -> list[str]:
-        """What was done about these messages in runs that broke off."""
-        with self._store.transaction() as con:
-            return messages.begun(con, new)
+    # ---- what you have to know --------------------------------------------------------------------------------------
 
     def told(self, option: str = "") -> list[Told]:
         """What you have to know now. `option`: what a command needs to be about this namespace."""
         with self._store.transaction() as con:
-            return messages.told(con, self._machines, self._refused, self._clock(), option)
+            stopped = waking.stopped(con, self.chat.team)
+            return told.told(con, self._machines, self._refused, self._clock(), option, self.chat.team, stopped)
 
-    def next_try(self, *, question: int | None = None, message: int | None = None) -> NextTry:
-        """Of a model that has to decide, or of the product manager with your messages, after runs that failed."""
+    def next_try(self, *, question: int) -> NextTry:
+        """Of a model that has to decide this, after runs that failed."""
         with self._store.transaction() as con:
-            there = runs.failed(con, question=question, message=message, since=self._began_after)
-            return runs.next_try(there)
+            return runs.next_try(runs.failed(con, question, since=self._began_after))
 
     def last_event(self) -> int:
         """While it's the same, nothing has changed."""
@@ -336,6 +331,11 @@ class Core:
         """The providers that can't be used now, by their names."""
         with self._store.transaction() as con:
             return runs.providers_waiting(con, self._clock())
+
+    def trouble(self, provider: str, wait: ProviderWait) -> str:
+        """The same for as long as it's the same reason why this provider can't be used."""
+        with self._store.transaction() as con:
+            return runs.trouble(con, provider, wait)
 
     # ---- what is saved about a ticket --------------------------------------------------------------------------------
 
@@ -463,6 +463,12 @@ class Core:
 
     def _now(self) -> str:
         return self._clock().isoformat()
+
+
+def _ticket_of(given: Input | None) -> int | None:
+    if given is None or isinstance(given, MainMoved | Reorder | ProviderReady | FolderSeen):
+        return None
+    return given.ticket
 
 
 def _broken(error: Exception) -> str:

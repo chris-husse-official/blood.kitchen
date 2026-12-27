@@ -1,0 +1,62 @@
+"""Who is in the team, by which tag they are called, and in which channels they are."""
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Self
+
+from swarm_cafe.chat.text import folded, tags
+
+HUMAN = "human"  # your tag, and your name as an author
+MANAGER = "engineering manager"  # who tells you about the swarm itself. Only one with that role can have this name
+GENERAL, INSTRUCTIONS = "general", "instructions"  # these two are always there
+PRODUCT = "product"  # where your wishes go, when the settings have it
+THREAD_MESSAGES = 50
+
+
+@dataclass(frozen=True)
+class Member:
+    name: str
+    role: str
+    tag: str
+
+
+@dataclass(frozen=True)
+class Team:
+    """Use `of`, which adds the channels that are always there."""
+
+    members: tuple[Member, ...]
+    channels: Mapping[str, tuple[str, ...]]  # the names of the employees in each
+    limit: int  # messages between employees in a thread without a word from you
+
+    @classmethod
+    def of(cls, roles: Mapping[str, str], channels: Mapping[str, Sequence[str]], limit: int = THREAD_MESSAGES) -> Self:
+        """`roles`: that of each employee, by its name."""
+        members = tuple(Member(name, role, tag_of(name)) for name, role in roles.items())
+        own = {channel: tuple(names) for channel, names in channels.items()}
+        return cls(members, {GENERAL: tuple(roles), **own, INSTRUCTIONS: ()}, limit)
+
+    def tagged(self, tag: str) -> Member | None:
+        """None: no employee has this tag. Yours is no employee's."""
+        return next((member for member in self.members if member.tag == folded(tag)), None)
+
+    def named(self, name: str) -> Member | None:
+        return next((member for member in self.members if member.name == name), None)
+
+
+def tag_of(name: str) -> str:
+    """The name in lower case, with a hyphen for each run of spaces."""
+    return re.sub(r"\s+", "-", folded(name.strip()))
+
+
+def can_be_tagged(name: str) -> bool:
+    """Whether the tag is found in a text as a whole."""
+    return tags(f"@{tag_of(name)}") == [tag_of(name)]
+
+
+def for_wishes(team: Team | None) -> str:
+    """The channel to write in when you want something new. `team`: None when the settings can't be read."""
+    return PRODUCT if team is None or PRODUCT in team.channels else GENERAL
+
+
+NOBODY = Team.of({}, {})

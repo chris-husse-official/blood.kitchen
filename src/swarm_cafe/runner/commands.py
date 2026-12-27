@@ -1,9 +1,9 @@
 """Who has which commands of `swarm`, what a refusal says, and how the words after a command are read."""
 
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 
-from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, OWNER, PRODUCT_MANAGER, QA_LEAD
+from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, OWNER, PRODUCT_MANAGER, QA_LEAD
 
 NAMES = {
     PRODUCT_MANAGER: "product manager",
@@ -11,10 +11,12 @@ NAMES = {
     CODER: "coder",
     QA_LEAD: "QA lead",
     CI_AGENT: "CI agent",
+    ENGINEERING_MANAGER: "engineering manager",
 }
-EVERYONE = ("ticket", "note", "ask", "answer", "pass")  # the last two only when somebody asked something
+# "ask" is only for the work on a ticket, and the last two only for a question about one
+EVERYONE = ("ticket", "note", "ask", "answer", "pass")
 OWN: Mapping[str, tuple[str, ...]] = {
-    PRODUCT_MANAGER: ("epic", "order", "cancel", "say", "protect", "start", "review", "agreed"),
+    PRODUCT_MANAGER: ("epic", "order", "cancel", "protect", "start", "review", "agreed"),
     DEV_LEAD: ("plan", "review", "replace"),
     CODER: ("check", "hand-in"),
     QA_LEAD: ("review", "check"),
@@ -24,7 +26,7 @@ OWN: Mapping[str, tuple[str, ...]] = {
 OF_OTHERS = frozenset(verb for verbs in OWN.values() for verb in verbs) | {
     *("story", "task", "merge", "measurements", "unstick", "propose", "approve"),
 }
-LATER = frozenset({"message", "search", "thread", "react"})
+CHAT = ("message", "thread", "search", "react")  # in every request
 ENDS = ("hand-in", "start", "review", "plan", "answer", "protect")  # what a run is for. The first one that it has
 ASKED = (DEV_LEAD, QA_LEAD, PRODUCT_MANAGER, CODER, OWNER)
 
@@ -85,14 +87,20 @@ def named(role: str) -> str:
     return f"a {NAMES.get(role, role.replace('_', ' '))}"
 
 
+def called(name: str, role: str | None) -> str:
+    """An employee, as others read about it. Who has left the team has no role, and is only named."""
+    if role is None:
+        return name
+    known = NAMES.get(role, role.replace("_", " "))
+    return f"the {known}" if name.casefold() == known.casefold() else f"{name}, the {known}"
+
+
 def refusal(role: str, verb: str, now: Collection[str]) -> str | None:
     """Why this role can't use this command in a request that has the commands `now`. None: it can."""
     if verb in now:
         return None
     there = listed(now)
-    if verb in LATER:
-        return f"This comes later: {verb}. For now there are the commands {there}."
-    if verb in (*EVERYONE, *OWN.get(role, ())):
+    if verb in (*EVERYONE, *CHAT, *OWN.get(role, ())):
         return f"That isn't for this request: {verb}. Here you have the commands {there}."
     if verb in OF_OTHERS:
         return f"Your role can't do that: {verb}. As {named(role)} you have the commands {there}."
@@ -112,6 +120,16 @@ def reminder(now: Collection[str]) -> str:
     return (
         f"You stopped, but nothing is handed in yet. Your work only counts when you hand it in with `swarm {main}`. If "
         f"you can't finish it, {how}. Do one of the two now. If you stop again without it, this run has failed."
+    )
+
+
+def answer_reminder(messages: Sequence[int]) -> str:
+    """For an employee that was woken up in the chat and stopped without a word where it has to answer."""
+    which = listed([f"message {number}" for number in messages])
+    how = " and ".join(f'`swarm message {number} "<your answer>"`' for number in messages)
+    return (
+        f"You stopped, but you haven't answered {which} yet, and you have to. Do that now with {how}. One line is "
+        "enough, also when it only says what you don't know. If you stop again without it, this session has failed."
     )
 
 
@@ -144,3 +162,8 @@ def split(
         else:
             alone.append(word)
     return alone, found
+
+
+def as_number(word: str) -> int | None:
+    """None: it isn't one, or it's longer than any number in the database."""
+    return int(word) if word.isascii() and word.isdecimal() and len(word) <= 18 else None
