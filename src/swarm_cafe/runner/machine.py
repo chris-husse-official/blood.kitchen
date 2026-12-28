@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from swarm_cafe.home import Home
+from swarm_cafe.inside.end import kill
 from swarm_cafe.providers import Provider
 from swarm_cafe.runner.containers import ContainersFailed, Job, Process, Running
 
@@ -58,11 +59,7 @@ class Machine:
         ended: set[str] = set()
         while there := {process: mark for process, mark in _marked().items() if which(mark)}:
             ended.update(there.values())
-            for process in there:
-                try:
-                    os.kill(process, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            kill(there)
             time.sleep(_PAUSE)
         return ended
 
@@ -88,7 +85,8 @@ def _marked() -> dict[int, str]:
 
 
 def _kill_group(group: int) -> None:
-    try:
-        os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    for sent in (signal.SIGSTOP, signal.SIGKILL):  # as `kill` does it
+        try:
+            os.killpg(group, sent)
+        except ProcessLookupError:
+            pass
