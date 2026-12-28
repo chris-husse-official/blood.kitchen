@@ -22,3 +22,53 @@
 - Every step brings its tests, as described in [Testing](../architecture/testing.md). From step 2 on, that includes
   `e2e-tests`.
 - From step 6 on, the swarm can build the rest of itself.
+
+## This repository as a project
+
+With these settings, the swarm builds its own next steps. They go into the `config.yaml` of a namespace, beside the
+employees.
+
+```yaml
+project: https://github.com/swarm-cafe/swarm.cafe
+protected: [docs/design/**]
+gates:
+  check:
+    command: just check
+  verify:
+    command: just verify
+tools:
+  setup:
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git git-lfs just libatomic1 nix-bin unzip xz-utils
+    # the swarm's own copy of the files can't be written in a container, so what Git compares there goes elsewhere
+    - git lfs install --system && git config --system lfs.storage /tmp/git-lfs
+    - curl -fsSL https://nodejs.org/dist/v26.7.0/node-v26.7.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+    - curl -fsSL https://astral.sh/uv/0.13.7/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+    - >-
+      curl -fsSL -o /tmp/dart.zip
+      https://storage.googleapis.com/dart-archive/channels/stable/release/3.12.2/sdk/dartsdk-linux-x64-release.zip
+      && unzip -q /tmp/dart.zip -d /opt && rm /tmp/dart.zip && chmod -R a+rX /opt/dart-sdk
+      && ln -s /opt/dart-sdk/bin/dart /usr/local/bin/dart
+    # without this, Nix takes an empty /nix for a missing one, and puts everything into the home folder
+    - mkdir -p /etc/nix && echo 'store = local' >> /etc/nix/nix.conf
+  caches:
+    UV_CACHE_DIR: uv
+    UV_PYTHON_INSTALL_DIR: python
+    npm_config_cache: npm
+    PUB_CACHE: pub
+    NIX_CACHE_HOME: nix-cache
+    # Nix keeps what it downloads there and nowhere else, so this one is mounted at that path
+    /nix: nix
+```
+
+- Node, uv, just and Dart are for `check`, and Nix is for the browser that draws the pictures. The first
+  check downloads it into a package folder, which takes about a minute, and it stays there for all containers. The CI agent
+  has package folders of its own, so its first check downloads it once more.
+- The whole suite runs on the machine itself, so that needs what [Testing](../architecture/testing.md) names. It brings
+  `dvc.lock` up to date, so its first run on an epic changes a file and counts as failed. The CI agent runs it once more and
+  hands in the new `dvc.lock` as a small fix. The run after that changes nothing, and passes.
+- For a task that asks for CI, a run that only changes `dvc.lock` has passed. The change is left out, and the file comes with
+  the epic's own run.
+- When an epic and a newer `main` have both changed `dvc.lock`, that is a conflict like any other. A coder takes either side,
+  and the suite brings the file up to date in CI.
+- An epic that changes pictures can't be finished yet: `verify` fails until you have approved them, and the swarm only asks
+  you for that from step 5b on.

@@ -127,6 +127,11 @@ class Home:
         return self.folder / "merge-requests.db"
 
     @property
+    def github(self) -> Path:
+        """What was heard from GitHub, and what the swarm has done there."""
+        return self.folder / "github.db"
+
+    @property
     def slots(self) -> Path:
         """The machine's, which all namespaces share. Containers see them, so nothing else may be there."""
         return self.root / _SLOTS

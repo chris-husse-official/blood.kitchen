@@ -156,6 +156,7 @@ CREATE TABLE result (
   merged TEXT, -- the commit that a task became on the epic's branch
   branch TEXT,
   base TEXT, -- the version of main: what CI ran on, what was brought in, or what the epic was merged into
+  tested TEXT CHECK (tested IN ('machine', 'project')), -- where CI ran the whole suite: here, or only in the project's own
   text TEXT,
   output TEXT,
   seconds REAL,
@@ -165,6 +166,7 @@ CREATE TABLE result (
   question INTEGER REFERENCES result (id), -- the one a reply answers
   place TEXT CHECK (place IN ('chat', 'merge_request')), -- where an approval was given
   late INTEGER NOT NULL DEFAULT 0 CHECK (late IN (0, 1)), -- its work had ended already, so it's only kept
+  other_main INTEGER NOT NULL DEFAULT 0 CHECK (other_main IN (0, 1)), -- main had moved in the moment of the merge
 
   FOREIGN KEY (ticket, version) REFERENCES version (ticket, number),
   CHECK (ok IS NOT NULL OR kind NOT IN ('check', 'ci', 'review', 'approval', 'merge', 'main_checked', 'main_in')),
@@ -174,6 +176,7 @@ CREATE TABLE result (
   CHECK (text IS NOT NULL OR kind NOT IN ('question', 'reply', 'agreement', 'failure')),
   CHECK (kind <> 'commit' OR branch IS NOT NULL),
   CHECK (kind <> 'review' OR role IS NOT NULL AND changed_tests IS NOT NULL), -- whether the list is complete, only a test knows
+  CHECK (other_main = 0 OR kind = 'merge' AND ok = 1),
   CHECK ((kind = 'question') = (asked IS NOT NULL)),
   CHECK ((kind = 'reply') = (question IS NOT NULL))
 ) STRICT;
@@ -222,16 +225,56 @@ CREATE TABLE passed (
   PRIMARY KEY (ticket, who)
 ) STRICT, WITHOUT ROWID;
 
--- A change somebody asks for on the merge request. It belongs to the epic, not to a visit.
+-- A change somebody asks for on the merge request, in a comment or in a review that requests changes. It belongs to the
+-- epic, not to a visit.
 CREATE TABLE change_request (
   id INTEGER PRIMARY KEY REFERENCES event (id),
   epic INTEGER NOT NULL REFERENCES ticket (id),
+  kind TEXT NOT NULL DEFAULT 'comment' CHECK (kind IN ('comment', 'review')),
   author TEXT NOT NULL,
-  text TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'no_change', 'finding')),
+  text TEXT NOT NULL, -- of a review: empty when it doesn't say what should change
+  -- a model says that a comment asks for no change, and its author withdraws a review
+  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'no_change', 'withdrawn', 'finding')),
   finding INTEGER REFERENCES finding (id),
-  CHECK ((state = 'finding') = (finding IS NOT NULL))
+  news INTEGER, -- the number that the connector gave it, for an answer to it
+  asks INTEGER CHECK (asks IN (0, 1)), -- whether a comment asks something; NULL: no model has said it yet
+  CHECK ((state = 'finding') = (finding IS NOT NULL)),
+  CHECK (state <> 'no_change' OR kind = 'comment'),
+  CHECK (state <> 'withdrawn' OR kind = 'review'),
+  CHECK (asks IS NULL OR kind = 'comment')
 ) STRICT;
+
+-- What somebody else did to the branch or the merge request of an epic, or of a task that is there as a draft.
+CREATE TABLE interference (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  ticket INTEGER NOT NULL REFERENCES ticket (id),
+  what TEXT NOT NULL CHECK (what IN ('commits', 'closed', 'branch_deleted')),
+  who TEXT NOT NULL,
+  sha TEXT, -- what the branch is after the commits
+  commits TEXT NOT NULL CHECK (json_type(commits) = 'array'), -- their titles
+  question INTEGER REFERENCES result (id), -- the last one that asked you about it; NULL: you haven't been asked yet
+  CHECK (what <> 'commits' OR sha IS NOT NULL)
+) STRICT;
+
+CREATE INDEX interference_ticket ON interference (ticket);
+
+-- An epic whose merge request somebody else merged.
+CREATE TABLE merged_by_hand (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  epic INTEGER NOT NULL UNIQUE REFERENCES ticket (id),
+  who TEXT NOT NULL,
+  sha TEXT NOT NULL, -- what it became in main
+  passed_ci INTEGER NOT NULL CHECK (passed_ci IN (0, 1))
+) STRICT;
+
+-- An epic that needs approvals on its merge request, although the project asks for none there. From then on, only those count.
+CREATE TABLE approval_needed (
+  id INTEGER PRIMARY KEY REFERENCES event (id),
+  epic INTEGER NOT NULL REFERENCES ticket (id),
+  instead_of TEXT NOT NULL CHECK (instead_of IN ('none', 'owner')) -- what `ticket.approval` was before
+) STRICT;
+
+CREATE INDEX approval_needed_epic ON approval_needed (epic);
 
 -- Protected files that the product manager changed on an epic's branch, outside of a task.
 CREATE TABLE protected_change (
@@ -363,17 +406,20 @@ CREATE TABLE provider_trouble (
 
 -- ---- what models decide ---------------------------------------------------------------------------------------------
 
--- All LLM transitions that are possible at one moment are one question.
+-- All LLM transitions that are possible at one moment are one question. It can also be whether a comment on the merge
+-- request asks something, together with them or alone.
 CREATE TABLE llm_question (
   id INTEGER PRIMARY KEY REFERENCES event (id),
   ticket INTEGER NOT NULL REFERENCES ticket (id),
   visit INTEGER NOT NULL REFERENCES step (id),
   about INTEGER NOT NULL REFERENCES event (id), -- the newest thing it's about; the answer is too late once there is a newer one
   transitions TEXT NOT NULL CHECK (json_type(transitions) = 'array'),
-  given TEXT NOT NULL CHECK (json_valid(given)) -- what the model gets to read
+  given TEXT NOT NULL CHECK (json_valid(given)), -- what the model gets to read
+  comment INTEGER REFERENCES change_request (id) -- does this one ask something?
 ) STRICT;
 
 CREATE INDEX llm_question_ticket ON llm_question (ticket, visit);
+CREATE INDEX llm_question_comment ON llm_question (comment);
 
 CREATE TABLE llm_answer (
   id INTEGER PRIMARY KEY REFERENCES event (id),
@@ -389,15 +435,17 @@ CREATE TABLE chat_message (
   channel TEXT,
   thread INTEGER REFERENCES chat_message (id),
   ticket INTEGER REFERENCES ticket (id),
-  author TEXT NOT NULL, -- 'human' or the name of an employee
+  author TEXT NOT NULL, -- 'human', the name of an employee, or `<login> on GitHub`
   text TEXT NOT NULL CHECK (text <> ''),
   replaces INTEGER REFERENCES chat_message (id),
   used_as TEXT CHECK (used_as IN ('agreement', 'approval', 'answer')), -- the result with the same id says for which ticket
   told TEXT, -- the key of what you're told with it, once
   run INTEGER REFERENCES run (id), -- the one that wrote it
+  news INTEGER, -- the number that a connector gave it, when it was asked on the merge request of this ticket
   CONSTRAINT "a-message-has-one-place" CHECK (
     (channel IS NULL) = (thread IS NULL) AND (channel IS NULL) <> (ticket IS NULL)
-  )
+  ),
+  CHECK (news IS NULL OR ticket IS NOT NULL)
 ) STRICT;
 
 CREATE INDEX chat_message_thread ON chat_message (thread);
@@ -505,7 +553,7 @@ CREATE TABLE move (
   ticket INTEGER NOT NULL REFERENCES ticket (id) DEFERRABLE INITIALLY DEFERRED,
   name TEXT NOT NULL,
   from_state TEXT NOT NULL, -- '' for a new ticket
-  to_state TEXT NOT NULL CHECK (to_state <> from_state),
+  to_state TEXT NOT NULL,
   PRIMARY KEY (ticket, step, from_state)
 ) STRICT, WITHOUT ROWID;
 
@@ -596,18 +644,24 @@ BEGIN
     SELECT 1 FROM move WHERE step = NEW.step AND ticket = NEW.id AND from_state = OLD.state AND to_state = NEW.state);
   SELECT RAISE (ABORT, 'EpicReleaseIsUndisturbed') FROM move
     WHERE step = NEW.step AND ticket = NEW.id AND from_state = OLD.state
-      AND OLD.level = 'epic' AND OLD.state = 'release' AND name NOT IN ('merged', 'main-moved', 'needs-approval');
+      AND OLD.level = 'epic' AND OLD.state = 'release'
+      AND name NOT IN ('merged', 'main-moved', 'needs-approval', 'interfered', 'merged-by-hand');
   SELECT RAISE (ABORT, 'TaskReleaseIsUndisturbed') FROM move
     WHERE step = NEW.step AND ticket = NEW.id AND from_state = OLD.state
       AND OLD.level = 'task' AND OLD.state = 'release' AND name NOT IN ('merged', 'merge-failed');
   SELECT RAISE (ABORT, 'move-is-defined') WHERE NOT EXISTS (
     SELECT 1 FROM move m JOIN defined_move d USING (from_state, name, to_state)
     WHERE m.step = NEW.step AND m.ticket = NEW.id AND m.from_state = OLD.state AND d.level = OLD.level);
-  -- it comes from the state it left; after findings for the dev lead, a task is built again
+  -- It comes from the state it left. After findings for the dev lead, a task is built again. After somebody else changed
+  -- its merge request, it goes on where it was before it was blocked, and always with CI before the merge.
   SELECT RAISE (ABORT, 'BlockedKnowsTheWayBack') FROM move
     WHERE step = NEW.step AND ticket = NEW.id AND from_state = OLD.state
-      AND (name = 'answered' AND NEW.state <> OLD.came_from
-        OR NEW.state = 'blocked' AND NEW.came_from IS NOT iif(name = 'qa-findings-to-lead', 'in_progress', OLD.state));
+      AND (name IN ('answered', 'drop-wanted', 'reopen-wanted') AND NEW.state <> OLD.came_from
+        OR NEW.state = 'blocked' AND NEW.came_from IS NOT CASE
+          WHEN name = 'qa-findings-to-lead' THEN 'in_progress'
+          WHEN name = 'interfered' THEN iif(OLD.counts_as = 'release', 'ci', OLD.counts_as)
+          ELSE OLD.state
+        END);
   -- Blocked belongs to the visit it interrupts, and an answer can continue that one
   SELECT RAISE (ABORT, 'a-new-state-is-a-new-visit') FROM move
     WHERE step = NEW.step AND ticket = NEW.id AND from_state = OLD.state AND NEW.visit <> NEW.step
@@ -623,6 +677,9 @@ CREATE TRIGGER move_is_allowed BEFORE INSERT ON move BEGIN
   SELECT RAISE (ABORT, 'history-only-grows') WHERE EXISTS (SELECT 1 FROM step WHERE id = NEW.step);
   SELECT RAISE (ABORT, 'history-is-what-happened')
     WHERE NEW.from_state <> coalesce((SELECT state FROM ticket WHERE id = NEW.ticket), '');
+  -- a blocked ticket is blocked again when somebody else changes its merge request
+  SELECT RAISE (ABORT, 'a-move-changes-the-state')
+    WHERE NEW.to_state = NEW.from_state AND NOT (NEW.name = 'interfered' AND NEW.from_state = 'blocked');
 END;
 
 -- ---- the end of a step: everything that is true about several tickets of its epic -----------------------------------
@@ -632,9 +689,13 @@ END;
 CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
   SELECT RAISE (ABORT, 'one-epic-in-a-step') FROM ticket WHERE step = NEW.id AND epic <> NEW.epic;
   SELECT RAISE (ABORT, 'history-is-what-happened') FROM move m JOIN ticket t ON t.id = m.ticket
-    WHERE m.step = NEW.id AND (t.step <> NEW.id OR t.state = m.from_state);
+    WHERE m.step = NEW.id AND (t.step <> NEW.id OR t.state = m.from_state AND m.name <> 'interfered');
   SELECT RAISE (ABORT, 'history-is-what-happened')
     WHERE NOT EXISTS (SELECT 1 FROM move WHERE step = NEW.id AND name = NEW.name);
+  -- An epic that somebody else merged is done as it was. Only what is open below it still has to be closed.
+  SELECT RAISE (ABORT, 'somebody-merged-it') FROM move m
+    WHERE m.step = NEW.id AND m.name = 'merged-by-hand' AND NOT EXISTS (
+      SELECT 1 FROM merged_by_hand WHERE epic = m.ticket);
 
   SELECT RAISE (ABORT, 'EpicNotStarted') FROM ticket e JOIN ticket t ON t.epic = e.id
     WHERE e.id = NEW.epic AND e.counts_as IN ('backlog', 'ready')
@@ -663,7 +724,7 @@ CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
   SELECT RAISE (ABORT, 'StoriesSettledAfterReview') FROM ticket e JOIN ticket t ON t.epic = e.id
       JOIN open_finding f ON f.ticket = t.id LEFT JOIN result r ON r.id = f.event
     WHERE e.id = NEW.epic AND e.counts_as IN ('code_review', 'qa_review', 'ci', 'release', 'done')
-      AND t.level <> 'task' AND t.state <> 'cancelled' AND r.visit IS NOT e.visit;
+      AND t.level <> 'task' AND t.state <> 'cancelled' AND r.visit IS NOT e.visit AND NEW.name <> 'merged-by-hand';
   SELECT RAISE (ABORT, 'StoryBuiltIsClosed') FROM ticket s JOIN ticket t ON t.parent = s.id
     WHERE s.epic = NEW.epic AND s.level = 'story' AND s.counts_as IN ('product_review', 'done')
       AND t.state NOT IN ('done', 'cancelled');
@@ -675,7 +736,7 @@ CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
   SELECT RAISE (ABORT, 'OldApprovalsAreGone') FROM ticket e JOIN passed p ON p.ticket = e.id
     WHERE e.id = NEW.epic AND e.counts_as = 'in_progress';
   SELECT RAISE (ABORT, 'EpicReviewedInOrder') FROM ticket e
-    WHERE e.id = NEW.epic
+    WHERE e.id = NEW.epic AND NEW.name <> 'merged-by-hand'
       AND (SELECT coalesce(group_concat(who, ' ' ORDER BY who), '') FROM passed WHERE ticket = e.id AND who <> 'approval')
         <> CASE e.counts_as
           WHEN 'code_review' THEN 'product_manager'
@@ -696,16 +757,17 @@ CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
           WHEN 'done' THEN iif(t.requires_ci, 'ci dev_lead qa_lead', 'dev_lead qa_lead')
         END;
   SELECT RAISE (ABORT, 'ManualNeedsApproval') FROM ticket e
-    WHERE e.id = NEW.epic AND e.state = 'done' AND e.approval <> 'none'
+    WHERE e.id = NEW.epic AND e.state = 'done' AND e.approval <> 'none' AND NEW.name <> 'merged-by-hand'
       AND NOT EXISTS (SELECT 1 FROM passed WHERE ticket = e.id AND who = 'approval');
   SELECT RAISE (ABORT, 'MergedIsWhatPassed') FROM ticket t
-    WHERE t.step = NEW.id AND t.state = 'done' AND t.level <> 'story' AND NOT EXISTS (
+    WHERE t.step = NEW.id AND t.state = 'done' AND t.level <> 'story'
+      AND NOT (t.level = 'epic' AND NEW.name = 'merged-by-hand') AND NOT EXISTS (
       SELECT 1 FROM result r JOIN mergeable m USING (ticket, sha) WHERE r.ticket = t.id AND r.kind = 'merge'
         AND r.ok = 1 AND r.late = 0);
   SELECT RAISE (ABORT, 'MergedOnLatestMain') FROM ticket e
-    WHERE e.step = NEW.id AND e.state = 'done' AND e.level = 'epic' AND NOT EXISTS (
-      SELECT 1 FROM result r JOIN mergeable m USING (ticket, sha, base)
-      WHERE r.ticket = e.id AND r.kind = 'merge' AND r.ok = 1 AND r.late = 0);
+    WHERE e.step = NEW.id AND e.state = 'done' AND e.level = 'epic' AND NEW.name <> 'merged-by-hand' AND NOT EXISTS (
+      SELECT 1 FROM result r JOIN mergeable m USING (ticket, sha)
+      WHERE r.ticket = e.id AND r.kind = 'merge' AND r.ok = 1 AND r.late = 0 AND (r.base = m.base OR r.other_main));
 
   -- "before the first one starts": a task that was cancelled later still counts here
   SELECT RAISE (ABORT, 'PlanCoversTheStory') FROM ticket t JOIN current_rule r ON r.story = t.parent
@@ -722,7 +784,7 @@ CREATE TRIGGER step_is_checked AFTER INSERT ON step BEGIN
         SELECT 1 FROM rule_test x JOIN result c ON c.id = x.result AND c.late = 0 JOIN ticket t ON t.id = c.ticket
         WHERE x.story = s.id AND x.rule = r.number AND t.state <> 'cancelled');
   SELECT RAISE (ABORT, 'YouAgreedToThisVersion') FROM ticket t
-    WHERE t.epic = NEW.epic
+    WHERE t.epic = NEW.epic AND NEW.name <> 'merged-by-hand'
       AND (t.level = 'story' AND t.counts_as IN ('in_progress', 'done')
         OR t.level = 'epic' AND t.counts_as NOT IN ('backlog', 'ready', 'product_review', 'cancelled'))
       AND NOT EXISTS (
@@ -789,7 +851,7 @@ CREATE TRIGGER merge_is_allowed BEFORE INSERT ON result WHEN NEW.kind = 'merge' 
       AND NOT EXISTS (SELECT 1 FROM mergeable WHERE ticket = t.id AND sha = NEW.sha);
   SELECT RAISE (ABORT, 'MergedOnLatestMain') FROM ticket t JOIN mergeable m ON m.ticket = t.id
     WHERE t.id = NEW.ticket AND t.visit = NEW.visit AND t.state = 'release' AND t.level = 'epic'
-      AND NEW.base IS NOT m.base;
+      AND NEW.base IS NOT m.base AND NEW.other_main = 0;
 END;
 
 CREATE TRIGGER finding_is_part_of_its_event BEFORE INSERT ON finding BEGIN
@@ -828,6 +890,11 @@ CREATE TRIGGER passed_has_a_result BEFORE INSERT ON passed BEGIN
       END);
 END;
 CREATE TRIGGER passed_stays BEFORE UPDATE ON passed BEGIN SELECT RAISE (ABORT, 'approval-has-a-result'); END;
+
+-- No CHECK, since a database from before `comment` could have such a row, and its migration couldn't be proved.
+CREATE TRIGGER llm_question_asks_something BEFORE INSERT ON llm_question BEGIN
+  SELECT RAISE (ABORT, 'a-question-asks-something') WHERE NEW.transitions = '[]' AND NEW.comment IS NULL;
+END;
 
 -- ---- the chat -------------------------------------------------------------------------------------------------------
 
@@ -945,7 +1012,25 @@ END;
 CREATE TRIGGER project_folder_d BEFORE DELETE ON project_folder BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
-CREATE TRIGGER change_request_u BEFORE UPDATE OF id, epic, author, text ON change_request BEGIN
+CREATE TRIGGER interference_u BEFORE UPDATE OF id, ticket, what, who, sha, commits ON interference BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER interference_d BEFORE DELETE ON interference BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER merged_by_hand_u BEFORE UPDATE ON merged_by_hand BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER merged_by_hand_d BEFORE DELETE ON merged_by_hand BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER approval_needed_u BEFORE UPDATE ON approval_needed BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER approval_needed_d BEFORE DELETE ON approval_needed BEGIN
+  SELECT RAISE (ABORT, 'what-was-handed-in-stays');
+END;
+CREATE TRIGGER change_request_u BEFORE UPDATE OF id, epic, kind, author, text, news ON change_request BEGIN
   SELECT RAISE (ABORT, 'what-was-handed-in-stays');
 END;
 CREATE TRIGGER change_request_d BEFORE DELETE ON change_request BEGIN

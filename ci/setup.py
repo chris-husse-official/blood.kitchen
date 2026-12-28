@@ -28,7 +28,7 @@ MAIN: dict[str, Any] = {
                 "require_code_owner_review": False,
                 "require_last_push_approval": False,
                 "required_review_thread_resolution": False,
-                "allowed_merge_methods": ["merge"],
+                "allowed_merge_methods": ["merge", "rebase"],
             },
         },
         {
@@ -55,10 +55,11 @@ TAGS: dict[str, Any] = {
 }
 
 SETTINGS: dict[str, Any] = {
-    # one merge commit keeps the commits of a pull request together
+    # `just merge` makes a merge commit, which keeps the commits of a pull request together. An epic of the swarm is one
+    # commit, and is rebased
     "allow_merge_commit": True,
     "allow_squash_merge": False,
-    "allow_rebase_merge": False,
+    "allow_rebase_merge": True,
     "allow_auto_merge": True,
     "allow_update_branch": True,
     "delete_branch_on_merge": True,

@@ -40,6 +40,7 @@ class Message:
     at: datetime
     used_as: UsedAs | None = None  # what a ticket waited for
     used_for: int | None = None  # that ticket. It can be one below the epic that the message is on
+    news: int | None = None  # the number of the news it's from, when it was asked on the epic's merge request
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,7 @@ def _messages(con: sqlite3.Connection, which: str, *values: object) -> list[Mess
             at=datetime.fromisoformat(row["at"]),
             used_as=row["used_as"],
             used_for=row["used_for"],
+            news=row["news"],
         )
         for row in rows
     ]

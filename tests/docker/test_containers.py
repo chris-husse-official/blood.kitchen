@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from swarm_cafe.runner import image as image_text
-from swarm_cafe.runner.containers import Container, ContainersFailed, Job, Mount
+from swarm_cafe.runner.containers import Container, ContainersFailed, Job, Mount, package_folders
 from swarm_cafe.runner.docker import LABEL, Docker
 from swarm_cafe.settings import Tools
 from tests.docker.conftest import TOOLS, USER, Ended, containers_of, docker, own_namespace
@@ -162,6 +162,25 @@ def test_the_system_cannot_be_changed(there: There):
         assert ended.code == 1 and "Read-only file system" in ended.lines[0]
     for path in (*WRITABLE, image_text.LIVES):
         assert there.run("touch", f"{path}/mine").code == 0
+
+
+def test_a_package_folder_at_a_fixed_path_is_kept(own: tuple[Docker, str], tmp_path: Path):
+    """Also when the image doesn't have that folder. Another container finds the same in it."""
+    mounts, _ = package_folders(tmp_path / "cache", Tools("debian", (), {"/nix": "nix"}))
+    boxes = [own[0].begin(name, tmp_path / "agents" / name, mounts) for name in ("coder-1", "coder-2")]
+    try:
+        said: list[str] = []
+        write = Job("one", ("sh", "-c", "mkdir -p /nix/store && echo kept > /nix/store/file"), Path("/"), {}, {})
+        assert boxes[0].run(write, said.append).wait(60) == 0, said
+        boxes[0].clear()
+        for box in boxes:
+            assert box.run(Job("two", ("cat", "/nix/store/file"), Path("/"), {}, {}), said.append).wait(60) == 0, said
+        assert said == ["kept", "kept"]
+    finally:
+        for box in boxes:
+            box.stop()
+    made = tmp_path / "cache" / "nix" / "store" / "file"
+    assert (made.stat().st_uid, made.stat().st_gid) == USER
 
 
 def test_a_job_inside_another_ends_only_its_own(there: There, alone: list[str]):

@@ -28,12 +28,15 @@ from swarm_cafe.chat.saving import Post, React, Seen
 from swarm_cafe.chat.search import FoundTicket
 from swarm_cafe.chat.team import HUMAN, Team, for_wishes
 from swarm_cafe.chat.text import tags
+from swarm_cafe.connectors.github_api import ADDRESS
+from swarm_cafe.connectors.github_login import GitHubLogin
+from swarm_cafe.connectors.merge_requests import Needs, Refused, SignInRefused, Unreachable
 from swarm_cafe.core import shown, waiting
 from swarm_cafe.core import told as known
 from swarm_cafe.core.core import Core
 from swarm_cafe.home import BadName, Damaged, Home
 from swarm_cafe.providers import REAL, NoLogin, Provider
-from swarm_cafe.repo.central import is_address
+from swarm_cafe.repo.central import github_repository, is_address
 from swarm_cafe.repo.folder import ProjectFolder
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Worktrees
@@ -43,6 +46,7 @@ from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFail
 from swarm_cafe.runner.docker import Docker
 from swarm_cafe.runner.gates import VERIFY
 from swarm_cafe.runner.machine import of_namespace
+from swarm_cafe.runner.service import OnGitHub
 from swarm_cafe.runner.swarm import Swarm
 from swarm_cafe.runner.trial import trial
 from swarm_cafe.settings import Settings, Wrong, read
@@ -88,15 +92,17 @@ def run(
     stdin: TextIO,
     only_coders: bool = False,
     chain: Chain = CHAIN,
+    github: str = ADDRESS,
 ) -> int:
     """The exit code. It has to be called in the main thread, which is the one that gets Ctrl-C.
 
     With `only_coders`, `check` asks for nobody else and for no command for the whole suite.
+    `github`: where GitHub is asked.
     """
     try:
         given = _parsed(arguments)
         home = Home(root, given.namespace)
-        command = _Command(home, containers, providers, clock, out, stdin, only_coders, chain)
+        command = _Command(home, containers, providers, clock, out, stdin, only_coders, chain, github)
         match given.command:
             case "login":
                 return command.login(given.provider)
@@ -110,7 +116,10 @@ def run(
                 return command.tickets(given.number)
             case _:
                 return command.remove()
-    except (Refusal, BadName, Damaged, ContainersFailed, GitFailed, OSError) as refused:
+    except (
+        *(Refusal, BadName, Damaged, ContainersFailed, GitFailed, OSError),
+        *(Unreachable, SignInRefused, Refused),
+    ) as refused:
         what = f"Docker: {refused}" if isinstance(refused, ContainersFailed) else str(refused)
         print(what, file=err, flush=True)
         return 1
@@ -185,11 +194,11 @@ def _parser() -> _Parser:
     login = commands.add_parser(
         "login",
         parents=[every],
-        help="sign in to a provider",
+        help="sign in to a provider or to GitHub",
         description="Signs in to a provider, checks that it works, and remembers it. At a terminal it does the whole "
-        "sign-in with you. Otherwise it reads a token from standard input.",
+        "sign-in with you. Otherwise it reads a token from standard input, but not for GitHub.",
     )
-    login.add_argument("provider", help="such as claude")
+    login.add_argument("provider", help="such as claude, or github")
     commands.add_parser("check", parents=[every], help="say whether the settings and sign-ins are ready")
     commands.add_parser("serve", parents=[every], help="start the swarm")
     talk = commands.add_parser(
@@ -223,6 +232,78 @@ class _Look:
     about: str
     problems: list[str]
     ready: str = ""  # more about it when there is no problem
+    hints: tuple[str, ...] = ()  # what would be better. It's ready all the same
+
+
+def _wrong_way_to_merge(needs: Needs, settings: Settings, repository: str) -> str | None:
+    """An epic is one commit, so a squash gives the same as a rebase."""
+    if settings.merge == "commit" and "merge" not in needs.methods:
+        how = "Set it to rebase, or allow merge commits"
+    elif settings.merge == "rebase" and not needs.methods & {"rebase", "squash"}:
+        how = "Set it to commit, or allow rebase merging"
+    else:
+        return None
+    there = f"in https://github.com/{repository}/settings and in the rules of {settings.main_branch}"
+    return f"merge: {settings.merge} is something that {repository} doesn't allow. {how} {there}"
+
+
+def _verify_runs_nowhere(needs: Needs, settings: Settings, repository: str) -> str | None:
+    """Without a required check, an epic can be merged although nothing ran in the project's CI."""
+    if settings.gates[VERIFY].where != "project" or needs.checks:
+        return None
+    main = settings.main_branch
+    why = f"as far as this sign-in can see, {main} requires no checks, so nothing would guarantee that it ran at all"
+    how = (
+        f'Choose "Require status checks to pass" at https://github.com/{repository}/settings/rules, and add the '
+        "checks, or set it to machine"
+    )
+    return f"gates.verify.where: verify can't run only in the project's CI: {why}. {how}"
+
+
+def _wrong_approval(needs: Needs, settings: Settings, repository: str) -> str | None:
+    """An epic needs one kind of approval at most, and what GitHub requires is always one. When this sign-in can't see
+    all that is required, `_better_on_github` says what to look for."""
+    main, where = settings.main_branch, f"https://github.com/{repository}/settings/rules"
+    if settings.approval == "owner" and needs.approvals:
+        why = f"{main} requires approvals on GitHub, so every merge would need yours too"
+        how = f"Set it to merge_request, or turn off the required approvals of {main} at {where}"
+        return f"approval: owner doesn't fit. {why}. {how}"
+    if settings.approval == "merge_request" and not needs.approvals and needs.known:
+        why = f"as far as this sign-in can see, {main} requires no approvals, so nobody would be asked for one"
+        how = f'Choose "Require a pull request before merging" with at least one approval at {where}'
+        return f"approval: merge_request can't work: {why}. {how}, or set it to none or owner"
+    return None
+
+
+def _better_on_github(needs: Needs, settings: Settings, repository: str) -> tuple[str, ...]:
+    """Each with what to do, unless it's only to be known."""
+    main, where = settings.main_branch, f"https://github.com/{repository}/settings/rules"
+    if not needs.known:
+        who = "Somebody who manages the repository can look"
+        approvals = ""
+        if settings.approval == "merge_request" and not needs.approvals:
+            approvals = ". It also has to require at least one approval, since `approval` is merge_request"
+        return (
+            f"merging on GitHub: this sign-in can't see all that {main} requires. {who} at {where}: {main} should "
+            f"require the project's checks, and that a branch is up to date before it's merged{approvals}",
+        )
+    hints: list[str] = []
+    if not needs.up_to_date:
+        why = "Otherwise something can come into it in the same moment, and nobody has tested both together"
+        how = f'Choose "Require branches to be up to date before merging" at {where}'
+        hints.append(f"merging on GitHub: {main} should only take what was tested with the latest {main}. {why}. {how}")
+    if not needs.checks:
+        why = "Otherwise a pull request can be merged although they fail, and your machine may be all that tests"
+        how = f'Choose "Require status checks to pass" at {where}, and add the checks'
+        hints.append(f"merging on GitHub: {main} should require the checks of the project's CI. {why}. {how}")
+    if needs.approvals and settings.approval == "none":
+        why = f"{main} requires approvals, so every epic waits for them all the same, although `approval` is none"
+        hints.append(f"merging on GitHub: {why}. Set it to merge_request, and the settings say so too")
+    if needs.approvals and needs.stale_dismissed:
+        why = "So when an epic has to go through CI again, it has to be approved again"
+        how = f'If you don\'t want that, turn off "Dismiss stale pull request approvals" at {where}'
+        hints.append(f"merging on GitHub: every push ends the approvals. {why}. {how}")
+    return tuple(hints)
 
 
 class _Command:
@@ -236,6 +317,7 @@ class _Command:
         stdin: TextIO,
         only_coders: bool,
         chain: Chain,
+        github: str,
     ):
         self._home = home
         self._containers = containers
@@ -245,6 +327,7 @@ class _Command:
         self._stdin = stdin
         self._only_coders = only_coders
         self._chain = chain
+        self._github = github
         self._saying = threading.Lock()
 
     def _say(self, text: str) -> None:
@@ -256,10 +339,12 @@ class _Command:
     # ---- login ------------------------------------------------------------------------------------------------------
 
     def login(self, name: str) -> int:
+        if name == "github":
+            return self._login_github()
         provider = self._providers.get(name)
         if provider is None:
             # the word isn't repeated, since it can be the token
-            there = ", ".join(self._providers)
+            there = ", ".join([*self._providers, "github"])
             raise Refusal(f"there is no such provider, only {there}. Give only its name, and never a token")
         self._create()
         settings, wrong = self._read()
@@ -290,6 +375,51 @@ class _Command:
         self._say(f"The sign-in for {name} works, and it's saved.{but}")
         return 0
 
+    def _login_github(self) -> int:
+        self._create()
+        settings, wrong = self._read()
+        if settings is None:
+            raise Refusal("\n".join(wrong))
+        config = self._home.config
+        if settings.project is None:  # an app belongs to the repository's owner, and is installed for it
+            how = f"Give its address on GitHub in {config}, such as https://github.com/<owner>/<name>"
+            raise Refusal(f"project: there is none, and the sign-in is for its repository. {how}")
+        repository = github_repository(settings.project)
+        if repository is None:
+            how = f"Only a project there needs this sign-in. Give its address on GitHub in {config}"
+            raise Refusal(f"project: {settings.project} isn't on GitHub. {how}")
+        self._home.sign_in("github")  # a damaged file is refused before anything is asked
+        if not self._stdin.isatty():
+            raise Refusal(f"signing in to GitHub takes your answers. {self._how('github')}")
+        there = GitHubLogin(self._home, repository, self._say, self._clock, self._github)
+        try:
+            if self._as_app():
+                there.as_app()
+            else:
+                there.as_account(self._stdin)
+        except NoLogin as refused:
+            raise Refusal(str(refused)) from None
+        self._say("The sign-in for github works, and it's saved.")
+        return 0
+
+    def _as_app(self) -> bool:
+        """Else with your own account."""
+        self._say("How is the swarm to sign in to GitHub?")
+        self._say("  1  as an app of its own, only for this repository. You can approve its pull requests")
+        self._say("  2  with your own account, through GitHub's command `gh`")
+        while True:
+            self._say("Type 1 or 2 and press Enter. Without a number, it's 1.")
+            line = self._stdin.readline()
+            if not line:
+                raise Refusal(f"nobody chose a way. {self._how('github')}")
+            match line.strip().lower():
+                case "" | "1" | "app":
+                    return True
+                case "2" | "account":
+                    return False
+                case _:
+                    pass
+
     def _at_the_terminal(self, provider: Provider) -> str:
         asked = False
 
@@ -315,6 +445,8 @@ class _Command:
 
     def _how(self, name: str) -> str:
         again = f"Run `swarmcafe login {name}{self._home.option}` at a terminal"
+        if name == "github":
+            return again
         return f"{again}, or give it a token on standard input"
 
     # ---- check ------------------------------------------------------------------------------------------------------
@@ -330,6 +462,8 @@ class _Command:
                 self._out.write(problem + "\n")
             if not look.problems:
                 self._say(f"{look.about}: ready{look.ready and f', {look.ready}'}")
+            for hint in look.hints:
+                self._say(hint)
         return 0 if ready else 1
 
     def _looks(self, settings: Settings | None, wrong: list[str], containers: Containers) -> Generator[_Look]:
@@ -347,7 +481,10 @@ class _Command:
             how = f"Give the path of a folder with a Git repository in {config}"
             yield _Look("project", [f"project: there is none. {how}"])
         else:
-            yield _Look("project", self._wrong_project(settings, settings.project), settings.project)
+            wrong = self._wrong_project(settings, settings.project)
+            if not wrong and not is_address(settings.project):
+                wrong = self._worktrees(settings, settings.project).lfs_problems()
+            yield _Look("project", wrong, settings.project)
         if not self._only_coders:
             yield _Look("employees", self._missing_roles(settings))
             yield _Look("whole suite", self._missing_suite(settings), settings.gates[VERIFY].command or "")
@@ -362,13 +499,65 @@ class _Command:
                 missing = [f"{about}: {damaged}"]
             # trying it again would cost a request each time
             yield _Look(about, missing, "it worked when it was saved")
+        if settings.project is not None and (repository := github_repository(settings.project)):
+            there = self._on_github(repository)
+            sign_in = self._github_look(there)
+            yield sign_in
+            if not sign_in.problems:
+                yield self._merging_look(there, settings)
+                if problems := self._missing_lfs(there, settings, settings.project):
+                    yield _Look("Git LFS", problems)
         if not docker:
             yield _Look("tools", self._build(containers, settings))
 
+    def _on_github(self, repository: str) -> OnGitHub:
+        return OnGitHub(self._home, repository, self._clock, address=self._github)
+
+    def _github_look(self, there: OnGitHub) -> _Look:
+        about = "sign-in for github"
+        try:
+            if self._home.sign_in("github") is None:
+                how = f"Run `swarmcafe login github{self._home.option}`"
+                return _Look(about, [f"{about}: there is none. {how}"])
+            return _Look(about, [f"{about}: {problem}" for problem in there.tokens.problems()], "it works")
+        except Damaged as damaged:
+            return _Look(about, [f"{about}: {damaged}"])
+        except Unreachable as away:  # the swarm starts without GitHub too
+            return _Look(about, [], f"but it couldn't be tried now: {away}")
+
+    def _merging_look(self, there: OnGitHub, settings: Settings) -> _Look:
+        """Whether GitHub would merge an epic, and what the project should better require there."""
+        about, main, repository = "merging on GitHub", settings.main_branch, there.repository
+        try:
+            api = there.api()
+            if api.branch(main) is None:
+                how = "Set main_branch to one that exists"
+                return _Look(about, [f"main_branch: there is no branch {main} in {repository}. {how}"])
+            needs = api.needs(main)
+        except Unreachable as away:
+            return _Look(about, [], f"but it couldn't be tried now: {away}")
+        except (SignInRefused, Refused) as refused:
+            return _Look(about, [f"{about}: {refused}"])
+        all_of_it = [
+            wrong(needs, settings, repository) for wrong in (_wrong_way_to_merge, _verify_runs_nowhere, _wrong_approval)
+        ]
+        if problems := [one for one in all_of_it if one is not None]:
+            return _Look(about, problems)
+        return _Look(about, [], hints=_better_on_github(needs, settings, repository))
+
+    def _missing_lfs(self, there: OnGitHub, settings: Settings, project: str) -> list[str]:
+        """Nothing is said about it when all is well, since most projects don't need it."""
+        try:
+            return self._worktrees(settings, project, there).lfs_problems()
+        except Unreachable, SignInRefused, GitFailed:
+            return []  # the other looks say what is wrong, or `serve` does when it fetches main
+
     def _wrong_project(self, settings: Settings, project: str) -> list[str]:
+        if github_repository(project) is not None:
+            return []  # GitHub is asked about it once the sign-in works
         if is_address(project):
-            how = "Merging there comes later. Give the path of a folder on this machine"
-            return [f"project: {project} is an address. {how}"]
+            how = "Give an address on GitHub, or the path of a folder on this machine"
+            return [f"project: {project} is an address that isn't on GitHub. GitLab and others come later. {how}"]
         worktrees = self._worktrees(settings, project)
         folder = ProjectFolder(Path(project), settings.main_branch, worktrees.central.git, self._home.folder_update)
         return worktrees.problems() or folder.problems()
@@ -415,11 +604,13 @@ class _Command:
                 if problems := [problem for look in looks for problem in look.problems]:
                     raise Refusal("\n".join(problems))
                 assert settings is not None and settings.project is not None  # else there was a problem
-                worktrees = self._worktrees(settings, settings.project)
+                repository = github_repository(settings.project)
+                github = None if repository is None else self._on_github(repository)
+                worktrees = self._worktrees(settings, settings.project, github)
                 with migrated_store(self._home, lock, self._clock(), self._say, self._chain) as store:
                     core = Core(store, self._clock, team=settings.team)
                     there = (self._home, worktrees, containers, self._providers, self._clock, self._say)
-                    swarm = Swarm(core, settings, *there)
+                    swarm = Swarm(core, settings, *there, github=github)
                     swarm.recover()
                     self._say(f"The swarm {self._home.namespace} is running. Ctrl-C stops it.")
                     with ctrl_c(self._say) as stop:
@@ -694,7 +885,7 @@ class _Command:
         """The settings, or what's wrong with them."""
         config = self._home.config
         try:
-            return read(config.read_text(encoding="utf-8"), self._providers), []
+            return read(config.read_text(encoding="utf-8"), self._providers, self._home.root), []
         except UnicodeDecodeError:
             return None, [f"settings: the file isn't text in UTF-8. Save {config} as that"]
         except Wrong as wrong:
@@ -705,10 +896,10 @@ class _Command:
         first = next(iter(self._providers))
         return read(f"{{default_provider: {first}, providers: {{}}, employees: []}}", self._providers)
 
-    def _worktrees(self, settings: Settings, project: str) -> Worktrees:
+    def _worktrees(self, settings: Settings, project: str, github: OnGitHub | None = None) -> Worktrees:
         home = self._home
-        given = (home.repo, home.worktrees, project, settings.main_branch, settings.branch_prefix)
-        return Worktrees(*given, owners=home.owners)
+        there = (home.repo, home.worktrees, project, settings.main_branch, settings.branch_prefix)
+        return Worktrees(*there, None if github is None else github.access, owners=home.owners)
 
     def _build(self, containers: Containers, settings: Settings) -> list[str]:
         """The problems with it."""

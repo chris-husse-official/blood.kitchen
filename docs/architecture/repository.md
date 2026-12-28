@@ -7,12 +7,39 @@
 ## 1. The worktree manager
 
 - The worktree manager is part of the runner. It's plain code and runs on the machine, outside every container.
-- It keeps one central copy of each project's repository. The project is a folder on your machine with a Git repository.
-  An address is refused by `check` and `serve`: merging there comes later.
+- It keeps one central copy of each project's repository. The project is a folder on your machine with a Git repository,
+  or an address on GitHub, over HTTPS or SSH. The swarm itself always uses HTTPS there, with its own sign-in (section 9).
+  Other addresses are refused by `check` and `serve`: GitLab and others come later.
 - It fetches `main` when the swarm starts, when an epic starts, and when `main` is brought into an epic. A commit you make
   on `main` yourself counts as `main` having moved.
 - All worktrees belong to this copy, so a new one never clones the repository again.
 - Only the worktree manager creates worktrees, switches branches, commits, merges and pushes. Agents never do.
+
+**A project on GitHub.** It has no folder on your machine, so nothing is ever in the way.
+
+- `check` asks GitHub whether the default branch is there and whether the repository allows the way to merge from the
+  settings. If not, that has to be put right first.
+- It also says what would be better, which is no problem: the default branch should require the checks of the project's
+  CI, and that a branch is up to date before it's merged. When every push ends the approvals, it points that out. When the
+  sign-in may not see all of the rules, it says so.
+- While GitHub can't be reached, the swarm works with the `main` that it has. Whatever needs GitHub is repeated after 5,
+  10, 20 seconds and so on, at most 5 minutes apart. That is no failed try. Epics that are being built go on, and those
+  that have to begin, to be brought up to date, to be opened or to be merged wait. Only the first start needs GitHub.
+- An epic that waits like that in CI gives CI's worktree free, so tasks that require CI go on. When its CI agent has made
+  the suite pass and GitHub is away, the agent's work ends there, and plain code opens the pull request later.
+- A sign-in that is refused waits in the same way, and a new one counts without a restart.
+- You're told in `#general` when GitHub has been away for 10 minutes, and at once when the sign-in doesn't work. You're told
+  once more when that is over. Both also hold over a restart.
+
+**Git LFS.** When a `.gitattributes` in the project gives files to Git LFS, the swarm's Git does too. Otherwise nobody needs
+`git-lfs`. If it's missing and the project uses it, `check` and `serve` say how to install it. So does the swarm when a task
+is the first to give files to Git LFS.
+
+- `main` only moves in the central copy once the content of its files is there too. So every worktree has the real files.
+- What the project doesn't have yet is sent before the branch that needs it. For a project in a folder, it goes beside your
+  repository before `main` moves there.
+- Only the project's own server is asked, whatever a `.lfsconfig` names, and only that one gets the token.
+- Two versions of such a file are a conflict without marks, as in any file that isn't text.
 
 **The project's folder.** The swarm keeps the default branch checked out there.
 
@@ -67,6 +94,9 @@
   the link leads, and the run has failed. Other epics go on, and the swarm still starts.
 - The package folders from the project's settings, such as Cargo's, are mounted at the machine's path too. With another
   path, everything would be built again.
+- For a tool that only works at one path, such as Nix at `/nix`, the settings can give that path instead. The folder is
+  still kept on the machine, and mounted there in the container. The swarm refuses a path that would hide its own files or
+  something the container needs, such as `/usr` or `/tmp`.
 - The CI agent's container gets CI's worktree and its package folders instead, and none of the others.
 
 ## 4. Branches
@@ -79,6 +109,14 @@
 - Stories have no branch.
 - A task has its own branch, so the unfinished work of a blocked task is kept there while the next task is built.
 - Branches are named after their ticket, with a prefix from the settings. The swarm only touches branches it made.
+- On GitHub there is only the epic's branch, once check and the whole suite have passed on it. A task's own branch is
+  never pushed.
+- With `where: project` for `verify`, the whole suite runs in the project's CI instead ([scheduling](scheduling.md),
+  section 3). So the epic is pushed once check has passed. A task that requires CI is pushed too, together with the latest
+  `main`, to a branch that is only for its draft: the prefix, then `ci-` and the task's number. That branch is deleted when
+  the draft isn't needed any more.
+- A push or a removal there names the commit that the branch has to be at. GitHub compares that in the same moment, so a
+  commit of somebody else is never overwritten or removed. If there is one, the epic isn't pushed and you're asked.
 
 ## 5. Handing in work
 
@@ -115,6 +153,15 @@
   are replayed on it, still one for each task. The branch only moves when all of them fit.
 - Check runs on the result before the reviews. If it fails, the branch has the new `main` all the same, so that the next
   coder has the code that fails.
+- In CI, the epic then becomes one commit on the latest `main`, before the whole suite runs. Its message has the epic's title
+  and a line for each task. What the CI agent fixes goes into that commit too, and is listed in its message. The commits
+  before that are kept beside the branches until the epic is over.
+- When files of the project change while the suite runs on an epic, the suite has failed, also when every test passed. The CI
+  agent is told which files they are, and finds out why. What the suite writes on purpose, it hands in like any other small
+  fix, and the suite runs again on that. A test that changes a file by accident is a problem for a coder.
+- A task that asks for CI has no CI agent. So when the suite passes on it and only changes files, the task has passed, and
+  what the suite changed is left out. The epic's own suite still runs before anything gets into `main`, also on the same
+  content.
 - A conflict is never resolved on the side. The branch stays as it was, and the conflict becomes work:
   - The product manager solves protected files first, since nobody else may change them. Its solution is kept beside the
     branches. If nothing else is in conflict, `main` comes in with it.
@@ -122,7 +169,8 @@
     place, and the other conflicts in the files. When the task is merged, `main` is part of the epic's branch.
   - What came from `main` or from the epic isn't the coder's change, so a protected file with that content isn't refused.
     A file that the product manager has solved is only accepted as it is in the solution.
-- From then on, a newer `main` is merged into the epic instead. Replaying would bring the same conflict up again.
+- From then on, a newer `main` is merged into the epic instead, since replaying would bring the same conflict up again. That
+  ends when the epic becomes one commit in CI: it has the solved content, so it can be replayed on a newer `main`.
 - If the swarm can't make the branch or bring in `main`, for example because the disk is full, it tries again. After 3
   tries somebody is asked.
 
@@ -131,24 +179,36 @@
 - Plain code does this, without an agent.
 - Exactly what passed CI is merged, and only if `main` is still the one it was tested with. Otherwise the epic goes back to
   CI, and a commit you made meanwhile stays.
-- In `main`, the commits of an epic's tasks are kept together by one merge commit. Its parents are `main` and the commit that
+- An epic is one commit in `main`: exactly the one that passed, right on top of the `main` it was tested with. With the
+  setting `merge: commit`, `main` gets a merge commit on top of that. Its parents are the old `main` and the commit that
   passed, and its content is that of the commit that passed.
 - Then the folder of the project gets it (section 1).
+- On GitHub, GitHub itself merges the pull request, and `main` gets a commit with another ID. With `merge: rebase`, it
+  rebases the one commit, or squashes it where only that is allowed. With `merge: commit`, it makes the merge commit.
+- The swarm only asks for that while `main` is the one that the epic was tested with. If `main` moves in that moment
+  and GitHub still merges, the swarm compares the content. When it isn't exactly what was tested, you're told.
+- When the answer to a merge is lost, the swarm first asks what became of it. Until it knows, also over a restart, the
+  epic can't be cancelled and isn't merged again.
 - Nothing interrupts a merge that has begun. If the swarm is killed before it has saved the merge, the next start sees that
   `main` has the epic and saves it before anything else, also when the epic was being cancelled.
 - A merge has begun once its update of the project's folder has. If that stops half way and something is in the way of the
   rest, a cancelled epic waits too, until a look has finished the update. If you commit to `main` instead, the update can't
   be finished any more. Then the epic goes back to CI, or is cancelled.
-- Git removes a commit after a while when no branch has it. So the merge commit, the versions of `main` that didn't fit and
-  the product manager's changes are kept beside the branches until the epic is over.
+- Git removes a commit after a while when no branch has it. So what `main` becomes, the versions of `main` that didn't fit
+  and the product manager's changes are kept beside the branches until the epic is over.
 - Afterwards, everything of the epic is removed: its branch and those of its tasks, the product manager's solutions, and
   the commits kept for the reviewers and for later. Its worktree is free. The same happens when an epic or a task is cancelled.
-- Once a project can be on GitLab or GitHub, the epic's branch is pushed when the epic goes into CI. Task branches are never
-  pushed.
+- On GitHub, the pull request of a cancelled epic is closed and the epic's branch is removed. If it has commits of
+  somebody else, the branch stays there.
 
 ## 9. Access
 
 - A project in a folder needs no access. The merge request of an epic is kept by a stand-in on the machine
   ([connectors](connectors.md)).
-- Later, a project can be on GitLab or GitHub. That access is kept with the swarm's other sign-ins, and only the merge
-  request connector and the worktree manager use it.
+- A project on GitHub needs a sign-in, which is kept with the swarm's other ones ([data](data.md), section 9). Only the
+  merge request connector and the worktree manager use it, and no container gets it. GitLab comes later.
+- The token of an app is for the project's repository only and lasts an hour. It's renewed 5 minutes before its end.
+- Git gets a token only when it reaches the remote repository, and only for GitHub's own address, since files of the
+  project can name other servers. It's in the environment of that one Git, where a credential helper reads it, never in an
+  address, a command line or a log.
+- When the service refuses a token during a push or a fetch, Git runs once more with a new one.

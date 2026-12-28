@@ -45,7 +45,7 @@ CAN = {
     DEV_LEAD: EVERYONE | {"plan", "review", "replace"},
     CODER: EVERYONE | {"check", "hand-in"},
     QA_LEAD: EVERYONE | {"review", "check"},
-    CI_AGENT: EVERYONE | {"verify", "run", "hand-in", "problems"},
+    CI_AGENT: EVERYONE | {"verify", "run", "hand-in", "again", "problems"},
 }
 ROLES = tuple(CAN)
 VERBS = sorted(set().union(*CAN.values()) | {"verify", "run", "problems", "merge", "approve"})

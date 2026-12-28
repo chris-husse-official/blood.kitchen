@@ -237,7 +237,12 @@ def test_nobody_gets_the_socket_or_the_folder_of_another_one(crew: Crew, home: H
 
 def test_only_ci_gets_its_worktree_and_its_package_folders(crew: Crew, home: Home):
     with crew.agent("Cy", ci=True) as ci, crew.agent("Cy") as talks:
-        assert mounts(ci) == {home.ci_worktree: True, home.repo: False, home.ci_caches / "cargo": True}
+        assert mounts(ci) == {
+            home.ci_worktree: True,
+            home.repo: False,
+            home.ci_caches / "cargo": True,
+            home.slots: False,
+        }
         assert not {home.ci_worktree, home.ci_caches / "cargo"} & mounts(talks).keys()
     with crew.agent("Cy") as again:
         assert again is talks  # in the chat it never gets the one of CI

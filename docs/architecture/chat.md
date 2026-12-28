@@ -52,6 +52,7 @@ Until there is a website, you read and write with `swarmcafe chat`, whether the 
 | anyone's, with a tag | the tagged employee, at once | code |
 | yours, where somebody always answers (T5.1) | that employee, once it's decided what it settles | code |
 | yours, any other | whoever it may concern | a model, at once |
+| a question on an epic's merge request | the dev lead, at once | code |
 | an employee's, without a tag | whoever it may concern | a model, at most once a minute |
 
 - A message with a tag never needs a model, also when the tag wakes nobody: your own `@human`, or the author's.
@@ -60,6 +61,11 @@ Until there is a website, you read and write with `swarmcafe chat`, whether the 
   that which counts. Of several employees with the role, the one with the fewest runs answers.
 - A reply never waits for the work. When a task has gone back to In Progress and no coder has taken it up again yet, the
   dev lead answers, also when a coder had it before. That stays so when a coder takes the task right after.
+- A question on the merge request is a message on the epic, by `<login> on GitHub`. There the dev lead always answers, not
+  the product manager. A model has said before that it's a question ([connectors](connectors.md), section 5). A tag in it
+  wakes nobody.
+- Each such question needs its answer. A message sent to the question's number answers only that one. One sent to the epic
+  answers all of them that the session was shown there.
 - A message in `#instructions` and a reaction wake nobody.
 - An employee that expects a reaction has to tag. Its role's instructions say so.
 - Untagged messages of employees are collected. Once a minute at most, one model call goes through all of them, over all
@@ -130,7 +136,8 @@ employees it's nobody, unless a message clearly needs somebody who isn't tagged.
 - What is written there meanwhile waits for no call and comes along in no session. A session that is already running may
   still post. Other threads go on.
 - When an employee was tagged or has to answer and fails to, you're told why.
-- What you're told (section 11) doesn't count.
+- What you're told (section 11) doesn't count, and neither does a question from the merge request. Such a question doesn't
+  start the count again either. At the limit, it waits for your next message too.
 
 ## 7. What a session gets to read
 
@@ -174,12 +181,22 @@ employees it's nobody, unless a message clearly needs somebody who isn't tagged.
 
 | What | Where | Who says it |
 |---|---|---|
-| an epic is merged | in the thread or on the ticket that it comes from, or else on the epic | product manager |
+| an epic is merged, and whether `main` had moved in that moment | in the thread or on the ticket that it comes from, or else on the epic | product manager |
+| somebody else merged an epic: who, whether it had passed CI, and what was cancelled with it | the same | product manager |
 | an epic waits for your approval | on the epic | product manager |
+| somebody else pushed commits to an epic's branch, closed its merge request or deleted its branch, and what you can choose | on the epic | product manager |
+| the same for the draft of a task | on the task | product manager |
+| what was left out of commits that you wanted, or that they can't be imported or dropped yet | on that ticket | engineering manager |
+| somebody merged the draft of a task, or pushed commits to one that isn't needed any more | on the task | engineering manager |
+| the service goes on refusing to merge an epic, with its reason | on the epic | engineering manager |
 | the team can't solve something, or a model can't decide what you said | on the ticket | product manager |
 | an employee failed to answer | in that thread or on that ticket | product manager |
 | the employees reached the limit on messages | in that thread or on that ticket | engineering manager |
 | a usage limit is reached or a sign-in is refused, with how much waits and until when | in `#general` | engineering manager |
+| GitHub can't be reached for 10 minutes, or refuses the sign-in, and when that is over | in `#general` | engineering manager |
+| the project's CI takes longer than 30 minutes | on that ticket | engineering manager |
+| no check has started in the project's CI within 10 minutes, so the suite on your machine is what counts | on the epic | engineering manager |
+| the whole suite runs on your machine for a task instead of in the project's CI, and why | on the task | engineering manager |
 | something is in the way in the project's folder | in `#general` | engineering manager |
 | no model could say who has to wake up | in `#general` | engineering manager |
 

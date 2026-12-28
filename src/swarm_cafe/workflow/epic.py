@@ -3,7 +3,7 @@
 from collections.abc import Callable
 
 from swarm_cafe.workflow.plugins import Condition, code, llm, no, yes
-from swarm_cafe.workflow.shared import TRIES, machine, unbuilt
+from swarm_cafe.workflow.shared import TRIES, import_or_drop, machine, reopen, unbuilt
 from swarm_cafe.workflow.types import (
     DEV_LEAD,
     FINAL,
@@ -16,6 +16,7 @@ from swarm_cafe.workflow.types import (
     Facts,
     Level,
     State,
+    Transition,
 )
 
 S, E = State, Effect
@@ -140,10 +141,21 @@ def _ci_failed(facts: Facts) -> Answer:
     return no("the suite passed") if ci.ok else yes("the CI agent found a real problem")
 
 
+NOBODY_ASKED = "nobody asked for a change on the merge request"
+
+
 def _change_asked_for(facts: Facts) -> Answer:
-    if not facts.requests:
-        return no("nobody asked for a change on the merge request")
-    return yes("somebody wrote on the merge request")
+    return yes("somebody wrote on the merge request") if facts.requests else no(NOBODY_ASKED)
+
+
+def _changes_requested(facts: Facts) -> Answer:
+    says = [review.author for review in facts.reviews if review.text]
+    return yes(f"{says[0]} requests changes on the merge request") if says else no(NOBODY_ASKED)
+
+
+def _needs_explanation(facts: Facts) -> Answer:
+    silent = facts.unexplained
+    return yes(f"{silent[0].author} requests changes, and doesn't say which") if silent else no(NOBODY_ASKED)
 
 
 def _main_moved(facts: Facts) -> Answer:
@@ -175,6 +187,31 @@ def _merged(facts: Facts) -> Answer:
     return yes("it's merged into main")
 
 
+# ---- what somebody else did -----------------------------------------------------------------------------------------
+
+
+def _merged_by_hand(facts: Facts) -> Answer:
+    if facts.merged_by_hand is None:
+        return no("nobody else merged it")
+    if any(result.kind == "merge" and result.ok for result in facts.results):
+        return no("the swarm has merged it already")
+    merging = [task.id for task in facts.tasks if task.state == S.RELEASE]
+    if merging:
+        return no(f"the merge of task {merging[0]} is finished first")
+    return yes(f"{facts.merged_by_hand} merged it")
+
+
+def _interfered(facts: Facts) -> Answer:
+    new = [one for one in facts.interference if not one.asked]
+    if not new:
+        return no("nobody else has changed its branch or closed its merge request")
+    if facts.ticket.counts_as in (S.BACKLOG, S.READY):
+        return no("it hasn't started")
+    if facts.merge_begun or any(result.kind == "merge" and result.ok for result in facts.results):
+        return no("its merge has begun")
+    return yes(f"{new[0].by} changed its branch or its merge request")
+
+
 # ---- blocked --------------------------------------------------------------------------------------------------------
 
 
@@ -182,6 +219,24 @@ def _waiting_for_approval(facts: Facts, condition: Callable[[Facts], Answer]) ->
     if facts.ticket.blocked_by != "needs-approval":
         return no("it doesn't wait for an approval")
     return condition(facts)
+
+
+def _while_waiting(condition: Condition) -> Condition:
+    """For a change that is asked for while the epic waits for an approval, or for what should change."""
+
+    def waiting(facts: Facts) -> Answer:
+        if facts.ticket.blocked_by not in ("needs-approval", "needs-explanation"):
+            return no("it waits neither for an approval nor for what should change")
+        return condition(facts)
+
+    return waiting
+
+
+def _review_withdrawn(facts: Facts) -> Answer:
+    if facts.ticket.blocked_by != "needs-explanation":
+        return no("it doesn't wait for what should change")
+    silent = facts.unexplained
+    return no(f"{silent[0].author} still requests changes") if silent else yes("the review was withdrawn")
 
 
 def _you_replied(facts: Facts) -> Answer:
@@ -201,10 +256,6 @@ def _mr_approved(facts: Facts) -> Answer:
         return yes("all approvals are there") if there else no("approvals are missing on the merge request")
 
     return _waiting_for_approval(facts, approved)
-
-
-def _change_asked_for_while_waiting(facts: Facts) -> Answer:
-    return _waiting_for_approval(facts, _change_asked_for)
 
 
 def _findings_accepted(facts: Facts) -> Answer:
@@ -227,11 +278,35 @@ def _findings_accepted(facts: Facts) -> Answer:
 # ---- the machine ----------------------------------------------------------------------------------------------------
 
 BACK = (E.LOSE_APPROVALS,)
+STARTED = (S.IN_PROGRESS, S.PRODUCT_REVIEW, S.CODE_REVIEW, S.QA_REVIEW, S.CI, S.RELEASE, S.BLOCKED)
+
+
+def _in_order(*names: str | tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """Each before all that follow. Nothing decides between those that stand together."""
+    groups = [(name,) if isinstance(name, str) else name for name in names]
+    return tuple(
+        (name, other)
+        for at, group in enumerate(groups)
+        for name in group
+        for later in groups[at + 1 :]
+        for other in later
+    )
+
+
+def _by_somebody_else() -> list[Transition]:
+    """They leave every state they can happen in."""
+    asked = (E.QUESTION, E.DROP_REVIEW, E.LOSE_CI)
+    return [
+        *(code("merged-by-hand", state, S.DONE, _merged_by_hand, E.CANCEL_OPEN) for state in S if state not in FINAL),
+        *(code("interfered", state, S.BLOCKED, _interfered, *asked, new_visit=False) for state in STARTED),
+    ]
+
 
 EPIC = machine(
     Level.EPIC,
     tuple(S),
     (
+        *_by_somebody_else(),
         llm("agreed", S.BACKLOG, S.READY, _agreed, E.AGREE),
         code("proposal-approved", S.BACKLOG, S.READY, _proposal_approved),
         code("started", S.READY, S.IN_PROGRESS, _started),
@@ -245,6 +320,8 @@ EPIC = machine(
         code("ci-passed", S.CI, S.RELEASE, _ci_passed, E.PASS, E.LOSE_APPROVAL_IF_FIXED),
         code("ci-failed", S.CI, S.IN_PROGRESS, _ci_failed, *BACK),
         llm("mr-findings", S.CI, S.IN_PROGRESS, _change_asked_for, *BACK, E.FINDINGS_FROM_REQUESTS),
+        code("mr-changes-requested", S.CI, S.IN_PROGRESS, _changes_requested, *BACK, E.FINDINGS_FROM_REQUESTS),
+        code("needs-explanation", S.CI, S.BLOCKED, _needs_explanation, E.QUESTION, new_visit=False),
         code("main-moved", S.RELEASE, S.CI, _main_moved, E.LOSE_CI),
         code("merged", S.RELEASE, S.DONE, _merged),
         code("needs-approval", S.RELEASE, S.BLOCKED, _needs_approval, E.QUESTION, new_visit=False),
@@ -263,21 +340,35 @@ EPIC = machine(
             "mr-findings-while-waiting",
             S.BLOCKED,
             S.IN_PROGRESS,
-            _change_asked_for_while_waiting,
+            _while_waiting(_change_asked_for),
             *BACK,
             E.FINDINGS_FROM_REQUESTS,
         ),
+        code(
+            "mr-changes-requested-while-waiting",
+            S.BLOCKED,
+            S.IN_PROGRESS,
+            _while_waiting(_changes_requested),
+            *BACK,
+            E.FINDINGS_FROM_REQUESTS,
+        ),
+        code("review-withdrawn", S.BLOCKED, S.CI, _review_withdrawn),
+        llm("import-wanted", S.BLOCKED, S.IN_PROGRESS, import_or_drop, *BACK),
+        llm("drop-wanted", S.BLOCKED, None, import_or_drop),
+        llm("reopen-wanted", S.BLOCKED, None, reopen),
         llm("findings-accepted", S.BLOCKED, S.IN_PROGRESS, _findings_accepted, E.ACCEPT_FINDINGS),
     ),
     {
-        S.CI: (("mr-findings", "ci-failed"), ("mr-findings", "ci-passed"), ("ci-failed", "ci-passed")),
+        S.CI: _in_order("mr-changes-requested", "mr-findings", "ci-failed", "needs-explanation", "ci-passed"),
         S.RELEASE: (("merged", "main-moved"), ("merged", "needs-approval"), ("main-moved", "needs-approval")),
         S.BLOCKED: (
-            ("changes-wanted", "mr-findings-while-waiting"),
-            ("changes-wanted", "approved"),
-            ("changes-wanted", "mr-approved"),
-            ("mr-findings-while-waiting", "approved"),
-            ("mr-findings-while-waiting", "mr-approved"),
+            *_in_order(
+                "changes-wanted",
+                "mr-changes-requested-while-waiting",
+                "mr-findings-while-waiting",
+                ("approved", "mr-approved", "review-withdrawn"),
+            ),
+            ("import-wanted", "drop-wanted"),
             ("answered", "findings-accepted"),
         ),
     },

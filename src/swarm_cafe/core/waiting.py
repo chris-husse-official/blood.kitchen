@@ -22,7 +22,7 @@ type UsedAs = Literal["agreement", "approval", "answer"]
 
 @dataclass(frozen=True)
 class LlmQuestion:
-    """All transitions of a ticket that a model has to decide at this moment."""
+    """All transitions of a ticket that a model has to decide at this moment, or whether a comment asks something."""
 
     id: int
     ticket: int
@@ -31,6 +31,7 @@ class LlmQuestion:
     transitions: tuple[str, ...]
     given: Mapping[str, Any]  # what the model gets to read
     since: datetime
+    comment: int | None = None  # on the merge request: does it ask something? Without transitions, that is all
 
 
 @dataclass(frozen=True)
@@ -102,11 +103,15 @@ def _asks_you_below(con: sqlite3.Connection, facts: Facts) -> list[tuple[int, st
 def questions(
     con: sqlite3.Connection, machines: Mapping[Level, Machine], refused: Collection[int]
 ) -> list[LlmQuestion]:
-    """`refused`: tickets whose step the database refused, so nothing moves them."""
+    """`refused`: tickets whose step the database refused, so nothing moves them.
+
+    First what tickets wait for. Whether a comment asks something is decided whatever its ticket does.
+    """
     rows = con.execute(
         """SELECT q.*, v.at FROM llm_question q JOIN event v ON v.id = q.id
           JOIN ticket t ON t.id = q.ticket AND t.visit = q.visit JOIN ticket e ON e.id = t.epic
-          WHERE t.state NOT IN ('done', 'cancelled') AND NOT EXISTS (SELECT 1 FROM llm_answer WHERE question = q.id)
+          WHERE t.state NOT IN ('done', 'cancelled') AND q.transitions <> '[]'
+            AND NOT EXISTS (SELECT 1 FROM llm_answer WHERE question = q.id)
           ORDER BY e.priority, e.id, t.id, q.id"""
     ).fetchall()
     found: list[LlmQuestion] = []
@@ -117,15 +122,23 @@ def questions(
         transitions = tuple(json.loads(row["transitions"]))
         still_open = choose(machines[facts.ticket.level], facts).open
         if (row["about"], transitions) == (facts.about, still_open):
-            there = (row["id"], row["ticket"], row["visit"], row["about"], transitions, json.loads(row["given"]))
-            found.append(LlmQuestion(*there, datetime.fromisoformat(row["at"])))
-    return found
+            found.append(_question(row, transitions))
+    alone = con.execute(
+        """SELECT q.*, v.at FROM llm_question q JOIN event v ON v.id = q.id JOIN change_request r ON r.id = q.comment
+          WHERE q.transitions = '[]' AND r.asks IS NULL ORDER BY q.id"""
+    )
+    return found + [_question(row, ()) for row in alone]
+
+
+def _question(row: sqlite3.Row, transitions: tuple[str, ...]) -> LlmQuestion:
+    there = (row["id"], row["ticket"], row["visit"], row["about"], transitions, json.loads(row["given"]))
+    return LlmQuestion(*there, datetime.fromisoformat(row["at"]), row["comment"])
 
 
 def waiting(con: sqlite3.Connection, machines: Mapping[Level, Machine], refused: Collection[int]) -> list[Waiting]:
     """What each open ticket waits for that nobody is working on, in the order of the epics."""
     found: list[Waiting] = []
-    asked = {question.ticket: question for question in questions(con, machines, refused)}
+    asked = {question.ticket: question for question in questions(con, machines, refused) if question.transitions}
     in_the_way = shown.in_the_way(con)
     rows = con.execute(
         """SELECT t.id, t.waits_for, v.at, p.until FROM ticket t LEFT JOIN pause p ON p.ticket = t.id

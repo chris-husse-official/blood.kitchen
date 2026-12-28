@@ -35,5 +35,7 @@
 - `just e2e-tests`: every role and every decision of a model on real models, and a small epic from a wish to `main`. It
   costs money, so only when the owner asks for it.
 - `just try-task <repository> <task-file>`: the same with a task and a repository of your own, which stays as it is.
+- `just github-tests`: the connector and small epics on the real GitHub, only in `swarm-cafe/test-project`. On demand, and
+  before the push of a branch that changes the connector. It needs the file with the trial app in `SWARM_GITHUB_APP`.
 - What the product promises is in `docs/design`, how it's built in `docs/architecture`, and the workflow and the build
   order in `docs/implementation`.

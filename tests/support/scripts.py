@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 
 from checks.shapes import TODAY, Shape, TaskShape
 from swarm_cafe.chat.chat import Place, Post, React
@@ -23,6 +24,7 @@ from tests.support.team import (
     ANYONE,
     CHANGE_IT,
     IT_BREAKS,
+    KEEP_THEM,
     LEAVE_THEM,
     RULES,
     UNCLEAR,
@@ -162,6 +164,35 @@ def comments(text: str) -> Do:
     return _one(lambda here: i.MrComment(id="", ticket=here.me.id, author="Ben", text=text), ALWAYS)
 
 
+def requests_changes(text: str) -> Do:
+    """A colleague does it in a review, and perhaps doesn't say which."""
+    return _one(lambda here: i.MrChangesRequested(id="", ticket=here.me.id, author="Eve", text=text), ALWAYS)
+
+
+def _pushes(here: Here) -> i.Input:
+    what: dict[str, Any] = {"commit": f"what Ben pushed {here.turn}", "commits": ("Fix the button", "Fix a typo")}
+    return i.MrInterfered(id="", ticket=here.names["epic"], what="commits", by="Ben", **what)
+
+
+def _closes(here: Here) -> i.Input:
+    return i.MrInterfered(id="", ticket=here.names["epic"], what="closed", by="Ben", commit=None, commits=())
+
+
+def _of_the_draft(change: Callable[[Here], i.Input]) -> Callable[[Here], i.Input]:
+    """The same with the merge request of the task, which is only there for CI."""
+
+    def gives(here: Here) -> i.Input:
+        given = change(here)
+        assert isinstance(given, i.MrInterfered)
+        return replace(given, ticket=here.me.id)
+
+    return gives
+
+
+def _merges_by_hand(here: Here) -> i.Input:
+    return i.MrMergedByHand(id="", ticket=here.names["epic"], by="Ben", commit=f"merged {here.turn}", passed_ci=False)
+
+
 def cancels(ticket: str) -> Do:
     return _one(lambda here: i.Cancel(id="", ticket=here.names[ticket], text="Not needed any more"), ALWAYS)
 
@@ -200,6 +231,10 @@ solves_it_but_check_fails = _one(_solves_it_but_check_fails, PRODUCT_MANAGER)
 begins_the_merge = _one(lambda here: i.TakeWork(id="", ticket=here.me.id, role=SWARM, employee="swarm"))
 main_moves = _one(lambda here: i.MainMoved(id="", sha=f"main after {here.turn}"), ALWAYS)
 approves_on_the_merge_request = _one(lambda here: i.MrApprovals(id="", ticket=here.me.id, sha=here.commit), ALWAYS)
+needs_approvals = _one(lambda here: i.MrApprovals(id="", ticket=here.me.id, sha=here.commit, ok=False), ALWAYS)
+withdraws_the_review = _one(lambda here: i.MrReviewWithdrawn(id="", ticket=here.me.id, author="Eve"), ALWAYS)
+pushes, closes, merges_by_hand = _one(_pushes, ALWAYS), _one(_closes, ALWAYS), _one(_merges_by_hand, ALWAYS)
+pushes_to_the_draft, closes_the_draft = _one(_of_the_draft(_pushes), ALWAYS), _one(_of_the_draft(_closes), ALWAYS)
 the_try_fails = _one(lambda here: i.FailedTry(id="", ticket=here.me.id, role=str(here.role), text="No connection"))
 changes_a_story, agrees = _one(_changes_a_story), _one(_agrees)
 passes_check = _one(_check(True, lambda here: here.turn))  # what was committed in the same turn
@@ -385,6 +420,68 @@ DETOURS: dict[str, Script] = {
     "a change is asked for in Release, and it's merged": _script(
         ONE, at("epic", S.RELEASE, comments(IT_BREAKS)), "epic merged"
     ),
+    "a review requests changes in CI": _script(
+        ONE, at("epic", S.CI, requests_changes(IT_BREAKS)), "epic mr-changes-requested"
+    ),
+    "a review requests changes while the owner is waited for": _script(
+        ONE,
+        at("epic", S.BLOCKED, requests_changes(IT_BREAKS)),
+        *("epic needs-approval", "epic mr-changes-requested-while-waiting", "epic approved"),
+        approval="owner",
+    ),
+    "a review doesn't say what should change": _script(
+        ONE, at("epic", S.CI, requests_changes("")), "epic needs-explanation", "epic mr-findings-while-waiting"
+    ),
+    "a review that doesn't say what should change is withdrawn": _script(
+        ONE,
+        at("epic", S.CI, requests_changes("")) | at("epic", S.BLOCKED, withdraws_the_review),
+        *("epic needs-explanation", "epic review-withdrawn"),
+    ),
+    "approvals are needed although the project asks for none": _script(
+        ONE, at("epic", S.CI, needs_approvals), "epic needs-approval", "epic mr-approved"
+    ),
+    "approvals are needed while the owner is waited for": _script(
+        ONE, at("epic", S.BLOCKED, needs_approvals), "epic needs-approval", "epic mr-approved", approval="owner"
+    ),
+    "approvals are needed after the owner has approved": _script(
+        ONE,
+        at("epic", S.CI, needs_approvals, visit=2),
+        *("epic approved", "epic needs-approval", "epic mr-approved"),
+        approval="owner",
+    ),
+    # ---- what somebody else does to the merge request ----
+    "commits of somebody else become part of the epic": _script(
+        ONE,
+        at("epic", S.CODE_REVIEW, pushes) | at("epic", S.BLOCKED, says(KEEP_THEM)),
+        *("epic interfered", "epic import-wanted"),
+    ),
+    "commits of somebody else are thrown away": _script(
+        ONE, at("epic", S.RELEASE, pushes), "epic interfered", "epic drop-wanted"
+    ),
+    "more commits come in before the answer": _script(
+        ONE,
+        at("epic", S.QA_REVIEW, pushes) | at("epic", S.BLOCKED, pushes),
+        *["epic interfered"] * 2,
+        "epic drop-wanted",
+    ),
+    "somebody closes the merge request while a task is built": _script(
+        ONE, at("task 1", S.IN_PROGRESS, closes), "epic interfered", "epic reopen-wanted"
+    ),
+    "commits of somebody else become part of a task": _script(
+        ONE,
+        at("task 2", S.CI, pushes_to_the_draft) | at("task 2", S.BLOCKED, says(KEEP_THEM)),
+        *("task interfered", "task import-wanted"),
+    ),
+    "commits of somebody else to a task are thrown away": _script(
+        ONE, at("task 2", S.CI, pushes_to_the_draft), "task interfered", "task drop-wanted"
+    ),
+    "somebody closes the draft of a task": _script(
+        ONE, at("task 2", S.CI, closes_the_draft), "task interfered", "task reopen-wanted"
+    ),
+    "somebody else merges the epic": _script(ONE, at("task 1", S.QA_REVIEW, merges_by_hand), "epic merged-by-hand"),
+    "somebody else merges the epic during the merge of a task": _script(
+        ONE, at("task 1", S.RELEASE, merges_by_hand), "task merged", "epic merged-by-hand"
+    ),
     # ---- cancelling ----
     "a task is replaced, and another story loses one with it": _script(
         TWO, at("task 1", S.IN_PROGRESS, replaces(by_a_new_one=True)), "task cancel"
@@ -473,6 +570,10 @@ SEVERAL: dict[str, Script] = {
         at("A epic", S.BLOCKED, usual(B_epic=S.DONE, C_epic=S.DONE)),
         *("epic needs-approval", "epic approved"),
         approval="owner",
+    ),
+    "one waits for what a review wants changed": _several(
+        at("A epic", S.CI, requests_changes("")) | at("A epic", S.BLOCKED, usual(B_epic=S.DONE, C_epic=S.DONE)),
+        *("epic needs-explanation", "epic mr-findings-while-waiting"),
     ),
     "somebody else moves main": _several(
         _arrive_in_ci("C", "B") | at("A epic", S.CI, usual(**_ALL_THERE)) | at("A epic", S.RELEASE, main_moves),

@@ -67,6 +67,8 @@ answer what a ticket waits for. Then both are saved together. See [Chat](chat.md
 | the settings | YAML, read with PyYAML |
 | agents of any provider and model | ACPX |
 | isolation | Docker |
+| projects on GitHub | PyGithub |
+| large files of a project | Git LFS, only on machines with a project that uses it |
 | the website | React, and React Flow for the workflow |
 | drawing and comparing the website's pictures | Storybook, Playwright, and Chromium from Nix |
 | checking the workflow | TLA+ and TLC, only in `check --full` and `verify` |

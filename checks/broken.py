@@ -50,8 +50,9 @@ BROKEN: list[Broken] = [
     # a clash anywhere throws away what the product manager said about the stories
     _workflow(
         "EpicNeverStuck",
-        "ELSE UNCHANGED <<sVerdict, findings>>",
-        r"""ELSE sVerdict' = [i \in Stories |-> ""] /\ UNCHANGED findings""",
+        r""""product_review" THEN sVerdict' = [i \in Stories |-> ""] /\ findings' = {} ELSE UNCHANGED <<sVerdict,""",
+        r""""product_review" THEN sVerdict' = [i \in Stories |-> ""] /\ findings' = {}
+          ELSE sVerdict' = [i \in Stories |-> ""] /\ UNCHANGED <<""",
     ),
     # a merge can fail again and again
     _workflow(
@@ -78,7 +79,7 @@ BROKEN: list[Broken] = [
     # an epic can be cancelled in the middle of its merge
     _workflow("EpicReleaseIsUndisturbed", r'Final \cup {"release"} /\ ~Merging(Tasks)', r"Final /\ ~Merging(Tasks)"),
     # an epic is merged without asking for the approval
-    _workflow("ManualNeedsApproval", r" /\ (manual => approved)", ""),
+    _workflow("ManualNeedsApproval", r' /\ (manual # "none" => approved)', ""),
     # the dev lead plans a story before it starts
     _workflow(
         "StoryNotStarted",
@@ -110,9 +111,17 @@ BROKEN: list[Broken] = [
     # an epic passes CI without having its turn
     _epics("OneEpicAtATime", r'turn = i /\ Go(i, "ci", "release")', 'Go(i, "ci", "release")'),
     # an epic is merged although `main` has moved since CI
-    _epics("MergedOnLatestMain", r"/\ tested[i] = main /\ (manual => approved[i])", r"/\ (manual => approved[i])"),
+    _epics(
+        "MergedOnLatestMain",
+        r'/\ tested[i] = main /\ (manual # "none" => approved[i])',
+        r'/\ (manual # "none" => approved[i])',
+    ),
     # an epic keeps its turn while it waits for an approval
-    _epics("WaitingHoldsUpNobody", r"""Block(i, "release") /\ turn' = 0""", r'Block(i, "release") /\ UNCHANGED turn'),
+    _epics(
+        "WaitingHoldsUpNobody",
+        r"""Block(i, "release", "approval") /\ turn' = 0""",
+        r'Block(i, "release", "approval") /\ UNCHANGED turn',
+    ),
 ]
 
 

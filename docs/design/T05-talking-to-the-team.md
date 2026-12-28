@@ -15,6 +15,7 @@
 | `#product`, an epic or a story | the product manager |
 | a task that no coder is working on | the dev lead |
 | a task a coder is working on | that coder |
+| a question on a merge request (T7.4) | the dev lead, right under the comment |
 
 ### T5.2 Who you talk to
 

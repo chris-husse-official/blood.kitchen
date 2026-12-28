@@ -16,6 +16,7 @@ from swarm_cafe.core.inputs import (
     FolderSeen,
     LlmAnswer,
     MergeResult,
+    MrApprovals,
     MrComment,
     NotAllowed,
     PassOn,
@@ -28,7 +29,7 @@ from swarm_cafe.core.told import Told
 from swarm_cafe.store.db import Refused
 from tests.chat.conftest import FACTS, LEAD, PM, THE_CODER, Timed
 from tests.support.running import Running
-from tests.support.world import DEV, World, contents
+from tests.support.world import DEV, SHA, World, contents
 from tests.support.world import PM as MANAGER
 
 STORY = StoryText("An empty cart", "What it does", {1: "A cart can be empty"})
@@ -133,6 +134,23 @@ def test_what_is_told_about_an_approval(running: Running, true: set[str], said: 
     running.answer(question)
     running.core.step_once(epic)
     assert says_of(chat, number) == f"{said.format(epic=f'epic {epic}')} Its state is now: {state}."
+
+
+def test_an_approval_no_longer_counts_once_github_needs_its_own(running: Running):
+    world = World()
+    epic = world.epic("blocked", came_from="release", approval="owner")
+    chat = Timed(running, world=world)
+    number = chat.you(f"#{epic}", "Ok, merge it.")
+    running.core.run_until_quiet()
+    assert chat.awake() == []  # whoever answers waits until a model has decided
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    running.core.run_until_quiet()
+    why = "it needs approvals on its merge request now, and only those count"
+    assert says_of(chat, number) == (
+        f"This was taken as an approval of epic {epic}, but it no longer counts: {why}. Its state is now: blocked."
+    )
+    assert chat.awake() == [PM]
+    assert used(chat, chat.you(f"#{epic}", "And now?")) == [(None, None)]
 
 
 @pytest.mark.parametrize(("yes", "said"), [(True, "it settles that"), (False, "it doesn't settle that")])

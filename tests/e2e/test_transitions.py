@@ -6,8 +6,10 @@ from typing import Any
 
 import pytest
 
+from swarm_cafe.core.steps import what_they_did
 from swarm_cafe.core.waiting import LlmQuestion
 from swarm_cafe.runner import decide
+from swarm_cafe.workflow.types import Interference, Level
 from tests.e2e.conftest import Asks
 
 pytestmark = [pytest.mark.e2e, pytest.mark.lasts(5)]
@@ -33,6 +35,22 @@ MOMENTS: dict[str, tuple[tuple[str, ...], Callable[[str], dict[str, Any]]]] = {
         lambda text: (
             {"question": "It's stuck: after 3 rounds of follow-ups there are still findings", "findings": _FOUND}
             | _owner(text)
+        ),
+    ),
+    **{
+        name: (
+            ("import-wanted", "drop-wanted"),
+            lambda text: (
+                {"question": what_they_did([Interference(1, "commits", "Ben", ("Fix the button",), True)], Level.EPIC)}
+                | _owner(text)
+            ),
+        )
+        for name in ("import-wanted", "drop-wanted")
+    },
+    "reopen-wanted": (
+        ("reopen-wanted",),
+        lambda text: (
+            {"question": what_they_did([Interference(1, "closed", "Ben", (), True)], Level.EPIC)} | _owner(text)
         ),
     ),
     "answered": (

@@ -25,7 +25,7 @@ def test_everything_of_a_namespace_is_in_its_folder(tmp_path: Path):
     assert home.agents == folder / "agents"
     assert home.owners == folder / "worktree-owners"  # not among the worktrees, where agents can write
     assert (home.ci_worktree, home.ci_caches) == (folder / "ci-worktree", folder / "ci-cache")  # never a coder's
-    assert home.merge_requests == folder / "merge-requests.db"
+    assert (home.merge_requests, home.github) == (folder / "merge-requests.db", folder / "github.db")
     assert home.slots == tmp_path / "slots"
     assert home.holders == tmp_path / ".holders"  # which is no name of a namespace either
 

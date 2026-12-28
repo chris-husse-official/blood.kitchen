@@ -10,7 +10,7 @@ from swarm_cafe.store.versions import tokens
 def test_our_schema_is_read_completely():
     schema = SCHEMA.read_text()
     ours = tables(schema)
-    assert len(ours) == 44
+    assert len(ours) == 47
     assert "chat_search" not in ours and "ticket" in ours
     assert [column.name for column in ours["ticket"].columns if column.generated] == ["counts_as"]
     assert ours["chat_seen"].key == ours["chat_holds"].key == ()

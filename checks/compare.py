@@ -144,6 +144,7 @@ def attempts(case: Case) -> Iterator[Action]:
     yield "WorkMainConflict", ()
     yield "WorkConflictSolved", ()
     yield "WorkProductOk", ()
+    yield "WorkApprovalsNeeded", ()
     for size in range(1, len(everywhere) + 1):
         yield from (("WorkProductFinds", (frozenset(where),)) for where in combinations(everywhere, size))
     yield from (("WorkPlan", (story,)) for story in everywhere[1:])

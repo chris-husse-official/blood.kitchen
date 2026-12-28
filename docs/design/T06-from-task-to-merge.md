@@ -34,7 +34,10 @@
 
 - [R6.5-1] An employee can tag the task it's working on as Require CI. This is how it asks for a CI run, and it's meant
   for work that can't be judged without one.
-- [R6.5-2] A tagged task goes through CI after its reviews and is merged only when CI passes.
+- [R6.5-2] A tagged task goes through CI after its reviews and is merged only when CI passes. When verify on your
+  machine is turned off (T8.5), it runs in the project's CI through a draft merge request that's marked as not for
+  merging. Once CI is done, the draft is closed and the task's branch is deleted from the remote repository.
+  (owner 2026-12-27)
 - [R6.5-3] If CI fails, the task goes back to In Progress, with the results attached.
 
 ### T6.6 Stuck tasks

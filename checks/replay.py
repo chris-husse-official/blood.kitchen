@@ -53,6 +53,8 @@ def record(store: Store, name: str, shape: Shape, epic: int | None = None) -> Hi
     with store.transaction() as con:
         where = translate.tickets(con, shape, epic)
         ((approval,),) = con.execute("SELECT approval FROM ticket WHERE id = ?", (where.epic,)).fetchall()
+        query = "SELECT id, instead_of FROM approval_needed WHERE epic = ? ORDER BY id LIMIT 1"
+        needed_since, manual = con.execute(query, (where.epic,)).fetchone() or (None, approval)
         states = dict.fromkeys((where.epic, *where.stories.values()), "backlog")
 
         def seen() -> Observed:
@@ -61,18 +63,20 @@ def record(store: Store, name: str, shape: Shape, epic: int | None = None) -> Hi
                 "e": states[where.epic],
                 "s": tuple(states[where.stories[n]] for n in sorted(where.stories)),
                 "t": tuple(states.get(where.tasks.get(k, 0), "none") for k in tasks),
-                "manual": approval != "none",
+                "manual": manual,
             }
 
         steps: list[Step] = [("Init", (), seen())]
         events = con.execute(
             """SELECT id FROM step WHERE epic = :epic UNION
-              SELECT r.id FROM result r JOIN ticket t ON t.id = r.ticket WHERE t.epic = :epic ORDER BY 1""",
+              SELECT r.id FROM result r JOIN ticket t ON t.id = r.ticket WHERE t.epic = :epic UNION
+              SELECT id FROM approval_needed WHERE epic = :epic ORDER BY 1""",
             {"epic": where.epic},
         )
         for (number,) in events.fetchall():
             for ticket, to in con.execute("SELECT ticket, to_state FROM move WHERE step = ?", (number,)):
                 states[ticket] = to
+            manual = "merge_request" if number == needed_since else manual
             action = translate.event(con, where, number)
             if action is not None:
                 steps.append((*action, seen()))
@@ -85,14 +89,16 @@ def record_several(store: Store, name: str) -> History:
     with store.transaction() as con:
         rows = con.execute("SELECT id, approval FROM ticket WHERE level = 'epic' ORDER BY priority").fetchall()
         number = {row[0]: n for n, row in enumerate(rows, 1)} | {0: 0}
-        manual = {row[1] != "none" for row in rows}
-        if len(manual) != 1:
-            raise ValueError("in the model either all epics need an approval or none does")
+        if len({row[1] for row in rows}) != 1:
+            raise ValueError("in the model all epics need the same approval, or none does")
+        manual = rows[0][1]
+        if con.execute("SELECT 1 FROM approval_needed").fetchone() is not None:
+            raise ValueError("in the model the service needs approvals for all epics at once, and this isn't recorded")
         states = {row[0]: "building" for row in rows}
         turn = 0
 
         def seen() -> Observed:
-            return {"st": tuple(states.values()), "turn": number[turn], "manual": manual == {True}}
+            return {"st": tuple(states.values()), "turn": number[turn], "manual": manual}
 
         steps: list[Step] = [("Init", (), seen())]
         events = con.execute(

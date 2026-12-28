@@ -1,7 +1,7 @@
 """The machine of a task: docs/implementation/workflow.md, "Task"."""
 
-from swarm_cafe.workflow.plugins import code, no, yes
-from swarm_cafe.workflow.shared import TRIES, builds_on_done, machine, worktree
+from swarm_cafe.workflow.plugins import code, llm, no, yes
+from swarm_cafe.workflow.shared import TRIES, builds_on_done, can_go_back, import_or_drop, machine, reopen, worktree
 from swarm_cafe.workflow.types import CODER, DEV_LEAD, QA_LEAD, Answer, Effect, Facts, Level, Result, State
 
 S, E = State, Effect
@@ -99,6 +99,18 @@ def _merge_failed(facts: Facts) -> Answer:
     return no("the merge hasn't failed")
 
 
+def _interfered(facts: Facts) -> Answer:
+    """Its draft is only there for CI. What was pushed to it before is asked about once the task is in CI again."""
+    new = [one for one in facts.interference if not one.asked]
+    if not new:
+        return no("nobody else has changed its branch or closed its merge request")
+    if facts.ticket.counts_as != S.CI:
+        return no("it isn't in CI")
+    return yes(f"{new[0].by} changed its branch or its merge request")
+
+
+_ASKED = (E.QUESTION, E.DROP_REVIEW, E.LOSE_CI)
+
 TASK = machine(
     Level.TASK,
     (S.READY, S.IN_PROGRESS, S.CODE_REVIEW, S.QA_REVIEW, S.CI, S.RELEASE, S.BLOCKED, S.DONE, S.CANCELLED),
@@ -121,8 +133,13 @@ TASK = machine(
         ),
         code("ci-passed", S.CI, S.RELEASE, _ci_passed, E.PASS),
         code("ci-failed", S.CI, S.IN_PROGRESS, _ci_failed, E.LOSE_APPROVALS),
+        code("interfered", S.CI, S.BLOCKED, _interfered, *_ASKED, new_visit=False),
+        code("interfered", S.BLOCKED, S.BLOCKED, _interfered, *_ASKED, new_visit=False),
+        llm("import-wanted", S.BLOCKED, S.IN_PROGRESS, import_or_drop, E.LOSE_APPROVALS, free=can_go_back),
+        llm("drop-wanted", S.BLOCKED, None, import_or_drop, free=can_go_back),
+        llm("reopen-wanted", S.BLOCKED, None, reopen, free=can_go_back),
         code("merged", S.RELEASE, S.DONE, _merged),
         code("merge-failed", S.RELEASE, S.IN_PROGRESS, _merge_failed, E.LOSE_APPROVALS),
     ),
-    {S.RELEASE: (("merged", "merge-failed"),)},
+    {S.RELEASE: (("merged", "merge-failed"),), S.BLOCKED: (("import-wanted", "drop-wanted"),)},
 )

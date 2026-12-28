@@ -15,12 +15,14 @@ A file script-<ticket>-<role> beside this program comes before a block. A real a
 about it, then sees nothing of it.
 
 In a block for the `model` is what it answers when it has to decide what was said: JSON with what isn't a yes, `wait`,
-or the answer as it is. Without it that is yes to all. When it's asked who has to wake up for messages, a line
+or the answer as it is. Without it that is yes to all, but for `asks`: nobody has asked something then. In JSON that has
+`asks`, what the request doesn't ask is left out. When it's asked who has to wake up for messages, a line
 `wakes: dev-lead, coder` in a message says it, and without one it's nobody. A block for the `model` works there too.
 
 An employee that was woken up in the chat does what a block of `sh` in a new message says, when it has to answer that
 message or its tag is in the line `wakes:`. `{here}` stands for the number of the message. What it has sent already in a
-session that broke off isn't sent again. Without a block, it answers "Fine" when it has to. For the product manager a
+session that broke off isn't sent again. When it's shown a question from the merge request that came meanwhile, it does
+that block too. Without a block, it answers "Fine" when it has to. For the product manager a
 block ```script product_manager does the same, and "Fine" follows when it sends no message.
 
 A request of nobody only shows whether the sign-in is right: any is, but `wrong`, `busy` and `used-up`. It only needs
@@ -120,6 +122,7 @@ def prompt(session: str, text: str) -> None:
             raise Failed(json.loads(line.removeprefix("fail ")))
         done = subprocess.run(["sh", "-c", line], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         speak(session, f"$ {line}\n{done.stdout}(exit code {done.returncode})\n")
+        todo += asked_meanwhile(done.stdout)  # which this loop comes to as well
     spent(session, 0.25 * there["done"])
 
 
@@ -139,7 +142,7 @@ def decision(text: str) -> str:
     form = json.loads(text.strip().splitlines()[-1])
     if any(isinstance(value, list) for value in form.values()):
         return wake_ups(text, form)
-    yes = dict.fromkeys(form, True)
+    yes = {name: name != "asks" for name in form}
     last = re.split(r"^(?:The .* (?:said about the ticket|replied)|On the merge request):$", text, flags=re.MULTILINE)[
         -1
     ]
@@ -175,7 +178,12 @@ def as_told(script: str, name: str, usual: dict[str, Any]) -> str:
         while not Path(os.environ["SCRIPTED"], "go").exists():
             time.sleep(0.02)
         return json.dumps(usual)
-    return json.dumps(usual | json.loads(chosen)) if chosen.startswith("{") else chosen
+    if not chosen.startswith("{"):
+        return chosen
+    said = json.loads(chosen)
+    if "asks" in said:
+        said = {name: value for name, value in said.items() if name in usual}
+    return json.dumps(usual | said)
 
 
 def turns(text: str) -> list[list[str]]:
@@ -251,6 +259,19 @@ def session(text: str) -> list[list[str]]:
             elif must:  # what was written meanwhile changes nothing
                 answer = fine(number)
         todo[-1] += answer
+    return todo
+
+
+def asked_meanwhile(shown: str) -> list[str]:
+    """What it does about the questions from the merge request that it's shown instead of sending its message."""
+    import textwrap
+
+    todo: list[str] = []
+    new = shown.partition("This was written meanwhile:\n")[2]
+    for number, block in re.findall(r"^Message (\d+) from .*:\n\n((?:    .*\n|\n)*)", new, re.MULTILINE):
+        script = re.search(r"^```sh\n(.*?)^```", textwrap.dedent(block), re.MULTILINE | re.DOTALL)
+        if script is not None and f"Answer it with `swarm message {number} " in new:
+            todo += in_turns(script[1].replace("{here}", number))[0]
     return todo
 
 

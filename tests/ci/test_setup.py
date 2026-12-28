@@ -106,7 +106,7 @@ def test_main_is_protected_from_everyone():
     kinds = {"deletion", "non_fast_forward", "pull_request", "required_status_checks"}
     assert {one["type"] for one in MAIN["rules"]} == kinds
     assert rule("pull_request")["required_approving_review_count"] == 0
-    assert rule("pull_request")["allowed_merge_methods"] == ["merge"]
+    assert rule("pull_request")["allowed_merge_methods"] == ["merge", "rebase"]
     checks = rule("required_status_checks")
     assert checks["strict_required_status_checks_policy"] is False  # the full run on main comes after the merge
     assert checks["required_status_checks"] == [
@@ -123,10 +123,10 @@ def test_the_tag_of_a_release_can_be_created_but_never_moved_or_removed():
     assert {one["type"] for one in TAGS["rules"]} == {"deletion", "non_fast_forward", "update"}
 
 
-def test_the_only_way_to_merge_is_the_one_main_allows():
+def test_the_ways_to_merge_are_those_that_main_allows():
     fields = {"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}
     ways = {way for way, field in fields.items() if SETTINGS[field]}
-    assert ways == set(rule("pull_request")["allowed_merge_methods"])
+    assert ways == set(rule("pull_request")["allowed_merge_methods"]) == {"merge", "rebase"}
 
 
 def test_the_first_setup_turns_everything_on_and_the_second_changes_nothing():

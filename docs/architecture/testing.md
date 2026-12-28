@@ -11,6 +11,7 @@
 | `verify` | everything in `check --full` but the comparison of the migrations with `main`, crashes of every other scripted epic, that whole way, killed after everything that it saves, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `just prove-all-migrations` | the proofs of all migrations, and migrations of fuzzed and recorded databases | in CI, in the job `migrations`: for a pull request that touches a migration, and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
+| `github-tests` | the GitHub connector and small epics on the real GitHub | on demand, and before the push of a branch that changes the connector |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
@@ -30,7 +31,22 @@
   `check` refuses a change without it, and the job `migrations` proves it again on the pull request.
 - You never have to run `just prove-all-migrations` yourself, but you can. It makes no migration and changes no file.
 - The connectors' test suites are written once for each kind of connector, and every connector of that kind passes the
-  same one. The stand-in for merge requests does so in memory and with its file.
+  same one. The stand-in for merge requests does so in memory and with its file, and the GitHub connector with a fake
+  GitHub, a web server on the same machine. It answers as the real one was seen to.
+
+**`github-tests`** show that it does. They ask no model and take a few minutes. They are part of no gate and don't run in CI,
+so no secret is kept there.
+
+- They only ever use the repository `swarm-cafe/test-project`. The swarm signs in as an app from the file that
+  `SWARM_GITHUB_APP` names, and once more with your own account. The colleague is always your own account, from `gh`.
+- The connector passes the suite of all connectors there. Four small epics with scripted agents get into `main`: one by
+  itself, one after an approval, one after a requested change, and one after a failed job has run again.
+- Every run has branches of its own, also in place of `main`. At the end, also after a failure, its pull requests are
+  closed, its branches are gone and the rules of the repository are as they were. After a run that was killed, the
+  next one in the same checkout does that first.
+- Only one run at a time may go on. On the same machine, a second one is refused before it begins. Nothing prevents one on
+  another machine, so don't start any there meanwhile.
+- When the real GitHub answers differently, the fake one is corrected first, so that `check` finds the mistake too.
 
 ## 2. When `e2e-tests` run
 

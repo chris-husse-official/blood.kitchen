@@ -4,19 +4,28 @@ The process gets SIGKILL right after its n-th commit, so nothing is closed and n
 only the commits count that changed what is on the disk. With 0 it plays to the end.
 
 `crashes` does that for every commit of a script, in one process instead of thousands.
+
+`on_github` has a whole swarm for an epic that is merged on GitHub. That one is killed where something is done outside
+of the database.
 """
 
 import argparse
 import os
 import shutil
 import signal
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from swarm_cafe.repo.git import Git
+from tests.repo.conftest import Project
+from tests.support.containers import Local
+from tests.support.fake_github import FakeGitHub
 from tests.support.played import saved
 from tests.support.scripts import DETOURS, MAIN, MAIN_NAME
+from tests.support.swarms import HAND_IN, SwarmUnderTest, swarm
 from tests.support.team import Script, open_core, play
 
 SCRIPTS: dict[str, Script] = {MAIN_NAME: MAIN, **DETOURS}
@@ -107,6 +116,39 @@ def crashes(folder: Path, script: Script, share: int = 0, of: int = 1) -> Crashe
     with open_core(disk.path, script, on_commit=crash) as core:
         play(core, script)
     return seen
+
+
+# ---- on GitHub ------------------------------------------------------------------------------------------------------
+
+BUILDS = f"echo one > one\n{HAND_IN}"
+# where the swarm asks GitHub for something, or keeps what came of it
+THERE = [
+    *("pushed", "epic is open", "the project's CI has ended", "merge begins", "asked github to merge"),
+    *("github has merged", "main has it", "merge handed in", "news saved"),
+]
+BEFORE = [
+    *("taken", "container started", "agent works", "gate runs", "tree checked", "committed", "reviewed"),
+    *("merge computed", "merge checked", "branch moved", "result handed in"),
+    *("epic work taken", "main computed", "main checked", "main is in"),
+]
+AFTER = ["told"]
+
+
+@contextmanager
+def on_github(folder: Path) -> Generator[tuple[SwarmUnderTest, FakeGitHub, Project]]:
+    """Whatever was killed, no container may be left at the end."""
+    project, containers = Project(folder / "project"), Local()
+    try:
+        with (
+            FakeGitHub(Git(project.path / ".git")) as github,
+            swarm(folder, project, containers=containers, says=[], on_github=github) as there,
+        ):
+            github.required_checks = ("verify",)
+            github.ci = lambda commit: github.check("verify", commit, "success")
+            yield there, github, project
+        assert containers.left() == []
+    finally:
+        containers.clean()
 
 
 def main() -> None:

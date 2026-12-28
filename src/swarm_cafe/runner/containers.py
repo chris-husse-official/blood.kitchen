@@ -109,12 +109,21 @@ class Containers(Protocol):
 
 
 def package_folders(folder: Path, tools: Tools) -> tuple[tuple[Mount, ...], dict[str, str]]:
-    """Those of `tools.caches` in this folder, which outlive the containers."""
-    caches = {variable: folder / name for variable, name in tools.caches.items()}
-    for cache in caches.values():
+    """Those of `tools.caches` in this folder, which outlive the containers. And the variables that point to them.
+
+    One with a fixed path is mounted there and has no variable. All others are at the machine's own path.
+    """
+    mounts: list[Mount] = []
+    variables: dict[str, str] = {}
+    for place, name in tools.caches.items():
+        cache = folder / name
         cache.mkdir(parents=True, exist_ok=True)
-    mounts = tuple(Mount(cache, writable=True) for cache in dict.fromkeys(caches.values()))
-    return mounts, {variable: str(cache) for variable, cache in caches.items()}
+        if place.startswith("/"):
+            mounts.append(Mount(cache, writable=True, target=Path(place)))
+        else:
+            mounts.append(Mount(cache, writable=True))
+            variables[place] = str(cache)
+    return tuple(dict.fromkeys(mounts)), variables
 
 
 def create_own(folder: Path, mounts: Iterable[Mount] = (), names: Sequence[str] = OWN) -> dict[Path, Identity]:

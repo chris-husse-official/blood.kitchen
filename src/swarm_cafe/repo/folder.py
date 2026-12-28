@@ -16,6 +16,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Concatenate, cast
 
+from swarm_cafe.repo import lfs
 from swarm_cafe.repo.central import names, shown
 from swarm_cafe.repo.git import Git, GitFailed
 
@@ -311,9 +312,11 @@ class ProjectFolder:
     # ---- Git --------------------------------------------------------------------------------------------------------
 
     def _fetch(self, commit: str) -> None:
-        """From the central copy."""
+        """From the central copy, with what Git LFS keeps of it. Whether you see that content or only where it's kept,
+        your own settings say."""
         fetch = ("fetch", "--quiet", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules")
         self._git(*fetch, "--", str(self._central.repo), commit)
+        lfs.push_to_folder(self._central, commit)
 
     def _has(self, new: str) -> bool:
         """Whether this commit is in the main branch."""
@@ -349,3 +352,20 @@ class ProjectFolder:
             said = done.stderr.decode(errors="replace").strip() or f"exit code {done.returncode}"
             raise GitFailed(f"git {args[0]} failed in {self._path}: {said}")
         return done.stdout
+
+
+class NoFolder:
+    """For a project on a service: nothing is ever in the way there, and nothing is half done."""
+
+    @contextmanager
+    def unless_busy(self) -> Generator[bool]:
+        yield True
+
+    def look(self) -> tuple[str, ...]:
+        return ()
+
+    def overwritten(self, new: str, old: str) -> tuple[str, ...]:
+        return ()
+
+    def half_done(self) -> str | None:
+        return None

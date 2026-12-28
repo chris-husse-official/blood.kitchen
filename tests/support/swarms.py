@@ -37,14 +37,18 @@ from swarm_cafe.core.core import Core
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL, Provider, Trouble
 from swarm_cafe.repo.epics import Epics
+from swarm_cafe.repo.folder import ProjectFolder
 from swarm_cafe.repo.worktrees import Worktrees
 from swarm_cafe.runner.containers import Containers
 from swarm_cafe.runner.machine import of_namespace
+from swarm_cafe.runner.service import OnGitHub, Pauses
 from swarm_cafe.runner.swarm import Swarm
 from swarm_cafe.settings import Model, read
 from swarm_cafe.store.db import Store
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
 from tests.repo.conftest import Project
+from tests.support import fake_github
+from tests.support.fake_github import FakeGitHub
 from tests.support.gates import Clock
 
 HAND_IN = "swarm hand-in --message 'Build it' --test 1=test_it"
@@ -103,6 +107,15 @@ def scripted(home: Home) -> dict[str, Scripted]:
     return {name: Scripted(name, home.caches / "scripted") for name in ("scripted", "other")}
 
 
+SHORT = Pauses(first=0.02, longest=0.1, looks=lambda failed: 0.05, writes=0, news=5)
+
+
+def _gh(command: list[str]) -> str:
+    """The owner's own account, as `gh` has it."""
+    assert command[:3] == ["gh", "auth", "token"]
+    return "a-token"
+
+
 class _Swarm(Swarm):
     at: Callable[[str], None] = staticmethod(lambda point: None)
 
@@ -125,6 +138,7 @@ class SwarmUnderTest:
     patience: float = PATIENCE
     on_commit: Callable[[], None] = lambda: None
     real: Mapping[str, Provider] = field(default_factory=dict[str, Provider])  # beside the scripted ones
+    github: str | None = None  # where the fake GitHub with the project is
 
     def open(self) -> None:
         self.home = Home(self.root, self.namespace)
@@ -134,11 +148,19 @@ class SwarmUnderTest:
         self.store = Store.open(self.home.database, on_commit=lambda: self.on_commit())
         self.core = Core(self.store, self.clock, team=settings.team)
         there = (self.home.repo, self.home.worktrees, settings.project, settings.main_branch, settings.branch_prefix)
-        self.worktrees = Worktrees(*there, owners=self.home.owners)
+        github = self.on_github()
+        self.worktrees = Worktrees(*there, None if github is None else github.access, owners=self.home.owners)
         given = (self.core, settings, self.home, self.worktrees, self.containers, providers, self.clock)
-        self.swarm = _Swarm(*given, self.says.append)
+        self.swarm = _Swarm(*given, self.says.append, github=github)
         self.swarm.at = lambda point: self.at(point)
         self.swarm.recover()
+
+    def on_github(self) -> OnGitHub | None:
+        """The way to the project, when it's there."""
+        if self.github is None:
+            return None
+        page = fake_github.PAGE
+        return OnGitHub(self.home, "acme/shop", self.clock, run=_gh, address=self.github, page=page, pauses=SHORT)
 
     def close(self) -> None:
         self.swarm.stop()
@@ -156,7 +178,7 @@ class SwarmUnderTest:
         """
         self.close()
         file = self.home.folder / "killed"
-        file.write_bytes(pickle.dumps((self.root, self.containers, self.clock, self.namespace)))
+        file.write_bytes(pickle.dumps((self.root, self.containers, self.clock, self.namespace, self.github)))
         code = f"from tests.support.swarms import die; die({str(file)!r}, {str(point)!r}, {cancel!r})"
         done = subprocess.run([sys.executable, "-c", code], cwd=stamp.ROOT, capture_output=True, text=True, timeout=120)
         assert done.returncode == -signal.SIGKILL, done.stdout + done.stderr
@@ -349,7 +371,16 @@ class SwarmUnderTest:
     @property
     def service(self) -> StandIn:
         """Where the merge requests are."""
-        return self.swarm._service  # pyright: ignore[reportPrivateUsage]
+        there = self.swarm._service.requests  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(there, StandIn)
+        return there
+
+    @property
+    def folder(self) -> ProjectFolder:
+        """What the swarm does in the project's folder."""
+        there = self.swarm._folder  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(there, ProjectFolder)
+        return there
 
     def git(self, *args: str) -> str:
         """What Git says about the central copy."""
@@ -419,7 +450,7 @@ def team(provider: str = "scripted") -> list[dict[str, str]]:
     return [{"name": name, "role": role, "provider": provider, "model": "one"} for name, role in TEAM.items()]
 
 
-def settings_for(project: Path | None, **others: Any) -> str:
+def settings_for(project: Path | str | None, **others: Any) -> str:
     """`others` come above those that all these tests have."""
     usual = {
         "project": project and str(project),
@@ -442,9 +473,10 @@ def swarm(
     says: list[str],
     namespace: str = "default",
     patience: float = PATIENCE,
+    on_github: FakeGitHub | None = None,
     **settings: Any,
 ) -> Generator[SwarmUnderTest]:
-    """The project gets a check and a whole suite."""
+    """The project gets a check and a whole suite. `on_github`: it's there, and not in a folder."""
     project.save({"check.sh": CHECK, "verify.sh": VERIFY}, "a check")
     home = Home(tmp_path / "home", namespace)
     home.create()
@@ -452,6 +484,10 @@ def swarm(
     for provider in ("scripted", "other"):
         home.save_sign_in(provider, SECRET)
     there = SwarmUnderTest(home.root, containers, says, namespace=namespace, patience=patience)
+    if on_github is not None:
+        there.github = on_github.url
+        home.config.write_text(settings_for("https://github.com/acme/shop", **settings))
+        home.save_sign_in("github", '{"way": "account"}')
     there.open()
     try:
         yield there
@@ -475,8 +511,8 @@ def die(file: str, point: str, cancel: tuple[str, int] | None) -> None:
         if reached == point:
             os.kill(os.getpid(), signal.SIGKILL)
 
-    root, containers, clock, namespace = pickle.loads(Path(file).read_bytes())
-    there = SwarmUnderTest(root, containers, [], clock, at=at, namespace=namespace)
+    root, containers, clock, namespace, github = pickle.loads(Path(file).read_bytes())
+    there = SwarmUnderTest(root, containers, [], clock, at=at, namespace=namespace, github=github)
     there.open()
     there.until(lambda: point.startswith("/") and Path(point).exists(), seconds=60)
     os.kill(os.getpid(), signal.SIGKILL)

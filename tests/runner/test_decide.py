@@ -2,6 +2,7 @@
 
 import json
 import shlex
+from typing import Any
 
 import pytest
 
@@ -63,6 +64,19 @@ def test_all_transitions_of_a_moment_are_one_request():
     for said in ("Do you approve it?", "    Merge it.\n", "    Next I'd like a dark theme.", "bob: Why a queue?"):
         assert said in told
     assert "3" not in told.partition("## What was said")[0].replace(definitions()["approved"].applies, "")
+
+
+@pytest.mark.parametrize("transitions", [(), ("changes-wanted",)])
+def test_a_comment_on_the_merge_request_is_asked_about_once(transitions: tuple[str, ...]):
+    """Whether it asks something, together with what else is open, or alone."""
+    given: dict[str, Any] = {"said": [], "question": None, "replies": [], "findings": []}
+    given["merge_request"] = ["bob: Why a queue?"]
+    question = LlmQuestion(7, 3, 5, 6, transitions, given, Clock()(), comment=9)
+    asked = request(question, definitions())
+    assert json.loads(asked.splitlines()[-1]) == dict.fromkeys((*transitions, "asks"), False)
+    assert "## `asks`" in asked and "bob: Why a queue?" in asked
+    without = request(LlmQuestion(7, 3, 5, 6, ("changes-wanted",), given, Clock()()), definitions())
+    assert "asks`" not in without
 
 
 @pytest.mark.parametrize(

@@ -1,35 +1,15 @@
 """Git runs with no settings but the swarm's own, and what kind of project it can read."""
 
 import subprocess
-import threading
 from collections.abc import Callable, Generator
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from swarm_cafe.repo.git import Git, GitFailed, LedAway
 from tests.repo.conftest import EPIC, Manager, Project, write
-
-
-@pytest.fixture
-def private() -> Generator[str]:
-    """The address of a server that wants a sign-in, as GitHub does for a private project."""
-
-    class Refuse(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="private"')
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Refuse)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}/me/shop.git"
-    server.shutdown()
-    server.server_close()
+from tests.support.git_over_http import GitOverHttp, git_over_http
 
 
 def test_a_failure_says_what_git_said(tmp_path: Path):
@@ -123,10 +103,110 @@ def test_git_never_runs_in_what_is_no_folder_of_the_swarm(tmp_path: Path):
             git.run("status", worktree=tmp_path / name)
 
 
+# ---- a service that wants a token -----------------------------------------------------------------------------------
+
+
+class Started:
+    """Every Git that was started, with its arguments and its environment."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch):
+        self.all: list[tuple[list[str], dict[str, str]]] = []
+        run = subprocess.run
+
+        def noted(command: list[str], **options: Any) -> Any:
+            self.all.append((command, options["env"]))
+            return run(command, **options)
+
+        monkeypatch.setattr("swarm_cafe.repo.git.subprocess.run", noted)
+
+
+@pytest.fixture
+def service(tmp_path: Path) -> Generator[GitOverHttp]:
+    """It has an empty repository, `shop.git`."""
+    (tmp_path / "there").mkdir()
+    Git(tmp_path / "there/shop.git").run("init", "--quiet", "--bare", "--initial-branch=main")
+    with git_over_http(tmp_path / "there", "the-right-token") as there:
+        yield there
+
+
+def with_a_commit(git: Git) -> str:
+    git.run("init", "--quiet", "--bare")
+    tree = git.run("mktree").decode().strip()
+    return git.run("commit-tree", tree, input=b"A change").decode().strip()
+
+
+def test_git_gets_the_token_only_from_its_environment(
+    tmp_path: Path, service: GitOverHttp, monkeypatch: pytest.MonkeyPatch
+):
+    started = Started(monkeypatch)
+    git = Git(tmp_path / "repo.git", lambda: "the-right-token", service.url)
+    commit = with_a_commit(git)
+    git.run("push", "--quiet", f"{service.url}/shop.git", f"{commit}:refs/heads/main")
+    assert git.run("ls-remote", f"{service.url}/shop.git", "refs/heads/main").decode().split()[0] == commit
+    assert set(service.given) == {"the-right-token"}
+    for command, variables in started.all:
+        there = command[-1] == "refs/heads/main" or "push" in command
+        assert variables.get("SWARM_GIT_TOKEN") == ("the-right-token" if there else None)  # only who needs it
+        assert "the-right-token" not in " ".join(command)
+        assert ("credential" in " ".join(command)) == there
+
+    service.token = "another"
+    with pytest.raises(GitFailed, match="Authentication failed") as failed:
+        git.run("push", f"{service.url}/shop.git", f"{commit}:refs/heads/other")
+    assert "the-right-token" not in str(failed.value)
+
+
+def test_without_a_token_git_has_no_helper(tmp_path: Path, service: GitOverHttp, monkeypatch: pytest.MonkeyPatch):
+    started = Started(monkeypatch)
+    with pytest.raises(GitFailed):
+        Git(tmp_path / "repo.git").run("ls-remote", f"{service.url}/shop.git")
+    ((command, variables),) = started.all
+    assert "credential" not in " ".join(command) and "SWARM_GIT_TOKEN" not in variables
+
+
+def test_no_other_server_gets_the_token(tmp_path: Path, service: GitOverHttp):
+    """Files of the project can name one, such as those of Git LFS."""
+    with pytest.raises(GitFailed):
+        Git(tmp_path / "repo.git", lambda: "the-right-token").run("ls-remote", f"{service.url}/shop.git")
+    assert service.given == []
+
+
+def test_a_token_that_ended_during_a_push(tmp_path: Path, service: GitOverHttp):
+    tokens = iter(["one-that-ended", "the-right-token"])
+    git = Git(tmp_path / "repo.git", lambda: next(tokens), service.url)
+    commit = with_a_commit(git)
+    git.run("push", "--quiet", f"{service.url}/shop.git", f"{commit}:refs/heads/main")
+    assert service.given[0] == "one-that-ended" and service.given[-1] == "the-right-token"
+    assert Git(service.folder / "shop.git").run("rev-parse", "main").decode().strip() == commit
+
+
+def test_a_token_that_ended_between_the_question_and_the_upload(tmp_path: Path, service: GitOverHttp):
+    """Git says it in other words then."""
+    service.refuses_uploads_of = service.token
+    refused, tokens = list[str](), iter(["the-right-token", "a-new-one"])
+
+    def forget(token: str) -> None:
+        refused.append(token)
+        service.token = "a-new-one"
+
+    git = Git(tmp_path / "repo.git", lambda: next(tokens), service.url, forget)
+    commit = with_a_commit(git)
+    git.run("push", "--quiet", f"{service.url}/shop.git", f"{commit}:refs/heads/main")
+    assert refused == ["the-right-token"]
+    assert Git(service.folder / "shop.git").run("rev-parse", "main").decode().strip() == commit
+
+
+def test_the_same_token_isnt_tried_twice(tmp_path: Path, service: GitOverHttp):
+    git = Git(tmp_path / "repo.git", lambda: "a-wrong-one", service.url)
+    with pytest.raises(GitFailed, match="Authentication failed"):
+        git.run("ls-remote", f"{service.url}/shop.git")
+    assert service.given == ["a-wrong-one"]
+
+
 # ---- projects -------------------------------------------------------------------------------------------------------
 
 
-def test_what_kind_of_project_is_refused(tmp_path: Path, project: Project, private: str):
+def test_what_kind_of_project_is_refused(tmp_path: Path, project: Project):
     def problems(address: str, main_branch: str = "main") -> str:
         (problem,) = Manager(tmp_path / "new", address, main_branch).problems()
         return problem
@@ -136,7 +216,6 @@ def test_what_kind_of_project_is_refused(tmp_path: Path, project: Project, priva
     (tmp_path / "empty").mkdir()
     assert "can't be read as a Git repository" in problems(str(tmp_path / "empty"))
     assert "there is no branch master in" in problems(str(project.path), "master")
-    assert "can't sign in over HTTPS yet. Use its address over SSH" in problems(private)
     assert not (tmp_path / "new").exists()
 
 

@@ -31,6 +31,14 @@ class State(StrEnum):
 FINAL = frozenset({State.DONE, State.CANCELLED})
 CODING = frozenset({State.IN_PROGRESS, State.CODE_REVIEW, State.QA_REVIEW, State.CI, State.RELEASE})
 SHARED = ("cancel", "ask", "clash", "answered")
+# What somebody else did to a merge request. The first one comes before everything, the second before the rest
+FROM_OUTSIDE = ("merged-by-hand", "interfered")
+# What blocks a ticket and has its own ways out, so that no answer just continues it. Each with what it waits for
+OWN_WAYS_OUT = {
+    "needs-approval": "an approval",
+    "needs-explanation": "what a review wants changed",
+    "interfered": "what should happen after somebody else changed its merge request",
+}
 
 OWNER, SWARM = "owner", "swarm"
 PRODUCT_MANAGER, DEV_LEAD, QA_LEAD = "product_manager", "dev_lead", "qa_lead"
@@ -100,6 +108,26 @@ class Finding:
 
 
 @dataclass(frozen=True)
+class ChangeReview:
+    """An open review on the merge request that requests changes."""
+
+    id: int
+    author: str
+    text: str  # empty when it doesn't say which
+
+
+@dataclass(frozen=True)
+class Interference:
+    """What somebody else did to the epic's branch or merge request, until you've said what should happen."""
+
+    id: int
+    what: str  # commits, closed or branch_deleted
+    by: str
+    commits: tuple[str, ...]  # their titles
+    asked: bool  # it's part of the question that the epic waits for
+
+
+@dataclass(frozen=True)
 class Judgement:
     """What the product manager said about the stories, in the review of their epic."""
 
@@ -128,7 +156,11 @@ class Facts:
     question: Result | None = None  # the one a blocked ticket waits for; `asked` is who has it now
     passed_on: bool = False  # somebody else was asked it first
     replies: tuple[Result, ...] = ()  # to that question
-    requests: tuple[tuple[int, str], ...] = ()  # changes asked for on the merge request that are still open
+    requests: tuple[tuple[int, str], ...] = ()  # open comments on the merge request, each with its author
+    reviews: tuple[ChangeReview, ...] = ()
+    interference: tuple[Interference, ...] = ()
+    merged_by_hand: str | None = None  # who merged the epic
+    merge_begun: bool = False  # the one of an epic in Release, and nobody knows yet how it ended
     findings: tuple[Finding, ...] = ()  # of the whole epic
     judgement: Judgement | None = None
     passed: Mapping[str, Result] = field(default_factory=dict[str, Result])
@@ -173,6 +205,12 @@ class Facts:
         return any(result.kind not in {"question", "failure", "cancel"} for result in self.results)
 
     @property
+    def unexplained(self) -> list[ChangeReview]:
+        """The reviews that don't say what should change, and whose author hasn't said it in another one."""
+        explained = {review.author for review in self.reviews if review.text}
+        return [review for review in self.reviews if review.author not in explained]
+
+    @property
     def open_question(self) -> Result | None:
         """The one that the work of this visit ended with. After an answer it isn't open any more."""
         question = self.latest("question")
@@ -204,6 +242,7 @@ class Effect(StrEnum):
     ACCEPT_FINDINGS = "accept findings"
     DROP_REVIEW = "drop review"  # the findings of this visit's review
     CANCEL_BELOW = "cancel below"  # and what builds on it
+    CANCEL_OPEN = "cancel open"  # everything that is still open below the epic
 
 
 @dataclass(frozen=True)
@@ -226,7 +265,7 @@ class Machine:
 
     def __post_init__(self) -> None:
         for state in self.states:
-            own = [t for t in self.leaving(state) if t.name not in SHARED]
+            own = [t for t in self.leaving(state) if t.name not in (*SHARED, *FROM_OUTSIDE)]
             if len(own) > 1 and any(t.kind == "fixed" for t in own):
                 raise ValueError(f"{self.level} {state}: a fixed transition has to be the only way out")
             names = [t.name for t in self.leaving(state)]

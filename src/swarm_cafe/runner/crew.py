@@ -136,13 +136,13 @@ class Crew:
 
 
 def what_it_sees(home: Home, tools: Tools, *, ci: bool = False) -> tuple[Mount, ...]:
-    """What is mounted in the container of an agent, all at the machine's own paths."""
+    """What is mounted in the container of an agent. Only a package folder can be at another path than the machine's."""
     packages, _ = package_folders(home.ci_caches if ci else home.caches, tools)
-    if ci:
-        return (Mount(home.ci_worktree, writable=True), Mount(home.repo), *packages)
-    home.worktrees.mkdir(parents=True, exist_ok=True)
     home.slots.mkdir(parents=True, exist_ok=True)
     for file in list(home.slots.glob("*/*")):
         if file.suffix != ".lock":  # versions before kept there who holds a slot, also for other swarms
             file.unlink(missing_ok=True)
+    if ci:  # check runs there too, on what the CI agent hands in
+        return (Mount(home.ci_worktree, writable=True), Mount(home.repo), *packages, Mount(home.slots))
+    home.worktrees.mkdir(parents=True, exist_ok=True)
     return (Mount(home.worktrees, writable=True), Mount(home.repo), *packages, Mount(home.slots))

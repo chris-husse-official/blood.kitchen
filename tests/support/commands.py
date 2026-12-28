@@ -106,6 +106,7 @@ class Commands:
         self.machines = {"default": machine or Machine()}
         self.clock = Clock()
         self.chain = CHAIN
+        self.github = "http://127.0.0.1:9"  # nobody is there, so no test reaches the real one
 
     def machine(self, namespace: str = "default") -> Machine:
         return self.machines.setdefault(namespace, Machine())
@@ -162,6 +163,7 @@ class Commands:
             err=err,
             stdin=stdin,
             chain=self.chain,
+            github=self.github,
         )
 
 

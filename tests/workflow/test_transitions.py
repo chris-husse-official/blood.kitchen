@@ -1,5 +1,6 @@
 """Every transition of the real machines, once when it applies and once when it doesn't."""
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,11 @@ from swarm_cafe.core.inputs import (
     MainMoved,
     MergeResult,
     MrApprovals,
+    MrChangesRequested,
     MrComment,
+    MrInterfered,
+    MrMergedByHand,
+    MrReviewWithdrawn,
     Problem,
     Reply,
     Review,
@@ -29,7 +34,7 @@ from swarm_cafe.core.inputs import (
     WriteEpic,
 )
 from swarm_cafe.workflow import MACHINES
-from swarm_cafe.workflow.types import Level
+from swarm_cafe.workflow.types import FINAL, Level
 from tests.support.running import Running, without_priority
 from tests.support.world import DEV, MAIN, PM, QA, SHA, World, result
 
@@ -363,6 +368,42 @@ def test_epic_mr_findings_does_not_apply(running: Running):
     assert running.names() == []
 
 
+@pytest.mark.rule("R7.4-7")
+def test_epic_mr_changes_requested_applies(running: Running):
+    epic = an_epic(running, "ci")
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    assert running.applies(epic, "mr-changes-requested")
+    assert running.names() == [(epic, "mr-changes-requested")]
+
+
+def test_epic_mr_changes_requested_does_not_apply(running: Running):
+    epic = an_epic(running, "ci")
+    assert not running.applies(epic, "mr-changes-requested")
+    running.hand(MrChangesRequested, epic, author="Eve", text=" ")  # it says nothing
+    assert not running.applies(epic, "mr-changes-requested")
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    running.hand(MrReviewWithdrawn, epic, author="Eve")
+    assert not running.applies(epic, "mr-changes-requested")
+
+
+def test_epic_needs_explanation_applies(running: Running):
+    epic = an_epic(running, "ci", turn=True)
+    running.hand(MrChangesRequested, epic, author="Eve", text="")
+    running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)  # it isn't merged like that
+    assert running.applies(epic, "needs-explanation")
+    assert running.names() == [(epic, "needs-explanation")]
+
+
+def test_epic_needs_explanation_does_not_apply(running: Running):
+    epic = an_epic(running, "ci")
+    assert not running.applies(epic, "needs-explanation")
+    running.hand(MrChangesRequested, epic, author="Eve", text="")
+    running.hand(MrReviewWithdrawn, epic, author="Ben")
+    assert running.applies(epic, "needs-explanation")
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")  # now it's said
+    assert not running.applies(epic, "needs-explanation")
+
+
 @pytest.mark.rule("R7.4-2")
 def test_epic_main_moved_applies(running: Running):
     epic = an_epic(running, "release")
@@ -479,6 +520,191 @@ def test_epic_mr_findings_while_waiting_does_not_apply(running: Running):
     running.script.says["mr-findings-while-waiting"] = False
     running.hand(MrComment, epic, author="Eve", text="Nice")
     assert running.names() == []
+
+
+@pytest.mark.rule("R7.4-7")
+@pytest.mark.parametrize("waits_for", ["approval", "explanation"])
+def test_epic_mr_changes_requested_while_waiting_applies(running: Running, waits_for: str):
+    epic = waiting_for(running, "merge_request") if waits_for == "approval" else unexplained(running)
+    running.hand(MrChangesRequested, epic, author="Ben", text="Handle empty carts")
+    assert running.applies(epic, "mr-changes-requested-while-waiting")
+    assert running.names() == [(epic, "mr-changes-requested-while-waiting")]
+    assert running.script.asked == []
+
+
+def test_epic_mr_changes_requested_while_waiting_does_not_apply(running: Running):
+    epic = waiting_for(running, "merge_request")
+    assert not running.applies(epic, "mr-changes-requested-while-waiting")
+    running.hand(MrChangesRequested, epic, author="Ben", text="")
+    assert not running.applies(epic, "mr-changes-requested-while-waiting")
+
+
+def test_a_change_isnt_asked_for_while_the_epic_waits_for_an_answer(running: Running):
+    epic = an_epic(running, "blocked", came_from="ci")
+    running.hand(MrChangesRequested, epic, author="Ben", text="Handle empty carts")
+    assert not running.applies(epic, "mr-changes-requested-while-waiting")
+
+
+def unexplained(running: Running) -> int:
+    """An epic that waits for what a review wants changed."""
+    epic = an_epic(running, "ci", turn=True)
+    running.hand(MrChangesRequested, epic, author="Eve", text="")
+    assert running.names() == [(epic, "needs-explanation")]
+    return epic
+
+
+def test_epic_review_withdrawn_applies(running: Running):
+    epic = unexplained(running)
+    running.hand(MrReviewWithdrawn, epic, author="Eve")
+    assert running.applies(epic, "review-withdrawn")
+    assert running.names() == [(epic, "review-withdrawn")]
+    assert running.state(epic) == "ci"
+
+
+def test_epic_review_withdrawn_does_not_apply(running: Running):
+    epic = unexplained(running)
+    assert not running.applies(epic, "review-withdrawn")
+    running.hand(MrChangesRequested, epic, author="Ben", text="")
+    running.hand(MrReviewWithdrawn, epic, author="Eve")
+    assert not running.applies(epic, "review-withdrawn")  # Ben hasn't said it either
+
+
+# ---- epic: what somebody else does to its merge request -------------------------------------------------------------
+
+
+PUSHED = {"what": "commits", "by": "Ben", "commit": "b1", "commits": ("Fix the button",)}
+CLOSED = {"what": "closed", "by": "Ben", "commit": None, "commits": ()}
+
+
+def interfered_with(running: Running, what: Mapping[str, object], state: str = "ci") -> int:
+    epic = an_epic(running, state)
+    running.hand(MrInterfered, epic, **what)
+    assert (epic, "interfered") in running.names()
+    return epic
+
+
+@pytest.mark.rule("R9.1-7")
+@pytest.mark.parametrize("state", ["in_progress", "product_review", "code_review", "qa_review", "ci", "release"])
+def test_epic_interfered_applies(running: Running, state: str):
+    epic = an_epic(running, state)
+    running.hand(MrInterfered, epic, **PUSHED)
+    assert running.applies(epic, "interfered")
+    assert running.step(epic) is not None and running.state(epic) == "blocked"
+    assert running.facts(epic).ticket.came_from == ("ci" if state == "release" else state)
+
+
+@pytest.mark.parametrize("blocked_by", ["ask", "needs-approval", "needs-explanation", "interfered"])
+def test_epic_interfered_applies_while_it_is_blocked(running: Running, blocked_by: str):
+    match blocked_by:
+        case "ask":
+            epic = an_epic(running, "blocked", came_from="qa_review")
+        case "needs-approval":
+            epic = waiting_for(running, "owner")
+        case "needs-explanation":
+            epic = unexplained(running)
+        case _:
+            epic = interfered_with(running, CLOSED)
+    assert running.facts(epic).ticket.blocked_by == blocked_by
+    before = running.facts(epic).ticket.question
+    running.hand(MrInterfered, epic, **PUSHED)
+    assert running.applies(epic, "interfered")
+    assert running.names() == [(epic, "interfered")]
+    now = running.facts(epic).ticket
+    assert now.came_from == ("qa_review" if blocked_by == "ask" else "ci") and now.question != before
+
+
+def test_epic_interfered_does_not_apply(running: Running):
+    epic = an_epic(running, "release")
+    assert not running.applies(epic, "interfered")
+    running.hand(TakeWork, epic, role="swarm", employee="swarm")
+    running.hand(MrInterfered, epic, **PUSHED)
+    assert not running.applies(epic, "interfered")  # the merge has begun
+    running.hand(MergeResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert not running.applies(epic, "interfered")
+    assert running.names() == [(epic, "merged")]
+
+
+def test_epic_interfered_does_not_apply_twice(running: Running):
+    epic = interfered_with(running, PUSHED)
+    assert not running.applies(epic, "interfered")
+    running.hand(Reply, epic, role="owner", text="Throw them away")
+    running.script.says["import-wanted"] = False
+    assert running.names() == [(epic, "drop-wanted")]
+    assert not running.applies(epic, "interfered")
+
+
+@pytest.mark.rule("R9.1-7")
+def test_epic_import_wanted_applies(running: Running):
+    epic = interfered_with(running, PUSHED)
+    running.hand(Reply, epic, role="owner", text="Keep them")
+    assert running.applies(epic, "import-wanted") is None
+    assert running.names()[0] == (epic, "import-wanted")
+    assert running.state(epic) == "in_progress"
+
+
+def test_epic_import_wanted_does_not_apply(running: Running):
+    epic = interfered_with(running, CLOSED)
+    running.hand(Reply, epic, role="owner", text="Keep it")
+    assert running.applies(epic, "import-wanted") is False  # there are no commits
+
+
+@pytest.mark.rule("R9.1-7")
+@pytest.mark.parametrize("state", ["product_review", "code_review", "qa_review", "ci", "release"])
+def test_epic_drop_wanted_applies(running: Running, state: str):
+    epic = interfered_with(running, PUSHED, state)
+    running.script.says["import-wanted"] = False
+    running.hand(Reply, epic, role="owner", text="Throw them away")
+    assert running.applies(epic, "drop-wanted") is None
+    assert running.names() == [(epic, "drop-wanted")]
+    assert running.state(epic) == ("ci" if state == "release" else state)
+
+
+def test_epic_drop_wanted_does_not_apply(running: Running):
+    epic = interfered_with(running, PUSHED)
+    assert running.applies(epic, "drop-wanted") is False  # you haven't said anything
+    running.script.says |= {"import-wanted": False, "drop-wanted": False}
+    running.hand(Reply, epic, role="owner", text="What did he change?")
+    assert running.names() == [] and running.state(epic) == "blocked"
+
+
+@pytest.mark.parametrize("what", ["closed", "branch_deleted"])
+def test_epic_reopen_wanted_applies(running: Running, what: str):
+    epic = interfered_with(running, CLOSED | {"what": what})
+    running.hand(Reply, epic, role="owner", text="Open it again")
+    assert running.applies(epic, "reopen-wanted") is None
+    assert running.names() == [(epic, "reopen-wanted")]
+    assert running.state(epic) == "ci"
+
+
+def test_epic_reopen_wanted_does_not_apply(running: Running):
+    epic = interfered_with(running, PUSHED)
+    running.hand(Reply, epic, role="owner", text="Go on")
+    assert running.applies(epic, "reopen-wanted") is False
+    assert running.applies(epic, "answered") is False
+
+
+@pytest.mark.rule("R9.1-2")
+@pytest.mark.parametrize("state", [state.value for state in MACHINES[Level.EPIC].states if state not in FINAL])
+def test_epic_merged_by_hand_applies(running: Running, state: str):
+    epic = an_epic(running, state, **({"came_from": "in_progress"} if state == "blocked" else {}))
+    running.hand(Cancel, epic)  # that comes too late
+    running.hand(MrInterfered, epic, **PUSHED) if state not in ("backlog", "ready") else None
+    running.hand(MrMergedByHand, epic, by="Ben", commit="m2", passed_ci=False)
+    assert running.applies(epic, "merged-by-hand")
+    assert running.step(epic) is not None and running.state(epic) == "done"
+
+
+def test_epic_merged_by_hand_does_not_apply(running: Running):
+    world = World()
+    epic = world.epic()
+    task = world.task(world.story(epic), "release")
+    running.save(world)
+    assert not running.applies(epic, "merged-by-hand")
+    running.hand(MrMergedByHand, epic, by="Ben", commit="m2", passed_ci=True)
+    assert not running.applies(epic, "merged-by-hand")  # the task's merge is finished first
+    running.hand(MergeResult, task, role="swarm", ok=True, sha=SHA, merged="m1")
+    assert running.step(task) is not None
+    assert running.applies(epic, "merged-by-hand")
 
 
 def after_follow_ups(running: Running, role: str = "swarm") -> int:
@@ -872,6 +1098,105 @@ def test_task_ci_failed_does_not_apply(running: Running):
     assert not running.applies(task, "ci-failed")
     running.hand(CiResult, task, ok=True, sha=SHA)
     assert not running.applies(task, "ci-failed")
+
+
+# ---- task: what somebody else does to its draft ---------------------------------------------------------------------
+
+
+def draft_changed(running: Running, what: Mapping[str, object], *, busy: bool = False) -> int:
+    """A task in CI, whose draft somebody else has changed. `busy`: meanwhile, another task has the worktree."""
+    world = World()
+    story = world.story(world.epic())
+    task, other = world.task(story, "ci", requires_ci=True), world.task(story)
+    running.save(world)
+    running.hand(MrInterfered, task, **what)
+    assert running.names() == [(task, "interfered")]
+    if busy:
+        running.hand(TakeWork, other, role="coder", employee="Ada")
+        assert running.names() == [(other, "take")]
+    return task
+
+
+@pytest.mark.parametrize("what", [PUSHED, CLOSED])
+def test_task_interfered_applies(running: Running, what: Mapping[str, object]):
+    task = a_task(running, "ci", requires_ci=True)
+    running.hand(CiResult, task, ok=True, sha=SHA)  # it would be merged otherwise
+    running.hand(MrInterfered, task, **what)
+    assert running.applies(task, "interfered")
+    assert running.names() == [(task, "interfered")]
+    now = running.facts(task).ticket
+    assert (now.state, now.came_from) == ("blocked", "ci")
+
+
+def test_task_interfered_applies_while_it_is_blocked(running: Running):
+    task = draft_changed(running, CLOSED)
+    before = running.facts(task).ticket.question
+    running.hand(MrInterfered, task, **PUSHED)
+    assert running.names() == [(task, "interfered")]
+    now = running.facts(task).ticket
+    assert now.came_from == "ci" and now.question != before
+
+
+def test_task_interfered_does_not_apply(running: Running):
+    task = a_task(running, "qa_review", requires_ci=True)
+    running.hand(MrInterfered, task, **PUSHED)  # to the draft from before
+    assert running.names() == []
+    running.hand(Review, task, role=QA, sha=SHA)
+    assert running.names() == [(task, "qa-approved-to-ci"), (task, "interfered")]
+    assert not running.applies(task, "interfered")
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_task_import_wanted_applies(running: Running, busy: bool):
+    """It's built and reviewed again. That needs the worktree."""
+    task = draft_changed(running, PUSHED, busy=busy)
+    running.hand(Reply, task, role="owner", text="Keep them")
+    assert running.applies(task, "import-wanted") is None
+    if busy:
+        assert running.names() == [] and running.facts(task).answered == {task}
+        assert running.applies(task, "import-wanted") is False
+        return
+    assert running.names() == [(task, "import-wanted")]
+    assert running.state(task) == "in_progress" and running.facts(task).passed == {}
+
+
+def test_task_import_wanted_does_not_apply(running: Running):
+    task = draft_changed(running, CLOSED)
+    running.hand(Reply, task, role="owner", text="Keep it")
+    assert running.applies(task, "import-wanted") is False
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_task_drop_wanted_applies(running: Running, busy: bool):
+    task = draft_changed(running, PUSHED, busy=busy)
+    running.script.says["import-wanted"] = False
+    running.hand(Reply, task, role="owner", text="Throw them away")
+    assert running.applies(task, "drop-wanted") is None
+    assert running.names() == ([] if busy else [(task, "drop-wanted")])
+    assert running.state(task) == ("blocked" if busy else "ci")
+
+
+def test_task_drop_wanted_does_not_apply(running: Running):
+    task = draft_changed(running, PUSHED)
+    assert running.applies(task, "drop-wanted") is False  # you haven't said anything
+    running.script.says |= {"import-wanted": False, "drop-wanted": False}
+    running.hand(Reply, task, role="owner", text="What did he change?")
+    assert running.names() == [] and running.state(task) == "blocked"
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_task_reopen_wanted_applies(running: Running, busy: bool):
+    task = draft_changed(running, CLOSED, busy=busy)
+    running.hand(Reply, task, role="owner", text="Open it again")
+    assert running.applies(task, "reopen-wanted") is None
+    assert running.names() == ([] if busy else [(task, "reopen-wanted")])
+
+
+def test_task_reopen_wanted_does_not_apply(running: Running):
+    task = draft_changed(running, PUSHED)
+    running.hand(Reply, task, role="owner", text="Go on")
+    assert running.applies(task, "reopen-wanted") is False
+    assert running.applies(task, "answered") is False
 
 
 @pytest.mark.rule("R4.4-5")

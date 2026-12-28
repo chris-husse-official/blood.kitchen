@@ -20,7 +20,7 @@ OWN: Mapping[str, tuple[str, ...]] = {
     DEV_LEAD: ("plan", "review", "replace"),
     CODER: ("check", "hand-in"),
     QA_LEAD: ("review", "check"),
-    CI_AGENT: ("verify", "run", "hand-in", "problems"),
+    CI_AGENT: ("verify", "run", "hand-in", "again", "problems"),
 }
 # What only others can do, also where nobody can do it yet, or it's called something else
 OF_OTHERS = frozenset(verb for verbs in OWN.values() for verb in verbs) | {

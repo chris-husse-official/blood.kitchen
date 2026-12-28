@@ -22,7 +22,12 @@ from swarm_cafe.core.inputs import (
     MainMoved,
     MergeResult,
     MrApprovals,
+    MrChangesRequested,
     MrComment,
+    MrInterfered,
+    MrMergedByHand,
+    MrReviewWithdrawn,
+    PassOn,
     Plan,
     Problem,
     Reorder,
@@ -687,7 +692,7 @@ def test_approvals_only_count_where_they_are_asked_for(running: Running):
     chat, merge_request = world.epic("release", approval="owner"), world.epic("ci", approval="merge_request")
     running.save(world)
     refused(running, "doesn't wait for your approval", Approval, chat, text="Ok")
-    refused(running, "isn't approved on its merge request", MrApprovals, chat, sha=SHA)
+    refused(running, "isn't approved on its merge request", MrApprovals, chat, sha=SHA, needed=False)
     running.hand(MrApprovals, merge_request, sha=SHA)  # they can also come early
     running.run()  # the first epic asks you, and gives up its turn
     running.run()
@@ -745,3 +750,381 @@ def test_a_change_request_stays_open_until_it_is_settled(running: Running):
     (finding,) = running.facts(epic).findings
     assert "No, really" in finding.text
     assert running.one("SELECT finding FROM change_request WHERE state = 'finding'") == finding.id
+
+
+def in_ci(running: Running, *, epics: int = 1, **values: Any) -> list[int]:
+    """Epics in CI, each with a finished story. The first one has the turn."""
+    world = World()
+    there: list[int] = []
+    for number in range(epics):
+        there.append(world.epic("ci", turn=number == 0, **values))
+        world.task(world.story(there[-1], "done"), "done")
+    running.save(world)
+    return there
+
+
+def requests(running: Running) -> list[tuple[str, str]]:
+    return running.all("SELECT author, state FROM change_request ORDER BY id")
+
+
+@pytest.mark.rule("R7.4-7")
+def test_a_review_that_requests_changes_asks_no_model(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    running.core.run_until_quiet()
+    assert running.core.questions() == [] and running.all("SELECT * FROM llm_question") == []
+    assert running.state(epic) == "in_progress"
+    (finding,) = running.facts(epic).findings
+    assert finding.ticket == epic and "Eve: Handle empty carts" in finding.text
+    assert requests(running) == [("Eve", "finding")]
+
+
+def test_an_open_comment_waits_until_the_change_is_made(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrComment, epic, author="Ben", text="Why a queue?")
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    assert running.names() == [(epic, "mr-changes-requested")] and running.script.asked == []
+    assert requests(running) == [("Ben", "open"), ("Eve", "finding")]
+
+
+def test_an_empty_review_gives_up_the_turn(running: Running):
+    first, second = in_ci(running, epics=2)
+    running.hand(MrChangesRequested, first, author="Eve", text="")
+    assert running.names() == [(first, "needs-explanation")]
+    assert running.one("SELECT id FROM ticket WHERE turn = 1") == second
+    question = running.facts(first).question
+    assert question is not None and question.asked == "colleagues" and "Eve" in (question.text or "")
+    refused(running, "isn't passed on", PassOn, first, role="colleagues", to=DEV, text="You know it")
+
+
+def test_a_comment_answers_an_empty_review(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrChangesRequested, epic, author="Eve", text="")
+    running.run()
+    running.script.says["mr-findings-while-waiting"] = False
+    running.hand(MrComment, epic, author="Eve", text="Give me a minute")
+    assert running.names() == [] and requests(running) == [("Eve", "open"), ("Eve", "no_change")]
+    running.script.says["mr-findings-while-waiting"] = True
+    running.hand(MrComment, epic, author="Ben", text="She means the empty cart")
+    assert running.names() == [(epic, "mr-findings-while-waiting")]
+    assert requests(running) == [("Eve", "finding"), ("Eve", "no_change"), ("Ben", "finding")]
+    assert len(running.facts(epic).findings) == 1
+
+
+def test_a_comment_of_somebody_else_doesnt_explain_a_review_that_nobody_waits_for(running: Running):
+    (epic,) = in_ci(running)
+    for author in ("Eve", "Ben"):
+        running.hand(MrChangesRequested, epic, author=author, text="")
+    running.hand(MrComment, epic, author="Ben", text="Handle empty carts")
+    assert running.names() == [(epic, "mr-findings")]
+    assert requests(running) == [("Eve", "open"), ("Ben", "finding"), ("Ben", "finding")]
+
+
+def test_a_later_review_takes_the_place_of_an_empty_one(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrChangesRequested, epic, author="Eve", text="")
+    running.run()
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    assert running.names() == [(epic, "mr-changes-requested-while-waiting")]
+    assert requests(running) == [("Eve", "finding"), ("Eve", "finding")]
+
+
+def test_a_review_that_requests_changes_doesnt_interrupt_the_merge(running: Running):
+    world = World()
+    epic = world.epic("release")
+    running.save(world)
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    assert running.names() == []
+    running.hand(MergeResult, epic, ok=False, text="Eve requests changes")
+    assert running.names() == [(epic, "main-moved"), (epic, "mr-changes-requested")]
+
+
+def test_what_was_withdrawn_no_longer_counts(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrReviewWithdrawn, epic, author="Eve")  # there was none
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts")
+    running.hand(MrReviewWithdrawn, epic, author="Eve")
+    assert running.names() == [] and requests(running) == [("Eve", "withdrawn")]
+    refused(running, "is no story|isn't an epic", MrChangesRequested, epic + 1, author="Eve", text="So")
+
+
+@pytest.mark.rule("R7.4-4")
+def test_github_needs_approvals_although_the_setting_is_none(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrApprovals, epic, sha=SHA, ok=False, needed=True)
+    running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert running.names() == [(epic, "ci-passed"), (epic, "needs-approval")]
+    assert running.facts(epic).ticket.approval == "merge_request"
+    running.hand(MrApprovals, epic, sha=SHA)
+    assert running.names() == [(epic, "mr-approved")]
+
+
+def test_approvals_that_nobody_needs_change_nothing(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrApprovals, epic, sha=SHA, needed=False)
+    running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert running.names() == [(epic, "ci-passed")]
+    assert running.facts(epic).ticket.approval == "none"
+
+
+def test_an_approval_that_is_needed_later_counts_wherever_the_epic_is(running: Running):
+    story = a_story(running)
+    epic = story - 1
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    assert running.facts(epic).ticket.approval == "merge_request"
+    refused(running, "no merge request that can be approved", MrApprovals, epic, sha=SHA)
+
+
+@pytest.mark.rule("R7.4-4")
+def test_github_needs_approvals_while_the_epic_waits_for_yours(running: Running):
+    """You aren't asked any more, and what you say from then on settles nothing."""
+    world = World()
+    epic = world.epic("release", approval="owner")
+    running.save(world)
+    running.run()
+    asked = running.facts(epic).ticket
+    assert running.core.told() != []
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    assert running.names() == []
+    facts = running.facts(epic)
+    assert (facts.ticket.approval, facts.ticket.state, facts.ticket.visit) == ("merge_request", "blocked", asked.visit)
+    assert facts.question is not None and (facts.question.id, facts.question.asked) == (asked.question, "colleagues")
+    (waits,) = running.core.waiting()
+    assert "from the colleagues" in waits.reason and running.core.told() == []
+    refused(running, "doesn't wait for your approval", Approval, epic, text="Ok")
+    running.hand(MrApprovals, epic, sha=SHA)
+    assert running.names() == [(epic, "mr-approved")]
+    running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert running.names() == [(epic, "ci-passed")]  # and nobody is asked again
+
+
+def test_what_you_said_before_github_needed_approvals_is_no_longer_decided(running: Running):
+    world = World()
+    epic = world.epic("release", approval="owner")
+    running.save(world)
+    running.run()
+    running.hand(Approval, epic, text="Ok")
+    running.core.run_until_quiet()
+    assert [asked.transitions for asked in running.core.questions()] == [("approved", "changes-wanted")]
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    running.run()
+    assert running.core.questions() == [] and running.state(epic) == "blocked"
+
+
+@pytest.mark.rule("R7.4-4")
+@pytest.mark.parametrize("state", ["ci", "release"])
+def test_github_needs_approvals_after_you_have_approved(running: Running, state: str):
+    world = World()
+    epic = world.epic(state, approval="owner", approved=True)
+    running.save(world)
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    facts = running.facts(epic)
+    assert facts.ticket.approval == "merge_request" and "approval" not in facts.passed
+    if state == "ci":
+        running.run()
+        running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert running.names()[-1] == (epic, "needs-approval")
+    question = running.facts(epic).question
+    assert question is not None and question.asked == "colleagues"
+    running.hand(MrApprovals, epic, sha=SHA)
+    assert running.names() == [(epic, "mr-approved")]
+
+
+@pytest.mark.parametrize("approval", ["none", "owner"])
+def test_it_is_kept_what_the_project_asked_for_before(running: Running, approval: str):
+    world = World()
+    epic = world.epic("ci", approval=approval)
+    running.save(world)
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    running.hand(MrApprovals, epic, sha=SHA)
+    assert running.one("SELECT instead_of FROM approval_needed") == approval
+
+
+@pytest.mark.parametrize("approval", ["none", "owner"])
+@pytest.mark.parametrize("merged", [True, False])
+def test_an_approval_that_is_needed_during_a_merge_counts_after_it(running: Running, merged: bool, approval: str):
+    world = World()
+    epic = world.epic("release", approval=approval, approved=approval == "owner")
+    running.save(world)
+    running.hand(TakeWork, epic, role="swarm", employee="swarm")
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    assert running.names() == []
+    if merged:  # it had begun before anybody needed one
+        running.hand(MergeResult, epic, ok=True, sha=SHA, base=MAIN)
+        assert running.names() == [(epic, "merged")]
+        return
+    running.hand(MergeResult, epic, ok=False, text="An approval is missing")
+    running.run()
+    running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert running.names() == [(epic, "ci-passed"), (epic, "needs-approval")]
+
+
+# ---- what somebody else does to the merge request -------------------------------------------------------------------
+
+PUSHED: dict[str, Any] = {"what": "commits", "by": "Ben", "commit": "b1", "commits": ("Fix the button", "Fix a typo")}
+CLOSED: dict[str, Any] = {"what": "closed", "by": "Ben", "commit": None, "commits": ()}
+
+
+def said(running: Running, text: str) -> str:
+    """The only thing you're told that has this in it."""
+    (there,) = [one.text for one in running.core.told() if text in one.text]
+    return there
+
+
+@pytest.mark.rule("R4.8-1", "R9.1-2")
+def test_merged_by_hand_cancels_what_is_open(running: Running):
+    world = World()
+    epic = world.epic()
+    done, open_ = world.story(epic, "done"), world.story(epic)
+    world.task(done, "done")
+    merging, ready = world.task(open_, "release"), world.task(open_)
+    running.save(world)
+    running.hand(MrMergedByHand, epic, by="Ben", commit="m9", passed_ci=False)
+    assert running.names() == []  # the merge of the task is finished first
+    refused(running, "somebody else merged", TakeWork, ready, role="coder", employee="Ada")
+    running.hand(MergeResult, merging, role="swarm", ok=True, sha=SHA, merged="m1")
+    assert running.names() == [(merging, "merged"), (epic, "merged-by-hand")]
+    assert [running.state(ticket) for ticket in (epic, done, open_, merging, ready)] == [
+        *("done", "done", "cancelled", "done", "cancelled")
+    ]
+    told = said(running, "is merged into main")
+    assert "Ben" in told and "hadn't passed CI" in told
+    assert f"story {open_}" in told and f"task {ready}" in told
+    assert f"story {done}" not in told and f"task {merging}" not in told
+    refused(running, "is done", MrMergedByHand, epic, by="Ben", commit="m9", passed_ci=False)
+    refused(running, "is done", MrInterfered, epic, **PUSHED)
+
+
+def test_what_was_merged_by_hand_and_had_passed_ci_says_so(running: Running):
+    world = World()
+    epic = world.epic("release")
+    running.save(world)
+    running.hand(MrMergedByHand, epic, by="Ben", commit="m9", passed_ci=True)
+    assert running.names() == [(epic, "merged-by-hand")]
+    told = said(running, "is merged into main")
+    assert "It had passed CI" in told and "cancelled" not in told
+
+
+def test_only_an_epic_that_has_started_can_be_interfered_with(running: Running):
+    epic = an_epic_to_plan(running)
+    refused(running, "hasn't started", MrInterfered, epic, **PUSHED)
+
+
+def an_epic_to_plan(running: Running) -> int:
+    world = World()
+    epic = world.epic("ready")
+    world.story(epic, "ready")
+    running.save(world)
+    return epic
+
+
+@pytest.mark.rule("R9.1-7")
+def test_you_are_asked_what_should_happen_with_commits(running: Running):
+    first, second = in_ci(running, epics=2)
+    running.hand(MrInterfered, first, **PUSHED)
+    assert running.names() == [(first, "interfered")]
+    assert running.one("SELECT id FROM ticket WHERE turn = 1") == second
+    told = said(running, "Ben")
+    assert "2 commits" in told and "Fix the button" in told and "Fix a typo" in told
+    refused(running, "isn't passed on", PassOn, first, role="owner", to=DEV, text="You know it")
+
+
+def test_you_are_asked_whether_a_closed_merge_request_is_opened_again(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrInterfered, epic, **CLOSED)
+    running.run()
+    told = said(running, "Ben closed its merge request")
+    assert "open" in told and "cancel" in told
+
+
+@pytest.mark.rule("R9.1-7")
+def test_import_goes_through_all_reviews(running: Running):
+    (epic,) = in_ci(running, approval="merge_request", approved=True)
+    running.hand(MrApprovals, epic, sha=SHA)
+    running.hand(MrInterfered, epic, **PUSHED)
+    running.run()
+    running.hand(Reply, epic, role="owner", text="Keep them")
+    assert running.names() == [(epic, "import-wanted")]
+    facts = running.facts(epic)
+    assert facts.passed == {} and facts.on_merge_request is None
+    running.hand(MainBroughtIn, epic, ok=True, base=MAIN, sha="c2")
+    for role in (PM, DEV, QA):
+        running.run()
+        running.hand(Review, epic, role=role, sha="c2")
+    running.run()
+    running.hand(CiResult, epic, ok=True, sha="c2", base=MAIN)
+    assert running.names() == [(epic, "ci-passed"), (epic, "needs-approval")]
+
+
+@pytest.mark.rule("R9.1-7")
+def test_drop_only_covers_what_you_were_told_about(running: Running):
+    (epic,) = in_ci(running)
+    running.script.says["import-wanted"] = False
+    running.hand(MrInterfered, epic, **PUSHED)
+    running.run()
+    running.hand(Reply, epic, role="owner", text="Throw them away")
+    running.hand(MrInterfered, epic, **PUSHED | {"commit": "b2", "commits": ("Another one",)})
+    assert running.names() == [(epic, "interfered")]  # before a model has read your answer
+    assert "Another one" in said(running, "Ben")
+    running.hand(Reply, epic, role="owner", text="That one too")
+    assert running.names() == [(epic, "drop-wanted")]
+    running.hand(MrInterfered, epic, **PUSHED | {"commit": "b3", "commits": ("And one more",)})
+    assert running.names() == [(epic, "interfered")]  # and after the epic has gone on
+    assert "And one more" in said(running, "Ben")
+
+
+def test_drop_keeps_an_approval_that_counts(running: Running):
+    world = World()
+    epic = world.epic("release", approval="owner", approved=True)
+    running.save(world)
+    running.script.says["import-wanted"] = False
+    running.hand(MrInterfered, epic, **PUSHED)
+    running.run()
+    running.hand(Reply, epic, role="owner", text="Throw them away")
+    assert running.names() == [(epic, "drop-wanted")]
+    running.hand(CiResult, epic, ok=True, sha=SHA, base=MAIN)
+    assert running.names() == [(epic, "ci-passed")]
+    assert running.state(epic) == "release"
+
+
+def test_a_review_of_before_somebody_interfered_is_done_again(running: Running):
+    world = World()
+    epic = world.epic("code_review")
+    world.task(world.story(epic, "done"), "done")
+    running.save(world)
+    running.script.says["import-wanted"] = False
+    running.hand(Review, epic, role=DEV, sha=SHA, findings=(WRONG,))
+    running.hand(MrInterfered, epic, **PUSHED)
+    assert running.names() == [(epic, "interfered")]
+    running.hand(Reply, epic, role="owner", text="Throw them away")
+    assert running.names() == [(epic, "drop-wanted")]
+    assert running.facts(epic).findings == ()
+    running.hand(Review, epic, role=DEV, sha=SHA)
+    assert running.names() == [(epic, "code-approved")]
+
+
+def test_commits_on_a_merge_request_that_is_closed_too(running: Running):
+    (epic,) = in_ci(running)
+    running.hand(MrInterfered, epic, **PUSHED)
+    running.hand(MrInterfered, epic, **CLOSED)
+    assert running.names() == [(epic, "interfered")]
+    told = said(running, "2 commits")
+    assert "closed" in told
+    choice = running.choice(epic)
+    assert choice.asked["reopen-wanted"].reason != choice.asked["import-wanted"].reason
+
+
+@pytest.mark.rule("R7.4-2")
+def test_main_moved_in_the_moment_of_the_merge(running: Running):
+    world = World()
+    epic = world.epic("release")
+    task = world.task(world.story(world.epic()), "release")
+    running.save(world)
+    refused(running, "passed CI on", MergeResult, epic, ok=True, sha=SHA, base="m2")
+    refused(running, "isn't the commit", MergeResult, epic, ok=True, sha="c9", base="m2", other_main=True)
+    refused(running, "only an epic", MergeResult, task, role="swarm", ok=True, sha=SHA, merged="x", other_main=True)
+    refused(running, "only a merge that worked", MergeResult, epic, ok=False, other_main=True, text="it moved")
+    running.hand(MergeResult, epic, ok=True, sha=SHA, base="m2", main="m3", other_main=True)
+    assert running.names() == [(epic, "merged")]
+    assert running.core.main() == "m3"
+    assert "isn't exactly what was tested" in said(running, "is merged into main")

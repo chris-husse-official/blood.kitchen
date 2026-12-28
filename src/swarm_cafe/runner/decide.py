@@ -32,14 +32,27 @@ def definitions() -> Mapping[str, Definition]:
     return {name: Definition(*(one[key] for key in KEYS)) for name, one in there.items()}
 
 
+ASKS = "asks"  # beside the transitions, for a comment on the merge request
+_ASKS = Definition(
+    "the last comment on the merge request wants to know something about the epic or its code, whatever else it says.",
+    "it only asks for a change, praises, thanks or agrees, or its question expects no answer.",
+    '"Why did you choose a queue here?"',
+    '"Can you rename this, please?"',
+)
+
 KEYS = ("applies", "not", "example_applies", "example_not")  # in the file, in the order of `Definition`
+
+
+def names(question: LlmQuestion) -> tuple[str, ...]:
+    """What the answer has a yes or a no for."""
+    return question.transitions if question.comment is None else (*question.transitions, ASKS)
 
 
 def request(question: LlmQuestion, definitions: Mapping[str, Definition]) -> str:
     """All that is open about a ticket at this moment, in one request."""
     parts = [(TEXTS / "decide.md").read_text(encoding="utf-8")]
-    for name in question.transitions:
-        one = definitions[name]
+    for name in names(question):
+        one = _ASKS if name == ASKS else definitions[name]
         parts.append(
             f"## `{name}`\n\n- Yes when {one.applies}\n- No when {one.doesnt}\n"
             f"- An example of a yes: {one.example_applies}\n- An example of a no: {one.example_not}"
@@ -54,7 +67,7 @@ def request(question: LlmQuestion, definitions: Mapping[str, Definition]) -> str
     if given["findings"]:
         found = "\n".join(f"- {' '.join(text.split())}" for text in given["findings"])
         parts.append(f"These findings are still open:\n\n{found}")
-    form = json.dumps(dict.fromkeys(question.transitions, False))
+    form = json.dumps(dict.fromkeys(names(question), False))
     parts.append(
         "## Your answer\n\nAnswer with nothing but a JSON object that has exactly these names, each with true for yes "
         f"or false for no:\n\n{form}"

@@ -7,6 +7,8 @@ from swarm_cafe.workflow.types import (
     CODING,
     DEV_LEAD,
     FINAL,
+    FROM_OUTSIDE,
+    OWN_WAYS_OUT,
     OWNER,
     PRODUCT_MANAGER,
     QA_LEAD,
@@ -92,8 +94,9 @@ def _ask(facts: Facts) -> Answer:
 
 
 def _answered(facts: Facts) -> Answer:
-    if facts.ticket.blocked_by == "needs-approval":
-        return no("it waits for an approval")
+    waits_for = OWN_WAYS_OUT.get(facts.ticket.blocked_by or "")
+    if waits_for is not None:
+        return no(f"it waits for {waits_for}")
     return yes("there is a reply") if facts.replies else no("nobody has replied yet")
 
 
@@ -108,12 +111,33 @@ def worktree(facts: Facts) -> str | None:
     return None
 
 
-def _can_go_back(facts: Facts) -> Answer:
+def can_go_back(facts: Facts) -> Answer:
     if facts.ticket.level == Level.TASK and facts.ticket.came_from in CODING:
         taken = worktree(facts)
         if taken is not None:
             return no(f"the question is settled, but {taken}")
     return yes("nothing is in the way")
+
+
+# ---- what somebody else did to a merge request ----------------------------------------------------------------------
+
+
+def _you_answered(facts: Facts, *, commits: bool) -> Answer:
+    """Whether you've said what should happen, after commits or after something else."""
+    if facts.ticket.blocked_by != "interfered":
+        return no("nobody else has changed its branch or closed its merge request")
+    pushed = any(one.what == "commits" for one in facts.interference if one.asked)
+    if pushed is not commits:
+        return no("commits were pushed to its branch" if pushed else "nobody else pushed commits to its branch")
+    return yes("you replied") if facts.replies else no("you haven't replied yet")
+
+
+def import_or_drop(facts: Facts) -> Answer:
+    return _you_answered(facts, commits=True)
+
+
+def reopen(facts: Facts) -> Answer:
+    return _you_answered(facts, commits=False)
 
 
 # ---- the machines ---------------------------------------------------------------------------------------------------
@@ -125,7 +149,10 @@ def machine(
     own: tuple[Transition, ...],
     priorities: dict[State, tuple[tuple[str, str], ...]],
 ) -> Machine:
-    """A machine with the shared transitions, and their priorities: `cancel` before `ask` before everything else."""
+    """A machine with the shared transitions, and their priorities: `cancel` before `ask` before everything else.
+
+    Only what somebody else did to a merge request comes even before that.
+    """
     transitions: list[Transition] = []
     every: dict[State, tuple[tuple[str, str], ...]] = {}
     for state in states:
@@ -138,11 +165,11 @@ def machine(
             effects = (Effect.QUESTION, Effect.DROP_REVIEW)
             there.append(code("clash", state, State.BLOCKED, lambda _: no("never asked"), *effects, new_visit=False))
         if state == State.BLOCKED:
-            there.append(llm("answered", state, None, _answered, free=_can_go_back, new_visit=False))
+            there.append(llm("answered", state, None, _answered, free=can_go_back, new_visit=False))
         there += [t for t in own if t.source == state]
         names = [t.name for t in there]
-        pairs = [("cancel", name) for name in names if name != "cancel"]
-        pairs += [("ask", name) for name in names if name not in ("cancel", "ask") and "ask" in names]
+        first = [name for name in (*FROM_OUTSIDE, "cancel", "ask") if name in names]
+        pairs = [(name, other) for at, name in enumerate(first) for other in names if other not in first[: at + 1]]
         every[state] = (*pairs, *priorities.get(state, ()))
         transitions += there
     return Machine(level, states, tuple(transitions), every)

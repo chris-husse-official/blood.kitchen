@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from collections.abc import Callable
 
 # a block that never ends goes on to the end of the text; code within a line never goes past an empty one.
 # A line that begins with ``` and has another backtick after it starts no block: that's code within the line.
@@ -31,6 +32,23 @@ def tags(text: str) -> list[str]:
 def references(text: str) -> list[int]:
     """The numbers of tickets, in order, each once. Whether there is such a ticket, only the database knows."""
     return list(dict.fromkeys(int(number) for number in _REFERENCE.findall(_without_code(text))))
+
+
+def with_names(text: str, name: Callable[[str], str]) -> str:
+    """The same text with something else for each tag. What is in code stays as it is."""
+    return _outside(_BLOCK, text, lambda prose: _outside(_INLINE, prose, lambda rest: _TAG.sub(_as(name), rest)))
+
+
+def _as(name: Callable[[str], str]) -> Callable[[re.Match[str]], str]:
+    return lambda found: name(folded(found[1]))
+
+
+def _outside(code: re.Pattern[str], text: str, change: Callable[[str], str]) -> str:
+    parts, end = list[str](), 0
+    for found in code.finditer(text):
+        parts += [change(text[end : found.start()]), found[0]]
+        end = found.end()
+    return "".join([*parts, change(text[end:])])
 
 
 def _without_code(text: str) -> str:

@@ -53,11 +53,14 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 | dev lead | write plans and tasks, review code, replace a task |
 | coder | run check, hand in its work, with a request for CI when only the whole suite can show that it works |
 | QA lead | review tests, run check |
-| CI agent | run a command or the whole suite on the machine, hand in small fixes, hand in problems |
+| CI agent | run a command or the whole suite on the machine, hand in small fixes, have the failed jobs of the project's CI run again, hand in problems |
 | engineering manager | read the measurements, unstick tickets, propose improvements |
 
 - Only what fits its request is offered: a question can be answered only by who was asked, and an epic is started only in
   the request to start it. Anything else is refused, with the commands that are there.
+- The CI agent can only have jobs run again when it was the project's CI that failed. Where the whole suite only runs
+  there, it can't run it on the machine. When its work began with a failure there, it hands in a fix once a command of
+  its own has passed on the same files. When it began with a failed check, check itself says whether the fix is right.
 - The chat's commands are there in every request: write a message, read a thread, search, react. In a session for the
   chat there are only two more: read a ticket, and leave a note on one. So nothing is built or decided there.
 - The product manager can also write and change epics, set their order, cancel one and note that you agreed in such a
@@ -67,6 +70,8 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
   wrote meanwhile.
 - What has several parts, such as an epic, a plan or findings, is handed in as a file. Everything that is wrong in it is
   named at once.
+- What somebody asks on the merge request reaches the dev lead as a new message on the epic, with who asked and the lines
+  it's about. `swarm message` with its number answers it, and that goes to the merge request too.
 - A protected file is committed also when check fails with it. The output goes to who plans the work.
 
 ## 6. How a request ends
@@ -100,8 +105,8 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
   read-only, and the folders that can be written beside the project's, such as the home and `/tmp`, are emptied.
 - A container sees the folder with all worktrees of its project, the central copy, which it can only read, the package
   folders and the folder with the machine's slots. An agent could therefore change files in the worktree of another
-  epic. The CI agent sees CI's own worktree and package folders instead. No agent sees another one's socket, through
-  which the command-line tool reaches the swarm.
+  epic. The CI agent sees CI's own worktree and package folders instead of those. No agent sees another one's socket,
+  through which the command-line tool reaches the swarm.
 - Check runs in the container of the agent that starts it. So a coder could pass because of what it installed there. The
   whole suite runs elsewhere before the merge, and still finds that.
 - A check that no agent starts, such as the one before a task's merge, runs in the container of an idle coder. When none

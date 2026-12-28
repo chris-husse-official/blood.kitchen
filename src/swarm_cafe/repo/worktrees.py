@@ -17,10 +17,11 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import count
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from swarm_cafe.home import remove_folder
-from swarm_cafe.repo.central import LINK, NOTHING, Central, is_address, message_for, names, shown
+from swarm_cafe.repo import lfs
+from swarm_cafe.repo.central import LINK, NOTHING, Access, Central, matches, message_for, names, shown
 from swarm_cafe.repo.git import GitFailed, LedAway, is_folder, make_sure
 
 _FREE = ""
@@ -47,8 +48,18 @@ class Merge:
 
 
 class Worktrees:
-    def __init__(self, repo: Path, folder: Path, project: str, main_branch: str, prefix: str, *, owners: Path):
-        self.central = Central(repo, project, main_branch, prefix)
+    def __init__(
+        self,
+        repo: Path,
+        folder: Path,
+        project: str,
+        main_branch: str,
+        prefix: str,
+        access: Access | None = None,
+        *,
+        owners: Path,
+    ):
+        self.central = Central(repo, project, main_branch, prefix, access)
         self._git = self.central.git
         self._folder = folder.absolute()
         self._owned = owners.absolute()  # the files that say whose they are, and which ones are finished
@@ -58,29 +69,27 @@ class Worktrees:
     # ---- the project ------------------------------------------------------------------------------------------------
 
     def problems(self) -> list[str]:
-        """Why this project can't be used. Changes nothing."""
+        """Why this folder can't be used as a project. Changes nothing."""
         name, branch = self.central.project, self.central.main_branch
-        if not is_address(name) and not Path(name).exists():
+        if not Path(name).exists():
             return [f"project: there is no folder {name}. Give the path of a folder with a Git repository"]
         try:
             found = self._git.run("ls-remote", "--", name, f"refs/heads/{branch}")
         except GitFailed as failed:
-            said = str(failed)
-            if any(sign in said for sign in ("could not read Username", "could not read Password", "Authentication")):
-                return [
-                    f"project: {name} is private or doesn't exist. The swarm can't sign in over HTTPS yet. "
-                    "Use its address over SSH, or the path of a copy on this machine"
-                ]
-            return [f"project: {name} can't be read as a Git repository. {said}"]
+            return [f"project: {name} can't be read as a Git repository. {failed}"]
         if not found:
             return [f"main_branch: there is no branch {branch} in {name}. Set main_branch to one that exists"]
         return []
+
+    def lfs_problems(self) -> list[str]:
+        """Whether the project needs Git LFS and this machine doesn't have it. Changes nothing."""
+        return lfs.problems(self.central)
 
     def sync(self) -> None:
         """Fetches main. The first time after an update it also takes over what the version before left."""
         with self._lock:
             self._take_over()
-            self.central.sync()
+        self.central.sync()  # without the lock, since a service can take long to answer
 
     def _take_over(self) -> None:
         """That version kept the files with the owners beside the worktrees, where agents can write now.
@@ -139,7 +148,7 @@ class Worktrees:
                 continue
             merged, conflicts = self.central.merge_trees(self.central.short(ref), name)
             if theirs == main and solution is not None:
-                merged = self._with_files(merged, solution, solved)
+                merged = self.central.with_files(merged, solution, solved)
                 conflicts = tuple(name for name in conflicts if shown(name) not in solved)
             if conflicts:  # the rest comes in with the next run, once these are solved
                 merging = merged, theirs
@@ -158,21 +167,6 @@ class Worktrees:
         left = [*self._marked(epic, self._own(sides, tree), tree), *self._unsolved(epic, ref, tree)]
         unsolved = {shown(name) for name in (*conflicts, *left)} - set(solved)
         return Checkout(path, tuple(sorted(unsolved)))
-
-    def _with_files(self, tree: str, solution: str, files: tuple[str, ...]) -> str:
-        """The tree with these files as they are in the solution, which can also be that they are gone."""
-        wanted = [name for name in self.central.changed(tree, solution) if shown(name) in files]
-        if not wanted:
-            return tree
-        with tempfile.TemporaryDirectory(prefix="swarm-cafe-") as folder:
-            index = Path(folder) / "index"
-            self._git.run("read-tree", tree, index=index)
-            for name in wanted:
-                entry = self._git.run("ls-tree", "-z", "--full-tree", solution, "--", f":(top,literal){name}")
-                gone = f"0 {NOTHING}\t{name}\0".encode(errors="surrogateescape")
-                # an entry is `<mode> <type> <id>\t<name>`
-                self._git.run("update-index", "-z", "--index-info", index=index, input=gone + entry)
-            return self._git.run("write-tree", index=index).decode().strip()
 
     # ---- for those who only read ------------------------------------------------------------------------------------
 
@@ -265,18 +259,32 @@ class Worktrees:
         commit = self.central.commit_tree(tree, (onto,), text, employee)
         if not self.advance(epic, onto, commit):
             return None
-        self._stay_at(path, commit)
+        self.stay_at(path, commit)
         return commit
 
     def put_branch_back(self, epic: int, commit: str, work: int | None = None) -> None:
         """The epic's branch at this commit again, wherever it is: the CI agent can move it with Git on the machine.
 
-        `work`: a fix that the swarm committed for this work right on top of it stays.
+        `work`: a fix that the swarm committed for this work right on top of it stays, also when it's a part of the
+        epic's one commit already (`Epics.as_one`).
         """
         ref = self.central.epic(epic)
         now = self.central.commit(ref)
-        if now is None or now != commit and not self._is_fix(now, commit, work):
+        if now is None or now != commit and not self._has_fix(epic, now, commit, work):
             self._git.run("update-ref", ref, commit)
+
+    def _has_fix(self, epic: int, commit: str, onto: str, work: int | None) -> bool:
+        if self._is_fix(commit, onto, work):
+            return True
+        base = self.base(epic, onto, task=False)
+        if work is None or self.central.parents(commit) != (base,):
+            return False
+        return any(  # what became one commit is kept
+            self._is_fix(kept, onto, work)
+            and self.central.tree(kept) == self.central.tree(commit)
+            and self.central.fixes(base, kept) == self.central.fixes(base, commit)
+            for kept in self.central.kept(epic)
+        )
 
     def _is_fix(self, commit: str, onto: str, work: int | None) -> bool:
         found = self.central.commits(onto, commit) if work is not None else []
@@ -324,7 +332,7 @@ class Worktrees:
             shutil.copy2(self._git.folder(path) / "index", index)
             nested = self._nested(path)
             without = [f":(top,exclude,literal){name}" for name in nested]
-            self._git.run("add", "--all", "--", ":/", *without, worktree=path, index=index)
+            lfs.add(self._git, "--all", "--", ":/", *without, worktree=path, index=index)
             for name in nested:
                 # Git can't add what's in there, so the tree only says that it's there
                 gone = ["rm", "-r", "--quiet", "--force", "--cached", "--ignore-unmatch", "--", f":(top,literal){name}"]
@@ -430,9 +438,10 @@ class Worktrees:
 
     def move_to(self, epic: int, commit: str) -> None:
         """The worktree is at this commit now, with its files as they are."""
-        self._stay_at(self._path(epic), commit)
+        self.stay_at(self._path(epic), commit)
 
-    def _stay_at(self, path: Path, commit: str) -> None:
+    def stay_at(self, path: Path, commit: str) -> None:
+        """The same for any worktree."""
         self._git.run("update-ref", "--no-deref", "HEAD", commit, worktree=path)
         self._git.run("reset", "--quiet", "--mixed", worktree=path)  # also ends a merge
 
@@ -500,6 +509,17 @@ class Worktrees:
             self._git.run("update-ref", self.central.epic(epic), commit, onto)
         except GitFailed:
             now = self.tip(epic)
+            if now == onto:
+                raise
+            return now == commit
+        return True
+
+    def advance_task(self, task: int, onto: str, commit: str) -> bool:
+        """The same for the branch of a task that nobody works on."""
+        try:
+            self._git.run("update-ref", self.central.task(task), commit, onto)
+        except GitFailed:
+            now = self.central.commit(self.central.task(task))
             if now == onto:
                 raise
             return now == commit
@@ -685,7 +705,7 @@ class Worktrees:
 
     def _brings_main(self, epic: int, ref: str) -> str | None:
         """The version of main in a task's branch that the epic doesn't have yet."""
-        main = self._git.run("merge-base", self.central.main, ref).decode().strip()
+        main = self.central.common(self.central.main, ref)
         return None if self.central.contains(self.central.epic(epic), main) else main
 
     def _own(self, sides: Iterable[str | None], tree: str, among: list[str] | None = None) -> list[str]:
@@ -748,12 +768,6 @@ class Worktrees:
         self._git.run("update-ref", ref, commit, before)
         self._git.run("reset", "--quiet", "--mixed", worktree=path)  # also ends the merge
         return commit
-
-
-def matches(name: str, globs: tuple[str, ...]) -> bool:
-    """A glob that names a folder means everything in it."""
-    path = PurePosixPath(name)
-    return any(one.full_match(glob.strip("/")) for glob in globs for one in (path, *path.parents[:-1]))
 
 
 def _nested_in(name: str) -> str:

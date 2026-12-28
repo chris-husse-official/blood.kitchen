@@ -9,9 +9,10 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-from swarm_cafe.connectors.merge_requests import MergeRequests
+from swarm_cafe.chat.chat import Place
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import GateEnded
+from swarm_cafe.core.told import Told
 from swarm_cafe.home import Home
 from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
@@ -19,7 +20,9 @@ from swarm_cafe.runner.containers import Container
 from swarm_cafe.runner.crew import Crew
 from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, TAIL, VERIFY, GateRun, Gates
 from swarm_cafe.runner.machine import Machine
+from swarm_cafe.runner.service import Service
 from swarm_cafe.settings import Settings
+from swarm_cafe.workflow.types import ENGINEERING_MANAGER, Level
 
 WIDEST = 2000  # characters of a line of a gate's output that an agent gets
 
@@ -62,10 +65,17 @@ class Shop:
     crew: Crew
     machine: Machine
     gates: Gates
-    requests: MergeRequests
+    service: Service  # where main and the merge requests are
     clock: Callable[[], datetime]
     say: Callable[[str], None]  # for you
     reached: Callable[[str], None]  # tests stop the swarm at these points
+
+    def tell(self, ticket: int, key: str, text: str) -> None:
+        """What you have to know about a ticket: once on it, and once in the terminal, with its number."""
+        told = Told(key, text, place=Place(ticket=ticket), author=ENGINEERING_MANAGER)
+        self.desk.ask(lambda core: core.chat.tell(told))
+        if self.service.is_new(key):
+            self.say(f"for you: #{ticket}: {text}")
 
     def check(
         self,
@@ -105,8 +115,10 @@ class Shop:
         """None: it has passed on exactly this content before. Only one at a time for each ticket.
 
         `now` gives the tree of the files as they are. It's asked after a pass, which is only saved when they're still
-        the same: otherwise nobody knows what it passed on. For the whole suite that is a failure, and it names the
-        files. `order` says who gets a slot first. `container`: that of the agent that runs it, if one does.
+        the same: otherwise nobody knows what it passed on. For the whole suite of an epic that is a failure, and it
+        names the files. That of a task has passed without them, but nothing is saved, so that the epic's own suite
+        still runs on the same content. `order` says who gets a slot first. `container`: that of the agent that runs
+        it, if one does.
         """
         command = self.settings.gates[name].command
         assert command is not None  # nothing starts before it's set
@@ -129,7 +141,13 @@ class Shop:
             return result  # which says nothing about the content
         after = now() if result.ok else tree
         if after != tree and name == VERIFY:
-            result = self._doesnt_count(result, self.worktrees.changed(tree, after))
+            files = ", ".join(self.worktrees.changed(tree, after))
+            if place.level == Level.TASK:
+                why = f"These files changed while {VERIFY} ran, and that is left out: {files}"
+                result = replace(self._ends_with(result, why), left_out=True)
+            else:  # nobody knows on what it passed
+                why = f"These files changed while {VERIFY} ran, so its pass doesn't count: {files}"
+                result = replace(self._ends_with(result, why), ok=False)
         if not result.ok or after == tree:
             ended = GateEnded(
                 id=f"gate-{number}",
@@ -146,12 +164,11 @@ class Shop:
             self.desk.ask(lambda core: core.hand_in(ended))
         return result
 
-    def _doesnt_count(self, result: GateRun, files: list[str]) -> GateRun:
-        """The suite passed, but nobody knows on what. The end of its output says so."""
-        why = f"These files changed while {VERIFY} ran, so its pass doesn't count: {', '.join(files)}"
+    def _ends_with(self, result: GateRun, line: str) -> GateRun:
+        """The same with one more line at the end of its output."""
         with result.file.open("a", encoding="utf-8") as log:
-            log.write(why + "\n")
-        return replace(result, ok=False, lines=result.lines + 1, tail=(*result.tail, why)[-TAIL:])
+            log.write(line + "\n")
+        return replace(result, lines=result.lines + 1, tail=(*result.tail, line)[-TAIL:])
 
     def _number(self, ticket: int) -> str:
         """The first one without a log. A gate that was killed has one too."""
@@ -167,10 +184,10 @@ def output(result: GateRun) -> str:
     return "\n".join(part for part in (end, f"({result.why})" if result.why else "") if part)
 
 
-def logged(file: Path) -> str:
-    """The same from its file, for whoever goes on after a restart."""
+def logged(file: Path, *, all_of_it: bool = False) -> str:
+    """The same from its file, for whoever goes on after a restart. `all_of_it`: each of its parts is an end already."""
     _, *lines = file.read_text(encoding="utf-8", errors="replace").splitlines()  # the first one says what it ran on
-    return the_end(lines[-TAIL:], len(lines))
+    return the_end(lines if all_of_it else lines[-TAIL:], len(lines))
 
 
 def the_end(tail: Sequence[str], count: int) -> str:

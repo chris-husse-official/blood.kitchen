@@ -335,6 +335,13 @@ class Session:
         """Nothing in it may go on, also nothing that it started on the machine."""
         return self._over.is_set()
 
+    def leave_the_rest(self, why: str) -> Reply:
+        """Ends it without a result, which is no failed try: somebody else goes on from what is saved."""
+        with self.undecided() as goes_on:
+            if goes_on:
+                self._end_with(Ending("interrupted", why, "moved_on"))
+        return OVER
+
     @contextmanager
     def undecided(self) -> Generator[bool]:
         """Whether it still goes on. Nothing else can end it meanwhile."""

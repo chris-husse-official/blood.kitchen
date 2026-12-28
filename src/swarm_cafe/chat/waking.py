@@ -102,7 +102,8 @@ def at_the_limit(con: sqlite3.Connection, team: Team, place: Place) -> bool:
     """Whether employees have written so much there since your last message that nobody is woken up any more."""
     which, number = ("thread", place.thread) if place.ticket is None else ("ticket", place.ticket)
     count = con.execute(
-        f"""SELECT count(*) FROM chat_message WHERE {which} = :number AND author <> :you AND told IS NULL
+        f"""SELECT count(*) FROM chat_message
+          WHERE {which} = :number AND author <> :you AND told IS NULL AND news IS NULL
           AND id > coalesce((SELECT max(id) FROM chat_message WHERE {which} = :number AND author = :you), 0)""",
         {"number": number, "you": HUMAN},
     ).fetchone()[0]
@@ -112,7 +113,7 @@ def at_the_limit(con: sqlite3.Connection, team: Team, place: Place) -> bool:
 def stopped(con: sqlite3.Connection, team: Team) -> list[Place]:
     """All at the limit where your next message lets them go on, the latest one first."""
     rows = con.execute(
-        """SELECT channel, thread, ticket FROM chat_message WHERE author <> ? AND told IS NULL
+        """SELECT channel, thread, ticket FROM chat_message WHERE author <> ? AND told IS NULL AND news IS NULL
           GROUP BY thread, ticket HAVING count(*) >= ? ORDER BY max(id) DESC""",
         (HUMAN, team.limit),
     )
@@ -207,7 +208,7 @@ def _undecided(con: sqlite3.Connection, questions: Collection[LlmQuestion], sinc
     """The messages of yours of which a model still has to decide what they settle, each with its place."""
     found: dict[int, int] = {}
     for question in questions:
-        if len(runs.failed(con, question.id, since)) >= TRIES:
+        if not question.transitions or len(runs.failed(con, question.id, since)) >= TRIES:
             continue
         rows = con.execute(
             """SELECT m.id, m.channel, m.thread, m.ticket FROM result r JOIN chat_message m ON m.id = r.id
@@ -454,19 +455,28 @@ def read(
 
 
 def unanswered(con: sqlite3.Connection, run: int) -> list[Message]:
-    """What this session was shown and has to answer, and no session of its employee that knew it has answered there."""
+    """What this session was shown and has to answer, and no session of its employee that knew it has answered there.
+
+    What was asked on a merge request needs an answer there, each its own.
+    """
     rows = con.execute(
         """SELECT m.id FROM run r JOIN chat_shown s ON s.run = r.id JOIN chat_message m ON m.id = s.message
             JOIN chat_wake w ON w.message = m.id AND w.employee = r.employee
           WHERE r.id = ? AND w.why <> 'model' AND w.dropped IS NULL
             AND NOT EXISTS (SELECT 1 FROM chat_handled WHERE employee = r.employee AND message = m.id)
+            AND NOT EXISTS (SELECT 1 FROM outbox WHERE id = 'answer-' || m.news)
             AND NOT EXISTS (SELECT 1 FROM chat_message a JOIN run o ON o.id = a.run
                 JOIN chat_shown k ON k.run = o.id AND k.message = m.id
-              WHERE o.chat = 'session' AND a.author = r.employee AND a.id > m.id
+              WHERE m.news IS NULL AND o.chat = 'session' AND a.author = r.employee AND a.id > m.id
                 AND a.thread IS m.thread AND a.ticket IS m.ticket)""",
         (run,),
     )
     return [*reading.by_number(con, [number for (number,) in rows]).values()]
+
+
+def answer_id(news: int) -> str:
+    """Of the answer to this news on the merge request. There is never a second one."""
+    return f"answer-{news}"
 
 
 def handed_in_by(run: int) -> str:

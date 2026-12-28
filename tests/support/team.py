@@ -51,6 +51,9 @@ LIKE_THIS = "Use the existing table, no new one."
 CHANGE_IT = "Not yet, the button has to go first."
 LEAVE_THEM = "Leave those, they don't matter."
 IT_BREAKS = "This breaks for empty carts, please handle that."
+KEEP_THEM = "Keep them, that fix is right."
+THROW_THEM_AWAY = "Throw them away and go on."
+OPEN_IT_AGAIN = "That was a mistake, open it again."
 UNCLEAR = "What happens to the old settings?"
 
 # The transitions that apply after each of these; the examples are those of docs/implementation/workflow.md
@@ -61,6 +64,9 @@ MEANS: dict[str, frozenset[str]] = {
     CHANGE_IT: frozenset({"changes-wanted"}),
     LEAVE_THEM: frozenset({"findings-accepted"}),
     IT_BREAKS: frozenset({"mr-findings", "mr-findings-while-waiting"}),
+    KEEP_THEM: frozenset({"import-wanted"}),
+    THROW_THEM_AWAY: frozenset({"drop-wanted"}),
+    OPEN_IT_AGAIN: frozenset({"reopen-wanted"}),
     UNCLEAR: frozenset(),
 }
 
@@ -220,6 +226,11 @@ def _answer(here: Here, there: dict[str, Any]) -> i.Input:
     assert role is not None
     if me.blocked_by == "needs-approval":
         return i.MrApprovals(**there, sha=here.commit) if role == COLLEAGUES else i.Approval(**there, text=MERGE_IT)
+    if me.blocked_by == "needs-explanation":
+        return i.MrComment(**there, author="Eve", text=IT_BREAKS)
+    if me.blocked_by == "interfered":
+        pushed = any(one.what == "commits" for one in here.facts.interference)
+        return i.Reply(**there, role=role, text=THROW_THEM_AWAY if pushed else OPEN_IT_AGAIN)
     plan = None
     if me.blocked_by == "qa-findings-to-lead":
         covers, on = tuple(sorted(me.covers)), tuple(sorted(me.builds_on))
