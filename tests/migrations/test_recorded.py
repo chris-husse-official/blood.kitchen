@@ -1,7 +1,8 @@
 """Databases that were recorded in the middle of an epic: they are migrated, and the epic goes on."""
 
+import json
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -74,6 +75,33 @@ def without_new_columns(store: Store, there: dict[str, list[tuple[Any, ...]]]) -
     return there
 
 
+# the transitions that the code asks about since version 2, and that none of the recorded steps took
+SINCE_2 = {"merged-by-hand", "interfered", "import-wanted", "drop-wanted", "reopen-wanted"}
+SINCE_2 |= {"mr-changes-requested", "needs-explanation"}
+
+
+def begun_in_version_1(
+    store: Store, end: dict[str, list[tuple[Any, ...]]], last: int
+) -> dict[str, list[tuple[Any, ...]]]:
+    """The same end when everything up to the event `last` was saved in version 1: no result says where CI ran, and no
+    step was asked about a transition that came later. Whatever is saved after that is as in a new database."""
+
+    def before(table: str, column: str, value: Callable[[Any], Any]) -> list[tuple[Any, ...]]:
+        with store.transaction() as con:
+            place = [row["name"] for row in con.execute(f"PRAGMA table_info({table})")].index(column)
+        return [
+            (*row[:place], value(row[place]), *row[place + 1 :]) if row[0] <= last else row  # the id comes first
+            for row in end[table]
+        ]
+
+    def known(asked: str) -> str:
+        answers = json.loads(asked)
+        assert not any(answers[name]["applies"] for name in SINCE_2 & answers.keys())
+        return json.dumps({name: answer for name, answer in answers.items() if name not in SINCE_2})
+
+    return end | {"result": before("result", "tested", lambda _: None), "step": before("step", "asked", known)}
+
+
 @pytest.fixture(scope="module")
 def expected_end(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[tuple[Any, ...]]]:
     """Of the same epic, played from its beginning on a new database."""
@@ -91,9 +119,16 @@ def test_the_epic_goes_on_after_the_migration(
     chain = CHAINS[name]
     if chain is EXAMPLE and CHAIN.last() > 1:
         pytest.skip("today's code may need columns that our own versions have by now, and the example doesn't")
-    with open_core(migrated(moment, chain, tmp_path / "swarm.db"), RECORDED, chain=chain) as core:
+    path = migrated(moment, chain, tmp_path / "swarm.db")
+    with closing(sqlite3.connect(path)) as con:
+        [last] = con.execute("SELECT max(id) FROM event").fetchone()
+    with open_core(path, RECORDED, chain=chain) as core:
         there = saved(run(core, RECORDED).store)
-        assert (without_new_columns(core._store, there) if chain is EXAMPLE else there) == expected_end
+        if chain is EXAMPLE:
+            there = without_new_columns(core._store, there)
+        elif moment.startswith("0001/"):
+            expected_end = begun_in_version_1(core._store, expected_end, last)
+        assert there == expected_end
 
 
 @pytest.fixture(params=CHAINS)

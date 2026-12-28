@@ -6,8 +6,9 @@ from dataclasses import dataclass
 
 from swarm_cafe.chat import reading, search, settling, waking
 from swarm_cafe.chat.reading import Place
-from swarm_cafe.chat.team import GENERAL, HUMAN, INSTRUCTIONS, Team
+from swarm_cafe.chat.team import GENERAL, HUMAN, INSTRUCTIONS, Team, without_tags
 from swarm_cafe.chat.text import tags as tags_in
+from swarm_cafe.core import handin
 from swarm_cafe.core.inputs import NotAllowed, need
 from swarm_cafe.core.steps import insert
 from swarm_cafe.core.waiting import UsedAs
@@ -22,6 +23,7 @@ class Post:
     text: str
     replaces: int | None = None  # the message it corrects
     run: int | None = None  # the one that writes it
+    answers: int | None = None  # this message and no other one, as far as somebody outside of the swarm has asked it
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,8 @@ def save(
                 run=given.run,
             )
             waking.wake(con, team, event, called, [name for name, wakes in called.items() if wakes])
+            if given.run is not None:
+                _answer_there(con, event, team, given, given.run)
         case React():
             con.execute(
                 "INSERT INTO chat_reaction VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
@@ -87,15 +91,28 @@ def add(
     used_as: UsedAs | None = None,
     replaces: int | None = None,
     run: int | None = None,
+    news: int | None = None,
 ) -> None:
-    """The message alone, whatever it leads to. `tags`: whom, and whether that wakes them up. `told`: its key."""
+    """The message alone, whatever it leads to. `tags`: whom, and whether that wakes them up. `told`: its key.
+    `news`: its number, when it comes from a merge request."""
     thread = event if place.channel is not None and place.thread is None else place.thread
     where = {"channel": place.channel, "thread": thread, "ticket": place.ticket}
     what = {"author": author, "text": text, "replaces": replaces, "run": run, "used_as": used_as, "told": told}
+    what["news"] = news
     insert(con, "chat_message", id=event, **where, **what)
     for name, wakes in tags.items():
         insert(con, "chat_tag", message=event, employee=name, wakes=int(wakes))
     search.index_message(con, event, text)
+
+
+def _answer_there(con: sqlite3.Connection, event: int, team: Team, given: Post, run: int) -> None:
+    """What a session writes on an epic also answers what it was asked there from outside, each question once."""
+    for asked in waking.unanswered(con, run):
+        if asked.news is None or asked.place != given.place or given.answers not in (None, asked.id):
+            continue
+        assert given.place.ticket is not None
+        text = without_tags(given.text, team)
+        handin.reply(con, event, waking.answer_id(asked.news), given.place.ticket, asked.news, text)
 
 
 def _seen(con: sqlite3.Connection, given: Seen) -> None:

@@ -43,12 +43,34 @@ until the swarm stops.
 - A run that gives no output for too long is stopped. How long is set for each gate.
 - A full pass is saved for the content it ran on, and the gate isn't run again for the same content, whichever commit
   has it. When files changed while the gate ran, a pass isn't saved, since nobody knows what it passed on.
-- A check that no agent runs, for a merge or after `main` was brought into an epic, takes an idle coder's container, or
-  starts one more. It never waits for a coder, so merges and coders can't block each other.
+- A check that no agent runs, for a merge, after `main` was brought into an epic, or before the whole suite in CI, takes
+  an idle coder's container, or starts one more. It never waits for a coder, so merges and coders can't block each other.
 - An agent starts a gate through the swarm's command-line tool, and then waits for its result. That's the only way to
   run one.
 - Tests an agent runs one by one while it's coding need no slot.
 - Gates that run in the project's own CI need no slot on the machine.
+
+**The project's own CI.** Only a project on GitHub waits for it.
+
+- Check and the whole suite pass on the machine first, and then the epic is pushed. With `where: project` for `verify`,
+  only check runs on the machine. That setting is refused for a project in a folder, and where `main` requires no checks,
+  since then nothing would guarantee that the suite ran at all.
+- Waiting holds no slot and no worktree, so the tasks of other epics go through CI meanwhile. The epic keeps its turn.
+- When `main` requires checks, only those count, and a missing one keeps the epic waiting. Otherwise all count, once
+  there is one, none is open, no run of GitHub's own CI goes on, and none was new or changed for a minute.
+- What `main` requires can change during the wait, and the latest counts. When it requires nothing any more and the suite
+  hasn't passed on the machine, the suite runs there.
+- When no check has started within 10 minutes and none is required, the pass on the machine is enough, and the epic says
+  so. How long nothing has happened only counts up to when GitHub was last heard.
+- After 30 minutes you're told once on the ticket, and the swarm goes on waiting.
+- When `main` moves meanwhile, the epic is tested again with that.
+- When something fails there, a CI agent gets the ends of the failed jobs' logs. It fixes what is small, or has the
+  failed jobs run again. GitHub only allows that once the other jobs of the same run have ended, so plain code does it
+  then, and the agent doesn't wait. After three tries it can only hand in what is left as problems.
+- A task that requires CI runs on the machine. With `where: project`, it's a draft on a branch of its own instead,
+  together with the latest `main`. When it has a conflict with `main` or no check starts within 10 minutes, the suite
+  runs on the machine after all, and the task says so. The draft is closed and its branch deleted as soon as it isn't
+  needed any more, also when the task was cancelled or the swarm was killed.
 
 ## 4. What goes first
 
@@ -103,6 +125,9 @@ all coders are busy, with no other limit on their number. The next epic is the f
 | a sign-in that is refused | all work for that provider waits until the next start | no |
 | the swarm was stopped or killed | it goes on at the next start | no |
 | the ticket moved on while an agent worked on it | the agent is stopped | no |
+| GitHub can't be reached, or refuses the sign-in | what needs it waits, and is tried again with longer and longer pauses | no |
+| the project's CI fails for an epic | a CI agent looks at it | no |
+| what GitHub has merged can't be fetched | it's tried again, and `serve` says why once | no |
 
 Work for other providers goes on.
 

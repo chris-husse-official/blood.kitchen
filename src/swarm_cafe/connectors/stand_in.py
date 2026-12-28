@@ -9,9 +9,21 @@ import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
-from swarm_cafe.connectors.merge_requests import Approvals, Blocked, Comment, Merged, MergedAs, News
+from swarm_cafe.connectors.merge_requests import (
+    Approvals,
+    Blocked,
+    Checks,
+    Comment,
+    Merged,
+    MergedAs,
+    Needs,
+    News,
+    Refused,
+)
 
 _TABLES = """
 CREATE TABLE IF NOT EXISTS request (
@@ -40,6 +52,16 @@ CREATE TABLE IF NOT EXISTS merge (
   epic INTEGER NOT NULL REFERENCES request (epic),
   "commit" TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS closed (
+  epic INTEGER PRIMARY KEY REFERENCES request (epic)
+) STRICT;
+CREATE TABLE IF NOT EXISTS draft (
+  number INTEGER PRIMARY KEY,
+  task INTEGER NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  "commit" TEXT NOT NULL,
+  closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1))
+) STRICT;
 """
 _KINDS = {"comment": Comment, "approvals": Approvals, "merged": Merged}
 
@@ -53,6 +75,7 @@ class Request:
     commit: str
     base: str
     merged: str | None
+    closed: bool  # without a merge
 
 
 class StandIn:
@@ -67,18 +90,22 @@ class StandIn:
         self._con.execute("PRAGMA foreign_keys = ON")
         self._con.executescript(_TABLES)
 
-    def close(self) -> None:
+    def stop(self) -> None:
         self._con.close()
 
     # ---- as every service -------------------------------------------------------------------------------------------
 
-    def open(self, id: str, epic: int, title: str, text: str, commit: str, base: str) -> str:
-        """The epic says already which request it is, so the ID isn't needed here."""
+    def open(
+        self, id: str, epic: int, title: str, text: str, commit: str, base: str, *, waits_for_approval: bool = False
+    ) -> str:
+        """The epic says already which request it is, so the ID isn't needed here. And the settings let no epic wait for
+        an approval where nobody can give one."""
         with self._transaction() as con:
             query = """INSERT INTO request (epic, title, text, "commit", base) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (epic) DO UPDATE SET title = excluded.title, text = excluded.text,
                   "commit" = excluded."commit", base = excluded.base RETURNING number"""
             ((number,),) = con.execute(query, (epic, title, text, commit, base)).fetchall()
+            con.execute("DELETE FROM closed WHERE epic = ?", (epic,))
         return str(number)
 
     def listen(self, after: int) -> list[News]:
@@ -112,6 +139,60 @@ class StandIn:
             con.execute("UPDATE request SET merged = ? WHERE epic = ?", (commit, epic))
             self._add_news(con, epic, "merged", commit=commit)
 
+    def landed(self, epic: int) -> MergedAs | None:
+        with self._transaction() as con:
+            found = con.execute("SELECT merged FROM request WHERE epic = ?", (epic,)).fetchone()
+        return MergedAs(found[0]) if found and found[0] else None
+
+    def close(self, epic: int) -> None:
+        with self._transaction() as con:
+            query = (
+                "INSERT INTO closed SELECT epic FROM request WHERE epic = ? AND merged IS NULL ON CONFLICT DO NOTHING"
+            )
+            con.execute(query, (epic,))
+
+    def renew_approvals(self, epic: int, why: str) -> None:
+        """There is nobody who could have approved."""
+
+    def checks(self, commit: str) -> Checks:
+        """There is no CI, and there never was."""
+        return Checks(commit, "none", (), datetime.min.replace(tzinfo=UTC))
+
+    def log(self, commit: str) -> str:
+        return ""
+
+    def run_again(self, commit: str) -> None:
+        raise Refused("there is no CI that could run anything again")
+
+    def draft(self, id: str, task: int, title: str, commit: str) -> str:
+        with self._transaction() as con:
+            query = """INSERT INTO draft (task, title, "commit") VALUES (?, ?, ?) ON CONFLICT (task) DO UPDATE
+                SET title = excluded.title, "commit" = excluded."commit", closed = 0 RETURNING number"""
+            ((number,),) = con.execute(query, (task, title, commit)).fetchall()
+        return f"draft-{number}"
+
+    def end_draft(self, task: int) -> None:
+        with self._transaction() as con:
+            con.execute("UPDATE draft SET closed = 1 WHERE task = ?", (task,))
+
+    def drafts(self) -> list[int]:
+        with self._transaction() as con:
+            return [task for (task,) in con.execute("SELECT task FROM draft WHERE NOT closed ORDER BY task")]
+
+    def pushed(self, ticket: int) -> str | None:
+        """Nobody else can change a branch here, so nobody asks."""
+        return None
+
+    def accept(self, ticket: int, theirs: str) -> None:
+        pass
+
+    def put_back(self, ticket: int, theirs: str, ours: str | None) -> bool:
+        return True
+
+    def needs(self) -> Needs:
+        methods = frozenset[Literal["merge", "rebase", "squash"]]({"merge", "rebase", "squash"})
+        return Needs(approvals=0, checks=(), up_to_date=False, stale_dismissed=False, methods=methods, known=True)
+
     # ---- for tests only ---------------------------------------------------------------------------------------------
 
     def comment(self, epic: int, author: str, text: str) -> None:
@@ -120,13 +201,14 @@ class StandIn:
 
     def approve(self, epic: int, commit: str) -> None:
         with self._transaction() as con:
-            self._add_news(con, epic, "approvals", commit=commit, ok=True)
+            self._add_news(con, epic, "approvals", commit=commit, ok=True, needed=False)
 
     def opened(self) -> list[Request]:
-        """All of them, also what is merged."""
+        """All of them, also what is merged or closed."""
+        query = """SELECT number, epic, title, text, "commit", base, merged, epic IN (SELECT epic FROM closed)
+            FROM request ORDER BY number"""
         with self._transaction() as con:
-            columns = 'number, epic, title, text, "commit", base, merged'
-            return [Request(*row) for row in con.execute(f"SELECT {columns} FROM request ORDER BY number")]
+            return [Request(*row[:-1], closed=bool(row[-1])) for row in con.execute(query)]
 
     # ---- its file ---------------------------------------------------------------------------------------------------
 

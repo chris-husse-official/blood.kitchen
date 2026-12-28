@@ -10,7 +10,7 @@ from swarm_cafe.chat.reading import Place
 from swarm_cafe.chat.search import Found as FoundInChat
 from swarm_cafe.chat.search import FoundTicket
 from swarm_cafe.chat.team import HUMAN, INSTRUCTIONS, Team
-from swarm_cafe.core.shown import Conflict, Found, Reviewed, Shown
+from swarm_cafe.core.shown import PROJECT_CI, Conflict, Found, Reviewed, Shown
 from swarm_cafe.repo.epics import Misfits
 from swarm_cafe.runner.commands import NAMES, called, listed, named
 from swarm_cafe.settings import Employee
@@ -128,14 +128,27 @@ def conflict(employee: Employee, epic: Shown, there: Conflict) -> str:
     return _asked(employee, what, epic)
 
 
-def fix(employee: Employee, epic: Shown, commit: str, base: str, output: str) -> str:
-    """`output`: what the whole suite said when it failed."""
+def fix(employee: Employee, epic: Shown, commit: str, base: str, failed: str, output: str, *, here: bool) -> str:
+    """`failed`: the gate that did, and `output` what it said. `here`: the whole suite runs on the machine."""
+    called = {"check": "check", PROJECT_CI: "the project's own CI"}.get(failed, "the whole suite")
     what = (
-        f"Test epic {epic.id}: the whole suite failed on it, at commit {commit}. Find out why. Put right what is "
+        f"Test epic {epic.id}: {called} failed on it, at commit {commit}. Find out why. Put right what is "
         f"small, and use `swarm hand-in`. Hand in everything else with `swarm problems`. `git diff {base} {commit}` "
         "shows all that the epic changes."
     )
-    more = [f"## What the suite said\n\n{_block(output)}"] if output else []
+    if failed == PROJECT_CI and here:
+        what += " The whole suite has passed on the machine, so look for what is different there."
+    if failed == PROJECT_CI:
+        what += (
+            " When it wasn't the epic's fault, for example because the network failed there, use `swarm again`: that "
+            "runs the failed jobs once more."
+        )
+    if not here:
+        what += (
+            " In this project the whole suite only runs in its own CI, after you have handed in. So before that, run "
+            "the tests that failed with `swarm run`."
+        )
+    more = [f"## What {called} said\n\n{_block(output)}"] if output else []
     return _asked(employee, what, epic, *more)
 
 

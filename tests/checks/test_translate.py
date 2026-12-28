@@ -18,7 +18,8 @@ from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.types import PRODUCT_MANAGER
 
 LABEL = (
-    r"/\\ approved = FALSE\n/\\ deps = {<<2, 1>>}\n/\\ manual = TRUE\n/\\ e = \"in_progress\"\n/\\ s = <<\"blocked\">>"
+    r"/\\ approved = FALSE\n/\\ byHand = FALSE\n/\\ deps = {<<2, 1>>}\n/\\ manual = \"owner\"\n/\\ e = \"in_progress\""
+    r"\n/\\ s = <<\"blocked\">>"
     r"\n/\\ t = <<\"done\", \"ready\", \"none\">>\n/\\ findings = {0}\n/\\ found = 1"
     r"\n/\\ tPassed = <<{\"dev\", \"qa\"}, {}, {}>>"
     r"\n/\\ passed = {}\n/\\ sFrom = <<\"in_progress\">>\n/\\ sVerdict = <<\"\">>\n/\\ eFrom = \"\"\n/\\ setbacks = 0"
@@ -29,7 +30,8 @@ BUILDING = ModelState(
     eFrom="",
     verdict="",
     passed=frozenset(),
-    manual=True,
+    manual="owner",
+    byHand=False,
     approved=False,
     s=("blocked",),
     sFrom=("in_progress",),
@@ -78,7 +80,8 @@ def test_there_and_back(small: Graph, store: Store, every: int):
 
 def test_a_state_that_differs_in_anything_is_another_one(store: Store):
     others = (
-        replace(BUILDING, manual=False),
+        replace(BUILDING, manual="none"),
+        replace(BUILDING, manual="merge_request"),
         replace(BUILDING, findings=frozenset()),
         replace(BUILDING, s=("in_progress",), sFrom=("",)),
         replace(BUILDING, t=("done", "in_progress", "none")),
@@ -98,7 +101,7 @@ def test_every_action_has_a_cause(store: Store):
             for action in sorted(actions):
                 arguments = {"TaskCancel": (2, 0), "WorkProductFinds": (frozenset({0}),)}.get(action)
                 if arguments is None:
-                    alone = ("WorkMainConflict", "WorkConflictSolved", "WorkProductOk")
+                    alone = ("WorkMainConflict", "WorkConflictSolved", "WorkProductOk", "WorkApprovalsNeeded")
                     arguments = () if action.startswith("Epic") or action in alone else (1,)
                 if action in clashes:
                     with pytest.raises(LookupError, match=action):
@@ -111,9 +114,12 @@ def test_what_the_model_does_not_tell_apart_is_a_database_each():
     first = replace(BUILDING, e="backlog", s=("backlog",), sFrom=("",), t=("none",) * 3, findings=frozenset(), found=0)
     assert [case.from_improvement for case in translate.cases(first, SMALL)] == [False, True]
     waiting = replace(BUILDING, e="blocked", eFrom="release", s=("done",), sFrom=("",), t=("done", "done", "none"))
-    assert [case.approval for case in translate.cases(waiting, SMALL)] == ["owner", "merge_request"]
+    assert [case.blocked[1] for case in translate.cases(waiting, SMALL)] == ["needs-approval"]
     starting = replace(first, e="blocked", eFrom="ready", s=("ready",))
     assert [case.blocked[1] for case in translate.cases(starting, SMALL)] == ["ask", "clash", "stuck"]
+    in_ci = replace(waiting, eFrom="ci")
+    blocked_by = [case.blocked[1] for case in translate.cases(in_ci, SMALL)]
+    assert blocked_by == ["ask", "clash", "needs-explanation", "interfered", "closed"]
     asked = replace(BUILDING, t=("done", "blocked", "none"), tFrom=("", "in_progress", ""))
     assert [case.blocked[4] for case in translate.cases(asked, SMALL)] == ["ask", "clash", "qa-findings-to-lead"]
 

@@ -63,6 +63,17 @@ def test_package_folders_are_at_the_same_path(tmp_path: Path):
     assert mounts == (Mount(cargo, writable=True),)
 
 
+def test_a_package_folder_can_be_at_a_fixed_path(tmp_path: Path):
+    """For a tool that only works there, which needs no variable for it."""
+    tools = Tools("debian", (), {"CARGO_HOME": "cargo", "/nix": "nix"})
+    mounts, variables = package_folders(tmp_path, tools)
+    assert (tmp_path / "nix").is_dir() and variables == {"CARGO_HOME": str(tmp_path / "cargo")}
+    assert mounts == (
+        Mount(tmp_path / "cargo", writable=True),
+        Mount(tmp_path / "nix", writable=True, target=Path("/nix")),
+    )
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_a_job_ends_when_nobody_can_take_its_output(tmp_path: Path):
     """Such as when the disk is full. It would wait for a reader forever."""

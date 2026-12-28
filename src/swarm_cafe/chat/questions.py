@@ -15,7 +15,7 @@ from swarm_cafe.core import handin
 from swarm_cafe.core.inputs import Ask, Input, LlmAnswer, PassOn, Reply
 from swarm_cafe.core.steps import insert
 from swarm_cafe.store import facts as stored
-from swarm_cafe.workflow.types import OWNER, State
+from swarm_cafe.workflow.types import DEV_LEAD, OWNER, State
 
 
 def write(con: sqlite3.Connection, event: int, team: Team, given: Input) -> None:
@@ -31,6 +31,8 @@ def write(con: sqlite3.Connection, event: int, team: Team, given: Input) -> None
             _write(con, event, team, given, None)
         case LlmAnswer():
             _pass_on_by_tag(con, event, team, given)
+            if given.asks:
+                _asked_there(con, event, team, given)
         case _:
             pass
 
@@ -48,6 +50,16 @@ def _write(con: sqlite3.Connection, event: int, team: Team, given: Ask | PassOn 
     where, called = Place(ticket=given.ticket), {} if name is None else {name: False}
     saving.add(con, event, author, where, text, tags=called, run=None if run is None else run[0])
     insert(con, "chat_called", message=event)
+
+
+def _asked_there(con: sqlite3.Connection, event: int, team: Team, given: LlmAnswer) -> None:
+    """A comment on the merge request asks something. It becomes one on the epic, which the dev lead always answers."""
+    query = "SELECT r.* FROM change_request r JOIN llm_question q ON q.comment = r.id WHERE q.id = ?"
+    said = con.execute(query, (given.question,)).fetchone()
+    saving.add(con, event, f"{said['author']} on GitHub", Place(ticket=given.ticket), said["text"], news=said["news"])
+    member = with_fewest_runs(con, team, DEV_LEAD)
+    if member is not None:
+        insert(con, "chat_wake", message=event, employee=member.name, why="always")
 
 
 def asked(con: sqlite3.Connection, team: Team, ticket: int) -> str | None:

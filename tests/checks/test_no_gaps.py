@@ -31,7 +31,7 @@ S = State
 OPEN = [(level, state) for level, machine in MACHINES.items() for state in machine.states if state not in FINAL]
 WORKING = [place for place in OPEN if place[1] not in (S.BLOCKED, S.RELEASE)]
 # where each ticket can be blocked
-BLOCKED_IN = sorted((Level(level), State(at)) for level, at, _, to in defined_moves() if to == "blocked")
+BLOCKED_IN = sorted((Level(level), State(at)) for level, at, _, to in defined_moves() if to == "blocked" and at != to)
 
 
 def named(place: object) -> str | None:
@@ -357,8 +357,8 @@ def repeated(folder: Path, script: Script, core: type[Repeating] = Repeating) ->
 def runs(running: Running) -> None:
     """What only comes in when real agents and gates run: one that is stopped by a limit, and one that checks.
 
-    And what moves nothing: a note, what was seen in the project's folder, and a change of
-    protected files.
+    And what moves nothing: a note, what was seen in the project's folder, a change of
+    protected files, and what doesn't fit of what somebody pushed.
     """
     world, task = a_ticket(T, S.IN_PROGRESS)
     epic = world.epic("ready")
@@ -381,6 +381,8 @@ def runs(running: Running) -> None:
     running.hand(i.FolderSeen, files=("notes.txt",))
     work = running.hand(i.TakeWork, epic, role=PRODUCT_MANAGER, employee="Pia")
     running.hand(i.ProtectedChanged, epic, work=work, sha="e1", files=("docs/design/cart.md",))
+    problem = i.Problem("Ben's change to cart.py doesn't fit", "cart.py", "Build it in")
+    running.hand(i.DoesNotFit, running.facts(task).epic.id, problem=problem)
 
 
 def repeated_runs(folder: Path) -> set[type]:
@@ -409,6 +411,10 @@ def test_every_kind_of_work_is_interrupted_and_repeated(in_memory: Path):
         "changes wanted on the merge request",
         "a question is passed on",
         "a conflict in protected files only",
+        "a review requests changes in CI",
+        "a review that doesn't say what should change is withdrawn",
+        "commits of somebody else become part of the epic",
+        "somebody else merges the epic",
     ]
     scripts = [
         MAIN,

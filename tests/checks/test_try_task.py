@@ -17,7 +17,7 @@ from swarm_cafe.settings import read
 from swarm_cafe.store.db import Store
 from swarm_cafe.store.versions import CHAIN, Chain
 from tests.repo.conftest import Project
-from tests.support.chains import after_ours
+from tests.support.chains import after_ours, ours
 from tests.support.commands import Ended, ctrl_c
 from tests.support.containers import Local
 from tests.support.gates import Clock, until
@@ -102,7 +102,7 @@ def test_a_task_is_built_and_the_repository_stays_as_it_was(trying: Trying, proj
 
 def test_an_older_database_is_migrated_first(trying: Trying, project: Project, tmp_path: Path):
     home = trying.configure(project)
-    Store.open(home.database).close()
+    Store.open(home.database, chain=ours(tmp_path / "ours")).close()
     trying.chain = after_ours(tmp_path / "chain")
     trying.containers.problems = lambda: ["Docker: it isn't running. Start Docker"]
     assert trying(project.path, "A title").code == 1 and not home.copies.exists()  # its own checks come first

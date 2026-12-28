@@ -22,9 +22,14 @@ def chain_of(folder: Path, first: str, *later: tuple[str, str]) -> Chain:
     return Chain(folder, folder / "schema.sql")
 
 
+def ours(folder: Path) -> Chain:
+    """Our last version as version 1, which today's code works with."""
+    return chain_of(folder, CHAIN.snapshot(CHAIN.last()))
+
+
 def after_ours(folder: Path) -> Chain:
-    """Version 1 is the real one. The second has one more table, and the third another search index."""
-    first = CHAIN.snapshot(1)
+    """Version 1 is that of `ours`. The second has one more table, and the third another search index."""
+    first = CHAIN.snapshot(CHAIN.last())
     second = f"{first}\nCREATE TABLE shelf (id INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;\n"
     third = second.replace("tokenize = 'unicode61", "tokenize = 'porter unicode61")
     assert third != second

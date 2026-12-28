@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from swarm_cafe.workflow.types import SHARED, Answer, Facts, Machine, Transition
+from swarm_cafe.workflow.types import FROM_OUTSIDE, SHARED, Answer, Facts, Machine, Transition
 
 
 @dataclass(frozen=True)
@@ -37,5 +37,5 @@ def choose(machine: Machine, facts: Facts) -> Choice:
     if first:
         waiting = [name for name in possible if asked[name].applies is None]
         return Choice(None, asked, (), f"a model to decide {' and '.join(waiting)}")
-    own = [answer.reason for name, answer in asked.items() if name not in SHARED]
+    own = [answer.reason for name, answer in asked.items() if name not in (*SHARED, *FROM_OUTSIDE)]
     return Choice(None, asked, (), "; ".join(dict.fromkeys(own)) or "nothing")

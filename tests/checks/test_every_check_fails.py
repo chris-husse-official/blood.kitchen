@@ -25,7 +25,7 @@ FAILS = {
         test_document.test_a_transition_without_a_definition_fails,
         test_document.test_an_llm_transition_needs_when_when_not_and_an_example_of_each,
     ],
-    "A fixed transition is the only way out of its state, apart from the shared ones.": [
+    "A fixed transition is the only way out of its state, apart from the shared ones and what somebody else did.": [
         test_choose.test_a_second_way_out_beside_a_fixed_one_is_refused
     ],
     "An LLM transition has a priority against every transition that can apply at the same time.": [

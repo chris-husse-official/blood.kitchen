@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Self
 
-from swarm_cafe.chat.text import folded, tags
+from swarm_cafe.chat.text import folded, tags, with_names
 
 HUMAN = "human"  # your tag, and your name as an author
 MANAGER = "engineering manager"  # who tells you about the swarm itself. Only one with that role can have this name
@@ -52,6 +52,16 @@ def tag_of(name: str) -> str:
 def can_be_tagged(name: str) -> bool:
     """Whether the tag is found in a text as a whole."""
     return tags(f"@{tag_of(name)}") == [tag_of(name)]
+
+
+def without_tags(text: str, team: Team) -> str:
+    """For people outside of the swarm, where somebody else can have a name like a tag here."""
+
+    def name(tag: str) -> str:
+        member = team.tagged(tag)
+        return "the owner" if tag == HUMAN else tag if member is None else member.name
+
+    return with_names(text, name)
 
 
 def for_wishes(team: Team | None) -> str:

@@ -81,20 +81,93 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
 | An MR connector has to | |
 |---|---|
 | `open` | open the epic's merge request, or update it |
-| `listen` | report approvals, comments, requested changes, the results of the project's CI, and whether it can be merged |
+| `listen` | report approvals, comments, requested changes, and what somebody else did to the branch or the merge request |
 | `reply` | answer a comment |
 | `merge` | merge it |
 | `merged` | take note that `main` has the epic already, when the swarm was killed during `merge` |
+| `landed` | say whether the service has merged it, and what `main` became |
+| `close` | close it without a merge |
+| `renew_approvals` | withdraw the approvals and ask the same people again |
+| `checks` | say what the project's CI has found on a commit, as heard last |
+| `log`, `run_again` | give the ends of the failed jobs' logs, and run only those again |
+| `pushed`, `accept`, `put_back` | say what the swarm pushed last, take somebody else's commits as known, and put the swarm's own commit back in their place |
+| `draft`, `end_draft`, `drafts` | open and close a merge request that is only for the project's CI, on a branch of its own, and say which are left |
+| `needs` | say what `main` requires: approvals, checks, branches that are up to date, and how something may be merged |
 
-- Plain code opens the merge request when the epic's turn in CI comes, before the suite runs, and updates it after each
-  fix. Before that, nobody outside the swarm sees the code.
+- Plain code opens the merge request once check and the whole suite have passed on your machine, and updates it when they
+  have passed again after a fix. Before that, nobody outside the swarm sees the code.
+- With `where: project` for `verify`, the whole suite runs in the project's CI instead. So the merge request is opened and
+  updated once check has passed, and the code of a task that requires CI is seen earlier, in its draft
+  ([scheduling](scheduling.md), section 3).
 - Plain code merges it too. It names the commit that passed and the `main` it was tested with. If `main` is another one by
   then, nothing is merged.
 - A project that is a folder on your machine has no such service. A stand-in takes its place: it keeps the merge requests
   in a small file of the namespace, and merging moves `main` in the project's folder. Nobody comments or approves there.
 - When somebody asks for changes, the epic goes back to In Progress, and their comments become findings.
-- A comment that only asks something is answered on the merge request.
+- When a review asks for changes and doesn't say which, the swarm asks under it once. The epic waits until there is an
+  answer, or until the review is withdrawn.
+- A model is asked once about each comment whether it asks something, in whatever state the epic is. A question is saved
+  as a comment on the epic and wakes the dev lead. What the dev lead answers there also goes under the question on the
+  merge request. No question holds up the merge.
 - Who has to approve is up to the product and its settings. The connector only reports whether the approvals are there.
+  When the service requires none, it reports that too for an epic that waits for one, so the epic goes on.
+- When somebody has changed the epic since it was pushed last, its approvals are withdrawn before the push, and the same
+  people are asked again. A new version of `main` alone changes nothing about them.
+- **Somebody else's commits** block the epic, and you say what becomes of them. Until that is done, nothing is pushed or
+  merged for it, and the next epic gets its turn.
+  - When you want them, what they change comes on top of the epic as one commit. Then come all reviews and CI again.
+    Changes to protected files are left out: the product manager gets them in its review, and you're told the files.
+    Where a file has changed here too, it stays as it is, and what was meant is planned like any other finding.
+  - When you don't, the swarm's own commit is put back. The connector only does that while the branch is at the commit you
+    were told about. When there are newer ones, you're asked again.
+- When somebody closes the merge request or deletes its branch, you choose between opening the same one again and
+  cancelling the epic. When somebody merges it, the epic is done. A task's merge that is running is finished first.
+- The same goes for the draft of a task, while the task is in CI. Commits that you want become part of the task, which goes
+  back to a coder and is reviewed again. When they come once the task doesn't need the draft any more, you're told, and
+  they stay on its branch.
+- A service can refuse a merge although all that is known is right, such as when a conversation is still open there or the
+  way to merge isn't allowed any more. The epic then goes back to CI. As long as the reason stays the same, the pauses
+  before the next try grow to 5 minutes, and from the second time on you're told once, with the service's reason.
+- When the service can't be reached, that is an answer of its own, and says nothing about the epic. No connection, an
+  error of the service itself and a reached limit all count as that. A refusal is an answer about the epic, and a sign-in
+  that no longer works is neither.
+
+**GitHub**
+
+- A thread of its own asks what is new, about every 30 seconds and only while a pull request is open. It asks with the
+  tag of the last answer, so when nothing is new, it costs nothing of GitHub's limit. While GitHub is away, the pauses
+  grow to 5 minutes. Opening or updating a pull request wakes the thread.
+- What it hears goes into `github.db`, a small file of the namespace. `listen` and `checks` only read there, so the
+  swarm's loop never waits for the network.
+- For each author of something new, it asks GitHub whether they may write to the repository. Of all others, and of bots,
+  it only saves the ID, never a word.
+- A comment counts as it was when it was read first, whatever happens to it later.
+- A review that requests changes is one piece of news, together with what it says about single lines. It's withdrawn when
+  somebody dismisses it, or when its author approves.
+- What the swarm writes there ends with its ID in a comment that GitHub doesn't show. By that ID it's found again after a
+  crash, and by the ID that GitHub gave it, it isn't taken for somebody else's.
+- What will be pushed is saved before the push. Until the push is done, both the old and the new commit count as the
+  swarm's. Any other commit on the branch is somebody else's. That is told even when the pull request is closed too, or
+  when there is none yet because opening it failed.
+- The branch of a draft is only deleted while it's at a commit of the swarm. GitHub checks that itself in the moment of the
+  deletion. With somebody else's commits on it, the branch stays, and they are told.
+- A merge counts as the swarm's when it had begun to merge exactly that commit, and the account that pushed the commit has
+  merged it. Any other one was done by hand, also when an attempt of the swarm failed before.
+- When `main` requires checks, only those count. Otherwise, all that appear do. A skipped or neutral check has passed.
+  What `main` requires is read before every look at the checks, and saved together with them.
+- A run of GitHub's own CI that begins again shows none of its jobs for a moment, not even those that had passed. So as
+  long as such a run goes on, what is missing isn't taken for passed.
+- GitHub gives no reason when it refuses to delete a branch at a commit where it isn't any more. It says that something
+  went wrong. So the connector looks where the branch is then.
+- GitHub doesn't always find a pull request that was opened just before. So for the first 10 seconds in which the connector
+  asks about one, it asks again when it isn't found. After that, a missing one is an answer.
+- Who pushed, closed or deleted is what GitHub says. It knows a push a second or two after the commit is there. Until
+  then, the name in the commit is told.
+- A pull request that was closed before GitHub noticed the last push to its branch can't be opened again. Then the epic
+  gets a new one.
+- With your own account, everything works the same, only that GitHub lets nobody approve their own pull request.
+- If GitHub doesn't let the swarm withdraw approvals, it says so on the pull request and only counts later ones.
+- An epic is merged by a rebase, or by squashing where a repository allows no rebase. Both give one commit.
 
 ## 6. Source
 
@@ -141,10 +214,14 @@ The source sees stages, not the states of the workflow. The settings map each st
 - **Nothing twice.** Every write carries an ID of ours, so repeating it after a crash changes nothing. For a merge
   request, it's made of the epic, its visit and what is done, such as `epic-7-visit-3-merge`. What is about to be written
   is saved before, and that it's done afterwards. So the next start knows what to repeat. Only `open` can come again with
-  the same ID and something new, such as the commit after a fix in CI. The merge request is then updated to that.
+  the same ID and something new, such as the commit after a fix in CI. The merge request is then updated to that. Where
+  the service keeps no ID of ours, the connector looks at what is there before it writes: the pull request of the
+  branch, the ID in a comment, the merge.
 - **Nothing missed.** `listen` continues where it stopped, also after a restart or a crash. What was refused isn't handed in
   again.
 - **Checked at the start.** A connector says at once if it lacks access, or if a mapped status doesn't exist.
 - **One test suite per role.** Every connector of a role has to pass the same tests. swarm.cafe itself is tested with
   simple connectors, without any real service. The stand-in for merge requests passes these tests both in memory and with
-  its file.
+  its file, and the GitHub connector with a fake GitHub: a web server on the same machine, with a real repository behind
+  it. On demand, the GitHub connector passes them on the real GitHub too, once as an app and once with your own account
+  ([testing](testing.md#1-what-runs-where)).

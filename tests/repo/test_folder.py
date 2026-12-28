@@ -49,7 +49,7 @@ def merged(manager: Manager, project: Project) -> tuple[str, str]:
     write(path, {"a.txt": "one\n2\nthree\n", "new/b.txt": "b\n"})
     (path / "src/main.txt").unlink()
     manager.hand_in(3)
-    return manager.follow.merge_commit(EPIC, manager.finish(3), old, "An epic"), old
+    return manager.follow.to_land(EPIC, manager.finish(3), old, "An epic", "commit"), old
 
 
 # ---- looking --------------------------------------------------------------------------------------------------------
@@ -132,7 +132,7 @@ def test_an_ignored_file_that_would_be_overwritten_is_in_the_way(manager: Manage
     old = project.git("rev-parse", "main")
     write(manager.prepare(EPIC, 3).path, {".gitignore": "nothing\n", "target/x": "main's\n"})
     manager.hand_in(3)
-    new = manager.follow.merge_commit(EPIC, manager.finish(3), old, "An epic")
+    new = manager.follow.to_land(EPIC, manager.finish(3), old, "An epic", "commit")
     write(project.path, {"target/x": "mine\n", "target/y": "mine\n"})
     with pytest.raises(InTheWay) as refused:
         folder.take(new, old)

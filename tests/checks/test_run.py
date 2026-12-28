@@ -562,25 +562,25 @@ def with_tests(*gates: str) -> list[tuple[Part, list[str]]]:
     return [(part, command) for part, command in commands if isinstance(command, list) and "pytest" in command]
 
 
-def test_check_needs_no_docker_and_no_gate_asks_a_model():
+def test_check_needs_no_docker_and_no_gate_asks_a_model_or_the_real_github():
     parts = with_tests("check", "verify", "migrations")
-    docker, e2e, *each = collected(
-        *([*PYTEST, "-m", marker] for marker in ("docker", "e2e")), *(command for _, command in parts)
+    docker, e2e, github, *each = collected(
+        *([*PYTEST, "-m", marker] for marker in ("docker", "e2e", "github")), *(command for _, command in parts)
     )
-    assert docker and e2e and all(each)
-    gates: dict[str, set[str]] = {"docker": set(), "e2e": set()}
+    assert docker and e2e and github and all(each)
+    gates: dict[str, set[str]] = {"docker": set(), "e2e": set(), "github": set()}
     for (part, _), tests in zip(parts, each, strict=True):
-        for marker, marked in (("docker", docker), ("e2e", e2e)):
+        for marker, marked in (("docker", docker), ("e2e", e2e), ("github", github)):
             if set(marked) & set(tests):
                 gates[marker] |= part.gates
-    assert gates == {"docker": {"verify"}, "e2e": set()}
+    assert gates == {"docker": {"verify"}, "e2e": set(), "github": set()}
 
 
 @pytest.mark.parametrize(
     "gates, whole",
     [
-        (["check"], "not slow and not docker and not e2e"),
-        (["verify"], "not e2e and not migrations and not proofs"),
+        (["check"], "not slow and not docker and not e2e and not github"),
+        (["verify"], "not e2e and not github and not migrations and not proofs"),
         (["migrations"], "migrations or proofs"),  # these are the jobs of CI, and leave out none
     ],
 )

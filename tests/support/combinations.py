@@ -3,6 +3,7 @@
 import itertools
 from collections.abc import Iterator
 from dataclasses import replace
+from typing import Any
 
 from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.shared import REVIEWERS
@@ -12,9 +13,11 @@ from swarm_cafe.workflow.types import (
     DEV_LEAD,
     OWNER,
     SWARM,
+    ChangeReview,
     Counts,
     Facts,
     Finding,
+    Interference,
     Judgement,
     Level,
     Result,
@@ -115,20 +118,34 @@ def _common(ticket: Ticket) -> Iterator[Facts]:
         )
 
 
+def _by_somebody_else(state: State) -> list[dict[str, Any]]:
+    """What somebody can have done to an epic's merge request, each as facts."""
+    pushed, closed = Interference(50, "commits", "Ben", ("Fix",), False), Interference(51, "closed", "Ben", (), False)
+    asked = [(replace(pushed, asked=True),), (replace(closed, asked=True),)] if state == S.BLOCKED else []
+    return [
+        {},
+        {"reviews": (ChangeReview(41, "Eve", "please"),)},
+        {"reviews": (ChangeReview(41, "Eve", ""),)},
+        *({"interference": there} for there in ((pushed,), *asked)),
+        {"interference": (pushed,), "merged_by_hand": "Ben", "reviews": (ChangeReview(41, "Eve", "please"),)},
+    ]
+
+
 def _epics(state: State) -> Iterator[Facts]:
     task = replace(TICKET, id=TASK, level=Level.TASK, state=S.DONE)
+    own = [("needs-explanation", S.CI), ("interfered", S.CI)] if state == S.BLOCKED else []
     for (blocked_by, came_from), approval, improvement, turn, story in itertools.product(
-        _places(state),
+        [*_places(state), *own],
         ("none", "owner", "merge_request"),
-        (False, True),
-        (False, True),
-        (S.PRODUCT_REVIEW, S.DONE, S.CANCELLED),
+        (False, True) if state == S.BACKLOG else (False,),  # only there it matters where an epic comes from
+        (False, True) if state == S.CI else (True,),
+        (S.PRODUCT_REVIEW, S.DONE, S.CANCELLED) if state == S.PRODUCT_REVIEW else (S.DONE, S.CANCELLED),
     ):
         epic = replace(TICKET, state=state, blocked_by=blocked_by, came_from=came_from)
         epic = replace(epic, approval=approval, from_improvement=improvement, turn=turn)
         below = replace(TICKET, id=STORY, level=Level.STORY, parent=EPIC, state=story, rules=frozenset({1}))
-        for facts, found, asked_for, approved, main in itertools.product(
-            _common(epic), (False, True), (False, True), (False, True), (None, "m2")
+        for facts, found, asked_for, approved, main, others in itertools.product(
+            _common(epic), (False, True), (False, True), (False, True), (None, "m2"), _by_somebody_else(state)
         ):
             there = _made("approval")
             yield replace(
@@ -139,6 +156,7 @@ def _epics(state: State) -> Iterator[Facts]:
                 passed={"ci": _made("ci")} | ({"approval": there} if approved else {}),
                 on_merge_request=there if approved else None,
                 main=main,
+                **others,
             )
 
 
@@ -156,8 +174,11 @@ def _stories(state: State) -> Iterator[Facts]:
 
 
 def _tasks(state: State) -> Iterator[Facts]:
-    for (blocked_by, came_from), requires_ci, worker, earlier in itertools.product(
-        _places(state)[:2], (False, True), (None, CODER), (S.READY, S.DONE)
+    own = [("interfered", S.CI)] if state == S.BLOCKED else []
+    pushed, closed = Interference(50, "commits", "Ben", ("Fix",), False), Interference(51, "closed", "Ben", (), False)
+    asked = [(replace(pushed, asked=True),), (replace(closed, asked=True),)] if state == S.BLOCKED else []
+    for (blocked_by, came_from), requires_ci, worker, earlier, others in itertools.product(
+        [*_places(state)[:2], *own], (False, True), (None, CODER), (S.READY, S.DONE), [(), (pushed,), *asked]
     ):
         epic = replace(TICKET, state=S.IN_PROGRESS)
         story = replace(TICKET, id=STORY, level=Level.STORY, parent=EPIC, state=S.IN_PROGRESS)
@@ -167,7 +188,7 @@ def _tasks(state: State) -> Iterator[Facts]:
         for facts in _common(task):
             there = {EPIC: epic, STORY: story, TASK: task, EARLIER: before}
             question = facts.question and replace(facts.question, asked=DEV_LEAD)
-            yield replace(facts, tickets=there, worker=worker, question=question)
+            yield replace(facts, tickets=there, worker=worker, question=question, interference=others)
 
 
 def combinations(level: Level, state: State) -> Iterator[Facts]:

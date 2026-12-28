@@ -39,7 +39,8 @@ PYTEST = [sys.executable, "-m", "pytest", "-n", WORKERS, "--dist", "worksteal", 
 
 # the tests that have no part of their own. Those of the migrations are in migrations/prove_all.py
 ALWAYS = (
-    "not tlc and not crash and not detours and not gaps and not docker and not e2e and not migrations and not proofs"
+    "not tlc and not crash and not detours and not gaps and not docker and not e2e and not github and not migrations "
+    "and not proofs"
 )
 
 
@@ -107,8 +108,8 @@ REPLAY_READS = [*CODE, "checks/replay.py", "docs/implementation/epics.*", "tests
 REPLAYS = [sys.executable, "-m", "pytest", REPLAYED, "-m", "tlc"]
 # the histories themselves aren't committed, so this is all that they come from, and the models
 HISTORIES = [*REPLAY_READS, "tests/epics/*.py"]
-# the crashes play whole epics and a conversation, so they read the code and the scripted team. In one of them the whole
-# swarm runs, which also reads its texts
+# the crashes play whole epics and a conversation, so they read the code and the scripted team. In some of them the
+# whole swarm runs, which also reads its texts
 TEXTS = ["src/**/*.md", "src/**/*.toml"]  # what the swarm tells its agents
 CRASHED_TOO = ["tests/chat/test_crashes.py", "tests/runner/test_whole_epic.py"]
 CRASHED = [

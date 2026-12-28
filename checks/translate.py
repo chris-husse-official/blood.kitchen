@@ -26,7 +26,9 @@ FINAL = ("done", "cancelled")
 WHO = {PRODUCT_MANAGER: "pm", DEV_LEAD: "dev", QA_LEAD: "qa", "ci": "ci"}  # approvals, and their names in the model
 ROLES = {name: who for who, name in WHO.items()}
 SHA, MAIN, RULE = "c1", "m1", 1
+APPROVED = "c0"  # what was approved: a fix in CI after that makes it another commit
 PROTECTED = "docs/rules.md"
+REVIEWER = "Eve"  # of the merge request
 MISSING = 1_000_000  # the number of a ticket that isn't there
 # Who is asked to act on an epic or a task, and could have a question
 WORKER = {
@@ -50,8 +52,9 @@ class ModelState:
     eFrom: str
     verdict: str
     passed: frozenset[str]
-    manual: bool
+    manual: str
     approved: bool
+    byHand: bool
     s: tuple[str, ...]
     sFrom: tuple[str, ...]
     sVerdict: tuple[str, ...]
@@ -201,8 +204,9 @@ class _Loading:
             eFrom=e_from,
             verdict=self._verdict(e),
             passed=self._approvals(where.epic),
-            manual=approval != "none",
+            manual=approval,
             approved="approval" in self.passed.get(where.epic, ()),
+            byHand=self._by_hand() is not None,
             s=tuple(row[1] for row in stories),
             sFrom=tuple(row[2] for row in stories),
             sVerdict=tuple(self._judged(row[0]) for row in stories),
@@ -223,6 +227,15 @@ class _Loading:
         """The step that cancelled it."""
         return next((step for step, _, _, to in self.moves.get(ticket, ()) if to == "cancelled"), None)
 
+    def _by_hand(self) -> int | None:
+        """The step in which it was done because somebody else merged it."""
+        return next((step for step, name, _, _ in self.moves[self.where.epic] if name == "merged-by-hand"), None)
+
+    def _ended(self) -> int | None:
+        """The step that ended the epic and left everything else as it was."""
+        by_hand = self._by_hand()
+        return self._cancelled(self.where.epic) if by_hand is None else by_hand
+
     # ---- the product manager's review ----
 
     def _review(self) -> tuple[int, bool] | None:
@@ -238,17 +251,17 @@ class _Loading:
         return None if row is None else (row[0], bool(row[1]))
 
     def _verdict(self, state: str) -> str:
-        """It counts until the epic moves. Cancelling leaves it as it was."""
-        moves = self.moves[self.where.epic]
-        if state == "cancelled":
-            state = next(source for _, _, source, to in moves if to == "cancelled")
-        last = max(step for step, _, _, to in moves if to != "cancelled")
+        """It counts until the epic moves. Cancelling leaves it as it was, and so does a merge by somebody else."""
+        moves, end = self.moves[self.where.epic], self._ended()
+        if end is not None:
+            state = next(source for step, _, source, _ in moves if step == end)
+        last = max(step for step, _, _, _ in moves if step != end)
         if self.review is None or state != "product_review" or self.review[0] < last:
             return ""
         return "ok" if self.review[1] else "bad"
 
     def _judged(self, story: int) -> str:
-        """What the review said about a story counts until the story moves on, or the epic's review ends in a clash."""
+        """What the review said about a story counts until the story moves on, or the epic's review ends without it."""
         if self.review is None:
             return ""
         review = self.review[0]
@@ -257,7 +270,7 @@ class _Loading:
         moved = [(step, to) for step, name, _, to in self.moves[story] if name not in stays and to != "cancelled"]
         cancelled = self._cancelled(story)
         there = moved[-1][1] == "product_review" and moved[-1][0] < review
-        if not there or after[:1] == ["clash"] or cancelled is not None and cancelled < review:
+        if not there or after[:1] in (["clash"], ["interfered"]) or cancelled is not None and cancelled < review:
             return ""
         query = "SELECT 1 FROM finding WHERE event = ? AND ticket = ?"
         return "bad" if self.con.execute(query, (review, story)).fetchone() else "ok"
@@ -286,7 +299,7 @@ class _Loading:
         rows = [row for row in self.con.execute(query, (self.where.epic,)) if row[3] != row[1]]  # those came too late
         if not rows:
             return frozenset(), 0
-        end = self._cancelled(self.where.epic)  # it leaves everything as it was
+        end = self._ended()
         fixing: dict[int, list[tuple[int, int | None]]] = {}
         query = "SELECT finding, task FROM current_fixes JOIN ticket t ON t.id = task WHERE t.epic = ?"
         for finding, task in self.con.execute(query, (self.where.epic,)):
@@ -322,12 +335,12 @@ class Case:
     tickets: Tickets
     name: str
     from_improvement: bool
-    approval: str
     blocked: dict[int, str]  # what blocked each ticket that is Blocked
     lost: bool  # the findings stand for work that was lost with a cancelled task
     conflict: bool  # the finding on the epic is a conflict in a protected file
 
 
+CLOSED = "closed"  # its merge request, and not `interfered` by commits
 STUCK = "stuck"  # after too many follow-ups or tries to start it, which `ask` turns into a question for you
 
 
@@ -340,14 +353,13 @@ def cases(state: ModelState, shape: Shape) -> list[Case]:
     )
     at = state.eFrom or state.e
     written = [False, True] if at == "backlog" else [False]
-    approvals = ["none"]
-    if state.manual:
-        approvals = ["owner", "merge_request"] if at in ("ci", "release") else ["owner"]
     blocked: dict[int, list[str]] = {}
     lost = [False]
     conflicts = [False, True] if state.e == "in_progress" and 0 in state.findings else [False]
     if state.e == "blocked":
         blocked[where.epic] = ["needs-approval"] if at == "release" else ["ask", "clash"]
+        if at == "ci":
+            blocked[where.epic].append("needs-explanation")
         if at == "ready":
             blocked[where.epic] = ["ask", "clash", STUCK]
         if at == "in_progress":
@@ -356,22 +368,25 @@ def cases(state: ModelState, shape: Shape) -> list[Case]:
             if state.findings & along and not any(state.sVerdict):
                 blocked[where.epic].append(STUCK)
                 lost = [False, False, False, True]
+        if at not in ("backlog", "ready", "release"):
+            blocked[where.epic] += ["interfered", CLOSED]
     for number, there in _numbered(state.s):
         if there == "blocked":
             blocked[where.stories[number]] = ["ask", "clash"]
     for number, there in _numbered(state.t):
         if there == "blocked":
             more = ["qa-findings-to-lead"] if state.tFrom[number - 1] == "in_progress" else []
+            more += ["interfered", CLOSED] if state.tFrom[number - 1] == "ci" else []
             blocked[where.tasks[number]] = ["ask", "clash", *more]
     found: list[Case] = []
-    for n in range(max(len(choices) for choices in (written, approvals, lost, conflicts, *blocked.values()))):
+    for n in range(max(len(choices) for choices in (written, lost, conflicts, *blocked.values()))):
         by = {ticket: choices[n % len(choices)] for ticket, choices in blocked.items()}
-        improvement, approval, is_lost = written[n % len(written)], approvals[n % len(approvals)], lost[n % len(lost)]
+        improvement, is_lost = written[n % len(written)], lost[n % len(lost)]
         conflict = conflicts[n % len(conflicts)]
         said = [f"ticket {ticket} blocked by {name}" for ticket, name in by.items()]
-        said += ["from an improvement"] * improvement + [f"approval: {approval}"] * state.manual
+        said += ["from an improvement"] * improvement
         said += ["findings from lost work"] * is_lost + ["a conflict in a protected file"] * conflict
-        found.append(Case(state, shape, where, ", ".join(said), improvement, approval, by, is_lost, conflict))
+        found.append(Case(state, shape, where, ", ".join(said), improvement, by, is_lost, conflict))
     return found
 
 
@@ -446,7 +461,8 @@ class _Saving:
         self.left.clear()
 
     def _end(self, name: str) -> None:
-        world.end_step(self.con, self.step, self.where.epic, name)
+        by_hand = self.at[self.where.epic] == "done" and self.state.byHand
+        world.end_step(self.con, self.step, self.where.epic, "merged-by-hand" if by_hand else name)
 
     def _next(self) -> None:
         self._end(self.last)
@@ -460,6 +476,10 @@ class _Saving:
             self._next()
         if to == "cancelled":
             name = "cancel"
+        if ticket == self.where.epic and to == "done" and self.state.byHand:
+            name = "merged-by-hand"
+            row = {"id": world.event(self.con), "epic": ticket, "who": "Ben", "sha": SHA, "passed_ci": 0}
+            world.insert(self.con, "merged_by_hand", **row)
         if ticket == self.where.epic:
             columns["turn"] = int(to in ("ci", "release"))
         world.move(self.con, self.step, ticket, name, to, **columns)
@@ -478,7 +498,7 @@ class _Saving:
     def _create_epic(self) -> None:
         con, case, where = self.con, self.case, self.where
         self._begin()
-        columns = {"priority": 1, "approval": case.approval, "from_improvement": int(case.from_improvement)}
+        columns = {"priority": 1, "approval": case.state.manual, "from_improvement": int(case.from_improvement)}
         world.create_in(con, self.step, where.epic, "epic", None, where.epic, **columns)
         for story in where.stories.values():
             world.create_in(con, self.step, story, "story", where.epic, where.epic)
@@ -538,10 +558,10 @@ class _Saving:
                     values |= {"role": ROLES[name], "changed_tests": "[]"}
                 self.results[ticket, ROLES[name]] = self._result(ticket, kind, **values)
         if state.approved:
-            place = "chat" if self.case.approval == "owner" else "merge_request"
-            self.results[where.epic, "approval"] = self._result(where.epic, "approval", ok=1, sha=SHA, place=place)
+            place = "chat" if state.manual == "owner" else "merge_request"
+            self.results[where.epic, "approval"] = self._result(where.epic, "approval", ok=1, sha=APPROVED, place=place)
         done = [ticket for k, ticket in where.tasks.items() if state.t[k - 1] == "done"]
-        for ticket in done + ([where.epic] if state.e == "done" else []):
+        for ticket in done + ([where.epic] if state.e == "done" and not state.byHand else []):
             self._result(ticket, "merge", ok=1, sha=SHA, base=MAIN)
         for k, ticket in where.tasks.items():
             if state.t[k - 1] == "done" and state.owner[k - 1]:
@@ -550,10 +570,20 @@ class _Saving:
                 world.insert(self.con, "rule_test", **there)
         for ticket, name in self.case.blocked.items():
             role = {"ask": CODER}.get(name, SWARM)
-            asked = OWNER if name == STUCK else DEV_LEAD
+            asked = OWNER if name in (STUCK, "interfered", CLOSED) else DEV_LEAD
+            if name == "needs-explanation":
+                asked = "colleagues"
+                row = {"epic": ticket, "kind": "review", "author": REVIEWER, "text": ""}
+                world.insert(self.con, "change_request", id=world.event(self.con), **row)
             if name == "needs-approval":
-                asked = OWNER if self.case.approval == "owner" else "colleagues"
+                asked = OWNER if state.manual == "owner" else "colleagues"
             self.results[ticket, "question"] = self._result(ticket, "question", role=role, asked=asked, text="How?")
+            if name in ("interfered", CLOSED):
+                what = (
+                    {"what": "closed", "commits": "[]"} if name == CLOSED else {"what": "commits", "commits": '["Fix"]'}
+                )
+                row = {"ticket": ticket, "who": "Ben", "sha": SHA, "question": self.results[ticket, "question"]}
+                world.insert(self.con, "interference", id=world.event(self.con), **row, **what)
 
     def _create_tasks(self, numbers: Iterable[int]) -> None:
         con, where, shape = self.con, self.where, self.case.shape
@@ -596,19 +626,26 @@ class _Saving:
             if self.at[story] == "product_review" and not state.sVerdict[number - 1]:
                 self._move(story, "in_progress")
         on = state.eFrom or state.e
-        if not state.verdict and on in ("in_progress", "product_review", "cancelled"):
+        if not state.verdict and (on in ("in_progress", "product_review", "cancelled") or state.byHand):
             self._move(where.epic, "in_progress")
 
     def _finish(self, tasks: list[int]) -> None:
         state, where = self.state, self.where
-        self._move(where.epic, state.eFrom or state.e)
+        if not state.byHand:
+            self._epic_goes_on()
         for number, story in where.stories.items():
             self._move(story, state.sFrom[number - 1] or state.s[number - 1])
-        for who in (*(ROLES[name] for name in state.passed), *(["approval"] if state.approved else [])):
-            self._pass(where.epic, who)
         self._finish_tasks(tasks)
+        if state.byHand:  # after everything below it, so that all of it can be one step
+            self._epic_goes_on()
         for ticket in (*where.stories.values(), where.epic):
             self._block(ticket)
+
+    def _epic_goes_on(self) -> None:
+        state, epic = self.state, self.where.epic
+        self._move(epic, state.eFrom or state.e)
+        for who in (*(ROLES[name] for name in state.passed), *(["approval"] if state.approved else [])):
+            self._pass(epic, who)
 
     def _finish_tasks(self, numbers: list[int]) -> None:
         state = self.state
@@ -633,7 +670,8 @@ class _Saving:
         if ticket == self.where.epic and self.judged and self.left:
             self._next()  # a clash right after the review would drop what it said
         question = self.results[ticket, "question"]
-        self._move(ticket, "blocked", "ask" if name == STUCK else name, came_from=came_from, question=question)
+        name = {STUCK: "ask", CLOSED: "interfered"}.get(name, name)
+        self._move(ticket, "blocked", name, came_from=came_from, question=question)
 
 
 _STATES = {
@@ -690,6 +728,24 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.epic_ci_failed()
         case ("EpicMrFindings",):
             return to.mr_comment()
+        case ("EpicMrChangesRequested" | "EpicMrChangesRequestedWhileWaiting",):
+            return to.changes_requested("Please change this")
+        case ("EpicNeedsExplanation",):
+            return to.changes_requested("")
+        case ("EpicReviewWithdrawn",):
+            return to.review_withdrawn()
+        case ("EpicInterfered",):
+            return to.interfered(to.epic)
+        case ("TaskInterfered", int(k)):
+            return to.interfered(to.tasks[k])
+        case ("TaskImportWanted" | "TaskDropWanted" | "TaskReopenWanted", int(k)):
+            return to.reply(to.tasks[k])
+        case ("EpicImportWanted" | "EpicDropWanted" | "EpicReopenWanted",):
+            return to.reply(to.epic)
+        case ("EpicMergedByHand",):
+            return to.merged_by_hand()
+        case ("WorkApprovalsNeeded",):
+            return to.approvals_needed()
         case ("EpicMainMoved",):
             return to.main_moved()
         case ("EpicMerged",):
@@ -814,6 +870,23 @@ class _Causing:
     def mr_comment(self) -> Ways:
         return [[i.MrComment(id="1", ticket=self.epic, author="Ben", text="Please change this")]]
 
+    def changes_requested(self, text: str) -> Ways:
+        return [[i.MrChangesRequested(id="1", ticket=self.epic, author=REVIEWER, text=text)]]
+
+    def review_withdrawn(self) -> Ways:
+        return [[i.MrReviewWithdrawn(id="1", ticket=self.epic, author=REVIEWER)]]
+
+    def interfered(self, ticket: int) -> Ways:
+        pushed = i.MrInterfered(id="1", ticket=ticket, what="commits", by="Ben", commit="b1", commits=("Fix",))
+        closed = i.MrInterfered(id="1", ticket=ticket, what="closed", by="Ben", commit=None, commits=())
+        return [[pushed], [closed]]
+
+    def merged_by_hand(self) -> Ways:
+        return [[i.MrMergedByHand(id="1", ticket=self.epic, by="Ben", commit="b1", passed_ci=False)]]
+
+    def approvals_needed(self) -> Ways:
+        return [[i.MrApprovals(id="1", ticket=self.epic, sha=SHA, ok=False)]]
+
     def main_moved(self) -> Ways:
         blocked = i.MergeResult(id="1", ticket=self.epic, ok=False, text="It's blocked")
         return [[i.MainMoved(id="1", sha="m2")], [blocked]]
@@ -825,7 +898,7 @@ class _Causing:
         return [[i.Approval(id="1", ticket=self.epic, text="What I think of it")]]
 
     def mr_approved(self) -> Ways:
-        return [[i.MrApprovals(id="1", ticket=self.epic, sha=SHA)]]
+        return [[i.MrApprovals(id="1", ticket=self.epic, sha=SHA, needed=False)]]
 
     def reply(self, ticket: int) -> Ways:
         row = self.con.execute(
@@ -924,8 +997,12 @@ class _Causing:
 
 
 def events(con: sqlite3.Connection, after: int) -> list[int]:
-    """The steps and results since then, in their order. Nothing else can be an action of the model."""
-    query = "SELECT id FROM step WHERE id > :after UNION SELECT id FROM result WHERE id > :after ORDER BY id"
+    """The steps and results since then, and whether approvals are needed now, in their order.
+
+    Nothing else can be an action of the model.
+    """
+    query = """SELECT id FROM step WHERE id > :after UNION SELECT id FROM result WHERE id > :after
+      UNION SELECT id FROM approval_needed WHERE id > :after ORDER BY id"""
     return [row[0] for row in con.execute(query, {"after": after})]
 
 
@@ -933,7 +1010,8 @@ def event(con: sqlite3.Connection, where: Tickets, number: int) -> Action | None
     """The action that a step or a result is in the model. None: it has nothing for it, such as a commit."""
     step = con.execute("SELECT ticket, name FROM step WHERE id = ?", (number,)).fetchone()
     if step is None:
-        return _work(con, where, number)
+        needed = con.execute("SELECT 1 FROM approval_needed WHERE id = ?", (number,)).fetchone()
+        return ("WorkApprovalsNeeded", ()) if needed is not None else _work(con, where, number)
     ticket, name = step
     story = next((n for n, there in where.stories.items() if there == ticket), 0)
     if name == "created":

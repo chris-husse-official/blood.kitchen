@@ -3,6 +3,7 @@
 import ast
 from collections.abc import Callable, Mapping
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -127,6 +128,21 @@ def test_you_can_approve_every_merge():
     assert read(changed("approval='owner'"), REAL).approval == "owner"
 
 
+@pytest.mark.rule("R7.4-4")
+def test_your_colleagues_can_approve_on_the_pull_request():
+    there = read(changed("project='https://github.com/acme/shop'", "approval='merge_request'"), REAL)
+    assert there.approval == "merge_request"
+    (folder,) = problems(changed("project='/srv/shop'", "approval='merge_request'"))
+    assert folder.startswith("approval: 'merge_request' is for a project on GitHub") and "Set it to owner" in folder
+
+
+@pytest.mark.rule("R7.4-1")
+def test_merge_is_rebase_or_commit():
+    assert (read("", REAL).merge, read(DEFAULT, REAL).merge) == ("rebase", "rebase")
+    assert read(changed("merge='commit'"), REAL).merge == "commit"
+    assert problems(changed("merge='squash'")) == ("merge: there is no 'squash', only rebase, commit",)
+
+
 def test_difficulties_can_be_renamed():
     one = {"name": "Ada", "role": CODER, "difficulty": "quick"}
     text = changed("providers.claude.difficulties={'quick': 'sonnet'}", f"employees={[one]}")
@@ -175,7 +191,7 @@ def test_everything_else_comes_from_the_settings_too():
             "project='git@example.com:me/shop.git'",
             "gates.verify={'command': 'just verify', 'slots': 3}",
             "tools.setup=['apt-get install -y just']",
-            "tools.caches={'CARGO_HOME': 'cargo'}",
+            "tools.caches={'CARGO_HOME': 'cargo', '/nix': 'nix', '/opt/sdk': 'sdk'}",
         ),
         REAL,
     )
@@ -183,7 +199,7 @@ def test_everything_else_comes_from_the_settings_too():
     verify = settings.gates["verify"]
     assert verify == Gate("just verify", 3, timedelta(minutes=30), "machine")
     assert settings.tools.setup == ("apt-get install -y just",)
-    assert settings.tools.caches == {"CARGO_HOME": "cargo"}
+    assert settings.tools.caches == {"CARGO_HOME": "cargo", "/nix": "nix", "/opt/sdk": "sdk"}
 
 
 def test_a_path_can_start_at_your_home(monkeypatch: pytest.MonkeyPatch):
@@ -191,9 +207,34 @@ def test_a_path_can_start_at_your_home(monkeypatch: pytest.MonkeyPatch):
     assert read(changed("project='~/shop'"), REAL).project == "/home/ada/shop"
 
 
+@pytest.mark.parametrize("path", ["/srv", "/srv/swarms", "/srv/swarms/default/worktrees/epic-1"])
+def test_no_package_folder_hides_the_worktrees(path: str):
+    change = changed(f"tools.caches={{{path!r}: 'x'}}")
+    with pytest.raises(Wrong) as wrong:
+        read(change, REAL, Path("/srv/swarms"))
+    (problem,) = wrong.value.problems
+    assert problem.startswith(f"tools.caches: {path} can't be a package folder, since the swarm's own files are in")
+
+
 @pytest.mark.parametrize("address", ["ssh://git@example.com/x", "https://example.com/x", "/srv/x", "file:///srv/x"])
 def test_an_address_without_a_password_is_fine(address: str):
     assert read(changed(f"project={address!r}"), REAL).project == address
+
+
+def test_the_settings_for_this_repository_are_valid():
+    page = (Path(__file__).parents[2] / "docs/implementation/build-order.md").read_text()
+    settings = read(page.partition("```yaml\n")[2].partition("```")[0], REAL)
+    assert settings.gates["verify"].command == "just verify" and len(settings.tools.setup) > 1
+
+
+def test_where_the_whole_suite_runs():
+    address = "project='https://github.com/acme/shop'"
+    for there, where in ((address,), "machine"), ((address, "gates.verify.where='project'"), "project"):
+        gates = read(changed(*there), REAL).gates
+        assert (gates["verify"].where, gates["check"].where) == (where, "container")
+    assert problems(changed(address, "gates.check.where='project'"))
+    folder = problems(changed("project='/srv/shop'", "gates.verify.where='project'"))
+    assert len(folder) == 1 and folder[0].startswith("gates.verify.where: 'project' is for a project on GitHub")
 
 
 @pytest.mark.parametrize(
@@ -245,14 +286,32 @@ def test_an_employee_can_have_any_role_of_the_workflow(role: str):
         ("gates.lint={}", "gates.lint.command: is missing"),
         ("gates.check.command=None", "gates.check.command: has no value"),
         ("gates.check.where='machine'", "gates.check.where: there is no such setting"),
-        ("gates.verify.where='project'", "gates.verify.where: 'project' comes with step 6, only machine for now"),
-        ("gates.verify.where='moon'", "gates.verify.where: there is no 'moon', only machine"),
-        ("approval='merge_request'", "approval: 'merge_request' comes with step 6, only none, owner for now"),
-        ("approval='boss'", "approval: there is no 'boss', only none, owner"),
+        (
+            "gates.verify.where='project'",
+            "gates.verify.where: 'project' is for a project on GitHub, and this one has no CI of its own there. "
+            "Set it to machine",
+        ),
+        ("gates.verify.where='moon'", "gates.verify.where: there is no 'moon', only machine, project"),
+        ("approval='boss'", "approval: there is no 'boss', only none, owner, merge_request"),
         ("limits.plan_minutes=0", "limits.plan_minutes: 0 isn't allowed, it has to be 1 or more"),
         ("gates={'../x': {'command': 'x'}}", "gates: '../x' can't be the name of a folder"),
         ("tools.caches={'CARGO_HOME': '../..'}", "tools.caches.CARGO_HOME: '../..' can't be the name of a folder"),
         ("tools.caches={'A B': 'x'}", "tools.caches: 'A B' can't be the name of a variable"),
+        ("tools.caches={'nix/store': 'x'}", "tools.caches: 'nix/store' can't be the name of a variable"),
+        ("tools.caches={'/nix': '/nix'}", "tools.caches./nix: '/nix' can't be the name of a folder"),
+        *(
+            (f"tools.caches={{{path!r}: 'x'}}", f"tools.caches: {path!r} isn't the full path of a folder")
+            for path in ("/nix/", "//nix", "/nix/../etc", "/./nix", "/a\nb")
+        ),
+        *(
+            (f"tools.caches={{{path!r}: 'x'}}", f"tools.caches: {path} can't be a package folder, since the container")
+            for path in ("/", "/usr", "/usr/local/bin", "/etc", "/lib64", "/proc", "/dev/shm", "/var", "/var/tmp/x")
+        ),
+        *(
+            (f"tools.caches={{{path!r}: 'x'}}", f"tools.caches: {path} can't be a package folder, since the container")
+            for path in ("/tmp", "/run", "/run/swarm", "/home", "/home/agent", "/home/agent/x", "/opt", "/opt/swarm")
+        ),
+        ("tools.caches={'/nix': 'a', '/nix/store': 'b'}", "tools.caches: /nix/store is inside of /nix"),
         ("branch_prefix=''", "branch_prefix: '' can't begin the name of a branch"),
         ("main_branch=None", "main_branch: has no value"),
         *((f"main_branch={name!r}", f"main_branch: {name!r} can't be the name of a branch") for name in NO_BRANCHES),

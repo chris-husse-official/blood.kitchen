@@ -17,17 +17,32 @@ from typing import Any
 from swarm_cafe import letters
 from swarm_cafe.chat.chat import Place, Post, React, RunFacts, Seen, SessionWait
 from swarm_cafe.chat.team import GENERAL
-from swarm_cafe.connectors.merge_requests import Approvals, Comment, Merged, News
-from swarm_cafe.connectors.stand_in import StandIn
+from swarm_cafe.connectors.merge_requests import (
+    Approvals,
+    ChangesRequested,
+    Comment,
+    Interfered,
+    Merged,
+    News,
+    Refused,
+    SignInRefused,
+    Unreachable,
+    Withdrawn,
+)
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import (
     ConflictSolved,
     FailedTry,
     FolderSeen,
+    Input,
     LlmAnswer,
     MergeResult,
     MrApprovals,
+    MrChangesRequested,
     MrComment,
+    MrInterfered,
+    MrMergedByHand,
+    MrReviewWithdrawn,
     NotAllowed,
     ProviderReady,
     RoomForEpic,
@@ -35,13 +50,13 @@ from swarm_cafe.core.inputs import (
     TakeWork,
 )
 from swarm_cafe.core.runs import ProviderWait, Run, Work
-from swarm_cafe.core.shown import InTheWay, Task
-from swarm_cafe.core.told import Told
+from swarm_cafe.core.shown import PROJECT_CI, InTheWay, Sending, Task
+from swarm_cafe.core.steps import THEIRS, these_commits
+from swarm_cafe.core.told import OUTAGES, OVER, Told
 from swarm_cafe.core.waiting import LlmQuestion
 from swarm_cafe.home import Home, remove_folder
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.repo.epics import Epics
-from swarm_cafe.repo.folder import ProjectFolder
 from swarm_cafe.repo.folder import State as Other
 from swarm_cafe.repo.git import GitFailed, LedAway
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
@@ -57,18 +72,22 @@ from swarm_cafe.runner.agent import (
     ended_without_work,
 )
 from swarm_cafe.runner.ask_model import ask_model
-from swarm_cafe.runner.ci import CiRun, ReleaseRun, TaskCiRun, open_id
+from swarm_cafe.runner.ci import CiRun, ReleaseRun, RemoteRelease, TaskCiRun, has_passed, is_pushed, open_id
 from swarm_cafe.runner.commands import listed
 from swarm_cafe.runner.containers import Containers, ContainersFailed
 from swarm_cafe.runner.crew import Crew
 from swarm_cafe.runner.desk import Desk, Shop, output
 from swarm_cafe.runner.epic_work import Begin, BringIn, EpicWork, hand_in_merge, not_finished
 from swarm_cafe.runner.gates import BROKE, STOPPED, VERIFY, Gates
+from swarm_cafe.runner.interference import deal_with
 from swarm_cafe.runner.machine import environment, of_namespace
+from swarm_cafe.runner.project_ci import EpicThere, TaskThere
 from swarm_cafe.runner.roles import IN_CI, WITHOUT_WORKTREE, Kind, in_chat, kind_of, part
 from swarm_cafe.runner.roles.coder import HANDED_IN, handed_in
 from swarm_cafe.runner.roles.product_manager import SOLVED, found_again
 from swarm_cafe.runner.roles.shared import keep_reviewed
+from swarm_cafe.runner.service import Kind as OutageKind
+from swarm_cafe.runner.service import OnGitHub, Outage, service_for
 from swarm_cafe.scheduler.plan import Busy, Group, Person, Snapshot, Wait, decide, order
 from swarm_cafe.settings import Settings
 from swarm_cafe.workflow.types import CI_AGENT, CODER, ENGINEERING_MANAGER, PRODUCT_MANAGER, SWARM, Level, State
@@ -86,7 +105,7 @@ UNUSABLE = (
     "new epic starts and none is merged. The swarm looks again by itself."
 )
 CI = -1  # the worktree of CI, for the scheduler
-SERVICE = "merge_requests"  # the connector whose news is heard
+AWAY = timedelta(minutes=10)  # so long, a service can be away before you're told
 WAKE = "wake"  # the key of what waits when a model has to say who wakes up
 NAMES: dict[Kind, str] = {
     "start": "epic",
@@ -94,6 +113,7 @@ NAMES: dict[Kind, str] = {
     "wake": "wake-up call",
     "session": "answer in the chat",
 }  # of what waits, where the kind isn't a word for you
+_OUTAGES: dict[OutageKind, str] = {"away": OUTAGES[0], "sign-in": OUTAGES[1]}  # how the key of what you're told begins
 GROUPS: dict[Kind, Group] = {
     "decision": Group.MODEL,
     "wake": Group.MODEL,
@@ -104,6 +124,8 @@ GROUPS: dict[Kind, Group] = {
     "conflict": Group.RETURNED,
     "main": Group.CI,
     "suite": Group.CI,
+    "project_ci": Group.CI,
+    "draft": Group.CI,
     "ci": Group.CI,
     "release": Group.CI,
     "plan": Group.PLAN,
@@ -121,6 +143,8 @@ class _Active:
     run: AgentRun | ChatRun | None = None
     work: int | None = None
     question: int | None = None  # that a model decides
+    base: str | None = None  # the main that an epic is tested with in the project's CI
+    draft: bool = False  # a task is there as a draft, or will be
 
 
 class Swarm:
@@ -136,8 +160,11 @@ class Swarm:
         say: Callable[[str], None],
         *,
         only_coders: bool = False,
+        github: OnGitHub | None = None,
     ):
-        """`only_coders`: only tasks and their merges are started, and somebody else plays all others.
+        """`github`: for a project there, and its worktrees were made with it.
+
+        `only_coders`: only tasks and their merges are started, and somebody else plays all others.
 
         Then the project's folder isn't looked at either, and the branches of epics stay.
         """
@@ -152,15 +179,13 @@ class Swarm:
         self._say = say
         self._desk = Desk(core)
         self._epics = Epics(worktrees)
-        assert settings.project is not None  # nothing starts without one
-        there = (Path(settings.project), settings.main_branch, worktrees.central.git, home.folder_update)
-        self._folder = ProjectFolder(*there)
+        self._service = service_for(settings, home, worktrees, github, lambda point: self.reached(point), clock)
+        self._folder = self._service.folder
         self._looked: datetime | None = None  # when it did that last
         self._put_off = False  # the folder was busy, so the next turn has to look
         self._coming: tuple[str, str] | None = None  # what main would become from what, when something was in the way
         self._half_merged: Work | None = None  # that of a merge which has begun, and stopped half way in the folder
-        self._service = StandIn(home.merge_requests, lambda new, old: self._folder.take(new, old))
-        self._heard = core.read_until(SERVICE)  # the number of the last news from there
+        self._heard = core.read_until(self._service.name)  # the number of the last news from there
         self._machine = of_namespace(home, environment(os.environ, providers))
         self._shop = Shop(
             desk=self._desk,
@@ -171,7 +196,7 @@ class Swarm:
             crew=self._crew,
             machine=self._machine,
             gates=Gates(self._crew, self._machine, home, settings, clock),
-            requests=self._service,
+            service=self._service,
             clock=clock,
             say=say,
             reached=lambda point: self.reached(point),
@@ -187,6 +212,11 @@ class Swarm:
         self._sessions: dict[str, SessionWait] = {}  # that could start, by their keys
         self._told: set[str] = set()  # what you were told since the start
         self._told_until = -1  # the last event that this was about
+        self._outages: dict[OutageKind, str | None] = {}  # the key of each that you were told, unless it's over
+        self._trouble: str | None = None  # the last line about why no news comes
+        self._drafts_left: set[int] = set()  # tasks whose draft couldn't be ended. The next start tries it again
+        self._theirs: set[int] = set()  # tickets for which somebody else's commits have to be dealt with first
+        self._replies_left: set[str] = set()  # what couldn't be said on a merge request. So does it
 
     def reached(self, point: str) -> None:
         """Does nothing. Tests stop the swarm here."""
@@ -204,20 +234,25 @@ class Swarm:
                     remove_folder(left)
             except OSError as error:  # the next containers have other folders, or empty ones
                 self._say(f"what is left in {left} couldn't be removed. {error}")
-        self._worktrees.sync()
+        self._fetch_main()
         for provider, wait in self._core.providers_waiting().items():
             if wait.reason == "sign_in":
                 self._core.hand_in(ProviderReady(id=f"ready-{uuid.uuid4()}", provider=provider))
         for run in self._core.open_runs():
             self._end_run_of_before(run)
+        merges = {merge.ticket: merge for merge in self._core.sending("merge")} if self._service.remote else {}
+        unknown = list[tuple[Work, Sending]]()
         for work in self._core.open_work():  # it has no run
-            if self._only_coders or not self._is_half_done(work):
+            if work.ticket in merges:
+                unknown.append((work, merges[work.ticket]))
+            elif self._only_coders or not self._is_half_done(work):
                 self._core.hand_in(not_finished(work, "crashed", CRASHED.why))
             else:
                 self._half_merged = work
         if not self._only_coders:
             self._look(starting=True)  # which finishes an interrupted update of the folder, so main is what it became
-            self._finish_merges()
+            if self._service.remote is None:
+                self._finish_merges()
         self._core.run_until_quiet()  # a merge can be handed in without its task being Done yet
         for ticket in self._worktrees.tasks():
             task = self._core.task(ticket)
@@ -226,10 +261,35 @@ class Swarm:
             else:
                 self._left.add(ticket)
         self._left |= set(self._epics.known())
+        for work, merge in unknown:
+            self._ask_what_became_of(work, merge)
+        self._service.start()
+
+    def _fetch_main(self) -> None:
+        """While a service is away, the swarm starts with the one that it has."""
+        try:
+            self._worktrees.sync()
+        except (Unreachable, SignInRefused) as error:
+            if self._epics.last_main() is None:
+                raise type(error)(f"the first start needs the project's service, to get the code. {error}") from None
+            self._say(f"{error}. The swarm starts with the {self._settings.main_branch} that it has")
+
+    def _ask_what_became_of(self, work: Work, merge: Sending) -> None:
+        """A service can have merged it before the swarm ended. Until it says so, the work is open."""
+        there = self._core.place(work.ticket)
+        assert there is not None
+        stop, wait = (
+            threading.Event(),
+            Wait(f"ticket-{work.ticket}", Group.CI, SWARM, 0, work.ticket, there.epic, None, None),
+        )
+        does = RemoteRelease(self._shop, work, stop, before=merge)
+        thread = self._thread(wait, f"epic {work.ticket}", does.run)
+        self._active[wait.key] = _Active(wait, thread, stop, work=work.id)
+        thread.start()
 
     def _finish_merges(self, main: str | None = None) -> None:
-        """Main can have an epic already, and nobody has handed that in. Before anything moves: if the epic is being
-        cancelled, it would go back to CI otherwise, as if no merge had begun.
+        """Main in the folder can have an epic already, and nobody has handed that in. Before anything moves: if the
+        epic is being cancelled, it would go back to CI otherwise, as if no merge had begun.
 
         `main`: when it was fetched just now.
         """
@@ -240,7 +300,7 @@ class Swarm:
         for merge in merges:
             commit = merge.payload["commit"]
             if self._worktrees.central.has(main, commit):
-                self._service.merged(merge.id, merge.ticket, commit)
+                self._service.requests.merged(merge.id, merge.ticket, commit)
                 hand_in_merge(self._core, merge)
                 self._say(f"epic {merge.ticket}: merged into {self._settings.main_branch}")
 
@@ -328,8 +388,12 @@ class Swarm:
         self._core.run_until_quiet()
         self._stop_what_moved_on()
         self._clear_away_what_is_over()
+        self._deal_with_theirs()
         self._start()
+        self._end_drafts()
+        self._reply_there()
         self._tell_you()
+        self._tell_about_the_service()
         return bool(self._active)
 
     def stop(self) -> None:
@@ -344,10 +408,12 @@ class Swarm:
         for thread in threads:
             thread.join()
         self._crew.stop()
-        self._service.close()
+        self._service.stop()
 
     def _stop_what_moved_on(self) -> None:
         for active in self._active.values():
+            if active.base is not None and active.base != self._core.main():
+                active.stop.set()
             if active.question is not None and active.question not in {one.id for one in self._core.questions()}:
                 active.stop.set()  # something newer was said, for example
             if active.work is None or active.run is not None and active.run.decided:
@@ -373,11 +439,108 @@ class Swarm:
                         self._worktrees.drop_task(ticket)
                 elif self._only_coders:
                     self._worktrees.release(ticket)
+                elif self._service.remote is not None:
+                    self._leave(ticket, merged=there.state == State.DONE)
                 else:
                     self._epics.end(ticket)
             except (GitFailed, OSError) as error:
-                why = "what it leaves in the repository couldn't be removed. The next start tries it again"
-                self._say(f"{there.level} {ticket}: it's over, but {why}. {error}")
+                self._not_cleared_away(f"{there.level} {ticket}", error)
+
+    def _not_cleared_away(self, what: str, error: Exception) -> None:
+        why = "what it leaves in the repository couldn't be removed. The next start tries it again"
+        self._say(f"{what}: it's over, but {why}. {error}")
+
+    def _leave(self, epic: int, *, merged: bool) -> None:
+        """Closes its merge request, and removes its branch there and then here. While the service is away, it waits."""
+        stop, wait = threading.Event(), Wait(f"ticket-{epic}", Group.CI, SWARM, 0, epic, epic, None, None)
+
+        def leave() -> None:
+            try:
+                ours = self._service.patiently(lambda: self._service.leave(epic, merged=merged), stop)
+                if ours is None:
+                    return  # it was stopped, and the next start does it
+                if not ours:
+                    self._say(f"epic {epic}: its branch has commits of somebody else, so it stays on the service")
+                self._epics.end(epic)
+            except (GitFailed, Refused, OSError) as error:
+                self._not_cleared_away(f"epic {epic}", error)
+
+        thread = self._thread(wait, f"epic {epic}", leave)
+        self._active[wait.key] = _Active(wait, thread, stop)
+        thread.start()
+
+    def _end_drafts(self) -> None:
+        """Once the project's CI isn't needed for a task any more, whatever has become of it, also before a crash."""
+        if self._only_coders or self._service.remote is None:
+            return
+        for task in self._service.requests.drafts():
+            key, now = f"draft-{task}", self._active.get(f"ticket-{task}")
+            needed = self._kinds.get(f"ticket-{task}") == "draft" or now is not None and now.draft
+            # what somebody else did to it is only settled with your answer
+            needed = needed or task in self._theirs or self._core.blocked_by(task) == "interfered"
+            if not needed and key not in self._active and task not in self._drafts_left:
+                self._end_draft(key, task)
+
+    def _end_draft(self, key: str, task: int) -> None:
+        """While the service is away, it waits. The task can go on meanwhile."""
+        stop, wait = threading.Event(), Wait(key, Group.CI, SWARM, 0, task, None, None, None, counts=False)
+
+        def end() -> None:
+            try:
+                self._service.patiently(lambda: self._service.requests.end_draft(task), stop)
+            except Refused as refused:
+                self._drafts_left.add(task)
+                self._say(f"task {task}: its draft couldn't be closed. The next start tries it again. {refused}")
+
+        self._active[key] = _Active(wait, self._thread(wait, f"task {task}", end), stop)
+        self._active[key].thread.start()
+
+    def _deal_with_theirs(self) -> None:
+        """Imports or drops the commits of somebody else, as you've said. Nothing else happens to the ticket before."""
+        self._theirs = set()
+        if self._only_coders:
+            return
+        for one in self._core.sending(THEIRS):
+            self._theirs.add(one.ticket)
+            key = f"theirs-{one.ticket}"
+            if key in self._active:  # one after the other, in their order
+                continue
+            stop, wait = threading.Event(), Wait(key, Group.CI, SWARM, 0, one.ticket, None, None, None, counts=False)
+            thread = self._thread(wait, f"ticket {one.ticket}", partial(deal_with, self._shop, one, stop))
+            self._active[key] = _Active(wait, thread, stop)
+            thread.start()
+
+    def _reply_there(self) -> None:
+        """Says on the merge requests what is meant for them. While the service is away, it waits."""
+        if self._only_coders:
+            return
+        for one in self._core.sending("reply"):
+            key = f"replies-{one.ticket}"
+            if key not in self._active and one.id not in self._replies_left:  # one after the other, in their order
+                self._reply(key, one)
+
+    def _reply(self, key: str, one: Sending) -> None:
+        stop, wait = threading.Event(), Wait(key, Group.CI, SWARM, 0, one.ticket, None, None, None, counts=False)
+        requests, there = self._service.requests, one.payload
+
+        def say() -> bool:
+            requests.reply(one.id, one.ticket, there["to"], there["text"])
+            return True
+
+        def reply() -> None:
+            try:
+                if self._service.patiently(say, stop) is None:
+                    return  # it was stopped, and the next start does it
+            except Refused as refused:
+                self._replies_left.add(one.id)
+                what = "an answer couldn't be written on its merge request. The next start tries it again"
+                self._say(f"epic {one.ticket}: {what}. {refused}")
+                return
+            self.reached("reply sent")
+            self._desk.ask(lambda core: core.sent(one.id))
+
+        self._active[key] = _Active(wait, self._thread(wait, f"epic {one.ticket}", reply), stop)
+        self._active[key].thread.start()
 
     def _take_in_letters(self) -> None:
         """What you wrote with a command. One that is there twice after a crash is known already."""
@@ -394,13 +557,69 @@ class Swarm:
 
     def _listen(self) -> None:
         """What is new on the merge requests since the last news that was dealt with, also before a restart."""
-        for news in self._service.listen(self._heard):
+        for news in self._service.requests.listen(self._heard):
             try:
-                self._core.take_news(SERVICE, news.number, _given(news))
+                self._core.take_news(self._service.name, news.number, self._given(news))
             except NotAllowed as error:  # such as an approval of an epic that has gone back meanwhile
-                self._say(f"epic {news.epic}: what came from its merge request doesn't count now. {error}")
+                there = self._core.place(news.epic)
+                level = "ticket" if there is None else there.level
+                self._say(f"{level} {news.epic}: what came from its merge request doesn't count now. {error}")
+            self._tell_about_a_draft(news)
             self._heard = news.number
             self.reached("news saved")
+
+    def _tell_about_a_draft(self, news: News) -> None:
+        """What nobody asks you about, since the task isn't in CI any more or it can't be undone."""
+        task, what = self._core.task(news.epic), news.what
+        if task is None:
+            return
+        name = f"the draft pull request of task {task.id}"
+        if isinstance(what, Merged) and what.by is not None:
+            self._merged_draft(task)
+            text = (
+                f"{what.by} merged {name}, which was only there for its CI. So what it has is in main without an epic."
+            )
+        elif isinstance(what, Interfered) and what.what == "commits" and self._core.counts_as(task.id) != State.CI:
+            branch = f"{self._settings.branch_prefix}ci-{task.id}"
+            text = (
+                f"{what.by} pushed {these_commits(f'to {name}', what.commits)} The task doesn't need that one any "
+                f"more, so they aren't part of it. They stay on the branch {branch}, and nobody removes them."
+            )
+        else:
+            return
+        told = Told(f"draft-{news.number}", text, place=Place(ticket=task.id), author=ENGINEERING_MANAGER)
+        self._core.chat.tell(told)
+        if told.key not in self._told:
+            self._told.add(told.key)
+            self._say(f"for you: {text}")
+
+    def _merged_draft(self, task: Task) -> None:
+        """Nobody looks at its checks any more, so the suite runs on this machine if the task still needs it."""
+        there, active = self._core.shown(task.id), self._active.get(f"ticket-{task.id}")
+        if there is not None and there.commit is not None:
+            self._service.only_here.add(there.commit)
+        if active is not None and active.draft:
+            active.stop.set()
+
+    def _given(self, news: News) -> Input | None:
+        """What the core gets of it."""
+        there: dict[str, Any] = {"id": f"{self._service.name}-news-{news.number}", "ticket": news.epic}
+        match news.what:
+            case Comment(author, text, lines):
+                return MrComment(**there, author=author, text=f"{lines}: {text}" if lines else text, news=news.number)
+            case ChangesRequested(author, text):
+                return MrChangesRequested(**there, author=author, text=text, news=news.number)
+            case Withdrawn(author):
+                return MrReviewWithdrawn(**there, author=author)
+            case Approvals(commit, ok, needed):
+                return MrApprovals(**there, sha=commit, ok=ok, needed=needed)
+            case Interfered(what, by, commit, commits):
+                return MrInterfered(**there, what=what, by=by, commit=commit, commits=commits)
+            case Merged(commit, by, head):
+                if by is None:
+                    return None  # whoever merges it for the swarm hands that in
+                passed = head is not None and self._core.passed_ci(news.epic, head)
+                return MrMergedByHand(**there, by=by, commit=commit, passed_ci=passed)
 
     # ---- the project's folder ---------------------------------------------------------------------------------------
 
@@ -522,6 +741,40 @@ class Swarm:
                 self._core.sent(one.line)
             self._told.add(one.key)
 
+    def _tell_about_the_service(self) -> None:
+        """An outage once it has lasted, and at once a sign-in that doesn't work. Each once, and once when it's over."""
+        contact = self._service.contact
+        if contact is None or self._only_coders:
+            return
+        now = {kind: contact.outage(kind) for kind in _OUTAGES}
+        for kind, begins in _OUTAGES.items():
+            if kind not in self._outages:
+                self._outages[kind] = self._core.outage(begins)  # what you were told before this start
+            before, there = self._outages[kind], now[kind]
+            if there is not None and before is None and (kind == "sign-in" or there.last - there.since >= AWAY):
+                key = f"{begins}{there.since.isoformat()}"
+                self._tell_of_an_outage(key, self._about(there))
+                self._outages[kind] = key
+            elif before is not None and contact.answered and not any(now.values()):
+                what = "GitHub can be reached again" if kind == "away" else "The sign-in for GitHub works again"
+                self._tell_of_an_outage(f"{OVER}{before}", f"{what}, so everything goes on.")
+                self._outages[kind] = None
+        trouble = self._service.trouble()
+        if trouble is not None and trouble != self._trouble:
+            self._say(f"nothing is heard from the pull requests just now. {trouble}")
+        self._trouble = trouble
+
+    def _about(self, there: Outage) -> str:
+        waits = "Until then no new epic starts, and none is merged. What has started is still built"
+        if there.kind == "sign-in":
+            return f"The sign-in for GitHub doesn't work: {there.text}. {waits}. Afterwards it goes on by itself."
+        return f"GitHub can't be reached since {self._time(there.since)}. {waits}. The swarm tries it again by itself."
+
+    def _tell_of_an_outage(self, key: str, text: str) -> None:
+        self._core.chat.tell(Told(key, text, place=Place(GENERAL), author=ENGINEERING_MANAGER))
+        self._told.add(key)
+        self._say(f"for you: {text}")
+
     def _snapshot(self) -> Snapshot:
         epics = self._core.open_epics()
         places = {epic.id: epic.place for epic in epics}
@@ -536,7 +789,7 @@ class Swarm:
         for one in self._core.waiting():
             there = self._core.place(one.ticket)
             assert there is not None
-            if one.role is None:
+            if one.role is None or one.ticket in self._theirs:
                 continue
             key, kind = f"ticket-{one.ticket}", kind_of(one.role, there.level, there.state)
             role, merges = one.role, (one.role, there.level, there.state) == (SWARM, Level.TASK, State.RELEASE)
@@ -544,9 +797,11 @@ class Swarm:
                 continue
             if kind == "start" and can_start and one.ticket not in self._begun:
                 role = SWARM  # which makes the branch first, or brings it up to date
-            if kind == "suite" and there.level == Level.EPIC and self._suite_failed(one.ticket):
-                kind = "ci"
-            if kind in ("suite", "release"):
+            if kind == "suite":
+                kind = self._epic_in_ci(one.ticket) if there.level == Level.EPIC else self._task_in_ci(one.ticket)
+            if kind == "draft" and f"draft-{one.ticket}" in self._active:
+                continue  # the one from before is being closed
+            if kind in ("suite", "project_ci", "draft", "release"):
                 role = SWARM
             if kind == "suite" and self._settings.gates[VERIFY].command is None:
                 continue
@@ -560,7 +815,13 @@ class Swarm:
             where = (place, one.ticket, there.epic, worktree)
             asked = kind == "question"
             who: dict[str, Any] = {"person": self._core.chat.asked(one.ticket) if asked else None, "counts": not asked}
-            waits.append(Wait(key, group, role, *where, one.not_before, into_main=kind == "release", **who))
+            after = [one.not_before]
+            if kind in IN_CI:
+                after.append(self._service.not_before(one.ticket))
+            elif kind == "release":
+                after.append(self._service.merge_not_before(one.ticket))
+            not_before = max((time for time in after if time is not None), default=None)
+            waits.append(Wait(key, group, role, *where, not_before, into_main=kind == "release", **who))
         if not self._only_coders:
             waits += self._who_woke_up() + self._who_wakes_up() + self._to_decide(places)
         return Snapshot(
@@ -618,14 +879,30 @@ class Swarm:
                 continue
             key = f"question-{question.id}"
             self._questions[key], self._kinds[key] = question, "decision"
-            group, place = GROUPS["decision"], places[there.epic]
+            group, place = GROUPS["decision"], places.get(there.epic, 0)  # 0: it's over, and somebody asks about it
             waits.append(Wait(key, group, SWARM, place, question.ticket, there.epic, None, after.not_before))
         return waits
 
-    def _suite_failed(self, epic: int) -> bool:
-        """On exactly what the epic is now, so a CI agent goes on from there."""
-        tree = self._worktrees.central.tree(self._worktrees.tip(epic))
-        return self._core.failed_suite(epic, tree) is not None
+    def _epic_in_ci(self, epic: int) -> Kind:
+        """How far it is. Only what happened to exactly what the epic is now counts."""
+        commit = self._worktrees.tip(epic)
+        tree = self._worktrees.central.tree(commit)
+        failed = self._core.failed_suite(epic, tree)
+        # somebody else can have had the failed jobs run again there
+        if failed is not None and (
+            failed.gate != PROJECT_CI or self._service.requests.checks(commit).state == "failed"
+        ):
+            return "ci"
+        if self._service.remote is None or not is_pushed(self._core, epic, commit):
+            return "suite"
+        only_here = commit in self._service.only_here and not has_passed(self._shop, self._core, tree)
+        return "suite" if only_here else "project_ci"
+
+    def _task_in_ci(self, task: int) -> Kind:
+        if self._service.remote is None or self._settings.gates[VERIFY].where != "project":
+            return "suite"
+        there = self._core.shown(task)
+        return "suite" if there is None or there.commit in self._service.only_here else "draft"
 
     def _start_merge(self, wait: Wait) -> None:
         task = self._core.task(wait.ticket)
@@ -653,8 +930,15 @@ class Swarm:
         stop = threading.Event()
         there = (self._shop, work, stop)
         does: EpicWork
-        if kind == "start":
+        base = self._core.main() if kind == "project_ci" else None
+        if base is not None:
+            does = EpicThere(*there, base)
+        elif kind == "draft":
+            does = TaskThere(*there)
+        elif kind == "start":
             does = Begin(*there, self._begun.add)
+        elif kind == "release" and self._service.remote is not None:
+            does = RemoteRelease(*there)
         elif kind == "release":
             does = ReleaseRun(*there, self._held_up, self._folder.half_done, self._stopped_half_way)
         elif kind == "main":
@@ -662,7 +946,7 @@ class Swarm:
         else:
             does = (CiRun if wait.ticket == wait.epic else TaskCiRun)(*there, order(wait))
         thread = self._thread(wait, f"{does.level} {wait.ticket}", does.run)
-        self._active[wait.key] = _Active(wait, thread, stop, work=work.id)
+        self._active[wait.key] = _Active(wait, thread, stop, work=work.id, base=base, draft=kind == "draft")
         thread.start()
 
     def _start_agent(self, wait: Wait, kind: Kind, name: str) -> None:
@@ -740,11 +1024,12 @@ class Swarm:
         assert there is not None
 
         def read(said: str) -> tuple[LlmAnswer, str] | None:
-            answers = decisions.answers(said, question.transitions)
+            answers = decisions.answers(said, decisions.names(question))
             if answers is None:
                 return None
             words = listed([f"{name}: {'yes' if answer else 'no'}" for name, answer in answers.items()])
-            return LlmAnswer(id=f"run-{number}-answer", answers=answers, **about), f"a model decided {words}"
+            asks = question.comment is not None and answers.pop(decisions.ASKS)
+            return LlmAnswer(id=f"run-{number}-answer", answers=answers, asks=asks, **about), f"a model decided {words}"
 
         def save(core: Core, given: LlmAnswer | None, ending: Ending, cost: float | None) -> None:
             """The answer first: when it's saved and the end isn't, the next start ends the run."""
@@ -1021,18 +1306,6 @@ def _short(text: str) -> str:
 def _several(what: str) -> str:
     first, *more = what.split(" ")
     return " ".join([f"{first}s", *more])
-
-
-def _given(news: News) -> MrComment | MrApprovals | None:
-    """What the core gets of it."""
-    there: dict[str, Any] = {"id": f"merge-request-news-{news.number}", "ticket": news.epic}
-    match news.what:
-        case Comment(author, text):
-            return MrComment(**there, author=author, text=text)
-        case Approvals(commit, ok):
-            return MrApprovals(**there, sha=commit, ok=ok)
-        case Merged():
-            return None  # whoever merges it for the swarm hands that in
 
 
 def _merge_id(task: Task) -> str:

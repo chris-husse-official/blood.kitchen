@@ -11,6 +11,8 @@ Kind = Literal["fixed", "code", "llm"]
 
 FINAL = {"done", "cancelled"}
 SHARED = "Shared transitions"
+SEVERAL = "what somebody else does to its merge request"  # the transitions that leave several states
+BACK = "the state the ticket came from"
 
 _ASSUMPTION = r"`([A-Z][a-z]+[A-Z]\w+)`"
 _DECLARED = re.compile(rf"((?:{_ASSUMPTION}(?:, )?)+)( \(code\))?$")
@@ -148,7 +150,13 @@ def _machine(level: Level, sections: dict[str, _Section]) -> DocMachine:
     definitions = _definitions(title, sections)
     own = [_own(level, state, row, definitions) for state, section in states.items() for row in section.rows()]
     _same_as_the_diagram(level, own, sections.get(title), set(states))
-    shared = [t for row in _section(sections, SHARED).rows() for t in _shared(level, row, set(states), definitions)]
+    several = [title for title in (f"{title}: {SEVERAL}", SHARED) if title == SHARED or title in sections]
+    shared = [
+        t
+        for title in several
+        for row in _section(sections, title).rows()
+        for t in _shared(title, level, row, set(states), definitions)
+    ]
     transitions: dict[tuple[str, str], DocTransition] = {}
     for transition in own + shared:
         key = (transition.source, transition.name)
@@ -162,8 +170,10 @@ def _machine(level: Level, sections: dict[str, _Section]) -> DocMachine:
     for state, section in states.items():
         names = [name for source, name in transitions if source == state]
         pairs = _priorities(section, f"{level} {state}", names, names)
-        everywhere = [row[0].strip("`") for row in _section(sections, SHARED).rows()]
-        pairs += _priorities(sections[SHARED], SHARED, everywhere, names)
+        for where in several:  # what was said before wins over "everything else"
+            everywhere = [row[0].strip("`") for row in sections[where].rows()]
+            more = _priorities(sections[where], where, everywhere, names)
+            pairs += [(a, b) for a, b in more if (b, a) not in pairs or b in everywhere]
         priorities[state] = list(dict.fromkeys(pairs))
     return DocMachine(
         {state: DocState([name for name, _ in _declared(section)]) for state, section in states.items()},
@@ -186,21 +196,23 @@ def _own(level: Level, state: str, row: list[str], definitions: dict[str, DocDef
 
 
 def _shared(
-    level: Level, row: list[str], states: set[str], definitions: dict[str, DocDefinition]
+    where: str, level: Level, row: list[str], states: set[str], definitions: dict[str, DocDefinition]
 ) -> Iterator[DocTransition]:
     if len(row) != 5:
-        raise DocumentError(f"{SHARED}: a transition needs a name, from, to, a type and when it applies: {row}")
+        raise DocumentError(f"{where}: a transition needs a name, from, to, a type and when it applies: {row}")
     name, source, to, kind, applies_when = row
     sources = {
         "every state but Done and Cancelled": states - FINAL,
         "every working state but Release": states - FINAL - {"blocked", "release"},
+        "every state from In Progress to Release, and Blocked after that": states - FINAL - {"backlog", "ready"},
+        "ci, and Blocked after that": {"ci", "blocked"},
         "blocked": {"blocked"},
     }
     if source not in sources:
-        raise DocumentError(f"{SHARED}: {name} comes from {source}, and it's not known which states that are")
-    target = None if to == "the state the ticket came from" else to
+        raise DocumentError(f"{where}: {name} comes from {source}, and it's not known which states that are")
+    target = None if to == BACK else to
     if target is not None and target not in states:
-        raise DocumentError(f"{SHARED}: {name} leads to {to}, which is no state of a {level}")
+        raise DocumentError(f"{where}: {name} leads to {to}, which is no state of a {level}")
     for state in sorted(sources[source]):
         yield _transition(level, name, state, target, kind, applies_when, definitions)
 

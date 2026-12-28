@@ -14,7 +14,8 @@ from tests.runner.conftest import Opens
 from tests.support.swarms import HAND_IN, SwarmUnderTest, plan
 
 ENGLISH = "Use British English"
-NOT_AGENTS = {"main", "suite", "release", "decision", "wake"}  # plain code, and the short requests to a model
+# plain code, and the short requests to a model
+NOT_AGENTS = {"main", "suite", "project_ci", "draft", "release", "decision", "wake"}
 
 
 def quiet(there: SwarmUnderTest) -> None:

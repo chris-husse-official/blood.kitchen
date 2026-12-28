@@ -184,6 +184,7 @@ class CiResult(_Work):
     ok: bool
     sha: str
     base: str | None = None  # the version of main an epic was tested on
+    where: Literal["machine", "project"] = "machine"  # project: the whole suite only ran in the project's own CI
     role: str = CI_AGENT
     findings: tuple[Problem, ...] = ()  # the real problems of an epic
     small_fixes: tuple[str, ...] = ()  # what the CI agent fixed itself
@@ -199,6 +200,7 @@ class MergeResult(_Work):
     sha: str | None = None  # what was merged
     base: str | None = None  # the version of main an epic was merged into
     main: str | None = None  # what main is afterwards; None: the merged commit itself
+    other_main: bool = False  # main had moved in the moment of the merge, so it isn't exactly what was tested
     merged: str | None = None  # the commit that a task became on the epic's branch
     role: str = CI_AGENT
     text: str | None = None
@@ -287,6 +289,14 @@ class Note(_Input):
 
 
 @dataclass(frozen=True, kw_only=True)
+class DoesNotFit(_Input):
+    """Some of what somebody pushed to an epic's branch, and you want in the epic, has to be built in."""
+
+    ticket: int
+    problem: Problem
+
+
+@dataclass(frozen=True, kw_only=True)
 class FolderSeen(_Input):
     """What is in the way in the project's folder, and nothing when both are empty."""
 
@@ -308,6 +318,25 @@ class MrComment(_Input):
     ticket: int
     author: str
     text: str
+    news: int | None = None  # the number that the connector gave it. Without one, it can't be answered there
+
+
+@dataclass(frozen=True, kw_only=True)
+class MrChangesRequested(_Input):
+    """A review on the merge request requests changes. It says which, or the text is empty."""
+
+    ticket: int
+    author: str
+    text: str
+    news: int | None = None  # as for a comment
+
+
+@dataclass(frozen=True, kw_only=True)
+class MrReviewWithdrawn(_Input):
+    """What this author requested in a review isn't wanted any more."""
+
+    ticket: int
+    author: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -317,6 +346,28 @@ class MrApprovals(_Input):
     ticket: int
     sha: str
     ok: bool = True
+    needed: bool = True  # the service requires some, whatever the project does. Then an epic waits for them too
+
+
+@dataclass(frozen=True, kw_only=True)
+class MrInterfered(_Input):
+    """Somebody else changed the branch of an epic or of a task's draft, or closed its merge request."""
+
+    ticket: int
+    what: Literal["commits", "closed", "branch_deleted"]
+    by: str
+    commit: str | None  # what the branch is now, after commits
+    commits: tuple[str, ...]  # their titles
+
+
+@dataclass(frozen=True, kw_only=True)
+class MrMergedByHand(_Input):
+    """Somebody else merged the epic's merge request."""
+
+    ticket: int
+    by: str
+    commit: str
+    passed_ci: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -419,6 +470,7 @@ class LlmAnswer(_Input):
     ticket: int
     question: int
     answers: Mapping[str, bool]  # yes or no for each of its transitions
+    asks: bool = False  # whether the comment that the question names asks something
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -449,10 +501,15 @@ type Input = (
     | Reply
     | PassOn
     | Note
+    | DoesNotFit
     | FolderSeen
     | Approval
     | MrComment
+    | MrChangesRequested
+    | MrReviewWithdrawn
     | MrApprovals
+    | MrInterfered
+    | MrMergedByHand
     | Cancel
     | ReplaceTask
     | FailedTry

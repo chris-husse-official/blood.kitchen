@@ -12,16 +12,14 @@ import pytest
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import WriteEpic
 from swarm_cafe.store.db import Store, in_use
-from swarm_cafe.store.versions import CHAIN
-from tests.support.chains import after_ours, chain_of
+from tests.support.chains import after_ours, ours
 from tests.support.commands import Commands, ctrl_c
 
 
 @pytest.fixture
 def ready(ready: Commands, tmp_path: Path) -> Commands:
     """swarm.cafe was updated: its version is 3, and the database still has version 1."""
-    ours = chain_of(tmp_path / "ours", CHAIN.snapshot(1))
-    with Store.open(ready.home().database, chain=ours) as store:
+    with Store.open(ready.home().database, chain=ours(tmp_path / "ours")) as store:
         Core(store, ready.clock).hand_in(WriteEpic(id="wish", title="A shop", text="With carts"))
     ready.chain = after_ours(tmp_path / "chain")
     return ready

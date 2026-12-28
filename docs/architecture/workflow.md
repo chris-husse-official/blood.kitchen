@@ -34,7 +34,12 @@ ticket again. Coming back from Blocked after a question continues where the tick
 Something new is: work has finished or failed, a message has arrived, a related ticket has moved, or the swarm has
 started.
 
-Blocked remembers which state the ticket came from, so a single transition leads back to any of them.
+Blocked remembers which state the ticket came from, so one transition can lead back to any of them. Three do:
+
+- `answered` continues the same visit after a question. After a clash, or when the QA lead's findings went to the dev lead,
+  it starts a new one.
+- `drop-wanted` and `reopen-wanted` start the state again with a new visit. They come after somebody else has changed the
+  branch or the merge request of an epic or a task, and you've said what should happen.
 
 ## 3. Types of transitions
 
@@ -42,10 +47,13 @@ Each type is a plugin that answers one question: does this transition apply?
 
 | Type | How it answers |
 |---|---|
-| fixed | Yes, as soon as the state's work is finished. It has to be the only way out of its state, apart from the shared ones. |
+| fixed | Yes, as soon as the state's work is finished. It has to be the only way out of its state, apart from the shared ones and what somebody else did. |
 | code | A function reads what is saved about the ticket and answers yes or no. |
 | llm | A model reads the transition's definition and what is saved about the ticket, and answers yes or no. |
 
+- The shared transitions are `cancel`, `ask`, `clash` and `answered`. What somebody else did to a branch or a merge request
+  is `merged-by-hand` and `interfered`. These two aren't shared, but they can come while the state's work goes on, and
+  before every other transition.
 - An LLM transition can have conditions in code. The model is only asked when they hold.
 - All LLM transitions that are possible at that moment are asked in one model call, with a yes or no for each.
 - The answers are saved before the machine uses them. One that comes when the ticket has moved on, or when what was asked
@@ -91,7 +99,7 @@ Without running a machine:
 
 - Every state can be reached, and can reach the end.
 - Every state and every transition has a complete definition in the ticket workflow.
-- A fixed transition is the only way out of its state, apart from the shared ones.
+- A fixed transition is the only way out of its state, apart from the shared ones and what somebody else did.
 - An LLM transition has a priority against every transition that can apply at the same time.
 - Every transition has a test that names it.
 - The ticket workflow and the machines in the code match exactly, in both directions.

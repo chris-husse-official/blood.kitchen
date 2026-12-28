@@ -24,12 +24,15 @@ type Kind = Literal[
     "ci",
     "main",
     "suite",
+    "project_ci",
+    "draft",
     "release",
     "decision",
     "wake",
     "session",
 ]
-WITHOUT_WORKTREE: frozenset[Kind] = frozenset({"plan", "question", "release"})  # a reading one, or none
+# a reading one, or none
+WITHOUT_WORKTREE: frozenset[Kind] = frozenset({"plan", "question", "release", "project_ci", "draft"})
 IN_CI: frozenset[Kind] = frozenset({"suite", "ci"})  # they take turns in CI's worktree
 _KINDS: dict[tuple[str, Level, State], Kind] = {
     (CODER, Level.TASK, State.READY): "task",
@@ -38,7 +41,7 @@ _KINDS: dict[tuple[str, Level, State], Kind] = {
     (DEV_LEAD, Level.EPIC, State.IN_PROGRESS): "plan",
     (PRODUCT_MANAGER, Level.EPIC, State.IN_PROGRESS): "conflict",
     (PRODUCT_MANAGER, Level.EPIC, State.READY): "start",
-    # plain code does these first. A CI agent only starts once the suite has failed on an epic
+    # plain code does these first, and the loop knows how far it is. A CI agent only starts once something has failed
     (CI_AGENT, Level.EPIC, State.CI): "suite",
     (CI_AGENT, Level.TASK, State.CI): "suite",
     (CI_AGENT, Level.EPIC, State.RELEASE): "release",
@@ -77,7 +80,7 @@ def part(kind: Kind, run: AgentRun, shop: Shop) -> Part:
             return Fixes(run, shop)
         case "decision" | "wake" | "session":
             raise ValueError(f"{kind} isn't work on a ticket")
-        case "main" | "suite" | "release":
+        case "main" | "suite" | "project_ci" | "draft" | "release":
             raise ValueError(f"no agent does {kind}, that's for plain code")
 
 

@@ -8,6 +8,15 @@ from typing import Any
 
 from swarm_cafe.workflow.types import CODER, Level, State
 
+PROJECT_CI = "the project's CI"  # as a gate, beside those of the settings. None of them can have such a name
+
+
+@dataclass(frozen=True)
+class FailedGate:
+    id: int
+    gate: str
+    file: str
+
 
 @dataclass(frozen=True)
 class Task:
@@ -279,22 +288,48 @@ def release(con: sqlite3.Connection, epic: int) -> Release | None:
     return None if row is None else Release(row["visit"], _text(con, epic)[0], row["sha"], row["base"])
 
 
+def contents(con: sqlite3.Connection, epic: int) -> tuple[str, tuple[str, ...]]:
+    """Its title, and those of the tasks that were built."""
+    query = "SELECT id FROM ticket WHERE epic = ? AND level = 'task' AND state = 'done' ORDER BY id"
+    tasks = con.execute(query, (epic,)).fetchall()
+    return title(con, epic), tuple(title(con, task["id"]) for task in tasks)
+
+
 def listed_fixes(con: sqlite3.Connection, epic: int) -> list[str]:
     """What CI said that it fixed itself in this epic, each time that its result was handed in."""
     rows = con.execute("SELECT small_fixes FROM result WHERE ticket = ? AND kind = 'ci' ORDER BY id", (epic,))
     return [fix for row in rows for fix in json.loads(row[0] or "[]")]
 
 
-def failed_suite(con: sqlite3.Connection, epic: int, tree: str) -> str | None:
-    """The file of the last run of the whole suite on exactly this content, if it failed. Before this visit of CI, or
-    before main moved, it says nothing."""
+def failed_suite(con: sqlite3.Connection, epic: int, tree: str) -> FailedGate | None:
+    """The last of check, the whole suite and the project's CI on exactly this content, if it failed. Before this visit
+    of CI, or before main moved, it says nothing. Neither does it once the CI agent wants its failed jobs to run again.
+    """
     row = con.execute(
-        """SELECT g.ok, g.file FROM gate_run g JOIN ticket t ON t.id = g.ticket
-          WHERE g.ticket = ? AND g.gate = 'verify' AND g.tree = ? AND g.id > t.visit
+        """SELECT g.id, g.gate, g.ok, g.file FROM gate_run g JOIN ticket t ON t.id = g.ticket
+          WHERE g.ticket = ? AND g.gate IN ('check', 'verify', ?) AND g.tree = ? AND g.id > t.visit
             AND g.id > (SELECT coalesce(max(id), 0) FROM main_version) ORDER BY g.id DESC LIMIT 1""",
-        (epic, tree),
+        (epic, PROJECT_CI, tree),
     ).fetchone()
-    return None if row is None or row["ok"] else row["file"]
+    if row is None or row["ok"] or _is_saved(con, again_id(row["id"])):
+        return None
+    return FailedGate(row["id"], row["gate"], row["file"])
+
+
+def failures_there(con: sqlite3.Connection, epic: int) -> int:
+    """How often the project's CI has failed for it in this visit of CI."""
+    query = """SELECT count(*) FROM gate_run g JOIN ticket t ON t.id = g.ticket
+        WHERE g.ticket = ? AND g.gate = ? AND g.id > t.visit AND NOT g.ok"""
+    return con.execute(query, (epic, PROJECT_CI)).fetchone()[0]
+
+
+def again_id(failed: int) -> str:
+    """Of the wish that the jobs behind this failure run again."""
+    return f"gate-{failed}-again"
+
+
+def _is_saved(con: sqlite3.Connection, id: str) -> bool:
+    return con.execute("SELECT 1 FROM outbox WHERE id = ?", (id,)).fetchone() is not None
 
 
 def sending(con: sqlite3.Connection, kind: str) -> list[Sending]:

@@ -36,15 +36,19 @@ Epics, stories and tasks are the same kind of record.
 |---|---|
 | commit | the branch, the commit, and what the coder says about it |
 | check | the commit, the content it ran on, passed or failed, the output, and how long it took |
-| CI | the commit, passed or failed, the output, and how long it took |
+| CI | the commit, passed or failed, whether the whole suite ran on the machine or only in the project's CI, the output, and how long it took |
 | `main` brought in | the version of `main`, whether it fitted, the commit the epic is afterwards, and what check said when it failed |
 | review | the commit, the reviewer's role, approved or not, and the changed tests |
 | finding | what is wrong, where, what would fix it, and what became of it: fixed by a task, solved by the product manager, or accepted by you. For a conflict with `main` also its files, which of them are protected, and the commit that solves those |
 | question | who asks, who is asked, the text, the answer, and each time it was passed on: by whom, to whom and why |
 | protected files changed | the files, the commit, the product manager's work it belongs to, and what check said when it failed |
-| note | who found something out about the ticket, and what. It moves nothing |
+| note | who found something out about the ticket, and what. It moves nothing. The swarm leaves one about what it left out of somebody's commits |
 | approval | who gave it, where, and for which commit |
-| merge | the commit, what it was merged into, and for a task the commit it became on the epic's branch |
+| approvals needed | that the service requires approvals on the epic's merge request, although the project asks for none there, and what the project asked for: none, or yours |
+| change asked for on the merge request | who asks, whether in a comment or in a review that requests changes, the text, the number of its news, and what became of it: no change, withdrawn, or a finding. The text of a review can be empty. For a comment also whether it asks something, once a model has said so |
+| somebody else changed the merge request of an epic, or the draft of a task | the ticket, who, whether they pushed commits, closed it or deleted its branch, the commit and the titles of all commits, and the last question in which you were asked about it |
+| merged by somebody else | who, the commit it became in `main`, and whether it had passed CI |
+| merge | the commit, what it was merged into, whether `main` had moved in that very moment, and for a task the commit it became on the epic's branch |
 
 - **The commit of an epic** is the last one of these: `main` was brought in, the product manager changed protected files, a
   task was merged, or CI handed in its result. CI names the commit it tested, with the `main` it brought in and what it
@@ -60,6 +64,10 @@ Epics, stories and tasks are the same kind of record.
   There is one exception: a late CI run that passed with small fixes still cancels the epic's approval, and its commit is
   the epic's. Its fixes are on the branch, and nobody has approved them.
 - Work that was interrupted leaves no result.
+- **An epic that somebody else merged** is done as it was. For that step, the database doesn't ask for the reviews, CI,
+  the approval, your yes and the swarm's own merge, but only when it's saved that somebody merged it. Everything below
+  the epic still has to be closed. In the same way it takes a merge on another `main` only when the merge says that
+  `main` had moved in that moment.
 
 ## 5. History
 
@@ -96,8 +104,13 @@ Epics, stories and tasks are the same kind of record.
 - Which ticket, message or merge request of ours belongs to which one outside.
 - What still has to be sent. It's saved together with the change it comes from, with an ID of its own, so it's sent even
   after a crash and never twice. A merge that didn't succeed before its epic left Release is marked as given up.
+- What you decided about somebody's commits, until it's done. It's saved with the step that your answer led to, and what
+  the swarm had pushed before them is saved beside it. So both can be done again after a crash.
 - How far each connector has read: the number of the last news that was dealt with. It's saved together with what that news
   led to. News that was refused counts as read too, so it's never handed in again.
+- A merge that a service was asked for stays open with its work until it's known what became of it. The next start asks
+  that first.
+- That you were told about an outage of GitHub or a refused sign-in, so that you're told once, and once when it's over.
 
 ## 8. Runs
 
@@ -109,7 +122,9 @@ Epics, stories and tasks are the same kind of record.
   command and content.
 - A gate run that was stopped, or broke off without a result, isn't saved, because it says nothing about the content.
   Neither is a check that passed while files changed. Only their log stays.
-- When the whole suite passes while files change, it's saved as failed. The end of its log names the files.
+- When the whole suite passes on an epic while files change, it's saved as failed. On a task that is a pass, but only the
+  task's result and the log are saved, and no run of the gate. Otherwise it would count for an epic with the same content.
+  In both cases, the end of the log names the files.
 - An agent's run is saved when it starts and once more when it ends, together with what its work ends with. A gate's run
   is saved when it ends. After that, neither changes.
 - When a failed ticket may be tried again, and which providers can't be used, why and until when. Also when the last
@@ -123,6 +138,8 @@ Epics, stories and tasks are the same kind of record.
 - Settings are a file there you can read and edit, `config.yaml`. The website changes the same file.
 - A new namespace gets the file with all defaults. What you leave out of it has its default too.
 - A list of your own replaces the default one. Nothing of the default list is added to it.
+- `merge` says how an epic gets into `main`: `rebase`, the default, or `commit`, which adds a merge commit
+  ([repository](repository.md), section 8).
 - It's read once, at the start. Everything wrong in it is reported together, each with its place and what is allowed.
 - Sign-ins are kept apart from the settings, in `sign-ins.json`, which only you can read.
 - `swarmcafe login claude` runs `claude setup-token` in a pseudo-terminal, which opens your browser. It takes the token
@@ -131,6 +148,15 @@ Epics, stories and tasks are the same kind of record.
   So the sign-in that Claude Code has on this machine stays as it is.
 - When no browser opens, `login` shows the link and takes the code that the page gives you. After 10 minutes it gives up.
 - Without a terminal, `login` reads a token from standard input.
+- `swarmcafe login github` signs in for the project's repository, so its address has to be in the settings first. It asks
+  you at a terminal which way you want, and doesn't take a token.
+  - **As an app.** A page on `127.0.0.1` has you sign in to GitHub first, and then make an app with exactly the rights that
+    the swarm needs. The app belongs to the owner of the repository. Its key is saved as soon as GitHub gives it, since
+    that happens only once. When the app isn't installed for the repository yet, `login` and `check` give the link, and the
+    next `login` takes the same app. Over SSH, `login` also shows the command that makes the page reachable.
+  - **With your own account.** The token comes from `gh` each time and is never saved. If `gh` isn't signed in, `login`
+    starts its sign-in.
+- `check` tries the sign-in for GitHub. When GitHub can't be reached, it says so, and that is no problem of the settings.
 
 ## 10. What the database refuses
 

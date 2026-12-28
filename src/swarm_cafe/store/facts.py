@@ -1,13 +1,16 @@
 """Loads what is saved about a ticket: everything its transitions look at."""
 
+import json
 import sqlite3
 from dataclasses import replace
 
 from swarm_cafe.workflow.types import (
     PRODUCT_MANAGER,
+    ChangeReview,
     Counts,
     Facts,
     Finding,
+    Interference,
     Judgement,
     Level,
     Result,
@@ -20,7 +23,8 @@ SELECT t.*,
   (SELECT coalesce(max(number), 0) FROM version WHERE ticket = t.id) AS version,
   EXISTS (SELECT 1 FROM agreement a
     WHERE a.ticket = t.id AND a.version = (SELECT max(number) FROM version WHERE ticket = t.id)) AS agreed,
-  (SELECT max(step) FROM move WHERE ticket = t.id AND name <> 'answered' AND to_state <> 'blocked') AS entered,
+  (SELECT max(step) FROM move WHERE ticket = t.id AND to_state <> 'blocked'
+    AND name NOT IN ('answered', 'drop-wanted', 'reopen-wanted')) AS entered,
   (SELECT name FROM move WHERE ticket = t.id AND step = t.step AND to_state = 'blocked') AS blocked_by
 FROM ticket t WHERE t.epic = ? ORDER BY t.id
 """
@@ -37,29 +41,33 @@ FROM open_finding f JOIN ticket t ON t.id = f.ticket
 WHERE t.epic = ? AND t.level <> 'task' AND t.state <> 'cancelled' ORDER BY f.id
 """
 # An approval there doesn't count any more once the epic was In Progress again, or the CI agent had to fix something.
+# But the fix can be there and approved before CI has passed with it. Then the approval is about the same commit.
 # A late CI run counts for that too, unlike any other late result: its fixes are on the branch, and nobody approved them
 _ON_MERGE_REQUEST = """
 WHERE r.id = (
   SELECT max(id) FROM result WHERE ticket = :epic AND kind = 'approval' AND place = 'merge_request'
     AND id > (SELECT coalesce(max(step), 0) FROM move WHERE ticket = :epic AND to_state = 'in_progress')
-    AND id > (SELECT coalesce(max(id), 0) FROM result
-      WHERE ticket = :epic AND kind = 'ci' AND ok = 1 AND json_array_length(small_fixes) > 0))
+    AND NOT EXISTS (SELECT 1 FROM result f
+      WHERE f.ticket = :epic AND f.kind = 'ci' AND f.ok = 1 AND json_array_length(f.small_fixes) > 0
+        AND f.id > result.id AND f.sha IS NOT result.sha))
 """
 # Tasks whose reply was judged to settle the question, and that wait for the worktree
 _ANSWERED = """
 SELECT t.id FROM ticket t
   JOIN llm_question q ON q.ticket = t.id AND q.visit = t.visit JOIN llm_answer a ON a.question = q.id
 WHERE t.epic = ? AND t.level = 'task' AND t.state = 'blocked' AND t.came_from <> 'ready'
-  AND q.about = (SELECT max(id) FROM result WHERE question = t.question) AND json_extract(a.answers, '$.answered') = 1
+  AND q.about = (SELECT max(id) FROM result WHERE question = t.question) AND EXISTS (SELECT 1 FROM json_each(a.answers)
+    WHERE key IN ('answered', 'import-wanted', 'drop-wanted', 'reopen-wanted') AND value = 1)
 """
 # In how many earlier visits of In Progress follow-ups were created, since somebody last decided how it goes on.
 # Planning again what was lost with a cancelled ticket is no round: nobody found anything
 _FOLLOW_UPS = """
 SELECT count(DISTINCT (
   SELECT max(step) FROM move
-  WHERE ticket = :epic AND to_state = 'in_progress' AND name <> 'answered' AND step < c.step))
+  WHERE ticket = :epic AND to_state = 'in_progress' AND step < c.step
+    AND name NOT IN ('answered', 'drop-wanted', 'reopen-wanted')))
 FROM move c JOIN ticket t ON t.id = c.ticket
-WHERE t.epic = :epic AND t.level = 'task' AND c.name = 'created' AND c.step < :visit
+WHERE t.epic = :epic AND t.level = 'task' AND c.name = 'created' AND c.step < :entered
   AND EXISTS (SELECT 1 FROM fixes x JOIN finding f ON f.id = x.finding
     WHERE x.task = t.id AND NOT EXISTS (SELECT 1 FROM step WHERE id = f.event AND name = 'cancel'))
   AND c.step > (SELECT coalesce(max(step), 0) FROM move
@@ -97,6 +105,10 @@ def load(con: sqlite3.Connection, ticket: int) -> Facts:
         passed_on=passed_on is not None,
         replies=replies,
         requests=_requests(con, epic) if is_epic else (),
+        reviews=_reviews(con, epic) if is_epic else (),
+        interference=_interference(con, me) if me.level != Level.STORY else (),
+        merged_by_hand=_merged_by_hand(con, epic),
+        merge_begun=is_epic and me.state == State.RELEASE and (worker is not None or _merging(con, epic)),
         findings=findings,
         judgement=_judgement(con, me) if me.counts_as == State.PRODUCT_REVIEW and not is_epic else None,
         passed=_passed(con, ticket),
@@ -186,8 +198,36 @@ def _results(
 
 
 def _requests(con: sqlite3.Connection, epic: int) -> tuple[tuple[int, str], ...]:
-    query = "SELECT id, author || ': ' || text FROM change_request WHERE epic = ? AND state = 'open' ORDER BY id"
+    query = """SELECT id, author || ': ' || text FROM change_request
+      WHERE epic = ? AND kind = 'comment' AND state = 'open' ORDER BY id"""
     return tuple((row[0], row[1]) for row in con.execute(query, (epic,)))
+
+
+def _reviews(con: sqlite3.Connection, epic: int) -> tuple[ChangeReview, ...]:
+    query = """SELECT id, author, text FROM change_request
+      WHERE epic = ? AND kind = 'review' AND state = 'open' ORDER BY id"""
+    return tuple(ChangeReview(*row) for row in con.execute(query, (epic,)))
+
+
+def _interference(con: sqlite3.Connection, me: Ticket) -> tuple[Interference, ...]:
+    query = """SELECT id, what, who, commits, question FROM interference
+      WHERE ticket = ? AND (question IS NULL OR question = ?) ORDER BY id"""
+    return tuple(
+        Interference(row["id"], row["what"], row["who"], tuple(json.loads(row["commits"])), row["question"] is not None)
+        for row in con.execute(query, (me.id, me.question))
+    )
+
+
+def _merged_by_hand(con: sqlite3.Connection, epic: int) -> str | None:
+    row = con.execute("SELECT who FROM merged_by_hand WHERE epic = ?", (epic,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _merging(con: sqlite3.Connection, epic: int) -> bool:
+    """Whether a merge was sent, and nobody knows yet how it ended."""
+    query = """SELECT 1 FROM outbox WHERE kind = 'merge' AND sent_at IS NULL AND given_up IS NULL
+      AND json_extract(payload, '$.ticket') = ?"""
+    return con.execute(query, (epic,)).fetchone() is not None
 
 
 def _passed(con: sqlite3.Connection, ticket: int) -> dict[str, Result]:
@@ -211,13 +251,17 @@ def _written(con: sqlite3.Connection, epic: int) -> int:
 
 
 def _judgement(con: sqlite3.Connection, story: Ticket) -> Judgement | None:
-    """The review of the epic since the story was built, unless its visit ended in a clash or it came too late."""
+    """The review of the epic since the story was built, unless it came too late or its visit ended without it.
+
+    That's after a clash, and after somebody else changed the epic's branch or its merge request.
+    """
     query = """
         SELECT r.id FROM result r WHERE r.ticket = :epic AND r.kind = 'review' AND r.role = :role AND r.late = 0
           AND r.id > :entered
           AND NOT EXISTS (SELECT 1 FROM move m WHERE m.ticket = :epic AND m.name NOT IN ('ask', 'answered')
             AND m.step > r.visit AND m.step < r.id)
-          AND 'clash' IS NOT (SELECT name FROM move WHERE ticket = :epic AND step > r.id ORDER BY step LIMIT 1)
+          AND coalesce((SELECT name FROM move WHERE ticket = :epic AND step > r.id ORDER BY step LIMIT 1), '')
+            NOT IN ('clash', 'interfered')
         ORDER BY r.id DESC LIMIT 1"""
     row = con.execute(query, {"epic": story.epic, "role": PRODUCT_MANAGER, "entered": story.entered}).fetchone()
     if row is None:
@@ -229,7 +273,8 @@ def _judgement(con: sqlite3.Connection, story: Ticket) -> Judgement | None:
 def _about(con: sqlite3.Connection, me: Ticket, results: tuple[Result, ...], replies: tuple[Result, ...]) -> int:
     said = [result.id for result in (*results, *replies) if result.kind in ("agreement", "reply")]
     if me.level == Level.EPIC:
-        said.append(con.execute("SELECT max(id) FROM change_request WHERE epic = ?", (me.id,)).fetchone()[0] or 0)
+        query = "SELECT max(id) FROM change_request WHERE epic = ? AND kind = 'comment'"  # no model reads the reviews
+        said.append(con.execute(query, (me.id,)).fetchone()[0] or 0)
     return max(said, default=0)
 
 
@@ -256,7 +301,7 @@ def _counts(con: sqlite3.Connection, me: Ticket, results: tuple[Result, ...], fi
     if me.state != State.IN_PROGRESS or me.level == Level.STORY:
         return Counts(tries=tries)
     if me.level == Level.EPIC:
-        values = {"epic": me.id, "visit": me.visit}
+        values = {"epic": me.id, "entered": me.entered}
         return Counts(tries=tries, follow_ups=con.execute(_FOLLOW_UPS, values).fetchone()[0] if findings else 0)
     reviews = con.execute(
         """SELECT count(*) FROM move WHERE ticket = :task AND name IN ('code-findings', 'qa-findings')

@@ -770,6 +770,211 @@ def test_MergedOnLatestMain_also_counts_for_a_merge_of_another_visit(store: Stor
         take(con, epic, "merged", "done", turn=0)
 
 
+@pytest.mark.rule("R7.4-2")
+def test_MergedOnLatestMain_lets_main_move_in_the_moment_of_the_merge(store: Store):
+    world = World()
+    epic = world.epic("release")
+    world.save(store)
+    with refused(store, "MergedOnLatestMain") as con:
+        result(con, epic, "merge", ok=1, sha=SHA, base="m2", other_main=0)
+    with refused(store, "MergedIsWhatPassed") as con:  # it's still the commit that passed
+        result(con, epic, "merge", ok=1, sha="another", base="m2", other_main=1)
+    with store.transaction() as con:
+        result(con, epic, "merge", ok=1, sha=SHA, base="m2", other_main=1)
+        take(con, epic, "merged", "done", turn=0)
+
+
+# ---- what somebody else does to a merge request ---------------------------------------------------------------------
+
+
+def by_hand(con: sqlite3.Connection, epic: int, *below: int, known: bool = True) -> None:
+    """Somebody else has merged the epic, and what is open below it is cancelled."""
+    if known:
+        insert(con, "merged_by_hand", id=event(con), epic=epic, who="Ben", sha="m2", passed_ci=0)
+    step = begin_step(con)
+    for ticket in below:
+        move(con, step, ticket, "cancel", "cancelled")
+    move(con, step, epic, "merged-by-hand", "done", turn=0)
+    end_step(con, step, epic, "merged-by-hand")
+
+
+def merged(con: sqlite3.Connection, epic: int, *below: int, name: str = "merged") -> None:
+    """The same as the swarm's own merge would write it."""
+    result(con, epic, "merge", ok=1, sha=SHA, base=MAIN)
+    step = begin_step(con)
+    for ticket in below:
+        move(con, step, ticket, "cancel", "cancelled")
+    move(con, step, epic, name, "done", turn=0)
+    end_step(con, step, epic, name)
+
+
+@pytest.mark.rule("R9.1-2")
+def test_an_epic_is_only_merged_by_hand_when_somebody_did_it(store: Store):
+    world = World()
+    epic = world.epic()
+    world.save(store)
+    with refused(store, "somebody-merged-it") as con:
+        by_hand(con, epic, known=False)
+    with store.transaction() as con:
+        by_hand(con, epic)
+    with refused(store, "FinalStaysFinal") as con:
+        take(con, epic, "ask", "blocked", came_from="done", question=question(con, epic))
+
+
+@pytest.mark.parametrize(
+    ("broken", "epic_has"),
+    [
+        ("EpicReviewedInOrder", {"passed": [PM, DEV]}),
+        ("ManualNeedsApproval", {"approval": "owner"}),
+        ("MergedOnLatestMain", {}),
+        ("MergedIsWhatPassed", {}),
+        ("StoriesSettledAfterReview", {}),
+    ],
+)
+def test_what_somebody_else_merged_is_done_as_it_was(store: Store, broken: str, epic_has: dict[str, Any]):
+    """From the state in which the swarm's own merge breaks this and nothing else."""
+    world = World()
+    epic = world.epic("release", **{key: value for key, value in epic_has.items() if key != "passed"})
+    world.task(world.story(epic, "done"), "done")
+    world.save(store)
+
+    def breaks(con: sqlite3.Connection) -> None:
+        match broken:
+            case "EpicReviewedInOrder":
+                con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'qa_lead'", (epic,))
+            case "StoriesSettledAfterReview":
+                old = con.execute("SELECT min(id) FROM step").fetchone()[0]
+                finding(con, epic, result(con, epic, "review", visit=old, role=PM, ok=0, sha=SHA, changed_tests="[]"))
+            case "MergedIsWhatPassed":
+                take(con, epic, "merged", "done", turn=0)
+            case "MergedOnLatestMain":
+                result(con, epic, "merge", ok=1, sha=SHA, base="m2")
+            case _:
+                pass
+
+    with refused(store, broken) as con:
+        breaks(con)
+        merged(con, epic)
+    with store.transaction() as con:
+        if broken not in ("MergedIsWhatPassed", "MergedOnLatestMain"):  # there the swarm's own merge is what is wrong
+            breaks(con)
+        by_hand(con, epic)
+    assert state(store, epic) == "done"
+
+
+def test_an_epic_that_you_never_agreed_to_can_be_merged_by_hand(store: Store):
+    world = World()
+    epic = world.epic("backlog", agreed=False)
+    story = world.story(epic, "backlog", agreed=False)
+    world.save(store)
+    with refused(store, "YouAgreedToThisVersion") as con:
+        take(con, epic, "agreed", "ready")
+        take(con, epic, "started", "in_progress")
+    with store.transaction() as con:
+        by_hand(con, epic, story)
+
+
+@pytest.mark.rule("R4.8-1")
+def test_what_is_open_below_an_epic_that_is_merged_by_hand_is_closed(store: Store):
+    world = World()
+    epic = world.epic()
+    story = world.story(epic)
+    task = world.task(story)
+    world.save(store)
+    with refused(store, "NothingOpenInReview") as con:
+        by_hand(con, epic)
+    with refused(store, "CancelledIsClosed") as con:
+        by_hand(con, epic, story)
+    with refused(store, "StoriesSettledAfterReview") as con:
+        by_hand(con, epic, task)
+    with store.transaction() as con:
+        by_hand(con, epic, story, task)
+
+
+def test_a_merge_of_a_task_is_finished_before_its_epic_is_merged_by_hand(store: Store):
+    world = World()
+    epic = world.epic()
+    story = world.story(epic)
+    task = world.task(story, "release")
+    world.save(store)
+    with refused(store, "TaskReleaseIsUndisturbed") as con:
+        by_hand(con, epic, task, story)
+
+
+def interfere(con: sqlite3.Connection, epic: int, came_from: str, **columns: Any) -> int:
+    there = {"came_from": came_from, "question": question(con, epic, "owner"), "turn": 0} | columns
+    con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+    return take(con, epic, "interfered", "blocked", **there)
+
+
+@pytest.mark.rule("R9.1-7")
+def test_an_epic_that_somebody_interfered_with_goes_on_where_it_was(store: Store):
+    world = World()
+    epic = world.epic("qa_review")
+    world.save(store)
+    with refused(store, "BlockedKnowsTheWayBack") as con:
+        interfere(con, epic, "ci")
+    with store.transaction() as con:
+        interfere(con, epic, "qa_review")
+    with refused(store, "BlockedKnowsTheWayBack") as con:  # also when it was blocked already
+        interfere(con, epic, "blocked")
+    with refused(store, "BlockedKnowsTheWayBack") as con:
+        interfere(con, epic, "ci")
+    with store.transaction() as con:
+        interfere(con, epic, "qa_review")
+    with refused(store, "BlockedKnowsTheWayBack") as con:
+        take(con, epic, "drop-wanted", "ci")
+    with store.transaction() as con:
+        take(con, epic, "drop-wanted", "qa_review")
+
+
+@pytest.mark.parametrize("came_from", [None, "release"])
+def test_an_epic_that_was_to_be_merged_goes_through_CI_again(store: Store, came_from: str | None):
+    world = World()
+    epic = world.epic("blocked" if came_from else "release", came_from=came_from, approval="owner")
+    world.save(store)
+    with refused(store, "BlockedKnowsTheWayBack") as con:
+        interfere(con, epic, "release")
+    with store.transaction() as con:
+        interfere(con, epic, "ci")
+        take(con, epic, "drop-wanted", "ci")
+
+
+def test_a_blocked_ticket_is_only_blocked_again_when_somebody_interferes(store: Store):
+    world = World()
+    epic, other = world.epic("blocked", came_from="ci"), world.epic("qa_review")
+    world.save(store)
+    with refused(store, "a-move-changes-the-state") as con:
+        take(con, epic, "ask", "blocked", came_from="ci", question=question(con, epic))
+    with refused(store, "a-move-changes-the-state") as con:  # and no other state is entered again
+        take(con, other, "interfered", "qa_review")
+    with store.transaction() as con:
+        interfere(con, epic, "ci")
+
+
+def test_what_is_known_of_the_merge_request_stays(store: Store):
+    world = World()
+    epic = world.epic("ci")
+    world.save(store)
+    with store.transaction() as con:
+        what = {"what": "commits", "who": "Ben", "sha": "b1", "commits": '["Fix"]'}
+        insert(con, "interference", id=event(con), ticket=epic, **what)
+        insert(con, "merged_by_hand", id=event(con), epic=epic, who="Ben", sha="m2", passed_ci=1)
+        insert(con, "approval_needed", id=event(con), epic=epic, instead_of="owner")
+        insert(con, "change_request", id=event(con), epic=epic, kind="review", author="Eve", text="")
+    changes = {"interference": "who", "merged_by_hand": "who", "approval_needed": "epic", "change_request": "kind"}
+    for table, column in changes.items():
+        for change in (f"DELETE FROM {table}", f"UPDATE {table} SET {column} = {column}"):
+            with refused(store, "what-was-handed-in-stays") as con:
+                con.execute(change)
+    with store.transaction() as con:  # but not how it ended
+        con.execute("UPDATE interference SET question = ?", (question(con, epic, "owner"),))
+        con.execute("UPDATE change_request SET state = 'withdrawn'")
+    for change in ("UPDATE change_request SET state = 'no_change'", "UPDATE interference SET sha = NULL"):
+        with pytest.raises((sqlite3.IntegrityError, Refused)), store.transaction() as con:
+            con.execute(change)
+
+
 @pytest.mark.rule("R7.1-4")
 def test_FindingsAreComplete_is_refused(store: Store):
     world = World()
@@ -827,6 +1032,28 @@ def test_a_line_that_did_not_happen_is_refused(store: Store):
             end_step(con, step, task, "take")
     with refused(store, "history-is-what-happened") as con:  # a new ticket comes from nowhere
         insert(con, "move", step=begin_step(con), ticket=99, name="take", from_state="ready", to_state="in_progress")
+
+
+def test_a_question_to_a_model_asks_something(store: Store):
+    world = World()
+    epic = world.epic("ci")
+    world.save(store)
+
+    def asks(con: sqlite3.Connection, transitions: str, comment: int | None = None) -> None:
+        visit = con.execute("SELECT visit FROM ticket WHERE id = ?", (epic,)).fetchone()[0]
+        about = {"about": visit, "transitions": transitions, "given": "{}", "comment": comment}
+        insert(con, "llm_question", id=event(con), ticket=epic, visit=visit, **about)
+
+    with refused(store, "a-question-asks-something") as con:
+        asks(con, "[]")
+    with store.transaction() as con:
+        comment = event(con)
+        insert(con, "change_request", id=comment, epic=epic, author="ann", text="Why?")
+        asks(con, "[]", comment)
+        asks(con, '["mr-findings"]')
+    for change in ("UPDATE llm_question SET comment = NULL", "UPDATE llm_question SET transitions = '[]'"):
+        with refused(store, "history-only-grows") as con:
+            con.execute(change)
 
 
 def test_a_step_is_over_once_it_is_written(store: Store):
@@ -1015,7 +1242,9 @@ def test_a_world_can_have_a_ticket_in_every_state(tmp_path: Path, level: str):
     machine = document.read(WORKFLOW).machines[level]  # pyright: ignore[reportArgumentType]
     places = [(at, None) for at in machine.states if at != "blocked"]
     # a ticket is only blocked in a state that leads there; from Release, that's an epic waiting for its approval
-    places += [("blocked", at) for of, at, _, to in sorted(defined_moves()) if (of, to) == (level, "blocked")]
+    places += [
+        ("blocked", at) for of, at, _, to in sorted(defined_moves()) if (of, to) == (level, "blocked") and at != to
+    ]
     places = list(dict.fromkeys(places))
     for number, (at, came_from) in enumerate(places):
         world = World()

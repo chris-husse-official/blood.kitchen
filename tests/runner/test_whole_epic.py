@@ -71,7 +71,8 @@ def is_the_same_as_ever(there: SwarmUnderTest, project: Project, before: str) ->
     (epic,) = [row[0] for row in there.all("SELECT id FROM ticket WHERE level = 'epic'")]
     assert set(there.states().values()) == {"done"} and len(there.tasks(epic)) == 1
     assert project.git("log", "-1", "--format=%P", "main").split()[0] == before
-    assert len(project.git("rev-list", "--merges", "main").split()) == 1
+    landed = project.git("log", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main")
+    assert landed.split() == [str(epic)]
     assert len(there.service.opened()) == 1
     said = there.all("SELECT author, text FROM chat_message WHERE told IS NULL ORDER BY id")
     assert said == [(HUMAN, WISH), ("Pam", said[1][1]), (HUMAN, YES), ("Pam", "Fine")] and "It's epic" in said[1][1]

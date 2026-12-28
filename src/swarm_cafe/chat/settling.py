@@ -38,6 +38,12 @@ def _epics_that_wait(con: sqlite3.Connection, place: Place) -> list[int]:
 
 def outcome(con: sqlite3.Connection, message: Message) -> str | None:
     """In words, for whoever answers it. None: there is nothing to say about it."""
+    if message.news is not None:
+        return (
+            f'This was asked on the pull request. Answer it with `swarm message {message.id} "<text>"`, which puts '
+            "your answer there too. So everybody who sees the pull request can read it, and none "
+            "of them knows this chat."
+        )
     if message.author != HUMAN:
         return None
     if message.used_as is None or message.used_for is None:
@@ -51,6 +57,7 @@ def outcome(con: sqlite3.Connection, message: Message) -> str | None:
     question = con.execute(
         """SELECT q.id, a.answers, p.to_role FROM result r
             JOIN llm_question q ON q.ticket = r.ticket AND q.visit = r.visit AND q.about >= r.id
+              AND q.transitions <> '[]'
             LEFT JOIN llm_answer a ON a.question = q.id LEFT JOIN passed_on p ON p.id = a.id
           WHERE r.id = ? ORDER BY q.id DESC LIMIT 1""",
         (message.id,),
@@ -60,8 +67,12 @@ def outcome(con: sqlite3.Connection, message: Message) -> str | None:
         to = question["to_role"]
         goes_on = "" if to is None else f" So the question was passed on to the {to.replace('_', ' ')}, who is tagged."
         return f"{_decided(true, counts, ticket)}{goes_on} {now}"
+    why = None
     if _moved_on(con, message.id):
         why = f"the {there.level} has moved on before a model decided whether it settles that"
+    elif message.used_as == "approval" and stored.load(con, message.used_for).epic.approval != "owner":
+        why = "it needs approvals on its merge request now, and only those count"
+    if why is not None:
         return f"This was taken as {COUNTS_AS[message.used_as]} {ticket}, but it no longer counts: {why}. {now}"
     if question is not None and len(runs.failed(con, question["id"])) >= TRIES:
         how = "Say so, and ask the owner to say it in other words."

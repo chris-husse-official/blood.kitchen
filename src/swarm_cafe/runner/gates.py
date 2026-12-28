@@ -47,6 +47,7 @@ class GateRun:
     lines: int  # how many those are
     tail: tuple[str, ...]
     why: str  # it has no result of its own. Empty when it has one
+    left_out: bool = False  # it's the suite of a task, which passed and changed files. Those are thrown away
 
 
 class Turnstile:
@@ -184,7 +185,8 @@ class Gates:
             job = runs.job((sys.executable, str(SOURCE / "gate.py")), str(file), variables)
             yield partial(self._machine.start, job), file
             return
-        _, variables = package_folders(self._home.caches, self._settings.tools)
+        in_ci = runs.folder == self._home.ci_worktree  # of the CI agent, whose container has CI's package folders
+        _, variables = package_folders(self._home.ci_caches if in_ci else self._home.caches, self._settings.tools)
         with self._crew.coder() if container is None else nullcontext(container) as there:
             job = runs.job((PYTHON, f"{INSIDE}/gate.py"), f"{LIVES}/{back}", variables)
             yield partial(there.run, job), there.folder / back

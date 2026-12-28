@@ -1,6 +1,7 @@
 """The way of an epic through CI and Release: the whole suite on the machine, and the merge into main."""
 
 import json
+import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from swarm_cafe.core.inputs import MainMoved, NotAllowed
+from swarm_cafe.core.inputs import MainMoved, NotAllowed, StoryText
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.runner.epic_work import latest_main
 from swarm_cafe.runner.request import ticket
@@ -34,6 +35,11 @@ def head(project: Project) -> str:
     return project.git("rev-parse", "main")
 
 
+def landed(project: Project) -> list[str]:
+    """The epics in main, the last one first. Each is there with one commit."""
+    return project.git("log", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main").split()
+
+
 def results(there: SwarmUnderTest, epic: int) -> list[tuple[Any, ...]]:
     """What CI said, and what was fixed."""
     query = "SELECT ok, small_fixes FROM result WHERE ticket = ? AND kind = 'ci' ORDER BY id"
@@ -54,11 +60,9 @@ def test_an_epic_that_passes_is_merged_without_an_agent(running_swarm: SwarmUnde
     until_done(there, epic)
     assert there.ends(epic, CI_AGENT) == [] and there.gates(epic, "verify") == [1]
     assert (there.home.holders / "verify" / "1.holder").read_text() == f"default, epic {epic}"
-    assert project.git("rev-list", "--merges", "main").split() == [head(project)]
-    main, passed = project.git("log", "-1", "--format=%P", "main").split()
-    assert main == before and results(there, epic) == [(1, [])]
-    assert there.one("SELECT sha FROM result WHERE ticket = ? AND kind = 'ci'", epic) == passed
-    assert project.git("diff", "main", passed) == ""
+    passed = there.one("SELECT sha FROM result WHERE ticket = ? AND kind = 'ci'", epic)
+    assert head(project) == passed and project.git("log", "-1", "--format=%P", "main") == before
+    assert results(there, epic) == [(1, [])]
     assert (project.path / f"built-{there.tasks(epic)[0]}").exists() and project.git("status", "--porcelain") == ""
     (request,) = there.service.opened()
     assert (request.epic, request.title, request.commit, request.merged) == (epic, "An epic", passed, head(project))
@@ -66,6 +70,63 @@ def test_an_epic_that_passes_is_merged_without_an_agent(running_swarm: SwarmUnde
     query = "SELECT visit FROM result WHERE kind IN ('ci', 'merge') AND ticket = ? ORDER BY id"
     ci, release = (visit for (visit,) in there.all(query, epic))
     assert sent == [(f"epic-{epic}-visit-{ci}-open", 1), (f"epic-{epic}-visit-{release}-merge", 1)]
+
+
+@pytest.mark.rule("R7.4-1", "R7.4-2")
+def test_main_has_one_commit_for_an_epic(running_swarm: SwarmUnderTest, project: Project):
+    there, before = running_swarm, head(project)
+    epic = there.agreed(stories=[StoryText(title, "What it does", {1: "It works"}) for title in ("One", "Two")])
+    until_done(there, epic)
+    assert len(there.tasks(epic)) == 2 and landed(project) == [str(epic)]
+    assert project.git("log", "-1", "--format=%P", "main") == before
+    assert there.one("SELECT sha FROM result WHERE ticket = ? AND kind = 'ci'", epic) == head(project)
+    titles = [there.core.shown(task).title for task in there.tasks(epic)]  # pyright: ignore[reportOptionalMemberAccess]
+    lines = project.git("log", "-1", "--format=%B", "main").splitlines()
+    assert lines[0] == "An epic" and lines[2:4] == [f"- {title}" for title in titles]
+
+
+@pytest.mark.rule("R7.4-1")
+def test_with_merge_commit_main_has_both(opens: Opens, project: Project):
+    with opens(merge="commit") as there:
+        before, epic = head(project), there.agreed()
+        until_done(there, epic)
+        passed = there.one("SELECT sha FROM result WHERE ticket = ? AND kind = 'ci'", epic)
+    assert project.git("log", "-1", "--format=%P", "main") == f"{before} {passed}"
+    assert project.git("log", "-1", "--format=%P", passed) == before and project.git("diff", "main", passed) == ""
+
+
+@pytest.mark.rule("R7.3-1")
+def test_the_request_is_opened_after_the_pass(running_swarm: SwarmUnderTest, project: Project):
+    """The suite fails first, and then a fix makes it pass."""
+    there, seen = running_swarm, list[tuple[str, int]]()
+    there.at = lambda point: seen.append((point, len(there.service.opened())))
+    epic = there.agreed(story=script(CODER, BREAKS))
+    until_done(there, epic)
+    assert there.gates(epic, "verify") == [0, 1]
+    opened = next(at for at, (_, count) in enumerate(seen) if count)
+    assert seen[opened] == ("epic is open", 1) and ("fix committed", 0) in seen[:opened]
+    assert ("suite passed", 0) in seen[:opened]
+    (request,) = there.service.opened()
+    assert request.commit == head(project)
+
+
+def test_a_fix_of_the_ci_agent_is_in_the_one_commit(running_swarm: SwarmUnderTest, project: Project):
+    there, before = running_swarm, head(project)
+    epic = there.agreed(story=script(CODER, BREAKS))
+    until_done(there, epic)
+    assert project.git("rev-list", f"{before}..main").split() == [head(project)]
+    assert results(there, epic) == [(1, ["Removed what was broken"])] and not (project.path / "broken").exists()
+
+
+def test_check_of_a_fix_has_the_package_folders_of_ci(running_swarm: SwarmUnderTest, containers: Local):
+    """It runs in the CI agent's container, which sees no others."""
+    there = running_swarm
+    epic = there.agreed(story=script(CODER, BREAKS))
+    until_done(there, epic)
+    checks = [job for job in containers.jobs if job.name.startswith("check-")]
+    in_ci = {job.variables["SCRIPTED"] for job in checks if job.folder == there.home.ci_worktree}
+    others = {job.variables["SCRIPTED"] for job in checks if job.folder != there.home.ci_worktree}
+    assert in_ci == {str(there.home.ci_caches / "scripted")} and others == {str(there.home.caches / "scripted")}
 
 
 @pytest.mark.rule("R9.1-1")
@@ -95,7 +156,7 @@ def test_main_that_moved_meanwhile_is_tested_too(running_swarm: SwarmUnderTest, 
     until_done(there, epic)
     assert there.moves(epic).count("main-moved") == 1 and there.gates(epic, "verify") == [1, 1]
     assert (project.path / "yours").exists() and (project.path / f"built-{there.tasks(epic)[0]}").exists()
-    assert len(project.git("rev-list", "--merges", "main").split()) == 1
+    assert landed(project) == [str(epic)]
 
 
 def test_your_commit_in_the_moment_of_the_merge_stays(running_swarm: SwarmUnderTest, project: Project):
@@ -141,9 +202,8 @@ def test_a_minor_fix_is_listed_and_the_suite_runs_again(running_swarm: SwarmUnde
     shown = there.core.shown(epic)
     assert shown is not None and "- Removed what was broken" in ticket(shown)
     assert not (project.path / "broken").exists()
-    fixed = project.git("rev-parse", "main^2")
-    assert project.git("log", "-1", "--format=%an %s", fixed) == "Cy Removed what was broken"
-    assert there.service.opened()[0].commit == fixed
+    assert "Swarm-Fix: Removed what was broken" in project.git("log", "-1", "--format=%B", "main").splitlines()
+    assert there.service.opened()[0].commit == head(project)
 
 
 def test_a_fix_ends_an_approval(opens: Opens, project: Project):
@@ -250,14 +310,15 @@ def test_a_fix_on_a_branch_that_moved_says_how_to_put_it_back(running_swarm: Swa
     branch = '$(git for-each-ref --format="%(refname)" "refs/heads/swarm/epic-*")'
     hand_in = "swarm hand-in --fix 'Removed what was broken'"
     moves, back = f"{COMMIT}; git update-ref {branch} HEAD", f"git update-ref {branch} HEAD^"
-    lines = f"rm broken\nswarm run '{moves}'\n{hand_in}\nswarm run '{back}'\n{hand_in}"
+    shows = "swarm run 'echo begun at $(git rev-parse HEAD HEAD^{tree})'"
+    lines = f"{shows}\nrm broken\nswarm run '{moves}'\n{hand_in}\nswarm run '{back}'\n{hand_in}"
     epic = there.agreed(story=script(CODER, BREAKS), text=script(CI_AGENT, lines))
     until_done(there, epic)
     tested = there.one("SELECT tree FROM gate_run WHERE ticket = ? AND gate = 'verify' ORDER BY id", epic)
-    before = project.git("rev-parse", "main^2^")
-    assert project.git("rev-parse", f"{before}^{{tree}}") == tested
     said = there.heard(epic, role=CI_AGENT)
-    assert f'`swarm run "git update-ref refs/heads/swarm/epic-{epic} {before}"`, and hand in again' in said
+    begun = re.search(r"begun at (\w{40}) (\w{40})", said)
+    assert begun is not None and begun[2] == tested
+    assert f'`swarm run "git update-ref refs/heads/swarm/epic-{epic} {begun[1]}"`, and hand in again' in said
     assert results(there, epic) == [(1, ["Removed what was broken"])]
 
 
@@ -275,7 +336,6 @@ def test_a_branch_that_the_agent_moved_is_where_the_swarm_had_it(
     text = script(CI_AGENT, agent) + script(CODER, f"rm broken\n{FIXED}")
     epic = there.agreed(story=script(CODER, BREAKS), text=text)
     there.until(lambda: there.state(epic) == "ci")
-    before = there.worktrees.tip(epic)
     if ends == "a crash":
         there.kill("agent works")
         there.restart()
@@ -286,7 +346,8 @@ def test_a_branch_that_the_agent_moved_is_where_the_swarm_had_it(
         there.restart()
     else:
         there.until(lambda: there.ends(epic, CI_AGENT) and there.ends(epic, CI_AGENT) != [None])
-    assert there.worktrees.tip(epic) == before
+    before = re.search(r"at commit (\w{40})", there.requests(epic, 0, role=CI_AGENT)[0])  # where it began
+    assert before is not None and there.worktrees.tip(epic) == before[1]
     there.move_clock(1)
     until_done(there, epic)
     assert "mine" not in there.files(there.git("rev-parse", "origin/main"))
@@ -364,6 +425,63 @@ def test_a_pass_on_changed_files_doesnt_count(opens: Opens):
         assert there.gates(epic, "verify") == [0] and results(there, epic) == [(0, [])]
         told = there.requests(epic, role=CI_AGENT)[0]
         assert "These files changed while verify ran, so its pass doesn't count: a.txt" in told and "fine" in told
+
+
+WRITES = {"check": {"command": "sh check.sh"}, "verify": {"command": "sh verify.sh && ls > files.lock"}}
+TAKES_IT_IN = "swarm verify\nswarm hand-in --fix 'Brought files.lock up to date'"
+
+
+@pytest.mark.rule("R7.3-2")
+def test_what_the_suite_writes_on_purpose_is_a_small_fix(opens: Opens, project: Project):
+    """The CI agent lets the suite write it again and hands it in. On that, the suite changes nothing any more."""
+    with opens(gates=WRITES) as there:
+        epic = there.agreed(text=script(CI_AGENT, TAKES_IT_IN))
+        until_done(there, epic)
+        changed = "These files changed while verify ran, so its pass doesn't count: files.lock"
+        assert changed in there.requests(epic, role=CI_AGENT)[0] and changed in there.heard(epic, role=CI_AGENT)
+        assert there.ends(epic, CI_AGENT) == ["handed_in"] and there.gates(epic, "verify") == [0, 0, 1]
+        assert results(there, epic) == [(1, ["Brought files.lock up to date"])]
+        built = f"built-{there.tasks(epic)[0]}"
+    assert built in (project.path / "files.lock").read_text().split() and landed(project) == [str(epic)]
+
+
+@pytest.mark.rule("R7.4-3")
+def test_two_versions_of_what_the_suite_writes_are_a_conflict(opens: Opens, project: Project):
+    """A coder solves it like any other, the epic is reviewed again, and then the suite writes the file anew."""
+    project.save({"files.lock": "old\n"}, "Written")
+    with opens(gates=WRITES) as there:
+        before = head(project)
+        solves = script(CODER, f"cat files.lock\necho either > files.lock\n{FIXED}")
+        epic = there.agreed(text=f"{solves}\n{script(CI_AGENT, TAKES_IT_IN)}")
+        there.at = lambda point: (
+            project.save({"files.lock": "of another epic\n", "yours": "yours\n"}, "Yours")
+            if point == "merge begins" and head(project) == before
+            else None
+        )
+        until_done(there, epic)
+        first, solving = there.tasks(epic)
+        asked = there.requests(solving)[0]
+        assert "Main comes in with this task" in asked and "files.lock" in asked
+        assert "ci-failed" in there.moves(epic) and there.gates(epic, "verify") == [0, 0, 1] * 2
+        assert there.ends(epic, CI_AGENT) == ["handed_in"] * 2
+    assert {f"built-{first}", "yours"} <= {*(project.path / "files.lock").read_text().split()}
+    assert landed(project) == [str(epic)]
+
+
+@pytest.mark.rule("R6.5-2")
+def test_what_the_suite_writes_for_a_task(opens: Opens, project: Project):
+    """It passes without that. The epic has the same content, and its own suite still runs and decides."""
+    with opens(gates=WRITES) as there:
+        epic = there.epic(f"echo one > one\n{HAND_IN} --require-ci", text=script(CI_AGENT, TAKES_IT_IN))
+        until_done(there, epic)
+        (task,) = there.tasks(epic)
+        assert there.all("SELECT ok, sha FROM result WHERE ticket = ? AND kind = 'ci'", task) == [
+            (1, there.commit_of(task))
+        ]
+        assert "files.lock" in there.one("SELECT output FROM result WHERE ticket = ? AND kind = 'ci'", task)
+        assert there.gates(task, "verify") == [] and len(there.requests(task)) == 1
+        assert there.gates(epic, "verify") == [0, 0, 1] and there.ends(epic, CI_AGENT) == ["handed_in"]
+    assert "one" in (project.path / "files.lock").read_text().split()
 
 
 def test_nothing_of_a_coders_build_is_in_ci(opens: Opens):
@@ -495,7 +613,7 @@ def test_a_merge_that_fails_three_times_goes_back_to_ci(
     """It's tried again first. The suite has passed on exactly this before, so it doesn't run again."""
     there = running_swarm
     epic, failed = there.agreed(), list[str]()
-    take: Callable[[str, str], bool] = there.swarm._folder.take  # pyright: ignore[reportPrivateUsage]
+    take: Callable[[str, str], bool] = there.folder.take
 
     def fails(new: str, old: str) -> bool:
         if len(failed) < 3:
@@ -503,14 +621,14 @@ def test_a_merge_that_fails_three_times_goes_back_to_ci(
             raise GitFailed("no space left")
         return take(new, old)
 
-    monkeypatch.setattr(there.swarm._folder, "take", fails)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(there.folder, "take", fails)
     for number in range(1, 4):
         there.until(lambda number=number: len(failed) == number and not there.tick())
         there.move_clock(10)
     until_done(there, epic)
     assert [text for _, text in there.results(epic, "failure")] == ["no space left"] * 3
     assert there.moves(epic).count("main-moved") == 1 and there.gates(epic, "verify") == [1]
-    assert len(set(failed)) == 1 and len(project.git("rev-list", "--merges", "main").split()) == 1
+    assert len(set(failed)) == 1 and landed(project) == [str(epic)]
 
 
 # ---- a merge that is given up ---------------------------------------------------------------------------------------
@@ -528,7 +646,7 @@ def test_no_merge_is_left_unsent_after_release(
 ):
     there = running_swarm
     epic, begun = there.agreed(), list[str]()
-    take: Callable[[str, str], bool] = there.swarm._folder.take  # pyright: ignore[reportPrivateUsage]
+    take: Callable[[str, str], bool] = there.folder.take
 
     def takes(new: str, old: str) -> bool:
         begun.append(new)
@@ -538,7 +656,7 @@ def test_no_merge_is_left_unsent_after_release(
             raise GitFailed("no space left")
         return take(new, old)
 
-    monkeypatch.setattr(there.swarm._folder, "take", takes)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(there.folder, "take", takes)
     there.until(lambda: begun and not there.tick())
     if way == "cancelled":
         assert merges(there) == [(0, 0)]  # it's tried again
@@ -559,16 +677,16 @@ def test_a_merge_doesnt_begin_once_the_epic_has_left(
     """Main moves in the last moment before the merge is saved. Nobody would give it up afterwards."""
     there = running_swarm
     epic, swarm = there.agreed(), there.swarm
-    merge_commit: Callable[..., str] = swarm._epics.merge_commit  # pyright: ignore[reportPrivateUsage]
+    to_land: Callable[..., str] = swarm._epics.to_land  # pyright: ignore[reportPrivateUsage]
 
     def moves_first(*given: Any) -> str:
         if not (project.path / "yours").exists():
             project.save({"yours": "yours\n"}, "Yours")
             moved = MainMoved(id="yours", sha=head(project))
             swarm._desk.ask(lambda core: (core.hand_in(moved), core.run_until_quiet()))  # pyright: ignore[reportPrivateUsage]
-        return merge_commit(*given)
+        return to_land(*given)
 
-    monkeypatch.setattr(swarm._epics, "merge_commit", moves_first)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(swarm._epics, "to_land", moves_first)  # pyright: ignore[reportPrivateUsage]
     until_done(there, epic)
     assert merges(there) == [(1, 0)] and there.moves(epic).count("main-moved") == 1
 
@@ -654,7 +772,10 @@ def test_refused_news_isnt_repeated_after_a_restart(running_swarm: SwarmUnderTes
 
 # ---- killed ---------------------------------------------------------------------------------------------------------
 
-POINTS = ["epic is open", "suite passed", "fix committed", "merge begins", "main has it", "merge handed in"]
+POINTS = [
+    *("fix committed", "fix is in", "epic is open", "suite passed"),
+    *("merge begins", "main has it", "merge handed in"),
+]
 
 
 @pytest.mark.parametrize("point", each_kill(POINTS, "suite passed", "fix committed"))
@@ -667,7 +788,7 @@ def test_killed_at(running_swarm: SwarmUnderTest, containers: Local, project: Pr
     assert containers.left() == [] and there.swarm._machine.clean() == []  # pyright: ignore[reportPrivateUsage]
     until_done(there, epic)
     assert project.git("log", "-1", "--format=%P", "main").split()[0] == before
-    assert len(project.git("rev-list", "--merges", "main").split()) == 1 and len(there.service.opened()) == 1
+    assert landed(project) == [str(epic)] and len(there.service.opened()) == 1
     assert [fixes for ok, fixes in results(there, epic) if ok] == [["Removed what was broken"]]
     assert there.all("SELECT id FROM result WHERE kind = 'failure'") == []
 
@@ -751,7 +872,7 @@ def test_a_half_done_update_is_finished_before_a_cancel(
     there.move_clock(1)
     until_done(there, epic)
     assert head(project) == commit and project.git("status", "--porcelain") == ""
-    assert len(project.git("rev-list", "--merges", "main").split()) == 1 and "main-moved" not in there.moves(epic)
+    assert landed(project) == [str(epic)] and "main-moved" not in there.moves(epic)
     assert there.results(epic, "failure") == [] and there.core.sending("merge") == []
 
 
@@ -781,7 +902,7 @@ def test_an_update_that_stops_half_way_is_finished_before_a_cancel(
     """Without any crash: Git fails between the files, and can't go on yet."""
     there, before = running_swarm, head(project)
     epic, broken = there.epic(f"echo one > one\n{HAND_IN}"), [True]
-    folder = there.swarm._folder  # pyright: ignore[reportPrivateUsage]
+    folder = there.folder
     git: Callable[..., bytes] = folder._git  # pyright: ignore[reportPrivateUsage]
 
     def fails(*args: str, **options: Any) -> bytes:
@@ -806,7 +927,7 @@ def test_an_update_that_stops_half_way_is_finished_before_a_cancel(
     (project.path / "mine.txt").unlink(missing_ok=True)
     there.move_clock(1)
     until_done(there, epic)
-    assert len(project.git("rev-list", "--merges", "main").split()) == 1 and there.results(epic, "failure") == []
+    assert landed(project) == [str(epic)] and there.results(epic, "failure") == []
 
 
 @pytest.mark.parametrize("fails", ["git", "the merge request", "git, and main can't be read"])
@@ -817,7 +938,7 @@ def test_a_merge_that_is_done_counts_whatever_error_it_reported(
     there = running_swarm
     epic, broken = there.epic(f"echo one > one\n{HAND_IN}"), [True]
     swarm = there.swarm
-    take: Callable[[str, str], bool] = swarm._folder.take  # pyright: ignore[reportPrivateUsage]
+    take: Callable[[str, str], bool] = there.folder.take
     main = swarm._epics.main  # pyright: ignore[reportPrivateUsage]
     merged: list[str] = []
 
@@ -836,7 +957,7 @@ def test_a_merge_that_is_done_counts_whatever_error_it_reported(
             raise GitFailed("no space left")
         return main()
 
-    monkeypatch.setattr(swarm._folder, "take", takes)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(there.folder, "take", takes)
     monkeypatch.setattr(swarm._epics, "main", reads)  # pyright: ignore[reportPrivateUsage]
     if fails == "the merge request":
         monkeypatch.setattr(there.service, "merged", writes)
@@ -857,7 +978,7 @@ def test_the_loop_goes_on_during_a_merge_and_no_epic_gets_room(
     """Git has its lock in the folder meanwhile, which isn't in anybody's way."""
     there = running_swarm
     epic, merges, go_on = there.epic(f"echo one > one\n{HAND_IN}"), threading.Event(), threading.Event()
-    folder, lock = there.swarm._folder, project.path / ".git/index.lock"  # pyright: ignore[reportPrivateUsage]
+    folder, lock = there.folder, project.path / ".git/index.lock"
     git: Callable[..., bytes] = folder._git  # pyright: ignore[reportPrivateUsage]
 
     def slow(*args: str, **options: Any) -> bytes:
@@ -892,7 +1013,7 @@ def test_a_merge_that_was_done_counts_before_another_epic_sees_it(
     """Main has it, but there was an error, and nobody could look. Then you committed, and another epic sees that."""
     there = running_swarm
     epic, broken = there.epic(f"echo one > one\n{HAND_IN}"), list[bool]()
-    take: Callable[[str, str], bool] = there.swarm._folder.take  # pyright: ignore[reportPrivateUsage]
+    take: Callable[[str, str], bool] = there.folder.take
     main = there.swarm._epics.main  # pyright: ignore[reportPrivateUsage]
 
     def takes(new: str, old: str) -> bool:
@@ -905,7 +1026,7 @@ def test_a_merge_that_was_done_counts_before_another_epic_sees_it(
             raise GitFailed("no space left")
         return main()
 
-    monkeypatch.setattr(there.swarm._folder, "take", takes)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(there.folder, "take", takes)
     monkeypatch.setattr(there.swarm._epics, "main", reads)  # pyright: ignore[reportPrivateUsage]
     there.until(lambda: broken and not there.tick())
     broken.clear()

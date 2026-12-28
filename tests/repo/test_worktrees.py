@@ -633,6 +633,22 @@ def test_what_was_reviewed_is_kept_until_the_task_is_over(manager: Manager):
     assert manager.show("for-each-ref", "refs/swarm/reviewed") == ""
 
 
+def test_a_review_after_one_commit_shows_only_what_changed(manager: Manager, project: Project):
+    """The epic was reviewed, became one commit in CI on a newer main, and came back with a follow-up."""
+    for task in (3, 4):
+        manager.build(task, {f"{task}.txt": "x\n"})
+        reviewed = manager.finish(task)
+    manager.keep_reviewed(EPIC, "dev_lead", reviewed)
+    project.save({"main.txt": "1\n"}, "On main")
+    base = manager.follow.main()
+    there = manager.follow.bring_in(EPIC, base)
+    assert there.commit is not None
+    one = manager.follow.as_one(EPIC, there.commit, base, "An epic", ["Task 3", "Task 4"])
+    assert manager.advance(EPIC, there.onto, one, replayed=True)
+    manager.build(5, {"4.txt": "better\n", "5.txt": "x\n"})
+    assert manager.changed_since(EPIC, reviewed, manager.finish(5), task=False) == ["4.txt", "5.txt"]
+
+
 def test_a_copy_has_the_commit_and_the_files_of_whoever_is_working(manager: Manager):
     there = manager.prepare(EPIC, 3)
     write(there.path, {"a.txt": "changed\n", "new.txt": "new\n", "target/x": "built"})

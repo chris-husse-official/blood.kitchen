@@ -6,6 +6,7 @@ from typing import Any
 from swarm_cafe.chat.chat import Newer, Place, Post, React
 from swarm_cafe.chat.reading import Message
 from swarm_cafe.chat.text import references
+from swarm_cafe.connectors.merge_requests import SignInRefused, Unreachable
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import NotAllowed, Note
 from swarm_cafe.core.shown import Shown
@@ -65,7 +66,8 @@ class ChatCommands:
         except Refused as error:
             return _not_sent(error.problems, error.usage)
         assert place is not None
-        post = Post(self._run.id("message"), self._me, place, text, replaces, self._run.number)
+        # with the number of a message, it answers that one
+        post = Post(self._run.id("message"), self._me, place, text, replaces, self._run.number, as_number(alone[0]))
         try:
             event = self._run.write(post)
         except Newer as error:
@@ -193,8 +195,17 @@ class Chats:
         if one is not None and worktrees.central.commit(worktrees.central.epic(one.epic)) is not None:
             commit = worktrees.newest(one.epic, one.id if one.level == Level.TASK else None)
         else:
-            commit = self._shop.epics.main()
+            commit = self._main()
         return worktrees.reading(commit)
+
+    def _main(self) -> str:
+        """The latest one, or the last one that is here while a service is away."""
+        try:
+            return self._shop.epics.main()
+        except Unreachable, SignInRefused:
+            commit = self._shop.epics.last_main()
+            assert commit is not None  # else the swarm wouldn't have started
+            return commit
 
     def _work(self, about: Sequence[Shown]) -> AgentRun | None:
         """What the employee is working on now. Of several the one that the messages are about, if there is one."""

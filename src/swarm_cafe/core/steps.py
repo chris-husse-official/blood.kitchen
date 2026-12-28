@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -19,6 +19,7 @@ from swarm_cafe.workflow.types import (
     Answer,
     Effect,
     Facts,
+    Interference,
     Level,
     Machine,
     Result,
@@ -104,6 +105,8 @@ class Writer:
         values |= {"waits_for": WAITS.get(to), "waits_since": None if to in FINAL else self.id}
         if ticket.level == Level.EPIC:  # an epic keeps its turn only in CI and Release
             values["turn"] = int(ticket.turn and to in (State.CI, State.RELEASE))
+            if ticket.approval != "merge_request" and to != State.DONE and self._approval_needed(ticket.id):
+                approved_there(self.con, ticket.id)  # it came during a merge that didn't go through
         values |= columns
         names = ", ".join(f"{column} = ?" for column in values)
         self.con.execute(f"UPDATE ticket SET {names} WHERE id = ?", [*values.values(), ticket.id])
@@ -111,6 +114,9 @@ class Writer:
         self.con.execute("DELETE FROM pause WHERE ticket = ?", (ticket.id,))
         if ticket.level == Level.EPIC and values["visit"] != ticket.visit and to != State.DONE:
             self._give_up_merge(ticket.id)
+
+    def _approval_needed(self, epic: int) -> bool:
+        return self.con.execute("SELECT 1 FROM approval_needed WHERE epic = ?", (epic,)).fetchone() is not None
 
     def _give_up_merge(self, epic: int) -> None:
         """A merge belongs to one visit of Release. The next one has a merge of its own."""
@@ -170,6 +176,7 @@ class _Taking:
             Effect.ACCEPT_FINDINGS: self._accept_findings,
             Effect.DROP_REVIEW: self._drop_review,
             Effect.CANCEL_BELOW: self._cancel_below,
+            Effect.CANCEL_OPEN: lambda: self._cancel_with_it(below(facts, facts.ticket)),
         }
 
     def run(self, also: Callable[[Writer], None]) -> Step:
@@ -181,7 +188,7 @@ class _Taking:
         if Effect.QUESTION in self.taken.effects:
             columns |= self._question()
         if target == State.BLOCKED:  # findings that need a new plan lead back to In Progress
-            columns["came_from"] = State.IN_PROGRESS if name == "qa-findings-to-lead" else me.state
+            columns["came_from"] = self._way_back()
         worker = self.con.execute(
             "SELECT role, employee FROM work WHERE ticket = ? AND ended IS NULL", (me.id,)
         ).fetchone()
@@ -192,8 +199,17 @@ class _Taking:
         for effect in self.taken.effects:
             if effect in self.effects:
                 self.effects[effect]()
+        self._deal_with_theirs()
         also(self.write)
         return self.write.end(me.epic, me.id, name, self.choice.asked)
+
+    def _way_back(self) -> State:
+        me = self.facts.ticket
+        if self.taken.name == "qa-findings-to-lead":
+            return State.IN_PROGRESS
+        if self.taken.name == "interfered":  # nothing is merged after that without passing CI again
+            return State.CI if me.counts_as == State.RELEASE else me.counts_as
+        return me.state
 
     # ---- questions ----
 
@@ -217,6 +233,9 @@ class _Taking:
                 kind="question",
                 **values,
             )
+        if name == "interfered":  # what you were asked about before, and haven't settled, is part of it again
+            query = "UPDATE interference SET question = ? WHERE ticket = ? AND (question IS NULL OR question = ?)"
+            self.con.execute(query, (number, facts.ticket.id, facts.ticket.question))
         self.write.send(f"question-{number}", "question", ticket=facts.ticket.id, asked=asked, text=text)
         return {"question": number, "waits_for": f"an answer from the {asked}: {text}"}
 
@@ -225,11 +244,27 @@ class _Taking:
             return DEV_LEAD, f"{' and '.join(self.choice.clash)} apply at the same time. How does it go on?"
         if self.taken.name == "needs-approval":
             return OWNER if self.facts.epic.approval == "owner" else COLLEAGUES, "May it be merged?"
+        if self.taken.name == "needs-explanation":
+            who = " and ".join(dict.fromkeys(review.author for review in self.facts.unexplained))
+            return COLLEAGUES, f"{who} requested changes on the merge request without saying which. What should change?"
+        if self.taken.name == "interfered":
+            return OWNER, what_they_did(self.facts.interference, self.facts.ticket.level)
         if self.taken.name == "qa-findings-to-lead":
             return DEV_LEAD, "The QA lead has findings that need a new plan."
         why = stuck(self.facts)
         assert why is not None
         return why[0], f"It's stuck: {why[1]}. How does it go on?"
+
+    def _deal_with_theirs(self) -> None:
+        """You've said what should happen to somebody else's commits: the last one that you were asked about, and all
+        before it. The swarm does that before anything else happens to the ticket."""
+        me, what = self.facts.ticket, {"import-wanted": "import", "drop-wanted": "drop"}.get(self.taken.name)
+        if what is None:
+            return
+        query = """SELECT sha, who FROM interference WHERE ticket = ? AND question = ? AND what = 'commits'
+          ORDER BY id DESC LIMIT 1"""
+        sha, who = self.con.execute(query, (me.id, me.question)).fetchone()
+        self.write.send(f"theirs-{self.write.id}", THEIRS, ticket=me.id, what=what, commit=sha, by=who)
 
     # ---- approvals ----
 
@@ -249,12 +284,13 @@ class _Taking:
         """Any run since the approval counts, also one that has to be repeated, or that was before a clash.
 
         Even a late one counts, the only exception to "a late result counts for nothing": its fixes are on the branch,
-        and nobody has approved them.
+        and nobody has approved them. But when the approval is about the very commit that has the fixes, they were seen.
         """
         self.con.execute(
             """DELETE FROM passed WHERE ticket = ? AND who = 'approval' AND EXISTS (
               SELECT 1 FROM result r WHERE r.ticket = passed.ticket AND r.id > passed.result
-                AND r.kind = 'ci' AND r.ok = 1 AND json_array_length(r.small_fixes) > 0)""",
+                AND r.kind = 'ci' AND r.ok = 1 AND json_array_length(r.small_fixes) > 0
+                AND r.sha IS NOT (SELECT sha FROM result WHERE id = passed.result))""",
             (self.facts.ticket.id,),
         )
 
@@ -282,15 +318,28 @@ class _Taking:
         add_finding(self.con, self.write.id, self.facts.ticket.id, said or "A change", "the epic", "What you asked for")
 
     def _findings_from_requests(self) -> None:
+        """From the comments only when a model said so. A review that requests changes needs no model."""
         names = ("mr-findings", "mr-findings-while-waiting")
-        if not any(name in self.choice.asked and self.choice.asked[name].applies for name in names):
-            return
-        for request, text in self.facts.requests:
-            me = self.facts.ticket.id
-            finding = add_finding(self.con, self.write.id, me, text, "the merge request", "What the comment asks for")
-            self.con.execute(
-                "UPDATE change_request SET state = 'finding', finding = ? WHERE id = ?", (finding, request)
-            )
+        asks = any(name in self.choice.asked and self.choice.asked[name].applies for name in names)
+        found = [(request, text, "What the comment asks for") for request, text in self.facts.requests if asks]
+        says = [review for review in self.facts.reviews if review.text]
+        found += [(review.id, f"{review.author}: {review.text}", "What the review asks for") for review in says]
+        by: dict[str, int] = {}
+        finding = 0
+        for request, text, fix in sorted(found):
+            finding = add_finding(self.con, self.write.id, self.facts.ticket.id, text, "the merge request", fix)
+            self._became(request, finding)
+            query = "SELECT author FROM change_request WHERE id = ?"
+            by[self.con.execute(query, (request,)).fetchone()[0]] = finding
+        # a review that said nothing is explained by its author, or by whoever answered when that was asked
+        explained = self.taken.name == "mr-findings-while-waiting" and self.facts.ticket.blocked_by != "needs-approval"
+        for review in self.facts.reviews:
+            if not review.text and (explained or review.author in by):
+                self._became(review.id, by.get(review.author, finding))
+
+    def _became(self, request: int, finding: int) -> None:
+        query = "UPDATE change_request SET state = 'finding', finding = ? WHERE id = ?"
+        self.con.execute(query, (finding, request))
 
     def _settle(self, findings: list[int], how: str) -> None:
         values = [(how, self.write.id, finding) for finding in findings]
@@ -312,9 +361,7 @@ class _Taking:
     def _cancel_below(self) -> None:
         me = self.facts.ticket
         going = below(self.facts, me)
-        for ticket in going:
-            if ticket.id != me.id:
-                self.write.move(ticket, "cancel", State.CANCELLED)
+        self._cancel_with_it(going)
         # A task of another story, or of the epic, went along: what it was for has to be planned again there
         stay = {ticket.id for ticket in going}
         if me.level == Level.TASK and me.parent is not None:  # its own story gets a new plan in the same step
@@ -326,6 +373,46 @@ class _Taking:
         for parent, tasks in lost.items():
             what = f"Task {', '.join(map(str, tasks))} was cancelled together with ticket {me.id}"
             add_finding(self.con, self.write.id, parent, what, "the plan", "Plan again what it was for")
+
+    def _cancel_with_it(self, going: list[Ticket]) -> None:
+        for ticket in going:
+            if ticket.id != self.facts.ticket.id:
+                self.write.move(ticket, "cancel", State.CANCELLED)
+
+
+THEIRS = "theirs"  # the kind of what is saved about commits of somebody else that are imported or dropped
+COMMITS = 10  # so many titles are shown of what somebody pushed
+
+
+def what_they_did(all_of_it: Sequence[Interference], level: Level) -> str:
+    """What somebody else did to a branch or a merge request, and what you're asked about it."""
+    said: list[str] = []
+    for one in all_of_it:
+        if one.what == "commits":
+            said.append(f"{one.by} pushed {these_commits('to its branch', one.commits)}")
+        else:
+            said.append(f"{one.by} {'closed its merge request' if one.what == 'closed' else 'deleted its branch'}.")
+    if any(one.what == "commits" for one in all_of_it):
+        said.append(f"Should that become part of the {level}, or be thrown away?")
+    else:
+        said.append(f"Should it be opened again, so that the {level} goes on?")
+    if level == Level.EPIC:
+        said.append("If you don't want the epic any more, tell the product manager to cancel it.")
+    return " ".join(said)
+
+
+def these_commits(where: str, titles: Sequence[str]) -> str:
+    """How many somebody pushed `where`, and their titles, as the end of a sentence."""
+    count = f"{len(titles)} commits" if len(titles) > 1 else "a commit"
+    more = [f"and {len(titles) - COMMITS} more"] if len(titles) > COMMITS else []
+    said = "; ".join([*titles[:COMMITS], *more])
+    return f"{count} {where}" + (f": {said}." if said else ".")
+
+
+def approved_there(con: sqlite3.Connection, epic: int) -> None:
+    """From now on, only approvals on its merge request count for it. One of yours doesn't any more."""
+    con.execute("UPDATE ticket SET approval = 'merge_request' WHERE id = ?", (epic,))
+    con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'approval'", (epic,))
 
 
 def agree(con: sqlite3.Connection, event: int, facts: Facts) -> None:

@@ -5,7 +5,7 @@ It never asks a model. What one has to decide is saved as a question, and the an
 
 import json
 import sqlite3
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -22,6 +22,7 @@ from swarm_cafe.core.inputs import FolderSeen, Input, MainMoved, NotAllowed, Pro
 from swarm_cafe.core.runs import NextTry, ProviderWait, Run, Work
 from swarm_cafe.core.shown import (
     Conflict,
+    FailedGate,
     InTheWay,
     MainToBring,
     OpenEpic,
@@ -40,7 +41,12 @@ from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.choose import Choice, choose
 from swarm_cafe.workflow.epic import not_agreed
 from swarm_cafe.workflow.shared import unbuilt
-from swarm_cafe.workflow.types import FINAL, Facts, Level, Machine
+from swarm_cafe.workflow.types import FINAL, Facts, Level, Machine, State
+
+# Comments that can be answered, and no model has said yet whether they ask something. One that is asked alone already
+# stays so, whatever its ticket does
+_UNDECIDED = """r.kind = 'comment' AND r.news IS NOT NULL AND r.asks IS NULL
+  AND NOT EXISTS (SELECT 1 FROM llm_question q WHERE q.comment = r.id AND q.transitions = '[]')"""
 
 
 class _OnlyAsked(Exception):
@@ -184,6 +190,7 @@ class Core:
         steps: list[Step] = []
         while (step := self._next()) is not None:
             steps.append(step)
+        self._ask_about_comments()
         return steps
 
     def _next(self) -> Step | None:
@@ -262,8 +269,35 @@ class Core:
             "merge_request": [text for _, text in facts.requests],
             "findings": [finding.text for finding in facts.findings],
         }
-        what = {"about": facts.about, "transitions": names, "given": json.dumps(given)}
+        what: dict[str, int | str | None] = {"about": facts.about, "transitions": names, "given": json.dumps(given)}
+        what["comment"] = self._comment_to_ask_about(con, facts, choice.open)
         insert(con, "llm_question", id=new_event(con, self._now()), ticket=me.id, visit=me.visit, **what)
+
+    def _comment_to_ask_about(self, con: sqlite3.Connection, facts: Facts, names: Sequence[str]) -> int | None:
+        """The last comment on the merge request, when it's asked now whether it wants a change. So the model also says
+        whether it asks something, unless it was asked that before."""
+        if not facts.requests or not set(names) & set(handin.ON_MERGE_REQUEST):
+            return None
+        query = f"SELECT id FROM change_request r WHERE id = ? AND {_UNDECIDED}"
+        row = con.execute(query, (facts.requests[-1][0],)).fetchone()
+        return None if row is None else row[0]
+
+    def _ask_about_comments(self) -> None:
+        """Whether each comment on a merge request asks something, where that isn't asked together with other things."""
+        with self._store.transaction() as con:
+            query = f"""SELECT r.id, r.epic, r.author || ': ' || r.text AS text, t.visit FROM change_request r
+                JOIN ticket t ON t.id = r.epic WHERE {_UNDECIDED} ORDER BY r.id"""
+            there = con.execute(query).fetchall()
+            if not there:
+                return
+            asked = {one.comment for one in waiting.questions(con, self._machines, self._refused)}
+            for row in there:
+                if row["id"] in asked:
+                    continue
+                given = {"said": [], "question": None, "replies": [], "merge_request": [row["text"]], "findings": []}
+                what = {"about": row["id"], "transitions": "[]", "given": json.dumps(given), "comment": row["id"]}
+                who = {"ticket": row["epic"], "visit": row["visit"]}
+                insert(con, "llm_question", id=new_event(con, self._now()), **who, **what)
 
     # ---- refusals ---------------------------------------------------------------------------------------------------
 
@@ -296,6 +330,11 @@ class Core:
         with self._store.transaction() as con:
             stopped = waking.stopped(con, self.chat.team)
             return told.told(con, self._machines, self._refused, self._clock(), option, self.chat.team, stopped)
+
+    def outage(self, begins: str) -> str | None:
+        """The key of the one that you were told about, and that isn't over as far as you know. `begins`: its kind."""
+        with self._store.transaction() as con:
+            return told.outage(con, begins)
 
     def next_try(self, *, question: int) -> NextTry:
         """Of a model that has to decide this, after runs that failed."""
@@ -348,6 +387,16 @@ class Core:
         """In their order, with what the scheduler has to know about them."""
         with self._store.transaction() as con:
             return shown.open_epics(con)
+
+    def blocked_by(self, ticket: int) -> str | None:
+        """The transition that blocked it. None: it isn't Blocked."""
+        with self._store.transaction() as con:
+            return stored.load(con, ticket).ticket.blocked_by
+
+    def counts_as(self, ticket: int) -> State:
+        """Its state, or the one that it was in before it was blocked."""
+        with self._store.transaction() as con:
+            return stored.load(con, ticket).ticket.counts_as
 
     def is_final(self, ticket: int) -> bool:
         with self._store.transaction() as con:
@@ -405,15 +454,42 @@ class Core:
         with self._store.transaction() as con:
             return con.execute("SELECT visit FROM ticket WHERE id = ?", (ticket,)).fetchone()[0]
 
+    def built_since(self, epic: int) -> int:
+        """The step that brought it to In Progress last. The number is another one each time that it goes back there."""
+        with self._store.transaction() as con:
+            query = "SELECT coalesce(max(step), 0) FROM move WHERE ticket = ? AND to_state = 'in_progress'"
+            return con.execute(query, (epic,)).fetchone()[0]
+
+    def waits_for_colleagues(self, epic: int) -> bool:
+        """Whether it isn't merged without an approval on its merge request."""
+        with self._store.transaction() as con:
+            return con.execute("SELECT approval FROM ticket WHERE id = ?", (epic,)).fetchone()[0] == "merge_request"
+
+    def contents(self, epic: int) -> tuple[str, tuple[str, ...]]:
+        """The epic's title, and those of its tasks that were built."""
+        with self._store.transaction() as con:
+            return shown.contents(con, epic)
+
     def listed_fixes(self, epic: int) -> list[str]:
         """What CI fixed itself in this epic, as far as a result says so."""
         with self._store.transaction() as con:
             return shown.listed_fixes(con, epic)
 
-    def failed_suite(self, epic: int, tree: str) -> str | None:
-        """The file of the whole suite's last run in this visit, if it failed on exactly this content."""
+    def passed_ci(self, epic: int, commit: str) -> bool:
+        """Whether this commit has ever passed CI for the epic."""
+        with self._store.transaction() as con:
+            query = "SELECT 1 FROM result WHERE ticket = ? AND kind = 'ci' AND ok = 1 AND sha = ?"
+            return con.execute(query, (epic, commit)).fetchone() is not None
+
+    def failed_suite(self, epic: int, tree: str) -> FailedGate | None:
+        """What failed last in this visit of CI, if it was on exactly this content."""
         with self._store.transaction() as con:
             return shown.failed_suite(con, epic, tree)
+
+    def failures_there(self, epic: int) -> int:
+        """How often the project's CI has failed in this visit."""
+        with self._store.transaction() as con:
+            return shown.failures_there(con, epic)
 
     def in_the_way(self) -> InTheWay:
         """What is in the way in the project's folder. Meanwhile no epic starts or is merged."""

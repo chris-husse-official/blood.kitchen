@@ -15,7 +15,7 @@ from swarm_cafe.core import inputs as i
 from swarm_cafe.core import runs, shown, waiting
 from swarm_cafe.core.inputs import NotAllowed, need
 from swarm_cafe.core.shown import InTheWay
-from swarm_cafe.core.steps import Writer, add_finding, agree, insert, new_event, take, time_of
+from swarm_cafe.core.steps import Writer, add_finding, agree, approved_there, insert, new_event, take, time_of
 from swarm_cafe.core.waiting import Use
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.choose import choose
@@ -33,9 +33,11 @@ from swarm_cafe.workflow.story import uncovered
 from swarm_cafe.workflow.types import (
     CI_AGENT,
     CODER,
+    COLLEAGUES,
     DEV_LEAD,
     ENGINEERING_MANAGER,
     FINAL,
+    OWN_WAYS_OUT,
     OWNER,
     PRODUCT_MANAGER,
     QA_LEAD,
@@ -127,22 +129,51 @@ def _for_a_ticket(con: sqlite3.Connection, event: int, given: i.Input, machines:
         case i.PassOn():
             _pass_on(con, event, facts, given)
         case i.Note():
-            _by(given.role, *sorted(EMPLOYEES))
+            _by(given.role, SWARM, *sorted(EMPLOYEES))
             need(given.text.strip(), "a note needs a text")
             who = {"role": given.role, "employee": given.employee}
             insert(con, "note", id=event, ticket=given.ticket, text=given.text, **who)
+        case i.DoesNotFit():
+            _of_an_epic(facts)
+            need(facts.ticket.counts_as == S.IN_PROGRESS, f"epic {facts.ticket.id} isn't in In Progress")
+            problem = given.problem
+            add_finding(con, event, facts.ticket.id, problem.what, problem.place, problem.fix)
         case i.ProtectedChanged():
             _protected_changed(con, event, facts, given)
         case i.Approval():
             _approval(con, event, facts, given)
         case i.MrComment():
             _of_an_epic(facts)
-            insert(con, "change_request", id=event, epic=facts.ticket.id, author=given.author, text=given.text)
-        case i.MrApprovals():
+            said = {"author": given.author, "text": given.text, "news": given.news}
+            insert(con, "change_request", id=event, epic=facts.ticket.id, **said)
+        case i.MrChangesRequested():
             _of_an_epic(facts)
-            need(facts.epic.approval == "merge_request", "the epic isn't approved on its merge request")
-            need(facts.epic.counts_as in (S.CI, S.RELEASE), "the epic has no merge request that can be approved")
-            _result(con, event, facts, "approval", ok=int(given.ok), sha=given.sha, place="merge_request")
+            said = {"author": given.author, "text": given.text.strip(), "news": given.news}
+            insert(con, "change_request", id=event, epic=facts.ticket.id, kind="review", **said)
+            _ask_what_should_change(con, event, facts, given)
+        case i.MrReviewWithdrawn():
+            _of_an_epic(facts)
+            query = """UPDATE change_request SET state = 'withdrawn'
+              WHERE epic = ? AND author = ? AND kind = 'review' AND state = 'open'"""
+            con.execute(query, (facts.ticket.id, given.author))
+        case i.MrApprovals():
+            _mr_approvals(con, event, facts, given)
+        case i.MrInterfered():
+            need(facts.ticket.level != L.STORY, "a story has no merge request")
+            _open(facts)
+            need(not _before_it_starts(facts), f"epic {facts.epic.id} hasn't started, so it has no branch yet")
+            # a draft is only there for CI, but what was pushed to it is never forgotten
+            matters = facts.ticket.level == L.EPIC or facts.ticket.counts_as == S.CI or given.what == "commits"
+            need(matters, f"task {facts.ticket.id} isn't in CI, so it needs no draft")
+            need(given.commit or given.what != "commits", "it has to say which commit the branch is now")
+            there = {"what": given.what, "who": given.by, "sha": given.commit, "commits": json.dumps(given.commits)}
+            insert(con, "interference", id=event, ticket=facts.ticket.id, **there)
+        case i.MrMergedByHand():
+            _of_an_epic(facts)
+            _open(facts)
+            need(facts.merged_by_hand is None, f"it's known already that somebody else merged epic {facts.epic.id}")
+            there = {"who": given.by, "sha": given.commit, "passed_ci": int(given.passed_ci)}
+            insert(con, "merged_by_hand", id=event, epic=facts.epic.id, **there)
         case i.Cancel():
             _by(given.role, OWNER, PRODUCT_MANAGER)
             need(facts.ticket.level != L.TASK, "a task is only cancelled together with a new plan")
@@ -211,17 +242,42 @@ def _end_pause(con: sqlite3.Connection, facts: Facts) -> None:
 
 def _llm_answer(con: sqlite3.Connection, event: int, facts: Facts, given: i.LlmAnswer) -> None:
     ticket, number, said = given.ticket, given.question, given.answers
-    query = "SELECT visit, about, transitions FROM llm_question WHERE id = ? AND ticket = ?"
+    query = "SELECT visit, about, transitions, comment FROM llm_question WHERE id = ? AND ticket = ?"
     asked = con.execute(query, (number, ticket)).fetchone()
     need(asked is not None, f"there is no question {number} about ticket {ticket} for a model")
     answered = con.execute("SELECT 1 FROM llm_answer WHERE question = ?", (number,)).fetchone()
     need(answered is None, f"question {number} was answered already")
     names = json.loads(asked["transitions"])
     need(set(said) == set(names), f"asked about {', '.join(names)}, but the answer is {dict(said)}")
+    need(asked["comment"] is not None or not given.asks, f"question {number} isn't about a comment that asks something")
     insert(con, "llm_answer", id=event, question=number, answers=json.dumps(dict(said)))
+    # that stays true, also when the rest comes too late
+    con.execute("UPDATE change_request SET asks = ? WHERE id = ?", (int(given.asks), asked["comment"]))
     fits = (facts.ticket.visit, facts.about) == (asked["visit"], asked["about"])
-    if fits and any(said.get(name) is False for name in ON_MERGE_REQUEST):
-        con.execute("UPDATE change_request SET state = 'no_change' WHERE epic = ? AND state = 'open'", (ticket,))
+    if fits and any(said.get(name) is False for name in ON_MERGE_REQUEST):  # of all that are open
+        query = "UPDATE change_request SET state = 'no_change' WHERE epic = ? AND state = 'open' AND kind = 'comment'"
+        con.execute(query, (ticket,))
+
+
+# ---- on the merge request --------------------------------------------------------------------------------------------
+
+
+def _ask_what_should_change(con: sqlite3.Connection, event: int, facts: Facts, given: i.MrChangesRequested) -> None:
+    """Under each review that doesn't say it, whatever the epic does now, unless its author has said it in another."""
+    says = given.text.strip() or any(review.text for review in facts.reviews if review.author == given.author)
+    if says or given.news is None or facts.ticket.state in FINAL:
+        return
+    text = (
+        f"@{given.author}, this review requests changes and doesn't say which. What should change? The epic isn't "
+        "merged until you say it, or withdraw the review."
+    )
+    reply(con, event, f"explain-{event}", facts.ticket.id, given.news, text)
+
+
+def reply(con: sqlite3.Connection, event: int, id: str, epic: int, to: int, text: str) -> None:
+    """What the swarm says under the news with this number. The loop sends it, once."""
+    payload = json.dumps({"ticket": epic, "to": to, "text": text})
+    insert(con, "outbox", id=id, event=event, kind="reply", payload=payload)
 
 
 # ---- epics and stories ----------------------------------------------------------------------------------------------
@@ -360,6 +416,28 @@ def _agree(con: sqlite3.Connection, event: int, facts: Facts, given: i.Agree) ->
     need(changing, "there is nothing to agree to: the epic is being built")
     _result(con, event, facts, "agreement", role=OWNER, text=given.text)
     agree(con, event, facts)
+
+
+def _mr_approvals(con: sqlite3.Connection, event: int, facts: Facts, given: i.MrApprovals) -> None:
+    """The service can need approvals although the project needs none, or yours. Then the epic waits for them from now
+    on, and only for them."""
+    _of_an_epic(facts)
+    me = facts.epic
+    if me.approval != "merge_request":
+        need(me.approval == "none" or given.needed, "the epic isn't approved on its merge request")
+        if not given.needed:
+            return
+        _open(facts)
+        insert(con, "approval_needed", id=event, epic=me.id, instead_of=me.approval)
+        if not facts.merge_begun:  # else it counts once that is over, see `Writer.move`
+            approved_there(con, me.id)
+            if facts.ticket.blocked_by == "needs-approval":  # you were asked, and don't have to answer any more
+                _passed_on(con, event, facts, SWARM, COLLEAGUES, "approvals are required on the merge request now")
+        if me.counts_as not in (S.CI, S.RELEASE):
+            return
+    else:
+        need(me.counts_as in (S.CI, S.RELEASE), "the epic has no merge request that can be approved")
+    _result(con, event, facts, "approval", ok=int(given.ok), sha=given.sha, place="merge_request")
 
 
 def _approval(con: sqlite3.Connection, event: int, facts: Facts, given: i.Approval) -> None:
@@ -581,6 +659,8 @@ def _take_work(con: sqlite3.Connection, event: int, facts: Facts, given: i.TakeW
     need(facts.worker is None, f"somebody is working on {me.level} {me.id} already")
     above = {me.id, me.parent, me.epic} & facts.cancelling
     need(not above, f"{me.level} {me.id} is being cancelled")
+    over = facts.merged_by_hand is not None and me.state != S.RELEASE  # a task's merge is still finished
+    need(not over, f"somebody else merged epic {me.epic}, so nothing is left to do for it")
     if (me.level, me.state) == (L.EPIC, S.CI):
         need(me.turn, f"it's not the turn of epic {me.id}")
     if (me.level, me.state) == (L.TASK, S.READY):
@@ -751,10 +831,11 @@ def _columns(given: WorkInput) -> dict[str, Any]:
             return who | values | {"changed_tests": tests}
         case i.CiResult():
             ran = {"output": given.output, "seconds": given.seconds, "small_fixes": json.dumps(given.small_fixes)}
-            return who | ran | {"kind": "ci", "ok": int(given.ok), "sha": given.sha, "base": given.base}
+            values = {"kind": "ci", "ok": int(given.ok), "sha": given.sha, "base": given.base, "tested": given.where}
+            return who | ran | values
         case i.MergeResult():
             values = {"kind": "merge", "ok": int(given.ok), "sha": given.sha, "base": given.base}
-            return who | values | {"text": given.text, "merged": given.merged}
+            return who | values | {"text": given.text, "merged": given.merged, "other_main": int(given.other_main)}
         case i.MainBroughtIn():
             values = {"kind": "main_in", "ok": int(given.ok), "base": given.base, "text": given.text}
             return who | values | {"sha": given.sha, "output": given.check_failed}
@@ -994,6 +1075,8 @@ def _ci(con: sqlite3.Connection, facts: Facts, given: i.CiResult) -> None:
 def _merge(con: sqlite3.Connection, facts: Facts, given: i.MergeResult) -> None:
     me = facts.ticket
     _at(facts, (L.EPIC, S.RELEASE), (L.TASK, S.RELEASE))
+    need(me.level == L.EPIC or not given.other_main, "only an epic is merged into main")
+    need(given.ok or not given.other_main, "only a merge that worked can say that main had moved in that moment")
     if not given.ok:
         return
     passed = con.execute("SELECT sha, base FROM mergeable WHERE ticket = ?", (me.id,)).fetchone()
@@ -1001,7 +1084,8 @@ def _merge(con: sqlite3.Connection, facts: Facts, given: i.MergeResult) -> None:
         raise NotAllowed(f"{given.sha} isn't the commit that passed")
     _says_what_it_became(me, given)
     if me.level == L.EPIC:
-        need(passed["base"] == given.base, f"the epic passed CI on {passed['base']}, not on {given.base}")
+        same = given.other_main or passed["base"] == given.base
+        need(same, f"the epic passed CI on {passed['base']}, not on {given.base}")
         need(me.approval == "none" or "approval" in facts.passed, "the merge isn't approved yet")
 
 
@@ -1013,7 +1097,8 @@ def _pass_on(con: sqlite3.Connection, event: int, facts: Facts, given: i.PassOn)
     me, question = facts.ticket, facts.question
     need(me.state == S.BLOCKED and question is not None, f"{me.level} {me.id} doesn't wait for an answer")
     assert question is not None
-    need(me.blocked_by != "needs-approval", f"{me.level} {me.id} waits for an approval, and that isn't passed on")
+    waits_for = OWN_WAYS_OUT.get(me.blocked_by or "")
+    need(waits_for is None, f"{me.level} {me.id} waits for {waits_for}, and that isn't passed on")
     need(me.id not in facts.answered, f"the question of {me.level} {me.id} is settled already")
     if given.work is not None:
         query = "SELECT 1 FROM work WHERE id = ? AND ticket = ? AND ended IS NULL"
@@ -1046,7 +1131,7 @@ def _passed_on(con: sqlite3.Connection, event: int, facts: Facts, by: str, to: s
 def _nobody_can_answer(con: sqlite3.Connection, event: int, facts: Facts, given: i.FailedTry) -> None:
     """After too many failed tries to answer a question, you are asked it."""
     me, question = facts.ticket, facts.question
-    if me.state != S.BLOCKED or question is None or me.blocked_by == "needs-approval" or question.asked == OWNER:
+    if me.state != S.BLOCKED or question is None or me.blocked_by in OWN_WAYS_OUT or question.asked == OWNER:
         return
     if facts.counts.tries + 1 >= TRIES:
         _passed_on(con, event, facts, SWARM, OWNER, given.text)

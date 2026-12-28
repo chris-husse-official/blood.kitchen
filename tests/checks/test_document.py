@@ -24,8 +24,12 @@ def test_every_state_and_transition_is_read():
     machines = document.read(PATH).machines
     assert {level: len(machine.states) for level, machine in machines.items()} == {"epic": 11, "story": 7, "task": 9}
     epic, story, task = machines["epic"], machines["story"], machines["task"]
-    assert names(epic, "ci") == {"ci-passed", "ci-failed", "mr-findings"} | SHARED
-    assert names(epic, "release") == {"main-moved", "merged", "needs-approval", "cancel"}
+    others = {"merged-by-hand", "interfered"}  # what somebody else does, in a table of its own for many states
+    reviewed = {"mr-findings", "mr-changes-requested", "needs-explanation"}
+    assert names(epic, "ci") == {"ci-passed", "ci-failed"} | reviewed | others | SHARED
+    assert names(epic, "release") == {"main-moved", "merged", "needs-approval", "cancel"} | others
+    assert names(epic, "backlog") == {"agreed", "proposal-approved", "merged-by-hand"} | SHARED
+    assert {"merged-by-hand", "interfered", "drop-wanted", "reopen-wanted"} <= names(epic, "blocked")
     assert names(epic, "done") == names(epic, "cancelled") == set()
     assert names(story, "blocked") == {"answered", "cancel"}
     assert (
@@ -36,6 +40,8 @@ def test_every_state_and_transition_is_read():
     assert passed.applies_when.startswith("it's the epic's turn")
     assert task.transitions["blocked", "answered"].target is None
     assert task.transitions["ready", "cancel"].target == "cancelled"
+    assert epic.transitions["blocked", "drop-wanted"].target is None
+    assert epic.transitions["release", "interfered"].target == "blocked"
 
 
 def test_definitions_are_read_and_can_be_shared():
@@ -57,6 +63,8 @@ def test_priorities_are_read():
     assert {("mr-findings", "ci-failed"), ("ci-failed", "ci-passed"), ("mr-findings", "ci-passed")} <= set(ci)
     assert {("cancel", "ask"), ("cancel", "ci-passed"), ("ask", "mr-findings")} <= set(ci)
     assert ("ci-passed", "ci-failed") not in ci
+    assert {("merged-by-hand", "interfered"), ("interfered", "cancel"), ("merged-by-hand", "ci-passed")} <= set(ci)
+    assert not {("cancel", "interfered"), ("cancel", "merged-by-hand"), ("ask", "interfered")} & set(ci)
     blocked = machines["epic"].priorities["blocked"]
     assert {("changes-wanted", "mr-findings-while-waiting"), ("mr-findings-while-waiting", "mr-approved")} <= set(
         blocked

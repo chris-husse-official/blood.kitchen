@@ -28,6 +28,10 @@ prove-all-migrations *args:
 e2e-tests *args:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m pytest tests/e2e -m e2e "$@"
 
+# The GitHub connector and four small epics on the real GitHub, only on demand and only on swarm-cafe/test-project. Needs the file with the trial app in SWARM_GITHUB_APP, and `gh` signed in as somebody who manages that repository
+github-tests *args:
+    @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m pytest tests/github -m github -n 10 --dist worksteal "$@"
+
 # Have a real coder build one task in a repository of yours. The first line of the file is the task's title
 [no-cd]
 try-task repository task-file:

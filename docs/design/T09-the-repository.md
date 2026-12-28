@@ -14,6 +14,11 @@
 - [R9.1-6] While there are uncommitted changes in the folder, the swarm picks up no new epics, and the engineering
   manager tells you.
   (owner 2026-12-26)
+- [R9.1-7] When somebody else changes one of the swarm's branches, the epic is Blocked and you're pinged in the chat.
+  You choose whether the swarm imports that work or drops it. With import, the epic goes through the whole chain of
+  reviews again. With drop, the swarm puts its own last commit back on the branch and the epic goes on in CI. Nothing
+  is dropped before you say so, and only the commits you were told about.
+  (owner 2026-12-27)
 
 ### T9.2 Protected files
 

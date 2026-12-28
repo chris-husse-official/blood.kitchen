@@ -455,8 +455,8 @@ def is_as_it_should_be(there: SwarmUnderTest, detour: Detour) -> None:
     moves = {row[0] for row in there.all("SELECT name FROM move")}
     assert set(detour.moves) <= moves, moves
     # each epic is in main once, and nothing of the others is
-    merges = project.git("log", "--merges", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main")
-    assert sorted(map(int, merges.split())) == done
+    landed = project.git("log", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main")
+    assert sorted(map(int, landed.split())) == done
     assert project.git("status", "--porcelain") == "" and project.git("symbolic-ref", "--short", "HEAD") == "main"
     for name, text in {"broken": None, NOTES: None, **detour.files}.items():
         file = project.path / name

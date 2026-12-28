@@ -3,8 +3,9 @@
 No agent is needed for any of this. Like the worktree manager, it keeps no state but what is in the central copy.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from swarm_cafe.repo.central import NOTHING, Commit, message_for, shown
 from swarm_cafe.repo.worktrees import SOLVED, Checkout, Worktrees
@@ -41,8 +42,9 @@ class Epics:
         as it was, `misfits` names the files, and the conflict comes up again when main is brought in.
         """
         ref = self._central.epic(epic)
+        main = self.main()  # before the lock, since a service can take long to answer
         with self._central.lock:
-            main, tip = self.main(), self._central.commit(ref)
+            tip = self._central.commit(ref)
             if tip is None:
                 self._git.run("update-ref", ref, main, NOTHING)
             elif not self._central.contains(tip, main):
@@ -63,11 +65,14 @@ class Epics:
 
     def main(self) -> str:
         """The latest one."""
-        with self._central.lock:
-            self._central.sync()
-            commit = self._central.commit(self._central.main)
+        self._central.sync()
+        commit = self.last_main()
         assert commit is not None  # fetching it would have failed
         return commit
+
+    def last_main(self) -> str | None:
+        """As it was fetched last. None: it never was."""
+        return self._central.commit(self._central.main)
 
     # ---- bringing in main -------------------------------------------------------------------------------------------
 
@@ -142,11 +147,26 @@ class Epics:
 
     # ---- the end ----------------------------------------------------------------------------------------------------
 
-    def merge_commit(self, epic: int, commit: str, base: str, title: str) -> str:
-        """What main becomes: exactly the content of this commit, with main and the epic as its parents. It's kept."""
-        merge = self._central.commit_tree(self._central.tree(commit), (base, commit), message_for(title, epic))
-        self._central.keep(epic, merge)
-        return merge
+    def as_one(self, epic: int, commit: str, base: str, title: str, tasks: Sequence[str]) -> str:
+        """All of the epic as one commit on this version of main, with the content of `commit`, which has main in it.
+
+        `commit` is kept, and no branch is moved: that's `Worktrees.advance`. If it's that one commit already, it stays.
+        """
+        text = "\n".join([_line(title), "", *(f"- {_line(task)}" for task in tasks)])
+        message = message_for(text, epic, fixes=self._central.fixes(base, commit))
+        if self._central.parents(commit) == (base,) and self._central.message(commit) == message:
+            return commit
+        self._central.keep(epic, commit)
+        return self._central.commit_tree(self._central.tree(commit), (base,), message)
+
+    def to_land(self, epic: int, commit: str, base: str, title: str, how: Literal["rebase", "commit"]) -> str:
+        """What main becomes: the commit that passed, or a merge commit with exactly its content. It's kept."""
+        if how == "commit":
+            commit = self._central.commit_tree(
+                self._central.tree(commit), (base, commit), message_for(_line(title), epic)
+            )
+        self._central.keep(epic, commit)
+        return commit
 
     def end(self, epic: int, tasks: Iterable[int] = ()) -> None:
         """Removes everything of an epic that is merged or cancelled, and of these tasks. Its worktree is free then."""
@@ -168,3 +188,7 @@ class Epics:
         found = self._git.run("for-each-ref", "--format=%(refname)", f"{ref}*").decode().split()
         numbers = {int(number) for one in found if (number := one.removeprefix(ref)).isdecimal()}
         return sorted(numbers | set(self._worktrees.epics()))
+
+
+def _line(title: str) -> str:
+    return " ".join(title.split())

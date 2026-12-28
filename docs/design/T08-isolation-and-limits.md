@@ -31,6 +31,9 @@
 
 ### T8.5 Where the whole suite runs
 
-- [R8.5-1] A project setting says where the whole suite runs: on your machine, which is the default, or in the project's
-  own CI. The epic is a merge request either way.
+- [R8.5-1] Check and the whole suite pass on your machine before the epic is pushed, and are then expected to pass in
+  the project's own CI as well, where it has one. To reduce the load, for example with a busy swarm, a project with its
+  own CI can turn off verify on your machine. Verify then runs only in that CI, where a push to the merge request
+  triggers it. This is a project setting, and it's off unless you turn it on. The epic is a merge request either way.
+  (owner 2026-12-27)
 - [R8.5-2] Only you change that setting.
