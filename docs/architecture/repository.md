@@ -38,24 +38,36 @@
 - Several epics are built at the same time, each in its own worktree.
 - After the epic, the worktree goes to the next one, with everything built in it. A new worktree is only created when none
   is free.
-- An agent that only plans or answers gets a small worktree of its own, with the source code and nothing built.
-  One that answers in the chat gets the newest code of the ticket that it's about, or else of `main`. The worktree is
-  removed when the agent is done.
+- An agent that only plans or answers gets a reading worktree, with the source code and nothing built. No other agent has
+  it at the same time. One that answers in the chat gets the newest code of the ticket that it's about, or else of `main`,
+  or a copy of the files that it's working on itself.
+- Reading worktrees stay and are used again. Such a worktree moves to the wanted commit, so only the files that differ are
+  written, and everything else that the last agent left is removed, also what Git ignores. A new one is only created when
+  none is free, or when one can't be put in order any more. After a restart all of them are free.
+- Which epic has which worktree is noted down in a folder beside the worktrees that no container sees
+  (`worktree-owners`). Versions before kept these files among the worktrees. The first start of this version moves them,
+  so an epic that is half built keeps its worktree and what is unfinished in it. From then on, such a file among the
+  worktrees means nothing.
 
 ## 3. From the machine into the container
 
 - Before an agent starts, its worktree is ready: the right branch is checked out, and what the last request left behind is
   removed, except the build cache.
-- The worktree stays on the machine's disk and is mounted into the container. Nothing is copied.
-- It has the same path in the container as on the machine, and its files belong to the same user. So what is built in one
-  of them can be used in the other.
-- An agent can read the repository's history, but Git's own files are read-only for it: the central copy, and the `.git`
-  file in the worktree that points to it. Otherwise it could leave a hook or a setting there that then runs on the
-  machine.
-- For the same reason, the worktree manager never takes Git settings or hooks from a worktree.
+- The worktrees stay on the machine's disk, and the folder with all of them is mounted into the container. Nothing is
+  copied. A container's mounts can't change while it lives, and its agent works in one worktree after the other.
+- They have the same path in the container as on the machine, and their files belong to the same user. So what is built
+  in one of them can be used in the other.
+- An agent can read the repository's history, but the central copy is read-only for it. Otherwise it could leave a hook or
+  a setting there that then runs on the machine.
+- The `.git` file in a worktree, which points to the central copy, can be changed by an agent. That does no harm: the
+  worktree manager never follows it, and always tells Git itself where the central copy is. It never takes Git settings or
+  hooks from a worktree either. Before the next agent gets the worktree, the file is put right.
+- An agent could also put a link to another folder, such as your home, in place of a worktree. So before the worktree
+  manager does anything in a worktree, it makes sure that it's a folder and no link. If it isn't, nothing is touched where
+  the link leads, and the run has failed. Other epics go on, and the swarm still starts.
 - The package folders from the project's settings, such as Cargo's, are mounted at the machine's path too. With another
   path, everything would be built again.
-- A gate's container gets the same worktree and the same folders as an agent's.
+- The CI agent's container gets CI's worktree and its package folders instead, and none of the others.
 
 ## 4. Branches
 
@@ -85,9 +97,9 @@
 - Plain code does this, without an agent.
 - The task is merged, check runs on the result, and only then does the epic's branch move. If something fails, the epic's
   branch stays as it was.
-- That check runs in a container of its own too, in the epic's worktree, without an agent and without any sign-in. It
-  isn't run again when it has passed on the same content before, which is so whenever the epic's branch hasn't moved
-  since the hand-in.
+- That check runs in the container of an idle coder, in the epic's worktree, without an agent and without any sign-in.
+  When no coder is idle, one more container starts for it. It isn't run again when it has passed on the same content
+  before, which is so whenever the epic's branch hasn't moved since the hand-in.
 - After a conflict or a failed check, the task goes back to a coder with what was said. So it does when files changed
   while check ran, since what would be merged isn't what passed. When the merge couldn't be tried at all, for example
   because Docker isn't running, it's tried again as it is.

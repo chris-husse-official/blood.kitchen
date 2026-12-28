@@ -7,6 +7,9 @@ The parts that name what they read are the heavy ones. dvc.lock remembers with w
 --recorded  runs no heavy part, and fails when one is outdated: for pull requests, which rely on dvc.lock
 
 The proofs of the migrations are in no gate (migrations/prove_all.py).
+
+There are two lanes side by side, each with as many cores as there are. The tests are in one. The computation is in the
+other, at the lowest priority, so it only takes what the tests leave idle. The short parts start at once.
 """
 
 import argparse
@@ -22,14 +25,17 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import TextIOBase
-from typing import TextIO, override
+from typing import Literal, TextIO, override
 
 from checks import records, stamp
 
-CORES = 12  # the most all parts together may use; less where there are fewer
+type Lane = Literal["tests", "computation", "short"]
+
+WORKERS = "{workers}"  # in a command: the number of workers
+FEW = 8  # with fewer cores than this, no two big parts of the tests run side by side
 QUIET = 15.0  # seconds until a running part shows its progress again; with the pauses it stays under 20
 # what always runs also writes down what it saw of the machines, for the part that looks for gaps
-PYTEST = [sys.executable, "-m", "pytest", "-n", "6", "--dist", "worksteal", "--seen", "pytest", "-m"]
+PYTEST = [sys.executable, "-m", "pytest", "-n", WORKERS, "--dist", "worksteal", "--seen", "pytest", "-m"]
 
 # the tests that have no part of their own. Those of the migrations are in migrations/prove_all.py
 ALWAYS = (
@@ -37,108 +43,181 @@ ALWAYS = (
 )
 
 
+def _all(there: int) -> int:
+    return there
+
+
+def _at_most(most: int) -> Callable[[int], int]:
+    return lambda there: min(most, there)
+
+
+def of_15(cores: int) -> Callable[[int], int]:
+    """As many as this of 15 cores, and in proportion for other numbers."""
+    return lambda there: there if there < FEW else there * cores // 15
+
+
 @dataclass(frozen=True)
 class Part:
     command: list[str] | Callable[[], int]
-    cores: int
+    lane: Lane
+    seconds: int  # about how long it takes. The longest starts first
     inputs: list[str] | None  # globs of everything a heavy part reads; None: it's light, and always runs
     gates: set[str]
+    cores: Callable[[int], int] = _all  # of those that are there. A short part counts nowhere
+    workers: Callable[[int], int] | None = None  # None: as many as cores
     after: set[str] = field(default_factory=set[str])  # it starts when these have ended, if they run at all
     covers: str | None = None  # the part that has passed too when this one has
     first: list[str] | None = None  # it runs before the command, which only starts when this has passed
 
 
-# it's loaded with all tests, and wraps functions of the core while they run
-PLUGIN = "tests/conftest.py"
+# it's loaded with all tests, and wraps functions of the core while they run. With what it imports
+PLUGIN = [
+    *("tests/conftest.py", "tests/support/running.py", "tests/support/world.py"),
+    *(f"checks/{name}.py" for name in ("__init__", "coverage", "document", "stamp")),
+]
 # all that the searches of the models read
 MODELS = [
-    PLUGIN,
+    *PLUGIN,
     "docs/implementation/*.tla",
     "docs/implementation/*.cfg",
     *(f"checks/{name}.py" for name in ("broken", "download", "names", "shapes", "tlc")),
     "tests/checks/test_models.py",
 ]
-# all that the comparison of the code with the model reads
+# all that the comparison of the code with the model reads. This file is in no list, since the number of workers
+# changes no result
 CODE = [
     "docs/implementation/workflow.*",
     "src/**/*.py",
     "src/**/*.sql",
-    "checks/*.py",
+    *(
+        f"checks/{name}.py"
+        for name in ("__init__", "compare", "document", "download", "names", "shapes", "tlc", "translate")
+    ),
     "tests/support/world.py",
     "uv.lock",
     ".python-version",
 ]
-# the tests of the comparison. They search the model too, one after another, since the search itself takes 4 cores
+# the tests of the comparison. They search the model too, two searches at a time with 4 cores each
 COMPARED = ["tests/checks/test_compare.py", "tests/checks/test_translate.py"]
-COMPARES_READ = [*CODE, *COMPARED, PLUGIN, "tests/support/running.py"]
+COMPARES_READ = [*CODE, *COMPARED, *PLUGIN]
 COMPARES = [sys.executable, "-m", "pytest", *COMPARED, "-m"]
 # the tests of the replay play a few epics of their own
 REPLAYED = "tests/checks/test_replay.py"
+REPLAY_READS = [*CODE, "checks/replay.py", "docs/implementation/epics.*", "tests/support/*.py", *PLUGIN]
 REPLAYS = [sys.executable, "-m", "pytest", REPLAYED, "-m", "tlc"]
 # the histories themselves aren't committed, so this is all that they come from, and the models
-HISTORIES = [*CODE, "docs/implementation/epics.*", "tests/support/*.py", "tests/epics/*.py", PLUGIN]
+HISTORIES = [*REPLAY_READS, "tests/epics/*.py"]
 # the crashes play whole epics and a conversation, so they read the code and the scripted team. In one of them the whole
 # swarm runs, which also reads its texts
+TEXTS = ["src/**/*.md", "src/**/*.toml"]  # what the swarm tells its agents
 CRASHED_TOO = ["tests/chat/test_crashes.py", "tests/runner/test_whole_epic.py"]
 CRASHED = [
     *CODE,
-    *("src/**/*.md", "src/**/*.toml", "src/**/*.sh"),
+    *TEXTS,
     *("tests/support/*.py", "tests/crash/*.py", *CRASHED_TOO),
     *("tests/repo/conftest.py", "tests/runner/conftest.py", "tests/chat/conftest.py"),
-    PLUGIN,
+    *PLUGIN,
 ]
-CRASHES = [sys.executable, "-m", "pytest", "tests/crash", *CRASHED_TOO, "-n"]
+CRASHES = [
+    *(sys.executable, "-m", "pytest", "tests/crash", *CRASHED_TOO),
+    *("-n", WORKERS, "--dist", "worksteal", "-m"),
+]
 # whole epics with the stand-in for the containers, which play them too
-DETOURED = [*CODE, "tests/support/*.py", "tests/repo/conftest.py", "tests/docker/*.py", PLUGIN]
-DETOURS = [sys.executable, "-m", "pytest", "tests/docker/test_whole_epic.py", "-n", "8", "--dist", "worksteal", "-m"]
+DETOURED = [*CODE, *TEXTS, "tests/support/*.py", "tests/repo/conftest.py", "tests/docker/*.py", *PLUGIN]
+DETOURS = [
+    sys.executable,
+    "-m",
+    "pytest",
+    "tests/docker/test_whole_epic.py",
+    "-n",
+    WORKERS,
+    "--dist",
+    "worksteal",
+    "-m",
+]
 SEARCHES = [sys.executable, "-m", "pytest", "tests/checks/test_models.py", "-m"]
 
+DOCKER = [sys.executable, "-m", "pytest", "tests/docker", "-n", WORKERS, "--dist", "worksteal", "-m", "docker"]
+COMPARE = [sys.executable, "-m", "checks.compare", "--processes", WORKERS]
+BOTH = {"check", "verify"}
+PLAYED = {"pytest", "pytest-all"}  # they leave behind what other parts read
+
+# the seconds are from whole gates on 15 cores
 PARTS: dict[str, Part] = {
-    "pytest": Part([*PYTEST, f"not slow and {ALWAYS}"], 6, None, {"check"}),
-    "pytest-all": Part([*PYTEST, ALWAYS], 6, None, {"verify"}),
+    "pytest": Part([*PYTEST, f"not slow and {ALWAYS}"], "tests", 157, None, {"check"}),
+    "pytest-all": Part(
+        [*PYTEST, ALWAYS], "tests", 436, None, {"verify"}, cores=lambda there: there if there < FEW else there - 4
+    ),
     "gaps": Part(
         [sys.executable, "-m", "pytest", "tests/checks/test_no_gaps.py", "-m", "gaps"],
+        "tests",
         1,
         None,
-        {"check", "verify"},
-        {"pytest", "pytest-all"},
+        BOTH,
+        cores=_at_most(1),
+        after=PLAYED,
     ),
-    "crashes": Part([*CRASHES, "4", "-m", "crash and not slow"], 4, CRASHED, {"check"}),
-    "crashes-all": Part([*CRASHES, "8", "-m", "crash"], 8, CRASHED, {"verify"}, covers="crashes"),
-    "detours": Part([*DETOURS, "detours"], 8, DETOURED, {"verify"}),
-    "migrations": Part([sys.executable, "-m", "migrations.check"], 1, None, {"check"}),
-    "models": Part([*SEARCHES, "tlc and not broken and not finishes"], 4, MODELS, {"check", "verify"}),
-    "finishes": Part([*SEARCHES, "finishes"], 4, MODELS, {"check", "verify"}),
-    "broken": Part([*SEARCHES, "broken", "-n", "4"], 4, MODELS, {"check", "verify"}),
-    "compare-tests": Part([*COMPARES, "tlc and not slow"], 4, COMPARES_READ, {"check"}),
-    "compare-tests-all": Part([*COMPARES, "tlc"], 4, COMPARES_READ, {"verify"}, covers="compare-tests"),
-    "compare": Part([sys.executable, "-m", "checks.compare", "small"], 8, CODE, {"check", "verify"}),
-    "compare-larger": Part([sys.executable, "-m", "checks.compare", "larger"], 8, CODE, {"verify"}),
+    "crashes": Part([*CRASHES, "crash and not slow"], "tests", 60, CRASHED, {"check"}),
+    "crashes-all": Part([*CRASHES, "crash"], "tests", 102, CRASHED, {"verify"}, cores=of_15(7), covers="crashes"),
+    "detours": Part([*DETOURS, "detours"], "tests", 159, DETOURED, {"verify"}, cores=of_15(8)),
+    # Docker, the machine's network and the internet can change without any file of ours. Its tests mostly wait
+    "docker": Part(
+        DOCKER,
+        "tests",
+        398,
+        None,
+        {"verify"},
+        cores=_at_most(4),
+        workers=lambda there: min(there, 4) if there < FEW else 8,
+        first=[sys.executable, "-m", "tests.docker.image"],
+    ),
+    "models": Part([*SEARCHES, "tlc and not broken and not finishes"], "computation", 105, MODELS, BOTH, _at_most(4)),
+    "finishes": Part([*SEARCHES, "finishes"], "computation", 68, MODELS, BOTH, _at_most(4)),
+    "broken": Part([*SEARCHES, "broken", "-n", WORKERS], "computation", 17, MODELS, BOTH, _at_most(4)),
+    "compare-tests": Part(
+        [*COMPARES, "tlc and not slow"], "computation", 60, COMPARES_READ, {"check"}, cores=_at_most(8)
+    ),
+    "compare-tests-all": Part(
+        [*COMPARES, "tlc"],
+        "computation",
+        113,
+        COMPARES_READ,
+        {"verify"},
+        cores=_at_most(8),
+        covers="compare-tests",
+    ),
+    "compare": Part([*COMPARE, "small"], "computation", 57, CODE, BOTH),
+    "compare-larger": Part([*COMPARE, "larger"], "computation", 397, CODE, {"verify"}),
     "replay": Part(
-        [sys.executable, "-m", "checks.replay"], 2, HISTORIES, {"check", "verify"}, {"pytest", "pytest-all"}
+        [sys.executable, "-m", "checks.replay"],
+        "computation",
+        5,
+        HISTORIES,
+        BOTH,
+        cores=_at_most(2),
+        after=PLAYED,
     ),
     "replay-tests": Part(
         REPLAYS,
-        2,
-        [*CODE, "docs/implementation/epics.*", "tests/support/*.py", REPLAYED, PLUGIN],
-        {"check", "verify"},
+        "computation",
+        13,
+        [*REPLAY_READS, REPLAYED],
+        BOTH,
+        cores=_at_most(2),
     ),
-    # Docker, the machine's network and the internet can change without any file of ours
-    "docker": Part([sys.executable, "-m", "pytest", "tests/docker", "-n", "4", "-m", "docker"], 4, None, {"verify"}),
-    "pyright": Part([sys.executable, "-m", "pyright"], 2, None, {"check", "verify"}),
+    "migrations": Part([sys.executable, "-m", "migrations.check"], "short", 12, None, {"check"}),
+    "pyright": Part([sys.executable, "-m", "pyright"], "short", 37, None, BOTH),
     # light, although they read only files: a pull request would leave out a heavy part, and a changed look with it
-    "web-types": Part([sys.executable, "-m", "website", "types"], 1, None, {"check", "verify"}),
-    "web-lint": Part([sys.executable, "-m", "website", "lint"], 1, None, {"check", "verify"}),
-    "web-tests": Part([sys.executable, "-m", "website", "tests"], 2, None, {"check", "verify"}),
-    "pictures": Part(
-        [sys.executable, "-m", "website", "pictures", "check", "--workers", "4"], 4, None, {"check", "verify"}
-    ),
+    "web-types": Part([sys.executable, "-m", "website", "types"], "short", 8, None, BOTH),
+    "web-lint": Part([sys.executable, "-m", "website", "lint"], "short", 4, None, BOTH),
+    "web-tests": Part([sys.executable, "-m", "website", "tests"], "short", 9, None, BOTH),
+    "pictures": Part([sys.executable, "-m", "website", "pictures", "check"], "short", 23, None, BOTH),
     # whether it passes also depends on main, which no input could say
-    "approvals": Part([sys.executable, "-m", "reviews.approvals"], 1, None, {"verify"}),
-    "links": Part(["just", "links-check"], 1, None, {"check", "verify"}),
-    "definitions": Part([sys.executable, "-m", "checks.definitions"], 1, None, {"check", "verify"}),
-    "ruff-check": Part([sys.executable, "-m", "ruff", "check", "."], 1, None, {"check", "verify"}),
-    "ruff-format": Part([sys.executable, "-m", "ruff", "format", "--check", "."], 1, None, {"check", "verify"}),
+    "approvals": Part([sys.executable, "-m", "reviews.approvals"], "short", 1, None, {"verify"}),
+    "links": Part(["just", "links-check"], "short", 2, None, BOTH),
+    "definitions": Part([sys.executable, "-m", "checks.definitions"], "short", 1, None, BOTH),
+    "ruff-check": Part([sys.executable, "-m", "ruff", "check", "."], "short", 1, None, BOTH),
+    "ruff-format": Part([sys.executable, "-m", "ruff", "format", "--check", "."], "short", 1, None, BOTH),
 }
 
 
@@ -159,8 +238,46 @@ def _forget(name: str) -> None:
 
 
 def available_cores() -> int:
-    """The cores to plan with: those this process may use, which can be fewer than the machine has."""
-    return min(CORES, os.process_cpu_count() or 1)
+    """All that this process may use, which can be fewer than the machine has."""
+    return os.process_cpu_count() or 1
+
+
+def leave_core_0() -> None:
+    """For the desktop and everything else on the machine. CI has nothing else to do, so there it takes all.
+
+    What this process starts afterwards keeps to it too.
+    """
+    if not hasattr(os, "sched_setaffinity"):  # macOS
+        return
+    if os.environ.get("CI"):  # `just omc gate run` leaves it free there too. The system ignores cores we may not use
+        os.sched_setaffinity(0, range(os.cpu_count() or 1))
+    elif rest := os.sched_getaffinity(0) - {0}:
+        os.sched_setaffinity(0, rest)
+
+
+def hear_ctrl_c() -> None:
+    """Also when a shell started this with `&`, which makes it and all that it starts ignore Ctrl+C.
+
+    Tests that press it would then wait forever.
+    """
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def takes(part: Part, cores: int) -> int:
+    """What it counts as in its lane, when there are this many cores."""
+    return 0 if part.lane == "short" else max(1, min(part.cores(cores), cores))
+
+
+def command(part: Part, cores: int) -> list[str] | Callable[[], int]:
+    """With the number of workers for this many cores, and at the priority of its lane."""
+    if callable(part.command):
+        return part.command
+    workers = max(1, (part.workers or part.cores)(cores))
+    return [*_priority(part), *(word.replace(WORKERS, str(workers)) for word in part.command)]
+
+
+def _priority(part: Part) -> list[str]:
+    return ["nice", "-n", "19"] if part.lane == "computation" else []
 
 
 def run(
@@ -168,7 +285,7 @@ def run(
     *,
     current: Collection[str] = (),
     passed: Callable[[str], None] = _forget,
-    cores: int = CORES,
+    cores: int | None = None,
     out: Callable[[str], None] = _say,
     clock: Callable[[], float] = time.monotonic,
     pause: float = 1.0,
@@ -176,13 +293,10 @@ def run(
     """Runs all parts, whatever fails, and shows the output of the failed ones at the end.
 
     The heavy parts in `current` are skipped. `passed` hears of each heavy part that passed, unless what it reads has
-    changed meanwhile. A part that wants more than `cores` gets all of them, and so runs alone.
+    changed meanwhile. In each lane, the longest part that still fits into its cores starts first.
     """
-    for name, part in parts.items():
-        if part.cores > CORES:
-            raise ValueError(f"{name} needs {part.cores} cores, and there are {CORES}")
-    takes = {name: min(part.cores, cores) for name, part in parts.items()}
-    waiting = dict(parts)
+    there = available_cores() if cores is None else cores
+    waiting = dict(sorted(parts.items(), key=lambda item: -item[1].seconds))
     running: dict[str, _Running] = {}
     failed: dict[str, str] = {}
     finished: queue.Queue[tuple[str, int]] = queue.Queue()
@@ -190,17 +304,20 @@ def run(
         while waiting or running:
             now = clock()
             for name, part in list(waiting.items()):
-                if part.after & (waiting.keys() | running.keys()):
-                    continue
-                if sum(takes[other] for other in running) + takes[name] > cores:
-                    continue
-                del waiting[name]
                 if name in current:
+                    del waiting[name]
                     out(f"{name} skipped, nothing it reads has changed")
                     continue
+                if part.after & (waiting.keys() | running.keys()):
+                    continue
+                used = sum(takes(parts[other], there) for other in running if parts[other].lane == part.lane)
+                if used + takes(part, there) > there:
+                    continue
+                del waiting[name]
                 digest = None if part.inputs is None else stamp.digest(part.inputs)
                 running[name] = _Running(now, now, digest)
-                threading.Thread(target=_work, args=(name, part, running[name].lines, finished), daemon=True).start()
+                given = (name, part, there, running[name].lines, finished)
+                threading.Thread(target=_work, args=given, daemon=True).start()
             for name, part in running.items():
                 if now - part.shown >= QUIET:
                     part.shown = now
@@ -235,13 +352,14 @@ def _last(lines: list[str]) -> str:
     return f": {last}" if last else ""
 
 
-def _work(name: str, part: Part, lines: list[str], finished: queue.Queue[tuple[str, int]]) -> None:
+def _work(name: str, part: Part, cores: int, lines: list[str], finished: queue.Queue[tuple[str, int]]) -> None:
     code = 1
     sink = _Lines(lines)
     _threads.sink = sink
     try:
-        first = _command(part.first, lines) if part.first else 0
-        code = first or (part.command() if callable(part.command) else _command(part.command, lines))
+        first = _started([*_priority(part), *part.first], lines) if part.first else 0
+        does = command(part, cores)
+        code = first or (does() if callable(does) else _started(does, lines))
     except BaseException:
         sink.write(traceback.format_exc())
     finally:
@@ -249,9 +367,9 @@ def _work(name: str, part: Part, lines: list[str], finished: queue.Queue[tuple[s
         finished.put((name, code))
 
 
-def _command(command: list[str], lines: list[str]) -> int:
+def _started(words: list[str], lines: list[str]) -> int:
     with subprocess.Popen(
-        command,
+        words,
         cwd=stamp.ROOT,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -338,11 +456,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         _say(str(failed))
         return 1
     if options.full:
-        return run(parts, passed=_save, cores=available_cores())
+        return run(parts, passed=_save)
     if options.gate == "verify" and not options.recorded:
         current = {name for name, part in parts.items() if part.inputs is not None and name not in outdated}
-        return run(parts, current=current, passed=_save, cores=available_cores())
-    code = run({name: part for name, part in parts.items() if part.inputs is None}, cores=available_cores())
+        return run(parts, current=current, passed=_save)
+    code = run({name: part for name, part in parts.items() if part.inputs is None})
     for name, why in outdated.items():
         _say(f"{name} is outdated: {why}")
     if outdated:
@@ -357,4 +475,6 @@ def _stopped(*_: object) -> None:
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stopped)
+    hear_ctrl_c()
+    leave_core_0()
     sys.exit(main())

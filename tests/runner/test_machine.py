@@ -15,12 +15,12 @@ from tests.support.gates import until
 from tests.support.swarms import Scripted
 
 # A child that left its group and doesn't mind a hang-up, and a child of that one. Their numbers are in files
-AWAY = "nohup setsid sh -c 'echo $$ > child; sleep 60 & echo $! > grandchild; wait' > away.log 2>&1 &"
+AWAY = "nohup setsid sh -c 'echo $$ > child; sleep 1000 & echo $! > grandchild; wait' > away.log 2>&1 &"
 BEGUN = "while [ ! -s grandchild ]; do sleep 0.02; done; echo begun"
 
 
 def job(folder: Path, command: str, name: str = "verify-1-1") -> Job:
-    return Job(name, ("sh", "-c", command), folder, (), {"PLACE": "here"}, {})
+    return Job(name, ("sh", "-c", command), folder, {"PLACE": "here"}, {})
 
 
 def alive(folder: Path) -> list[str]:
@@ -29,7 +29,7 @@ def alive(folder: Path) -> list[str]:
 
 def begin(machine: Machine, folder: Path, name: str = "verify-1-1"):
     lines: list[str] = []
-    running = machine.start(job(folder, f"{AWAY} {BEGUN}; sleep 60", name), lines.append)
+    running = machine.start(job(folder, f"{AWAY} {BEGUN}; sleep 1000", name), lines.append)
     until(lambda: "begun" in lines)
     assert alive(folder) == ["child", "grandchild"]
     return running
@@ -44,7 +44,7 @@ def test_everything_ends_with_the_job(tmp_path: Path, end: str):
         assert running.wait(0) == -signal.SIGKILL
     else:
         lines: list[str] = []
-        assert machine.start(job(tmp_path, f"{AWAY} {BEGUN}; exit 3"), lines.append).wait(30) == 3
+        assert machine.start(job(tmp_path, f"{AWAY} {BEGUN}; exit 3"), lines.append).wait(60) == 3
         assert lines == ["begun"]
     assert alive(tmp_path) == []
 
@@ -84,7 +84,7 @@ def test_no_sign_in_is_in_its_environment():
     given = {"PATH": os.environ["PATH"], "SCRIPTED_SIGN_IN": "secret", "VIRTUAL_ENV": "/swarm", "LANG": "C"}
     base = environment(given, {"scripted": Scripted("scripted", Path("/"))})
     lines: list[str] = []
-    assert Machine("one", base).start(job(Path("/"), "env"), lines.append).wait(30) == 0
+    assert Machine("one", base).start(job(Path("/"), "env"), lines.append).wait(60) == 0
     found = dict(line.split("=", 1) for line in lines)
     assert "SCRIPTED_SIGN_IN" not in found and "VIRTUAL_ENV" not in found and "secret" not in str(lines)
     assert (found["LANG"], found["PLACE"], found["SWARM_CAFE_JOB"]) == ("C", "here", "one/verify-1-1")

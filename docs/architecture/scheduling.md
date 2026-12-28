@@ -19,8 +19,11 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
 
 | What | Limited by |
 |---|---|
-| coders that build | the maximum number of coders in the settings. A coder that answers in the chat, or a question on a ticket, doesn't count |
+| coders that build | the maximum number of coders in the settings. A coder that answers in the chat, or a question on a ticket, doesn't count, and neither does a check that no agent runs |
 | gates | how many runs of each gate may go on at once on the machine, set for each gate, and one where nothing is set |
+
+Nothing else limits how many agents there are. When all agents of an employee are busy, one more starts, and it stays
+until the swarm stops.
 
 ## 3. Gates
 
@@ -32,14 +35,16 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
   after it. A run that has its slot is never interrupted for another.
 - Between swarms, whoever asks first gets the slot.
 - Waiting doesn't count towards the time a gate took, and neither does stepping back.
-- The gate itself holds its slot: check from inside its container, the whole suite from its process on the machine. So the
-  slot is free again as soon as the gate ends, however it ends. A gate that goes on after the swarm was killed keeps its
-  slot until it's gone.
+- The gate itself holds its slot: check from inside the agent's container, the whole suite from its process on the
+  machine. So the slot is free again as soon as the gate ends, however it ends. A gate that goes on after the swarm was
+  killed keeps its slot until it's gone.
 - When swarms set different numbers of slots for a gate, each keeps to its own number. Together they never run more than
   the largest one.
 - A run that gives no output for too long is stopped. How long is set for each gate.
 - A full pass is saved for the content it ran on, and the gate isn't run again for the same content, whichever commit
   has it. When files changed while the gate ran, a pass isn't saved, since nobody knows what it passed on.
+- A check that no agent runs, for a merge or after `main` was brought into an epic, takes an idle coder's container, or
+  starts one more. It never waits for a coder, so merges and coders can't block each other.
 - An agent starts a gate through the swarm's command-line tool, and then waits for its result. That's the only way to
   run one.
 - Tests an agent runs one by one while it's coding need no slot.

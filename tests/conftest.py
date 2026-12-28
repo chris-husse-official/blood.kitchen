@@ -3,7 +3,8 @@
 import os
 import shutil
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -40,9 +41,25 @@ def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, objec
 
 
 @pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """What reads what all others saw comes last."""
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """The long ones come first, and what reads what all others saw comes last."""
     items.sort(key=lambda item: item.get_closest_marker("gaps") is not None)
+    workers: int = getattr(config, "workerinput", {"workercount": 1})["workercount"]
+    items[:] = long_first(items, lambda item: item.get_closest_marker("long") is not None, workers)
+
+
+def long_first[T](tests: Sequence[T], is_long: Callable[[T], bool], workers: int) -> list[T]:
+    """In an order in which each worker of `--dist worksteal` begins with a long one, as long as there are any.
+
+    It first gives each worker a block of the tests that follow each other, all of the same size or one more.
+    """
+    long, others = [test for test in tests if is_long(test)], iter([test for test in tests if not is_long(test)])
+    sizes = [(len(tests) + number) // workers for number in range(workers)]
+    order: list[T] = []
+    for number, size in enumerate(sizes):
+        first = long[workers - 1 - number :: workers]  # the largest blocks are at the end, and get one more of them too
+        order += [*first, *islice(others, size - len(first))]
+    return order
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:

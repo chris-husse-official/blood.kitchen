@@ -1,5 +1,6 @@
 """Git runs with no settings but the swarm's own, and what kind of project it can read."""
 
+import subprocess
 import threading
 from collections.abc import Callable, Generator
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from swarm_cafe.repo.git import Git, GitFailed
+from swarm_cafe.repo.git import Git, GitFailed, LedAway
 from tests.repo.conftest import EPIC, Manager, Project, write
 
 
@@ -60,7 +61,7 @@ def test_hooks_settings_and_filters_of_a_worktree_never_run(manager: Manager, tm
     names = ["pre-commit", "post-checkout", "reference-transaction", "post-index-change"]
     write(tmp_path, {f"home/hooks/{name}": hook for name in names})
     checkout = manager.prepare(EPIC, 3)
-    checkout.git_file.unlink()
+    (checkout.path / ".git").unlink()
     write(checkout.path, {f".git/hooks/{name}": hook for name in names})
     settings = f'[filter "x"]\nclean = touch {ran}\nsmudge = touch {ran}\n[core]\nfsmonitor = touch {ran}\n'
     write(checkout.path, {".git/config": settings, ".git/HEAD": "ref: refs/heads/x\n"})
@@ -78,7 +79,48 @@ def test_hooks_settings_and_filters_of_a_worktree_never_run(manager: Manager, tm
         manager.finish(3)
     assert not ran.exists()
     assert ".gitattributes" in manager.files(commit)
-    assert checkout.git_file.read_text() == f"gitdir: {manager.repo}/worktrees/1\n"
+    assert (checkout.path / ".git").read_text() == f"gitdir: {manager.repo}/worktrees/1\n"
+
+
+def test_a_changed_git_file_leads_the_swarm_nowhere(manager: Manager, tmp_path: Path):
+    """It names another repository, whose hooks and settings would run something."""
+    ran, other = tmp_path / "ran", tmp_path / "other"
+    subprocess.run(["git", "init", "--quiet", str(other)], check=True, capture_output=True)
+    script = tmp_path / "script"
+    write(tmp_path, {"script": f"#!/bin/sh\ntouch {ran}\n"})
+    write(other, {f".git/hooks/{name}": script.read_text() for name in ("post-checkout", "post-index-change")})
+    for file in [script, *(other / ".git/hooks").iterdir()]:
+        file.chmod(0o755)
+    with (other / ".git/config").open("a") as settings:
+        settings.write(f"[core]\nfsmonitor = {script}\n")
+    checkout = manager.prepare(EPIC, 3)
+    (checkout.path / ".git").write_text(f"gitdir: {other}/.git\n")
+    subprocess.run(["git", "status"], cwd=checkout.path, check=True, capture_output=True)
+    assert ran.exists()  # an ordinary Git would run it
+    ran.unlink()
+
+    write(checkout.path, {"b.txt": "b\n"})
+    manager.hand_in(3)
+    checkout = manager.prepare(EPIC, 3)
+    assert not ran.exists()
+    assert (checkout.path / ".git").read_text() == f"gitdir: {manager.repo}/worktrees/1\n"
+
+    target = tmp_path / "target"
+    target.write_text("yours\n")
+    (checkout.path / ".git").unlink()
+    (checkout.path / ".git").symlink_to(target)
+    checkout = manager.prepare(EPIC, 3)
+    assert target.read_text() == "yours\n" and not (checkout.path / ".git").is_symlink()
+
+
+def test_git_never_runs_in_what_is_no_folder_of_the_swarm(tmp_path: Path):
+    git = Git(tmp_path / "repo.git")
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "folder")
+    (tmp_path / "file").touch()
+    for name in ("link", "file", "nothing"):
+        with pytest.raises(LedAway, match=f"{name} isn't a folder of the swarm any more"):
+            git.run("status", worktree=tmp_path / name)
 
 
 # ---- projects -------------------------------------------------------------------------------------------------------

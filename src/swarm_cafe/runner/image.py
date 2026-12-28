@@ -19,7 +19,8 @@ SOURCE = Path(__file__).parent.parent / "inside"
 INSIDE = "/opt/swarm/inside"
 PYTHON = "/usr/bin/python3"  # the distribution's, whatever the project has on its PATH
 HOME = "/home/agent"
-SOCKET = "/run/swarm/socket"  # of an agent's run
+LIVES = "/run/swarm"  # a container's own folder, which the swarm reads and writes too
+SOCKET = f"{LIVES}/socket"  # of an agent's run
 
 # A stage of its own, so that other tools of the project don't install all this again
 _OWN = f"""\
@@ -36,7 +37,7 @@ RUN printf '#!/bin/sh\\nexec /opt/swarm/node/bin/node /opt/swarm/node_modules/ac
 
 _BESIDE = f"""\
 RUN apt-get update \\
- && apt-get install -y --no-install-recommends python3 git nftables ca-certificates && rm -rf /var/lib/apt/lists/*
+ && apt-get install -y --no-install-recommends python3 git ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p {HOME} && chmod 1777 {HOME}
 COPY --from=swarm /opt/swarm /opt/swarm
 ENV PATH=$PATH:/opt/swarm/bin CLAUDE_CODE_EXECUTABLE=/opt/swarm/bin/claude

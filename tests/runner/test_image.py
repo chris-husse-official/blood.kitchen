@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from swarm_cafe.inside import end
 from swarm_cafe.runner import image
 from swarm_cafe.settings import Tools
 
@@ -56,3 +57,18 @@ def test_the_name_changes_with_what_is_in_it(tmp_path: Path, monkeypatch: pytest
 @pytest.mark.parametrize("namespace", ["default", "-a", "_.b", "A" * 250])
 def test_every_namespace_can_have_an_image(namespace: str):
     assert re.fullmatch(r"swarm-cafe:\w[\w.-]{0,127}", image.name(namespace, RUST), re.ASCII)
+
+
+def test_the_end_of_all_processes_is_refused_outside_of_a_container(monkeypatch: pytest.MonkeyPatch):
+    """It would end everything that you have running."""
+
+    def kill(process: int, _: int) -> None:
+        raise AssertionError(f"{process} would have been killed")
+
+    monkeypatch.setattr(end.os, "kill", kill)
+    with pytest.raises(SystemExit, match="only in a container"):
+        end.main([])
+
+
+def test_a_socket_is_in_the_folder_of_its_container():
+    assert image.SOCKET == f"{image.LIVES}/socket" == "/run/swarm/socket"

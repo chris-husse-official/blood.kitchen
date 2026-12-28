@@ -85,7 +85,7 @@ def test_a_swarm_only_takes_its_own_number(tmp_path: Path):
 
 
 def test_a_slot_is_held_while_its_gate_lives_and_free_after(tmp_path: Path):
-    command = "echo $PPID > gate; exec sleep 60"
+    command = "echo $PPID > gate; exec sleep 1000"
     code = f"""
 from pathlib import Path
 from tests.support.containers import Local
@@ -138,11 +138,11 @@ def test_a_later_run_steps_back_for_an_earlier_one(tmp_path: Path):
     assert second[0].ok and second[0].waited >= 20 * 60 and second[0].seconds < 60
     assert later.waits == earlier.waits == [True, False]
     assert jobs(containers, "4-1") == 2 and jobs(containers, "5-1") == 1
-    assert not list(slots.glob("*.back"))
+    assert [file.name for file in slots.iterdir()] == ["1.lock"]
 
 
 def test_a_run_with_a_slot_goes_on(tmp_path: Path):
-    """The earlier one doesn't even have a container meanwhile, and says who it waits for."""
+    """The earlier one isn't even started meanwhile, and says who it waits for."""
     containers = Local()
     later = Suite(containers, tmp_path, WAITS)
     earlier = Suite(containers, tmp_path, WAITS, beside=later)
@@ -187,7 +187,7 @@ def test_the_turnstile():
 
 
 def test_a_silent_gate_is_stopped(tmp_path: Path):
-    suite = Suite(Local(), tmp_path, "echo begun; sleep 60")
+    suite = Suite(Local(), tmp_path, "echo begun; sleep 1000")
 
     def later(line: str) -> None:
         suite.clock.ahead += timedelta(minutes=11)
@@ -214,7 +214,7 @@ def test_waiting_for_a_slot_isnt_silence(tmp_path: Path):
 
 
 def test_a_gate_can_be_stopped(tmp_path: Path):
-    suite = Suite(Local(), tmp_path, "echo begun; sleep 60")
+    suite = Suite(Local(), tmp_path, "echo begun; sleep 1000")
     suite.on_line = lambda line: suite.stop.set()
     result = suite.run()
     assert (result.ok, result.why) == (False, "stopped")
@@ -255,7 +255,7 @@ def test_what_a_gate_prints_is_never_taken_for_news_about_its_slot(tmp_path: Pat
 
 
 def test_a_gate_whose_container_breaks_has_failed(tmp_path: Path):
-    result = Suite(Local(), tmp_path, "kill -9 $PPID; sleep 60").run()
+    result = Suite(Local(), tmp_path, "kill -9 $PPID; sleep 1000").run()
     assert (result.ok, result.why) == (False, "it broke off")
 
 
@@ -263,8 +263,8 @@ def test_a_gate_whose_container_doesnt_start_has_failed(tmp_path: Path, monkeypa
     def fails(*_: object) -> None:
         raise ContainersFailed("no space left")
 
-    monkeypatch.setattr(Local, "start", fails)
-    result = Suite(Local(), tmp_path, "true").run()
+    monkeypatch.setattr(Local, "begin", fails)
+    result = Suite(Local(), tmp_path, "true", lends=False).run()
     assert (result.ok, result.why, result.tail) == (False, "it broke off", ("no space left",))
 
 
@@ -274,11 +274,39 @@ def test_a_gate_gets_no_secrets_and_no_socket(tmp_path: Path):
     suite.home.save_sign_in("claude", "a secret")
     suite.run()
     job = containers.jobs[0]
-    assert job.secrets == {} and "a secret" not in repr(job)
-    worktree, slots = suite.checkout.path, tmp_path / "slots" / "check"
-    assert [(mount.source, mount.writable) for mount in job.mounts] == [
-        (worktree, True),
-        (worktree / ".git", False),
-        (suite.home.repo, False),
-        (slots, False),
-    ]
+    assert job.secrets == {} and "a secret" not in repr(job) and "SWARM_SOCKET" not in job.variables
+
+
+# ---- in which container ---------------------------------------------------------------------------------------------
+
+
+def test_a_check_that_no_agent_runs_has_a_coder_only_while_it_needs_one(tmp_path: Path):
+    containers = Local()
+    one = Suite(containers, tmp_path, WAITS, lends=False)
+    other = Suite(containers, tmp_path, "true", beside=one, lends=False)
+    with one.running("3-1"):
+        begun(one)
+        with other.running("4-1") as result:
+            until(lambda: other.waits)
+            assert containers.begun == ["coder-1"]  # it can't get the slot, so it takes nobody's container
+            (one.checkout.path / "go").touch()
+    assert result[0].ok and containers.begun == ["coder-1"]
+    one.crew.stop()
+
+
+def test_an_agent_cannot_lead_the_swarm_away_with_a_link(tmp_path: Path):
+    """The file that makes check step back is in the folder of its container, where the agent can write too."""
+    containers, yours = Local(), tmp_path / "yours"
+    later = Suite(containers, tmp_path, "true")
+    earlier = Suite(containers, tmp_path, "true", beside=later)
+    slots = tmp_path / "slots" / "check"
+    slots.mkdir(parents=True)
+    with (slots / "1.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with later.running("4-1") as second:
+            until(lambda: later.waits)
+            (containers.there["check-4-1"].folder / "check-4-1.back").symlink_to(yours)
+            with earlier.running("5-1", Group.CI) as first:
+                until(lambda: containers.running["check-4-1"].wait(0) is not None)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    assert first[0].ok and second[0].ok and not yours.exists()

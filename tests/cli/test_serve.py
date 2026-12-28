@@ -15,7 +15,7 @@ from tests.repo.conftest import Project
 from tests.support.commands import Commands, Machine, ctrl_c, read_until
 from tests.support.swarms import HAND_IN, SwarmUnderTest, swarm
 
-WORKS = "echo half > half\ntouch begun; sleep 60\nnext run\nrm begun\ncat half\n" + HAND_IN
+WORKS = "echo half > half\ntouch begun; sleep 1000\nnext run\nrm begun\ncat half\n" + HAND_IN
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def opened(tmp_path: Path, project: Project) -> Generator[tuple[SwarmUnderTest, 
 
 
 def wait_for(there: SwarmUnderTest, name: str) -> None:
-    end = time.monotonic() + 30
+    end = time.monotonic() + 120
     while not list(there.home.worktrees.glob(f"*/{name}")):
         assert time.monotonic() < end, f"no coder has made {name}"
         time.sleep(0.02)
@@ -91,7 +91,7 @@ def test_a_second_serve_says_where_the_first_is(tmp_path: Path, project: Project
             assert there.home.config.exists() and swarmcafe.machine().images != []
             assert swarmcafe("check").code == 0  # that's possible meanwhile
             first.send_signal(signal.SIGINT)
-            assert first.wait(10) == 0
+            assert first.wait(60) == 0
         there.restart()
 
 
@@ -115,13 +115,13 @@ def test_settings_apply_from_the_next_start(tmp_path: Path, project: Project):
 @pytest.mark.rule("R1.3-1")
 def test_ctrl_c_once_and_twice(tmp_path: Path, project: Project):
     with opened(tmp_path, project) as (there, swarmcafe):
-        (task,) = there.tasks(there.epic(WORKS.replace("next run\nrm begun", "next run\ntouch again; sleep 60")))
+        (task,) = there.tasks(there.epic(WORKS.replace("next run\nrm begun", "next run\ntouch again; sleep 1000")))
         there.close()
         machine = swarmcafe.machine()
         with swarmcafe.serving() as once:
             wait_for(there, "begun")
             once.send_signal(signal.SIGINT)
-            assert once.wait(20) == 0
+            assert once.wait(60) == 0
         assert machine.left() == []
         assert "half" in there.git("ls-tree", "--name-only", f"swarm/task-{task}").split()
 
@@ -132,8 +132,8 @@ def test_ctrl_c_once_and_twice(tmp_path: Path, project: Project):
             read_until(twice, "Stopping")
             asked = time.monotonic()
             twice.send_signal(signal.SIGINT)
-            assert twice.wait(20) == 130
-            assert time.monotonic() - asked < 2
+            assert twice.wait(60) == 130
+            assert time.monotonic() - asked < 20  # not as long as the agent sleeps
         machine.stuck = False
         assert machine.left() != []
         there.restart()  # which cleans up
@@ -163,7 +163,7 @@ def test_after_a_stop_the_work_goes_on(tmp_path: Path, project: Project):
         with swarmcafe.serving() as first:
             wait_for(there, "begun")
             first.send_signal(signal.SIGINT)
-            assert first.wait(20) == 0
+            assert first.wait(60) == 0
         said = swarmcafe("serve", when={f"task {task}: handed in": ctrl_c})
         assert said.code == 0
         there.restart()

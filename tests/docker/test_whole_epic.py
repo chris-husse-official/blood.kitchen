@@ -85,6 +85,7 @@ THREE = Detour(
 
 
 @pytest.mark.docker
+@pytest.mark.long
 def test_three_epics_at_once(tmp_path: Path, project: Project):
     most = {"coders": 0, "in progress": 0, "in release": 0}
 
@@ -99,6 +100,9 @@ def test_three_epics_at_once(tmp_path: Path, project: Project):
         there.patience = 900
         play(there, replace(THREE, during=during))
         is_as_it_should_be(there, THREE)
+        coders = [name for name in containers_of(there.namespace) if "-coder-" in name]
+        assert len(coders) <= 3  # those that build, and one for a check or an answer meanwhile
+        there.swarm.stop()
         assert containers_of(there.namespace) == []
         assert most["coders"] == 2 and most["in progress"] >= 2 and most["in release"] == 1
         # each was merged into what the one before it had made of main, or your commit
@@ -146,6 +150,17 @@ def test_only_whole_ids_are_left_out_of_a_name(id: str, name: str):
     assert without_ids(id) == name
 
 
+# those that save the most, and so are killed the most often
+LONG = {
+    "three rounds of follow-ups that you accept",
+    "findings in every review",
+    "a story changes in the review",
+    "changes wanted instead of an approval",
+    "a real problem in CI",
+}
+assert DETOURS.keys() >= LONG
+
+
 @pytest.mark.slow
 @pytest.mark.detours
 @pytest.mark.parametrize("detour", DETOURS)
@@ -168,7 +183,9 @@ def test_a_detour_ends_as_it_should(tmp_path: Path, project: Project, detour: st
 
 @pytest.mark.slow
 @pytest.mark.detours
-@pytest.mark.parametrize("detour", DETOURS)
+@pytest.mark.parametrize(
+    "detour", [pytest.param(name, marks=pytest.mark.long if name in LONG else ()) for name in DETOURS]
+)
 def test_a_detour_survives_every_kill(tmp_path: Path, project: Project, detour: str):
     containers = Local()
     try:

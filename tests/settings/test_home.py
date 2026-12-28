@@ -22,9 +22,12 @@ def test_everything_of_a_namespace_is_in_its_folder(tmp_path: Path):
     assert (home.config, home.database) == (folder / "config.yaml", folder / "swarm.db")
     assert (home.runs, home.gates, home.repo) == (folder / "runs", folder / "gates", folder / "repo.git")
     assert (home.worktrees, home.caches) == (folder / "worktrees", folder / "cache")
+    assert home.agents == folder / "agents"
+    assert home.owners == folder / "worktree-owners"  # not among the worktrees, where agents can write
     assert (home.ci_worktree, home.ci_caches) == (folder / "ci-worktree", folder / "ci-cache")  # never a coder's
     assert home.merge_requests == folder / "merge-requests.db"
     assert home.slots == tmp_path / "slots"
+    assert home.holders == tmp_path / ".holders"  # which is no name of a namespace either
 
 
 def test_a_new_namespace_gets_the_default_settings_once(tmp_path: Path):

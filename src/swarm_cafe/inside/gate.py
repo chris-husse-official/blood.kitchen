@@ -1,10 +1,10 @@
-"""Waits for a slot of a gate and runs the gate in it: gate.py <allowed> <folder> <name> -- <command>…
+"""Waits for a slot of a gate and runs the gate in it: gate.py <allowed> <folder of the slots> <file> -- <command>…
 
-A slot is a lock on one of the files 1.lock to <allowed>.lock in the folder. It's held until this process ends, which
-also ends the container. So it's free exactly when the gate is gone.
+A slot is a lock on one of the files 1.lock to <allowed>.lock in the folder. It's held until this process ends. So it's
+free exactly when the gate is gone.
 
-While it waits, the swarm can ask it to step back for another one, with the file <name>.back in the folder. Only it
-knows whether it has got a slot meanwhile, and then it goes on.
+While it waits, the swarm can ask it to step back for another one: then the file is there. Only it knows whether it has
+got a slot meanwhile, and then it goes on.
 """
 
 import fcntl
@@ -15,14 +15,14 @@ import sys
 import time
 from typing import IO
 
-FAILED = 10  # the command failed. Any other code but 0 means that the container broke
+FAILED = 10  # the command failed. Any other code but 0 means that it broke off
 STEPPED_BACK = 11  # it was asked to, and the command never ran
 PAUSE = 1.0  # seconds between two tries
 
 
 def main(arguments: list[str]) -> int:
-    allowed, folder, name, _, *command = arguments
-    slot = _take(int(allowed), folder, f"{folder}/{name}.back")
+    allowed, folder, back, _, *command = arguments
+    slot = _take(int(allowed), folder, back)
     if slot is None:
         return STEPPED_BACK
     number, _lock = slot  # it stays open until the end. The command doesn't inherit it
@@ -44,7 +44,7 @@ def _take(allowed: int, folder: str, back: str) -> tuple[int, IO[bytes]] | None:
             except BlockingIOError:
                 lock.close()
         _say({"swarm": "waiting"})
-        if os.path.exists(back):
+        if os.path.lexists(back):  # also a link that leads nowhere
             return None
         time.sleep(PAUSE)
 

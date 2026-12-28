@@ -53,7 +53,7 @@ def test_an_epic_that_passes_is_merged_without_an_agent(running_swarm: SwarmUnde
     epic = there.agreed()
     until_done(there, epic)
     assert there.ends(epic, CI_AGENT) == [] and there.gates(epic, "verify") == [1]
-    assert (there.home.slots / "verify" / "1.holder").read_text() == f"default, epic {epic}"
+    assert (there.home.holders / "verify" / "1.holder").read_text() == f"default, epic {epic}"
     assert project.git("rev-list", "--merges", "main").split() == [head(project)]
     main, passed = project.git("log", "-1", "--format=%P", "main").split()
     assert main == before and results(there, epic) == [(1, [])]
@@ -75,10 +75,10 @@ def test_nothing_of_the_epic_is_left_after_the_merge(running_swarm: SwarmUnderTe
     until_done(there, epic)
     assert there.git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm") == ""
     assert there.worktrees.epics() == []
-    (worktree,) = there.home.worktrees.glob("*.epic")
+    (worktree,) = there.home.owners.glob("*.epic")
     second = there.agreed()
     there.until(lambda: there.state(second) == "in_progress")
-    assert [file.read_text() for file in there.home.worktrees.glob("*.epic")] == [str(second)]
+    assert [file.read_text() for file in there.home.owners.glob("*.epic")] == [str(second)]
     assert worktree.read_text() == str(second)
 
 
@@ -270,7 +270,7 @@ def test_a_branch_that_the_agent_moved_is_where_the_swarm_had_it(
     there = running_swarm
     branch = '$(git for-each-ref --format="%(refname)" "refs/heads/swarm/epic-*")'
     moves = f"{COMMIT}; git update-ref {'-d ' if how == 'gone' else ''}{branch}{'' if how == 'gone' else ' HEAD'}"
-    after = {"problems": PROBLEMS, "nothing": "true"}.get(ends, "sleep 60")
+    after = {"problems": PROBLEMS, "nothing": "true"}.get(ends, "sleep 1000")
     agent = f"swarm run 'echo mine > mine; {moves}'\n{after}\nnext run\n{PROBLEMS}"
     text = script(CI_AGENT, agent) + script(CODER, f"rm broken\n{FIXED}")
     epic = there.agreed(story=script(CODER, BREAKS), text=text)
@@ -339,7 +339,7 @@ def test_problems_are_refused_with_all_that_is_wrong(running_swarm: SwarmUnderTe
 def test_a_command_runs_on_the_machine_and_is_recorded(running_swarm: SwarmUnderTest, containers: Local):
     """In CI's worktree with CI's package folders, and nothing of it is left."""
     there = running_swarm
-    away = "nohup setsid sleep 60 >/dev/null 2>&1 & echo $! > pid; env; pwd; exit 4"
+    away = "nohup setsid sleep 1000 >/dev/null 2>&1 & echo $! > pid; env; pwd; exit 4"
     lines = f"swarm run '{away}'\nswarm run\n{PROBLEMS}"
     epic = there.agreed(story=script(CODER, BREAKS), text=script(CI_AGENT, lines))
     there.until(lambda: there.ends(epic, CI_AGENT) == ["handed_in"])
@@ -864,7 +864,7 @@ def test_the_loop_goes_on_during_a_merge_and_no_epic_gets_room(
         if args[0] == "merge":
             lock.touch()
             merges.set()
-            go_on.wait(20)
+            go_on.wait(60)
             lock.unlink()
         return git(*args, **options)
 

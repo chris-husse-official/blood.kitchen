@@ -2,19 +2,15 @@
 
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Generator
-from ipaddress import ip_address
 from pathlib import Path
 
 import pytest
 
 from swarm_cafe.runner import image as image_text
-from swarm_cafe.runner import network
-from swarm_cafe.runner.containers import BuildFailed, ContainersFailed, Job
+from swarm_cafe.runner.containers import BuildFailed
 from swarm_cafe.runner.docker import LABEL, Docker
 from swarm_cafe.settings import Tools
 from tests.docker.conftest import TOOLS, USER, Ended, Place, containers_of, docker, own_namespace
@@ -29,22 +25,10 @@ PROBES = {
             with attempt(one):
                 os.listdir(one) if os.path.isdir(one) else open(one).read(1)
     """,
-    "connect": """
-        for one in sys.argv[1:]:
-            with attempt(one):
-                host, port = one.rsplit(":", 1)
-                assert b"the service" in urllib.request.urlopen(f"http://{host}:{port}/", timeout=5).read()
-    """,
     "write": """
         for one in sys.argv[1:]:
             with attempt(one):
                 open(one, "a").close()
-    """,
-    "replace": """
-        for one in sys.argv[1:]:
-            with attempt(one):
-                os.rename(one, one + ".old")
-                os.rename(one + ".old", one)
     """,
     "docker": """
         for one in sys.argv[1:]:
@@ -56,7 +40,7 @@ PROBES = {
     """,
 }
 START = """
-import contextlib, os, socket, sys, urllib.request
+import contextlib, os, socket, sys
 @contextlib.contextmanager
 def attempt(one):
     try:
@@ -77,110 +61,30 @@ def got_through(ended: Ended, targets: list[str]) -> list[str]:
     return [target for target in targets if target in ended.lines]
 
 
-@pytest.fixture(scope="module")
-def service(image: str) -> Generator[tuple[str, int]]:
-    """Two web servers in somebody else's containers: the address of one, and the port of the other on the machine.
-
-    The port belongs to another network, because a machine's own firewall can refuse one from the same network.
-    """
-    name = f"swarm-cafe-test-{secrets.token_hex(4)}"
-    published = f"{name}-published"
-    serve = "mkdir /tmp/www && cd /tmp/www && echo the service > index.html && exec python3 -m http.server 8000"
-    docker("network", "create", name)
-    try:
-        docker("run", "--detach", f"--name={name}", image, "sh", "-c", serve)
-        elsewhere = [f"--name={published}", f"--network={name}", "--publish=8000"]
-        docker("run", "--detach", *elsewhere, image, "sh", "-c", serve)
-        port = docker("port", published, "8000/tcp").splitlines()[0].rsplit(":", 1)[1]
-        address = docker("inspect", "--format={{.NetworkSettings.Networks.bridge.IPAddress}}", name)
-        until(lambda: _answers(f"{address}:8000") and _answers(f"127.0.0.1:{port}"))
-        yield address, int(port)
-    finally:
-        docker("rm", "--force", name, published, ok=False)
-        docker("network", "rm", name)
-
-
-def _answers(target: str) -> bool:
-    done = subprocess.run([sys.executable, *probe("connect", [target])], capture_output=True, text=True)
-    return bool(done.stdout.strip())
-
-
 @pytest.mark.rule("R8.2-2")
-@pytest.mark.parametrize(
-    "attempt",
-    [
-        "home_file",
-        "service_on_each_address",
-        "docker_gateway",
-        "another_container",
-        "write_central_copy",
-        "write_git_file",
-        "replace_git_file",
-        "add_hook",
-        "start_on_machine",
-    ],
-)
-def test_a_job_cannot(attempt: str, place: Place, image: str, service: tuple[str, int]):
-    address, port = service
-    repo, git_file = place.home.repo, str(place.checkout.git_file)
-    outside = [one for one in network.machine_addresses() if not ip_address(one).is_loopback]
-    gateway = docker("network", "inspect", "bridge", "--format={{(index .IPAM.Config 0).Gateway}}")
+@pytest.mark.parametrize("attempt", ["home_file", "write_central_copy", "add_hook", "start_on_machine"])
+def test_a_job_cannot(attempt: str, place: Place, image: str):
+    home, repo = place.home, place.home.repo
+    holder = home.holders / "check" / "1.holder"
+    holder.parent.mkdir(parents=True)
+    holder.write_text("another swarm, task 1")
+    mine = [home.folder / "sign-ins.json", home.config, Path.home(), home.agents, holder]
     name, targets = {
-        "home_file": ("open", [str(place.home.folder / "sign-ins.json"), str(place.home.config), str(Path.home())]),
-        "service_on_each_address": ("connect", [f"{one}:{port}" for one in outside]),
-        "docker_gateway": ("connect", [f"{gateway}:{port}"]),
-        "another_container": ("connect", [f"{address}:8000"]),
+        "home_file": ("open", list(map(str, mine))),
         "write_central_copy": ("write", [str(repo / "config"), str(repo / "HEAD"), str(repo / "new")]),
-        "write_git_file": ("write", [git_file]),
-        "replace_git_file": ("replace", [git_file]),
         "add_hook": ("write", [str(repo / "hooks" / "pre-commit")]),
         "start_on_machine": ("docker", ["/var/run/docker.sock"]),
     }[attempt]
-    assert targets
     (repo / "hooks").mkdir(exist_ok=True)
+    home.agents.mkdir(exist_ok=True)
     command = probe(name, targets)
     if attempt in ("home_file", "start_on_machine"):
         done = subprocess.run([sys.executable, *command], capture_output=True, text=True)
         without = Ended(done.returncode, (done.stdout + done.stderr).splitlines())
     else:
         without = place.unprotected(image, "python3", *command)
-    if attempt == "service_on_each_address":  # tests beside this one also make networks, and remove them
-        there = network.machine_addresses()
-        targets = [target for target in targets if target.split(":")[0] in there]
     assert got_through(without, targets) == targets, without.lines
     assert got_through(place.run("python3", *command), targets) == []
-
-
-def test_the_firewall_cannot_be_changed_from_inside(place: Place, image: str, service: tuple[str, int]):
-    flush = ["nft", "flush", "ruleset"]
-    docker("run", "--rm", "--cap-add=NET_ADMIN", image, *flush)  # with the right to do it, it works
-    target = f"{service[0]}:8000"
-    script = 'nft flush ruleset && echo flushed; exec python3 "$@"'
-    ended = place.run("sh", "-c", script, "sh", *probe("connect", [target]))
-    assert got_through(ended, [target]) == [] and "flushed" not in ended.lines
-
-
-@pytest.mark.parametrize("broken", ["exit 1", "exec sleep 60"])
-def test_without_its_rules_no_job_starts(place: Place, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: str):
-    shutil.copytree(image_text.SOURCE, tmp_path / "inside")
-    monkeypatch.setattr(image_text, "SOURCE", tmp_path / "inside")
-    (tmp_path / "inside" / "firewall.sh").write_text(broken)
-    with own_namespace() as (other, name):
-        other.build(TOOLS)
-        with pytest.raises(ContainersFailed, match="firewall"):
-            other.start(place.job("touch", "it-ran"), print)
-        assert containers_of(name) == []
-    assert not (place.checkout.path / "it-ran").exists()
-
-
-def test_rules_that_nftables_refuses_start_no_job(place: Place, monkeypatch: pytest.MonkeyPatch):
-    def nonsense(_: object) -> str:
-        return "no rules at all"
-
-    monkeypatch.setattr(network, "refused", nonsense)
-    with pytest.raises(ContainersFailed, match="syntax error"):
-        place.run("touch", "it-ran")
-    assert not (place.checkout.path / "it-ran").exists()
 
 
 @pytest.mark.rule("R8.2-3")
@@ -204,19 +108,17 @@ def test_a_job_can_read_the_history(place: Place):
     assert (ended.code, ended.lines) == (0, ["second", "first"])
 
 
-def test_a_secret_is_only_a_variable(real: Docker, place: Place, namespace: str):
+def test_a_secret_is_only_a_variable(place: Place):
     lines: list[str] = []
     secret = secrets.token_hex(16)
-    job = place.job("sh", "-c", 'echo "$TOKEN"; exec sleep 60')
-    job = Job(job.name, job.command, job.folder, job.mounts, job.variables, {"TOKEN": secret})
-    running = real.start(job, lines.append)
-    try:
+    job = place.job("sh", "-c", 'echo "$TOKEN"; exec sleep 1000', secrets={"TOKEN": secret})
+    with place.crew.agent("coder") as container:
+        running = container.run(job, lines.append)
         until(lambda: lines)
         assert lines == [secret]
         seen = [file.read_bytes() for file in Path("/proc").glob("[0-9]*/cmdline") if _readable(file)]
-        assert any(job.name.encode() in line for line in seen)
+        assert any(f"SWARM_JOB={job.name}".encode() in line and b"docker" in line for line in seen)
         assert not any(secret.encode() in line for line in seen)
-    finally:
         running.kill()
 
 
@@ -227,23 +129,39 @@ def _readable(file: Path) -> bool:
         return False
 
 
-def test_a_killed_job_leaves_nothing(place: Place):
-    with own_namespace() as (other, name):
-        other.build(TOOLS)
-        lines: list[str] = []
-        running = other.start(place.job("sh", "-c", "echo begun; sleep 60 & sleep 60"), lines.append)
+def test_a_killed_job_leaves_nothing(place: Place, namespace: str):
+    """Its container stays, for the next one."""
+    lines: list[str] = []
+    with place.crew.agent("coder") as container:
+        running = container.run(place.job("sh", "-c", "echo begun; sleep 1000 & sleep 1000"), lines.append)
         until(lambda: lines)
-        assert running.wait(0) is None and len(containers_of(name)) == 2
+        assert running.wait(0) is None and containers_of(namespace) == [container_of(place)]
         running.kill()
-        assert containers_of(name) == [] and running.wait() not in (None, 0)
+        assert running.wait() not in (None, 0)
         running.kill()  # once more does nothing
+    assert _commands(place) == [] and containers_of(namespace) == [container_of(place)]
+    place.crew.stop()
+    assert containers_of(namespace) == []
 
 
-def test_a_job_that_ends_leaves_nothing_and_has_its_code(place: Place):
-    with own_namespace() as (other, name):
-        other.build(TOOLS)
-        assert other.start(place.job("sh", "-c", "sleep 60 & exit 3"), print).wait(30) == 3
-        assert containers_of(name) == []
+def test_a_job_that_ends_leaves_nothing_and_has_its_code(place: Place, namespace: str):
+    assert place.run("sh", "-c", "sleep 1000 & exit 3").code == 3
+    assert _commands(place) == [] and containers_of(namespace) == [container_of(place)]
+
+
+def container_of(place: Place) -> str:
+    return f"swarm-cafe-{place.home.namespace}-coder-1"
+
+
+def _commands(place: Place) -> list[str]:
+    """Of all processes called `sleep` in the container."""
+    look = """import glob
+for one in glob.glob("/proc/[0-9]*/comm"):
+    if "sleep" in open(one).read():
+        print(one)"""
+    ended = place.run("python3", "-c", look)
+    assert ended.code == 0
+    return ended.lines
 
 
 def test_clean_only_removes_its_own(image: str):
@@ -265,8 +183,9 @@ def test_clean_only_removes_its_own(image: str):
             docker("network", "rm", net, kept, ok=False)
 
 
-def test_an_image_is_built_once_and_only_its_own_are_removed(real: Docker, image: str):
-    with own_namespace() as (other, name):
+def test_an_image_is_built_once_and_only_its_own_are_removed(image: str):
+    with own_namespace() as (_, name):
+        other = Docker(name, USER)  # which shares none
         other.build(TOOLS)
         built = docker("image", "ls", "--quiet", f"--filter=label={LABEL}={name}")
         other.build(TOOLS)
@@ -286,7 +205,7 @@ def test_the_tools_of_the_swarm_are_there(place: Place):
     assert ended.code == 0 and ended.lines[0] == image_text.ACPX and ended.lines[1].startswith(image_text.CLAUDE)
 
 
-def test_two_jobs_at_once(real: Docker, place: Place):
+def test_two_agents_at_once(place: Place):
     """Each has its own network."""
     results: list[Ended] = []
     script = "python3 -m http.server 8000 & sleep 1; echo done"
@@ -301,5 +220,5 @@ def test_two_jobs_at_once(real: Docker, place: Place):
 
 def test_docker_that_isnt_running_is_a_problem(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setitem(os.environ, "DOCKER_HOST", f"unix://{tmp_path}/no.sock")
-    [problem] = Docker("default", (), USER).problems()
+    [problem] = Docker("default", USER).problems()
     assert problem.startswith("Docker: it isn't running. Start Docker.")

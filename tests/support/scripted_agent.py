@@ -27,18 +27,18 @@ A request of nobody only shows whether the sign-in is right: any is, but `wrong`
 Python, so it also runs in a container.
 """
 
-import hashlib
+from __future__ import annotations
+
 import json
 import os
 import re
-import shlex
-import subprocess
 import sys
-import textwrap
 import time
-import uuid
 from pathlib import Path
-from typing import Any
+
+TYPE_CHECKING = False  # loading `typing` takes long, and this starts for each command, as do the imports in functions
+if TYPE_CHECKING:
+    from typing import Any
 
 EFFORTS = ("low", "high")
 # as Claude's adapter says it
@@ -77,7 +77,7 @@ def handle(method: str, given: dict[str, Any]) -> dict[str, Any]:
     if method == "initialize":
         return {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "authMethods": []}
     if method == "session/new":
-        session = str(uuid.uuid4())
+        session = os.urandom(16).hex()
         save(session, {"turns": None, "done": 0})
         return {"sessionId": session, "configOptions": options("low")}
     if method == "session/load":
@@ -99,6 +99,8 @@ def options(effort: str) -> list[dict[str, Any]]:
 
 
 def prompt(session: str, text: str) -> None:
+    import subprocess
+
     there = read(session)
     if there["turns"] is None and not ROLE.search(text):
         error = SIGN_INS.get(os.environ["SCRIPTED_SIGN_IN"])
@@ -132,6 +134,8 @@ def spent(session: str, amount: float) -> None:
 
 def decision(text: str) -> str:
     """What a model says about all that was said until now. The last thing counts."""
+    import textwrap
+
     form = json.loads(text.strip().splitlines()[-1])
     if any(isinstance(value, list) for value in form.values()):
         return wake_ups(text, form)
@@ -147,6 +151,8 @@ def decision(text: str) -> str:
 
 def wake_ups(text: str, nobody: dict[str, list[str]]) -> str:
     """Who has to wake up, as the new messages say it."""
+    import textwrap
+
     chosen, scripts = dict(nobody), list[str]()
     for number, said in re.findall(r"^Message (\d+), new, .*:\n\n((?:    .*\n|\n)*)", text, re.MULTILINE):
         said = textwrap.dedent(said)
@@ -159,6 +165,8 @@ def wake_ups(text: str, nobody: dict[str, list[str]]) -> str:
 
 def as_told(script: str, name: str, usual: dict[str, Any]) -> str:
     """What the block of a model says for this one of the requests with this name."""
+    import hashlib
+
     chosen = this_run(script, f"model-{hashlib.sha256(name.encode()).hexdigest()[:16]}").strip()
     if chosen.startswith("fail "):
         raise Failed(json.loads(chosen.removeprefix("fail ")))
@@ -210,6 +218,9 @@ def in_turns(script: str) -> list[list[str]]:
 
 def session(text: str) -> list[list[str]]:
     """What an employee does about all that is new for it in the chat."""
+    import hashlib
+    import textwrap
+
     who, role = re.match(r"You are (.*?), an? ", text), ROLE.search(text)
     assert who and role
     manager = role[1] == "product manager"
@@ -249,6 +260,8 @@ def fine(number: str) -> list[str]:
 
 def is_sent(line: str, done: str) -> bool:
     """Whether a session that broke off has sent this message."""
+    import shlex
+
     if not line.startswith("swarm message "):
         return False
     return any(one.endswith(f": {shlex.split(line)[-1]}") for one in done.splitlines())
@@ -256,6 +269,8 @@ def is_sent(line: str, done: str) -> bool:
 
 def wish(said: str, number: str, done: str) -> list[str]:
     """It becomes an epic, and its thread says so. What a session that broke off did isn't done again."""
+    import shlex
+
     title = said.strip().splitlines()[0]
     story = {"title": "All of it", "text": blocks_of("story", said, without="epic"), "rules": {"1": "It works"}}
     text = blocks_of("epic", said, without="story|task")
@@ -275,6 +290,8 @@ def blocks_of(level: str, text: str, *, without: str) -> str:
 
 
 def says_yes(role: str, ticket: int, text: str) -> list[str]:
+    import shlex
+
     asked = re.search(r"^## Your request\n\n(\w+)", text, re.MULTILINE)
     rules = [int(number) for number in re.findall(r"^- Rule (\d+): ", text, re.MULTILINE)]
     match asked[1] if asked else "Build":

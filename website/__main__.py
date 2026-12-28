@@ -15,7 +15,7 @@ def main() -> int:
     drawing = commands.add_parser("pictures")
     drawing.add_argument("what", choices=["check", "update"])
     drawing.add_argument(
-        "--workers", type=int, default=4, help="stories drawn side by side; no more than there are cores"
+        "--workers", type=int, default=8, help="stories drawn side by side; no more than there are cores"
     )
     options = parser.parse_args()
     try:

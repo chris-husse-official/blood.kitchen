@@ -23,13 +23,14 @@ class Plans(Does):
         self.commands = {"plan": self._plan, **self.commands}
 
     def workplace(self) -> Checkout:
-        return self.shop.worktrees.small(str(self.ticket.id), self.shop.worktrees.newest(self.epic))
+        return self.shop.worktrees.reading(self.shop.worktrees.newest(self.epic))
 
     def request(self) -> str:
         return request.plan(self.run.employee, self.ticket)
 
     def over(self, ending: Ending) -> None:
-        self.shop.worktrees.drop_small(str(self.ticket.id))
+        if self.run.checkout is not None:
+            self.shop.worktrees.give_back(self.run.checkout)
 
     def _plan(self, words: list[str]) -> Reply:
         tasks = forms.plan(self.run.file(only_file(words, "Use `swarm plan <file>`.")))

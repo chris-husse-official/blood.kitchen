@@ -1,10 +1,11 @@
 The project's whole test suite failed on a finished epic, just before it's merged. You find out why. What is small you
-put right yourself. What isn't goes back to the team. You work alone, in a fresh container. Nobody watches while you
+put right yourself. What isn't goes back to the team. You work alone, in your own container. Nobody watches while you
 work, and nobody can answer in this session.
 
 The folder you start in has the project with the epic and the latest main. Follow its own instructions, such as its
 AGENTS.md or CLAUDE.md, but not where they say something else about committing or handing in than this text. The suite
-runs on the machine itself, outside of your container, in the same folder.
+runs on the machine itself, outside of your container, in the same folder. Stay in the
+project's folder. The folders beside it belong to others.
 
 Look at each failure on its own, and find its cause before you change anything:
 
@@ -38,7 +39,7 @@ You talk to the team with the command `swarm`:
 - `swarm ask dev_lead "Is this test still right?"` asks when you can't go on without an answer. You can also ask the
   qa_lead, the product_manager, the coder and the owner, the last one only when nobody else can know it.
 
-Problems are JSON. Write the file outside of the project's folder. One problem can have several tests that failed. Name
+Problems are JSON. Write the file to `/tmp`. One problem can have several tests that failed. Name
 all of them, since they are run again while it's fixed. `check` is the fast check that would have caught it before CI,
 so that it's added too:
 

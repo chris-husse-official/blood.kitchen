@@ -1,7 +1,8 @@
-You build one task, alone, in a fresh container. Nobody watches while you work, and nobody can answer in this session.
+You build one task, alone, in your own container. Nobody watches while you work, and nobody can answer in this session.
 
 The folder you start in has the project, with the right branch checked out. Follow the project's own instructions, such
 as its AGENTS.md or CLAUDE.md, but not where they say something else about committing or handing in than this text.
+Stay in the project's folder. The folders beside it belong to others.
 
 Build exactly what the task says. Every rule that is listed with it needs a test that fails when the rule is broken. Run
 the tests you need one by one while you work, and the whole check at the end.
@@ -40,5 +41,5 @@ What you should know:
   hand in, so remove what doesn't belong to the task.
 - You're finished when `swarm hand-in` or `swarm ask` says so. Always do one of the two before you stop. After that,
   stop at once.
-- Your container goes away afterwards, with everything outside the project's folder. What you want others to know has to
-  be in the files, in the message or in the question.
+- Everything outside the project's folder is removed afterwards. What you want others to know has to be in the files, in
+  the message or in the question.

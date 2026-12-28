@@ -1,9 +1,11 @@
 """The swarm is killed, and the next one goes on."""
 
+from pathlib import Path
+
 import pytest
 
 from swarm_cafe.workflow.types import CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
-from tests.repo.conftest import Project
+from tests.repo.conftest import Project, write
 from tests.runner.conftest import Opens, each_kill
 from tests.support.containers import Local
 from tests.support.swarms import APPROVE, HAND_IN, ONLY_CHECK, SwarmUnderTest, finds
@@ -58,6 +60,26 @@ def test_killed_at(opens: Opens, containers: Local, point: str):
             assert there.ends(tasks[0]) == ["handed_in"]  # what was finished isn't done again
 
 
+@pytest.mark.parametrize("role", [CODER, DEV_LEAD])
+def test_the_swarm_starts_although_a_worktree_became_a_link(running_swarm: SwarmUnderTest, tmp_path: Path, role: str):
+    """Only this epic is held up, and nothing is touched where the link leads."""
+    there, yours = running_swarm, tmp_path / "yours"
+    write(yours, {"one": "yours\n"})
+    waits = "touch held; sleep 1000\nnext run\necho again\nsleep 1000"
+    scripts = {CODER: waits} if role == CODER else {CODER: f"echo one > one\n{HAND_IN}", DEV_LEAD: waits}
+    (task,) = there.tasks(there.epic(scripts))
+    there.until(lambda: list(there.home.worktrees.glob("*/held")))
+    there.kill("agent works")
+    path = there.home.worktrees / "1"
+    path.rename(tmp_path / "moved")
+    path.symlink_to(yours)
+    there.restart()
+    assert there.ends(task, role)[-1] == "interrupted"
+    assert any(f"{path} isn't a folder of the swarm any more" in line for line in there.says)
+    there.until(lambda: "failed" in there.ends(task, role))
+    assert [file.name for file in yours.iterdir()] == ["one"] and (yours / "one").read_text() == "yours\n"
+
+
 def test_killed_again_while_it_recovers(running_swarm: SwarmUnderTest):
     there = running_swarm
     (task,) = there.tasks(there.epic(f"echo one > one\n{HAND_IN}"))
@@ -82,7 +104,7 @@ def test_killed_after_a_question(running_swarm: SwarmUnderTest):
 
 def test_a_restart_goes_on_with_what_was_stopped(opens: Opens):
     with opens() as there:
-        (task,) = there.tasks(there.epic(f"echo half > half\ntouch begun; sleep 60\nnext run\nrm begun\n{HAND_IN}"))
+        (task,) = there.tasks(there.epic(f"echo half > half\ntouch begun; sleep 1000\nnext run\nrm begun\n{HAND_IN}"))
         there.until(lambda: list(there.home.worktrees.glob("*/begun")))
         there.close()
         there.restart()
@@ -95,7 +117,7 @@ def test_a_restart_goes_on_with_what_was_stopped(opens: Opens):
 def test_killed_during_a_review(running_swarm: SwarmUnderTest, containers: Local, role: str):
     """Another one starts it again, on the same commit, without what the first one tried out."""
     there = running_swarm
-    review = f"echo tried > one; echo new > new\ntouch held; sleep 60\nnext run\ngit status --porcelain\n{APPROVE}"
+    review = f"echo tried > one; echo new > new\ntouch held; sleep 1000\nnext run\ngit status --porcelain\n{APPROVE}"
     (task,) = there.tasks(there.epic({"coder": f"echo one > one\n{HAND_IN}", role: review}))
     there.until(lambda: list(there.home.worktrees.glob("*/held")))
     there.kill("agent works")

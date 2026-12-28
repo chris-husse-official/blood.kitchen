@@ -30,7 +30,7 @@ class Does:
 
     def __init__(self, run: AgentRun, shop: Shop, limit: timedelta):
         self.limit = limit
-        self.caches = shop.home.caches
+        self.in_ci = False
         self.run = run
         self.shop = shop
         self.ticket = run.ticket
@@ -248,13 +248,14 @@ class Answers(Does):
     def workplace(self) -> Checkout:
         me = self.ticket
         commit = self.shop.worktrees.newest(self.epic, me.id if me.level == Level.TASK else None)
-        return self.shop.worktrees.small(str(me.id), commit)
+        return self.shop.worktrees.reading(commit)
 
     def request(self) -> str:
         return request.question(self.run.employee, self.ticket)
 
     def over(self, ending: Ending) -> None:
-        self.shop.worktrees.drop_small(str(self.ticket.id))
+        if self.run.checkout is not None:
+            self.shop.worktrees.give_back(self.run.checkout)
 
     def _answer(self, words: list[str]) -> Reply:
         wrong = Problems(ANSWER)

@@ -1,6 +1,8 @@
-"""One short request to a model, in a container without a project. It knows nothing about what it's for."""
+"""One short request to a model, in a container without a project. It knows nothing about what it's for.
 
-import shutil
+The container can answer several at once: each has a folder of its own there, for all that it writes.
+"""
+
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
@@ -8,10 +10,10 @@ from pathlib import Path
 from threading import Event
 from typing import Any, cast
 
-from swarm_cafe.home import Home
+from swarm_cafe.home import Home, remove_folder
 from swarm_cafe.providers import Provider, Trouble
-from swarm_cafe.runner.containers import Containers, Job, Mount, package_folders
-from swarm_cafe.runner.image import INSIDE, PYTHON, SOCKET
+from swarm_cafe.runner.containers import Container, Job, package_folders
+from swarm_cafe.runner.image import INSIDE, LIVES, PYTHON
 from swarm_cafe.runner.record import Record
 from swarm_cafe.runner.tool import Reply, Request, Tool
 from swarm_cafe.settings import Model, Tools
@@ -28,18 +30,18 @@ def ask_model(
     secret: str,
     home: Home,
     tools: Tools,
-    containers: Containers,
+    container: Container,
     record: Path,
     clock: Callable[[], datetime],
     stop: Event,
 ) -> str | Trouble:
-    """What it answers, or why there is no answer. Raises `ContainersFailed`.
+    """What it answers, or why there is no answer.
 
-    `name`: of its container and its folder, so no other request has it. `record`: the file that keeps what is said.
+    `name`: of its job and its folder, so no other request has it. `record`: the file that keeps what is said.
     """
-    folder = home.sockets / name
-    work = folder / "work"
-    work.mkdir(parents=True)
+    folder, inside = container.folder / name, f"{LIVES}/{name}"
+    for part in ("work", "home", "tmp"):
+        (folder / part).mkdir(parents=True)
     kept = Record(record, secret)
     trouble: Trouble | None = None
     said: list[str] = []
@@ -64,19 +66,23 @@ def ask_model(
     def heard(line: str) -> None:
         kept.heard(line)
 
-    packages, variables = package_folders(home.caches, tools)
+    _, variables = package_folders(home.caches, tools)
     job = Job(
         name=name,
         command=(PYTHON, f"{INSIDE}/agent.py", model.effort or "", *provider.agent(model)),
-        folder=work,
-        mounts=(Mount(work, writable=True), *packages, Mount(folder, target=Path(SOCKET).parent)),
-        variables={**variables, "SWARM_SOCKET": SOCKET},
+        folder=Path(inside, "work"),
+        variables={
+            **variables,
+            "SWARM_SOCKET": f"{inside}/socket",
+            "HOME": f"{inside}/home",
+            "TMPDIR": f"{inside}/tmp",
+        },
         secrets={provider.secret_variable: secret},
     )
     try:
-        tool = Tool(folder / Path(SOCKET).name, handle)
+        tool = Tool(folder / "socket", handle)
         try:
-            running = containers.start(job, heard)
+            running = container.run(job, heard)
             try:
                 started = clock()
                 while (ended := running.wait(LOOK)) is None and not stop.is_set():
@@ -96,7 +102,10 @@ def ask_model(
         return replace(trouble, text=kept.clean(trouble.text))
     finally:
         kept.close()
-        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            remove_folder(folder)
+        except OSError:
+            pass  # it goes with the container
 
 
 def _text(message: dict[str, Any]) -> str:

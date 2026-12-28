@@ -90,13 +90,26 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 - The worktree is set up on the machine before the agent starts, and mounted into the container. The agent finds the right
   branch checked out, with everything that was built before. How that works is in [Repository](repository.md).
 - The only sign-in in it is the one for the agent's model provider. No agent in a container has access to GitLab or GitHub.
-- Every run gets a new container, which is removed when the run ends. Only the worktree and the package folders stay.
-- Check runs in a new container of its own, without any sign-in, also when an agent starts it. So it can't pass only
-  because of what the agent changed in its own container.
-- A second container beside each one owns its network. It sets the firewall and is the only one that could change it.
-  The agent or the gate only starts once the rules are set.
-- The rules refuse every address of the machine, all private networks and IPv6. The rest of the internet is open. Names
-  are looked up at public servers, because one in the local network can't be reached.
+- Each agent has one container and lives in it. It does one thing at a time: a task, a review, a plan, an answer or a
+  session in the chat. When there is work for an employee, an idle agent of it takes it. When all of them are busy, one
+  more starts, with its container. So you can still talk to an employee who is busy.
+- An agent stays until the swarm stops, which removes all containers. So there are never more of them than things that
+  once went on at the same time. The next start removes those that a killed swarm left.
+- When a container is gone although nobody stopped it, its run has failed and is tried again, in a new one.
+- After each run, nothing of it is left for the next one. Every process it started is ended. The container's system is
+  read-only, and the folders that can be written beside the project's, such as the home and `/tmp`, are emptied.
+- A container sees the folder with all worktrees of its project, the central copy, which it can only read, the package
+  folders and the folder with the machine's slots. An agent could therefore change files in the worktree of another
+  epic. The CI agent sees CI's own worktree and package folders instead. No agent sees another one's socket, through
+  which the command-line tool reaches the swarm.
+- Check runs in the container of the agent that starts it. So a coder could pass because of what it installed there. The
+  whole suite runs elsewhere before the merge, and still finds that.
+- A check that no agent starts, such as the one before a task's merge, runs in the container of an idle coder. When none
+  is idle, one more starts for it.
+- Check isn't given the sign-in, but could read it from the agent's process, as every command of the agent can.
+- Questions to a model have one container together, without any files of the project. Each has a folder of its own
+  there, which is removed with it.
+- There is no firewall. An agent reaches the internet, and also the services of your machine and of its local network.
 - The image is built from the project's tools in the settings, with the swarm's own beside them. It's only built again
   when one of them changes.
 - The whole suite runs on the machine itself, as your user, because it can need Docker, a browser or a device. So do

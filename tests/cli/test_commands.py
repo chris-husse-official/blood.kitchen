@@ -46,7 +46,7 @@ def test_login_tries_the_sign_in_before_it_saves_it(swarmcafe: Commands, project
     assert home.sign_in("scripted") == "right" and "right" not in good.out
     (job, _) = swarmcafe.machine().jobs
     assert "wrong" not in str(job)
-    assert list(home.sockets.iterdir()) == []
+    assert list(home.agents.iterdir()) == []
 
 
 def test_login_keeps_the_old_sign_in_when_the_new_one_is_wrong(ready: Commands):
@@ -321,11 +321,11 @@ def test_remove_takes_everything_and_says_what(ready: Commands, project: Project
 
 def test_remove_ends_what_a_killed_swarm_left_on_the_machine(ready: Commands):
     left = of_namespace(ready.home(), os.environ).start(
-        Job("verify-1-1", ("sleep", "60"), ready.home().folder, (), {}, {}), lambda line: None
+        Job("verify-1-1", ("sleep", "1000"), ready.home().folder, {}, {}), lambda line: None
     )
     said = ready("remove")
     assert said.code == 0 and "verify-1-1" in said.out
-    assert left.wait(5) == -signal.SIGKILL
+    assert left.wait(60) == -signal.SIGKILL
 
 
 def test_remove_also_works_when_the_settings_and_tables_are_wrong(ready: Commands):

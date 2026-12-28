@@ -43,7 +43,6 @@ from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFail
 from swarm_cafe.runner.docker import Docker
 from swarm_cafe.runner.gates import VERIFY
 from swarm_cafe.runner.machine import of_namespace
-from swarm_cafe.runner.network import name_servers
 from swarm_cafe.runner.swarm import Swarm
 from swarm_cafe.runner.trial import trial
 from swarm_cafe.settings import Settings, Wrong, read
@@ -68,9 +67,7 @@ def main(arguments: list[str] | None = None) -> int:
     return run(
         sys.argv[1:] if arguments is None else arguments,
         root=Path.home() / ".swarmcafe",
-        containers=lambda namespace, settings: Docker(
-            namespace, name_servers(settings.name_servers), (os.getuid(), os.getgid())
-        ),
+        containers=lambda namespace, settings: Docker(namespace, (os.getuid(), os.getgid())),
         providers=REAL,
         clock=lambda: datetime.now(UTC),
         out=sys.stdout,
@@ -689,7 +686,7 @@ class _Command:
     def _has_to_exist(self) -> None:
         home = self._home
         if not home.folder.exists():
-            there = sorted(path.name for path in _folders(home.root) if path != home.slots)
+            there = sorted(path.name for path in _folders(home.root) if path not in (home.slots, home.holders))
             others = f"There is {', '.join(there)}" if there else "There are none at all"
             raise Refusal(f"there is no namespace {home.namespace}. {others}")
 
@@ -710,7 +707,8 @@ class _Command:
 
     def _worktrees(self, settings: Settings, project: str) -> Worktrees:
         home = self._home
-        return Worktrees(home.repo, home.worktrees, project, settings.main_branch, settings.branch_prefix)
+        given = (home.repo, home.worktrees, project, settings.main_branch, settings.branch_prefix)
+        return Worktrees(*given, owners=home.owners)
 
     def _build(self, containers: Containers, settings: Settings) -> list[str]:
         """The problems with it."""
