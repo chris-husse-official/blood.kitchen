@@ -35,7 +35,7 @@ class Fixes(Does):
 
     def __init__(self, run: AgentRun, shop: Shop):
         super().__init__(run, shop, shop.settings.limits.ci)
-        self.caches = shop.home.ci_caches
+        self.in_ci = True
         self._folder = shop.home.ci_worktree
         self._failed = 0  # fixes after which the suite failed all the same
         self._output = ""  # of the suite, when it failed last
@@ -75,7 +75,7 @@ class Fixes(Does):
         name = f"run-{self.run.work.id}-{self._ran}"
         file = self.shop.home.gates / f"{name}.log"
         file.parent.mkdir(parents=True, exist_ok=True)
-        _, variables = package_folders(self.caches, self.shop.settings.tools)
+        _, variables = package_folders(self.shop.home.ci_caches, self.shop.settings.tools)
         tail, count = deque[str](maxlen=TAIL), 0
         writing = threading.Lock()  # a line can still come while the end is written
         with file.open("w", encoding="utf-8") as log:
@@ -89,7 +89,7 @@ class Fixes(Does):
                         tail.append(line)
                         count += 1
 
-            job = Job(name, ("sh", "-c", command), self._folder, (), variables, {})
+            job = Job(name, ("sh", "-c", command), self._folder, variables, {})
             try:
                 running = self.shop.machine.start(job, heard)
             except ContainersFailed as failed:

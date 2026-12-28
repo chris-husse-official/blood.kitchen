@@ -179,7 +179,7 @@ class BringIn(EpicWork):
 
         def checkout() -> Checkout:
             path = shop.worktrees.check_out(epic, commit)
-            return Checkout(path, path / ".git", ())
+            return Checkout(path, ())
 
         now_there = partial(shop.worktrees.tree, epic)
         result = shop.check(epic, tree, checkout, now_there, order=self._order, stop=self._stop)

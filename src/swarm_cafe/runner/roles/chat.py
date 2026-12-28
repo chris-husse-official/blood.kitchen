@@ -163,7 +163,7 @@ class Chats:
 
     def __init__(self, run: ChatRun, shop: Shop):
         self.limit = shop.settings.limits.answer
-        self.caches = shop.home.caches
+        self.in_ci = False
         self.commands: Mapping[str, Command] = {
             **ChatCommands(run, shop).commands,
             "ticket": self._ticket,
@@ -171,7 +171,6 @@ class Chats:
         }
         self._run = run
         self._shop = shop
-        self._folder = run.key
         on = {message.place.ticket for message in run.messages}
         self._about = on.pop() if len(on) == 1 else None  # the ticket that all of them are on
         self._copied: AgentRun | None = None  # the work whose files are here
@@ -195,7 +194,7 @@ class Chats:
             commit = worktrees.newest(one.epic, one.id if one.level == Level.TASK else None)
         else:
             commit = self._shop.epics.main()
-        return worktrees.small(self._folder, commit)
+        return worktrees.reading(commit)
 
     def _work(self, about: Sequence[Shown]) -> AgentRun | None:
         """What the employee is working on now. Of several the one that the messages are about, if there is one."""
@@ -208,10 +207,13 @@ class Chats:
         if work.checkout is None:
             return None
         try:
-            copy = self._shop.worktrees.copy(self._folder, work.checkout.path)
+            copy = self._shop.worktrees.copy(work.checkout.path)
         except GitFailed, OSError:
             return None
-        return None if work.decided else copy
+        if work.decided:
+            self._shop.worktrees.give_back(copy)
+            return None
+        return copy
 
     def _working(self, about: Sequence[Shown]) -> request.Working | None:
         work = self._copied or self._work(about)
@@ -246,7 +248,8 @@ class Chats:
         return None
 
     def over(self, ending: Ending) -> None:
-        self._shop.worktrees.drop_small(self._folder)
+        if self._run.checkout is not None:
+            self._shop.worktrees.give_back(self._run.checkout)
 
     # ---- its commands -----------------------------------------------------------------------------------------------
 

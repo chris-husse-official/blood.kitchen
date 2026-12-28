@@ -2,15 +2,19 @@
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from website import npm, pictures
+from website import browser, npm, pictures
 from website.pictures import Result
 
 NONE = Result([], [], [])
@@ -47,8 +51,9 @@ class Copy:
     def pictures(self) -> Path:
         return self.web / "pictures"
 
-    def check(self) -> Result:
-        return pictures.check(self.storybook, self.pictures, into=self.web.parent / "different", workers=2)
+    def check(self, *, workers: int = 2, times: int = 1) -> Result:
+        into = self.web.parent / "different"
+        return pictures.check(self.storybook, self.pictures, into=into, workers=workers, times=times)
 
     def update(self) -> Result:
         return pictures.update(self.storybook, self.pictures, workers=2)
@@ -88,6 +93,7 @@ def test_a_colour_changed_by_too_little_to_see_changes_exactly_the_stories_that_
 
 
 @pytest.mark.slow
+@pytest.mark.long
 def test_missing_and_left_over_pictures_are_named(copy: Copy):
     (copy.pictures / "button--main.png").unlink()
     shutil.copy(copy.pictures / "button--plain.png", copy.pictures / "gone--story.png")
@@ -117,9 +123,9 @@ def test_updating_leaves_pictures_with_the_same_pixels_alone(copy: Copy):
 
 
 @pytest.mark.slow
+@pytest.mark.long
 def test_drawing_ten_times_gives_the_same_pictures(copy: Copy):
-    for _ in range(10):
-        assert copy.check() == NONE
+    assert copy.check(workers=min(8, os.process_cpu_count() or 1), times=10) == NONE
 
 
 BROKEN = """
@@ -154,7 +160,7 @@ def drawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[dict[str
     (storybook / "index.json").write_text(json.dumps({"entries": entries}))
 
     def draws(changed: dict[str, bytes]) -> tuple[Path, Path]:
-        def draw(storybook: Path, committed: Path, into: Path, workers: int) -> None:
+        def draw(storybook: Path, committed: Path, into: Path, workers: int, times: int = 1) -> None:
             for story, content in changed.items():
                 (into / f"{story}.png").write_bytes(content)
 
@@ -182,6 +188,64 @@ def test_what_was_drawn_is_sorted_into_different_missing_and_left_over(
         "a--one.png": b"new",
         "a--two.png": b"new",
     }
+
+
+def test_a_story_that_differs_in_only_one_of_ten_drawings_is_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    storybook, committed = tmp_path / "storybook", tmp_path / "pictures"
+    storybook.mkdir()
+    committed.mkdir()
+    stories = ("a--one", "a--two")
+    entries = {story: {"id": story, "type": "story"} for story in stories}
+    (storybook / "index.json").write_text(json.dumps({"entries": entries}))
+    for story in stories:
+        (committed / f"{story}.png").write_bytes(b"old")
+    drawings: list[int] = []
+
+    def playwright(script: str, *arguments: str, settings: Mapping[str, str]) -> int:
+        for number in range(int(arguments[arguments.index("--repeat-each") + 1])):
+            drawings.append(number)
+            if number == 6:  # it keeps only what differs, as web/draw/stories.spec.ts does
+                (Path(settings["DRAWN"]) / "a--two.png").write_bytes(b"new")
+        return 0
+
+    monkeypatch.setattr(browser, "ready", lambda: SimpleNamespace(chromium="chromium", fonts="fonts"))
+    monkeypatch.setattr(npm, "run", playwright)
+    into = tmp_path / "different"
+    assert pictures.check(storybook, committed, into=into, times=10) == Result(["a--two"], [], [])
+    assert drawings == list(range(10))
+    assert pictures.check(storybook, committed, into=into) == NONE  # drawn once
+    assert drawings == [*range(10), 0]
+
+
+@pytest.mark.parametrize(("other", "at_once"), [("two/different", 2), ("one/different", 1)])
+def test_only_drawing_into_the_same_folder_has_to_wait(
+    drawn: Callable[[dict[str, bytes]], tuple[Path, Path]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    other: str,
+    at_once: int,
+):
+    storybook, committed = drawn({})
+    lock, both = threading.Lock(), threading.Event()
+    inside: list[int] = []
+    seen: list[int] = []
+
+    def draw(*_: object) -> None:
+        with lock:
+            inside.append(1)
+            seen.append(len(inside))
+            if len(inside) == 2:
+                both.set()
+        both.wait(10 if at_once == 2 else 0.2)
+        with lock:
+            inside.pop()
+
+    monkeypatch.setattr(pictures, "draw", draw)
+    with ThreadPoolExecutor() as pool:
+        folders = [tmp_path / "one/different", tmp_path / other]
+        checks = [pool.submit(pictures.check, storybook, committed, into=into) for into in folders]
+        assert [check.result() for check in checks] == [NONE, NONE]
+    assert len(seen) == 2 and max(seen) == at_once
 
 
 def test_pictures_that_git_lfs_has_not_fetched_are_no_different_pictures(

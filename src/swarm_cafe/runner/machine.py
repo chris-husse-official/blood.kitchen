@@ -30,7 +30,7 @@ class Machine:
         self._base = base
 
     def start(self, job: Job, on_line: Callable[[str], None]) -> Running:
-        """Like `Containers.start`. It sees the whole machine, so its mounts say nothing here."""
+        """Like `Container.run`, but it sees the whole machine."""
         assert not job.secrets, "a sign-in is never in the environment of a command on the machine"
         mark = f"{self._namespace}/{job.name}"
         started: list[Process] = []

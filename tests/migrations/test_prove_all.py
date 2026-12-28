@@ -14,7 +14,7 @@ from swarm_cafe.store.versions import CHAIN
 @pytest.fixture
 def ran(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     found: list[str] = []
-    parts = {name: Part(lambda name=name: found.append(name) or 0, 12, None, {"migrations"}) for name in ("a", "b")}
+    parts = {name: Part(lambda name=name: found.append(name) or 0, "tests", 1, None, {"migrations"}) for name in "ab"}
     monkeypatch.setattr(prove_all, "PARTS", parts)
     monkeypatch.delattr(records, "outdated")  # it neither reads nor writes dvc.lock
     monkeypatch.delattr(records, "save")
@@ -38,7 +38,7 @@ def test_otherwise_it_always_proves(ran: list[str], monkeypatch: pytest.MonkeyPa
 
 
 def test_it_fails_when_one_part_fails(ran: list[str], monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setitem(prove_all.PARTS, "a", Part(lambda: 1, 1, None, {"migrations"}))
+    monkeypatch.setitem(prove_all.PARTS, "a", Part(lambda: 1, "tests", 1, None, {"migrations"}))
     assert prove_all.main([]) == 1
     assert ran == ["b"]
 

@@ -1,5 +1,6 @@
 """What the workflows promise, read from their files: GitHub is never asked."""
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -112,10 +113,47 @@ def test_installing_nix_leaves_temporary_files_outside_the_home_folder():
     assert nix["env"] == {"TMPDIR": "/tmp"}
 
 
-def test_the_gates_own_limit_never_ends_a_full_check_early():
-    for name in ("ci", "release"):
-        (ran,) = [one for one in steps(workflow(name)["jobs"]["check"]) if one.get("run", "").startswith("just check")]
-        assert ran["env"] == {"CHECK_MINUTES": GATES["check"][1]}
+def own_limit(gate: str, folder: Path, *arguments: str, **variables: str) -> int:
+    """The minutes after which omc/bin/<gate> ends itself.
+
+    Stand-ins for what it may start only show how they were called. Without one for uv, a gate that lost its limit would
+    really run in here, and this test in it again.
+    """
+    for name in ("timeout", "uv"):
+        (folder / name).write_text('#!/bin/sh\necho "${0##*/} $@"\n')
+        (folder / name).chmod(0o755)
+    kept = {name: value for name, value in os.environ.items() if not name.endswith("_MINUTES")}
+    path = f"{folder}{os.pathsep}{os.environ['PATH']}"
+    command = [stamp.ROOT / "omc/bin" / gate, *arguments]
+    shown = subprocess.run(
+        command, env=kept | {"PATH": path} | variables, capture_output=True, text=True, check=True
+    ).stdout
+    found = re.fullmatch(rf"timeout --kill-after=10 (\d+)m uv run --frozen python -m checks\.run {gate}(.*)\n", shown)
+    assert found and found[2].split() == list(arguments), shown
+    return int(found[1])
+
+
+def test_the_gates_end_themselves_after_the_limits_of_a_developers_machine(tmp_path: Path):
+    assert own_limit("check", tmp_path) == own_limit("check", tmp_path, "--full") == 10
+    assert own_limit("check", tmp_path, "--full", CHECK_MINUTES="20") == 20
+    assert own_limit("verify", tmp_path) == own_limit("verify", tmp_path, "--full") == 30
+    assert own_limit("verify", tmp_path, "--full", VERIFY_MINUTES="60") == 60
+
+
+def test_the_gates_own_limit_never_ends_a_job_of_ci_early(tmp_path: Path):
+    for name, commands in (("ci", PULL_REQUEST), ("release", FULL)):
+        for gate in ("check", "verify"):
+            ran = step(workflow(name)["jobs"][gate], run=commands[gate])
+            variables = {key: str(value) for key, value in ran.get("env", {}).items()}
+            assert own_limit(gate, tmp_path, *commands[gate].split()[2:], **variables) >= ran["timeout-minutes"]
+
+
+def test_the_page_about_the_tests_names_these_limits(tmp_path: Path):
+    page = (stamp.ROOT / "docs/architecture/testing.md").read_text()
+    rows = re.findall(r"^\| `(\w+)` \| (.*?) \| (.*?) \| (.*?) \|$", page, re.MULTILINE)
+    limits = {gate: rest for gate, *rest in rows if gate in GATES and "minutes" in rest[-1]}
+    here = {gate: f"{own_limit(gate, tmp_path)} minutes" for gate in ("check", "verify")} | {"migrations": "none"}
+    assert limits == {gate: [here[gate], *(f"{limit} minutes" for limit in GATES[gate])] for gate in GATES}
 
 
 def test_the_job_of_the_migrations_keeps_the_proofs_that_failed():
@@ -204,7 +242,7 @@ def test_the_full_run_on_main_uses_new_seeds():
     """A pull request tries the migrations with the same ones each time, so that it can't fail by chance."""
     jobs = workflow("release")["jobs"]
     assert step(jobs["migrations"], run=FULL["migrations"])["env"] == {"MIGRATION_SEEDS": "new"}
-    assert "env" not in step(jobs["verify"], run=FULL["verify"])
+    assert "MIGRATION_SEEDS" not in step(jobs["verify"], run=FULL["verify"])["env"]
     assert "MIGRATION_SEEDS" not in (FOLDER / "workflows/ci.yml").read_text()
 
 

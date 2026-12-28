@@ -1,4 +1,4 @@
-"""Runs a gate when it has one of the machine's slots: check in a container of its own, the whole suite on the machine.
+"""Runs a gate when it has one of the machine's slots: check in an agent's container, the whole suite on the machine.
 
 The slots belong to all swarms on the machine. Which runs of this swarm may try to get one, `Turnstile` says.
 """
@@ -9,17 +9,20 @@ import queue
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, TextIO, cast
 
 from swarm_cafe.home import Home
 from swarm_cafe.inside.gate import FAILED, STEPPED_BACK
 from swarm_cafe.repo.worktrees import Checkout
-from swarm_cafe.runner.containers import Containers, ContainersFailed, Job, Mount, package_folders, workplace
-from swarm_cafe.runner.image import INSIDE, PYTHON, SOURCE
+from swarm_cafe.runner.containers import Container, ContainersFailed, Job, Running, package_folders
+from swarm_cafe.runner.crew import Crew
+from swarm_cafe.runner.image import INSIDE, LIVES, PYTHON, SOURCE
 from swarm_cafe.runner.machine import Machine
 from swarm_cafe.scheduler.plan import compete
 from swarm_cafe.settings import Settings
@@ -31,6 +34,8 @@ STOPPED = "stopped"
 BROKE = "it broke off"  # its container or its process, without a result
 _BACK = "it stepped back"  # never the reason of a run that has ended
 _LOOK = 0.1  # seconds between two looks at whether it has to stop
+
+type _Start = Callable[[Callable[[str], None]], Running]  # with what hears its lines
 
 
 @dataclass(frozen=True)
@@ -79,13 +84,13 @@ class Turnstile:
 class Gates:
     def __init__(
         self,
-        containers: Containers,
+        crew: Crew,
         machine: Machine,
         home: Home,
         settings: Settings,
         clock: Callable[[], datetime],
     ):
-        self._containers = containers
+        self._crew = crew
         self._machine = machine
         self._home = home
         self._settings = settings
@@ -99,6 +104,7 @@ class Gates:
         tree: str,
         number: str,
         *,
+        container: Container | None = None,
         what: str,
         order: tuple[int, int, int],
         on_line: Callable[[str], None],
@@ -107,8 +113,10 @@ class Gates:
     ) -> GateRun:
         """Returns when it has ended. Everything is called in this thread. `verify` runs in CI's worktree.
 
+        `container`: that of the agent that runs it. None: an idle coder's, and only while it's needed.
+
         `order`: where the work it's for comes in the scheduler's order. While enough earlier runs wait for a slot, it
-        has no container, and when one comes that is earlier, it steps back for it. All of that is waiting.
+        isn't started, and when one comes that is earlier, it steps back for it. All of that is waiting.
 
         `number` is used once in a namespace and begins with the ticket: "3-2" is the second run for task 3.
         `what`: the ticket as those who wait for the slot read it, such as "task 3".
@@ -120,31 +128,19 @@ class Gates:
         slots.mkdir(parents=True, exist_ok=True)
         for slot in range(1, chosen.slots + 1):
             (slots / f"{slot}.lock").touch()
-        name = f"{self._home.namespace}-{number}"
-        if gate == VERIFY:
-            runs, program = self._machine, (sys.executable, str(SOURCE / "gate.py"))
-            mounts, variables = package_folders(self._home.ci_caches, self._settings.tools)
-        else:
-            runs, program = self._containers, (PYTHON, f"{INSIDE}/gate.py")
-            mounts, variables = workplace(checkout, self._home, self._settings.tools)
-        job = Job(
-            name=f"{gate}-{number}",
-            command=(*program, str(chosen.slots), str(slots), name, "--", "sh", "-c", chosen.command),
-            folder=checkout.path,
-            mounts=(*mounts, Mount(slots)),
-            variables=variables,
-            secrets={},
-        )
+        holders = self._home.holders / gate
+        holders.mkdir(parents=True, exist_ok=True)
+        runs = _Runs(gate, number, checkout.path, slots, chosen.slots, chosen.command)
         file = self._home.gates / f"{number}.log"
         file.parent.mkdir(parents=True, exist_ok=True)
         with file.open("a", encoding="utf-8") as log:
             log.write(f"{gate} of {tree}: {chosen.command}\n")
             holder = f"{self._home.namespace}, {what}"
-            turn = _Turn(self._turnstile, gate, number, slots / f"{name}.back")
-            one = _One(gate, slots, chosen.slots, holder, log, on_line, on_wait, turn.has_slot, self._clock)
+            turn = _Turn(self._turnstile, gate, number)
+            one = _One(gate, holders, chosen.slots, holder, log, on_line, on_wait, turn.has_slot, self._clock)
             self._turnstile.enter(gate, number, order)
             try:
-                why = self._in_turn(runs, job, one, turn, stop, chosen.silence.total_seconds())
+                why = self._in_turn(runs, container, one, turn, stop, chosen.silence.total_seconds())
             finally:
                 self._turnstile.leave(gate, number)
             one.stop_waiting()
@@ -153,7 +149,13 @@ class Gates:
         return GateRun(why == "" and not one.failed, one.waited, one.seconds(), file, one.lines, tuple(one.tail), why)
 
     def _in_turn(
-        self, runs: Containers | Machine, job: Job, one: _One, turn: _Turn, stop: threading.Event, silence: float
+        self,
+        runs: _Runs,
+        container: Container | None,
+        one: _One,
+        turn: _Turn,
+        stop: threading.Event,
+        silence: float,
     ) -> str:
         """Again after each time that it stepped back."""
         while True:
@@ -161,22 +163,36 @@ class Gates:
                 one.waits()
                 if stop.wait(_LOOK):
                     return STOPPED
-            why = self._watched(runs, job, one, turn, stop, silence)
+            if stop.is_set():
+                return STOPPED
+            try:
+                with self._place(runs, container) as (start, back):
+                    why = self._watched(start, back, one, turn, stop, silence)
+            except ContainersFailed as failed:
+                one.printed(str(failed))
+                return BROKE
             if why != _BACK:
                 return why
 
-    def _watched(
-        self, runs: Containers | Machine, job: Job, one: _One, turn: _Turn, stop: threading.Event, silence: float
-    ) -> str:
-        if stop.is_set():
-            return STOPPED
-        turn.back.unlink(missing_ok=True)  # a killed swarm can have left it
+    @contextmanager
+    def _place(self, runs: _Runs, container: Container | None) -> Generator[tuple[_Start, Path]]:
+        """Where it runs: what starts it there, and the file that makes it step back."""
+        back = f"{runs.gate}-{runs.number}.back"
+        if runs.gate == VERIFY:
+            _, variables = package_folders(self._home.ci_caches, self._settings.tools)
+            file = self._home.gates / back
+            job = runs.job((sys.executable, str(SOURCE / "gate.py")), str(file), variables)
+            yield partial(self._machine.start, job), file
+            return
+        _, variables = package_folders(self._home.caches, self._settings.tools)
+        with self._crew.coder() if container is None else nullcontext(container) as there:
+            job = runs.job((PYTHON, f"{INSIDE}/gate.py"), f"{LIVES}/{back}", variables)
+            yield partial(there.run, job), there.folder / back
+
+    def _watched(self, start: _Start, back: Path, one: _One, turn: _Turn, stop: threading.Event, silence: float) -> str:
+        back.unlink(missing_ok=True)  # a killed swarm can have left it
         lines: queue.SimpleQueue[str] = queue.SimpleQueue()
-        try:
-            running = runs.start(job, lines.put)
-        except ContainersFailed as failed:
-            one.printed(str(failed))
-            return BROKE
+        running = start(lines.put)
         why = ""
         try:
             while (code := running.wait(0)) is None:
@@ -185,7 +201,7 @@ class Gates:
                 except queue.Empty:
                     pass
                 if not turn.may_compete():
-                    turn.back.touch()
+                    _ask_for(back)
                 if stop.is_set():
                     why = STOPPED
                 elif one.silent() >= silence:
@@ -201,13 +217,41 @@ class Gates:
             running.kill()
             raise
         finally:
-            turn.back.unlink(missing_ok=True)
+            back.unlink(missing_ok=True)
         if code == STEPPED_BACK:
             return _BACK
         if code in (0, FAILED):  # also when it ended just before it was stopped
             one.failed = code == FAILED
             return ""
         return why or BROKE
+
+
+def _ask_for(back: Path) -> None:
+    try:
+        back.touch(exist_ok=False)  # so never through a link: the agent can put one there
+    except FileExistsError:
+        pass
+
+
+@dataclass(frozen=True)
+class _Runs:
+    """What a run of a gate is, wherever that is."""
+
+    gate: str
+    number: str
+    folder: Path
+    slots: Path
+    allowed: int
+    command: str
+
+    def job(self, program: tuple[str, ...], back: str, variables: Mapping[str, str]) -> Job:
+        return Job(
+            name=f"{self.gate}-{self.number}",
+            command=(*program, str(self.allowed), str(self.slots), back, "--", "sh", "-c", self.command),
+            folder=self.folder,
+            variables=variables,
+            secrets={},
+        )
 
 
 @dataclass(frozen=True)
@@ -217,7 +261,6 @@ class _Turn:
     turnstile: Turnstile
     gate: str
     key: str
-    back: Path  # its container steps back when this file is there, unless it has a slot already
 
     def may_compete(self) -> bool:
         return self.turnstile.may_compete(self.gate, self.key)
@@ -231,7 +274,7 @@ class _One:
     """A run of a gate, as far as its lines say."""
 
     gate: str
-    slots: Path
+    holders: Path  # a file for each slot, with who has it
     allowed: int
     holder: str
     log: TextIO
@@ -260,9 +303,9 @@ class _One:
             self.on_slot()
             self.stop_waiting()
             self._started = self._last
-            new = self.slots / f".{news['number']}.new"
+            new = self.holders / f".{news['number']}.new"
             new.write_text(self.holder)
-            os.replace(new, self.slots / f"{news['number']}.holder")  # nobody reads half of it
+            os.replace(new, self.holders / f"{news['number']}.holder")  # nobody reads half of it
 
     def printed(self, line: str) -> None:
         self.log.write(line + "\n")
@@ -293,7 +336,7 @@ class _One:
 
     def _say_who(self) -> None:
         """Only when it isn't the same as before."""
-        files = [self.slots / f"{slot}.holder" for slot in range(1, self.allowed + 1)]
+        files = [self.holders / f"{slot}.holder" for slot in range(1, self.allowed + 1)]
         holders = " and ".join(file.read_text() for file in files if file.exists())
         said = f"waiting for a slot of {self.gate}" + (f", held by {holders}" if holders else "")
         if said != self._said:

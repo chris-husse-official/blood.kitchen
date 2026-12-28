@@ -34,14 +34,14 @@ def test_the_commands_from_start_to_end(tmp_path: Path, project: Project):
         abouts = ["settings", "Docker", "project", "employees", "whole suite", "sign-in for scripted", "tools"]
         assert said.code == 0 and ready == abouts
 
-        there = SwarmUnderTest(swarmcafe.root, containers, [], namespace=name, patience=120)
+        there = SwarmUnderTest(swarmcafe.root, containers, [], namespace=name)
         there.open()
         (task,) = there.tasks(there.epic(f"echo half > half\ntouch begun; sleep 300\nnext run\nrm begun\n{HAND_IN}"))
         there.close()
         with swarmcafe.serving(name) as first:
             read_until(first, "is running")
             until(lambda: list(home.worktrees.glob("*/begun")), 120)
-            assert len(containers_of(name)) == 2
+            assert containers_of(name) == [f"swarm-cafe-{name}-coder-1"]
             first.send_signal(signal.SIGINT)
             assert first.wait(60) == 0
         assert containers_of(name) == []

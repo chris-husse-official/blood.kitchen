@@ -1,38 +1,50 @@
 """Containers with Docker, through its command-line program.
 
-A job has two containers. The first one owns the network: it sets the firewall and is the only one that could change it.
-The second one joins that network when the rules are set, and runs the job without any rights.
+An agent has one container for its whole life, see `Docker.begin`. Its jobs are started in it with `docker exec`.
 """
 
 import csv
 import io
+import json
 import os
+import posixpath
 import subprocess
 import tempfile
 import threading
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from swarm_cafe.runner import image, network
-from swarm_cafe.runner.containers import BuildFailed, ContainersFailed, Job, Mount, Process
+from swarm_cafe.home import remove_folder
+from swarm_cafe.inside.end import MARK
+from swarm_cafe.runner import image
+from swarm_cafe.runner.containers import (
+    OWN,
+    BuildFailed,
+    ContainersFailed,
+    Identity,
+    Job,
+    Mount,
+    Process,
+    create_own,
+    empty_own,
+)
 from swarm_cafe.settings import Tools
 
 LABEL = "cafe.swarm.namespace"
-READY = 10.0  # seconds until the firewall has to be set
 ANSWER = 60.0  # seconds until Docker has to have done something small
 SHOWN = 40  # lines of a failed build
 
+_TARGETS = (image.LIVES, image.HOME, "/tmp", "/var/tmp")  # of the folders `OWN`, in their order
 _SAFE = ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--pull=never"]
 
 
 class Docker:
-    def __init__(self, namespace: str, name_servers: tuple[str, ...], user: tuple[int, int]):
+    def __init__(self, namespace: str, user: tuple[int, int]):
         self._namespace = namespace
-        self._name_servers = name_servers
         self._user = user
         self._label = f"{LABEL}={namespace}"
         self._image: str | None = None
+        self._volumes: list[Path] = []  # where the image wants a volume, which can be written too
 
     def problems(self) -> list[str]:
         try:
@@ -62,35 +74,45 @@ class Docker:
                 )
             if done.returncode != 0:
                 raise BuildFailed("\n".join(done.stdout.splitlines()[-SHOWN:]))
+        try:
+            self._volumes = _volumes(name)
+        except ContainersFailed as failed:
+            raise BuildFailed(str(failed)) from None
         self._image = name
 
-    def start(self, job: Job, on_line: Callable[[str], None]) -> Process:
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...]) -> DockerContainer:
         if self._image is None:
             raise ContainersFailed("the image isn't built yet")
-        name = f"swarm-cafe-{self._namespace}-{job.name}"
-        owner = f"{name}-network"
-        removing = threading.Lock()
-
-        def remove() -> None:
-            """What Docker can't remove now is removed by `clean` at the next start."""
-            with removing:
-                for one in (name, owner):
-                    try:
-                        _docker("rm", "--force", "--volumes", one)
-                    except ContainersFailed:
-                        pass
-
+        user, group = self._user
+        taken = {*map(Path, _TARGETS), *(mount.target or mount.source for mount in mounts)}
+        volumes = {f"volume-{number}": place for number, place in enumerate(self._volumes) if place not in taken}
+        targets = {**dict(zip(OWN, map(Path, _TARGETS), strict=True)), **volumes}
+        own = [Mount(folder / name, writable=True, target=target) for name, target in targets.items()]
+        inner = _inside_of(own, mounts)
+        there = DockerContainer(f"swarm-cafe-{self._namespace}-{name}", folder)
         try:
-            self._own_network(owner, self._image)
-            return Process(
-                ["docker", "run", *self._options(name, owner, job), self._image, *job.command],
-                on_line,
-                remove,
-                variables={**os.environ, **job.secrets},
+            there.kept = create_own(folder, inner, list(targets))
+            _docker(
+                "run",
+                "--detach",
+                f"--name={there.name}",
+                f"--label={self._label}",
+                *_SAFE,
+                "--read-only",
+                "--log-driver=none",
+                f"--user={user}:{group}",
+                f"--env=HOME={image.HOME}",
+                *(f"--mount={_mount(mount)}" for mount in (*own, *mounts)),
+                self._image,
+                *_program("live.py"),
             )
+        except OSError as error:
+            there.stop()
+            raise ContainersFailed(f"the folders of a container couldn't be made: {error}") from None
         except BaseException:
-            remove()
+            there.stop()
             raise
+        return there
 
     def clean(self) -> list[str]:
         removed: list[str] = []
@@ -111,54 +133,91 @@ class Docker:
             _docker("image", "rm", "--force", *names)
         return names
 
-    def _own_network(self, owner: str, image_name: str) -> None:
-        """Returns when its rules are set."""
-        rules = network.refused(network.machine_addresses())
-        _docker(
-            "run",
-            "--detach",
-            f"--name={owner}",
-            f"--label={self._label}",
-            *_SAFE,
-            "--cap-add=NET_ADMIN",
-            "--user=0:0",
-            *(f"--dns={server}" for server in self._name_servers),
-            "--dns-search=.",
-            f"--env=RULES={rules}",
-            image_name,
-            "sh",
-            f"{image.INSIDE}/firewall.sh",
-        )
-        # The real time and not the clock that's passed in: it's never saved, and no moved clock may end it
-        until = time.monotonic() + READY
-        while True:
-            try:
-                _docker("exec", owner, "test", "-f", "/run/ready")
-                return
-            except ContainersFailed:
-                running = _docker("inspect", "--format={{.State.Running}}", owner) == "true"
-            if not running or time.monotonic() > until:
-                said = _docker("logs", owner, together=True)
-                raise ContainersFailed(f"the firewall of a container couldn't be set, so it wasn't started. {said}")
-            time.sleep(0.05)
 
-    def _options(self, name: str, owner: str, job: Job) -> list[str]:
-        user, group = self._user
-        return [
-            f"--name={name}",
-            f"--label={self._label}",
-            *_SAFE,
-            f"--network=container:{owner}",
-            f"--user={user}:{group}",
-            "--init",
-            "--sig-proxy=false",  # what happens to this program isn't meant for the container
-            "--log-driver=none",  # the swarm keeps the output itself
-            f"--workdir={job.folder}",
-            f"--env=HOME={image.HOME}",
-            *(f"--mount={_mount(mount)}" for mount in job.mounts),
-            *(f"--env={variable}={value}" for variable, value in job.variables.items()),
-            *(f"--env={variable}" for variable in job.secrets),  # only the name, as everyone can see a command line
+def _volumes(image_name: str) -> list[Path]:
+    """Such as those of an image for a database. Docker would keep what is written there."""
+    found: dict[str, object] | None = json.loads(
+        _docker("image", "inspect", "--format={{json .Config.Volumes}}", image_name)
+    )
+    return sorted({Path(posixpath.normpath(place)) for place in found or {}})
+
+
+def _inside_of(own: list[Mount], mounts: tuple[Mount, ...]) -> list[Mount]:
+    """Those that are inside one of its own folders, with their places on the machine.
+
+    Such as the worktrees of a swarm whose folder is somewhere in /tmp.
+    """
+    found: list[Mount] = []
+    for mount in (*own, *mounts):
+        target = mount.target or mount.source
+        around = [
+            (one.target, one.source)
+            for one in own
+            if one.target is not None and target != one.target and target.is_relative_to(one.target)
         ]
+        if around:
+            place, source = max(around, key=lambda one: len(one[0].parts))  # the others are hidden there
+            found.append(Mount(mount.source, mount.writable, source / target.relative_to(place)))
+    return found
+
+
+class DockerContainer:
+    def __init__(self, name: str, folder: Path):
+        self.name = name
+        self.folder = folder / OWN[0]
+        self._all = folder
+        self.kept: Mapping[Path, Identity] = {}  # where something is mounted inside of its own folders
+        self._clearing = threading.Lock()  # else one would end the program that clears for the other
+
+    def run(self, job: Job, on_line: Callable[[str], None]) -> Process:
+        def end() -> None:
+            try:
+                _docker("exec", self.name, *_program("end.py"), job.name)
+            except ContainersFailed:
+                pass  # the container is gone, and the job with it. Whatever else it was, `clear` finds it
+
+        return Process(
+            [
+                "docker",
+                "exec",
+                f"--workdir={job.folder}",
+                *(f"--env={variable}={value}" for variable, value in job.variables.items()),
+                *(f"--env={variable}" for variable in job.secrets),  # only the name, as everyone can see a command line
+                f"--env={MARK}={job.name}",
+                self.name,
+                *job.command,
+            ],
+            on_line,
+            end,
+            variables={**os.environ, **job.secrets},
+        )
+
+    def clear(self) -> None:
+        with self._clearing:
+            _docker("exec", self.name, *_program("end.py"))
+            empty_own(self._all, self.kept)
+
+    def is_there(self) -> bool:
+        try:
+            return _docker("container", "inspect", "--format={{.State.Running}}", self.name) == "true"
+        except ContainersFailed:
+            return False
+
+    def stop(self) -> None:
+        """What can't be removed now is removed at the next start."""
+        try:
+            _docker("rm", "--force", "--volumes", self.name)
+        except ContainersFailed:
+            pass
+        try:
+            remove_folder(self._all)
+        except OSError:
+            pass
+
+
+def _program(name: str) -> tuple[str, ...]:
+    """One of the swarm's own. With `-I`, nothing that a job left in its home is loaded into it."""
+    return (image.PYTHON, "-I", f"{image.INSIDE}/{name}")
 
 
 def _mount(mount: Mount) -> str:
@@ -169,14 +228,13 @@ def _mount(mount: Mount) -> str:
     return line.getvalue()
 
 
-def _docker(*arguments: str, together: bool = False) -> str:
-    """What it printed. `together`: also its errors."""
+def _docker(*arguments: str) -> str:
+    """What it printed."""
     try:
         done = subprocess.run(
             ["docker", *arguments],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if together else subprocess.PIPE,
+            capture_output=True,
             encoding="utf-8",
             errors="replace",
             timeout=ANSWER,
@@ -187,7 +245,7 @@ def _docker(*arguments: str, together: bool = False) -> str:
     except subprocess.TimeoutExpired:
         raise ContainersFailed(f"it didn't answer for {ANSWER:.0f} seconds. Restart Docker") from None
     if done.returncode != 0:
-        said = (done.stdout if together else done.stderr).strip()
+        said = done.stderr.strip()
         if "permission denied" in said and "docker.sock" in said:
             raise ContainersFailed(
                 "you aren't allowed to use it. Add your user to the group `docker`, and sign in again"

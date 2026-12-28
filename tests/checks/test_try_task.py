@@ -233,10 +233,10 @@ def test_without_an_answer_it_goes_on_the_next_time(trying: Trying, project: Pro
 
 def test_after_ctrl_c_it_goes_on_and_an_older_task_does_not(trying: Trying, project: Project):
     home = trying.configure(project)
-    older = "Older\n" + plan("touch older; sleep 60")
+    older = "Older\n" + plan("touch older; sleep 1000")
     said = trying(project.path, older, stops_with="older")
     assert said.code == 1 and "The same command goes on with it" in said.out
-    task = "Newer\n" + plan(f"echo half > half; touch newer; sleep 60\nnext run\ncat half\n{HAND_IN}")
+    task = "Newer\n" + plan(f"echo half > half; touch newer; sleep 1000\nnext run\ncat half\n{HAND_IN}")
     assert trying(project.path, task, stops_with="newer").code == 1
     said = trying(project.path, task)
     assert said.code == 0

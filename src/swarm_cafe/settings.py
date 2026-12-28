@@ -5,7 +5,6 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
@@ -78,13 +77,13 @@ tools:
   base: debian:trixie-slim       # a Debian or Ubuntu image with the project's tools
   setup: []                      # shell lines, run as root when the image is built
   caches: {}                     # variable: name, such as CARGO_HOME: cargo
-
-name_servers: []                 # for containers; empty: the machine's own when they're public, else 1.1.1.1 and 9.9.9.9
-"""  # noqa: E501
+"""
 
 ROLES = (PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT, ENGINEERING_MANAGER)
 NEEDED = (PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT)  # without one of these, no epic gets to its end
 YEAR = 365 * 24 * 60  # in minutes, the longest time that can be set
+
+GONE = ("name_servers",)  # settings of versions before. A file that still has one is read as if it hadn't
 
 _FOLDER = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 _CHANNEL = re.compile(r"[a-z][a-z0-9-]*")
@@ -155,7 +154,6 @@ class Settings:
     limits: Limits
     gates: Mapping[str, Gate]
     tools: Tools
-    name_servers: tuple[str, ...]
 
     def missing_roles(self) -> list[str]:
         """Those that an epic needs and nobody has."""
@@ -197,7 +195,8 @@ class _Reader:
     def settings(self, given: object) -> Settings:
         if given is not None and not isinstance(given, dict):
             raise Wrong("the file isn't a group of settings, such as `main_branch: main`")
-        there = self.group("", cast(object, given), _DEFAULTS)
+        known = {name: value for name, value in cast(dict[object, object], given or {}).items() if name not in GONE}
+        there = self.group("", known, _DEFAULTS)
         limits = self.group("limits", there["limits"], _DEFAULTS["limits"])
         tools = self.group("tools", there["tools"], _DEFAULTS["tools"])
         employees = self.employees(there)
@@ -227,7 +226,6 @@ class _Reader:
                 setup=self.texts("tools.setup", tools["setup"]),
                 caches=self.caches(tools["caches"]),
             ),
-            name_servers=self.name_servers(there["name_servers"]),
         )
 
     # ---- the parts --------------------------------------------------------------------------------------------------
@@ -431,21 +429,6 @@ class _Reader:
             if found[variable] and not _FOLDER.fullmatch(found[variable]):
                 self.wrong(place, _no_folder(found[variable]))
         return found
-
-    def name_servers(self, value: object) -> tuple[str, ...]:
-        servers = self.texts("name_servers", value)
-        for at, server in enumerate(servers):
-            place = f"name_servers[{at}]"
-            try:
-                address = ip_address(server)
-            except ValueError:
-                self.wrong(place, f"{server!r} isn't an address, such as 9.9.9.9")
-                continue
-            if address.version == 6:
-                self.wrong(place, f"{server} is an IPv6 address, and containers can't reach those")
-            elif not address.is_global or address.is_multicast:
-                self.wrong(place, f"{server} is a private address, and containers can't reach those")
-        return servers
 
     # ---- values -----------------------------------------------------------------------------------------------------
 

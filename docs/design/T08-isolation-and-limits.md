@@ -10,15 +10,20 @@
 ### T8.2 Your machine is isolated from the agents
 
 - [R8.2-1] Only the CI agent works on your machine and has access to the project's CI.
-- [R8.2-2] All other agents are shut off from your machine. They can't start programs there or reach its services, and the
-  only files they can open are those of the project they work on.
+- [R8.2-2] All other agents can't start programs on your machine, and the only files they can open are those of the project
+  they work on. They can reach the services of your machine and its local network.
+  (owner 2026-12-28)
 - [R8.2-3] Agents can use the internet.
+- [R8.2-4] Each agent has one container of its own and lives in it. It never gets or starts another one. Shutting the
+  container down stops the agent.
+  (owner 2026-12-28)
 
 ### T8.3 Limits
 
 - [R8.3-1] You set the maximum number of coders, and how many runs of each test suite may go on at once on your machine.
 - [R8.3-2] Work that doesn't fit waits its turn.
-- [R8.3-3] When there's nothing to do, no agent runs.
+- [R8.3-3] When there's nothing to do, no agent works and nothing is spent.
+  (owner 2026-12-28)
 
 ### T8.4 Tools
 

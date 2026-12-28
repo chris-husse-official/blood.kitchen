@@ -55,7 +55,8 @@ class Manager(Worktrees):
     def __init__(self, folder: Path, project: str, main_branch: str = "main"):
         self.repo = folder / "repo.git"
         self.folder = folder / "worktrees"
-        super().__init__(self.repo, self.folder, project, main_branch, "swarm/")
+        self.owners = folder / "worktree-owners"
+        super().__init__(self.repo, self.folder, project, main_branch, "swarm/", owners=self.owners)
         self.follow = Epics(self)
 
     def prepare(self, epic: int, task: int, **options: Any) -> Checkout:

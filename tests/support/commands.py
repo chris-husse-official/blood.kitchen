@@ -16,12 +16,11 @@ from typing import TextIO
 from checks import stamp
 from swarm_cafe.cli import run
 from swarm_cafe.home import Home
-from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed, Job, Process
+from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed, Job, Mount, Process
 from swarm_cafe.runner.docker import Docker
-from swarm_cafe.runner.network import name_servers
 from swarm_cafe.settings import Settings, Tools
 from swarm_cafe.store.versions import CHAIN
-from tests.support.containers import Local
+from tests.support.containers import Local, Room
 from tests.support.gates import Clock
 from tests.support.swarms import Scripted, scripted, settings_for
 
@@ -43,11 +42,18 @@ class Machine(Local):
         if self.unbuildable:
             raise BuildFailed(self.unbuildable)
 
-    def start(self, job: Job, on_line: Callable[[str], None]) -> Process:
-        process = super().start(job, on_line)
-        if self.stuck:
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...]) -> Room:
+        room = super().begin(name, folder, mounts)
+        run = room.run
+
+        def stuck(job: Job, on_line: Callable[[str], None]) -> Process:
+            process = run(job, on_line)
             process.kill = lambda: time.sleep(60)
-        return process
+            return process
+
+        if self.stuck:
+            room.run = stuck
+        return room
 
     def clean(self) -> list[str]:
         if self.wrong:
@@ -163,7 +169,7 @@ class RealCommands(Commands):
     """With Docker. The scripted agents are where the containers of a namespace see them."""
 
     def containers(self, namespace: str, settings: Settings) -> Containers:
-        return Docker(namespace, name_servers(settings.name_servers), (os.getuid(), os.getgid()))
+        return Docker(namespace, (os.getuid(), os.getgid()))
 
     def providers(self, namespace: str) -> dict[str, Scripted]:
         return scripted(self.home(namespace))

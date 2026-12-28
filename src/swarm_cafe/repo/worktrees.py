@@ -1,10 +1,14 @@
 """The worktree manager: the only one that creates worktrees, switches branches, commits and merges.
 
-It keeps no state of its own. After a crash, everything it needs is in the central copy:
+It keeps no state of its own but which reading worktrees are taken, and a start frees those. After a crash, everything
+it needs is in the central copy:
 
 - HEAD of a worktree names a task's branch only while its files belong to that task. While they're being changed, and
   while a merge is being checked, it names a commit.
 - The lines at the end of a commit's message say for which ticket and work it was made, and whether it's unfinished.
+
+Which epic has which worktree is in a folder of its own. Agents can write everywhere among the worktrees, so nothing
+there is believed: before anything is done in a worktree, it has to be a folder and no link (git.py).
 """
 
 import os
@@ -12,10 +16,12 @@ import shutil
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path, PurePosixPath
 
+from swarm_cafe.home import remove_folder
 from swarm_cafe.repo.central import LINK, NOTHING, Central, is_address, message_for, names, shown
-from swarm_cafe.repo.git import GitFailed
+from swarm_cafe.repo.git import GitFailed, LedAway, is_folder, make_sure
 
 _FREE = ""
 _ANY_COMMIT = "1" * 40  # Git doesn't look for it
@@ -29,7 +35,6 @@ class NotCheckedOut(Exception):
 @dataclass(frozen=True)
 class Checkout:
     path: Path
-    git_file: Path  # read-only for agents, like the central copy
     conflicts: tuple[str, ...]  # files the coder has to solve
 
 
@@ -42,10 +47,12 @@ class Merge:
 
 
 class Worktrees:
-    def __init__(self, repo: Path, folder: Path, project: str, main_branch: str, prefix: str):
+    def __init__(self, repo: Path, folder: Path, project: str, main_branch: str, prefix: str, *, owners: Path):
         self.central = Central(repo, project, main_branch, prefix)
         self._git = self.central.git
         self._folder = folder.absolute()
+        self._owned = owners.absolute()  # the files that say whose they are, and which ones are finished
+        self._taken: set[Path] = set()  # the reading worktrees that somebody has
         self._lock = self.central.lock
 
     # ---- the project ------------------------------------------------------------------------------------------------
@@ -70,8 +77,26 @@ class Worktrees:
         return []
 
     def sync(self) -> None:
-        """Fetches main."""
-        self.central.sync()
+        """Fetches main. The first time after an update it also takes over what the version before left."""
+        with self._lock:
+            self._take_over()
+            self.central.sync()
+
+    def _take_over(self) -> None:
+        """That version kept the files with the owners beside the worktrees, where agents can write now.
+
+        So it's done once: from then on, such files there mean nothing. When it's killed in between, the next start goes
+        on with it.
+        """
+        if not self._owned.exists():
+            new = self._owned.with_name(f".{self._owned.name}.new")
+            new.mkdir(parents=True, exist_ok=True)
+            for file in list(self._folder.glob("*.epic")):
+                os.replace(file, new / file.name)
+            os.replace(new, self._owned)
+        for folder in (self._folder, self._git.repo / "worktrees"):
+            for small in list(folder.glob("small-*")):  # the reading worktrees are there instead
+                self._remove(self._folder / small.name)
 
     # ---- before a run -----------------------------------------------------------------------------------------------
 
@@ -132,7 +157,7 @@ class Worktrees:
         sides = self._sides(epic, task, path)
         left = [*self._marked(epic, self._own(sides, tree), tree), *self._unsolved(epic, ref, tree)]
         unsolved = {shown(name) for name in (*conflicts, *left)} - set(solved)
-        return Checkout(path, path / ".git", tuple(sorted(unsolved)))
+        return Checkout(path, tuple(sorted(unsolved)))
 
     def _with_files(self, tree: str, solution: str, files: tuple[str, ...]) -> str:
         """The tree with these files as they are in the solution, which can also be that they are gone."""
@@ -149,28 +174,55 @@ class Worktrees:
                 self._git.run("update-index", "-z", "--index-info", index=index, input=gone + entry)
             return self._git.run("write-tree", index=index).decode().strip()
 
-    def small(self, name: str, commit: str, files_of: Path | None = None) -> Checkout:
-        """Only the source, for runs that read. It's there until `drop_small`.
+    # ---- for those who only read ------------------------------------------------------------------------------------
+
+    def reading(self, commit: str, files_of: Path | None = None) -> Checkout:
+        """A free worktree with only the source. Nobody else gets it until `give_back`, or until the next start.
 
         `files_of`: a worktree in which somebody is working on this commit. The files are as they are there now, but
         without what Git ignores.
         """
-        path = self._folder / f"small-{name}"
         with self._lock:
-            self._create(path, commit)
-        if files_of is not None:
-            self._git.run("read-tree", "--reset", "-u", self.tree_of(files_of), worktree=path)
-            self._git.run("reset", "--quiet", "--mixed", worktree=path)  # so that Git shows what isn't committed
-        return Checkout(path, path / ".git", ())
+            paths = (self._folder / f"read-{number}" for number in count(1))
+            path = next(path for path in paths if path not in self._taken)
+            self._taken.add(path)
+        try:
+            self._put_for_reading(path, commit)
+            if files_of is not None:
+                self._git.run("read-tree", "--reset", "-u", self.tree_of(files_of), worktree=path)
+                self._git.run("reset", "--quiet", "--mixed", worktree=path)  # so that Git shows what isn't committed
+        except BaseException:
+            if not _is_something_else(path):  # else the next one would fail there too
+                self._free(path)
+            raise
+        return Checkout(path, ())
 
-    def copy(self, name: str, path: Path) -> Checkout:
-        """A small one with the commit and the files that this worktree has now, while somebody is working there."""
+    def _put_for_reading(self, path: Path, commit: str) -> None:
+        """Only the files that differ are written. One that can't be put in order is made again."""
+        ready = self._owned / f"{path.name}.ready"
+        with self._lock:
+            self._have(path, commit, ready)
+        try:
+            self._put(path, commit, ignored=False)
+        except LedAway:
+            raise
+        except GitFailed, OSError:
+            with self._lock:
+                ready.unlink()
+                self._have(path, commit, ready)
+
+    def copy(self, path: Path) -> Checkout:
+        """A reading one with the commit and the files that this worktree has now, while somebody is working there."""
         commit = self._git.run("rev-parse", "--verify", "HEAD^{commit}", worktree=path).decode().strip()
-        return self.small(name, commit, files_of=path)
+        return self.reading(commit, files_of=path)
 
-    def drop_small(self, name: str) -> None:
+    def give_back(self, checkout: Checkout) -> None:
+        """What is in it is removed when the next one gets it."""
+        self._free(checkout.path)
+
+    def _free(self, path: Path) -> None:
         with self._lock:
-            self._remove(self._folder / f"small-{name}")
+            self._taken.discard(path)
 
     # ---- CI ---------------------------------------------------------------------------------------------------------
 
@@ -179,16 +231,20 @@ class Worktrees:
 
         Only when no job is left in it: a lock there is then one of a Git that was killed with its job.
         """
-        ready = path.with_name(f"{path.name}.ready")  # one without this file was never finished
         with self._lock:
-            if not ready.exists() or not self._git.folder(path).exists():
-                ready.unlink(missing_ok=True)
-                self._create(path, commit)
-                ready.touch()
+            self._have(path, commit, path.with_name(f"{path.name}.ready"))
         for lock in list(self._git.folder(path).glob("*.lock")):
             lock.unlink()
         self._put(path, commit)
-        return Checkout(path, path / ".git", ())
+        return Checkout(path, ())
+
+    def _have(self, path: Path, commit: str, ready: Path) -> None:
+        """Creates it, unless it's there. `ready`: one without this file was never finished."""
+        if not ready.exists() or not self._git.folder(path).exists() or not os.path.lexists(path):
+            ready.unlink(missing_ok=True)
+            self._create(path, commit)
+            ready.parent.mkdir(parents=True, exist_ok=True)
+            ready.touch()
 
     def refusals_of_ci(self, commit: str, tree: str, protected: tuple[str, ...]) -> list[str]:
         """Why CI can't put its fixes on the epic's branch as they are."""
@@ -239,14 +295,14 @@ class Worktrees:
     def review(self, epic: int, commit: str) -> Checkout:
         """The epic's worktree with exactly this commit. `put_back` removes what is changed there."""
         path = self.check_out(epic, commit)
-        return Checkout(path, path / ".git", ())
+        return Checkout(path, ())
 
     def with_merge(self, epic: int, tree: str, other: str) -> Checkout:
         """The epic's worktree with a merge of `other` in the files, as this tree has it."""
         path = self.check_out(epic, self.tip(epic))
         self._git.run("read-tree", "--reset", "-u", tree, worktree=path)
         self._begin_merge(path, other)
-        return Checkout(path, path / ".git", ())
+        return Checkout(path, ())
 
     def put_back(self, epic: int) -> None:
         """Removes what was changed on a commit. A worktree that a coder left on its branch isn't touched."""
@@ -464,7 +520,7 @@ class Worktrees:
         return self._git.run("rev-parse", "--verify", f"{self.central.epic(epic)}^{{commit}}").decode().strip()
 
     def drop_task(self, task: int) -> None:
-        """Removes its small worktree, what was kept of its reviews, and its branch.
+        """Removes what was kept of its reviews, and its branch.
 
         The branch goes last: after a crash, `tasks` finds what is left by it.
         """
@@ -473,7 +529,6 @@ class Worktrees:
             for path in self._owners():
                 if self._head(path) == ref:  # a branch that's gone would come back with the next checkout
                     self._detach(path)
-            self._remove(self._folder / f"small-{task}")
             self.drop_reviewed(task)
             if self.central.commit(ref) is not None:
                 self._git.run("update-ref", "-d", ref)
@@ -485,7 +540,6 @@ class Worktrees:
                 if owner == str(epic):
                     self._detach(path)
                     self._give(path, _FREE)
-            self._remove(self._folder / f"small-{epic}")
         self.drop_reviewed(epic)
 
     def branch(self, task: int) -> str:
@@ -507,13 +561,14 @@ class Worktrees:
 
     def _owners(self) -> dict[Path, str]:
         """The epic of each worktree. One without this file was never finished."""
-        files = sorted(self._folder.glob("*.epic"), key=lambda file: int(file.stem))
-        return {file.with_suffix(""): file.read_text().strip() for file in files}
+        files = sorted(self._owned.glob("*.epic"), key=lambda file: int(file.stem))
+        return {self._folder / file.stem: file.read_text().strip() for file in files}
 
     def _give(self, path: Path, owner: str) -> None:
-        new = self._folder / f".{path.name}.new"
+        self._owned.mkdir(parents=True, exist_ok=True)
+        new = self._owned / f".{path.name}.new"
         new.write_text(owner)
-        os.replace(new, path.with_suffix(".epic"))
+        os.replace(new, self._owned / f"{path.name}.epic")
 
     def take(self, epic: int) -> None:
         """Gives a worktree to an epic that has a branch."""
@@ -522,13 +577,16 @@ class Worktrees:
     def _take(self, epic: int) -> Path:
         with self._lock:
             owners = self._owners()
-            for wanted in (str(epic), _FREE):
-                for path, owner in owners.items():
-                    if owner == wanted:
-                        self._give(path, str(epic))
-                        return path
-            number = next(n for n in range(1, len(owners) + 2) if self._folder / str(n) not in owners)
-            path = self._folder / str(number)
+            for path, owner in owners.items():
+                if owner == str(epic):
+                    make_sure(path)
+                    return path
+            for path, owner in owners.items():
+                if owner == _FREE and is_folder(path):
+                    self._give(path, str(epic))
+                    return path
+            paths = (self._folder / str(number) for number in count(1))
+            path = next(path for path in paths if path not in owners and not _is_something_else(path))
             self._create(path, self.tip(epic))
             self._give(path, str(epic))
             return path
@@ -546,38 +604,46 @@ class Worktrees:
         return path
 
     def _create(self, path: Path, commit: str) -> None:
+        if _is_something_else(path):
+            make_sure(path)
         self._remove(path)
         self._folder.mkdir(parents=True, exist_ok=True)
         self._git.run("worktree", "add", "--quiet", "--detach", str(path), commit)
 
     def _remove(self, path: Path) -> None:
+        """A link is removed too, but not what it leads to."""
         for folder in (path, self._git.folder(path)):
-            if folder.exists():
-                shutil.rmtree(folder)
+            if is_folder(folder):
+                remove_folder(folder)
+            else:
+                _delete(folder)
 
     # ---- what's in a worktree ---------------------------------------------------------------------------------------
 
-    def _put(self, path: Path, commit: str) -> None:
-        """Exactly this commit, beside what's ignored. HEAD names no branch afterwards."""
+    def _put(self, path: Path, commit: str, *, ignored: bool = True) -> None:
+        """Exactly this commit, beside what's ignored, unless that has to go too. HEAD names no branch afterwards."""
+        make_sure(path)
         self._detach(path)
         (self._git.folder(path) / "MERGE_HEAD").unlink(missing_ok=True)
         git_file, content = path / ".git", f"gitdir: {self._git.folder(path)}\n"
         if git_file.is_symlink() or not git_file.is_file() or git_file.read_text(errors="replace") != content:
             _delete(git_file)
-            git_file.write_text(content)
+            with git_file.open("x") as file:  # never through a link that somebody puts there meanwhile
+                file.write(content)
         self._git.run("checkout", "--quiet", "--force", "--detach", commit, worktree=path)
         self._remove_nested(path)
-        self._git.run("clean", "--quiet", "-ffd", worktree=path)
+        self._git.run("clean", "--quiet", "-ffd" if ignored else "-ffdx", worktree=path)
 
     def _head(self, path: Path) -> str:
         """The branch, or '' for a commit."""
-        return self._git.run("symbolic-ref", "--quiet", "HEAD", worktree=path, ok=(0, 1)).decode().strip()
+        return self._git.run("symbolic-ref", "--quiet", "HEAD", head_of=path, ok=(0, 1)).decode().strip()
 
     def _detach(self, path: Path) -> None:
-        self._git.run("update-ref", "--no-deref", "HEAD", "HEAD^{commit}", worktree=path)
+        self._git.run("update-ref", "--no-deref", "HEAD", "HEAD^{commit}", head_of=path)
 
     def _nested(self, path: Path) -> list[str]:
         """Folders with a .git of their own, but not what Git ignores: build output may have some."""
+        make_sure(path)
         found: list[str] = []
         for folder, folders, files in os.walk(path):
             if ".git" in folders:
@@ -696,6 +762,11 @@ def _nested_in(name: str) -> str:
 
 def _is_protected(name: str) -> str:
     return f"{shown(name)} is protected, and only the product manager changes it. Put it back as it was"
+
+
+def _is_something_else(path: Path) -> bool:
+    """Where a worktree is or would be."""
+    return os.path.lexists(path) and not is_folder(path)
 
 
 def _delete(path: Path) -> None:

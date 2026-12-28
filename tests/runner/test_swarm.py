@@ -68,7 +68,7 @@ def test_a_task_is_built_and_merged(opens: Opens):
         assert there.git("log", "-1", "--format=%an %s", commit) == "Ada Task 0"
         there.until(lambda: not there.tick())
         assert there.git("for-each-ref", "--format=%(refname:short)", "refs/heads") == f"swarm/epic-{epic}"
-        assert not list(there.home.sockets.iterdir())
+        assert not [file for folder in there.home.agents.iterdir() for file in (folder / "swarm").iterdir()]
         assert f"task {task}: merged" in there.says
 
 
@@ -99,7 +99,7 @@ def test_a_red_check_refuses_the_hand_in(running_swarm: SwarmUnderTest):
 
 def test_ten_red_hand_ins_block_the_task_and_stop_the_agent(running_swarm: SwarmUnderTest):
     there = running_swarm
-    script = f"echo > bad\nfor n in $(seq 12); do echo $n > n; {HAND_IN}; done; sleep 60"
+    script = f"echo > bad\nfor n in $(seq 12); do echo $n > n; {HAND_IN}; done; sleep 1000"
     (task,) = there.tasks(there.epic({"coder": script, "dev_lead": "swarm pass owner 'No idea'"}))
     there.until(lambda: there.ends(task) == ["interrupted"])
     assert there.state(task) == "blocked"
@@ -233,6 +233,36 @@ def test_never_more_coders_than_the_settings_say(opens: Opens, containers: Local
         there.until_done(*tasks)
 
 
+@pytest.mark.rule("R8.2-4")
+def test_many_tasks_need_no_more_containers(opens: Opens, containers: Local):
+    """The number of containers is that of the agents, and not of what they do."""
+    coder = {"name": "Ada", "role": "coder", "provider": "scripted", "model": "one"}
+    with opens(employees=[coder, *team()], gates=ONLY_CHECK) as there:
+        tasks = there.tasks(there.epic(*(writes(name) for name in "abcdef")))
+        there.until_done(*tasks)
+        there.until(lambda: not there.tick())
+        assert len([job for job in containers.jobs if job.name.startswith("run-")]) >= 6 * 3
+        assert [name for name in containers.begun if name.startswith("coder-")] == ["coder-1"]
+        assert len(containers.begun) == len(set(containers.begun)) and set(containers.begun) == set(containers.there)
+        there.swarm.stop()
+        assert containers.there == {}
+
+
+def test_merges_and_coders_do_not_wait_for_each_other(opens: Opens, containers: Local):
+    """The only coder is busy, so the check of the merge has one more container."""
+    with opens(limits={"coders": 1}) as there:
+        epic = there.epic(held(writes("one")))
+        (merged,) = there.tasks(epic)
+        there.until_held()
+        moved(there, epic, "other")  # so check has to run again
+        (busy,) = there.tasks(there.epic("touch begun; sleep 1000"))
+        there.until(lambda: begun(there))
+        there.let_go()
+        there.until_done(merged)
+        assert there.ends(busy) == [None] and there.gates(merged) == [1, 1]
+        assert [name for name in containers.begun if name.startswith("coder-")] == ["coder-1", "coder-2"]
+
+
 def test_with_more_tasks_than_coders_WorkFitsTheMachine(opens: Opens, containers: Local):
     with opens(limits={"coders": 2}) as there:
         tasks = [there.tasks(there.epic(writes(name)))[0] for name in "abcde"]
@@ -276,7 +306,7 @@ def test_a_task_that_comes_back_goes_before_new_ones(opens: Opens):
 @pytest.mark.rule("R4.6-1", "R12.2-1", "R12.2-3")
 def test_the_next_epic_gets_room_when_a_coder_has_nothing_to_do(opens: Opens):
     with opens(limits={"coders": 2}) as there:
-        busy = there.epic("touch begun; sleep 60")
+        busy = there.epic("touch begun; sleep 1000")
         there.until(lambda: begun(there))
         first, second = there.agreed(), there.agreed()
         there.reorder(second, first)
@@ -287,7 +317,7 @@ def test_the_next_epic_gets_room_when_a_coder_has_nothing_to_do(opens: Opens):
 
 def test_the_worktree_goes_to_the_next_epic(running_swarm: SwarmUnderTest):
     there = running_swarm
-    first = there.epic("touch begun; sleep 60")
+    first = there.epic("touch begun; sleep 1000")
     there.until(lambda: begun(there))
     there.cancel(first)
     there.until(lambda: not there.worktrees.epics())
@@ -311,7 +341,7 @@ def test_nothing_runs_when_there_is_nothing_to_do(running_swarm: SwarmUnderTest,
 
 def test_the_loop_ends_when_it_is_told_to(running_swarm: SwarmUnderTest, containers: Local):
     there = running_swarm
-    (task,) = there.tasks(there.epic("echo half > half\ntouch begun; sleep 60"))
+    (task,) = there.tasks(there.epic("echo half > half\ntouch begun; sleep 1000"))
     stop = threading.Event()
 
     def later() -> None:
@@ -424,7 +454,7 @@ def test_a_question_keeps_the_unfinished_work(running_swarm: SwarmUnderTest):
 def test_a_cancelled_task_stops_its_agent_first(opens: Opens, containers: Local):
     """The next one only starts when the agent is gone."""
     with opens(limits={"coders": 1}) as there:
-        first = there.epic("echo half > half\ntouch begun; sleep 60")
+        first = there.epic("echo half > half\ntouch begun; sleep 1000")
         (task,) = there.tasks(first)
         there.until(lambda: begun(there))
         (other,) = there.tasks(there.epic(writes("two")))
@@ -439,7 +469,7 @@ def test_a_cancelled_task_stops_its_agent_first(opens: Opens, containers: Local)
 
 def test_docker_stops_while_agents_work(running_swarm: SwarmUnderTest, containers: Local):
     there = running_swarm
-    scripts = [f"touch begun; sleep 60\nnext run\nrm -f begun\n{writes(name)}" for name in "ab"]
+    scripts = [f"touch begun; sleep 1000\nnext run\nrm -f begun\n{writes(name)}" for name in "ab"]
     tasks = [there.tasks(there.epic(script))[0] for script in scripts]
     there.until(lambda: len(begun(there)) == 2)
     containers.broken = True
@@ -453,6 +483,19 @@ def test_docker_stops_while_agents_work(running_swarm: SwarmUnderTest, container
     containers.broken = False
     there.move_clock(5)
     there.until_done(*tasks)
+
+
+def test_a_run_whose_container_dies_is_tried_again_in_a_new_one(running_swarm: SwarmUnderTest, containers: Local):
+    there = running_swarm
+    (task,) = there.tasks(there.epic(f"touch begun; sleep 1000\nnext run\nrm begun\n{writes('one')}"))
+    there.until(lambda: begun(there))
+    containers.there["coder-1"].die()
+    there.until(lambda: there.ends(task) == ["failed"])
+    assert "its container broke" in there.results(task, "failure")[0][1]
+    there.move_clock(1)
+    there.until_done(task)
+    assert there.ends(task) == ["failed", "handed_in"]
+    assert [name for name in containers.begun if name.startswith("coder-")] == ["coder-1", "coder-2"]
 
 
 def test_docker_stops_during_a_merge(running_swarm: SwarmUnderTest, containers: Local):
@@ -523,3 +566,14 @@ def test_a_protected_file_is_refused(running_swarm: SwarmUnderTest, project: Pro
     (task,) = there.tasks(there.epic(f"{script}\n{writes('one')}"))
     there.until_done(task)
     assert "docs/design/T1.md is protected" in there.heard(task) and there.gates(task) == [1]
+
+
+def test_plans_and_answers_use_the_same_worktree_one_after_the_other(running_swarm: SwarmUnderTest):
+    there = running_swarm
+    planned = there.agreed()
+    there.until(lambda: there.tasks(planned))
+    asks = 'swarm ask dev-lead "Which one?"'
+    (task,) = there.tasks(there.epic(f"{asks}\nnext run\n{asks}\nnext run\n{HAND_IN}"))
+    there.until(lambda: there.ends(task).count("asked") == 2 and there.state(task) != "blocked")
+    there.until(lambda: not there.tick())
+    assert [path.name for path in there.home.worktrees.glob("read-*")] == ["read-1"]

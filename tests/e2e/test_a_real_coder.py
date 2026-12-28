@@ -14,7 +14,6 @@ from checks import try_task
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL
 from swarm_cafe.runner.docker import Docker
-from swarm_cafe.runner.network import name_servers
 from swarm_cafe.settings import Settings
 from swarm_cafe.store.db import Store
 from tests.e2e.conftest import MODEL
@@ -46,10 +45,10 @@ def test_a_real_coder_builds_a_task(tmp_path: Path, sign_in: dict[str, str]):
     (tmp_path / "task.md").write_text(TASK)
 
     def containers(namespace: str, settings: Settings) -> Docker:
-        return Docker(namespace, name_servers(settings.name_servers), (os.getuid(), os.getgid()))
+        return Docker(namespace, (os.getuid(), os.getgid()))
 
     out = io.StringIO()
-    docker = Docker(home.namespace, (), (os.getuid(), os.getgid()))
+    docker = Docker(home.namespace, (os.getuid(), os.getgid()))
     try:
         code = try_task.run(
             [str(project.path), str(tmp_path / "task.md")],

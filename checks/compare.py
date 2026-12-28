@@ -8,12 +8,14 @@ step of the model has to be done by the core.
 import argparse
 import gc
 import multiprocessing
+import os
 import re
 import sqlite3
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
@@ -37,7 +39,7 @@ from swarm_cafe.workflow.types import Level, Machine, State
 type Machines = Mapping[Level, Machine]
 
 SHAPES = {"small": shapes.SMALL, "larger": shapes.LARGER}
-PROCESSES = 8
+PROCESSES = os.process_cpu_count() or 1
 CHUNK = 40  # states that a process compares before it says so
 SHOWN = 20  # differences
 AT = datetime(2026, 1, 1, tzinfo=UTC)
@@ -59,8 +61,10 @@ class Graph:
 
 
 def graph(shape: Shape) -> Graph:
-    with tempfile.TemporaryDirectory() as folder:
+    """Both searches of the model run at the same time."""
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(1) as beside:
         dump = Path(folder) / "steps.dot"
+        other = beside.submit(_limited, shape, Path(folder) / "limited.dot")
         _succeeds(shapes.search(shape, bounded=False, checks=[], dump=dump, on_line=_quiet))
         states: dict[str, ModelState] = {}
         edges: list[tuple[str, str, str]] = []
@@ -70,7 +74,7 @@ def graph(shape: Shape) -> Graph:
                     edges.append((edge[1], edge[2], edge[3]))
                 elif node := _NODE.match(line):
                     states[node[1]] = translate.parse(node[2])
-        limited = _limited(shape, Path(folder) / "limited.dot")
+        limited = other.result()
     if set(states.values()) != set(limited):
         raise tlc.TlcError("the two searches of the model found other states")
     steps: dict[ModelState, set[tuple[str, ModelState]]] = {state: set() for state in states.values()}

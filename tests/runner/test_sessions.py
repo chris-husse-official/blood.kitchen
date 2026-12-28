@@ -7,6 +7,7 @@ import pytest
 
 from swarm_cafe.chat.chat import Place, Post
 from tests.runner.conftest import Opens, each_kill
+from tests.support.containers import Local
 from tests.support.swarms import HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, does, team
 
 LIMIT = {"code": -32003, "message": "You've hit your session limit"}
@@ -76,6 +77,20 @@ def test_a_busy_coder_answers_while_it_builds(opens: Opens):
         there.until(lambda: there.ends(task) == ["handed_in"])
 
 
+def test_a_busy_employee_still_answers_in_the_chat(opens: Opens, containers: Local):
+    """With one more container, which it takes again for the next answer."""
+    with opens(employees=[ADA, *team()], limits={"coders": 1}) as there:
+        (task,) = there.tasks(there.epic(f"{HOLD}\necho one > one\n{HAND_IN}"))
+        there.until_held()
+        for number in (1, 2):
+            there.you("#dev", "@ada, how is it going?")
+            there.until(lambda number=number: ends(there, "Ada") == ["handed_in"] * number)
+            assert there.ends(task) == [None]
+            assert [name for name in containers.begun if name.startswith("coder-")] == ["coder-1", "coder-2"]
+        there.let_go()
+        there.until(lambda: there.ends(task) == ["handed_in"])
+
+
 def test_what_you_wrote_goes_first(running_swarm: SwarmUnderTest):
     there = running_swarm
     says(there, "Dev", "@ada is it done?")
@@ -116,7 +131,13 @@ def test_what_a_session_changes_is_gone_afterwards(opens: Opens):
             assert ("\none\n" in listed) is has_it
             assert " M a.txt\n?? new\n" in status
             folders.append(folder.splitlines()[1])
-        assert folders[0] != folders[1] and not any(Path(folder).exists() for folder in folders)
+        there.you(
+            "#general", f"@dev, and now?\n\n{does('pwd\ncat a.txt\ngit status --porcelain\nswarm message {here} Done')}"
+        )
+        quiet(there)
+        folder, text, status, _ = there.heard_in(there.sessions("Dev")[-1]).split("$ ")[1:]
+        assert folder.splitlines()[1] in folders  # the same worktree, and nothing of what was in it
+        assert "changed" not in text and "a.txt" not in status and "new" not in status
         assert (there.git("for-each-ref"), there.worktrees.epics()) == before
 
 
@@ -372,6 +393,6 @@ def test_killed_at(opens: Opens, point: str):
         quiet(there)
         assert ends(there, "Ada") == [*(["interrupted"] if point != "session saved" else []), "handed_in"]
         assert [text for _, text in there.said("#general")][1:] == ["Fine"]
-        assert not list(there.home.worktrees.glob("small-*"))
+        assert len(list(there.home.worktrees.glob("read-*"))) == 1  # the one of before is free again
         for (file,) in there.all("SELECT file FROM run WHERE chat = 'session'"):
             assert '"ended"' in Path(file).read_text()

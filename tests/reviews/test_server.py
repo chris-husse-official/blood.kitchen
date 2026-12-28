@@ -33,7 +33,7 @@ class Client:
         self.port = port
 
     def ask(self, method: str, path: str, body: Any = None, **headers: str) -> tuple[int, bytes, str]:
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         content = body if isinstance(body, bytes) else None if body is None else json.dumps(body).encode()
         connection.request(method, path, content, {"Host": f"localhost:{self.port}"} | headers)
         answer = connection.getresponse()
@@ -278,7 +278,7 @@ def test_two_started_at_the_same_moment_are_one(judged: Repository, monkeypatch:
 def test_a_second_process_ends_at_once(judged: Repository):
     served, folder = server.serve(judged.root), rounds.current(judged.root)
     command = [sys.executable, "-m", "reviews.server", str(judged.root), str(folder), "0"]
-    second = subprocess.run(command, cwd=stamp.ROOT, capture_output=True, text=True, timeout=10)
+    second = subprocess.run(command, cwd=stamp.ROOT, capture_output=True, text=True, timeout=60)
     assert second.returncode == 1 and "running already" in second.stderr
     assert server.serve(judged.root) == served
 
@@ -375,7 +375,7 @@ def client_of(served: dict[str, Any]) -> Client:
 
 
 def wait_until(condition: Any) -> None:
-    end = time.monotonic() + 10
+    end = time.monotonic() + 60
     while not condition():
         assert time.monotonic() < end, "It takes too long"
         time.sleep(0.02)

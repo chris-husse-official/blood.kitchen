@@ -4,7 +4,6 @@ Its thread is the only one that uses the core. A run and a merge have a thread e
 """
 
 import os
-import shutil
 import threading
 import uuid
 from collections import Counter
@@ -18,7 +17,6 @@ from typing import Any
 from swarm_cafe import letters
 from swarm_cafe.chat.chat import Place, Post, React, RunFacts, Seen, SessionWait
 from swarm_cafe.chat.team import GENERAL
-from swarm_cafe.chat.waking import handed_in_by
 from swarm_cafe.connectors.merge_requests import Approvals, Comment, Merged, News
 from swarm_cafe.connectors.stand_in import StandIn
 from swarm_cafe.core.core import Core
@@ -40,12 +38,12 @@ from swarm_cafe.core.runs import ProviderWait, Run, Work
 from swarm_cafe.core.shown import InTheWay, Task
 from swarm_cafe.core.told import Told
 from swarm_cafe.core.waiting import LlmQuestion
-from swarm_cafe.home import Home
+from swarm_cafe.home import Home, remove_folder
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.folder import ProjectFolder
 from swarm_cafe.repo.folder import State as Other
-from swarm_cafe.repo.git import GitFailed
+from swarm_cafe.repo.git import GitFailed, LedAway
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 from swarm_cafe.runner import decide as decisions
 from swarm_cafe.runner import record, wake
@@ -62,6 +60,7 @@ from swarm_cafe.runner.ask_model import ask_model
 from swarm_cafe.runner.ci import CiRun, ReleaseRun, TaskCiRun, open_id
 from swarm_cafe.runner.commands import listed
 from swarm_cafe.runner.containers import Containers, ContainersFailed
+from swarm_cafe.runner.crew import Crew
 from swarm_cafe.runner.desk import Desk, Shop, output
 from swarm_cafe.runner.epic_work import Begin, BringIn, EpicWork, hand_in_merge, not_finished
 from swarm_cafe.runner.gates import BROKE, STOPPED, VERIFY, Gates
@@ -147,6 +146,7 @@ class Swarm:
         self._home = home
         self._worktrees = worktrees
         self._containers = containers
+        self._crew = Crew(containers, home, settings)
         self._providers = providers
         self._clock = clock
         self._say = say
@@ -168,9 +168,9 @@ class Swarm:
             home=home,
             worktrees=worktrees,
             epics=self._epics,
-            containers=containers,
+            crew=self._crew,
             machine=self._machine,
-            gates=Gates(containers, self._machine, home, settings, clock),
+            gates=Gates(self._crew, self._machine, home, settings, clock),
             requests=self._service,
             clock=clock,
             say=say,
@@ -198,7 +198,12 @@ class Swarm:
         self._told = {one.key for one in self._core.told() if one.said}
         self._containers.clean()
         self._machine.clean()
-        shutil.rmtree(self._home.sockets, ignore_errors=True)
+        for left in (self._home.agents, self._home.sockets):
+            try:
+                if left.exists():
+                    remove_folder(left)
+            except OSError as error:  # the next containers have other folders, or empty ones
+                self._say(f"what is left in {left} couldn't be removed. {error}")
         self._worktrees.sync()
         for provider, wait in self._core.providers_waiting().items():
             if wait.reason == "sign_in":
@@ -246,7 +251,6 @@ class Swarm:
             self._core.chat.end_call(run.id, ended_without_work(run.id, None, CRASHED), None)
             return
         if run.chat == "session":
-            self._worktrees.drop_small(handed_in_by(run.id).removesuffix("-"))
             self._write_the_end(Path(run.file), CRASHED)
             self._core.chat.end_session(run.id, ended_without_work(run.id, None, CRASHED))
             return
@@ -261,7 +265,6 @@ class Swarm:
             ending = self._end_coder(place.epic, work, file)
         else:
             ending = self._end_other(place.epic, work, file)
-        self._worktrees.drop_small(str(run.ticket))
         self._write_the_end(file, ending)
         self._core.hand_in(ended(run.id, work, ending))
 
@@ -276,7 +279,10 @@ class Swarm:
         if sha is not None and said is not None:
             self._core.hand_in(handed_in(work, sha, self._worktrees.branch(work.ticket), said))
             return HANDED_IN
-        self._worktrees.save_unfinished(epic, work.ticket, work.id, work.employee, CRASHED.why)
+        try:
+            self._worktrees.save_unfinished(epic, work.ticket, work.id, work.employee, CRASHED.why)
+        except LedAway as error:  # there is nothing of it to save, and the other epics go on
+            self._say(f"epic {epic}: what was unfinished couldn't be saved. {error}")
         return CRASHED
 
     def _end_other(self, epic: int, work: Work, file: Path) -> Ending:
@@ -294,7 +300,10 @@ class Swarm:
         assert shown is not None
         keep_reviewed(self._worktrees, shown, work.role)
         if work.role != CI_AGENT:
-            self._worktrees.put_back(epic)
+            try:
+                self._worktrees.put_back(epic)
+            except LedAway as error:
+                self._say(f"epic {epic}: its worktree couldn't be put in order. {error}")
         elif saved := self._core.saved(open_id(epic, self._core.visit(epic))):
             # what the swarm committed for it stays, and the next one begins there
             self._worktrees.put_branch_back(epic, saved["commit"], work.id)
@@ -324,7 +333,7 @@ class Swarm:
         return bool(self._active)
 
     def stop(self) -> None:
-        """Ends everything that runs, and returns when it's saved."""
+        """Ends everything that runs, and returns when it's saved and no container is left."""
         for active in self._active.values():
             active.stop.set()
             if active.run is not None:
@@ -334,6 +343,7 @@ class Swarm:
             self._desk.work_off(WAIT)
         for thread in threads:
             thread.join()
+        self._crew.stop()
         self._service.close()
 
     def _stop_what_moved_on(self) -> None:
@@ -809,7 +819,7 @@ class Swarm:
             given: T | None = None
             ending = Ending("failed", "swarm.cafe has a bug")
             try:
-                how = (self._home, self._settings.tools, self._containers, file, self._clock, stop)
+                how = (self._home, self._settings.tools, self._crew.thinker(), file, self._clock, stop)
                 said = ask_model(request, name, model, provider, secret, *how)
                 if isinstance(said, Trouble):
                     ending = stopped if stop.is_set() else because_of(said)
@@ -973,7 +983,7 @@ class Swarm:
 
     def _merged_code(self, epic: int, commit: str) -> Checkout:
         path = self._worktrees.check_out(epic, commit)
-        return Checkout(path, path / ".git", ())
+        return Checkout(path, ())
 
     def _merge_failed(self, task: Task, why: str) -> None:
         """It goes back to a coder."""

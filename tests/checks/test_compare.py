@@ -2,13 +2,15 @@
 
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from checks import translate
+from checks import tlc, translate
 from checks.compare import Comparing, Difference, Graph, Machines, graph, run
 from checks.shapes import Shape, TaskShape
 from checks.tlc import ROOT
@@ -62,6 +64,31 @@ def test_the_core_takes_every_step_of_the_model_and_no_other():
     assert report.states == len(model.states) > 200
     assert report.attempts > report.steps > report.states
     assert lines[-1] == f"{report.states} of {report.states} states, 0 differences"
+
+
+def test_both_searches_run_at_the_same_time(monkeypatch: pytest.MonkeyPatch):
+    both, search = threading.Barrier(2, timeout=60), tlc.run
+
+    def meets(*given: Any, **more: Any) -> tlc.TlcResult:
+        both.wait()
+        return search(*given, **more)
+
+    monkeypatch.setattr(tlc, "run", meets)
+    assert len(graph(PLAIN).states) > 200
+
+
+@pytest.mark.parametrize("which", ["Limits", "the steps"])
+def test_a_search_that_fails_fails_the_comparison(which: str, monkeypatch: pytest.MonkeyPatch):
+    search = tlc.run
+
+    def fails(module: Path, *given: Any, **more: Any) -> tlc.TlcResult:
+        if (module.stem == "Limits") == (which == "Limits"):
+            raise tlc.TlcError(f"{which} can't be searched")
+        return search(module, *given, **more)
+
+    monkeypatch.setattr(tlc, "run", fails)
+    with pytest.raises(tlc.TlcError, match=f"{which} can't be searched"):
+        graph(PLAIN)
 
 
 def in_two_processes() -> None:

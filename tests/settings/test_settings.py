@@ -74,12 +74,15 @@ def test_the_default_file_is_valid():
         "verify": Gate(None, 1, timedelta(minutes=30), "machine"),
     }
     assert (settings.tools.base, settings.tools.setup, settings.tools.caches) == ("debian:trixie-slim", (), {})
-    assert settings.name_servers == ()
 
 
 @pytest.mark.parametrize("text", ["", "limits:\n", "limits:\n  coders: 2\n", "gates:\n  check:\n    slots: 1\n"])
 def test_what_is_left_out_has_its_default(text: str):
     assert read(text, REAL) == read(DEFAULT, REAL)
+
+
+def test_a_file_with_the_name_servers_of_before_is_still_read():
+    assert read("name_servers: ['192.168.1.1']", REAL) == read("", REAL)
 
 
 @pytest.mark.rule("R2.2-2", "R2.2-3")
@@ -173,7 +176,6 @@ def test_everything_else_comes_from_the_settings_too():
             "gates.verify={'command': 'just verify', 'slots': 3}",
             "tools.setup=['apt-get install -y just']",
             "tools.caches={'CARGO_HOME': 'cargo'}",
-            "name_servers=['9.9.9.9']",
         ),
         REAL,
     )
@@ -182,7 +184,6 @@ def test_everything_else_comes_from_the_settings_too():
     assert verify == Gate("just verify", 3, timedelta(minutes=30), "machine")
     assert settings.tools.setup == ("apt-get install -y just",)
     assert settings.tools.caches == {"CARGO_HOME": "cargo"}
-    assert settings.name_servers == ("9.9.9.9",)
 
 
 def test_a_path_can_start_at_your_home(monkeypatch: pytest.MonkeyPatch):
@@ -258,9 +259,6 @@ def test_an_employee_can_have_any_role_of_the_workflow(role: str):
         *((f"branch_prefix={name!r}", f"branch_prefix: {name!r} can't begin") for name in ("x.lock/", "a/.", "/a")),
         ("protected='docs/**'", "protected: 'docs/**' isn't a list"),
         ("protected=[1]", "protected[0]: 1 isn't text"),
-        ("name_servers=['192.168.1.1']", "192.168.1.1 is a private address, and containers can't reach those"),
-        ("name_servers=['2606:4700::1111']", "2606:4700::1111 is an IPv6 address, and containers can't reach those"),
-        ("name_servers=['dns.example']", "name_servers[0]: 'dns.example' isn't an address, such as 9.9.9.9"),
         ("project='https://me:secret@example.com/x'", "the address of the project has a password in it"),
         ("project='https://secret@example.com/x'", "the address of the project has a password in it"),
         ("project='ssh://me:secret@example.com/x'", "the address of the project has a password in it"),

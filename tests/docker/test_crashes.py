@@ -19,8 +19,9 @@ def test_killed_at(tmp_path: Path, project: Project, point: str):
         epic = there.epic(f"echo half >> half\n{HAND_IN}")
         (task,) = there.tasks(epic)
         there.kill(point)
-        left = containers_of(there.namespace)
-        assert len(left) == {"agent works": 2, "gate runs": 4, "committed": 2, "branch moved": 0}[point]
+        # of the coder, and of two reviewers once the branch has moved
+        expected = {"agent works": 1, "gate runs": 1, "committed": 1, "branch moved": 3}[point]
+        assert len(containers_of(there.namespace)) == expected
         there.restart()
         assert containers_of(there.namespace) == []
         there.until_done(task)

@@ -9,6 +9,7 @@ from swarm_cafe.core.core import LlmQuestion
 from swarm_cafe.runner.decide import answers, definitions, request
 from swarm_cafe.workflow.types import CODER, SWARM
 from tests.runner.conftest import Opens
+from tests.support.containers import Local
 from tests.support.gates import Clock
 from tests.support.swarms import SwarmUnderTest, says
 
@@ -109,6 +110,22 @@ def test_no_wait_stops_what_is_being_decided(running_swarm: SwarmUnderTest):
     there.until(lambda: len(there.ends(epic, SWARM)) == 2 and not there.core.open_runs())
     assert there.ends(epic, SWARM) == ["interrupted", "handed_in"]
     assert there.state(epic) == "backlog"
+
+
+def test_questions_at_once_have_one_container_and_a_folder_each(running_swarm: SwarmUnderTest, containers: Local):
+    there = running_swarm
+    first, second = there.written(), there.written()
+    for epic in (first, second):
+        there.you(f"#{epic}", "Yes\n\n" + says("wait"))
+    folder = there.home.agents / "thinker" / "swarm"
+    there.until(lambda: folder.exists() and len(list(folder.glob("*/socket"))) == 2)
+    assert len(list(folder.iterdir())) == 2 and containers.begun == ["thinker"]
+    jobs = [job for job in containers.jobs if job.name.startswith("question-")]
+    for variable in ("SWARM_SOCKET", "HOME", "TMPDIR"):
+        assert len({job.variables[variable] for job in jobs}) == 2
+    there.let_go()
+    there.until(lambda: not there.tick())
+    assert list(folder.iterdir()) == [] and containers.begun.count("thinker") == 1
 
 
 def test_after_three_failures_you_are_told(running_swarm: SwarmUnderTest):

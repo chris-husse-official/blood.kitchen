@@ -1,5 +1,6 @@
 """Draws every story and compares it with its committed picture, web/pictures/<story id>.png."""
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -24,12 +25,16 @@ class Result:
     left_over: list[str]  # pictures without a story
 
 
-def check(storybook: Path, pictures: Path, *, into: Path = DIFFERENT, workers: int = 4) -> Result:
-    """Compares, and leaves the pictures as they are. The new look of what is different is in `into` afterwards."""
-    with npm.locked(f"draw-{into.name}"):
+def check(storybook: Path, pictures: Path, *, into: Path = DIFFERENT, workers: int = 4, times: int = 1) -> Result:
+    """Compares, and leaves the pictures as they are. The new look of what is different is in `into` afterwards.
+
+    Each story is drawn this many times, and is different when any of its drawings is.
+    """
+    folder = hashlib.sha256(str(into.absolute()).encode()).hexdigest()[:16]
+    with npm.locked(f"draw-{folder}"):
         shutil.rmtree(into, ignore_errors=True)
         into.mkdir(parents=True)
-        return _compare(storybook, pictures, into, workers)
+        return _compare(storybook, pictures, into, workers, times)
 
 
 def update(storybook: Path, pictures: Path, *, workers: int = 4) -> Result:
@@ -54,7 +59,7 @@ def message(result: Result) -> str:
     return "\n".join([*lines, "If that's intended, run: just pictures"])
 
 
-def _compare(storybook: Path, pictures: Path, into: Path, workers: int) -> Result:
+def _compare(storybook: Path, pictures: Path, into: Path, workers: int, times: int = 1) -> Result:
     committed = {file.stem: file for file in pictures.glob("*.png")}
     for file in committed.values():
         with file.open("rb") as content:
@@ -62,15 +67,15 @@ def _compare(storybook: Path, pictures: Path, into: Path, workers: int) -> Resul
                 raise PicturesFailed("Git LFS hasn't fetched the pictures. Run: git lfs pull")
     entries = json.loads((storybook / "index.json").read_text())["entries"].values()
     stories = {entry["id"] for entry in entries if entry["type"] == "story"}
-    draw(storybook, pictures, into, workers)
+    draw(storybook, pictures, into, workers, times)
     changed = {file.stem for file in into.glob("*.png")}
     return Result(
         sorted(changed & committed.keys()), sorted(changed - committed.keys()), sorted(committed.keys() - stories)
     )
 
 
-def draw(storybook: Path, pictures: Path, into: Path, workers: int) -> None:
-    """Puts a new picture into `into` for every story whose picture is missing or has other pixels."""
+def draw(storybook: Path, pictures: Path, into: Path, workers: int, times: int = 1) -> None:
+    """Puts a new picture into `into` for every story whose picture is missing or has other pixels in any drawing."""
     pinned = browser.ready()
     settings = {
         "STORYBOOK": str(storybook),
@@ -80,5 +85,6 @@ def draw(storybook: Path, pictures: Path, into: Path, workers: int) -> None:
         "FONTCONFIG_FILE": str(pinned.fonts),
     }
     with tempfile.TemporaryDirectory() as output:  # Playwright empties this folder first, so each run has its own
-        if npm.run("draw", "--workers", str(workers), "--output", output, settings=settings) != 0:
+        options = ["--workers", str(workers), "--repeat-each", str(times), "--output", output]
+        if npm.run("draw", *options, settings=settings) != 0:
             raise PicturesFailed("Some stories couldn't be drawn, see above")

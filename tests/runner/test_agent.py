@@ -36,14 +36,14 @@ def test_after_the_reminder_it_can_still_hand_in(running_swarm: SwarmUnderTest):
 
 def test_an_agent_that_stays_after_its_hand_in_is_stopped(running_swarm: SwarmUnderTest):
     there = running_swarm
-    (task,) = there.tasks(there.epic(f"echo one > one.txt\n{HAND_IN}\nsleep 60"))
+    (task,) = there.tasks(there.epic(f"echo one > one.txt\n{HAND_IN}\nsleep 1000"))
     there.until(lambda: there.ends(task) and "It's handed in." in there.heard(task))
     there.move_clock(20 / 60)
     for _ in range(5):
         there.tick()
     assert there.ends(task) == [None]  # it has 30 seconds to end its turn
     there.move_clock(11 / 60)
-    there.until(lambda: there.ends(task) == ["handed_in"], seconds=10)
+    there.until(lambda: there.ends(task) == ["handed_in"], seconds=60)
     there.until_done(task)
     assert there.ends(task) == ["handed_in"] and there.files(there.commit_of(task)).count("one.txt") == 1
 
@@ -52,7 +52,7 @@ def test_an_agent_that_stays_after_its_hand_in_is_stopped(running_swarm: SwarmUn
 @pytest.mark.parametrize("how", ["handed_in", "failed", "stopped"])
 def test_everything_a_run_did_is_kept(running_swarm: SwarmUnderTest, how: str):
     there = running_swarm
-    last = {"handed_in": HAND_IN, "failed": "true", "stopped": "touch begun; sleep 60"}[how]
+    last = {"handed_in": HAND_IN, "failed": "true", "stopped": "touch begun; sleep 1000"}[how]
     (task,) = there.tasks(there.epic(f"echo one > one.txt; echo the first line\necho the last line\n{last}"))
     if how == "stopped":
         there.until(lambda: list(there.home.worktrees.glob("*/begun")))
@@ -120,7 +120,8 @@ def test_the_agent_sees_who_held_the_slot(running_swarm: SwarmUnderTest, command
     (task,) = there.tasks(there.epic(f"echo one > one.txt\n{command}\n{HAND_IN}"))
     slots = there.home.slots / "check"
     slots.mkdir(parents=True)
-    (slots / "1.holder").write_text("other, task 9")
+    (there.home.holders / "check").mkdir(parents=True)
+    (there.home.holders / "check" / "1.holder").write_text("other, task 9")
     with (slots / "1.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         there.until(lambda: there.ends(task) and any(line.get("swarm") == "waiting" for line in there.lines(task)))

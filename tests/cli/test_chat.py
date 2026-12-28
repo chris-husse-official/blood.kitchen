@@ -309,12 +309,12 @@ def test_beside_serve(ready: Commands):
     with ready.serving() as serving:
         read_until(serving, "is running")
         assert TAKEN[True] in ready("chat", "write", "#dev", "@quinn is it slow?").out
-        end = time.monotonic() + 20
+        end = time.monotonic() + 120
         while "woken up: Quinn" not in (said := ready("chat", "read", "#dev").out):
             assert time.monotonic() < end, said
             time.sleep(0.05)
         serving.send_signal(signal.SIGINT)
-        assert serving.wait(20) == 0
+        assert serving.wait(60) == 0
     assert letters.read(ready.home().chat) == []
 
 

@@ -110,6 +110,10 @@ class _Swarm(Swarm):
         self.at(point)
 
 
+# seconds that something may take, also when several gates share the machine. What sleeps in a test sleeps longer
+PATIENCE = 120
+
+
 @dataclass
 class SwarmUnderTest:
     root: Path
@@ -118,7 +122,7 @@ class SwarmUnderTest:
     clock: Clock = field(default_factory=Clock)
     at: Callable[[str], None] = lambda point: None  # what happens at the points that the swarm reaches
     namespace: str = "default"
-    patience: float = 30  # seconds that something may take
+    patience: float = PATIENCE
     on_commit: Callable[[], None] = lambda: None
     real: Mapping[str, Provider] = field(default_factory=dict[str, Provider])  # beside the scripted ones
 
@@ -130,7 +134,7 @@ class SwarmUnderTest:
         self.store = Store.open(self.home.database, on_commit=lambda: self.on_commit())
         self.core = Core(self.store, self.clock, team=settings.team)
         there = (self.home.repo, self.home.worktrees, settings.project, settings.main_branch, settings.branch_prefix)
-        self.worktrees = Worktrees(*there)
+        self.worktrees = Worktrees(*there, owners=self.home.owners)
         given = (self.core, settings, self.home, self.worktrees, self.containers, providers, self.clock)
         self.swarm = _Swarm(*given, self.says.append)
         self.swarm.at = lambda point: self.at(point)
@@ -437,7 +441,7 @@ def swarm(
     containers: Containers,
     says: list[str],
     namespace: str = "default",
-    patience: float = 30,
+    patience: float = PATIENCE,
     **settings: Any,
 ) -> Generator[SwarmUnderTest]:
     """The project gets a check and a whole suite."""

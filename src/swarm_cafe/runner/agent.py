@@ -1,9 +1,8 @@
-"""One run of an agent: from its workplace being prepared until its container is gone and what it did is saved.
+"""One run of an agent: from its workplace being prepared until nothing of it is left and what it did is saved.
 
 What a role does in it is a `Part`: roles/ has one for each kind of work.
 """
 
-import shutil
 import threading
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -36,7 +35,7 @@ from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout
 from swarm_cafe.runner import request
 from swarm_cafe.runner.commands import Misused, Refused, answer_reminder, listed, refusal, reminder
-from swarm_cafe.runner.containers import ContainersFailed, Job, Mount, Running, workplace
+from swarm_cafe.runner.containers import Container, ContainersFailed, Job, Running, package_folders
 from swarm_cafe.runner.desk import Shop
 from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, GateRun
 from swarm_cafe.runner.image import INSIDE, PYTHON, SOCKET
@@ -76,8 +75,8 @@ class Part(Protocol):
     def commands(self) -> Mapping[str, Command]: ...
 
     @property
-    def caches(self) -> Path:
-        """Where the package folders are that it gets."""
+    def in_ci(self) -> bool:
+        """Whether it gets CI's worktree and package folders, and not those that all others share."""
         ...
 
     def workplace(self) -> Checkout: ...
@@ -90,10 +89,10 @@ class Part(Protocol):
 
 
 class Session:
-    """An agent in its container, whatever it's for. What that is, its subclasses say."""
+    """An agent at work in its container, whatever it's for. What that is, its subclasses say."""
 
     name: str  # what it's for, as you read it
-    key: str  # begins the ID of all that it hands in, and names its folder
+    key: str  # begins the ID of all that it hands in
 
     _part: Part
 
@@ -115,6 +114,7 @@ class Session:
         self._over = threading.Event()  # nothing in it may go on, also no gate
         self._busy = threading.Lock()  # an agent can start several commands at once, but there is only one worktree
         self._checkout: Checkout | None = None
+        self._container: Container | None = None  # as long as it has one
         self._request = ""
         self._files: Mapping[str, str] = {}  # what the words of the current command name
         self._names = 0
@@ -173,35 +173,43 @@ class Session:
         self._checkout = checkout = self._part.workplace()
         wanted = shop.desk.ask(lambda core: core.chat.instructions())
         self._request = request.with_instructions(self._part.request(), wanted)
-        mounts, variables = workplace(checkout, shop.home, shop.settings.tools, self._part.caches)
-        socket = shop.home.sockets / self.key / Path(SOCKET).name
-        model = self.employee.model
+        if self._wish is not None:
+            self._decide(self._wish)
+            return
+        with shop.crew.agent(self.employee.name, ci=self._part.in_ci) as container:
+            self._container = container
+            try:
+                self._work_in(container, checkout)
+            finally:
+                self._container = None
+
+    def _work_in(self, container: Container, checkout: Checkout) -> None:
+        """Returns when it has ended, with everything that it started here."""
+        shop, model = self._shop, self.employee.model
+        _, variables = package_folders(
+            shop.home.ci_caches if self._part.in_ci else shop.home.caches, shop.settings.tools
+        )
         job = Job(
             name=f"run-{self.number}",
             command=(PYTHON, f"{INSIDE}/agent.py", model.effort or "", *self._provider.agent(model)),
             folder=checkout.path,
-            mounts=(*mounts, Mount(socket.parent, target=Path(SOCKET).parent)),
             variables={**variables, "SWARM_SOCKET": SOCKET},
             secrets={self._provider.secret_variable: self._secret},
         )
-        tool = Tool(socket, self._handle)
+        tool = Tool(container.folder / Path(SOCKET).name, self._handle)
         try:
-            if self._wish is None:
-                running = shop.containers.start(job, self._heard)
-                try:
-                    shop.reached("container started")
-                    self._watch(running)
-                finally:
-                    running.kill()
-            else:
-                self._decide(self._wish)
+            running = container.run(job, self._heard)
+            try:
+                shop.reached("container started")
+                self._watch(running)
+            finally:
+                running.kill()
         finally:
             self._over.set()
             tool.close()
-            shutil.rmtree(socket.parent, ignore_errors=True)
 
     def _watch(self, running: Running) -> None:
-        """Returns when its container has to go, or is gone."""
+        """Returns when it has to end, or has ended."""
         while (code := running.wait(LOOK)) is None:
             if self._ending is not None:
                 since = (self._shop.clock() - self._decided_at).total_seconds()
@@ -506,6 +514,7 @@ class AgentRun(Session):
             now,
             order=self._order,
             run=self.number,
+            container=self._container,
             on_line=on_line,
             on_wait=on_wait,
             stop=self._over,

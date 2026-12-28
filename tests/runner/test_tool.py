@@ -101,13 +101,12 @@ def test_a_run_only_acts_for_itself(opens: Opens, containers: Local):
         tasks = [there.tasks(epic)[0] for epic in epics]
         there.until_done(*tasks)
         names = [f"run-{run}" for run, ticket in there.all("SELECT id, ticket FROM run") if ticket in tasks]
-        runs = [job for job in containers.jobs if job.name in names]
-        assert len(runs) == 6  # of a coder and two reviewers for each task
-        sockets = [
-            mount.source for job in runs for mount in job.mounts if mount.source.is_relative_to(there.home.sockets)
+        assert len([job for job in containers.jobs if job.name in names]) == 6  # a coder and two reviewers for each
+        rooms = list(containers.there.values())
+        assert len({room.folder for room in rooms}) == len(rooms) >= 3
+        assert not [
+            mount.source for room in rooms for mount in room.mounts if there.home.agents.is_relative_to(mount.source)
         ]
-        assert len(sockets) == len(set(sockets)) == 6
-        assert there.home.sockets not in [mount.source for job in runs for mount in job.mounts]
         for task, epic in zip(tasks, epics, strict=True):
             assert f"# Task {task}: " in there.heard(task)
             assert "'--ticket' isn't known here" in there.heard(task)

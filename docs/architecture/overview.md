@@ -47,12 +47,12 @@ answer what a ticket waits for. Then both are saved together. See [Chat](chat.md
 
 ## 5. Where things run
 
-- Agents run in containers, and so does check. From there they reach the internet, and agents also the swarm's
-  command-line tool, but no programs or services of your machine or of your local network. The only files of your
-  machine they see are the worktree they were given, the project's history, which they can only read, and the package
-  folders from the settings.
-- Check also sees the folder with the machine's slots, read-only. The files in it say who holds each slot: the
-  namespace, also of other swarms, and what it's for, such as `task 7` or `epic 3`.
+- Agents run in containers, one for each agent, and check runs in them too. From there they reach the internet, the
+  services of your machine and of its local network, and agents also the swarm's command-line tool. They can't start
+  programs on your machine. The only files of your machine they see are the project's worktrees, its history, which they
+  can only read, the package folders from the settings, and the machine's slots.
+- The files of the slots are empty. Who holds a slot is noted down in a folder that no container sees, because it names
+  other swarms too.
 - The whole suite runs directly on your machine, and so does what the CI agent has to try there. The CI agent itself is in
   a container. See [Agents](agents.md).
 - Worktrees are on your machine and are set up before an agent starts. See [Repository](repository.md).

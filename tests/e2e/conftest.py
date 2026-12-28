@@ -20,7 +20,7 @@ from swarm_cafe.core.inputs import StoryText
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL
 from swarm_cafe.runner.ask_model import ask_model
-from swarm_cafe.runner.docker import Docker
+from swarm_cafe.runner.containers import Container
 from swarm_cafe.settings import Tools
 from swarm_cafe.workflow.types import OWNER
 from tests.docker.conftest import own_namespace
@@ -49,25 +49,29 @@ def sign_in(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.fixture(scope="session")
-def without_project(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple[Home, Docker]]:
+def without_project(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple[Home, Container]]:
     """Where `asks` asks."""
     with own_namespace() as (containers, name):
         home = Home(tmp_path_factory.mktemp("asked"), name)
         home.create()
         containers.build(NO_PROJECT)
-        yield home, containers
+        container = containers.begin("asked", home.agents / "asked", ())
+        try:
+            yield home, container
+        finally:
+            container.stop()
 
 
 @pytest.fixture
-def asks(without_project: tuple[Home, Docker], sign_in: dict[str, str]) -> Asks:
+def asks(without_project: tuple[Home, Container], sign_in: dict[str, str]) -> Asks:
     """Gives back what a model answers to one short request, on Sonnet with low effort."""
-    home, containers = without_project
+    home, container = without_project
     provider = REAL["claude"]
 
     def ask(request: str) -> str:
         number = f"asked-{secrets.token_hex(4)}"
         who = (provider.cheapest, provider, sign_in[VARIABLE])
-        where = (home, NO_PROJECT, containers, home.root / f"{number}.ndjson")
+        where = (home, NO_PROJECT, container, home.root / f"{number}.ndjson")
         said = ask_model(request, number, *who, *where, lambda: datetime.now(UTC), threading.Event())
         assert isinstance(said, str), said
         return said

@@ -31,7 +31,6 @@ from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Worktrees
 from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed
 from swarm_cafe.runner.docker import Docker
-from swarm_cafe.runner.network import name_servers
 from swarm_cafe.runner.swarm import IDLE, Swarm
 from swarm_cafe.settings import DEFAULT, Settings, Wrong, read
 from swarm_cafe.store.db import Store, StoreInUse, take_lock
@@ -55,9 +54,7 @@ def main() -> int:
     return run(
         sys.argv[1:],
         root=Path.home() / ".swarmcafe",
-        containers=lambda namespace, settings: Docker(
-            namespace, name_servers(settings.name_servers), (os.getuid(), os.getgid())
-        ),
+        containers=lambda namespace, settings: Docker(namespace, (os.getuid(), os.getgid())),
         providers=REAL,
         clock=lambda: datetime.now(UTC),
         variables=os.environ,
@@ -121,7 +118,7 @@ def run(
             try:
                 place = (home.repo, home.worktrees, str(repository), settings.main_branch, settings.branch_prefix)
                 core = Core(store, clock, team=settings.team)
-                worktrees = Worktrees(*place)
+                worktrees = Worktrees(*place, owners=home.owners)
                 swarm = Swarm(core, settings, home, worktrees, docker, providers, clock, say, only_coders=True)
                 swarm.recover()
                 trying = _Try(store, core, swarm, Epics(worktrees), stdin, say)

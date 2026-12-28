@@ -13,7 +13,8 @@ from pathlib import Path
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL
 from swarm_cafe.repo.worktrees import Checkout
-from swarm_cafe.runner.containers import Containers
+from swarm_cafe.runner.containers import Container, Containers
+from swarm_cafe.runner.crew import Crew, what_it_sees
 from swarm_cafe.runner.gates import GateRun, Gates
 from swarm_cafe.runner.machine import Machine
 from swarm_cafe.scheduler.plan import Group
@@ -33,7 +34,10 @@ class Clock:
 
 
 class Suite:
-    """The gate `check` of one swarm. `beside`: one that belongs to the same swarm."""
+    """The gate `check` of one swarm. Each run has a container of its own, named like its job, unless `lends` is False.
+
+    `beside`: one that belongs to the same swarm.
+    """
 
     def __init__(
         self,
@@ -44,8 +48,11 @@ class Suite:
         namespace: str = "default",
         slots: int = 1,
         beside: Suite | None = None,
+        lends: bool = True,
     ):
         self.home = Home(root, namespace)
+        self.containers = containers
+        self.lends = lends
         self.clock = beside.clock if beside else Clock()
         self.level = "task"
         self.lines: list[str] = []
@@ -53,18 +60,28 @@ class Suite:
         self.stop = threading.Event()
         self.on_line: Callable[[str], None] = lambda line: None
         settings = read(f"gates: {{check: {{command: {json.dumps(command)}, slots: {slots}}}}}", REAL)
-        self.gates = (
-            beside.gates
-            if beside
-            else Gates(containers, Machine(str(self.home.folder), os.environ), self.home, settings, self.clock)
-        )
+        self.crew = beside.crew if beside else Crew(containers, self.home, settings)
+        machine = Machine(str(self.home.folder), os.environ)
+        self.gates = beside.gates if beside else Gates(self.crew, machine, self.home, settings, self.clock)
+        self.tools = settings.tools
         worktree = self.home.worktrees / "1"
         for folder in (worktree, self.home.repo):
             folder.mkdir(parents=True, exist_ok=True)
         (worktree / ".git").touch()
-        self.checkout = Checkout(worktree, worktree / ".git", ())
+        self.checkout = Checkout(worktree, ())
 
     def run(self, number: str = "3-1", group: Group = Group.NEW) -> GateRun:
+        if not self.lends:
+            return self._run(number, group, None)
+        name = f"check-{number}"
+        mounts = what_it_sees(self.home, self.tools)
+        container = self.containers.begin(name, self.home.agents / name, mounts)
+        try:
+            return self._run(number, group, container)
+        finally:
+            container.stop()
+
+    def _run(self, number: str, group: Group, container: Container | None) -> GateRun:
         def heard(line: str) -> None:
             self.lines.append(line)
             self.on_line(line)
@@ -74,6 +91,7 @@ class Suite:
             self.checkout,
             TREE,
             number,
+            container=container,
             what=f"{self.level} {number.split('-')[0]}",
             order=(group, 0, int(number.split("-")[0])),
             on_line=heard,
@@ -94,7 +112,7 @@ class Suite:
             assert not thread.is_alive()
 
 
-def until(condition: Callable[[], object], seconds: float = 30) -> None:
+def until(condition: Callable[[], object], seconds: float = 120) -> None:
     end = time.monotonic() + seconds
     while not condition():
         assert time.monotonic() < end, "it didn't happen in time"

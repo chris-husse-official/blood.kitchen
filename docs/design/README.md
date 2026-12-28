@@ -9,8 +9,8 @@ aren't read, searched or cited, unless you're deliberately looking into the past
 swarm.cafe gives you a small team of AI employees that you talk to in a chat, and whose work you see on a board:
 swarm.cafe's own, or the ones you already use. You say what you want, and the team plans it, builds it, reviews it,
 tests it and merges it. The work passes between roles, as in a real team, and every card shows what has really happened.
-You never have to look at the code, manage the repository or watch over capacity. When there's nothing to do, nothing
-runs.
+You never have to look at the code, manage the repository or watch over capacity. When there's nothing to do, no agent
+works and nothing is spent.
 
 swarm.cafe is built with swarm.cafe.
 

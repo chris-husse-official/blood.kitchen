@@ -201,7 +201,6 @@ def test_the_whole_way_in_the_chat(opens: Opens):
     with opens(**WAY.settings) as there:
         reached: list[str] = []
         there.at = reached.append
-        there.patience = 120  # for all of it
         play(there, WAY)
         is_as_it_should_be(there, WAY)
         is_said_once(there)
@@ -216,6 +215,7 @@ def test_the_whole_way_in_the_chat(opens: Opens):
 
 @pytest.mark.crash
 @pytest.mark.slow
+@pytest.mark.long
 @pytest.mark.rule("R11.1-1", "R11.1-2", "R11.1-3")
 def test_the_whole_way_survives_every_kill(opens: Opens, containers: Local):
     """After everything that it saves, and at every point that it reaches."""

@@ -22,6 +22,17 @@ class Damaged(Exception):
     """The file with the sign-ins can't be read. What is in it is never said."""
 
 
+def remove_folder(there: Path) -> None:
+    """With everything in it, but nothing behind a link."""
+    there.chmod(0o700)
+    for path, folders, _ in os.walk(there):
+        for name in folders:
+            folder = Path(path, name)
+            if not folder.is_symlink():
+                folder.chmod(0o700)  # some tools make their package folders read-only
+    shutil.rmtree(there)
+
+
 class Home:
     def __init__(self, root: Path, namespace: str):
         if not _NAME.fullmatch(namespace):
@@ -60,8 +71,13 @@ class Home:
 
     @property
     def sockets(self) -> Path:
-        """A folder for each run that is going on, with the socket its agent reaches the swarm by."""
+        """Versions before kept the sockets of their runs there."""
         return self.folder / "sockets"
+
+    @property
+    def agents(self) -> Path:
+        """A folder for the container of each agent, with all that can be written in it beside the project's files."""
+        return self.folder / "agents"
 
     @property
     def gates(self) -> Path:
@@ -80,6 +96,11 @@ class Home:
     @property
     def worktrees(self) -> Path:
         return self.folder / "worktrees"
+
+    @property
+    def owners(self) -> Path:
+        """Which epic has which worktree. No container sees it."""
+        return self.folder / "worktree-owners"
 
     @property
     def caches(self) -> Path:
@@ -107,8 +128,13 @@ class Home:
 
     @property
     def slots(self) -> Path:
-        """The machine's, which all namespaces share."""
+        """The machine's, which all namespaces share. Containers see them, so nothing else may be there."""
         return self.root / _SLOTS
+
+    @property
+    def holders(self) -> Path:
+        """Who holds each slot. All namespaces share it, no container sees it, and no namespace can have this name."""
+        return self.root / ".holders"
 
     def create(self) -> bool:
         """Whether the settings are new."""
@@ -118,12 +144,7 @@ class Home:
         return True
 
     def remove(self) -> None:
-        for path, folders, _ in os.walk(self.folder):
-            for name in folders:
-                folder = Path(path, name)
-                if not folder.is_symlink():
-                    folder.chmod(0o700)  # some tools make their package folders read-only
-        shutil.rmtree(self.folder)
+        remove_folder(self.folder)
 
     def sign_in(self, provider: str) -> str | None:
         """Raises `Damaged`, and so does `save_sign_in`."""

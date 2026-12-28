@@ -24,6 +24,8 @@
   to be committed: the newest CQL, and the E that CQL can read.
 - What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
   they run.
+- A gate leaves core 0 free for everything else on your machine. In CI it takes all cores. [Section 7](#7-staying-fast) says how
+  it shares them out.
 - `verify` proves and tries no migration. Whoever changes the schema runs `just migration`, which does both with the new one.
   `check` refuses a change without it, and the job `migrations` proves it again on the pull request.
 - You never have to run `just prove-all-migrations` yourself, but you can. It makes no migration and changes no file.
@@ -84,8 +86,12 @@ stays as it is, and at the end you get the command that fetches the result.
 
 ## 5. Isolation
 
-- From inside a container, tests try to reach your files, your services, Git's own files and the commands of other
-  roles. Every attempt has to fail.
+- From inside a container, tests try to reach your files, Git's own files in the central copy, Docker, who holds a slot,
+  and the commands of other roles. Every attempt has to fail.
+- An agent may change the `.git` file of a worktree, or put a link in its place. Tests show that this leads the swarm
+  nowhere.
+- Nothing of a run is left in its container for the next one: no process, no file and no sign-in. Tests leave all of
+  these behind and look for them afterwards.
 - Only the CI agent works on the machine. Every other role tries its commands, its worktree and its package folders, and
   gets to none of them.
 
@@ -111,6 +117,19 @@ stays as it is, and at the end you get the command that fetches the result.
 - `check` leaves out the heavy parts, so it can run whenever you like. It says which of them are outdated.
 - `verify` skips a heavy part while nothing it reads has changed.
 - Tests that don't depend on each other run side by side.
+- **The parts of a gate run in two lanes at the same time**, and each lane has as many cores as the gate may use:
+  - **Tests:** the unit tests, the crashes, the detours and the tests with real containers.
+  - **Computation:** TLC, the comparison and the replay. It runs at the lowest priority, so it only takes what the tests leave
+    idle. Its number of cores also limits how much memory the searches take together.
+- In each lane, the longest part that still fits starts first.
+- **The short parts** start at once and count in no lane: types, lint, links, the look at the migrations, the approvals, and the
+  website's own checks and pictures. They take about half a minute.
+- **The number of workers follows the machine**, in CI too. From 8 cores on, two big parts of the tests share them. With fewer,
+  each gets all of them, one part after the other. The tests with real containers mostly wait, so they have more workers than the
+  cores they count as.
+- All tests with real containers use one image, which is built before they start. Only tests about building an image, and the one
+  with a Rust project, build their own.
+- A test with the marker `long` starts before the others of its part, so that the rest doesn't have to wait for it in the end.
 
 ## 8. Heavy parts and dvc.lock
 
@@ -118,6 +137,9 @@ This is how swarm.cafe's own repository keeps its CI fast. The heavy parts are T
 comparison, the replay, the crashes and the detours in whole epics.
 
 - When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
+- **A heavy part is outdated when a file that it reads has changed.** Of the project's own checks it only names the ones it uses,
+  so a change of another check starts no search again. The scheduler of the gates is in no list, since the number of workers
+  changes no result. A test follows the imports, so that no file is forgotten.
 - **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is
   outdated. `just verify` brings all of them up to date.
 - **The migrations are proved and tried on a pull request**, in the job `migrations`, when its branch adds, changes or removes a
@@ -145,15 +167,20 @@ comparison, the replay, the crashes and the detours in whole epics.
 
 | Limit | On your machine | On a pull request | In full in CI |
 |---|---|---|---|
-| `check` | 10 minutes, also with `--full` | 10 minutes | 20 minutes |
-| `verify` | none | 30 minutes | 60 minutes |
+| `check` | 10 minutes | 10 minutes | 20 minutes |
+| `verify` | 30 minutes | 30 minutes | 60 minutes |
 | `migrations` | none | 15 minutes | 30 minutes |
+
+A `check` is to be done within 5 minutes ([R12.4-2](../design/T12-keeping-work-flowing.md)), and alone it takes two to three. On your
+machine it only ends itself after 10, because two of them and a `verify` can run at the same time, and share the cores.
 
 ## 9. Pictures of the website
 
 - Every story has a picture in `web/pictures/`, in Git LFS. `check` draws all stories again and fails when one differs by
   even one pixel. `just pictures` updates them.
 - The browser and the fonts come from one fixed version of nixpkgs, so every machine draws the same pictures.
+- `verify` draws every story ten times, and fails when a single drawing differs. So a story whose look depends on the timing is
+  found before it fails somewhere else.
 - When a branch changes pictures, you review them with `/review-screens`. Your answers are committed with the branch, in
   `docs/reviews/screens/`.
 - `verify` fails while a changed picture has no approval or closed comment from you. An approval only holds for the two pictures

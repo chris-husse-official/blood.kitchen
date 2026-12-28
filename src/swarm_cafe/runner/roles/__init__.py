@@ -29,7 +29,7 @@ type Kind = Literal[
     "wake",
     "session",
 ]
-WITHOUT_WORKTREE: frozenset[Kind] = frozenset({"plan", "question", "release"})  # a small one of their own, or none
+WITHOUT_WORKTREE: frozenset[Kind] = frozenset({"plan", "question", "release"})  # a reading one, or none
 IN_CI: frozenset[Kind] = frozenset({"suite", "ci"})  # they take turns in CI's worktree
 _KINDS: dict[tuple[str, Level, State], Kind] = {
     (CODER, Level.TASK, State.READY): "task",

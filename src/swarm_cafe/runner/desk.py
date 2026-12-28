@@ -15,7 +15,8 @@ from swarm_cafe.core.inputs import GateEnded
 from swarm_cafe.home import Home
 from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
-from swarm_cafe.runner.containers import Containers
+from swarm_cafe.runner.containers import Container
+from swarm_cafe.runner.crew import Crew
 from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, TAIL, VERIFY, GateRun, Gates
 from swarm_cafe.runner.machine import Machine
 from swarm_cafe.settings import Settings
@@ -58,7 +59,7 @@ class Shop:
     home: Home
     worktrees: Worktrees
     epics: Epics
-    containers: Containers
+    crew: Crew
     machine: Machine
     gates: Gates
     requests: MergeRequests
@@ -75,13 +76,16 @@ class Shop:
         *,
         order: tuple[int, int, int],
         run: int | None = None,
+        container: Container | None = None,
         on_line: Callable[[str], None] = lambda _: None,
         on_wait: Callable[[bool], None] = lambda _: None,
         stop: Event,
     ) -> GateRun | None:
         """The gate `check`. When it passes on files that change meanwhile, whoever asked for it says so."""
         given = (ticket, tree, checkout, now)
-        return self.gate(CHECK, *given, order=order, run=run, on_line=on_line, on_wait=on_wait, stop=stop)
+        return self.gate(
+            CHECK, *given, order=order, run=run, container=container, on_line=on_line, on_wait=on_wait, stop=stop
+        )
 
     def gate(
         self,
@@ -93,6 +97,7 @@ class Shop:
         *,
         order: tuple[int, int, int],
         run: int | None = None,
+        container: Container | None = None,
         on_line: Callable[[str], None] = lambda _: None,
         on_wait: Callable[[bool], None] = lambda _: None,
         stop: Event,
@@ -101,7 +106,7 @@ class Shop:
 
         `now` gives the tree of the files as they are. It's asked after a pass, which is only saved when they're still
         the same: otherwise nobody knows what it passed on. For the whole suite that is a failure, and it names the
-        files. `order` says who gets a slot first.
+        files. `order` says who gets a slot first. `container`: that of the agent that runs it, if one does.
         """
         command = self.settings.gates[name].command
         assert command is not None  # nothing starts before it's set
@@ -117,7 +122,9 @@ class Shop:
             self.reached("gate runs")
 
         given = (name, checkout(), tree, number)
-        result = self.gates.run(*given, what=what, order=order, on_line=heard, on_wait=on_wait, stop=stop)
+        result = self.gates.run(
+            *given, container=container, what=what, order=order, on_line=heard, on_wait=on_wait, stop=stop
+        )
         if result.why in (STOPPED, BROKE):
             return result  # which says nothing about the content
         after = now() if result.ok else tree
