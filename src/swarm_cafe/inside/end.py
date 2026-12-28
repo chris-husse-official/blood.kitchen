@@ -12,7 +12,7 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 MARK = "SWARM_JOB"  # the variable that all processes of a job have
 FIRST = "live.py"
@@ -44,12 +44,19 @@ def main(arguments: list[str]) -> int:
 def _end(which: Callable[[int], bool]) -> None:
     """Until none is left, since one that is just being started is only found the next time."""
     while there := [int(name) for name in os.listdir("/proc") if name.isdigit() and which(int(name))]:
-        for process in there:
+        kill(there)
+        time.sleep(PAUSE)
+
+
+def kill(processes: Iterable[int]) -> None:
+    """All are halted first. Else one could still see that another is gone, and report that as its result."""
+    processes = list(processes)
+    for sent in (signal.SIGSTOP, signal.SIGKILL):
+        for process in processes:
             try:
-                os.kill(process, signal.SIGKILL)
+                os.kill(process, sent)
             except ProcessLookupError:
                 pass
-        time.sleep(PAUSE)
 
 
 def _with_ancestors(process: int) -> set[int]:

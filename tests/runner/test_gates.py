@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -220,6 +221,26 @@ def test_a_gate_can_be_stopped(tmp_path: Path):
     assert (result.ok, result.why) == (False, "stopped")
     assert not taken(tmp_path / "slots" / "check" / "1.lock")
     assert suite.run("3-2").why == "stopped" and len(suite.lines) == 1  # it doesn't even start
+
+
+def test_no_process_reports_that_another_one_was_killed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Else the gate would have a result of its own: that its command failed."""
+
+    class Backwards(Local):
+        def left(self, **marks: str) -> list[int]:
+            return sorted(super().left(**marks), reverse=True)  # the command before what waits for it
+
+    real = os.kill
+
+    def slowly(process: int, sent: int) -> None:
+        real(process, sent)
+        time.sleep(0.03)
+
+    monkeypatch.setattr(os, "kill", slowly)
+    suite = Suite(Backwards(), tmp_path, "echo begun; sleep 1000")
+    suite.on_line = lambda line: suite.stop.set()
+    result = suite.run()
+    assert result.why == "stopped" and result.tail == ("begun",)
 
 
 def test_a_gate_that_waits_can_be_stopped(tmp_path: Path):

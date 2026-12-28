@@ -165,14 +165,17 @@ comparison, the replay, the crashes and the detours in whole epics.
 - When `dvc.lock` has a conflict, take either side and run `just verify`.
 - `just ci-setup` puts the protection of `main` and the repository's security settings in place.
 
-| Limit | On your machine | On a pull request | In full in CI |
-|---|---|---|---|
-| `check` | 10 minutes | 10 minutes | 20 minutes |
-| `verify` | 30 minutes | 30 minutes | 60 minutes |
-| `migrations` | none | 15 minutes | 30 minutes |
+These limits only end a run that hangs. They are the same on your machine, on a pull request and on `main`, but `migrations` has
+its limit only in CI:
 
-A `check` is to be done within 5 minutes ([R12.4-2](../design/T12-keeping-work-flowing.md)), and alone it takes two to three. On your
-machine it only ends itself after 10, because two of them and a `verify` can run at the same time, and share the cores.
+| Gate | Limit |
+|---|---|
+| `check` | 15 minutes |
+| `verify` | 60 minutes |
+| `migrations` | 30 minutes |
+
+A `check` is to be done within 5 minutes ([R12.4-2](../design/T12-keeping-work-flowing.md)), and alone it takes two to three. The
+limits are longer because two checks and a `verify` can run at the same time on your machine, and share the cores.
 
 ## 9. Pictures of the website
 

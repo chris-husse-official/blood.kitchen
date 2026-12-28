@@ -19,6 +19,7 @@ from typing import Any
 
 from swarm_cafe.home import remove_folder
 from swarm_cafe.inside.end import MARK as JOB
+from swarm_cafe.inside.end import kill
 from swarm_cafe.runner import image
 from swarm_cafe.runner.containers import (
     Containers,
@@ -113,11 +114,7 @@ class Local(Containers):
 
     def end(self, **marks: str) -> None:
         while left := self.left(**marks):  # one that is just being started is only found the next time
-            for process in left:
-                try:
-                    os.kill(process, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            kill(left)
             time.sleep(0.01)
 
     def remove_images(self) -> list[str]:

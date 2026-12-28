@@ -12,7 +12,7 @@ from checks import stamp
 from ci.setup import REQUIRED_CHECKS
 from migrations.prove import WORK
 
-GATES = {"check": (10, 20), "verify": (30, 60), "migrations": (15, 30)}  # the minutes on a pull request, and in full
+GATES = {"check": 15, "verify": 60, "migrations": 30}  # the minutes after which each is ended, everywhere
 FOLDER = stamp.ROOT / ".github"
 
 
@@ -67,14 +67,14 @@ def test_only_a_newer_push_to_a_pull_request_cancels_a_run():
 def test_the_jobs_are_the_gates_with_their_limits():
     jobs = workflow("ci")["jobs"]
     assert set(jobs) == set(GATES)
-    for gate, (short, _) in GATES.items():
+    for gate, limit in GATES.items():
         job = jobs[gate]
         assert job["name"] == gate  # the protection of main requires it by this name
         assert job["runs-on"] == "ubuntu-24.04"
         assert "if" not in job and "needs" not in job  # a skipped job would count as passed
         ran = step(job, run=PULL_REQUEST[gate])
-        assert ran["timeout-minutes"] == short
-        assert short < job["timeout-minutes"]
+        assert ran["timeout-minutes"] == limit
+        assert limit < job["timeout-minutes"]
         assert "if" not in ran and "continue-on-error" not in ran
 
 
@@ -113,7 +113,7 @@ def test_installing_nix_leaves_temporary_files_outside_the_home_folder():
     assert nix["env"] == {"TMPDIR": "/tmp"}
 
 
-def own_limit(gate: str, folder: Path, *arguments: str, **variables: str) -> int:
+def own_limit(gate: str, folder: Path, *arguments: str) -> int:
     """The minutes after which omc/bin/<gate> ends itself.
 
     Stand-ins for what it may start only show how they were called. Without one for uv, a gate that lost its limit would
@@ -122,38 +122,24 @@ def own_limit(gate: str, folder: Path, *arguments: str, **variables: str) -> int
     for name in ("timeout", "uv"):
         (folder / name).write_text('#!/bin/sh\necho "${0##*/} $@"\n')
         (folder / name).chmod(0o755)
-    kept = {name: value for name, value in os.environ.items() if not name.endswith("_MINUTES")}
     path = f"{folder}{os.pathsep}{os.environ['PATH']}"
     command = [stamp.ROOT / "omc/bin" / gate, *arguments]
-    shown = subprocess.run(
-        command, env=kept | {"PATH": path} | variables, capture_output=True, text=True, check=True
-    ).stdout
+    shown = subprocess.run(command, env=os.environ | {"PATH": path}, capture_output=True, text=True, check=True).stdout
     found = re.fullmatch(rf"timeout --kill-after=10 (\d+)m uv run --frozen python -m checks\.run {gate}(.*)\n", shown)
     assert found and found[2].split() == list(arguments), shown
     return int(found[1])
 
 
-def test_the_gates_end_themselves_after_the_limits_of_a_developers_machine(tmp_path: Path):
-    assert own_limit("check", tmp_path) == own_limit("check", tmp_path, "--full") == 10
-    assert own_limit("check", tmp_path, "--full", CHECK_MINUTES="20") == 20
-    assert own_limit("verify", tmp_path) == own_limit("verify", tmp_path, "--full") == 30
-    assert own_limit("verify", tmp_path, "--full", VERIFY_MINUTES="60") == 60
+def test_the_gates_end_themselves_after_the_same_limits(tmp_path: Path):
+    for gate in ("check", "verify"):
+        for arguments in ([], ["--full"], ["--recorded"]):
+            assert own_limit(gate, tmp_path, *arguments) == GATES[gate]
 
 
-def test_the_gates_own_limit_never_ends_a_job_of_ci_early(tmp_path: Path):
-    for name, commands in (("ci", PULL_REQUEST), ("release", FULL)):
-        for gate in ("check", "verify"):
-            ran = step(workflow(name)["jobs"][gate], run=commands[gate])
-            variables = {key: str(value) for key, value in ran.get("env", {}).items()}
-            assert own_limit(gate, tmp_path, *commands[gate].split()[2:], **variables) >= ran["timeout-minutes"]
-
-
-def test_the_page_about_the_tests_names_these_limits(tmp_path: Path):
+def test_the_page_about_the_tests_names_these_limits():
     page = (stamp.ROOT / "docs/architecture/testing.md").read_text()
-    rows = re.findall(r"^\| `(\w+)` \| (.*?) \| (.*?) \| (.*?) \|$", page, re.MULTILINE)
-    limits = {gate: rest for gate, *rest in rows if gate in GATES and "minutes" in rest[-1]}
-    here = {gate: f"{own_limit(gate, tmp_path)} minutes" for gate in ("check", "verify")} | {"migrations": "none"}
-    assert limits == {gate: [here[gate], *(f"{limit} minutes" for limit in GATES[gate])] for gate in GATES}
+    limits = re.findall(r"^\| `(\w+)` \| (\d+) minutes \|$", page, re.MULTILINE)
+    assert {gate: int(limit) for gate, limit in limits} == GATES
 
 
 def test_the_job_of_the_migrations_keeps_the_proofs_that_failed():
@@ -231,9 +217,9 @@ def test_a_release_runs_every_gate_in_full_first():
     jobs = workflow("release")["jobs"]
     assert set(jobs) == {*GATES, "release"}
     assert all("if" not in job for job in jobs.values())
-    for gate, (_, full) in GATES.items():
-        assert step(jobs[gate], run=FULL[gate])["timeout-minutes"] == full
-        assert full < jobs[gate]["timeout-minutes"]
+    for gate, limit in GATES.items():
+        assert step(jobs[gate], run=FULL[gate])["timeout-minutes"] == limit
+        assert limit < jobs[gate]["timeout-minutes"]
         assert not any("continue-on-error" in one for one in steps(jobs[gate]))
     assert set(jobs["release"]["needs"]) == set(GATES)
 
@@ -242,7 +228,7 @@ def test_the_full_run_on_main_uses_new_seeds():
     """A pull request tries the migrations with the same ones each time, so that it can't fail by chance."""
     jobs = workflow("release")["jobs"]
     assert step(jobs["migrations"], run=FULL["migrations"])["env"] == {"MIGRATION_SEEDS": "new"}
-    assert "MIGRATION_SEEDS" not in step(jobs["verify"], run=FULL["verify"])["env"]
+    assert "MIGRATION_SEEDS" not in step(jobs["verify"], run=FULL["verify"]).get("env", {})
     assert "MIGRATION_SEEDS" not in (FOLDER / "workflows/ci.yml").read_text()
 
 
