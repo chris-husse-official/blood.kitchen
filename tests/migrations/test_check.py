@@ -17,7 +17,7 @@ from migrations.check import EXAMPLE, main, problems, touched
 from migrations.operations import draft, plan, write
 from migrations.prove import hashed, prove
 from migrations.sql import script
-from migrations.tools import FOLDER, ready
+from migrations.tools import FILES, FOLDER, ToolsFailed, ready
 from swarm_cafe.store.versions import CHAIN, Chain, joined, tokens
 from tests.migrations.conftest import SMALL
 
@@ -277,13 +277,24 @@ def test_the_command_looks_at_our_versions_and_the_example(
     assert main() == 0
 
 
+def test_the_command_requires_cql_and_e(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    def files() -> None:
+        raise ToolsFailed("CQL couldn't be downloaded")
+
+    monkeypatch.setattr(checking, "problems", lambda *_: [])
+    monkeypatch.setattr(checking, "files", files)
+    assert main() == 1
+    assert "CQL couldn't be downloaded" in capsys.readouterr().out
+
+
 @pytest.mark.slow
 @pytest.mark.proofs
 def test_a_migration_with_a_made_up_proof_fails_on_a_pull_request(tmp_path: Path):
     """In a copy of this repository, a branch adds the example, whose SQL loses a value. `check` can't see that."""
     ready()
     for name in ("checks", "ci", "migrations", "src", "tests"):
-        shutil.copytree(stamp.ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(stamp.ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__", "lfs"))
+    (tmp_path / "migrations/lfs").symlink_to(FILES)
     for name in ("pyproject.toml", "uv.lock", ".python-version", ".gitignore"):
         shutil.copy(stamp.ROOT / name, tmp_path)
     (tmp_path / ".cache").mkdir()

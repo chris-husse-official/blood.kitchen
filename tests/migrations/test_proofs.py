@@ -27,7 +27,7 @@ from migrations.operations import (
 )
 from migrations.prove import NotProved, fits, main, prove, run
 from migrations.sql import script
-from migrations.tools import ROOT, Tools, e_path, ready
+from migrations.tools import ROOT, Tools, cql_version, e_path, ready
 from swarm_cafe.store.versions import CHAIN, Chain
 from tests.migrations.conftest import SMALL
 
@@ -384,7 +384,7 @@ CHANGES = {
     "the list": ("0002.yaml", "normal", "normaL", "operations"),
     "the SQL": ("0002.run.sql", "'normal'", "'normaL'", "sql"),
     "the proof": ("0002.proof.json", '"same rule"', '"some rule"', "proved"),
-    "the version of CQL": ("0002.proof.json", "20261207", "20261208", "tools"),
+    "the version of CQL": ("0002.proof.json", cql_version(), "20261208", "tools"),
 }
 
 

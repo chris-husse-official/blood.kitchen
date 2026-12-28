@@ -20,7 +20,8 @@
   internet only to download the website's packages and its browser once.
 - Both need Node for the website, Nix for the browser that draws its pictures, and Git LFS for the pictures themselves.
 - `just migration` and `just prove-all-migrations` need Java 21 or newer for CQL, and `make` with a C compiler to
-  build E, which CQL uses, once.
+  build E, which CQL uses, once. Both are in Git LFS, in `migrations/lfs/`. When one isn't there, `check` downloads it
+  to be committed: the newest CQL, and the E that CQL can read.
 - What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
   they run.
 - `verify` proves and tries no migration. Whoever changes the schema runs `just migration`, which does both with the new one.

@@ -1,5 +1,6 @@
-"""CQL and E, which prove the migrations, in fixed versions. They are fetched only where proofs run."""
+"""CQL and E, which prove the migrations, which are in Git LFS."""
 
+import json
 import os
 import re
 import shutil
@@ -9,21 +10,24 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from checks.download import DownloadFailed, fetch
+from checks.download import DownloadFailed, fetch, page
 
 ROOT = Path(__file__).resolve().parent.parent
 FOLDER = ROOT / ".cache/migrations"
 
 JAVA = 21  # the oldest that CQL is run with
 
-CQL_VERSION = "20261207"
-# a release of our own, since the project deletes its old ones. Its licence is beside it
-CQL_URL = f"https://github.com/swarm-cafe/swarm.cafe/releases/download/tools-cql-{CQL_VERSION}/cql.jar"
-CQL_SHA256 = "851821a415f8b804b447bee459407cb1f2a36abf58fde15ff212ea96aabf3168"
+FILES = ROOT / "migrations/lfs"  # CQL and E, in Git LFS
 
-E_VERSION = "3.2.5"
+# to update CQL, delete its file, and `just check` downloads the newest version. Every saved proof names the version, so
+# each has to be made anew then
+CQL_NEWEST = "https://api.github.com/repos/CategoricalData/CQL/releases/latest"
+
+E_VERSION = "3.2.5"  # CQL can't read the answers of 3.5, which start with % and no longer with #
 E_URL = "https://wwwlehre.dhbw-stuttgart.de/~sschulz/WORK/E_DOWNLOAD/V_3.2/E.tgz"
 E_SHA256 = "074c8e5fc3062476341ce790fd15ad8004d322d6b6627844bd2768a8830bd4ae"
+
+_POINTER = b"version https://git-lfs"  # what a file starts with that Git LFS hasn't fetched
 
 
 class ToolsFailed(Exception):
@@ -37,19 +41,63 @@ class Tools:
     e: Path
 
 
+def cql_version() -> str:
+    return _cql().stem.removeprefix("cql-")
+
+
 def e_path() -> Path:
     """Where E is once it's built. Its name has the checksum of what it was built from."""
     return FOLDER / f"eprover-{E_VERSION}-{E_SHA256[:12]}"
 
 
+def files() -> tuple[Path, Path]:
+    """CQL and the source of E. One that isn't there is downloaded, to be committed. Raises `ToolsFailed`."""
+    cql, e = _cql(), FILES / f"E-{E_VERSION}.tgz"
+    for path in (cql, e):
+        if path.exists() and _is_pointer(path):
+            raise ToolsFailed(f"Git LFS hasn't fetched {path}. Run: git lfs pull")
+    try:
+        fetch(E_URL, e, E_SHA256)
+    except DownloadFailed as error:
+        raise ToolsFailed(str(error)) from error
+    return cql, e
+
+
 def ready() -> Tools:
-    """All tools. What is missing is fetched, checked and built. Raises `ToolsFailed`."""
+    """All tools, with E built. Raises `ToolsFailed`."""
     java = _java()
-    cql = FOLDER / f"cql-{CQL_VERSION}.jar"
-    _fetch(CQL_URL, cql, CQL_SHA256)
+    cql, e = files()
     if not e_path().exists():
-        _build_e(e_path())
+        _build_e(e, e_path())
     return Tools(java, cql, e_path())
+
+
+def _cql() -> Path:
+    found = sorted(FILES.glob("cql-*.jar"))
+    if len(found) > 1:
+        raise ToolsFailed(f"Only one of these can be used, so delete the others: {', '.join(map(str, found))}")
+    return found[0] if found else _newest_cql()
+
+
+def _newest_cql() -> Path:
+    try:
+        release = json.loads(page(CQL_NEWEST))
+        version = release["tag_name"]
+        if not re.fullmatch(r"\d+(\.\d+)*", version):  # it becomes part of the file's name
+            raise ValueError(f"{version!r} is no version")
+        [jar] = [one for one in release["assets"] if one["name"] == "cql.jar"]
+        path = FILES / f"cql-{version}.jar"
+        fetch(jar["browser_download_url"], path, jar["digest"].removeprefix("sha256:"))
+    except DownloadFailed as error:
+        raise ToolsFailed(str(error)) from error
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ToolsFailed(f"{CQL_NEWEST} doesn't name CQL's newest version as expected: {error!r}") from error
+    return path
+
+
+def _is_pointer(path: Path) -> bool:
+    with path.open("rb") as file:
+        return file.read(len(_POINTER)) == _POINTER
 
 
 def _java() -> Path:
@@ -69,20 +117,10 @@ def _java() -> Path:
     return Path(java)
 
 
-def _fetch(url: str, path: Path, sha256: str) -> None:
-    try:
-        fetch(url, path, sha256)
-    except DownloadFailed as error:
-        raise ToolsFailed(str(error)) from error
-
-
-def _build_e(path: Path) -> None:
+def _build_e(archive: Path, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="e-", dir=path.parent) as name:
-        folder = Path(name)
-        archive = folder / "E.tgz"
-        _fetch(E_URL, archive, E_SHA256)
-        source = folder / "source"
+        source = Path(name) / "source"
         try:
             with tarfile.open(archive) as packed:
                 packed.extractall(source, filter="data")
