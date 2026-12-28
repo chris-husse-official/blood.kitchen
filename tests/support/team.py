@@ -5,7 +5,7 @@ What it hands in has an id that says for which moment it is. The ids tell which 
 """
 
 import sqlite3
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -14,11 +14,14 @@ from typing import Any
 
 from checks import translate
 from checks.shapes import Shape
+from swarm_cafe.chat.chat import Post, React
+from swarm_cafe.chat.team import NOBODY, Team
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.core import Core, LlmQuestion
 from swarm_cafe.core.shown import epic_commit
 from swarm_cafe.store import facts as stored
 from swarm_cafe.store.db import Store
+from swarm_cafe.store.versions import CHAIN, Chain
 from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.shared import REVIEWERS
 from swarm_cafe.workflow.story import uncovered
@@ -97,11 +100,14 @@ class Moment:
         return f"{self.ticket} in {self.state}, time {self.visit}"
 
 
+type Given = i.Input | Post | React
+
+
 @dataclass(frozen=True)
 class Do:
     """One turn of somebody: what is handed in before the core runs again. The ids are added when it is."""
 
-    gives: Callable[[Here], list[i.Input]]
+    gives: Callable[[Here], Sequence[Given]]
     who: str = ANYONE  # who has to be the one to act
     once: Mapping[str, State] = field(default_factory=dict[str, State])  # it waits until these tickets are there
 
@@ -129,6 +135,7 @@ class Script:
     turns: dict[Moment, Act] = field(default_factory=dict[Moment, Act])
     shows: tuple[str, ...] = ()  # the steps it's there for, such as `task merge-failed`, as often as they come
     without: tuple[Level, str, str] | None = None  # a priority that is taken out of the machines
+    team: Team = NOBODY  # who can write in the chat
 
 
 # ---- one ticket whose turn it could be ------------------------------------------------------------------------------
@@ -150,6 +157,7 @@ class Here:
     commit: str  # what is reviewed, tested and merged now
     base: str  # the version of main it passed CI on
     states: Mapping[int, State]  # of all tickets
+    messages: Sequence[int]  # of the whole chat
 
     @property
     def me(self) -> Ticket:
@@ -248,7 +256,9 @@ class NeverUsed(AssertionError):
 
 
 @contextmanager
-def open_core(path: Path, script: Script, *, on_commit: Callable[[], None] = lambda: None) -> Generator[Core]:
+def open_core(
+    path: Path, script: Script, *, on_commit: Callable[[], None] = lambda: None, chain: Chain = CHAIN
+) -> Generator[Core]:
     """A core with the machines that a script needs. Opened again, it goes on with what is saved."""
     now = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -258,8 +268,8 @@ def open_core(path: Path, script: Script, *, on_commit: Callable[[], None] = lam
         return now
 
     machines = MACHINES if script.without is None else without_priority(*script.without)
-    with Store.open(path, on_commit=on_commit) as store:
-        yield Core(store, clock, machines)
+    with Store.open(path, on_commit=on_commit, chain=chain) as store:
+        yield Core(store, clock, machines, script.team)
 
 
 def play(core: Core, script: Script) -> None:
@@ -273,7 +283,10 @@ def play(core: Core, script: Script) -> None:
         if turn is None:
             break
         for given in turn:
-            core.hand_in(given)
+            if isinstance(given, Post | React):
+                core.chat.hand_in(given)
+            else:
+                core.hand_in(given)
     else:
         raise AssertionError(f"it still isn't finished after {LONGEST} turns")
     unused = team.unused()
@@ -314,7 +327,7 @@ class _Team:
         last = next((key for (key,) in self._all(query)), None)
         return None if last is None or last.endswith("/last") else last.split("/")[0]
 
-    def next(self) -> list[i.Input] | None:
+    def next(self) -> list[Given] | None:
         """What is handed in next. None: nobody has anything to do."""
         interrupted = self.interrupted()
         everywhere = self._everywhere()
@@ -352,7 +365,7 @@ class _Team:
     def _turn(self, here: Here, kind: str) -> str:
         return f"{self._key(here.moment, kind)}/{self._turns(here.moment, kind) + 1}"
 
-    def _with_ids(self, turn: str, given: list[i.Input]) -> list[i.Input]:
+    def _with_ids(self, turn: str, given: Sequence[Given]) -> list[Given]:
         places = [*map(str, range(1, len(given))), "last"]
         return [replace(one, id=f"{turn}/{place}") for one, place in zip(given, places, strict=True)]
 
@@ -394,6 +407,7 @@ class _Team:
             visit = con.execute(query, (ticket, me.state)).fetchone()[0]
             planned = translate.tickets(con, epic.shape, me.epic).tasks
             states = {row[0]: State(row[1]) for row in con.execute("SELECT id, state FROM ticket")}
+            messages = [row[0] for row in con.execute("SELECT id FROM chat_message ORDER BY id")]
             commit, base = self._commit(con, facts)
         here = Here(
             name=names[ticket],
@@ -408,6 +422,7 @@ class _Team:
             commit=commit,
             base=base,
             states=states,
+            messages=messages,
         )
         return replace(here, turn=self._turn(here, "script"))
 

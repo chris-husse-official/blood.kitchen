@@ -2,7 +2,8 @@
 
 ### T11.1 Nothing gets lost
 
-- [R11.1-1] Messages, tickets, reviews and finished work survive a stop, a crash or a restart of the machine.
+- [R11.1-1] Messages, tickets, reviews and finished work survive a stop, a crash, a restart of the machine or an
+  update of swarm.cafe.
 - [R11.1-2] When the swarm starts again, work continues where it stopped. Finished steps aren't repeated.
 - [R11.1-3] A message you send while an employee is busy or restarting still gets handled.
 

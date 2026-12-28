@@ -8,7 +8,7 @@ import argparse
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, date, datetime
 
 VERSION = re.compile(r"v\d{4}\.\d{2}\.\d{2}\.\d+")
@@ -28,6 +28,15 @@ def version(day: date, number: int) -> str:
     return f"v{day:%Y.%m.%d}.{number}"
 
 
+def _order(tag: str) -> list[int]:
+    return [int(part) for part in tag[1:].split(".")]
+
+
+def newest(tags: Iterable[str]) -> str | None:
+    """There are other tags too, such as the one of the release that CQL is attached to."""
+    return max((tag for tag in tags if VERSION.fullmatch(tag)), key=_order, default=None)
+
+
 def release(day: date, number: int, call: Call) -> str:
     commit = call(["git", "rev-parse", "HEAD"]).strip()
     # a later release counts too: else repeating an old run would make an older commit the latest release
@@ -37,7 +46,9 @@ def release(day: date, number: int, call: Call) -> str:
     name = version(day, number)
     # the tag goes to the commit that was tested, even if main has moved since
     create = ["gh", "release", "create", name, "--target", commit, "--title", f"swarm.cafe {name}"]
-    call([*create, "--generate-notes", "--latest"])
+    before = newest(call(["git", "tag"]).splitlines())
+    start = ["--notes-start-tag", before] if before else []
+    call([*create, "--generate-notes", *start, "--latest"])
     return name
 
 

@@ -51,6 +51,14 @@ def index_ticket(con: sqlite3.Connection, ticket: int) -> None:
     con.execute("INSERT INTO chat_search (rowid, title, text) VALUES (?, ?, ?)", (-ticket, title, whole))
 
 
+def refill(con: sqlite3.Connection) -> None:
+    """Writes all of it anew from the messages and tickets. Runs in the transaction of a migration."""
+    con.execute("DELETE FROM chat_search")
+    con.execute("INSERT INTO chat_search (rowid, title, text) SELECT id, '', text FROM chat_message")
+    for (ticket,) in con.execute("SELECT DISTINCT ticket FROM version").fetchall():
+        index_ticket(con, ticket)
+
+
 def _ticket(con: sqlite3.Connection, row: sqlite3.Row) -> FoundTicket:
     number = -row["number"]
     level = con.execute("SELECT level FROM ticket WHERE id = ?", (number,)).fetchone()[0]

@@ -112,7 +112,7 @@ def run(github: GitHub) -> tuple[int, list[str]]:
 
 
 def test_it_opens_the_pull_request_and_merges_when_the_gates_have_passed():
-    waiting = seen(gate("check"), gate("verify"))
+    waiting = seen(gate("check"), gate("verify"), gate("migrations"))
     github = GitHub(waiting, waiting, DONE)
     code, said = run(github)
     assert code == MERGED == 0
@@ -173,6 +173,15 @@ def test_a_failed_gate_ends_it_with_its_name_and_address(conclusion: str):
     show = "gh run view --log-failed --job verify-job --repo swarm-cafe/swarm.cafe"
     assert said[1:] == [f"verify ended with {conclusion.lower()}. Its log: {show}"]
     assert github.stopped  # or the next push would merge without another look
+
+
+def test_it_waits_for_the_migrations_too():
+    passed = gate("check", "SUCCESS"), gate("verify", "SUCCESS")
+    github = GitHub(seen(*passed, gate("migrations")), seen(*passed, gate("migrations", "FAILURE")))
+    code, said = run(github)
+    assert code == FAILED
+    assert said[0].endswith("gets merged as soon as check, verify and migrations have passed.")
+    assert said[-1].startswith("migrations ended with failure.")
 
 
 def test_a_failure_is_told_when_the_other_gate_has_ended_too():

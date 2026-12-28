@@ -6,9 +6,10 @@
 
 | Gate | What it runs | When |
 |---|---|---|
-| `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, the website's own checks and the pictures of its stories | all the time |
+| `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, whether every change of the schema has its proved migration, the website's own checks and the pictures of its stories | all the time |
 | `check --full` | everything in `check`, crashes of the main epic and of a conversation in the chat, the whole way from a wish in the chat to `main` once, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
-| `verify` | everything in `check --full`, crashes of every other scripted epic, that whole way, killed after everything that it saves, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
+| `verify` | everything in `check --full` but the comparison of the migrations with `main`, crashes of every other scripted epic, that whole way, killed after everything that it saves, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
+| `just prove-all-migrations` | the proofs of all migrations, and migrations of fuzzed and recorded databases | in CI, in the job `migrations`: for a pull request that touches a migration, and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
@@ -18,8 +19,13 @@
   ordinary processes. The scripted project's whole suite runs on the machine, as it always does. `check` needs the
   internet only to download the website's packages and its browser once.
 - Both need Node for the website, Nix for the browser that draws its pictures, and Git LFS for the pictures themselves.
+- `just migration` and `just prove-all-migrations` need Java 21 or newer for CQL, and `make` with a C compiler to
+  build E, which CQL uses, once.
 - What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
   they run.
+- `verify` proves and tries no migration. Whoever changes the schema runs `just migration`, which does both with the new one.
+  `check` refuses a change without it, and the job `migrations` proves it again on the pull request.
+- You never have to run `just prove-all-migrations` yourself, but you can. It makes no migration and changes no file.
 - The connectors' test suites are written once for each kind of connector, and every connector of that kind passes the
   same one. The stand-in for merge requests does so in memory and with its file.
 
@@ -97,7 +103,10 @@ stays as it is, and at the end you get the command that fetches the result.
 
 ## 7. Staying fast
 
-- Proofs of migrations run when a migration is written, not in `check`. There, only their hashes are compared.
+- Proofs of migrations run when a migration is made and in CI's job `migrations`, not in `check` or `verify`. `check` only
+  compares their hashes.
+- The tests on fuzzed and recorded databases run in that job too. They use the same seeds each time. `just migration`
+  tries new ones, and so does the full run on `main`. A failure names its seed, so it can be repeated.
 - `check` leaves out the heavy parts, so it can run whenever you like. It says which of them are outdated.
 - `verify` skips a heavy part while nothing it reads has changed.
 - Tests that don't depend on each other run side by side.
@@ -110,13 +119,23 @@ comparison, the replay, the crashes and the detours in whole epics.
 - When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
 - **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is
   outdated. `just verify` brings all of them up to date.
-- `just merge` opens the pull request of a pushed branch, and GitHub merges it when `check` and `verify` have passed. It may be
-  behind `main`, but not in conflict with it. `just merge` ends when the branch is in `main`.
+- **The migrations are proved and tried on a pull request**, in the job `migrations`, when its branch adds, changes or removes a
+  migration, or changes what runs, proves or tries them. The example counts as a migration too. Otherwise the job says that there is
+  nothing to do, and passes at once. `dvc.lock` has no record of them, so a migration with a made-up proof can't be merged.
+- **A change of the swarm's other code doesn't start these proofs and tests**, although the epics in the recorded databases go on
+  with that code. If such a change stops an epic from going on there, only the full run after the merge finds it. Then there is no
+  release.
+- `just merge` opens the pull request of a pushed branch, and GitHub merges it when `check`, `verify` and `migrations` have
+  passed. It may be behind `main`, but not in conflict with it. `just merge` ends when the branch is in `main`.
 - **After the merge**, `release.yml` runs everything in full on `main`, whatever `dvc.lock` says, one run at a time. Of the
-  waiting runs only the newest stays, and it covers all merges before it. A record that somebody made up, or two changes
-  that don't fit together, are only found there, when they are already in `main`.
-- **When both gates pass**, the tested commit gets a tag and a GitHub release, `vYYYY.MM.DD.BuildNumber`: the UTC date and the
-  number of the run. Failed and replaced runs leave gaps in the numbers.
+  waiting runs only the newest stays, and it covers all merges before it. A made-up record in `dvc.lock`, or two
+  changes that don't fit together, are only found there, when they are already in `main`.
+- That run also tries every migration on fuzzed databases with two new seeds. So it can find a mistake in a migration that is
+  already in `main`. **Before its release**, a new branch replaces it with one under a new number, which starts from the same
+  version. **After its release**, swarms may have used it, so the owner is asked. `check` refuses to change a migration in `main`,
+  to use its number again, or to remove a released one.
+- **When `check`, `verify` and `migrations` pass**, the tested commit gets a tag and a GitHub release,
+  `vYYYY.MM.DD.BuildNumber`: the UTC date and the number of the run. Failed and replaced runs leave gaps in the numbers.
 - **When one fails**, there is no release, and merging goes on. The next green run releases everything since the last release.
 - Repeating an old run whose commit is in a release creates nothing. Don't repeat one while another is waiting, since it
   takes the waiting one's place.
@@ -127,6 +146,7 @@ comparison, the replay, the crashes and the detours in whole epics.
 |---|---|---|---|
 | `check` | 10 minutes, also with `--full` | 10 minutes | 20 minutes |
 | `verify` | none | 30 minutes | 60 minutes |
+| `migrations` | none | 15 minutes | 30 minutes |
 
 ## 9. Pictures of the website
 

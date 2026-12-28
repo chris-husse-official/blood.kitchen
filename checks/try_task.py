@@ -34,7 +34,8 @@ from swarm_cafe.runner.docker import Docker
 from swarm_cafe.runner.network import name_servers
 from swarm_cafe.runner.swarm import IDLE, Swarm
 from swarm_cafe.settings import DEFAULT, Settings, Wrong, read
-from swarm_cafe.store.db import OtherSchema, Store, StoreInUse
+from swarm_cafe.store.db import Store, StoreInUse, take_lock
+from swarm_cafe.store.versions import CHAIN, Chain
 from swarm_cafe.workflow.types import CODER, DEV_LEAD, OWNER, QA_LEAD, Level, State
 
 REVIEWERS = {State.CODE_REVIEW: DEV_LEAD, State.QA_REVIEW: QA_LEAD}
@@ -75,6 +76,7 @@ def run(
     variables: Mapping[str, str],
     out: TextIO,
     stdin: TextIO,
+    chain: Chain = CHAIN,
 ) -> int:
     """0 when the task is built and merged. It has to be called in the main thread, which gets Ctrl-C."""
     parser = argparse.ArgumentParser(prog="just try-task", description=__doc__)
@@ -109,12 +111,13 @@ def run(
             err=out,
             stdin=stdin,
             only_coders=True,
+            chain=chain,
         )
         if ready != 0:
             return 1
         docker = containers(home.namespace, settings)
         docker.build(settings.tools)
-        with _store(home) as store:
+        with _store(home, clock(), say, chain) as store:
             try:
                 place = (home.repo, home.worktrees, str(repository), settings.main_branch, settings.branch_prefix)
                 core = Core(store, clock, team=settings.team)
@@ -127,7 +130,7 @@ def run(
                 return _result(store, core, home, repository, settings, task, stopped, say)
             finally:
                 docker.clean()
-    except (Refusal, Damaged, BuildFailed, ContainersFailed, GitFailed, OSError) as refused:
+    except (Refusal, cli.Refusal, Damaged, BuildFailed, ContainersFailed, GitFailed, OSError) as refused:
         say(str(refused))
         return 1
     except KeyboardInterrupt:  # before any work runs
@@ -227,15 +230,13 @@ def _how_to_sign_in(provider: Provider) -> str:
 
 
 @contextmanager
-def _store(home: Home) -> Generator[Store]:
+def _store(home: Home, now: datetime, say: Callable[[str], None], chain: Chain) -> Generator[Store]:
     try:
-        store = Store.open(home.database, holder=f"`just try-task`, process {os.getpid()}")
+        lock = take_lock(home.database, f"`just try-task`, process {os.getpid()}")
     except StoreInUse as used:
         who = used.holder or "another process"
         raise Refusal(f"the namespace {home.namespace} is in use by {who}. Stop that first") from None
-    except OtherSchema as other:
-        raise Refusal(f"{other} Remove it with `swarmcafe remove{home.option}`") from None
-    with store:
+    with lock, cli.migrated_store(home, lock, now, say, chain) as store:
         yield store
 
 

@@ -1,10 +1,12 @@
-"""Runs the parts of a gate side by side: `python -m checks.run check|verify [--full | --recorded | --only <part>,…]`.
+"""Runs the parts of a gate side by side: `python -m checks.run check|verify [--full | --recorded]`.
 
 The parts that name what they read are the heavy ones. dvc.lock remembers with which files they passed (records.py).
 `check` leaves them out and only says which are outdated, `verify` runs the outdated ones.
 
 --full      runs everything, whatever dvc.lock says
 --recorded  runs no heavy part, and fails when one is outdated: for pull requests, which rely on dvc.lock
+
+The proofs of the migrations are in no gate (migrations/prove_all.py).
 """
 
 import argparse
@@ -29,8 +31,10 @@ QUIET = 15.0  # seconds until a running part shows its progress again; with the 
 # what always runs also writes down what it saw of the machines, for the part that looks for gaps
 PYTEST = [sys.executable, "-m", "pytest", "-n", "6", "--dist", "worksteal", "--seen", "pytest", "-m"]
 
-# the tests that have no part of their own
-ALWAYS = "not tlc and not crash and not detours and not gaps and not docker and not e2e"
+# the tests that have no part of their own. Those of the migrations are in migrations/prove_all.py
+ALWAYS = (
+    "not tlc and not crash and not detours and not gaps and not docker and not e2e and not migrations and not proofs"
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,7 @@ class Part:
     gates: set[str]
     after: set[str] = field(default_factory=set[str])  # it starts when these have ended, if they run at all
     covers: str | None = None  # the part that has passed too when this one has
+    first: list[str] | None = None  # it runs before the command, which only starts when this has passed
 
 
 # it's loaded with all tests, and wraps functions of the core while they run
@@ -50,7 +55,7 @@ MODELS = [
     PLUGIN,
     "docs/implementation/*.tla",
     "docs/implementation/*.cfg",
-    *(f"checks/{name}.py" for name in ("broken", "names", "shapes", "tlc")),
+    *(f"checks/{name}.py" for name in ("broken", "download", "names", "shapes", "tlc")),
     "tests/checks/test_models.py",
 ]
 # all that the comparison of the code with the model reads
@@ -101,6 +106,7 @@ PARTS: dict[str, Part] = {
     "crashes": Part([*CRASHES, "4", "-m", "crash and not slow"], 4, CRASHED, {"check"}),
     "crashes-all": Part([*CRASHES, "8", "-m", "crash"], 8, CRASHED, {"verify"}, covers="crashes"),
     "detours": Part([*DETOURS, "detours"], 8, DETOURED, {"verify"}),
+    "migrations": Part([sys.executable, "-m", "migrations.check"], 1, None, {"check"}),
     "models": Part([*SEARCHES, "tlc and not broken and not finishes"], 4, MODELS, {"check", "verify"}),
     "finishes": Part([*SEARCHES, "finishes"], 4, MODELS, {"check", "verify"}),
     "broken": Part([*SEARCHES, "broken", "-n", "4"], 4, MODELS, {"check", "verify"}),
@@ -234,7 +240,8 @@ def _work(name: str, part: Part, lines: list[str], finished: queue.Queue[tuple[s
     sink = _Lines(lines)
     _threads.sink = sink
     try:
-        code = part.command() if callable(part.command) else _command(part.command, lines)
+        first = _command(part.first, lines) if part.first else 0
+        code = first or (part.command() if callable(part.command) else _command(part.command, lines))
     except BaseException:
         sink.write(traceback.format_exc())
     finally:
@@ -323,16 +330,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     how = parser.add_mutually_exclusive_group()
     how.add_argument("--full", action="store_true", help=f"run everything, whatever {records.LOCK} says")
     how.add_argument("--recorded", action="store_true", help=f"fail when a heavy part is outdated in {records.LOCK}")
-    how.add_argument("--only", metavar="<part>,…", help="run only these parts")
     options = parser.parse_args(arguments)
     parts = {name: part for name, part in PARTS.items() if options.gate in part.gates}
-    if options.only:
-        only = options.only.split(",")
-        for name in only:
-            if name not in parts:
-                parser.error(f"{options.gate} has no part {name}, only {', '.join(parts)}")
-        parts = {name: part for name, part in parts.items() if name in only}
-        return run(parts, passed=_save, cores=available_cores())
     try:  # first, so that a broken file doesn't only show at the end of a long run
         outdated = {name: why for name, why in records.outdated(_heavy()).items() if name in parts}
     except records.RecordsFailed as failed:

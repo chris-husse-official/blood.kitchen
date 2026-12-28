@@ -112,6 +112,7 @@ def test_main_is_protected_from_everyone():
     assert checks["required_status_checks"] == [
         {"context": "check", "integration_id": 15368},  # GitHub Actions, so nobody else can report them
         {"context": "verify", "integration_id": 15368},
+        {"context": "migrations", "integration_id": 15368},
     ]
 
 

@@ -14,7 +14,10 @@ from checks import stamp, try_task
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL, Provider
 from swarm_cafe.settings import read
+from swarm_cafe.store.db import Store
+from swarm_cafe.store.versions import CHAIN, Chain
 from tests.repo.conftest import Project
+from tests.support.chains import after_ours
 from tests.support.commands import Ended, ctrl_c
 from tests.support.containers import Local
 from tests.support.gates import Clock, until
@@ -27,6 +30,7 @@ class Trying:
     providers: Mapping[str, Provider]
     containers: Local = field(default_factory=Local)
     variables: dict[str, str] = field(default_factory=lambda: {"SCRIPTED_SIGN_IN": "from a variable"})
+    chain: Chain = CHAIN
 
     @property
     def root(self) -> Path:
@@ -54,6 +58,7 @@ class Trying:
             variables=self.variables,
             out=out,
             stdin=io.StringIO(stdin),
+            chain=self.chain,
         )
         return Ended(code, out.getvalue(), "")
 
@@ -93,6 +98,28 @@ def test_a_task_is_built_and_the_repository_stays_as_it_was(trying: Trying, proj
     assert project.git("log", "-1", "--format=%s", "swarm/epic-1") == "Carts can be empty"
     assert project.git("show", "swarm/epic-1:one") == "one"
     assert home.sign_in("scripted") == "from a variable"
+
+
+def test_an_older_database_is_migrated_first(trying: Trying, project: Project, tmp_path: Path):
+    home = trying.configure(project)
+    Store.open(home.database).close()
+    trying.chain = after_ours(tmp_path / "chain")
+    trying.containers.problems = lambda: ["Docker: it isn't running. Start Docker"]
+    assert trying(project.path, "A title").code == 1 and not home.copies.exists()  # its own checks come first
+    del trying.containers.problems
+    said = trying(project.path, "A title\n" + plan(f"echo one > one\n{HAND_IN}"))
+    assert said.code == 0, said.out
+    [copy] = home.copies.iterdir()
+    assert "from version 1 to 3" in said.out and str(copy) in said.out
+
+
+def test_a_newer_database_is_refused(trying: Trying, project: Project):
+    home = trying.configure(project)
+    with Store.open(home.database) as store, store.transaction() as con:
+        con.execute("PRAGMA user_version = 7")
+    said = trying(project.path, "A title")
+    assert said.code == 1 and "Update swarm.cafe" in said.out
+    assert trying.containers.jobs == []
 
 
 @pytest.mark.parametrize("text", ["", "\n\nOnly a description\n"])

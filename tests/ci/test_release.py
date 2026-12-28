@@ -10,10 +10,10 @@ DAY = date(2026, 12, 26)
 
 
 class Commands:
-    """Stands in for git and gh: this commit, contained in these tags."""
+    """Stands in for git and gh: this commit, contained in these tags, and the other tags that there are."""
 
-    def __init__(self, tags: list[str]) -> None:
-        self.tags, self.ran = tags, list[list[str]]()
+    def __init__(self, tags: list[str], others: list[str] | None = None) -> None:
+        self.tags, self.others, self.ran = tags, others or [], list[list[str]]()
 
     def __call__(self, command: list[str]) -> str:
         self.ran.append(command)
@@ -22,6 +22,8 @@ class Commands:
                 return "abc123\n"
             case ["git", "tag", "--contains", "HEAD"]:
                 return "\n".join(self.tags)
+            case ["git", "tag"]:
+                return "\n".join(self.tags + self.others)
             case ["gh", "release", "create", *_]:
                 return ""
             case _:
@@ -38,6 +40,15 @@ def test_the_tested_commit_is_released_as_the_latest_with_notes():
     assert release(DAY, 43, commands) == "v2026.12.26.43"
     created = ["gh", "release", "create", "v2026.12.26.43", "--target", "abc123"]
     assert commands.ran[-1] == [*created, "--title", "swarm.cafe v2026.12.26.43", "--generate-notes", "--latest"]
+
+
+def test_the_notes_start_at_the_last_release_of_swarm_cafe():
+    """Not at the release that CQL is attached to, and not at one that only comes last in the alphabet."""
+    tags = ["tools-cql-20261207", "v2026.12.26.9", "v2026.12.26.41", "v2026.12.25.50", "v2026.12.27.1-test"]
+    commands = Commands([], tags)
+    release(DAY, 43, commands)
+    created = commands.ran[-1]
+    assert created[created.index("--notes-start-tag") + 1] == "v2026.12.26.41"
 
 
 def test_a_commit_that_a_release_contains_isnt_released_again():

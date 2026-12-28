@@ -1,8 +1,8 @@
 """Brings the pushed branch into main: `just merge`.
 
-It opens the pull request, tells GitHub to merge it once both gates have passed, and waits until the branch is in main.
-The full run and the release follow by themselves. It changes nothing in the checkout: what is needed next is said, and
-shown by the exit code.
+It opens the pull request, tells GitHub to merge it once every job of CI has passed, and waits until the branch is in
+main. The full run and the release follow by themselves. It changes nothing in the checkout: what is needed next is
+said, and shown by the exit code.
 """
 
 import json
@@ -153,7 +153,8 @@ class _Waiting:
                 raise Refused(f"Somebody has told GitHub not to merge {url}. Ask the owner.")
         elif now["mergeable"] == "MERGEABLE":
             self.look.gh("pr", "merge", self.number, "--auto", "--merge", "--match-head-commit", self.head)
-            self.say(f"{url} gets merged as soon as {' and '.join(REQUIRED_CHECKS)} have passed.")
+            *others, last = REQUIRED_CHECKS
+            self.say(f"{url} gets merged as soon as {', '.join(others)} and {last} have passed.")
             self.asked = True
         return None
 

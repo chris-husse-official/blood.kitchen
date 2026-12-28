@@ -157,12 +157,74 @@ The database is the last protection: even a mistake in the core can't save somet
 
 ## 11. Changing the schema
 
-- Once the swarm is used for real, every change to the schema is a migration. Before that, the schema is simply changed.
-- A migration is a list of allowed operations, such as adding a column or a table. It contains no SQL of its own. The SQL is
-  generated from it.
-- **CQL proves every migration for every possible old database:** nothing is lost or invented except what the migration
-  itself declares, and the result satisfies all rules of the new schema. One that can't be proved isn't used.
-- What CQL can't express, such as triggers, is tested by migrating example databases.
+- Every change to the schema is a migration, and none may lose anything that is saved. There is no way to declare a loss or
+  to have one approved.
+- Every version of the schema has a number and a snapshot, and the database holds the number of its version. A database from
+  before the versions counts as version 1.
+- A migration leads from one version to a later one. It's a list of allowed operations, and contains no SQL of its own. The
+  SQL is generated from it, and the swarm only runs that.
+
+| Operation | What it does |
+|---|---|
+| `add_table` | a new, empty table |
+| `add_column` | a new column, with the same value or none in all old rows |
+| `rename` | a new name for a column or a table |
+| `rebuild` | the same data in a table that is made anew, such as with its columns in another order, or without a reference or a `UNIQUE` |
+| `loosen` | a rule that allows more than before, or a `CHECK` that goes |
+
+- No operation removes saved data. A column that nobody needs any more stays.
+- The operations have to give exactly the new schema, or the migration is refused. Types and primary keys never change.
+- Views, triggers and indexes are made anew without an operation.
+- **CQL proves every migration for every possible old database:** nothing is lost or invented, and the result
+  satisfies all rules of the new schema. One that can't be proved isn't used.
+- **Every migration is tried on fuzzed databases**, because the proof doesn't cover the SQL on a real SQLite. They are filled
+  from what the old schema says about its tables, rules and references, with unusual values such as empty and very long texts,
+  NUL characters and the largest numbers. Every optional column has to occur with and without a value, and every listed value
+  has to occur, or the test fails. Afterwards every value and its type is compared with what the operations say.
+- CQL can't state a rule about several values, such as a list of states. SQLite then tries every combination of the values
+  that the old and new rules name, with NULL and one other value for each column, and no row that the old rules allow may
+  break the new one. A rule that does more than compare columns with fixed values, such as looking into JSON, has to be the
+  same as before.
+- A proof that takes too long, fails or gives no result counts as refused.
+- **Recorded databases show that the swarm goes on.** For each version, databases are recorded in the middle of a scripted epic
+  with its chat. Each one is migrated to the latest version, and everything in it is compared. Then the epic goes on to the same
+  end as without a migration, and the triggers still refuse what they should.
+- An example that follows version 1 is proved and tested like our own migrations.
 - The proof is saved next to the migration. `check` only compares whether it still belongs to the schema and the migration,
-  and refuses any change of the schema without one.
-- At the start, the swarm makes a copy of its database, then migrates it completely or not at all.
+  and refuses any change of the schema without one. It also refuses any change of a migration that is in `main`.
+- CI proves and tries the migrations again when a pull request touches one, and all of them after each merge
+  ([Testing](testing.md#8-heavy-parts-and-dvclock)). `verify` doesn't.
+
+**`just migration` makes the migration** after `schema.sql` was changed:
+
+1. It compares the schema with the last snapshot, and drafts the list of operations.
+2. It names what it can't know, such as the value that old rows get in a new required column. You add that to the list and run
+   it again. When a column or table is gone, you put it back or write down its new name. A rename is never guessed.
+3. It generates the SQL, has CQL prove the migration, tries it on fuzzed databases with five new seeds, and records databases of
+   the new version.
+4. Only when all of that has passed is the new version saved. Otherwise only the list is, and it says what is wrong.
+
+- A branch has at most one new migration. Running the command again makes it anew.
+- A migration in `main` never changes, since a swarm may have run it. A wrong one is replaced by one with a new number, which
+  starts from the same version. The number of the wrong one is never used again.
+
+**At the start of the swarm:**
+
+1. `serve` takes the lock, and keeps it until it ends. So nobody else changes the database meanwhile.
+2. A database that can't be migrated is refused. Then the settings, Docker and the sign-ins are checked. Nothing is migrated
+   while something is wrong with them.
+3. An older database is copied, with everything that SQLite still keeps in `swarm.db-wal`. The copy is in the folder `copies` of
+   the namespace, named after the time in UTC and the old version, such as `2026-01-05-093000-version-1.db`. It gets that name
+   only when it's complete and on the disk. Without a copy, nothing is migrated.
+4. All missing migrations run in one transaction. The search index is filled again from the messages and tickets when its
+   definition has changed. Before anything is saved, all references are checked, and the schema is compared with the last
+   snapshot. When something fails or the process is killed, the database stays as it was.
+5. `serve` says from which version to which it was migrated, and where the copy is.
+
+- Every copy is kept until you remove it or the namespace, and none ever replaces another. Only a start that failed is no reason
+  for a second one: the next start uses the same copy as long as the database hasn't changed.
+- `tickets` and `chat` never migrate. With an older database they say to run `serve` first. One that is reading while the
+  database is migrated sees the old state to its end.
+- A database from a newer version of swarm.cafe is refused, and so is one with a version that was withdrawn. For the latter you're
+  told which copy to put back. `swarm.db-wal` and `swarm.db-shm` have to be removed then, or SQLite would mix them with the
+  copy.

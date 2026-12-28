@@ -9,9 +9,11 @@ from itertools import count
 from pathlib import Path
 
 import pytest
+import yaml
 
 from checks import run, stamp
 from checks.run import Part
+from migrations import prove_all
 
 PYTEST = [sys.executable, "-m", "pytest"]
 
@@ -260,12 +262,28 @@ def test_records_that_cannot_be_read_fail_before_anything_runs(
     assert "take either side" in capsys.readouterr().out
 
 
-def test_only_chooses_the_parts(gates: Gates, capsys: pytest.CaptureFixture[str]):
-    assert gates.run("check", "--only", "some,light") == (0, ["light", "some"])
-    with pytest.raises(SystemExit) as stopped:
-        gates.run("check", "--only", "all")
-    assert stopped.value.code == 2
-    assert "check has no part all" in capsys.readouterr().err
+def test_what_a_part_runs_first_has_to_pass_too():
+    lines: list[str] = []
+    first = python("print('first'); import sys; sys.exit(4)")
+    parts = {
+        "good": Part(python("print('second')"), 1, None, {"check"}, first=python("print('first')")),
+        "bad": Part(python("print('never')"), 1, None, {"check"}, first=first),
+    }
+    assert run.run(parts, out=lines.append) == 1
+    assert any(re.fullmatch(r"good passed in \d+ s: second", line) for line in lines)
+    assert "bad failed with exit code 4:" in lines and "never" not in lines
+
+
+def test_only_check_looks_at_the_migrations_and_no_gate_proves_one():
+    """`just prove-all-migrations` does, which nobody has to run before a push."""
+    assert run.PARTS["migrations"].gates == {"check"}
+    assert run.PARTS["migrations"].inputs is None
+    assert not run.PARTS.keys() & prove_all.PARTS.keys()
+
+
+def test_only_the_heavy_parts_have_a_record():
+    recorded = yaml.safe_load((stamp.ROOT / "dvc.lock").read_text())["stages"]
+    assert recorded.keys() <= {name for name, part in run.PARTS.items() if part.inputs is not None}
 
 
 def test_a_part_that_covers_another_reads_the_same():
@@ -286,6 +304,10 @@ def test_the_tests_of_the_replay_run_again_when_either_model_changes():
     read = {path for pattern in run.PARTS["replay-tests"].inputs or [] for path in stamp.ROOT.glob(pattern)}
     models = stamp.ROOT / "docs/implementation"
     assert {models / "workflow.tla", models / "epics.tla"} <= read
+
+
+def test_the_searches_run_again_when_the_download_of_tlc_changes():
+    assert {"checks/tlc.py", "checks/download.py"} <= set(run.MODELS)
 
 
 def imported(file: Path) -> set[Path]:
@@ -343,14 +365,14 @@ def collected(*commands: list[str]) -> list[list[str]]:
     return found
 
 
-def with_tests(gate: str | None = None) -> list[tuple[Part, list[str]]]:
-    """The parts that run pytest, and their commands."""
-    parts = [part for part in run.PARTS.values() if gate is None or gate in part.gates]
+def with_tests(*gates: str) -> list[tuple[Part, list[str]]]:
+    """The parts of these gates that run pytest, and their commands."""
+    parts = [part for part in (*run.PARTS.values(), *prove_all.PARTS.values()) if part.gates & set(gates)]
     return [(part, part.command) for part in parts if isinstance(part.command, list) and "pytest" in part.command]
 
 
 def test_check_needs_no_docker_and_no_gate_asks_a_model():
-    parts = with_tests()
+    parts = with_tests("check", "verify", "migrations")
     docker, e2e, *each = collected(
         *([*PYTEST, "-m", marker] for marker in ("docker", "e2e")), *(command for _, command in parts)
     )
@@ -363,9 +385,16 @@ def test_check_needs_no_docker_and_no_gate_asks_a_model():
     assert gates == {"docker": {"verify"}, "e2e": set()}
 
 
-@pytest.mark.parametrize("gate, whole", [("check", "not slow and not docker and not e2e"), ("verify", "not e2e")])
-def test_every_test_is_in_one_part_and_no_search_in_one_that_always_runs(gate: str, whole: str):
-    parts = with_tests(gate)
+@pytest.mark.parametrize(
+    "gates, whole",
+    [
+        (["check"], "not slow and not docker and not e2e"),
+        (["verify"], "not e2e and not migrations and not proofs"),
+        (["migrations"], "migrations or proofs"),  # these are the jobs of CI, and leave out none
+    ],
+)
+def test_every_test_is_in_one_part_and_no_search_in_one_that_always_runs(gates: list[str], whole: str):
+    parts = with_tests(*gates)
     expected, *each = collected([*PYTEST, "-m", whole], *(command for _, command in parts))
     assert all(each)
     always = [test for (part, _), tests in zip(parts, each, strict=True) if part.inputs is None for test in tests]

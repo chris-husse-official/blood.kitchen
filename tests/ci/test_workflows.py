@@ -9,9 +9,9 @@ import yaml
 
 from checks import stamp
 from ci.setup import REQUIRED_CHECKS
+from migrations.prove import WORK
 
-GATES = {"check": (10, 20), "verify": (30, 60)}  # the minutes on a pull request, and for everything in full
-FULL = {gate: f"just {gate} --full" for gate in GATES}
+GATES = {"check": (10, 20), "verify": (30, 60), "migrations": (15, 30)}  # the minutes on a pull request, and in full
 FOLDER = stamp.ROOT / ".github"
 
 
@@ -36,6 +36,19 @@ def checkout_of(job: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
+def pictures(job: str) -> dict[str, bool]:
+    """What its checkout needs to get the pictures of the website. Only `check` and `verify` compare them."""
+    return {"lfs": True} if job in ("check", "verify") else {}
+
+
+PULL_REQUEST = {  # it relies on dvc.lock, but for the migrations, which have no record there
+    "check": "just check --recorded",
+    "verify": "just verify --recorded",
+    "migrations": "just prove-all-migrations --if-touched",
+}
+FULL = {"check": "just check --full", "verify": "just verify --full", "migrations": "just prove-all-migrations"}
+
+
 def test_ci_runs_only_for_pull_requests():
     assert workflow("ci")["on"] == {"pull_request": {"branches": ["main"]}}
 
@@ -50,7 +63,7 @@ def test_only_a_newer_push_to_a_pull_request_cancels_a_run():
     assert workflow("ci")["concurrency"] == {"group": "ci-${{ github.ref }}", "cancel-in-progress": True}
 
 
-def test_the_jobs_are_the_two_gates_with_their_limits():
+def test_the_jobs_are_the_gates_with_their_limits():
     jobs = workflow("ci")["jobs"]
     assert set(jobs) == set(GATES)
     for gate, (short, _) in GATES.items():
@@ -58,21 +71,16 @@ def test_the_jobs_are_the_two_gates_with_their_limits():
         assert job["name"] == gate  # the protection of main requires it by this name
         assert job["runs-on"] == "ubuntu-24.04"
         assert "if" not in job and "needs" not in job  # a skipped job would count as passed
-        run = step(job, run=f"just {gate} --recorded")  # a pull request relies on dvc.lock
-        assert run["timeout-minutes"] == short
+        ran = step(job, run=PULL_REQUEST[gate])
+        assert ran["timeout-minutes"] == short
         assert short < job["timeout-minutes"]
-        assert "if" not in run and "continue-on-error" not in run
+        assert "if" not in ran and "continue-on-error" not in ran
 
 
 def test_the_commit_that_was_pushed_is_tested_not_githubs_own_merge():
-    for job in workflow("ci")["jobs"].values():
-        checkout = checkout_of(job)
-        assert checkout["with"] == {
-            "ref": "${{ github.event.pull_request.head.sha }}",
-            "fetch-depth": 0,
-            "persist-credentials": False,
-            "lfs": True,  # the pictures of the website
-        }
+    for name, job in workflow("ci")["jobs"].items():
+        pushed = {"ref": "${{ github.event.pull_request.head.sha }}", "fetch-depth": 0, "persist-credentials": False}
+        assert checkout_of(job)["with"] == pushed | pictures(name)
 
 
 def test_only_the_setup_keeps_something_between_runs():
@@ -108,6 +116,14 @@ def test_the_gates_own_limit_never_ends_a_full_check_early():
     for name in ("ci", "release"):
         (ran,) = [one for one in steps(workflow(name)["jobs"]["check"]) if one.get("run", "").startswith("just check")]
         assert ran["env"] == {"CHECK_MINUTES": GATES["check"][1]}
+
+
+def test_the_job_of_the_migrations_keeps_the_proofs_that_failed():
+    for name in ("ci", "release"):
+        job = workflow(name)["jobs"]["migrations"]
+        (kept,) = [one for one in steps(job) if one.get("uses", "").startswith("actions/upload-artifact@")]
+        assert kept["if"] == "always()"
+        assert stamp.ROOT / kept["with"]["path"] == WORK
 
 
 def test_verify_checks_the_design():
@@ -173,9 +189,9 @@ def test_every_merge_starts_a_release_and_only_the_newest_waits():
     assert release["concurrency"] == {"group": "release", "cancel-in-progress": False}
 
 
-def test_a_release_runs_both_gates_in_full_first():
+def test_a_release_runs_every_gate_in_full_first():
     jobs = workflow("release")["jobs"]
-    assert set(jobs) == {"check", "verify", "release"}
+    assert set(jobs) == {*GATES, "release"}
     assert all("if" not in job for job in jobs.values())
     for gate, (_, full) in GATES.items():
         assert step(jobs[gate], run=FULL[gate])["timeout-minutes"] == full
@@ -184,18 +200,23 @@ def test_a_release_runs_both_gates_in_full_first():
     assert set(jobs["release"]["needs"]) == set(GATES)
 
 
+def test_the_full_run_on_main_uses_new_seeds():
+    """A pull request tries the migrations with the same ones each time, so that it can't fail by chance."""
+    jobs = workflow("release")["jobs"]
+    assert step(jobs["migrations"], run=FULL["migrations"])["env"] == {"MIGRATION_SEEDS": "new"}
+    assert "env" not in step(jobs["verify"], run=FULL["verify"])
+    assert "MIGRATION_SEEDS" not in (FOLDER / "workflows/ci.yml").read_text()
+
+
 def test_only_the_job_that_releases_may_write_and_it_takes_the_tested_commit():
     jobs = workflow("release")["jobs"]
     assert [name for name, job in jobs.items() if "permissions" in job] == ["release"]
     assert jobs["release"]["permissions"] == {"contents": "write"}
     for name, job in jobs.items():
-        checkout = checkout_of(job)
-        pictures = {"lfs": True} if name in GATES else {}
-        assert (
-            checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False} | pictures
-        )
-    command = "uv run --no-project --python 3.14 python -m ci.release ${{ github.run_number }}"
-    assert step(jobs["release"], run=command)
+        tested = {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False}
+        assert checkout_of(job)["with"] == tested | pictures(name)
+    releases = "uv run --no-project --python 3.14 python -m ci.release ${{ github.run_number }}"
+    assert step(jobs["release"], run=releases)
 
 
 def test_the_protection_requires_exactly_the_jobs_of_ci():

@@ -13,12 +13,12 @@ import threading
 import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
-from typing import NoReturn, TextIO, override
+from typing import IO, NoReturn, TextIO, override
 
 from swarm_cafe import letters
 from swarm_cafe.chat import reading as chat
@@ -47,7 +47,9 @@ from swarm_cafe.runner.network import name_servers
 from swarm_cafe.runner.swarm import Swarm
 from swarm_cafe.runner.trial import trial
 from swarm_cafe.settings import Settings, Wrong, read
-from swarm_cafe.store.db import OtherSchema, Store, StoreInUse, empty, in_use, reading, take_lock
+from swarm_cafe.store.db import OlderSchema, Store, StoreInUse, empty, in_use, reading, take_lock
+from swarm_cafe.store.migrating import MigrationFailed, NoCopy, bring_up_to_date, latest_copy
+from swarm_cafe.store.versions import CHAIN, Chain, NewerSchema, OtherSchema, WithdrawnSchema
 from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.types import SWARM, Level, State
 
@@ -88,6 +90,7 @@ def run(
     err: TextIO,
     stdin: TextIO,
     only_coders: bool = False,
+    chain: Chain = CHAIN,
 ) -> int:
     """The exit code. It has to be called in the main thread, which is the one that gets Ctrl-C.
 
@@ -96,7 +99,7 @@ def run(
     try:
         given = _parsed(arguments)
         home = Home(root, given.namespace)
-        command = _Command(home, containers, providers, clock, out, stdin, only_coders)
+        command = _Command(home, containers, providers, clock, out, stdin, only_coders, chain)
         match given.command:
             case "login":
                 return command.login(given.provider)
@@ -235,6 +238,7 @@ class _Command:
         out: TextIO,
         stdin: TextIO,
         only_coders: bool,
+        chain: Chain,
     ):
         self._home = home
         self._containers = containers
@@ -243,6 +247,7 @@ class _Command:
         self._out = out
         self._stdin = stdin
         self._only_coders = only_coders
+        self._chain = chain
         self._saying = threading.Lock()
 
     def _say(self, text: str) -> None:
@@ -402,7 +407,10 @@ class _Command:
 
     def serve(self) -> int:
         self._create()
-        with self._store() as store:
+        with self._in_use():
+            lock = take_lock(self._home.database, _holder("serve"))
+        with lock:  # from before anything else is done until nothing of the swarm is left
+            self._can_be_migrated()
             settings, wrong = self._read()
             containers = self._containers(self._home.namespace, settings or self._any_settings())
             try:
@@ -411,13 +419,14 @@ class _Command:
                     raise Refusal("\n".join(problems))
                 assert settings is not None and settings.project is not None  # else there was a problem
                 worktrees = self._worktrees(settings, settings.project)
-                core = Core(store, self._clock, team=settings.team)
-                there = (self._home, worktrees, containers, self._providers, self._clock, self._say)
-                swarm = Swarm(core, settings, *there)
-                swarm.recover()
-                self._say(f"The swarm {self._home.namespace} is running. Ctrl-C stops it.")
-                with ctrl_c(self._say) as stop:
-                    swarm.run(stop)
+                with migrated_store(self._home, lock, self._clock(), self._say, self._chain) as store:
+                    core = Core(store, self._clock, team=settings.team)
+                    there = (self._home, worktrees, containers, self._providers, self._clock, self._say)
+                    swarm = Swarm(core, settings, *there)
+                    swarm.recover()
+                    self._say(f"The swarm {self._home.namespace} is running. Ctrl-C stops it.")
+                    with ctrl_c(self._say) as stop:
+                        swarm.run(stop)
             except KeyboardInterrupt:
                 pass  # during the start, when no work runs yet
             finally:
@@ -427,6 +436,13 @@ class _Command:
                     pass  # the next start does it
         self._say("Stopped. The next start goes on from here.")
         return 0
+
+    def _can_be_migrated(self) -> None:
+        """Or it needs no migration. One that can't be is refused before anything else is looked at."""
+        database = self._home.database
+        if database.exists():
+            with _usable(self._home, self._chain), suppress(OlderSchema), reading(database, self._chain):
+                pass
 
     # ---- the chat, until there is a website -------------------------------------------------------------------------
 
@@ -632,12 +648,13 @@ class _Command:
             yield None
             return
         try:
-            with reading(database) as con:
+            with reading(database, self._chain) as con:
                 yield con
         except OtherSchema as other:
-            raise self._other_version(other) from None
+            raise Refusal(_other_version(self._home, other, self._chain)) from None
         except sqlite3.Error as error:
-            raise Refusal(f"{database} can't be read: {error}. Try it again, or put back a copy that works") from None
+            how = f"Try it again, or {_put_back(database)}"
+            raise Refusal(f"{database} can't be read: {error}. {how}") from None
 
     # ---- remove -----------------------------------------------------------------------------------------------------
 
@@ -657,7 +674,8 @@ class _Command:
             if names:
                 self._say(f"  {what}: {', '.join(names)}")
         self._say(
-            f"  {home.folder}: its settings, sign-ins, tickets, records of all runs, package folders, "
+            f"  {home.folder}: its settings, sign-ins, tickets, the copies of its database from before updates, "
+            "records of all runs, package folders, "
             "and its copy of the project with all branches and worktrees"
         )
         return 0
@@ -674,12 +692,6 @@ class _Command:
             there = sorted(path.name for path in _folders(home.root) if path != home.slots)
             others = f"There is {', '.join(there)}" if there else "There are none at all"
             raise Refusal(f"there is no namespace {home.namespace}. {others}")
-
-    def _other_version(self, other: OtherSchema) -> Refusal:
-        return Refusal(
-            f"{other} Use the version that made it, or remove the namespace and everything in it with "
-            f"`swarmcafe remove --namespace {self._home.namespace}`"
-        )
 
     def _read(self) -> tuple[Settings | None, list[str]]:
         """The settings, or what's wrong with them."""
@@ -720,18 +732,58 @@ class _Command:
                 f"the namespace {self._home.namespace} is in use by {who}. Stop that with Ctrl-C first"
             ) from None
 
-    @contextmanager
-    def _store(self) -> Generator[Store]:
-        """Only one process has it, from before anything else is done."""
-        with self._in_use():
-            try:
-                store = Store.open(self._home.database, holder=_holder("serve"))
-            except OtherSchema as other:
-                raise self._other_version(other) from None
-            except sqlite3.Error as error:
-                raise Refusal(f"{self._home.database} can't be opened: {error}. Put back a copy that works") from None
-        with store:
-            yield store
+
+# ---- the database ---------------------------------------------------------------------------------------------------
+
+
+def migrated_store(home: Home, lock: IO[str], now: datetime, say: Callable[[str], None], chain: Chain) -> Store:
+    """The database of a namespace, brought to the tables of this version first. The caller has its lock."""
+    with _usable(home, chain):
+        try:
+            done = bring_up_to_date(home.database, home.copies, now, refill=search.refill, chain=chain)
+        except NoCopy as none:
+            raise Refusal(f"{none}. Make sure that there is room for a copy, and start it again") from None
+        except MigrationFailed as failed:
+            how = "If the disk is full, make room and start it again. Otherwise go on with the version you had before"
+            raise Refusal(f"{failed}. {how}. The copy from before is {failed.copy}") from None
+        if done is not None:
+            say(
+                f"The database was brought from version {done.before} to {done.after}. "
+                f"The copy from before is {done.copy}. It's kept until you remove it."
+            )
+        return Store.open(home.database, lock=lock, chain=chain)
+
+
+@contextmanager
+def _usable(home: Home, chain: Chain) -> Generator[None]:
+    """What can be wrong with a database, and what to do about it."""
+    try:
+        yield
+    except OtherSchema as other:
+        raise Refusal(_other_version(home, other, chain)) from None
+    except sqlite3.Error as error:
+        how = _put_back(home.database)
+        raise Refusal(f"{home.database} can't be opened: {error}. {how[0].upper()}{how[1:]}") from None
+
+
+def _other_version(home: Home, other: OtherSchema, chain: Chain) -> str:
+    remove = f"remove the namespace and everything in it with `swarmcafe remove --namespace {home.namespace}`"
+    match other:
+        case OlderSchema():
+            return f"{other} Run `swarmcafe serve{home.option}` first, which copies it and brings it up to date"
+        case NewerSchema():
+            return str(other)
+        case WithdrawnSchema():
+            copy = latest_copy(home.copies, chain.numbers())
+            which = f"The copy is {copy}" if copy else f"There is none in {home.copies}. Without one, {remove}"
+            return f"{other}. {which}"
+        case _:
+            return f"{other} Use the version that made it, or {remove}"
+
+
+def _put_back(database: Path) -> str:
+    """SQLite would mix a copy with what these files have of the database before it."""
+    return f"put back a copy that works, and remove {database}-wal and {database}-shm"
 
 
 # ---- what `chat` shows ----------------------------------------------------------------------------------------------

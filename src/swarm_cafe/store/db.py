@@ -4,14 +4,15 @@ import fcntl
 import re
 import sqlite3
 import time
-import zlib
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import IO, Self
 
-SCHEMA = Path(__file__).with_name("schema.sql")
+from swarm_cafe.store.versions import CHAIN, Chain, OtherSchema, version_of
+
+SCHEMA = CHAIN.schema
 # how a ticket comes into being; every other move is a transition of its machine
 CREATED = [("epic", "", "created", "backlog"), ("story", "", "created", "backlog"), ("task", "", "created", "ready")]
 
@@ -25,8 +26,11 @@ class StoreInUse(Exception):
         self.holder = holder
 
 
-class OtherSchema(Exception):
-    """The database was made by a version of swarm.cafe with other tables."""
+class OlderSchema(OtherSchema):
+    """The database can be migrated, and hasn't been yet."""
+
+    def __init__(self, path: Path):
+        super().__init__(f"{path} doesn't have the tables of this version of swarm.cafe yet.")
 
 
 class Refused(Exception):
@@ -83,30 +87,44 @@ def _lock(lock: IO[str]) -> None:
 class Store:
     """An open database. Use `open`, not the constructor."""
 
-    def __init__(self, con: sqlite3.Connection, lock: IO[str], on_commit: Callable[[], None]):
+    def __init__(self, con: sqlite3.Connection, lock: IO[str] | None, on_commit: Callable[[], None]):
         self._con = con
         self._lock = lock
         self._on_commit = on_commit
         self._names = _names(con)
 
     @classmethod
-    def open(cls, path: Path, *, on_commit: Callable[[], None] = lambda: None, holder: str = "") -> Self:
-        """`on_commit` runs after every transaction that was saved. `holder` tells others who has the lock."""
-        lock = take_lock(path, holder)
+    def open(
+        cls,
+        path: Path,
+        *,
+        on_commit: Callable[[], None] = lambda: None,
+        holder: str = "",
+        lock: IO[str] | None = None,
+        chain: Chain = CHAIN,
+    ) -> Self:
+        """`on_commit` runs after every transaction that was saved. `holder` tells others who has the lock.
+
+        `lock`: the caller has it already, from `take_lock`, and also lets go of it. Raises `OtherSchema`, which is
+        `OlderSchema` for a database that has to be migrated first.
+        """
+        own = take_lock(path, holder) if lock is None else None
         try:
-            con = _connect(path)
+            con = _connect(path, chain)
             try:
-                return cls(con, lock, on_commit)
+                return cls(con, own, on_commit)
             except BaseException:
                 con.close()
                 raise
         except BaseException:
-            lock.close()
+            if own is not None:
+                own.close()
             raise
 
     def close(self) -> None:
         self._con.close()
-        self._lock.close()
+        if self._lock is not None:
+            self._lock.close()
 
     def __enter__(self) -> Self:
         return self
@@ -145,14 +163,17 @@ class Store:
 
 
 @contextmanager
-def reading(path: Path) -> Generator[sqlite3.Connection]:
-    """Everything as it is at one moment, also while another process has it open. Nothing can be changed."""
+def reading(path: Path, chain: Chain = CHAIN) -> Generator[sqlite3.Connection]:
+    """Everything as it is at one moment, also while another process has it open. Nothing can be changed.
+
+    Raises `OtherSchema` like `Store.open`.
+    """
     con = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, isolation_level=None)
     try:
         con.row_factory = sqlite3.Row
-        if con.execute("PRAGMA user_version").fetchone()[0] != _version(SCHEMA.read_text()):
-            raise OtherSchema(_OTHER.format(path))
         con.execute("BEGIN")
+        if version_of(con, chain) != chain.last():
+            raise OlderSchema(path)
         yield con
     finally:
         con.close()
@@ -170,30 +191,22 @@ def empty() -> Generator[sqlite3.Connection]:
         con.close()
 
 
-_OTHER = "{} was made with other tables than this version of swarm.cafe has."
-
-
-def _version(schema: str) -> int:
-    """Until there are migrations, any other schema is refused."""
-    return zlib.crc32(schema.encode()) & 0x7FFFFFFF
-
-
-def _connect(path: Path) -> sqlite3.Connection:
+def _connect(path: Path, chain: Chain) -> sqlite3.Connection:
     con = sqlite3.connect(path, isolation_level=None)
     try:
         con.row_factory = sqlite3.Row
-        schema = SCHEMA.read_text()
-        version = _version(schema)
-        found = con.execute("PRAGMA user_version").fetchone()[0]
-        empty = con.execute("SELECT count(*) FROM sqlite_schema").fetchone()[0] == 0
-        if found != version and not (empty and found == 0):
-            raise OtherSchema(_OTHER.format(path))
+        found, last = version_of(con, chain), chain.last()
+        if found not in (0, last):
+            raise OlderSchema(path)
         con.execute("PRAGMA journal_mode = WAL")
         con.execute("PRAGMA synchronous = FULL")
         con.execute("PRAGMA foreign_keys = ON")
         con.execute("PRAGMA recursive_triggers = ON")  # so REPLACE can't remove what is kept
-        if empty:
-            con.executescript(f"BEGIN IMMEDIATE;\n{schema}\nPRAGMA user_version = {version};\nCOMMIT;")
+        if found == 0:
+            schema = chain.schema.read_text(encoding="utf-8")
+            con.executescript(f"BEGIN IMMEDIATE;\n{schema}\nPRAGMA user_version = {last};\nCOMMIT;")
+        elif con.execute("PRAGMA user_version").fetchone()[0] != last:  # it's from before the versions had numbers
+            con.execute(f"PRAGMA user_version = {last}")
         return con
     except BaseException:
         con.close()
