@@ -26,7 +26,7 @@ from migrations.cql import programs, references, stated, trivial
 from migrations.operations import Change, Old, Plan, plan, read, write
 from migrations.rules import Broken, Holds, Unknown, guaranteed, still_unique
 from migrations.schema import Refused, Unique
-from migrations.tools import CQL_VERSION, E_VERSION, FOLDER, ROOT, Tools, ToolsFailed, e_path, ready
+from migrations.tools import E_VERSION, FOLDER, ROOT, Tools, ToolsFailed, cql_version, e_path, ready
 from swarm_cafe.store.versions import Chain, joined, shape_of, tokens
 
 LIMIT = 120.0  # seconds for one program
@@ -69,6 +69,8 @@ def fits(chain: Chain, number: int) -> list[str]:
         record, _ = _record(chain, number)
     except NotProved as error:
         return error.reasons
+    except ToolsFailed as error:
+        return [str(error)]
     return [
         f"{path.name}: {what} isn't what was proved"
         for what in [*record, *(found.keys() - record.keys())]
@@ -80,7 +82,8 @@ def fits(chain: Chain, number: int) -> list[str]:
 
 
 def _record(chain: Chain, number: int) -> tuple[dict[str, object], dict[str, str]]:
-    """The proof, true once CQL agrees to these programs. Raises `NotProved` when a rule isn't guaranteed."""
+    """The proof, true once CQL agrees to these programs. Raises `NotProved` when a rule isn't guaranteed,
+    and `ToolsFailed`."""
     try:
         before, operations = read(_file(chain, number, "yaml").read_text(encoding="utf-8"))
         old, new = chain.snapshot(before), chain.snapshot(number)
@@ -103,7 +106,7 @@ def _record(chain: Chain, number: int) -> tuple[dict[str, object], dict[str, str
         "operations": hashed(write(before, operations)),
         "sql": hashed(joined(tokens(sql))),
         "programs": {table: hashed(program) for table, program in asked.items()},
-        "tools": {"cql": CQL_VERSION, "e": E_VERSION},
+        "tools": {"cql": cql_version(), "e": E_VERSION},
         "proved": {change.new.name: _proved(what, change) for change in what.changes if change.old}
         | {change.new.name: _proved_indexes(change) for change in indexed},
     }

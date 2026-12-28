@@ -1,7 +1,9 @@
-"""What `check` says about the versions of the schema: `python -m migrations.check`. It needs neither Java nor CQL.
+"""What `check` says about the versions of the schema: `python -m migrations.check`. It needs no Java.
 
 The schema has to be that of the last version, and every version has to have the proof that was made for it. One that is
 in main stays as it is, since a swarm may have run it. Only before its release may another one replace it.
+
+CQL and E have to be in the repository too. When one is missing, it's downloaded there.
 """
 
 import os
@@ -16,7 +18,7 @@ import yaml
 
 from ci.release import newest
 from migrations.prove import fits
-from migrations.tools import ROOT
+from migrations.tools import ROOT, ToolsFailed, files
 from swarm_cafe.store.versions import CHAIN, Chain, joined, shape_of, tokens
 
 _FOLDER = ROOT / "tests/migrations/example"
@@ -143,6 +145,11 @@ def git(arguments: list[str]) -> str:
 
 
 def main() -> int:
+    try:
+        files()
+    except ToolsFailed as error:
+        print(error)
+        return 1
     found = [problem for chain in (CHAIN, EXAMPLE) for problem in problems(chain, git)]
     print("\n".join(found or ["The schema has its migrations, and they have their proofs"]))
     return 1 if found else 0

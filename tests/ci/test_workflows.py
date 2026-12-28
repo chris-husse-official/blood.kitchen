@@ -36,9 +36,9 @@ def checkout_of(job: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
-def pictures(job: str) -> dict[str, bool]:
-    """What its checkout needs to get the pictures of the website. Only `check` and `verify` compare them."""
-    return {"lfs": True} if job in ("check", "verify") else {}
+def files_of_lfs(job: str) -> dict[str, bool]:
+    """What its checkout needs to get the pictures of the website, and CQL and E. Every gate needs some of them."""
+    return {"lfs": True} if job in GATES else {}
 
 
 PULL_REQUEST = {  # it relies on dvc.lock, but for the migrations, which have no record there
@@ -80,7 +80,7 @@ def test_the_jobs_are_the_gates_with_their_limits():
 def test_the_commit_that_was_pushed_is_tested_not_githubs_own_merge():
     for name, job in workflow("ci")["jobs"].items():
         pushed = {"ref": "${{ github.event.pull_request.head.sha }}", "fetch-depth": 0, "persist-credentials": False}
-        assert checkout_of(job)["with"] == pushed | pictures(name)
+        assert checkout_of(job)["with"] == pushed | files_of_lfs(name)
 
 
 def test_only_the_setup_keeps_something_between_runs():
@@ -214,7 +214,7 @@ def test_only_the_job_that_releases_may_write_and_it_takes_the_tested_commit():
     assert jobs["release"]["permissions"] == {"contents": "write"}
     for name, job in jobs.items():
         tested = {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False}
-        assert checkout_of(job)["with"] == tested | pictures(name)
+        assert checkout_of(job)["with"] == tested | files_of_lfs(name)
     releases = "uv run --no-project --python 3.14 python -m ci.release ${{ github.run_number }}"
     assert step(jobs["release"], run=releases)
 
