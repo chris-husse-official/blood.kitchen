@@ -6,6 +6,7 @@ import shlex
 import pytest
 
 from swarm_cafe.core.core import LlmQuestion
+from swarm_cafe.runner.containers import Job
 from swarm_cafe.runner.decide import answers, definitions, request
 from swarm_cafe.workflow.types import CODER, SWARM
 from tests.runner.conftest import Opens
@@ -118,9 +119,14 @@ def test_questions_at_once_have_one_container_and_a_folder_each(running_swarm: S
     for epic in (first, second):
         there.you(f"#{epic}", "Yes\n\n" + says("wait"))
     folder = there.home.agents / "thinker" / "swarm"
-    there.until(lambda: folder.exists() and len(list(folder.glob("*/socket"))) == 2)
+
+    def asked() -> list[Job]:
+        return [job for job in containers.jobs if job.name.startswith("question-")]
+
+    there.until(lambda: len(asked()) == 2)  # each has its folder and its socket before it's started
+    jobs = asked()
+    assert len(list(folder.glob("*/socket"))) == 2
     assert len(list(folder.iterdir())) == 2 and containers.begun == ["thinker"]
-    jobs = [job for job in containers.jobs if job.name.startswith("question-")]
     for variable in ("SWARM_SOCKET", "HOME", "TMPDIR"):
         assert len({job.variables[variable] for job in jobs}) == 2
     there.let_go()
