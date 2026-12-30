@@ -28,8 +28,11 @@ from swarm_cafe.workflow.story import uncovered
 from swarm_cafe.workflow.types import (
     CODER,
     COLLEAGUES,
+    MERGE,
     PRODUCT_MANAGER,
     SWARM,
+    WAIT,
+    WORK,
     Facts,
     Level,
     State,
@@ -54,19 +57,21 @@ IT_BREAKS = "This breaks for empty carts, please handle that."
 KEEP_THEM = "Keep them, that fix is right."
 THROW_THEM_AWAY = "Throw them away and go on."
 OPEN_IT_AGAIN = "That was a mistake, open it again."
+IT_IS_THERE = "It's published, you can go on."
 UNCLEAR = "What happens to the old settings?"
 
 # The transitions that apply after each of these; the examples are those of docs/implementation/workflow.md
 MEANS: dict[str, frozenset[str]] = {
     BUILD_IT: frozenset({"agreed"}),
-    MERGE_IT: frozenset({"approved"}),
+    MERGE_IT: frozenset({"approved", "approved-half-way"}),
     LIKE_THIS: frozenset({"answered"}),
-    CHANGE_IT: frozenset({"changes-wanted"}),
+    CHANGE_IT: frozenset({"changes-wanted", "changes-wanted-half-way"}),
     LEAVE_THEM: frozenset({"findings-accepted"}),
-    IT_BREAKS: frozenset({"mr-findings", "mr-findings-while-waiting"}),
-    KEEP_THEM: frozenset({"import-wanted"}),
+    IT_BREAKS: frozenset({"mr-findings", "mr-findings-while-waiting", "mr-findings-half-way"}),
+    KEEP_THEM: frozenset({"import-wanted", "import-wanted-half-way"}),
     THROW_THEM_AWAY: frozenset({"drop-wanted"}),
     OPEN_IT_AGAIN: frozenset({"reopen-wanted"}),
+    IT_IS_THERE: frozenset({"said-over"}),
     UNCLEAR: frozenset(),
 }
 
@@ -78,7 +83,7 @@ class Reading:
         return {name: self._applies(name, question.given) for name in question.transitions}
 
     def _applies(self, name: str, given: Mapping[str, Any]) -> bool:
-        if name == "agreed":
+        if name in ("agreed", "said-over"):
             texts = given["said"][-1:]
         elif name.startswith("mr-"):
             texts = [text.partition(": ")[2] for text in given["merge_request"]]  # each begins with its author
@@ -128,9 +133,13 @@ class EpicScript:
     approval: str = "none"
     from_improvement: bool = False
     ends: State = State.DONE
+    works_in: tuple[str, ...] = ()  # the repository of each task in the shape; left out: the project has only one
 
     def ticket(self, rest: str) -> str:
         return f"{self.name} {rest}".strip()
+
+    def repository(self, number: int) -> str:
+        return self.works_in[number - 1] if self.works_in else ""
 
 
 @dataclass(frozen=True)
@@ -142,6 +151,7 @@ class Script:
     shows: tuple[str, ...] = ()  # the steps it's there for, such as `task merge-failed`, as often as they come
     without: tuple[Level, str, str] | None = None  # a priority that is taken out of the machines
     team: Team = NOBODY  # who can write in the chat
+    repositories: tuple[str, ...] = ()  # of the project
 
 
 # ---- one ticket whose turn it could be ------------------------------------------------------------------------------
@@ -198,6 +208,12 @@ def usually(here: Here) -> i.Input:
             return i.ConflictSolved(**there, finding=here.unsolved, solution=here.turn, main_is_in=False)
         case ((Level.EPIC | Level.STORY), State.IN_PROGRESS):
             return i.Plan(**there, tasks=_plan(here))
+        case Level.TASK, State.READY if me.kind == WAIT:
+            return i.WaitOver(**there)
+        case Level.TASK, State.READY if me.kind == MERGE:
+            assert me.repository is not None
+            sha, main = f"{me.repository} after {here.turn}", f"main after {here.turn}"
+            return i.RepositoryMerged(id="", ticket=me.epic, repository=me.repository, sha=sha, main=main)
         case Level.TASK, State.READY:
             return i.TakeWork(**there, role=CODER, employee="Ada")
         case Level.TASK, State.IN_PROGRESS:
@@ -208,6 +224,8 @@ def usually(here: Here) -> i.Input:
         case _, State.CI:
             base = here.main if me.level == Level.EPIC else None
             return i.CiResult(**there, ok=True, sha=here.commit, base=base)
+        case Level.EPIC, State.RELEASE if here.facts.release_tasks:
+            return i.CiResult(**there, ok=True, sha=here.commit, base=here.main)
         case Level.EPIC, State.RELEASE:
             main = f"main after {here.turn}"
             return i.MergeResult(**there, role=role, ok=True, sha=here.commit, base=here.base, main=main)
@@ -251,12 +269,39 @@ def _plan(here: Here) -> tuple[i.TaskPlan, ...]:
             others = [here.planned[on] for on in task.depends_on if on in here.planned]
             on = tuple(other for other in others if facts.tickets[other].state != State.CANCELLED)
             plans.append(
-                i.TaskPlan(f"Task {k}", "What to build", tuple(sorted(me.rules)), (), on, after, task.requires_ci)
+                i.TaskPlan(
+                    f"Task {k}",
+                    "What to build",
+                    tuple(sorted(me.rules)),
+                    (),
+                    on,
+                    after,
+                    task.requires_ci,
+                    here.epic.repository(k),
+                )
             )
         return tuple(plans)
     fixes = tuple(finding.id for finding in facts.findings_of(me.id))
     rules = uncovered(facts, me.id) if me.level == Level.STORY else frozenset[int]()
-    return (i.TaskPlan("Follow-up", "What was found", tuple(sorted(rules)), fixes),)
+    where = here.epic.repository(1)
+    return (i.TaskPlan("Follow-up", "What was found", tuple(sorted(rules)), fixes, repository=where),)
+
+
+def release(here: Here) -> i.Input:
+    """What the shape has for between the merges, as the dev lead plans it."""
+    shape = here.epic.shape
+    numbers = [k for k, task in enumerate(shape.tasks, 1) if task.kind != WORK]
+    plans = [
+        i.TaskPlan(
+            f"Release {k}",
+            "What happens in it",
+            after=tuple(numbers.index(on) for on in shape.tasks[k - 1].depends_on),
+            repository=here.epic.repository(k),
+            kind=shape.tasks[k - 1].kind,  # pyright: ignore[reportArgumentType]
+        )
+        for k in numbers
+    ]
+    return i.Plan(id="", ticket=here.me.id, tasks=tuple(plans))
 
 
 # ---- playing --------------------------------------------------------------------------------------------------------
@@ -280,7 +325,7 @@ def open_core(
 
     machines = MACHINES if script.without is None else without_priority(*script.without)
     with Store.open(path, on_commit=on_commit, chain=chain) as store:
-        yield Core(store, clock, machines, script.team)
+        yield Core(store, clock, machines, script.team, script.repositories)
 
 
 def play(core: Core, script: Script) -> None:
@@ -441,7 +486,8 @@ class _Team:
         me = facts.ticket
         if me.state == State.RELEASE:
             row = con.execute("SELECT sha, base FROM mergeable WHERE ticket = ?", (me.id,)).fetchone()
-            return row[0], row[1] or ""
+            if row is not None:  # half way, the whole suite may have to pass again first
+                return row[0], row[1] or ""
         if me.level == Level.EPIC:
             return epic_commit(con, me.id) or f"the start of epic {me.id}", ""
         kind = "commit" if me.state == State.IN_PROGRESS else "check"

@@ -11,6 +11,8 @@ HUMAN = "human"  # your tag, and your name as an author
 MANAGER = "engineering manager"  # who tells you about the swarm itself. Only one with that role can have this name
 GENERAL, INSTRUCTIONS = "general", "instructions"  # these two are always there
 PRODUCT = "product"  # where your wishes go, when the settings have it
+HELP = "help"  # the channel that belongs to no project, so none can have one with this name
+ASSISTANT = "assistant"  # the only employee there: its name and its role
 THREAD_MESSAGES = 50
 
 
@@ -28,6 +30,7 @@ class Team:
     members: tuple[Member, ...]
     channels: Mapping[str, tuple[str, ...]]  # the names of the employees in each
     limit: int  # messages between employees in a thread without a word from you
+    of_help: bool = False  # the one of `#help`, where every message of yours is answered, whomever it names
 
     @classmethod
     def of(cls, roles: Mapping[str, str], channels: Mapping[str, Sequence[str]], limit: int = THREAD_MESSAGES) -> Self:
@@ -35,6 +38,12 @@ class Team:
         members = tuple(Member(name, role, tag_of(name)) for name, role in roles.items())
         own = {channel: tuple(names) for channel, names in channels.items()}
         return cls(members, {GENERAL: tuple(roles), **own, INSTRUCTIONS: ()}, limit)
+
+    @classmethod
+    def in_help(cls) -> Self:
+        """The assistant alone, and no other channel."""
+        only = Member(ASSISTANT, ASSISTANT, tag_of(ASSISTANT))
+        return cls((only,), {HELP: (ASSISTANT,)}, THREAD_MESSAGES, of_help=True)
 
     def tagged(self, tag: str) -> Member | None:
         """None: no employee has this tag. Yours is no employee's."""

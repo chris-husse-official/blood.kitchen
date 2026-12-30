@@ -42,7 +42,7 @@ swarm check
     assert "# Task 3: Task 0" in answers["swarm ticket"] and "- Rule 1: It works" in answers["swarm ticket"]
     assert [line for line in said if line.startswith("swarm check\n")] == [
         "swarm check\nCheck passed.\n\nchecking\n(exit code 0)\n",
-        "swarm check\nCheck failed.\n\nchecking\nbad is there\nsh check.sh ended with exit code 1\n(exit code 1)\n",
+        "swarm check\nCheck failed.\n\nchecking\nbad is there\njust check ended with exit code 1\n(exit code 1)\n",
         "swarm check\nThis run is over. Stop now.\n(exit code 1)\n",
     ]
     assert "The message is missing" in answers["swarm hand-in --test 1=test_it"]

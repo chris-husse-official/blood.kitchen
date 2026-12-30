@@ -25,8 +25,10 @@ session that broke off isn't sent again. When it's shown a question from the mer
 that block too. Without a block, it answers "Fine" when it has to. For the product manager a
 block ```script product_manager does the same, and "Fine" follows when it sends no message.
 
-A request of nobody only shows whether the sign-in is right: any is, but `wrong`, `busy` and `used-up`. It only needs
-Python, so it also runs in a container.
+A session that was halted goes on where it was: with the command that was stopped in the middle, or after a `fail`.
+
+A request of nobody only shows whether the sign-in is right: any is, but `wrong`, `busy` and `used-up`. The last one is
+right too once there is a file `loaded-up` beside this program. It only needs Python, so it also runs in a container.
 """
 
 from __future__ import annotations
@@ -43,12 +45,16 @@ if TYPE_CHECKING:
     from typing import Any
 
 EFFORTS = ("low", "high")
+os.environ.setdefault("SCRIPTED", str(Path(__file__).parent))  # an agent of no project has no package folder for it
 # as Claude's adapter says it
 SIGN_INS = {
     "wrong": {"code": -32000, "message": "Authentication required: wrong"},
     "busy": {"code": -32603, "message": "Overloaded", "data": {"errorKind": "overloaded"}},
     "used-up": {"code": -32003, "message": "You've hit your session limit"},
 }
+PAUSED = "You were paused in the middle of your work"
+ASSISTANT = "You are the assistant of swarm.cafe."
+IMPORTER = "You import a project into swarm.cafe."
 ROLE = re.compile(r"^You are .*?, an? ([\w ]+?) in a team")
 
 
@@ -80,7 +86,7 @@ def handle(method: str, given: dict[str, Any]) -> dict[str, Any]:
         return {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "authMethods": []}
     if method == "session/new":
         session = os.urandom(16).hex()
-        save(session, {"turns": None, "done": 0})
+        save(session, {"turns": None, "done": 0, "at": 0})
         return {"sessionId": session, "configOptions": options("low")}
     if method == "session/load":
         read(given["sessionId"])
@@ -104,9 +110,11 @@ def prompt(session: str, text: str) -> None:
     import subprocess
 
     there = read(session)
-    if there["turns"] is None and not ROLE.search(text):
+    if text.startswith(PAUSED):
+        there["done"] -= there["turns"] is not None and there["at"] is not None  # what it was in the middle of
+    elif there["turns"] is None and not ROLE.search(text) and not text.startswith((ASSISTANT, IMPORTER)):
         error = SIGN_INS.get(os.environ["SCRIPTED_SIGN_IN"])
-        if error:
+        if error and not Path(os.environ["SCRIPTED"], "loaded-up").exists():
             raise Failed(error)
         if "\n## Your answer\n" in text:
             speak(session, decision(text))
@@ -116,13 +124,22 @@ def prompt(session: str, text: str) -> None:
         there["turns"] = turns(text)
     todo = there["turns"][there["done"]] if there["done"] < len(there["turns"]) else []
     there["done"] += 1
-    save(session, there)
-    for line in todo:
+    begins = (there["at"] or 0) if text.startswith(PAUSED) else 0
+    for number, line in enumerate(todo):
+        if number < begins:
+            continue
+        there["at"] = number + line.startswith("fail ")
+        save(session, there)
         if line.startswith("fail "):
-            raise Failed(json.loads(line.removeprefix("fail ")))
+            error = json.loads(line.removeprefix("fail "))
+            if error["code"] in (-32000, -32003):  # an agent that is halted has said something before
+                speak(session, "(it can't go on)\n")
+            raise Failed(error)
         done = subprocess.run(["sh", "-c", line], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         speak(session, f"$ {line}\n{done.stdout}(exit code {done.returncode})\n")
         todo += asked_meanwhile(done.stdout)  # which this loop comes to as well
+    there["at"] = None  # it has ended this turn
+    save(session, there)
     spent(session, 0.25 * there["done"])
 
 
@@ -142,14 +159,21 @@ def decision(text: str) -> str:
     form = json.loads(text.strip().splitlines()[-1])
     if any(isinstance(value, list) for value in form.values()):
         return wake_ups(text, form)
-    yes = {name: name != "asks" for name in form}
-    last = re.split(r"^(?:The .* (?:said about the ticket|replied)|On the merge request):$", text, flags=re.MULTILINE)[
-        -1
-    ]
+    yes = {name: _small(value) if name == "size" else name != "asks" for name, value in form.items()}
+    last = re.split(
+        r"^(?:The .* (?:said about the ticket|replied)|On the merge request(?:, comment \d+)?):$",
+        text,
+        flags=re.MULTILINE,
+    )[-1]
     block = re.search(r"^    ```script model\n(.*?)^    ```", last, re.MULTILINE | re.DOTALL)
     if block is None:
         return json.dumps(yes)
     return as_told(textwrap.dedent(block[1]), text, yes)
+
+
+def _small(form: Any) -> Any:
+    """For a review, or for each comment."""
+    return dict.fromkeys(form, "small") if isinstance(form, dict) else "small"
 
 
 def wake_ups(text: str, nobody: dict[str, list[str]]) -> str:
@@ -181,13 +205,20 @@ def as_told(script: str, name: str, usual: dict[str, Any]) -> str:
     if not chosen.startswith("{"):
         return chosen
     said = json.loads(chosen)
-    if "asks" in said:
+    if "asks" in said or "size" in said:
         said = {name: value for name, value in said.items() if name in usual}
+        if isinstance(usual.get("size"), dict) and "size" in said:  # one word is for all comments
+            each = said["size"]
+            said["size"] = usual["size"] | (each if isinstance(each, dict) else dict.fromkeys(usual["size"], each))
     return json.dumps(usual | said)
 
 
 def turns(text: str) -> list[list[str]]:
     """What this run does. Which one it is, is counted in a folder that outlives the containers."""
+    if text.startswith(ASSISTANT):
+        return in_help(text)
+    if text.startswith(IMPORTER):
+        return importing(text)
     if "\n## What is new\n" in text:
         return session(text)
     who, ticket = ROLE.search(text), re.search(r"^# (?:Epic|Story|Task) (\d+): ", text, re.MULTILINE)
@@ -262,6 +293,47 @@ def session(text: str) -> list[list[str]]:
     return todo
 
 
+def in_help(text: str) -> list[list[str]]:
+    """What the assistant does about each message that it has to answer: its block, or a word."""
+    import hashlib
+    import textwrap
+
+    todo: list[list[str]] = [[]]
+    new = text.partition("\n## What is new\n")[2]
+    for number, block in re.findall(r"^Message (\d+) from .*you have to answer it.*:\n\n((?:    .*\n|\n)*)", new, re.M):
+        said = textwrap.dedent(block).strip()
+        script = re.search(r"^```sh\n(.*?)^```", said, re.MULTILINE | re.DOTALL)
+        if script is None:
+            todo[-1].append(f"swarm reply {number} Fine")
+            continue
+        first, *others = in_turns(
+            this_run(script[1].replace("{here}", number), f"help-{hashlib.sha256(said.encode()).hexdigest()[:16]}")
+        )
+        todo[-1] += first
+        todo += others
+    return todo
+
+
+def importing(text: str) -> list[list[str]]:
+    """What the agent does that imports a project: what the file script-import-<project> says, or what fits these
+    tests: each repository has a check.sh and a verify.sh."""
+    import shlex
+
+    project = re.search(r"^# The project (\S+)$", text, re.MULTILINE)
+    assert project
+    beside = Path(os.environ["SCRIPTED"], f"script-import-{project[1]}")
+    if beside.exists():
+        return in_turns(this_run(beside.read_text(), f"import-{project[1]}"))
+    names = re.findall(r"^- `(.+?)`, which isn't adopted", text, re.MULTILINE)
+    gates = {
+        gate: "\n".join(f"(cd {name} && if [ -e {gate}.sh ]; then sh {gate}.sh; fi) || exit 1" for name in names)
+        for gate in ("check", "verify")
+    }
+    needs: dict[str, list[str]] = {name: [] for name in re.findall(r"^- `(.+?)`, which is", text, re.MULTILINE)}
+    given = shlex.quote(json.dumps({**gates, "requirements": "Nothing is required.", "needs": needs}))
+    return [[f'printf %s {given} > "$HOME/import.json"', 'swarm try "$HOME/import.json"']]
+
+
 def asked_meanwhile(shown: str) -> list[str]:
     """What it does about the questions from the merge request that it's shown instead of sending its message."""
     import textwrap
@@ -318,7 +390,9 @@ def says_yes(role: str, ticket: int, text: str) -> list[str]:
     match asked[1] if asked else "Build":
         case "Build":
             tests = "".join(f" --test {rule}=test_{rule}" for rule in rules)
-            return [f"echo built >> built-{ticket}", f"swarm hand-in --message 'Build it'{tests}"]
+            where = re.search(r"^It's for the repository `(.+?)`", text, re.MULTILINE)
+            file = f"{where[1]}/built-{ticket}" if where else f"built-{ticket}"
+            return [f"echo built >> {file}", f"swarm hand-in --message 'Build it'{tests}"]
         case "Start":
             return ["swarm start"]
         case "Review":
@@ -333,8 +407,21 @@ def says_yes(role: str, ticket: int, text: str) -> list[str]:
             findings = [int(number) for number in re.findall(r"^- Finding (\d+): ", text, re.MULTILINE)]
             what = "\n\n".join(["Build all of it", *blocks])
             task = {"title": f"All of {ticket}", "text": what, "covers": rules, "fixes": findings}
+            # with several repositories it's for the first one
+            if there := re.search(r"^## The repositories\n\n.*\n\n- `(.+?)`", text, re.MULTILINE):
+                task["repository"] = there[1]
             plan = shlex.quote(json.dumps({"tasks": [task]}))
             return [f'printf %s {plan} > "$HOME/plan.json"', 'swarm plan "$HOME/plan.json"']
+        case "Change":  # what is wanted on the merge request becomes a story of its own, once the owner has seen it
+            ask = "There will be another story"
+            if f"asked the owner: {ask}" not in text:
+                return [f"swarm ask owner {shlex.quote(ask)}"]
+            title = re.search(r"^# Epic \d+: (.*)$", text, re.MULTILINE)
+            assert title
+            more = {"title": "What else is wanted", "text": "What it does", "rules": {"1": "It works"}}
+            there = {"ticket": ticket, "title": title[1], "text": "What it's for", "stories": [more]}
+            epic = shlex.quote(json.dumps(there))
+            return [f'printf %s {epic} > "$HOME/epic.json"', "swarm epic \"$HOME/epic.json\" --agreed 'Yes'"]
         case "Test":
             return ["rm -f broken", "swarm hand-in --fix 'Removed what was broken'"]
         case "Solve":  # both sides stay
@@ -346,7 +433,7 @@ def says_yes(role: str, ticket: int, text: str) -> list[str]:
 
 
 def file(session: str) -> Path:
-    return Path(os.environ["HOME"], ".scripted", f"{session}.json")
+    return Path(os.environ["HOME"], ".claude", "projects", f"{session}.json")
 
 
 def save(session: str, there: dict[str, Any]) -> None:

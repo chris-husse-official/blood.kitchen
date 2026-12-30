@@ -1,6 +1,7 @@
 """Small epics of a whole swarm on the real GitHub, with scripted agents, a real CI and a real colleague."""
 
-from collections.abc import Callable, Generator
+import time
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,13 +10,13 @@ from typing import Any, override
 import pytest
 
 from swarm_cafe.connectors.github_api import Pull
-from swarm_cafe.home import Home
+from swarm_cafe.home import Home, write_whole
 from swarm_cafe.runner.service import OnGitHub, Pauses
 from swarm_cafe.workflow.types import CI_AGENT
 from tests.runner.conftest import containers as containers  # a fixture
 from tests.support.containers import Local
-from tests.support.real_github import PAGE, REPOSITORY, RealMain, SignIn, Trial, Who, until
-from tests.support.swarms import CHECK, HAND_IN, SECRET, VERIFY, SwarmUnderTest, settings_for
+from tests.support.real_github import PAGE, REPOSITORY, SECOND, RealMain, SignIn, Trial, Who, until
+from tests.support.swarms import CHECK, HAND_IN, SECRET, VERIFY, SwarmUnderTest, configure, own_gates
 
 pytestmark = pytest.mark.github
 
@@ -47,10 +48,15 @@ class _Swarm(SwarmUnderTest):
     main: RealMain = field(kw_only=True)
     trial: Trial = field(kw_only=True)
     who: Who = field(kw_only=True)
+    where: Sequence[str] = (REPOSITORY,)  # of each repository of the project
 
     @override
-    def on_github(self) -> OnGitHub:
-        return OnGitHub(SignIn(self.root, self.who), REPOSITORY, self.clock, page=PAGE, pauses=PAUSES)
+    def on_github(self) -> dict[str, OnGitHub]:
+        def there(where: str) -> OnGitHub:
+            return OnGitHub(SignIn(self.root, self.who), where, self.clock, page=PAGE, pauses=PAUSES)
+
+        names = [one.name for one in self.settings.repositories]
+        return {name: there(where) for name, where in zip(names, self.where, strict=True)}
 
     def pull(self, epic: int) -> Pull:
         api = self.trial.api("account")
@@ -91,14 +97,14 @@ type Opens = Callable[..., AbstractContextManager[_Swarm]]
 def opens(tmp_path: Path, trial: Trial, name: str, containers: Local) -> Opens:
     @contextmanager
     def opened(who: Who = "app", ci: str = CI, protected: bool = False, **settings: Any) -> Generator[_Swarm]:
-        files = {"check.sh": CHECK, "verify.sh": VERIFY, ".github/workflows/ci.yml": ci}
+        files = {"check.sh": CHECK, "verify.sh": VERIFY, ".github/workflows/ci.yml": ci, **own_gates()}
         main = RealMain(tmp_path / "project.git", trial, name, who, files)
         if protected:
             trial.protect(main.branch)
         home = Home(tmp_path / "home", "default")
         home.create()
         where = {"main_branch": main.branch, "branch_prefix": main.prefix}
-        home.config.write_text(settings_for(f"https://github.com/{REPOSITORY}", **where, **settings))
+        configure(home, f"https://github.com/{REPOSITORY}", **where, **settings)
         home.save_sign_in("scripted", SECRET)
         about = {"main": main, "trial": trial, "who": who, "patience": 6 * MINUTES}
         there = _Swarm(home.root, containers, [], **about)
@@ -158,3 +164,46 @@ def test_a_job_runs_again(opens: Opens):
         there.until_done(epic)
         there.is_merged_once(epic)
         assert there.ends(epic, CI_AGENT) == ["handed_in"] and there.core.listed_fixes(epic) == []
+
+
+def test_an_epic_over_two_repositories(tmp_path: Path, trial: Trial, name: str, containers: Local):
+    """Each gets its part in one commit, the second one after the first."""
+    if not trial.has_second():
+        pytest.skip(f"an epic over two repositories needs {SECOND} beside {REPOSITORY}, and it isn't there")
+    files = {"check.sh": CHECK, "verify.sh": VERIFY}
+    mains = {
+        folder: RealMain(tmp_path / f"{folder}.git", trial, f"{name}-{folder}", "account", files, repository)
+        for folder, repository in (("api", REPOSITORY), ("web", SECOND))
+    }
+    prefix = f"{trial.prefix}{name}/swarm/"
+    home = Home(tmp_path / "home", "default")
+    home.create()
+    addresses = {"api": f"https://github.com/{REPOSITORY}", "web": f"https://github.com/{SECOND}"}
+    repositories = [{"name": one, "address": addresses[one], "branch": main.branch} for one, main in mains.items()]
+    settings = configure(home, addresses["api"], repositories=repositories, branch_prefix=prefix).settings
+    for gate in ("check", "verify"):
+        write_whole(settings / "gates" / gate, f"set -e\n(cd api && sh {gate}.sh)\n(cd web && sh {gate}.sh)\n", 0o755)
+    home.save_sign_in("scripted", SECRET)
+    about: dict[str, Any] = {"main": mains["api"], "trial": trial, "who": "account", "patience": 6 * MINUTES}
+    there = _Swarm(home.root, containers, [], **about, where=(REPOSITORY, SECOND))
+    there.open()
+    try:
+        scripts = [f"echo one > {folder}/one\n{HAND_IN}" for folder in mains]
+        epic, moved = there.epic(*scripts, chained=True, repositories=[*mains]), time.monotonic()
+
+        def is_over() -> bool:
+            """No main requires a check, so the swarm waits a minute whether one comes. Here that's a few seconds."""
+            nonlocal moved
+            if there.state(epic) in ("ci", "release") and time.monotonic() - moved > 10:
+                there.move_clock(1)
+                moved = time.monotonic()
+            return there.state(epic) == "done" and not there.tick()
+
+        there.until(is_over)
+        for main in mains.values():
+            first, landed = main.versions
+            assert first == main.first and main.git.run("show", f"{landed}:one") == b"one\n"
+            assert main.remote.at(f"{prefix}epic-{epic}") is None
+        assert there.all("SELECT text FROM result WHERE kind = 'failure'") == []
+    finally:
+        there.close()

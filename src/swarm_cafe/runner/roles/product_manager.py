@@ -13,48 +13,60 @@ from swarm_cafe.core.inputs import (
     ConflictSolved,
     ProtectedChanged,
     Reorder,
+    TurnDown,
 )
 from swarm_cafe.core.runs import Work
 from swarm_cafe.core.shown import Conflict, Shown
+from swarm_cafe.projects.adopting import adopt
+from swarm_cafe.projects.store import Refusal
 from swarm_cafe.repo.epics import Misfits
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 from swarm_cafe.runner import record, request
-from swarm_cafe.runner.agent import OVER, AgentRun, ChatRun, Command, Ending, Session
+from swarm_cafe.runner.agent import MOVED_ON, AgentRun, ChatRun, Session
 from swarm_cafe.runner.commands import Misused, Problems, Refused, as_number, split
 from swarm_cafe.runner.desk import Shop, output
 from swarm_cafe.runner.gates import BROKE, STOPPED
+from swarm_cafe.runner.halting import Lost
 from swarm_cafe.runner.roles import forms
 from swarm_cafe.runner.roles.chat import Chats
 from swarm_cafe.runner.roles.shared import ASK, Answers, Does, InTheEpic, Reviews, no_result, only_file, the_message
+from swarm_cafe.runner.talk import OVER, Command, Ending
 from swarm_cafe.runner.tool import Reply
 from swarm_cafe.workflow.types import PRODUCT_MANAGER
 
+WRITE = 'Use `swarm epic <file> --agreed "<the owner\'s words>"`, only after a clear yes to exactly what is in it.'
 EPIC = "Use `swarm epic <file>`. `--for <message>` says which message a new one comes from."
 ORDER = "Use `swarm order <epic> <epic>…`, the first one first. They swap their places."
-CANCEL = 'Use `swarm cancel <number> "<why>"`, for an epic or a story.'
+CANCEL = 'Use `swarm cancel <number> "<why>"`, for an epic or a story. `--owner-knows`: the owner knows what stays.'
 START = "`swarm start` takes nothing else. When something has to be settled first, use `swarm ask`."
 PROTECT = 'Use `swarm protect --message "<what you changed>"`.'
 AGREED = 'Use `swarm agreed <epic> "<the owner\'s words>"`, only when that was a clear yes.'
+ADOPT = "Use `swarm adopt <repository>`. The name can be left out when the project has only one."
 PLANNED = "A coder will have to put that right"
 WITH_A_FINDING = "A coder puts that right only when your review has a finding for it, so hand one in"
+TURN_DOWN = 'Use `swarm turn-down <number of the change> "<the owner\'s words>"`, only after a clear no to it.'
+TURNED_DOWN = Ending("handed_in", "the product manager turned down what the owner doesn't want after all")
+WRITTEN = Ending("handed_in", "the product manager changed the stories as the owner agreed")
 SOLVED = Ending("handed_in", "the product manager solved the conflict in the protected files")
 
 
 class Epics:
     """What the product manager can do with epics in every request."""
 
-    def __init__(self, run: Session, shop: Shop, wishes: Sequence[int] = ()):
-        """`wishes`: one new message of each place that it's about, where a new epic can come from."""
+    def __init__(self, run: Session, shop: Shop, wishes: Sequence[int] = (), *, writes: bool = False):
+        """`wishes`: one new message of each place that it's about, where a new epic can come from. `writes`: the
+        epic is being built, and gets what the owner agreed to. That ends the work."""
         self._run = run
         self._shop = shop
-        self._wishes = wishes
+        self.wishes = wishes
+        self._writes = writes
         self.commands: Mapping[str, Command] = {"epic": self._epic, "order": self._order, "cancel": self._cancel}
 
     def _epic(self, words: list[str]) -> Reply:
         run, shop = self._run, self._shop
         wrong = Problems(EPIC)
-        alone, given = split(wrong, words, "--for")
+        alone, given = split(wrong, words, "--for", *(("--agreed",) if self._writes else ()))
         wished_in = None
         for value in given.get("--for", [])[-1:]:
             wished_in = as_number(value)
@@ -62,14 +74,18 @@ class Epics:
                 wrong.misused(f"{value!r} isn't the number of a message")
         wrong.done()
         there = forms.epic(run.file(only_file(alone, EPIC)))
-        if there.ticket is None and wished_in is None and self._wishes:
-            if len(self._wishes) > 1:
+        if there.ticket is None and wished_in is None and self.wishes:
+            if len(self.wishes) > 1:
                 wrong.misused("this session is about several threads or tickets, so say which message it comes from")
             wrong.done()
-            wished_in = self._wishes[0]
+            wished_in = self.wishes[0]
         # which approval it needs is decided now, and later settings don't change it
         values = {"id": run.id("epic"), "approval": shop.settings.approval, "wished_in": wished_in}
-        event, goes_on = run.hand_on(replace(there, **values))
+        agreed = " ".join(given.get("--agreed", [])).strip() or None
+        event, goes_on = run.hand_on(replace(there, **values, agreed=agreed), WRITTEN if agreed else MOVED_ON)
+        if event is not None and agreed is not None:
+            shop.reached("epic written")
+            return Reply(True, f"Epic {there.ticket} is changed. You're finished, so stop now.", ends=True)
         if event is None or not goes_on:
             return OVER
         shop.reached("epic written")
@@ -93,13 +109,15 @@ class Epics:
         return OVER if event is None else Reply(True, f"They come in this order now: {', '.join(words)}.")
 
     def _cancel(self, words: list[str]) -> Reply:
-        number = as_number(words[0]) if words else None
+        run, wrong = self._run, Problems(CANCEL)
+        alone, given_too = split(wrong, words, flags=("--owner-knows",))
+        number = as_number(alone[0]) if alone else None
         if number is None:
             raise Misused(CANCEL)
-        run, why, wrong = self._run, " ".join(words[1:]).strip(), Problems(CANCEL)
+        why, knows = " ".join(alone[1:]).strip(), "--owner-knows" in given_too
         if not why:
             wrong.misused("the reason is missing")
-        given = Cancel(id=run.id("cancel"), ticket=number, role=PRODUCT_MANAGER, text=why)
+        given = Cancel(id=run.id("cancel"), ticket=number, role=PRODUCT_MANAGER, text=why, knows_what_stays=knows)
         wrong.add(*run.refusals(given))
         wrong.done()
         event, goes_on = run.hand_on(given, Ending("handed_in", f"the product manager cancelled {number}: {why}"))
@@ -283,8 +301,16 @@ class Solves(InTheEpic):
         self.commit = self.shop.worktrees.tip(self.epic)
         return self.shop.epics.solve(self.epic, self.conflict.base)
 
+    def go_on(self, kept: Mapping[str, Any], checkout: Checkout) -> None:
+        super().go_on(kept, checkout)
+        self._conflict = self.shop.desk.ask(lambda core: core.conflict(self.epic))
+        if self._conflict is None:
+            raise Lost("the conflict isn't there any more")
+
     def request(self) -> str:
-        return request.conflict(self.run.employee, self.ticket, self.conflict)
+        there = self.conflict
+        main = self.shop.worktrees.called(there.base, there.files)
+        return request.conflict(self.run.employee, self.ticket, there, main)
 
     def _protect(self, words: list[str]) -> Reply:
         shop, run, there, work = self.shop, self.run, self.conflict, self.run.work
@@ -312,13 +338,60 @@ class Solves(InTheEpic):
             return run.hand_in(given, SOLVED, f"It's solved.{said_of_it}".rstrip("."))
 
 
+class ChangesStories(InTheEpic):
+    """The owner agreed to a large change that somebody wants on the merge request. The stories say it first."""
+
+    def __init__(self, run: AgentRun, shop: Shop):
+        super().__init__(run, shop, shop.settings.limits.plan)
+        self._protects = Protects(self)
+        about_epics = Epics(run, shop, writes=True).commands
+        mine: Mapping[str, Command] = {
+            "epic": self._epic,
+            "turn-down": self._turn_down,
+            "protect": self._protects.commands["protect"],
+        }
+        self.commands = {**self.commands, **about_epics, **mine}
+        self._write = about_epics["epic"]
+
+    def request(self) -> str:
+        wanted = self.shop.desk.ask(lambda core: core.agreed_changes(self.epic))
+        return request.stories(self.run.employee, self.ticket, wanted)
+
+    def _epic(self, words: list[str]) -> Reply:
+        wrong = Problems(WRITE)
+        wrong.add(*self._protects.left())
+        wrong.done()
+        return self._write(words)
+
+    def _turn_down(self, words: list[str]) -> Reply:
+        number, text = as_number(words[0]) if words else None, " ".join(words[1:]).strip()
+        if number is None or not text:
+            raise Misused(TURN_DOWN)
+        wrong = Problems(TURN_DOWN)
+        wrong.add(*self._protects.left())
+        wrong.done()
+        given = TurnDown(id=self.run.id("turn-down"), ticket=self.epic, change=number, text=text)
+        event, goes_on = self.run.hand_on(given, TURNED_DOWN)
+        if event is None:
+            return OVER
+        said = f"Change {number} is turned down, and whoever asked for it hears why."
+        if goes_on:
+            return Reply(True, f"{said} Go on with the others.")
+        return Reply(True, f"{said} You're finished, so stop now.", ends=True)
+
+    def _ask(self, words: list[str]) -> Reply:
+        self._protects.before_asking(words)
+        return super()._ask(words)
+
+
 class ChatsAboutEpics(Chats):
     """In the chat: a wish becomes an epic, and the owner's yes is handed in."""
 
     def __init__(self, run: ChatRun, shop: Shop):
         super().__init__(run, shop)
         about_epics = Epics(run, shop, [*{message.place: message.id for message in run.messages}.values()])
-        self.commands = {**self.commands, **about_epics.commands, "agreed": self._agreed}
+        self.commands = {**self.commands, **about_epics.commands, "agreed": self._agreed, "adopt": self._adopt}
+        self._wishes = about_epics.wishes
 
     def epics(self, core: Core) -> list[Shown] | None:
         return [there for epic in core.open_epics() if (there := core.shown(epic.id)) is not None]
@@ -333,6 +406,24 @@ class ChatsAboutEpics(Chats):
         if event is None:
             return OVER
         return Reply(True, f"It's noted that the owner agreed to epic {number} as it is now.")
+
+    def _adopt(self, words: list[str]) -> Reply:
+        """The owner wants it, so nobody has to agree to the epic."""
+        if len(words) > 1:
+            raise Misused(ADOPT)
+        shop, given = self._shop, (*words, None)[0]
+        wished_in = self._wishes[0] if len(self._wishes) == 1 else None
+        about = shop.worktrees, shop.home.name, given, shop.settings.approval, wished_in
+        with self._run.undecided() as goes_on:
+            if not goes_on:
+                return OVER
+            try:
+                epic = shop.desk.ask(lambda core: adopt(core, *about))
+            except Refusal as refusal:
+                return Reply(False, f"Nothing is written. {refusal}.")
+        return Reply(
+            True, f"It's epic {epic}. It's Ready already, since the owner asked for it, and goes on by itself."
+        )
 
 
 # ---- what the core gets, also after a crash -------------------------------------------------------------------------

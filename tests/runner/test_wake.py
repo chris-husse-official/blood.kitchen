@@ -31,7 +31,7 @@ def test_the_examples_are_those_of_the_documentation():
     page = (stamp.ROOT / "docs/architecture/chat.md").read_text(encoding="utf-8")
     section = page.partition("\n## 3. ")[2].partition("\n## ")[0]
     rows = re.findall(r"^\| \d+ \| (.*) \| (.*) \| (.*) \|$", section, re.MULTILINE)
-    assert len(rows) == 12
+    assert len(rows) == 13
     assert [(one.where, one.says, one.wakes) for one in examples()] == rows
 
 

@@ -1,14 +1,30 @@
 """What each role is told when it starts."""
 
+from dataclasses import replace
+
 import pytest
 
 from swarm_cafe.core import inputs as i
-from swarm_cafe.workflow.types import CI_AGENT, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
+from swarm_cafe.core.shown import Shown
+from swarm_cafe.repo.worktrees import Compared
+from swarm_cafe.runner import request
+from swarm_cafe.settings import Employee, Model
+from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD, Level, State
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
 from tests.support.swarms import APPROVE, HAND_IN, ONLY_CHECK, SwarmUnderTest, finds, gives
 
 ONE = f"echo one > one\n{HAND_IN}"
+
+
+ADA = Employee("Ada", CODER, Model("scripted", "one", None))
+
+
+def shown(repository: str | None = None) -> Shown:
+    task = Shown(
+        3, 1, Level.TASK, State.CODE_REVIEW, "Say hello", "Build it", {}, (), None, (), (), (), (), {}, (), None
+    )
+    return replace(task, repository=repository)
 
 
 @pytest.mark.rule("R2.1-8")
@@ -137,3 +153,66 @@ def test_a_plan_names_rules_and_findings_with_their_numbers(running_swarm: Swarm
     assert f"Plan story {story}" in told[0] and "- Rule 1: It works" in told[0]
     assert "Nothing is handed in yet:\n- no task covers rule 1" in there.heard(story, role=DEV_LEAD)
     assert told[1].startswith("You stopped, but nothing is handed in yet.") and "`swarm plan`" in told[1]
+
+
+@pytest.mark.parametrize(
+    ("repository", "alone", "said"),
+    [
+        ("shop", True, None),  # there is nothing else
+        (None, True, None),
+        ("web", False, "It's for the repository `web`, which is the folder with that name. Only change files there."),
+        ("gates", False, "in the folder `gates`. Only change files there."),
+        ("gates", True, "in the folder `../gates`. Only change files there."),
+    ],
+)
+def test_a_coder_is_told_where_the_task_works(repository: str | None, alone: bool, said: str | None):
+    told = request.coder(ADA, shown(repository), (), None, alone=alone)
+    assert ("## Where it works" in told) == (said is not None)
+    if said is not None:
+        assert f"{said} Everything beside it is only for reading.\n" in told
+
+
+def test_a_plan_names_the_repositories_when_there_are_several():
+    dev, task = Employee("Dev", DEV_LEAD, Model("scripted", "one", None)), shown()
+    told = request.plan(dev, task, ["web", "api", "gates"])
+    assert "Each task names one of these as its `repository`:\n\n- `web`\n- `api`\n- `gates`, which has what" in told
+    assert "## The repositories" not in request.plan(dev, task, ["shop"])
+
+
+def test_what_the_repositories_need_is_in_the_dev_leads_requests():
+    dev, task = Employee("Dev", DEV_LEAD, Model("scripted", "one", None)), shown()
+    needs = {"web": ["api"], "api": []}
+    said = "each other:\n\n- `web`: needs `api`\n- `api`: needs no other one\n"
+    assert said.replace(":", "", 1) in request.plan(dev, task, ["web", "api", "gates"], needs)
+    review = request.review(dev, task, "2b", Compared(("git diff 1a 2b",), ""), None)
+    told = request.with_order(review, ["api", "gates", "web"], needs)
+    assert told.startswith(review.rstrip()) and "this order holds: `api`, `gates`, `web`. It follows from" in told
+    assert "- `api`: needs no other one\n- `web`: needs `api`\n" in told
+    assert "nobody has said there what they need" in request.with_order(review, ["web", "api"], {})
+
+
+def test_a_fix_of_several_repositories():
+    """The CI agent sees the epic in each of them."""
+    cy, two = (
+        Employee("Cy", CI_AGENT, Model("scripted", "one", None)),
+        ("git -C web diff 1a 2b", "git -C api diff 3c 4d"),
+    )
+    told = request.fix(cy, shown(), "2b in web, 4d in api", Compared(two, ""), "verify", "it broke", here=True)
+    assert "the whole suite failed on it, at commit 2b in web, 4d in api. Find" in told
+    assert "These show all that the epic changes:\n\n- `git -C web diff 1a 2b`\n- `git -C api diff 3c 4d`\n" in told
+
+
+def test_a_review_of_several_repositories():
+    """There is a command for each. Nobody has the copy that Git would need for the gates, so their change is there."""
+    dev = Employee("Dev", DEV_LEAD, Model("scripted", "one", None))
+    task = shown()
+    two = ("git -C web diff 1a 2b", "git -C api diff 3c 4d")
+    told = request.review(dev, task, "2b in web, 4d in api", Compared(two, "+just test\n"), None)
+    assert "Review task 3 at commit 2b in web, 4d in api. These show all that it changes:\n\n" in told
+    assert "- `git -C web diff 1a 2b`\n- `git -C api diff 3c 4d`\n" in told
+    assert "The change of the gates:\n\n    +just test" in told
+    before = request.Before("1a in web, 4d in api", ["web/a.txt"], Compared(two[:1], ""))
+    told = request.review(dev, task, "2b in web, 4d in api", Compared(two, ""), before)
+    assert "at commit 1a in web, 4d in api. Only" in told and "- web/a.txt\n" in told
+    assert "`git -C web diff 1a 2b -- <file>` shows what. Look whether" in told
+    assert "These show all of it, where you need that to understand the changes:\n\n- `git -C web diff 1a 2b`" in told

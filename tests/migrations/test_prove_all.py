@@ -8,7 +8,7 @@ from checks import records, stamp
 from checks.run import Part
 from migrations import prove_all
 from migrations.check import EXAMPLE
-from swarm_cafe.store.versions import CHAIN
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def test_it_proves_our_versions_and_the_example_and_no_part_has_a_record():
     assert all(part.inputs is None for part in prove_all.PARTS.values())
     proofs = prove_all.PARTS["proofs"].first
     assert proofs and proofs[1:3] == ["-m", "migrations.prove"]
-    assert [stamp.ROOT / folder for folder in proofs[3:]] == [CHAIN.folder, EXAMPLE.folder]
+    assert [stamp.ROOT / folder for folder in proofs[3:]] == [CHAIN.folder, SHARED_CHAIN.folder, EXAMPLE.folder]
 
 
 def test_the_recipe_runs_it():

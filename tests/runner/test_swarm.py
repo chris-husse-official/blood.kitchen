@@ -1,6 +1,5 @@
 """Tasks from Ready to merged, and what happens when something on the way fails."""
 
-import threading
 from datetime import timedelta
 from pathlib import Path
 
@@ -39,7 +38,7 @@ def coders(there: SwarmUnderTest) -> list[int]:
 
 
 def begun(there: SwarmUnderTest, name: str = "begun") -> list[Path]:
-    return list(there.home.worktrees.glob(f"*/{name}"))
+    return list(there.home.worktrees.glob(f"*/*/{name}"))
 
 
 def moved(there: SwarmUnderTest, epic: int, name: str) -> None:
@@ -65,7 +64,9 @@ def test_a_task_is_built_and_merged(opens: Opens):
         (commit,) = there.built(epic)
         assert there.one("SELECT merged FROM result WHERE ticket = ? AND kind = 'merge'", task) == commit
         assert "one" in there.files(commit)
-        assert there.git("log", "-1", "--format=%an %s", commit) == "Ada Task 0"
+        assert (
+            there.git("log", "-1", "--format=%an %s", commit) == "Olive Owner Task 0" and there.made_by(commit) == "Ada"
+        )
         there.until(lambda: not there.tick())
         assert there.git("for-each-ref", "--format=%(refname:short)", "refs/heads") == f"swarm/epic-{epic}"
         assert not [file for folder in there.home.agents.iterdir() for file in (folder / "swarm").iterdir()]
@@ -222,7 +223,7 @@ def test_a_conflict_at_the_merge_sends_it_back(running_swarm: SwarmUnderTest):
 @pytest.mark.rule("R8.3-1")
 def test_never_more_coders_than_the_settings_say(opens: Opens, containers: Local):
     with opens(limits={"coders": 2}) as there:
-        waits = "touch begun; while [ ! -e ../go ]; do sleep 0.02; done; rm begun"
+        waits = "touch begun; while [ ! -e ../../go ]; do sleep 0.02; done; rm begun"
         tasks = [there.tasks(there.epic(f"{waits}\n{writes(name)}"))[0] for name in "abc"]
         there.until(lambda: len(begun(there)) == 2)
         for _ in range(3):
@@ -339,24 +340,6 @@ def test_nothing_runs_when_there_is_nothing_to_do(running_swarm: SwarmUnderTest,
     assert len(containers.jobs) == jobs and containers.left() == []
 
 
-def test_the_loop_ends_when_it_is_told_to(running_swarm: SwarmUnderTest, containers: Local):
-    there = running_swarm
-    (task,) = there.tasks(there.epic("echo half > half\ntouch begun; sleep 1000"))
-    stop = threading.Event()
-
-    def later() -> None:
-        while not begun(there):
-            stop.wait(0.02)
-        stop.set()
-
-    watcher = threading.Thread(target=later)
-    watcher.start()
-    there.swarm.run(stop)
-    watcher.join()
-    assert there.ends(task) == ["interrupted"] and containers.left() == []
-    assert "half" in there.files(f"swarm/task-{task}") and tries(there, task) == 0
-
-
 # ---- what fails -----------------------------------------------------------------------------------------------------
 
 
@@ -384,51 +367,44 @@ def test_the_third_failure_makes_it_stuck(running_swarm: SwarmUnderTest):
     assert there.ends(task) == ["failed"] * 3 and there.state(task) == "blocked"
 
 
-def test_a_usage_limit_holds_up_only_its_provider(running_swarm: SwarmUnderTest):
+def test_a_usage_limit_is_no_failure(running_swarm: SwarmUnderTest):
     there = running_swarm
     at = (there.clock() + timedelta(hours=2)).replace(microsecond=0)
-    (task,) = there.tasks(there.epic(f"{used_up(at.isoformat())}\nnext run\n{writes('one')}"))
-    there.until(lambda: any("usage limit" in line for line in there.says))
-    here = at.astimezone()
-    shown = here.strftime("%H:%M" if here.date() == there.clock().astimezone().date() else "%Y-%m-%d %H:%M")
-    line = f"scripted: the usage limit is reached, 1 task waits until {shown}"
-    there.until(lambda: not there.tick())
-    assert there.says.count(line) == 1
-    assert there.ends(task) == ["interrupted"] and tries(there, task) == 0
+    (task,) = there.tasks(there.epic(f"echo one > one\n{used_up(at.isoformat())}\n{HAND_IN}"))
+    there.until(lambda: there.ends(task) == ["interrupted"] and not there.tick())
+    assert len([line for line in there.says if "is used up" in line and line.startswith("for you: ")]) == 1
+    assert tries(there, task) == 0
     there.move_clock(121)
     there.until_done(task)
 
 
 def test_a_coder_of_another_provider_goes_on(opens: Opens):
+    """With other tasks: the halted one stays with its coder."""
     both = [
         {"name": name, "role": "coder", "provider": provider, "model": "one"}
         for name, provider in (("Ada", "scripted"), ("Bob", "other"))
     ]
     with opens(employees=[*both, *team("other")]) as there:
-        (task,) = there.tasks(there.epic(f"{used_up('2100-01-01T00:00:00Z')}\nnext run\n{writes('one')}"))
+        (halted,) = there.tasks(there.epic(f"{used_up('2100-01-01T00:00:00Z')}\n{writes('one')}"))
+        there.until(lambda: there.ends(halted) == ["interrupted"])
+        (task,) = there.tasks(there.epic(writes("two")))
         there.until_done(task)
-        assert there.all("SELECT employee, provider, how FROM run WHERE role = 'coder'") == [
-            ("Ada", "scripted", "interrupted"),
-            ("Bob", "other", "handed_in"),
+        assert there.all("SELECT ticket, employee, provider, how FROM run WHERE role = 'coder'") == [
+            (halted, "Ada", "scripted", "interrupted"),
+            (task, "Bob", "other", "handed_in"),
         ]
-        assert not any("usage limit is reached" in line for line in there.says)  # nothing waits for it
 
 
 def test_a_refused_sign_in_says_what_to_do(running_swarm: SwarmUnderTest):
     there = running_swarm
-    (task,) = there.tasks(there.epic(f"{REFUSED}\nnext run\n{writes('one')}"))
+    (task,) = there.tasks(there.epic(f"{REFUSED}\n{writes('one')}"))
     there.until(lambda: there.ends(task) and not there.tick())
-    assert [line for line in there.says if line.startswith("scripted: ")] == [
-        (
-            "scripted: there is no sign-in that works, 1 task waits. To go on, run `swarmcafe login scripted`, "
-            "and then start the swarm again"
-        )
-    ]
+    (told,) = [line for line in there.says if line.startswith("for you: ")]
+    assert "Sign in again with `swarmcafe login scripted`. Then everything goes on where it was." in told
     there.move_clock(600)
     there.until(lambda: not there.tick())
     assert there.ends(task) == ["interrupted"] and tries(there, task) == 0
-    there.close()
-    there.restart()
+    there.home.of.save_sign_in("scripted", "a new one")
     there.until_done(task)
 
 
@@ -436,7 +412,7 @@ def test_what_to_do_about_a_sign_in_names_the_namespace(opens: Opens):
     with opens(namespace="shop") as there:
         (task,) = there.tasks(there.epic(REFUSED))
         there.until(lambda: there.ends(task) and not there.tick())
-        assert "run `swarmcafe login scripted --namespace shop`, and then" in "\n".join(there.says)
+        assert "Sign in again with `swarmcafe login scripted --namespace shop`." in "\n".join(there.says)
 
 
 def test_a_question_keeps_the_unfinished_work(running_swarm: SwarmUnderTest):

@@ -37,13 +37,23 @@ FROM_OUTSIDE = ("merged-by-hand", "interfered")
 OWN_WAYS_OUT = {
     "needs-approval": "an approval",
     "needs-explanation": "what a review wants changed",
-    "interfered": "what should happen after somebody else changed its merge request",
+    "interfered": "what should happen after somebody else changed its merge request, or wants a change there",
 }
+
+# What a model decides about the comments on a merge request
+ON_MERGE_REQUEST = ("mr-findings", "mr-findings-while-waiting", "mr-findings-half-way")
 
 OWNER, SWARM = "owner", "swarm"
 PRODUCT_MANAGER, DEV_LEAD, QA_LEAD = "product_manager", "dev_lead", "qa_lead"
 CODER, CI_AGENT, ENGINEERING_MANAGER = "coder", "ci_agent", "engineering_manager"
 COLLEAGUES = "colleagues"  # those who approve on the merge request
+
+# What is done in a task. All but the first belong to the epic, and are only done while it's released
+WORK, MERGE, WAIT, CHANGE = "work", "merge", "wait", "change"
+CHANGES = (WORK, CHANGE)  # those that change a repository
+# The repository with what every other one is tested with: the settings' part of a project, in an epic's folder too.
+# So no repository of a project can have that name
+GATES = "gates"
 
 
 # ---- facts ----------------------------------------------------------------------------------------------------------
@@ -73,11 +83,18 @@ class Ticket:
     builds_on: frozenset[int]
     covers: frozenset[int]
     fixes: frozenset[int]
+    kind: str = WORK  # only of a task
+    repository: str = ""  # the one a task works in. Empty: the project's first one, or none for one that waits
 
     @property
     def counts_as(self) -> State:
         """A blocked ticket is still where it was blocked."""
         return self.came_from or self.state
+
+    @property
+    def in_release(self) -> bool:
+        """Whether it's a task that is only done while its epic is released."""
+        return self.kind != WORK
 
 
 @dataclass(frozen=True)
@@ -105,6 +122,7 @@ class Finding:
     text: str
     lost: bool  # it stands for work that was cancelled, and wasn't found by anyone
     unsolved: bool = False  # it's a conflict in protected files that the product manager still has to solve
+    repository: str | None = None  # None: nobody said which one it's about
 
 
 @dataclass(frozen=True)
@@ -114,6 +132,20 @@ class ChangeReview:
     id: int
     author: str
     text: str  # empty when it doesn't say which
+    size: str | None = None  # small, unclear or large. None: nobody has sorted it yet
+
+
+@dataclass(frozen=True)
+class WantedChange:
+    """What somebody asks for on the merge request, and isn't small. So it's up to you."""
+
+    id: int
+    author: str
+    text: str
+    size: str  # unclear or large
+    asked: bool  # it's part of the question that the epic waits for
+    decided: int | None  # since when you've agreed to it. The stories change first, and don't say it yet
+    repository: str | None = None  # None: the epic has only one
 
 
 @dataclass(frozen=True)
@@ -121,10 +153,11 @@ class Interference:
     """What somebody else did to the epic's branch or merge request, until you've said what should happen."""
 
     id: int
-    what: str  # commits, closed or branch_deleted
+    what: str  # commits, closed, branch_deleted, or merged for one of several repositories
     by: str
     commits: tuple[str, ...]  # their titles
     asked: bool  # it's part of the question that the epic waits for
+    repository: str | None = None  # None: the epic has only one
 
 
 @dataclass(frozen=True)
@@ -156,21 +189,34 @@ class Facts:
     question: Result | None = None  # the one a blocked ticket waits for; `asked` is who has it now
     passed_on: bool = False  # somebody else was asked it first
     replies: tuple[Result, ...] = ()  # to that question
-    requests: tuple[tuple[int, str], ...] = ()  # open comments on the merge request, each with its author
+    requests: tuple[tuple[int, str], ...] = ()  # open comments on the merge request, but those in `wanted`
+    small: frozenset[int] = frozenset()  # those of them that a model has found small already, so they're findings next
     reviews: tuple[ChangeReview, ...] = ()
+    wanted: tuple[WantedChange, ...] = ()  # comments and reviews
     interference: tuple[Interference, ...] = ()
     merged_by_hand: str | None = None  # who merged the epic
     merge_begun: bool = False  # the one of an epic in Release, and nobody knows yet how it ended
+    merging: bool = False  # a merge of the epic into main was sent, and nobody knows yet how it ended
     findings: tuple[Finding, ...] = ()  # of the whole epic
     judgement: Judgement | None = None
     passed: Mapping[str, Result] = field(default_factory=dict[str, Result])
     on_merge_request: Result | None = None  # the approvals there, if they still count
+    missing: str | None = None  # of a task that merges a repository: what the epic still needs for it
     cancelling: frozenset[int] = frozenset()  # tickets of the epic that somebody asked to cancel
     answered: frozenset[int] = frozenset()  # blocked tasks whose question is settled
+    asks_you: frozenset[int] = frozenset()  # of an epic: its blocked tasks that wait for your answer
     worker: str | None = None  # the role that is working on it
     main: str | None = None  # the latest version of main, if we know one
+    tested_too: frozenset[str] = frozenset()  # earlier versions of main, from which only the epic's own merges led on
+    planned_merges: frozenset[int] = frozenset()  # the open ones that the dev lead has planned, not the swarm
+    in_main: frozenset[str] = frozenset()  # the repositories that were merged since the epic last changed them
+    in_order: frozenset[str] = frozenset()  # those of them that were merged with everything ready
+    unmerged: frozenset[str] = frozenset()  # those that its finished tasks changed, and that aren't in main like that
+    ever_merged: frozenset[str] = frozenset()  # all of which something is in main, also when they were changed again
+    at_once: bool = False  # it's Ready without your yes to its text, since it comes from an import
+    import_first: int | None = None  # another epic that fixes the tests of an import, before anything else starts
     about: int = 0  # the newest thing a model could be asked about
-    written: int = 0  # when the epic or one of its stories last changed
+    written: int = 0  # when the epic or one of its stories last changed, in Backlog
     answers: Mapping[str, bool] = field(default_factory=dict[str, bool])  # what a model said about it, in this visit
     counts: Counts = Counts()
 
@@ -192,6 +238,43 @@ class Facts:
     def findings_of(self, ticket: int) -> list[Finding]:
         return [finding for finding in self.findings if finding.ticket == ticket]
 
+    @property
+    def release_tasks(self) -> list[Ticket]:
+        """Those that weren't cancelled."""
+        return [task for task in self.tasks if task.in_release and task.state != State.CANCELLED]
+
+    @property
+    def half_way(self) -> bool:
+        """Whether a part of the epic is merged. From then on it stays in Release until all of it is."""
+        return any(task.kind == MERGE and task.state == State.DONE for task in self.tasks)
+
+    @property
+    def just_merged(self) -> bool:
+        """Whether the first part of the epic is in main, and only the step of its task is missing. That comes first."""
+        in_order = (task for task in self.release_tasks if task.kind == MERGE and task.repository in self.in_order)
+        return self.ticket.level == Level.EPIC and not self.half_way and any(in_order)
+
+    @property
+    def all_merged(self) -> bool:
+        return self.half_way and all(task.state in FINAL for task in self.tasks)
+
+    @property
+    def nothing_to_merge(self) -> bool:
+        """Whether every repository is merged. A task that only waits can still be open."""
+        return self.half_way and all(task.state in FINAL or task.kind == WAIT for task in self.tasks)
+
+    @property
+    def open_change(self) -> Ticket | None:
+        """A task for what came up half way. Nothing else is merged before it's done."""
+        open_ = (task for task in self.tasks if task.kind == CHANGE and task.fixes and task.state not in FINAL)
+        return next(open_, None)
+
+    @property
+    def next_change(self) -> Ticket | None:
+        """Also a planned one, once it can be built. The whole suite has to pass after it, so it isn't run now."""
+        open_ = (task for task in self.tasks if task.kind == CHANGE and task.state not in FINAL)
+        return next((t for t in open_ if all(self.tickets[on].state == State.DONE for on in t.builds_on)), None)
+
     def latest(self, *kinds: str, role: str | None = None) -> Result | None:
         """The newest result of these kinds in the current visit."""
         for result in reversed(self.results):
@@ -209,6 +292,35 @@ class Facts:
         """The reviews that don't say what should change, and whose author hasn't said it in another one."""
         explained = {review.author for review in self.reviews if review.text}
         return [review for review in self.reviews if review.author not in explained]
+
+    @property
+    def requested(self) -> list[ChangeReview]:
+        """The reviews that say what should change, when that's small."""
+        return [review for review in self.reviews if review.text and review.size == "small"]
+
+    @property
+    def unsorted(self) -> list[ChangeReview]:
+        """The reviews of which a model still has to say how much they want changed."""
+        return [review for review in self.reviews if review.text and review.size is None]
+
+    @property
+    def new_requests(self) -> list[tuple[int, str]]:
+        """The comments of which a model still has to say what they want."""
+        return [request for request in self.requests if request[0] not in self.small]
+
+    def says_nothing(self, author: str) -> list[int]:
+        """The open reviews of this author that don't say what should change. What else they want explains them."""
+        return [review.id for review in self.reviews if review.author == author and not review.text]
+
+    @property
+    def to_decide(self) -> list[WantedChange]:
+        """What you still have to decide."""
+        return [one for one in self.wanted if one.decided is None]
+
+    @property
+    def to_write(self) -> list[WantedChange]:
+        """What you've agreed to, and the product manager brings into the stories first."""
+        return [one for one in self.wanted if one.decided is not None]
 
     @property
     def open_question(self) -> Result | None:
@@ -234,15 +346,21 @@ class Effect(StrEnum):
     PASS = "pass"  # the review or CI run counts as an approval from now on
     LOSE_APPROVALS = "lose approvals"  # all of them
     LOSE_CI = "lose ci"
+    LOSE_APPROVAL = "lose approval"  # of the merge
     LOSE_APPROVAL_IF_FIXED = "lose approval if fixed"  # yours, when the CI agent had to fix something
     APPROVE = "approve"  # the merge
     QUESTION = "question"  # somebody is asked
     FINDING_FROM_REPLY = "finding from reply"
     FINDINGS_FROM_REQUESTS = "findings from requests"
+    FINDING_FROM_THEIRS = "finding from theirs"  # half way: the commits of somebody else that you want in the epic
     ACCEPT_FINDINGS = "accept findings"
     DROP_REVIEW = "drop review"  # the findings of this visit's review
     CANCEL_BELOW = "cancel below"  # and what builds on it
     CANCEL_OPEN = "cancel open"  # everything that is still open below the epic
+    PLAN_MERGES = "plan merges"  # one for each repository that the epic changes, when it has several
+    PLAN_CHANGES = "plan changes"  # one task for each repository in which something was found half way
+    WAITED = "waited"  # what a task waited for has happened, since you said so
+    EPIC_CHANGED = "epic changed"  # half way, so its suite and its approval were about something else
 
 
 @dataclass(frozen=True)

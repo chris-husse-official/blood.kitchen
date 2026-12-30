@@ -1,10 +1,12 @@
-"""The settings of a namespace: one YAML file, read once at the start."""
+"""What the settings of a swarm and of its projects mean, and how a value in them is read.
 
-import os
+The files are read in projects/settings.py, once at the start.
+"""
+
 import posixpath
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -12,20 +14,47 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from swarm_cafe.chat.team import GENERAL, HUMAN, INSTRUCTIONS, MANAGER, Team, can_be_tagged, tag_of
-from swarm_cafe.repo.central import is_address
-from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, PRODUCT_MANAGER, QA_LEAD
+from swarm_cafe.chat.team import GENERAL, HELP, HUMAN, INSTRUCTIONS, MANAGER, Team, can_be_tagged, tag_of
+from swarm_cafe.repo.central import github_repository, is_address
+from swarm_cafe.repo.git import Person
+from swarm_cafe.workflow.order import wrong_needs
+from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, GATES, PRODUCT_MANAGER, QA_LEAD
 
 if TYPE_CHECKING:
     from swarm_cafe.providers import Provider
 
-DEFAULT = """\
-project: null                    # the path of a folder with a Git repository
-main_branch: main
+SHARED = """\
+limits:                          # for all projects together
+  coders: 2                      # at once
+  coder_minutes: 60
+  answer_minutes: 15             # answers and reviews
+  plan_minutes: 30               # plans, and starting an epic
+  ci_minutes: 180                # what the CI agent does for an epic
+  thread_messages: 50            # between employees without a word from you
+
+slots:                           # of the gates on this machine, over all swarms
+  check: 1
+  verify: 1
+
+assistant:                       # who answers in #help
+  provider: claude
+  model: sonnet medium
+importer:                        # who finds out how a new project is checked
+  provider: claude
+  model: opus high
+
+backup: null                     # the address of a private repository, which gets a copy of these settings
+"""
+
+PROJECT = """\
+repositories: []                 # each with name, address, branch (main), merge (rebase, or commit: a merge commit)
+                                 # and needs: the names of those that have to be merged before it
+author: null                     # name and address of who the commits are from. Without it, what your Git has
+
 branch_prefix: swarm/
-protected: []                    # globs, such as docs/design/**
+protected: []                    # globs, such as docs/design/**. With several repositories, each begins with one's name
 approval: none                   # or: owner. You approve every merge. Or: merge_request, your colleagues do on GitHub
-merge: rebase                    # or: commit, which adds a merge commit
+where: machine                   # the whole suite. Or: project. Then it only runs in the project's CI on GitHub
 transitions: sonnet low          # the default provider's model that decides yes-or-no questions
 
 default_provider: claude
@@ -57,25 +86,13 @@ employees:                       # at least one for each role
 channels:                        # everyone is in #general
   product: [product manager]
   dev: [dev lead, coder, QA lead, CI agent]
+"""
 
-limits:
-  coders: 2                      # at once
-  coder_minutes: 60
-  answer_minutes: 15             # answers and reviews
-  plan_minutes: 30               # plans, and starting an epic
-  ci_minutes: 180                # what the CI agent does for an epic
-  thread_messages: 50            # between employees without a word from you
-
-gates:
-  check:
-    command: just check
-    slots: 1                     # on this machine, over all swarms
-    silence_minutes: 10
-  verify:
-    command: null                # the whole suite. Has to be set
-    slots: 1
-    silence_minutes: 30
-    where: machine               # or: project. Then it only runs in the project's CI on GitHub, where main requires it
+GATES_YAML = """\
+check:
+  silence_minutes: 10            # how long it may print nothing
+verify:
+  silence_minutes: 30
 
 tools:
   base: debian:trixie-slim       # a Debian or Ubuntu image with the project's tools
@@ -109,6 +126,9 @@ _SYSTEM = (
     *("/home/agent", "/opt/swarm", "/run", "/tmp", "/var"),
 )
 
+NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")  # of a project or a repository
+SCRIPTS = ("check", "verify")  # in the folder `gates`, each runs the gate with its name
+_NAMED = "Only lowercase letters, digits and single hyphens between them can be in it"
 _FOLDER = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 _CHANNEL = re.compile(r"[a-z][a-z0-9-]*")
 _VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -118,7 +138,8 @@ _SECRET = re.compile(r"//.*@", re.DOTALL)  # in an address; rather too much of i
 
 
 class Wrong(Exception):
-    """Everything that is wrong with the file, each with its place in it. A password in an address is hidden."""
+    """Everything that is wrong with the files, each with its file and its place in it. A password in an address is
+    hidden."""
 
     def __init__(self, *problems: str):
         problems = tuple(_SECRET.sub("//***@", problem) for problem in problems)
@@ -156,6 +177,7 @@ class Limits:
     answer: timedelta  # also for reviews
     plan: timedelta  # also for starting an epic
     ci: timedelta
+    thread_messages: int  # between employees without a word from you
 
 
 @dataclass(frozen=True)
@@ -166,13 +188,35 @@ class Tools:
 
 
 @dataclass(frozen=True)
+class Repository:
+    name: str  # in its project
+    address: str
+    branch: str  # its main one
+    merge: Literal["rebase", "commit"]  # how an epic gets into that
+    needs: tuple[str, ...] | None = None  # the others that are merged before it. None: nobody has said it
+
+
+@dataclass(frozen=True)
+class Shared:
+    """What all projects of a swarm have together."""
+
+    limits: Limits
+    slots: Mapping[str, int]  # of each gate
+    assistant: Model
+    importer: Model
+    backup: str | None  # the address of the settings' own remote
+
+
+@dataclass(frozen=True)
 class Settings:
-    project: str | None
-    main_branch: str
+    """Of one project."""
+
+    name: str
+    repositories: tuple[Repository, ...]
+    author: Person | None  # None: whoever Git on this machine says
     branch_prefix: str
     protected: tuple[str, ...]
     approval: Literal["none", "owner", "merge_request"]  # of the epics that are created from now on
-    merge: Literal["rebase", "commit"]  # how an epic gets into main
     transitions: Model  # decides yes-or-no questions
     employees: tuple[Employee, ...]
     team: Team  # the same employees, as the chat knows them
@@ -180,122 +224,227 @@ class Settings:
     gates: Mapping[str, Gate]
     tools: Tools
 
+    @property
+    def repository(self) -> Repository:
+        """The first one."""
+        return self.repositories[0]
+
+    @property
+    def needs(self) -> dict[str, tuple[str, ...]]:
+        """Of each repository of which it's known."""
+        return {one.name: one.needs for one in self.repositories if one.needs is not None}
+
     def missing_roles(self) -> list[str]:
         """Those that an epic needs and nobody has."""
         there = {employee.role for employee in self.employees}
         return [role for role in NEEDED if role not in there]
 
 
-def read(text: str, providers: Mapping[str, Provider], swarm: Path | None = None) -> Settings:
-    """What the file leaves out has its default. Raises `Wrong`.
-
-    `swarm`: the folder of all namespaces. The worktrees are in it, so no package folder may hide it in a container.
-    """
-    reader = _Reader(providers, swarm)
-    settings = reader.settings(_parsed(text))
-    if reader.problems:
-        raise Wrong(*reader.problems)
-    return settings
+_SHARED: dict[str, Any] = yaml.safe_load(SHARED)
+_PROJECT: dict[str, Any] = yaml.safe_load(PROJECT)
+_GATES: dict[str, Any] = yaml.safe_load(GATES_YAML)
 
 
-def _parsed(text: str) -> object:
-    """The parser's own message would show the line, which can have a password in it."""
-    try:
-        return yaml.safe_load(text)
-    except yaml.MarkedYAMLError as error:
-        where = "" if error.problem_mark is None else f" in line {error.problem_mark.line + 1}"
-        raise Wrong(f"the file isn't valid YAML{where}: {error.problem}") from None
-    except yaml.YAMLError, ValueError:
-        raise Wrong("the file isn't valid YAML: it has a character or a value that can't be read") from None
+class Reader:
+    """Reads on after a problem, so that all of them come at once. `file`: the one that is read now."""
 
-
-_DEFAULTS: dict[str, Any] = yaml.safe_load(DEFAULT)
-
-
-class _Reader:
-    """Reads on after a problem, so that all of them come at once."""
-
-    def __init__(self, providers: Mapping[str, Provider], swarm: Path | None):
+    def __init__(self, providers: Mapping[str, Provider], swarm: Path | None = None, folders: bool = False):
+        """`swarm`: the folder of all namespaces. The worktrees are in it, so no package folder may hide it in a
+        container. `folders`: a project from before can still be in one, to be read."""
         self.providers = providers
         self.swarm = swarm
+        self.folders = folders
+        self.file = ""
         self.problems: list[str] = []
         self.names: list[str] = []  # of all employees, also of those with something wrong
 
-    def settings(self, given: object) -> Settings:
+    def parsed(self, text: str, usual: Mapping[str, Any]) -> tuple[dict[str, Any], set[str]] | None:
+        """A file whose settings are those of `usual`, and which of them are in it. None: nothing in it can be read.
+
+        The parser's own message would show the line, which can have a password in it."""
+        try:
+            given: object = yaml.safe_load(text)
+        except yaml.MarkedYAMLError as error:
+            where = "" if error.problem_mark is None else f" in line {error.problem_mark.line + 1}"
+            self.problems.append(f"{self.file}: the file isn't valid YAML{where}: {error.problem}")
+            return None
+        except yaml.YAMLError, ValueError:
+            why = "it has a character or a value that can't be read"
+            self.problems.append(f"{self.file}: the file isn't valid YAML: {why}")
+            return None
         if given is not None and not isinstance(given, dict):
-            raise Wrong("the file isn't a group of settings, such as `main_branch: main`")
+            first = next(iter(usual))
+            self.problems.append(f"{self.file}: the file isn't a group of settings, such as `{first}:`")
+            return None
         known = {name: value for name, value in cast(dict[object, object], given or {}).items() if name not in GONE}
-        there = self.group("", known, _DEFAULTS)
-        limits = self.group("limits", there["limits"], _DEFAULTS["limits"])
-        tools = self.group("tools", there["tools"], _DEFAULTS["tools"])
-        employees = self.employees(there)
-        return Settings(
-            project=self.project(there["project"]),
-            main_branch=self.branch("main_branch", there["main_branch"], "", "be the name of a branch"),
-            branch_prefix=self.branch("branch_prefix", there["branch_prefix"], "epic-1", "begin the name of a branch"),
-            protected=self.texts("protected", there["protected"]),
-            approval=self.approval(there["approval"], there["project"]),
-            merge=self.merge(there["merge"]),
-            transitions=self.transitions(there, isinstance(given, dict) and "transitions" in given),
-            employees=employees,
-            team=Team.of(
-                {employee.name: employee.role for employee in employees},
-                self.channels(there["channels"]),
-                self.number("limits.thread_messages", limits["thread_messages"]),
-            ),
+        return self.group("", known, usual), {name for name in known if isinstance(name, str)}
+
+    def shared(self, text: str) -> Shared | None:
+        if (found := self.parsed(text, _SHARED)) is None:
+            return None
+        there, given = found
+        limits = self.group("limits", there["limits"], _SHARED["limits"])
+        slots = self.group("slots", there["slots"], _SHARED["slots"])
+        backup = there["backup"]
+        return Shared(
             limits=Limits(
                 coders=self.number("limits.coders", limits["coders"]),
                 coder=self.minutes("limits.coder_minutes", limits["coder_minutes"]),
                 answer=self.minutes("limits.answer_minutes", limits["answer_minutes"]),
                 plan=self.minutes("limits.plan_minutes", limits["plan_minutes"]),
                 ci=self.minutes("limits.ci_minutes", limits["ci_minutes"]),
+                thread_messages=self.number("limits.thread_messages", limits["thread_messages"]),
             ),
-            gates=self.gates(there["gates"], there["project"]),
-            tools=Tools(
-                base=self.text("tools.base", tools["base"]),
-                setup=self.texts("tools.setup", tools["setup"]),
-                caches=self.caches(tools["caches"]),
+            slots={gate: self.number(f"slots.{gate}", number) for gate, number in slots.items()},
+            assistant=self.models("assistant", there["assistant"], "assistant" in given),
+            importer=self.models("importer", there["importer"], "importer" in given),
+            backup=None if backup is None else self.address("backup", backup, unsafe_address),
+        )
+
+    def project(
+        self,
+        name: str,
+        text: str,
+        shared: Shared,
+        gates: Mapping[str, Gate],
+        tools: Tools,
+        adopted: Collection[str] | None,
+    ) -> Settings | None:
+        """`gates`: without where the whole suite runs, which only this file says. `adopted`: None for all of them."""
+        if (found := self.parsed(text, _PROJECT)) is None:
+            return None
+        there, given = found
+        repositories = self.repositories(there["repositories"])
+        employees = self.employees(there)
+        verify = replace(gates["verify"], where=self.where(there["where"], repositories))
+        return Settings(
+            name=name,
+            repositories=repositories,
+            author=self.author(there["author"]),
+            branch_prefix=self.branch("branch_prefix", there["branch_prefix"], "epic-1", "begin the name of a branch"),
+            protected=self.protected(there["protected"], repositories, adopted),
+            approval=self.approval(there["approval"], repositories),
+            transitions=self.transitions(there, "transitions" in given),
+            employees=employees,
+            team=Team.of(
+                {employee.name: employee.role for employee in employees},
+                self.channels(there["channels"]),
+                shared.limits.thread_messages,
             ),
+            limits=shared.limits,
+            gates={**gates, "verify": verify},
+            tools=tools,
+        )
+
+    def gates(self, text: str, slots: Mapping[str, int]) -> tuple[dict[str, Gate], Tools]:
+        """The commands are the usual ones."""
+        there, _ = self.parsed(text, _GATES) or (_GATES, set[str]())
+        tools = self.group("tools", there["tools"], _GATES["tools"])
+        found: dict[str, Gate] = {}
+        for name, command in ("check", "just check"), ("verify", None):
+            given = self.named(name, there[name])
+            if "where" in given:
+                self.wrong(f"{name}.where", "isn't allowed here, only you change that, in project.yaml")
+            gate = self.group(name, {key: one for key, one in given.items() if key != "where"}, _GATES[name])
+            found[name] = Gate(command, slots[name], self.minutes(f"{name}.silence_minutes", gate["silence_minutes"]))
+        return found, Tools(
+            base=self.text("tools.base", tools["base"]),
+            setup=self.texts("tools.setup", tools["setup"]),
+            caches=self.caches(tools["caches"]),
         )
 
     # ---- the parts --------------------------------------------------------------------------------------------------
 
-    def project(self, value: object) -> str | None:
-        """What was given is never repeated, since it can have a password in it."""
+    def name(self, place: str, value: object) -> str:
+        """Of a repository or a project."""
+        text = self.text(place, value)
+        if text and not NAME.fullmatch(text):
+            self.wrong(place, f"{text!r} can't be a name. {_NAMED}")
+        elif text == GATES:
+            self.wrong(place, f"{text!r} can't be a name, since the gates' own folder is called that")
+        return text
+
+    def address(self, place: str, value: object, wrong: Callable[[str], tuple[str, str] | None]) -> str:
+        """What was given is never repeated, since it can have a password in it. `wrong`: why it can't be there."""
+        if not isinstance(value, str) or not value.strip():
+            self.wrong(place, "isn't the address of a Git repository")
+            return ""
+        if why := wrong(value):
+            self.wrong(place, ". ".join(why))
+        return value
+
+    def repositories(self, value: object) -> tuple[Repository, ...]:
+        found: list[Repository] = []
+        for at, one in enumerate(self.items("repositories", value)):
+            place = f"repositories[{at}]"
+            usual = {"name": _MISSING, "address": _MISSING, "branch": "main", "merge": "rebase", "needs": None}
+            given = self.group(place, one, usual)
+            name, address = self.name(f"{place}.name", given["name"]), given["address"]
+            wrong = unsafe_address if self.folders else wrong_address
+            if address is _MISSING:
+                self.wrong(f"{place}.address", "is missing")
+            if name and any(other.name == name for other in found):
+                self.wrong(f"{place}.name", f"{name!r} is there twice")
+            repository = Repository(
+                name=name,
+                address="" if address is _MISSING else self.address(f"{place}.address", address, wrong),
+                branch=self.branch(f"{place}.branch", given["branch"], "", "be the name of a branch"),
+                merge=self.merge(f"{place}.merge", given["merge"]),
+                needs=None if given["needs"] is None else self.texts(f"{place}.needs", given["needs"]),
+            )
+            if any((other.address, other.branch) == (repository.address, repository.branch) for other in found):
+                self.wrong(place, "is the same repository and branch as one before it")
+            found.append(repository)
+        names = [one.name for one in found]
+        for name, why in wrong_needs(names, {one.name: one.needs or () for one in found}):
+            self.wrong(f"repositories[{names.index(name)}].needs", why)
+        if not found and isinstance(value, list):
+            self.wrong("repositories", "there are none, and a project needs one at least")
+        return tuple(found)
+
+    def author(self, value: object) -> Person | None:
         if value is None:
             return None
-        if not isinstance(value, str) or not value.strip():
-            self.wrong("project", "isn't a path or an address of a Git repository")
-            return None
-        try:
-            address = urlsplit(value)
-            secret = address.password is not None or address.scheme in ("http", "https") and "@" in address.netloc
-        except ValueError:
-            self.wrong("project", "isn't a path or an address of a Git repository")
-            return None
-        if secret:
-            self.wrong(
-                "project", "the address of the project has a password in it, which agents could read. Leave it out"
-            )
-        return os.path.expanduser(value)
+        given = self.group("author", value, {"name": _MISSING, "address": _MISSING})
+        person = Person(self.text("author.name", given["name"]), self.text("author.address", given["address"]))
+        for key, text in ("name", person.name), ("address", person.address):
+            if text and not _PERSON.fullmatch(text):
+                self.wrong(f"author.{key}", f"{text!r} isn't allowed, it has no line breaks and no < or >")
+        return person
 
-    def approval(self, value: object, project: object) -> Literal["none", "owner", "merge_request"]:
+    def protected(
+        self, value: object, repositories: tuple[Repository, ...], adopted: Collection[str] | None
+    ) -> tuple[str, ...]:
+        """An imported repository has nothing of the swarm in it, so its files can't be protected."""
+        globs = self.texts("protected", value)
+        names = [repository.name for repository in repositories]
+        for at, glob in enumerate(globs):
+            where = names[0] if len(names) == 1 else glob.split("/")[0]
+            if glob and names and where not in names:
+                self.wrong(f"protected[{at}]", f"{glob!r} has to begin with the name of a repository, {_only(names)}")
+            elif glob and names and adopted is not None and where not in adopted:
+                self.wrong(f"protected[{at}]", f"{where} is only imported, so adopt it first")
+        return globs
+
+    def approval(
+        self, value: object, repositories: tuple[Repository, ...]
+    ) -> Literal["none", "owner", "merge_request"]:
         if value == "owner":
             return "owner"
         if value == "merge_request":
-            if isinstance(project, str) and is_address(project):
+            if any(github_repository(repository.address) for repository in repositories):
                 return "merge_request"
-            why = "is for a project on GitHub, and nobody can approve anything in a folder"
+            why = "is for a project on GitHub, and nobody can approve anything elsewhere"
             self.wrong("approval", f"'merge_request' {why}. Set it to owner, and you approve every merge")
         elif value != "none":
             self.choice("approval", value, ("none", "owner", "merge_request"))
         return "none"
 
-    def merge(self, value: object) -> Literal["rebase", "commit"]:
+    def merge(self, place: str, value: object) -> Literal["rebase", "commit"]:
         if value == "commit":
             return "commit"
         if value != "rebase":
-            self.choice("merge", value, ("rebase", "commit"))
+            self.choice(place, value, ("rebase", "commit"))
         return "rebase"
 
     def choice(self, place: str, value: object, there: tuple[str, ...]) -> None:
@@ -310,7 +459,7 @@ class _Reader:
         provider = self.providers.get(default) if isinstance(default, str) else None
         if provider is None:  # which is said where the employees' models are looked up
             return Model("", "", None)
-        if not given and default != _DEFAULTS["default_provider"]:
+        if not given and default != _PROJECT["default_provider"]:
             return provider.cheapest
         return self.model("transitions", there["transitions"], provider) or provider.cheapest
 
@@ -366,11 +515,13 @@ class _Reader:
                 self.wrong(place, "is always there, with everyone in it. Leave it out")
             elif channel == INSTRUCTIONS:
                 self.wrong(place, "is always there, and only you write in it. Leave it out")
+            elif channel == HELP:
+                self.wrong(place, "belongs to no project, you talk to the assistant there. Choose another name")
             elif not _CHANNEL.fullmatch(channel):
                 only = "only lowercase letters, digits and - can be in it, and it begins with a letter"
                 self.wrong("channels", f"{channel!r} can't be the name of a channel, {only}")
             else:
-                usual = given == _DEFAULTS["channels"].get(channel)
+                usual = given == _PROJECT["channels"].get(channel)
                 names = self.texts(place, given)
                 for at, name in enumerate(names):
                     if name and name not in self.names and not usual:
@@ -414,7 +565,7 @@ class _Reader:
             if name not in self.providers:
                 self.wrong(place, f"there is no such provider, {_only(self.providers)}")
                 continue
-            usual = _DEFAULTS["providers"].get(name, {"difficulties": {}})
+            usual = _PROJECT["providers"].get(name, {"difficulties": {}})
             levels = self.named(f"{place}.difficulties", self.group(place, given, usual)["difficulties"])
             found[name] = {
                 level: self.model(f"{place}.difficulties.{level}", model, self.providers[name])
@@ -437,34 +588,32 @@ class _Reader:
             return Model(provider.name, name, efforts[0] if efforts else None)
         return None
 
-    def verify_where(self, place: str, value: object, project: object) -> Literal["machine", "project"]:
+    def models(self, place: str, value: object, is_given: bool) -> Model:
+        """One with its provider. When the default file's provider isn't there, it's the first one's cheapest."""
+        given = self.group(place, value, {"provider": _MISSING, "model": _MISSING})
+        usual = next(iter(self.providers.values())).cheapest
+        if not is_given and given["provider"] not in self.providers:
+            return usual
+        name = self.text(f"{place}.provider", given["provider"])
+        if name in self.providers:
+            return self.model(f"{place}.model", given["model"], self.providers[name]) or usual
+        if name:
+            self.wrong(f"{place}.provider", f"there is no provider {name!r}, {_only(self.providers)}")
+        return usual
+
+    def where(self, value: object, repositories: tuple[Repository, ...]) -> Literal["machine", "project"]:
+        """No repository's own CI has several of them together."""
         if value != "project":
-            self.choice(place, value, ("machine", "project"))
-        elif isinstance(project, str) and is_address(project):
+            self.choice("where", value, ("machine", "project"))
+        elif len(repositories) > 1:
+            why = "is for a project with one repository, since no repository's own CI has all of them together"
+            self.wrong("where", f"'project' {why}. Set it to machine")
+        elif not repositories or github_repository(repositories[0].address):
             return "project"
         else:
             why = "is for a project on GitHub, and this one has no CI of its own there"
-            self.wrong(place, f"'project' {why}. Set it to machine")
+            self.wrong("where", f"'project' {why}. Set it to machine")
         return "machine"
-
-    def gates(self, value: object, project: object) -> dict[str, Gate]:
-        """`check` and `verify` are always there. Any other gate needs its command."""
-        found: dict[str, Gate] = {}
-        for name, given in {"check": None, "verify": None, **self.named("gates", value)}.items():
-            place = f"gates.{name}"
-            if not _FOLDER.fullmatch(name):
-                self.wrong("gates", _no_folder(name))
-                continue
-            usual = _DEFAULTS["gates"].get(name, {**_DEFAULTS["gates"]["check"], "command": _MISSING})
-            gate = self.group(place, given, usual)
-            not_yet = name == "verify" and gate["command"] is None
-            found[name] = Gate(
-                command=None if not_yet else self.text(f"{place}.command", gate["command"]),
-                slots=self.number(f"{place}.slots", gate["slots"]),
-                silence=self.minutes(f"{place}.silence_minutes", gate["silence_minutes"]),
-                where=self.verify_where(f"{place}.where", gate["where"], project) if name == "verify" else "container",
-            )
-        return found
 
     def caches(self, value: object) -> dict[str, str]:
         found: dict[str, str] = {}
@@ -497,7 +646,7 @@ class _Reader:
     # ---- values -----------------------------------------------------------------------------------------------------
 
     def wrong(self, place: str, what: str) -> None:
-        self.problems.append(f"{place}: {what}")
+        self.problems.append(f"{self.file}: {place}: {what}")
 
     def named(self, place: str, value: object) -> dict[str, object]:
         """A group whose names you choose."""
@@ -571,7 +720,40 @@ class _Reader:
 _MISSING = object()
 
 
-def _only(there: Mapping[str, Any] | tuple[str, ...]) -> str:
+ONLY_REMOTES = (
+    "a local folder can't be a project",
+    "Push it to a remote, such as GitHub or a server of your own, and give the address there",
+)
+
+
+def is_folder(address: str) -> bool:
+    return not is_address(address) or address.lower().startswith("file:")
+
+
+def wrong_address(address: str) -> tuple[str, str] | None:
+    """Why no project can be there, and what to do about it."""
+    return ONLY_REMOTES if is_folder(address) else unsafe_address(address)
+
+
+def unsafe_address(address: str) -> tuple[str, str] | None:
+    """What was given isn't repeated, since it can have a password in it."""
+    try:
+        secret = has_secret(address)
+    except ValueError:
+        return "it isn't the address of a Git repository", "Give it as `git clone` takes it"
+    if secret:
+        how = "Outside of GitHub, your machine's SSH access is used"
+        return "there is a password in it, which agents could read, so leave the password out", how
+    return None
+
+
+def has_secret(address: str) -> bool:
+    """Whether a password is in it, or a token in place of the name. Raises `ValueError` when it can't be read."""
+    there = urlsplit(address)
+    return there.password is not None or there.scheme in ("http", "https") and "@" in there.netloc
+
+
+def _only(there: Mapping[str, Any] | Collection[str]) -> str:
     return f"only {', '.join(there)}" if there else "there are none"
 
 

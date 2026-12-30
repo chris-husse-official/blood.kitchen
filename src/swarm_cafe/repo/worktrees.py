@@ -1,111 +1,249 @@
 """The worktree manager: the only one that creates worktrees, switches branches, commits and merges.
 
-It keeps no state of its own but which reading worktrees are taken, and a start frees those. After a crash, everything
-it needs is in the central copy:
+An epic works in all repositories of its project. What is called a commit here is a version, which names one commit for
+each of them, and a tree is the content of one (versions.py). What is done in a single repository is in
+one_repository.py. A task works in one repository, so its branch is only there.
 
-- HEAD of a worktree names a task's branch only while its files belong to that task. While they're being changed, and
-  while a merge is being checked, it names a commit.
-- The lines at the end of a commit's message say for which ticket and work it was made, and whether it's unfinished.
-
-Which epic has which worktree is in a folder of its own. Agents can write everywhere among the worktrees, so nothing
-there is believed: before anything is done in a worktree, it has to be a folder and no link (git.py).
+It keeps no state of its own but which reading worktrees are taken, and a start frees those. With several
+repositories, an epic is where `versions.git` says. That moves first and in one step, and then its branch in each
+repository follows. So after a crash, either none of them has moved or the next start moves the rest.
 """
 
 import os
-import shutil
-import tempfile
-from collections.abc import Iterable
-from dataclasses import dataclass
-from itertools import count
+import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from swarm_cafe.home import remove_folder
 from swarm_cafe.repo import lfs
-from swarm_cafe.repo.central import LINK, NOTHING, Access, Central, matches, message_for, names, shown
-from swarm_cafe.repo.git import GitFailed, LedAway, is_folder, make_sure
+from swarm_cafe.repo.central import NOTHING, Access, Central, Facts
+from swarm_cafe.repo.folders import Folders, NotCheckedOut, is_something_else
+from swarm_cafe.repo.git import GitFailed, Person, person_of_machine
+from swarm_cafe.repo.one_repository import NOTHING_CHANGED, Merge, OneRepository, remove
+from swarm_cafe.repo.settings_repository import BY_HAND, Gates, SettingsRepository
+from swarm_cafe.repo.versions import Versions
+from swarm_cafe.settings import SCRIPTS
+from swarm_cafe.workflow.types import GATES
 
-_FREE = ""
-_ANY_COMMIT = "1" * 40  # Git doesn't look for it
-SOLVED = "refs/swarm/solved/"  # with the number of a finding: the product manager's solution of its conflict
+if TYPE_CHECKING:
+    from swarm_cafe.home import ProjectHome
+    from swarm_cafe.settings import Settings
+
+__all__ = ["Checkout", "Compared", "Merge", "NotCheckedOut", "Source", "Worktrees", "worktrees_of"]
 
 
-class NotCheckedOut(Exception):
-    """The worktree is missing, or it has something else in it than the task it was asked about."""
+@dataclass(frozen=True)
+class Source:
+    """A repository of a project."""
+
+    name: str  # in the project
+    repo: Path  # its central copy
+    address: str
+    branch: str  # its main one
+    access: Access | None = None
 
 
 @dataclass(frozen=True)
 class Checkout:
-    path: Path
-    conflicts: tuple[str, ...]  # files the coder has to solve
+    path: Path  # where an agent works: the only repository's worktree, or with several, the folder with all of them
+    folder: Path  # with the worktrees of all repositories beside each other
+    repositories: Mapping[str, Path]
+    conflicts: tuple[str, ...] = ()  # files the coder has to solve
 
 
 @dataclass(frozen=True)
-class Merge:
-    commit: str | None  # None: there are conflicts
-    tree: str | None
-    onto: str
-    conflicts: tuple[str, ...]
+class Compared:
+    """How somebody who works in a checkout sees what differs between two versions."""
+
+    commands: tuple[str, ...]  # one for each repository that differs
+    text: str  # what no command shows there: the copy of the settings repository is in no container
 
 
 class Worktrees:
     def __init__(
         self,
-        repo: Path,
+        sources: Sequence[Source],
         folder: Path,
-        project: str,
-        main_branch: str,
         prefix: str,
-        access: Access | None = None,
         *,
         owners: Path,
+        versions: Path,
+        gates: Central | None = None,
+        person: Person | None = None,
+        stop: threading.Event | None = None,
+        silence: float | None = None,
     ):
-        self.central = Central(repo, project, main_branch, prefix, access)
-        self._git = self.central.git
-        self._folder = folder.absolute()
-        self._owned = owners.absolute()  # the files that say whose they are, and which ones are finished
-        self._taken: set[Path] = set()  # the reading worktrees that somebody has
-        self._lock = self.central.lock
+        """`gates`: the copy of the project's part of the settings repository, unless all it needs is adopted.
+        `person`: who the commits are from. `stop` and `silence`: end what waits for a remote (git.py)."""
+        self._folders = Folders(folder, owners)
+        self._lock = self._folders.lock
+        centrals = {
+            one.name: Central(
+                *(one.repo, one.address, one.branch, prefix, one.access), person=person, stop=stop, silence=silence
+            )
+            for one in sources
+        }
+        self._alone = len(centrals) == 1  # then its files are called as in the repository
+        for name, central in centrals.items():
+            central.before = "" if self._alone else f"{name}/"
+        if gates is not None:
+            gates.before = f"../{GATES}/" if self._alone else f"{GATES}/"
+            centrals[GATES] = gates
+        for name, central in centrals.items():
+            central.name, central.lock = name, self._lock
+        self.central = next(iter(centrals.values()))  # of the project's first repository
+        self.versions = Versions(versions, centrals)
+        self.each = {name: OneRepository(name, central, self._folders) for name, central in centrals.items()}
+        self._first = next(iter(self.each.values()))
+        self._only = self._first if len(self.each) == 1 else None  # then all versions are its commits
+        self._settled = False
+        self.reached: Callable[[str], None] = lambda _: None  # for tests: a branch has moved, and others will
+
+    @property
+    def alone(self) -> bool:
+        """Whether the project has only one repository, beside what the settings have for it."""
+        return self._alone
+
+    def know(self, facts: Facts) -> None:
+        """From now on, what is known about a commit is kept there."""
+        for one in self.each.values():
+            one.central.facts = facts
 
     # ---- the project ------------------------------------------------------------------------------------------------
 
-    def problems(self) -> list[str]:
-        """Why this folder can't be used as a project. Changes nothing."""
-        name, branch = self.central.project, self.central.main_branch
-        if not Path(name).exists():
-            return [f"project: there is no folder {name}. Give the path of a folder with a Git repository"]
-        try:
-            found = self._git.run("ls-remote", "--", name, f"refs/heads/{branch}")
-        except GitFailed as failed:
-            return [f"project: {name} can't be read as a Git repository. {failed}"]
-        if not found:
-            return [f"main_branch: there is no branch {branch} in {name}. Set main_branch to one that exists"]
-        return []
-
     def lfs_problems(self) -> list[str]:
         """Whether the project needs Git LFS and this machine doesn't have it. Changes nothing."""
-        return lfs.problems(self.central)
+        its = [one.central for name, one in self.each.items() if name != GATES]
+        return list(dict.fromkeys(problem for central in its for problem in lfs.problems(central)))
 
     def sync(self) -> None:
-        """Fetches main. The first time after an update it also takes over what the version before left."""
+        """Fetches main of all repositories. The first time it also finishes what was begun before a crash or an
+        update."""
         with self._lock:
             self._take_over()
-        self.central.sync()  # without the lock, since a service can take long to answer
+            for one in self.each.values():
+                one.central.make_ready()
+            self._settle()
+        for one in self.each.values():
+            one.central.sync()  # without the lock, since a service can take long to answer
 
     def _take_over(self) -> None:
-        """That version kept the files with the owners beside the worktrees, where agents can write now.
+        """What versions before left. They kept the files with the owners beside the worktrees, where agents can write.
 
-        So it's done once: from then on, such files there mean nothing. When it's killed in between, the next start goes
-        on with it.
+        So that is done once: from then on, such files there mean nothing. When it's killed in between, the next start
+        goes on with it.
         """
-        if not self._owned.exists():
-            new = self._owned.with_name(f".{self._owned.name}.new")
+        owned, folder, first = self._folders.owned, self._folders.folder, self._first
+        if not owned.exists():
+            new = owned.with_name(f".{owned.name}.new")
             new.mkdir(parents=True, exist_ok=True)
-            for file in list(self._folder.glob("*.epic")):
+            for file in list(folder.glob("*.epic")):
                 os.replace(file, new / file.name)
-            os.replace(new, self._owned)
-        for folder in (self._folder, self._git.repo / "worktrees"):
-            for small in list(folder.glob("small-*")):  # the reading worktrees are there instead
-                self._remove(self._folder / small.name)
+            os.replace(new, owned)
+        for there in self._folders.owners():
+            first.take_in(there)
+        of_before = [file for file in owned.glob("read-*.ready") if "." not in file.stem]
+        names = {file.stem for file in of_before}
+        for place in (folder, first.central.git.repo / "worktrees"):
+            names |= {small.name for small in place.glob("small-*")}
+        for name in names:  # those for reading are quickly made again
+            remove(folder / name)
+            remove(first.central.git.repo / "worktrees" / name)
+        for file in of_before:
+            file.unlink()
+
+    def _settle(self) -> None:
+        """Each branch of an epic follows, if a crash came before that."""
+        if self._settled or self._only is not None:
+            return
+        self.versions.make_ready()
+        for branch in self.versions.branches():
+            self._follow(branch)
+        self._settled = True
+
+    def main(self) -> str | None:
+        """That of all repositories, as it was fetched last. None: one never was."""
+        found = {name: one.central.commit(one.central.main) for name, one in self.each.items()}
+        there = {name: commit for name, commit in found.items() if commit is not None}
+        return self.versions.make(there, ()) if len(there) == len(found) else None
+
+    # ---- versions ---------------------------------------------------------------------------------------------------
+
+    def parts(self, version: str) -> Mapping[str, str]:
+        """The commit of each repository, or the tree when it's a content. One from before a repository came into the
+        project has that as it is in main."""
+        there = self.versions.commits(version)
+        return {name: there[name] if name in there else self._main_of(one) for name, one in self.each.items()}
+
+    def _main_of(self, one: OneRepository) -> str:
+        commit = one.central.commit(one.central.main)
+        if commit is None:
+            raise GitFailed(f"there is no branch {one.central.main_branch} of {one.name} yet")
+        return commit
+
+    def together(self, epic: int, version: str, new: Mapping[str, str]) -> str:
+        """This version of the epic with other commits in some repositories. It's kept until the epic ends."""
+        before = self.parts(version)
+        after = {**before, **new}
+        if self._only is not None:
+            return after[self._only.name]
+        if after == before and self.versions.commits(version).keys() == after.keys():
+            return version
+        made = self.versions.make(after, (version,))
+        self.keep(epic, made)
+        return made
+
+    def content(self, version: str) -> str:
+        """The tree of all its files. It's the same for the same files, whatever their commits."""
+        return self.versions.content(version)
+
+    def commit_in(self, version: str, repository: str) -> str:
+        return self.parts(version)[repository]
+
+    def repository_of(self, task: int) -> str | None:
+        """Where it works, once it has begun."""
+        its = self._of_task(task)
+        return None if its is None else its.name
+
+    def moved(self, before: str, after: str) -> list[str]:
+        """The repositories whose commits differ."""
+        old, new = self.parts(before), self.parts(after)
+        return [name for name in self.each if old[name] != new[name]]
+
+    def repository_with(self, file: str) -> str:
+        """The one that has a file which is named as in the epic's folder."""
+        name, _, inside = file.partition("/")
+        return name if inside and name in self.each and (name == GATES or not self._alone) else self._first.name
+
+    def in_git(self, repository: str) -> str:
+        """How somebody in a checkout uses Git on it."""
+        return "git" if self._alone else f"git -C {repository}"
+
+    def keep(self, epic: int, version: str) -> None:
+        """Until the epic ends, whatever happens to the branches."""
+        for name, commit in self.parts(version).items():
+            self.each[name].central.keep(epic, commit)
+        if self._only is None and self.versions.commits(version).keys() == self.each.keys():
+            self.versions.keep(epic, version)
+
+    def _same(self, one: str, other: str) -> bool:
+        return one == other or self.parts(one) == self.parts(other)
+
+    def called(self, version: str, files: Iterable[str] = ()) -> str:
+        """A version for people and agents, who can only look up commits. `files`: only the repositories of these."""
+        if self._alone:
+            return self.parts(version)[self._first.name]
+        of = {file.partition("/")[0] for file in files} or self.each.keys() - {GATES}
+        return ", ".join(f"{commit} in {name}" for name, commit in self.parts(version).items() if name in of)
+
+    def shows(self, version: str, files: Iterable[str]) -> tuple[str, ...]:
+        """The commands that show a file of a version, for each repository that these files are in."""
+        parts = self.parts(version)
+        if self._alone:
+            return (f"git show {parts[self._first.name]}:<file>",)
+        of = {file.partition("/")[0] for file in files}
+        return tuple(f"git -C {name} show {parts[name]}:<file in {name}>" for name in self.each if name in of)
 
     # ---- before a run -----------------------------------------------------------------------------------------------
 
@@ -113,154 +251,141 @@ class Worktrees:
         self,
         epic: int,
         task: int,
+        repository: str | None = None,
         *,
         coder: bool = True,
         main: str | None = None,
         solution: str | None = None,
         solved: tuple[str, ...] = (),
     ) -> Checkout:
-        """The task's branch in its epic's worktree. Only for a coder, what's new in the epic comes into it first.
+        """The task's branch in its epic's folder. Only for a coder, what's new in the epic comes into it first.
 
-        `main`: this version of it comes in too, before the epic. `solution`: a commit that has the files `solved` as
-        the product manager wants them.
+        `repository`: the one that the task works in, which is the project's first one if nothing else is said. Later
+        on, the task stays there. All others are as the epic has them. `main`: this version of it comes in too, before
+        the epic, but only in that repository. `solution`: a commit that has the files `solved` as the product manager
+        wants them.
         """
-        path = self._take(epic)
-        self._detach(path)  # the branch moves before the files do
-        ref = self.central.task(task)
-        tip = self.tip(epic)
-        before = self.central.commit(ref)
-        if before is None:
-            before = tip
-            self._git.run("update-ref", ref, before, NOTHING)
-        elif coder and not self.central.contains(before, tip) and self.central.contains(tip, before):
-            self._git.run("update-ref", ref, tip, before)
-            before = tip
-        wanted: list[tuple[str, str, str]] = []  # what comes in: its commit, its name in conflict marks, and for people
-        if coder and main is not None and not self.central.contains(tip, main):
-            wanted.append((main, main, "main"))
-        if coder:
-            name = self.central.short(self.central.epic(epic))
-            wanted.append((tip, name, name))
-        merging: tuple[str, str] | None = None  # a tree with conflicts, and what comes in with it
-        conflicts: tuple[str, ...] = ()
-        for theirs, name, called in wanted:
-            if self.central.contains(before, theirs):
-                continue
-            merged, conflicts = self.central.merge_trees(self.central.short(ref), name)
-            if theirs == main and solution is not None:
-                merged = self.central.with_files(merged, solution, solved)
-                conflicts = tuple(name for name in conflicts if shown(name) not in solved)
-            if conflicts:  # the rest comes in with the next run, once these are solved
-                merging = merged, theirs
-                break
-            message = message_for(f"Bring in {called}", task)
-            commit = self.central.commit_tree(merged, (before, theirs), message)
-            self._git.run("update-ref", ref, commit, before)
-            before = commit
-        self._put(path, before)
-        if merging is not None:
-            self._git.run("read-tree", "--reset", "-u", merging[0], worktree=path)
-            self._begin_merge(path, merging[1])
-        self._git.run("symbolic-ref", "HEAD", ref, worktree=path)  # last: from here on, the files are the task's
-        tree = f"{before}^{{tree}}" if merging is None else merging[0]
-        sides = self._sides(epic, task, path)
-        left = [*self._marked(epic, self._own(sides, tree), tree), *self._unsolved(epic, ref, tree)]
-        unsolved = {shown(name) for name in (*conflicts, *left)} - set(solved)
-        return Checkout(path, tuple(sorted(unsolved)))
+        folder = self._take(epic)
+        its = self._of_task(task) or self.each[repository or self._first.name]
+        for name, commit in self.parts(self.tip(epic)).items():
+            if name != its.name:
+                self.each[name].check_out(epic, commit)
+        conflicts = its.prepare(
+            epic,
+            task,
+            coder=coder,
+            main=None if main is None else self.parts(main)[its.name],
+            solution=None if solution is None else self.parts(solution)[its.name],
+            solved=solved,
+        )
+        return replace(self._checkout(folder), conflicts=conflicts)
+
+    def _of_task(self, task: int) -> OneRepository | None:
+        """The repository that it works in, once it has begun."""
+        return next((one for one in self.each.values() if one.central.commit(one.central.task(task))), None)
+
+    def _its(self, task: int) -> OneRepository:
+        there = self._of_task(task)
+        if there is None:
+            raise GitFailed(f"task {task} has no branch")
+        return there
+
+    def _checkout(self, folder: Path) -> Checkout:
+        there = {name: folder / name for name in self.each}
+        return Checkout(there[self._first.name] if self._alone else folder, folder, there)
 
     # ---- for those who only read ------------------------------------------------------------------------------------
 
     def reading(self, commit: str, files_of: Path | None = None) -> Checkout:
-        """A free worktree with only the source. Nobody else gets it until `give_back`, or until the next start.
+        """A free folder with only the source. Nobody else gets it until `give_back`, or until the next start.
 
-        `files_of`: a worktree in which somebody is working on this commit. The files are as they are there now, but
+        `files_of`: a folder in which somebody is working on this commit. The files are as they are there now, but
         without what Git ignores.
         """
-        with self._lock:
-            paths = (self._folder / f"read-{number}" for number in count(1))
-            path = next(path for path in paths if path not in self._taken)
-            self._taken.add(path)
+        folder = self._folders.take_for_reading()
         try:
-            self._put_for_reading(path, commit)
-            if files_of is not None:
-                self._git.run("read-tree", "--reset", "-u", self.tree_of(files_of), worktree=path)
-                self._git.run("reset", "--quiet", "--mixed", worktree=path)  # so that Git shows what isn't committed
+            for name, one in self.parts(commit).items():
+                self.each[name].read(folder, one, files_of)
         except BaseException:
-            if not _is_something_else(path):  # else the next one would fail there too
-                self._free(path)
+            if self._usable(folder):  # else the next one would fail there too
+                self._folders.free(folder)
             raise
-        return Checkout(path, ())
+        return self._checkout(folder)
 
-    def _put_for_reading(self, path: Path, commit: str) -> None:
-        """Only the files that differ are written. One that can't be put in order is made again."""
-        ready = self._owned / f"{path.name}.ready"
-        with self._lock:
-            self._have(path, commit, ready)
-        try:
-            self._put(path, commit, ignored=False)
-        except LedAway:
-            raise
-        except GitFailed, OSError:
-            with self._lock:
-                ready.unlink()
-                self._have(path, commit, ready)
+    def _usable(self, folder: Path) -> bool:
+        return not is_something_else(folder) and all(one.usable(folder) for one in self.each.values())
 
-    def copy(self, path: Path) -> Checkout:
-        """A reading one with the commit and the files that this worktree has now, while somebody is working there."""
-        commit = self._git.run("rev-parse", "--verify", "HEAD^{commit}", worktree=path).decode().strip()
-        return self.reading(commit, files_of=path)
+    def is_still_there(self, folder: Path) -> bool:
+        """The worktrees in this folder, with nothing else in the place of one."""
+        return folder.is_dir() and self._usable(folder) and all((folder / name).is_dir() for name in self.each)
+
+    def keep_reading(self, folder: Path) -> None:
+        """This folder has somebody from before the start, who goes on there. Nobody else gets it."""
+        self._folders.keep(folder)
+
+    def free_reading(self, folder: Path) -> None:
+        """Nobody goes on there."""
+        self._folders.free(folder)
+
+    def checked_out(self, folder: Path) -> str:
+        """What is checked out there."""
+        return self.versions.make({name: one.at(folder) for name, one in self.each.items()}, ())
+
+    def copy(self, folder: Path) -> Checkout:
+        """A reading one with the commit and the files that this folder has now, while somebody is working there."""
+        return self.reading(self.checked_out(folder), files_of=folder)
 
     def give_back(self, checkout: Checkout) -> None:
         """What is in it is removed when the next one gets it."""
-        self._free(checkout.path)
-
-    def _free(self, path: Path) -> None:
-        with self._lock:
-            self._taken.discard(path)
+        self._folders.free(checkout.folder)
 
     # ---- CI ---------------------------------------------------------------------------------------------------------
 
-    def ci(self, path: Path, commit: str) -> Checkout:
-        """CI's own worktree with exactly this commit, beside what was built in it before. No epic ever gets it.
+    def ci(self, folder: Path, commit: str) -> Checkout:
+        """CI's own folder with exactly this commit, beside what was built in it before. No epic ever gets it.
 
-        Only when no job is left in it: a lock there is then one of a Git that was killed with its job.
+        Only when no job is left in it.
         """
-        with self._lock:
-            self._have(path, commit, path.with_name(f"{path.name}.ready"))
-        for lock in list(self._git.folder(path).glob("*.lock")):
-            lock.unlink()
-        self._put(path, commit)
-        return Checkout(path, ())
-
-    def _have(self, path: Path, commit: str, ready: Path) -> None:
-        """Creates it, unless it's there. `ready`: one without this file was never finished."""
-        if not ready.exists() or not self._git.folder(path).exists() or not os.path.lexists(path):
-            ready.unlink(missing_ok=True)
-            self._create(path, commit)
-            ready.parent.mkdir(parents=True, exist_ok=True)
-            ready.touch()
+        old = folder.with_name(f"{folder.name}.ready")  # versions before had it there
+        if old.exists():
+            with self._lock:
+                self._first.take_in(folder)
+                old.unlink()
+        for name, one in self.parts(commit).items():
+            self.each[name].ci(folder, one)
+        return self._checkout(folder)
 
     def refusals_of_ci(self, commit: str, tree: str, protected: tuple[str, ...]) -> list[str]:
         """Why CI can't put its fixes on the epic's branch as they are."""
-        links = self.central.links(tree)
-        changed = self.central.changed(commit, tree)
-        wrong = [_nested_in(name) for name in changed if name in links]
-        return wrong + [_is_protected(name) for name in changed if matches(name, protected)]
+        return [
+            wrong for one, old, new in self._differ(commit, tree) for wrong in one.refusals_of_ci(old, new, protected)
+        ]
 
     def fix(
-        self, epic: int, path: Path, onto: str, work: int, employee: str, fixes: tuple[str, ...], tree: str
+        self, epic: int, folder: Path, onto: str, work: int, employee: str, fixes: tuple[str, ...], tree: str
     ) -> str | None:
         """Puts this tree on the epic's branch, with what it fixes. None: the branch isn't at `onto` any more.
 
         `onto`: what was checked out there. HEAD can be another commit by now, since the CI agent can use Git on the
-        machine. Until the suite's result is handed in, only the commit says what was fixed.
+        machine.
         """
-        text = message_for("\n\n".join(fixes), epic, work, fixes=fixes)
-        commit = self.central.commit_tree(tree, (onto,), text, employee)
+        changed = {
+            one.name: one.with_fixes(epic, old, work, employee, fixes, new)
+            for one, old, new in self._differ(onto, tree, always=self._only)
+        }
+        commit = self.together(epic, onto, changed)
         if not self.advance(epic, onto, commit):
             return None
-        self.stay_at(path, commit)
+        self.stay_at(folder, commit)
         return commit
+
+    def fixes(self, base: str, commit: str) -> dict[str, list[str]]:
+        """What CI put right since this version of main, by the repositories that it was in, the first one first.
+
+        A fix that needed several of them is there in each."""
+        old, new = self.parts(base), self.parts(commit)
+        found = {name: one.central.fixes(old[name], new[name]) for name, one in self.each.items()}
+        return {name: fixes for name, fixes in found.items() if fixes}
 
     def put_branch_back(self, epic: int, commit: str, work: int | None = None) -> None:
         """The epic's branch at this commit again, wherever it is: the CI agent can move it with Git on the machine.
@@ -268,82 +393,105 @@ class Worktrees:
         `work`: a fix that the swarm committed for this work right on top of it stays, also when it's a part of the
         epic's one commit already (`Epics.as_one`).
         """
-        ref = self.central.epic(epic)
-        now = self.central.commit(ref)
-        if now is None or now != commit and not self._has_fix(epic, now, commit, work):
-            self._git.run("update-ref", ref, commit)
+        if self._only is not None:
+            self._only.put_branch_back(epic, commit, work)
+            return
+        with self._lock:
+            branch = self.central.epic(epic)
+            now = self.versions.at(branch)
+            if now is None or not self._has_fix(epic, now, commit, work):
+                self.versions.move(branch, self.together(epic, commit, {}), now)
+            self._follow(branch)
 
-    def _has_fix(self, epic: int, commit: str, onto: str, work: int | None) -> bool:
-        if self._is_fix(commit, onto, work):
-            return True
-        base = self.base(epic, onto, task=False)
-        if work is None or self.central.parents(commit) != (base,):
-            return False
-        return any(  # what became one commit is kept
-            self._is_fix(kept, onto, work)
-            and self.central.tree(kept) == self.central.tree(commit)
-            and self.central.fixes(base, kept) == self.central.fixes(base, commit)
-            for kept in self.central.kept(epic)
+    def _has_fix(self, epic: int, now: str, commit: str, work: int | None) -> bool:
+        there, before = self.parts(now), self.parts(commit)
+        return all(
+            there[name] == old or one.has_fix(epic, there[name], old, work)
+            for (name, one), old in zip(self.each.items(), before.values(), strict=True)
         )
 
-    def _is_fix(self, commit: str, onto: str, work: int | None) -> bool:
-        found = self.central.commits(onto, commit) if work is not None else []
-        return [(one.id, one.parents, one.work) for one in found] == [(commit, (onto,), str(work))]
+    # ---- commits in the epic's folder -------------------------------------------------------------------------------
 
     def newest(self, epic: int, task: int | None = None) -> str:
         """What there is of a task. Before it's begun that's its epic, and before that one is, main."""
-        refs = [self.central.epic(epic), self.central.main]
-        if task is not None:
-            refs.insert(0, self.central.task(task))
-        found = next((commit for ref in refs if (commit := self.central.commit(ref)) is not None), None)
-        if found is None:
-            raise GitFailed(f"there is no branch {self.central.main_branch} yet")
-        return found
+        if self.has_branch(epic):
+            there = self.tip(epic)
+        else:  # whichever has none yet is named
+            there = self.versions.make({name: self._main_of(one) for name, one in self.each.items()}, ())
+        its = None if task is None else self._of_task(task)
+        if task is None or its is None:
+            return there
+        return self.versions.make({**self.parts(there), its.name: its.newest_of(task)}, ())
 
     def review(self, epic: int, commit: str) -> Checkout:
-        """The epic's worktree with exactly this commit. `put_back` removes what is changed there."""
-        path = self.check_out(epic, commit)
-        return Checkout(path, ())
+        """The epic's folder with exactly this commit. `put_back` removes what is changed there."""
+        return self.check_out(epic, commit)
+
+    def check_out(self, epic: int, commit: str) -> Checkout:
+        folder = self._take(epic)
+        for name, one in self.parts(commit).items():
+            self.each[name].check_out(epic, one)
+        return self._checkout(folder)
 
     def with_merge(self, epic: int, tree: str, other: str) -> Checkout:
-        """The epic's worktree with a merge of `other` in the files, as this tree has it."""
-        path = self.check_out(epic, self.tip(epic))
-        self._git.run("read-tree", "--reset", "-u", tree, worktree=path)
-        self._begin_merge(path, other)
-        return Checkout(path, ())
+        """The epic's folder with a merge of `other` in the files, as this tree has it."""
+        folder, theirs, tip = self._take(epic), self.parts(other), self.parts(self.tip(epic))
+        for name, one in self.parts(tree).items():
+            if self.each[name].central.contains(tip[name], theirs[name]):
+                self.each[name].check_out(epic, tip[name])
+            else:
+                self.each[name].with_merge(epic, one, theirs[name])
+        return self._checkout(folder)
 
     def put_back(self, epic: int) -> None:
         """Removes what was changed on a commit. A worktree that a coder left on its branch isn't touched."""
-        path = next((path for path, owner in self._owners().items() if owner == str(epic)), None)
-        if path is not None and not self._head(path):
-            self._put(path, "HEAD")
+        folder = self._folders.find(epic)
+        if folder is not None:
+            for one in self.each.values():
+                one.put_back(epic)
 
     # ---- handing in -------------------------------------------------------------------------------------------------
 
     def tree(self, epic: int) -> str:
         """All files as they are now. `refusals` says whether it may be committed."""
-        return self.tree_of(self._path(epic))
+        return self.tree_of(self._folders.of(epic))
 
-    def tree_of(self, path: Path) -> str:
-        """The same for any worktree."""
-        with tempfile.TemporaryDirectory(prefix="swarm-cafe-") as folder:
-            index = Path(folder) / "index"
-            # with its times, by which Git knows what it has to read again
-            shutil.copy2(self._git.folder(path) / "index", index)
-            nested = self._nested(path)
-            without = [f":(top,exclude,literal){name}" for name in nested]
-            lfs.add(self._git, "--all", "--", ":/", *without, worktree=path, index=index)
-            for name in nested:
-                # Git can't add what's in there, so the tree only says that it's there
-                gone = ["rm", "-r", "--quiet", "--force", "--cached", "--ignore-unmatch", "--", f":(top,literal){name}"]
-                self._git.run(*gone, worktree=path, index=index)
-                there = ["update-index", "--add", "--cacheinfo", f"{LINK},{_ANY_COMMIT},{name}"]
-                self._git.run(*there, worktree=path, index=index)
-            return self._git.run("write-tree", worktree=path, index=index).decode().strip()
+    def tree_of(self, folder: Path) -> str:
+        """The same for any folder with worktrees."""
+        return self.versions.of_trees({name: one.tree_of(folder / name) for name, one in self.each.items()})
+
+    def _differ(
+        self, before: str, after: str, always: OneRepository | None = None
+    ) -> list[tuple[OneRepository, str, str]]:
+        """The repositories in which something differs between two trees or commits, with those of each."""
+        old, new = self.parts(before), self.parts(after)
+        return [
+            (one, old[name], new[name])
+            for name, one in self.each.items()
+            if one is always or old[name] != new[name] and one.central.changed(old[name], new[name])
+        ]
 
     def changed(self, before: str, after: str) -> list[str]:
         """The files that differ between two trees or commits."""
-        return [shown(name) for name in self.central.changed(before, after)]
+        return [name for one, old, new in self._differ(before, after) for name in one.changed(old, new)]
+
+    def diff(self, before: str, after: str) -> str:
+        """How they differ, with the repository before the name of each file when there are several."""
+        return "".join(
+            one.central.diff(old, new, one.central.changed(old, new)) for one, old, new in self._differ(before, after)
+        )
+
+    def compare(self, before: str, after: str) -> Compared:
+        """The same for somebody who can use Git in a checkout."""
+        commands, text = list[str](), ""
+        for one, old, new in self._differ(before, after):
+            if one.name == GATES:
+                text = one.central.diff(old, new, one.central.changed(old, new))
+            else:
+                commands.append(f"git{'' if self._alone else f' -C {one.name}'} diff {old} {new}")
+        if self._alone and not commands and not text:
+            commands.append(f"git diff {self.called(before)} {self.called(after)}")
+        return Compared(tuple(commands), text)
 
     def refusals(
         self,
@@ -359,98 +507,93 @@ class Worktrees:
 
         `solution` and `solved` are those that `prepare` got.
         """
-        path = self._path_of(epic, task)
-        epics, main = sides = self._sides(epic, task, path)
-        changed = self._own(sides, tree)
-        # when main comes in with this task, that alone is something to hand in
-        if main is None and not changed or not self._anything_new(epic, task, path, tree):
-            return ["nothing changed; ask if there is nothing to do"]
-        theirs = changed if main is None else self._own([self.central.merge_trees(epics, main)[0]], tree, changed)
-        links = self.central.links(tree)
-        wrong = [_nested_in(name) for name in changed if name in links]
-        wrong += [_is_protected(name) for name in theirs if matches(name, protected) and shown(name) not in solved]
-        if solution is not None:  # also when it's as in the epic or in main: that would drop the solution
-            wrong += [
-                f"{shown(name)} is protected, and the product manager has solved its conflict. "
-                f"Put it back as it is in commit {solution}"
-                for name in self.central.changed(solution, tree)
-                if shown(name) in solved
-            ]
-        wrong += [
-            f"{shown(name)} still has conflict marks. Solve the conflict and remove them"
-            for name in self._marked(epic, changed, tree)
+        its, folder, now = self._its(task), self._folders.of(epic), self.parts(tree)
+        others = [
+            f"{file} isn't in {its.name}, and this task only works there. Put it back as it was"
+            for name, one in self.each.items()
+            if one is not its
+            for file in one.changed(one.at(folder), now[name])
         ]
-        return wrong
+        fixed = None if solution is None else self.parts(solution)[its.name]
+        wrong = its.refusals(epic, task, now[its.name], protected, solution=fixed, solved=solved)
+        return others if others and wrong == [NOTHING_CHANGED] else others + wrong
 
     def commit(self, epic: int, task: int, work: int, employee: str, message: str, tree: str) -> str:
         """Commits this tree, whatever is in the worktree by now."""
-        done = self.committed(task, work)
-        if done is not None:
-            return done
-        return self._save(task, tree, message_for(message, task, work), employee, self._path_of(epic, task))
+        its = self._its(task)
+        made = self._made(epic, task, its)
+        commit = its.commit(epic, task, work, employee, message, self.parts(tree)[its.name], made)
+        return self._of_its_commit(task, commit) or made(commit)
+
+    def _made(self, epic: int, task: int, its: OneRepository) -> Callable[[str], str]:
+        """For a commit of the task, before a branch has it: the version of the epic with that, which is kept."""
+
+        def made(commit: str) -> str:
+            version = self.together(epic, self.tip(epic), {its.name: commit})
+            if self._only is None:
+                self.versions.keep_of_task(task, commit, version)
+            return version
+
+        return made
+
+    def _of_its_commit(self, task: int, commit: str) -> str | None:
+        return commit if self._only is not None else self.versions.of_task(task, commit)
 
     def committed(self, task: int, work: int) -> str | None:
         """What this work handed in. Unfinished work isn't."""
-        if self.central.commit(self.central.task(task)) is None:
-            return None
-        for one in self.central.commits(self.central.main, self.central.task(task)):
-            if (one.ticket, one.work, one.unfinished) == (str(task), str(work), False):
-                return one.id
-        return None
+        its = self._of_task(task)
+        commit = None if its is None else its.committed(task, work)
+        return None if commit is None else self._of_its_commit(task, commit) or commit
 
     def save_unfinished(self, epic: int, task: int, work: int, employee: str, how: str) -> str | None:
-        """`how` the run ended. None: there is nothing to save, or the run never got its worktree."""
-        try:
-            path = self._path_of(epic, task)
-        except NotCheckedOut:
+        """`how` the run ended. None: there is nothing to save, or the run never got its worktree.
+
+        What it changed in another repository than the task's is thrown away with the next checkout.
+        """
+        its = self._of_task(task)
+        if its is None:
             return None
-        self._remove_nested(path)  # the files in there are kept
-        tree = self.tree(epic)
-        if tree == self.central.tree(self.central.task(task)) and self._merging(path, self.central.task(task)) is None:
-            return None
-        message = message_for(f"Unfinished: {how}", task, work, unfinished=True)
-        return self._save(task, tree, message, employee, path)
+        made = self._made(epic, task, its)
+        commit = its.save_unfinished(epic, task, work, employee, how, made)
+        return None if commit is None else self._of_its_commit(task, commit)
 
     # ---- the product manager ----------------------------------------------------------------------------------------
 
     def protected(self, commit: str, tree: str, protected: tuple[str, ...]) -> list[str]:
         """The protected files that were changed since this commit."""
-        return [shown(name) for name in self.central.changed(commit, tree) if matches(name, protected)]
+        return [file for one, old, new in self._differ(commit, tree) for file in one.protected(old, new, protected)]
 
     def refusals_of_protected(self, commit: str, tree: str, protected: tuple[str, ...]) -> list[str]:
         """Why the changes since this commit aren't only those of protected files."""
-        changed = self.central.changed(commit, tree)
-        if not changed:
+        differ = self._differ(commit, tree)
+        if not differ:
             return ["nothing changed"]
-        links = self.central.links(tree)
-        wrong = [_nested_in(name) for name in changed if name in links]
-        return wrong + [
-            f"{shown(name)} isn't protected, so it's for a coder to change. Put it back as it was"
-            for name in changed
-            if name not in links and not matches(name, protected)
-        ]
+        return [wrong for one, old, new in differ for wrong in one.refusals_of_protected(old, new, protected)]
 
     def commit_protected(self, epic: int, work: int, employee: str, message: str, tree: str) -> str:
         """Only the commit, on top of the epic's branch. It's kept, and `advance` and `move_to` follow."""
-        commit = self.central.commit_tree(tree, (self.tip(epic),), message_for(message, epic, work), employee)
-        self.central.keep(epic, commit)
-        return commit
+        tip = self.tip(epic)
+        changed = {
+            one.name: one.commit_protected(epic, work, employee, message, new)
+            for one, _, new in self._differ(tip, tree, always=self._only)
+        }
+        return self.together(epic, tip, changed)
 
     def move_to(self, epic: int, commit: str) -> None:
-        """The worktree is at this commit now, with its files as they are."""
-        self.stay_at(self._path(epic), commit)
+        """The epic's folder is at this commit now, with its files as they are."""
+        self.stay_at(self._folders.of(epic), commit)
 
-    def stay_at(self, path: Path, commit: str) -> None:
-        """The same for any worktree."""
-        self._git.run("update-ref", "--no-deref", "HEAD", commit, worktree=path)
-        self._git.run("reset", "--quiet", "--mixed", worktree=path)  # also ends a merge
+    def stay_at(self, folder: Path, commit: str) -> None:
+        """The same for any folder with worktrees."""
+        for name, one in self.parts(commit).items():
+            self.each[name].stay_at(folder / name, one)
 
     # ---- reviews ----------------------------------------------------------------------------------------------------
 
     def base(self, epic: int, commit: str, *, task: bool) -> str:
         """What a task's or an epic's commit is compared with: the epic it was built on, or main."""
-        return (
-            self._git.run("merge-base", self.central.epic(epic) if task else self.central.main, commit).decode().strip()
+        return self.versions.make(
+            {name: self.each[name].base(epic, one, task=task) for name, one in self.parts(commit).items()}, ()
         )
 
     def changed_since(self, epic: int, before: str, commit: str, *, task: bool) -> list[str]:
@@ -458,333 +601,195 @@ class Worktrees:
 
         What only came in with a newer base isn't its own, also when the branch was rebased since.
         """
-        own: set[str] = set()
-        for one in (before, commit):
-            own.update(self.central.changed(self.base(epic, one, task=task), one))
-        return [shown(name) for name in self.central.changed(before, commit) if name in own]
+        return [
+            file
+            for one, old, new in self._differ(before, commit)
+            for file in one.changed_since(epic, old, new, task=task)
+        ]
 
     def keep_reviewed(self, ticket: int, role: str, commit: str) -> None:
         """So that the next review can be compared with it, whatever happens to the branch."""
-        self._git.run("update-ref", f"refs/swarm/reviewed/{ticket}/{role}", commit)
+        for name, one in self.parts(commit).items():
+            self.each[name].keep_reviewed(ticket, role, one)
 
     def drop_reviewed(self, ticket: int) -> None:
-        found = self._git.run("for-each-ref", "--format=%(refname)", f"refs/swarm/reviewed/{ticket}/").decode()
-        for ref in found.split():
-            self._git.run("update-ref", "-d", ref)
+        for one in self.each.values():
+            one.drop_reviewed(ticket)
 
     # ---- merging ----------------------------------------------------------------------------------------------------
 
     def merge(self, epic: int, task: int, title: str) -> Merge:
-        """The task as one commit on top of the epic's branch. No branch is moved, that's `advance`.
+        """The task as one commit on top of the epic's branch in its repository. No branch is moved, that's `advance`.
 
         When main came in with the task, it's a parent too: from then on it's part of the epic.
         """
-        onto = self.tip(epic)
-        tree, conflicts = self.central.merge_trees(
-            self.central.short(self.central.epic(epic)), self.central.short(self.central.task(task))
-        )
-        if conflicts:
-            return Merge(None, None, onto, tuple(shown(name) for name in conflicts))
-        handed_in = (
-            one.author for one in self.central.commits(onto, self.central.task(task)) if one.work and not one.unfinished
-        )
-        author = next(handed_in, "swarm")
-        main = self._brings_main(epic, self.central.task(task))
-        parents = (onto,) if main is None else (onto, main)
-        return Merge(self.central.commit_tree(tree, parents, message_for(title, task), author), tree, onto, ())
+        its, onto = self._its(task), self.tip(epic)
+        there = its.merge(epic, task, title)
+        if there.commit is None:
+            return replace(there, onto=onto)
+        version = self._made(epic, task, its)(there.commit)
+        return Merge(version, self.versions.content(version), onto, ())
 
-    def check_out(self, epic: int, commit: str) -> Path:
-        path = self._take(epic)
-        self._put(path, commit)
-        return path
+    def merged(self, epic: int, task: int) -> str | None:
+        """The commit that the task became on its epic's branch."""
+        if not self.has_branch(epic):
+            return None
+        for one in self.each.values():
+            if (commit := one.merged(epic, task)) is not None:
+                return self._of_its_commit(task, commit) or self.tip(epic)
+        return None
 
     def advance(self, epic: int, onto: str, commit: str, *, replayed: bool = False) -> bool:
         """Whether the epic's branch is at `commit` now. It isn't when it had left `onto`.
 
         Only commits that were `replayed` on another version of main can leave out what the branch had.
         """
-        if not replayed and not self.central.contains(commit, onto):
+        if not replayed and not self.versions.contains(commit, onto):
             raise GitFailed(f"{commit} doesn't have everything that the branch of epic {epic} had")
-        try:
-            self._git.run("update-ref", self.central.epic(epic), commit, onto)
-        except GitFailed:
+        if self._only is not None:
+            return self._only.advance(epic, onto, commit)
+        with self._lock:
             now = self.tip(epic)
-            if now == onto:
-                raise
-            return now == commit
+            if not self._same(now, onto):
+                if not self._same(now, commit):
+                    return False
+                self._follow(self.central.epic(epic))  # it can have failed the last time
+                return True
+            self.move(epic, now, commit)
         return True
+
+    def move(self, epic: int, onto: str | None, commit: str) -> None:
+        """The epic's branch, which is at `onto`, in all repositories. None: there is none yet."""
+        branch = self.central.epic(epic)
+        if self._only is not None:
+            self._only.central.git.run("update-ref", branch, commit, onto or NOTHING)
+            return
+        with self._lock:
+            self.versions.move(branch, self.together(epic, commit, {}), onto)
+            self.reached("version")
+            self._follow(branch)
+
+    def _follow(self, branch: str) -> None:
+        version = self.versions.at(branch)
+        assert version is not None  # it was moved, or found, right before
+        for name, commit in self.versions.commits(version).items():
+            central = self.each[name].central
+            if central.commit(branch) != commit:
+                central.git.run("update-ref", branch, commit)
+                self.reached(name)
 
     def advance_task(self, task: int, onto: str, commit: str) -> bool:
         """The same for the branch of a task that nobody works on."""
-        try:
-            self._git.run("update-ref", self.central.task(task), commit, onto)
-        except GitFailed:
-            now = self.central.commit(self.central.task(task))
-            if now == onto:
-                raise
-            return now == commit
-        return True
-
-    def merged(self, epic: int, task: int) -> str | None:
-        """The commit that the task became on its epic's branch."""
-        if self.central.commit(self.central.epic(epic)) is None:
-            return None
-        found = (
-            one.id
-            for one in self.central.commits(self.central.main, self.central.epic(epic))
-            if one.ticket == str(task)
-        )
-        return next(found, None)
+        its = self._its(task)
+        there = self.parts(commit)[its.name]
+        if self._only is None:
+            self.versions.keep_of_task(task, there, commit)
+        return its.advance_task(task, self.parts(onto)[its.name], there)
 
     def tip(self, epic: int) -> str:
-        return self._git.run("rev-parse", "--verify", f"{self.central.epic(epic)}^{{commit}}").decode().strip()
+        if self._only is not None:
+            return self._only.tip(epic)
+        return self.versions.at(self.central.epic(epic)) or self._come_from_before(epic)
+
+    def _come_from_before(self, epic: int) -> str:
+        """An epic that began while the project had only its first repository. It gets a branch in the others too."""
+        with self._lock:
+            version = self.together(epic, self._first.tip(epic), {})
+            self.move(epic, None, version)
+        return version
+
+    def has_branch(self, epic: int) -> bool:
+        branch = self.central.epic(epic)
+        return self.versions.at(branch) is not None or self.central.commit(branch) is not None
 
     def drop_task(self, task: int) -> None:
         """Removes what was kept of its reviews, and its branch.
 
         The branch goes last: after a crash, `tasks` finds what is left by it.
         """
-        ref = self.central.task(task)
-        with self._lock:
-            for path in self._owners():
-                if self._head(path) == ref:  # a branch that's gone would come back with the next checkout
-                    self._detach(path)
-            self.drop_reviewed(task)
-            if self.central.commit(ref) is not None:
-                self._git.run("update-ref", "-d", ref)
+        self.versions.drop_of_task(task)
+        for one in self.each.values():
+            one.drop_task(task)
 
     def release(self, epic: int) -> None:
-        """Its worktree is free for the next epic. Its branch stays: only `Epics.end` removes that."""
+        """Its folder is free for the next epic. Its branch stays: only `Epics.end` removes that."""
         with self._lock:
-            for path, owner in self._owners().items():
-                if owner == str(epic):
-                    self._detach(path)
-                    self._give(path, _FREE)
+            folder = self._folders.find(epic)
+            if folder is not None:
+                for one in self.each.values():
+                    one.leave(folder)
+                self._folders.release(epic)
         self.drop_reviewed(epic)
+
+    # ---- the way into main ------------------------------------------------------------------------------------------
+
+    def has_landed(self, main: str, commit: str, repository: str) -> bool:
+        """Whether this version of main has what the commit changes in this repository. That can be gone here."""
+        return self.each[repository].central.has(self.commit_in(main, repository), self.commit_in(commit, repository))
+
+    def main_with(self, repository: str, commit: str, others: str | None = None) -> str:
+        """Main when one repository is at this commit. `others`: the version with all others, or else main itself."""
+        there = {name: self._main_of(one) for name, one in self.each.items()} if others is None else self.parts(others)
+        return self.versions.make({**there, repository: commit}, ())
 
     def branch(self, task: int) -> str:
         return self.central.short(self.central.task(task))
 
     def tasks(self) -> list[int]:
         """Those that have a branch."""
-        found = self._git.run(
-            "for-each-ref", "--format=%(refname)", self.central.task(0).removesuffix("0") + "*"
-        ).decode()
-        numbers = (ref.rpartition("-")[2] for ref in found.split())
-        return sorted(int(number) for number in numbers if number.isdecimal())
+        return sorted({task for one in self.each.values() for task in one.tasks()})
 
     def epics(self) -> list[int]:
-        """Those that have a worktree."""
-        return sorted(int(owner) for owner in self._owners().values() if owner != _FREE)
-
-    # ---- which worktree ---------------------------------------------------------------------------------------------
-
-    def _owners(self) -> dict[Path, str]:
-        """The epic of each worktree. One without this file was never finished."""
-        files = sorted(self._owned.glob("*.epic"), key=lambda file: int(file.stem))
-        return {self._folder / file.stem: file.read_text().strip() for file in files}
-
-    def _give(self, path: Path, owner: str) -> None:
-        self._owned.mkdir(parents=True, exist_ok=True)
-        new = self._owned / f".{path.name}.new"
-        new.write_text(owner)
-        os.replace(new, self._owned / f"{path.name}.epic")
+        """Those that have a folder with worktrees."""
+        return self._folders.epics()
 
     def take(self, epic: int) -> None:
-        """Gives a worktree to an epic that has a branch."""
+        """Gives a folder with worktrees to an epic that has a branch."""
         self._take(epic)
 
     def _take(self, epic: int) -> Path:
-        with self._lock:
-            owners = self._owners()
-            for path, owner in owners.items():
-                if owner == str(epic):
-                    make_sure(path)
-                    return path
-            for path, owner in owners.items():
-                if owner == _FREE and is_folder(path):
-                    self._give(path, str(epic))
-                    return path
-            paths = (self._folder / str(number) for number in count(1))
-            path = next(path for path in paths if path not in owners and not _is_something_else(path))
-            self._create(path, self.tip(epic))
-            self._give(path, str(epic))
-            return path
+        tip = self.parts(self.tip(epic))
 
-    def _path(self, epic: int) -> Path:
-        for path, owner in self._owners().items():
-            if owner == str(epic):
-                return path
-        raise NotCheckedOut(f"epic {epic} has no worktree")
+        def fill(folder: Path) -> None:
+            for name, one in self.each.items():
+                one.have(folder, tip[name])
 
-    def _path_of(self, epic: int, task: int) -> Path:
-        path = self._path(epic)
-        if self._head(path) != self.central.task(task):
-            raise NotCheckedOut(f"task {task} isn't checked out in the worktree of epic {epic}")
-        return path
-
-    def _create(self, path: Path, commit: str) -> None:
-        if _is_something_else(path):
-            make_sure(path)
-        self._remove(path)
-        self._folder.mkdir(parents=True, exist_ok=True)
-        self._git.run("worktree", "add", "--quiet", "--detach", str(path), commit)
-
-    def _remove(self, path: Path) -> None:
-        """A link is removed too, but not what it leads to."""
-        for folder in (path, self._git.folder(path)):
-            if is_folder(folder):
-                remove_folder(folder)
-            else:
-                _delete(folder)
-
-    # ---- what's in a worktree ---------------------------------------------------------------------------------------
-
-    def _put(self, path: Path, commit: str, *, ignored: bool = True) -> None:
-        """Exactly this commit, beside what's ignored, unless that has to go too. HEAD names no branch afterwards."""
-        make_sure(path)
-        self._detach(path)
-        (self._git.folder(path) / "MERGE_HEAD").unlink(missing_ok=True)
-        git_file, content = path / ".git", f"gitdir: {self._git.folder(path)}\n"
-        if git_file.is_symlink() or not git_file.is_file() or git_file.read_text(errors="replace") != content:
-            _delete(git_file)
-            with git_file.open("x") as file:  # never through a link that somebody puts there meanwhile
-                file.write(content)
-        self._git.run("checkout", "--quiet", "--force", "--detach", commit, worktree=path)
-        self._remove_nested(path)
-        self._git.run("clean", "--quiet", "-ffd" if ignored else "-ffdx", worktree=path)
-
-    def _head(self, path: Path) -> str:
-        """The branch, or '' for a commit."""
-        return self._git.run("symbolic-ref", "--quiet", "HEAD", head_of=path, ok=(0, 1)).decode().strip()
-
-    def _detach(self, path: Path) -> None:
-        self._git.run("update-ref", "--no-deref", "HEAD", "HEAD^{commit}", head_of=path)
-
-    def _nested(self, path: Path) -> list[str]:
-        """Folders with a .git of their own, but not what Git ignores: build output may have some."""
-        make_sure(path)
-        found: list[str] = []
-        for folder, folders, files in os.walk(path):
-            if ".git" in folders:
-                folders.remove(".git")
-            elif ".git" not in files:
-                continue
-            if Path(folder) != path:
-                found.append(os.path.relpath(folder, path))
-        if not found:
-            return []
-        given = b"".join(os.fsencode(name) + b"\0" for name in found)
-        ignored = self._git.run("check-ignore", "--no-index", "-z", "--stdin", worktree=path, input=given, ok=(0, 1))
-        return sorted(set(found) - set(names(ignored)))
-
-    def _remove_nested(self, path: Path) -> None:
-        for name in self._nested(path):
-            _delete(path / name / ".git")
-
-    def _begin_merge(self, path: Path, commit: str) -> None:
-        """What is in the files is a merge with this commit, and so is what's committed next."""
-        (self._git.folder(path) / "MERGE_HEAD").write_text(commit + "\n")
-
-    def _merging(self, path: Path, ref: str) -> str | None:
-        """The epic's commit or the version of main that comes into the task with the next commit."""
-        try:
-            commit = (self._git.folder(path) / "MERGE_HEAD").read_text().strip()
-        except FileNotFoundError:
-            return None
-        return None if self.central.contains(ref, commit) else commit
-
-    def _sides(self, epic: int, task: int, path: Path) -> tuple[str, str | None]:
-        """What the task's work is compared with: the epic's commit, and the version of main that comes in with it."""
-        ref = self.central.task(task)
-        merging = self._merging(path, ref)
-        if merging is not None and self.central.contains(self.central.epic(epic), merging):
-            return merging, self._brings_main(epic, ref)
-        base = self._git.run("merge-base", self.central.epic(epic), ref).decode().strip()
-        return base, merging or self._brings_main(epic, ref)
-
-    def _brings_main(self, epic: int, ref: str) -> str | None:
-        """The version of main in a task's branch that the epic doesn't have yet."""
-        main = self.central.common(self.central.main, ref)
-        return None if self.central.contains(self.central.epic(epic), main) else main
-
-    def _own(self, sides: Iterable[str | None], tree: str, among: list[str] | None = None) -> list[str]:
-        """The files that differ from all sides. What is as on one of them came from there."""
-        found = among
-        for side in sides:
-            if side is not None:
-                changed = self.central.changed(side, tree)
-                differs = set(changed)
-                found = changed if found is None else [name for name in found if name in differs]
-        return found or []
-
-    def _anything_new(self, epic: int, task: int, path: Path, tree: str) -> bool:
-        """Since the last hand-in. What somebody else left unfinished is new too, and so is main."""
-        ref = self.central.task(task)
-        if tree != self.central.tree(ref) or self._merging(path, ref) is not None:
-            return True
-        main = self._brings_main(epic, ref)
-        for one in self.central.commits(self.central.epic(epic), ref):
-            if one.unfinished or main is not None and main in one.parents[1:]:
-                return True
-            if one.work:
-                return False
-        return False
-
-    def _marked(self, epic: int, changed: list[str], tree: str) -> list[str]:
-        """Those of the changed files in which a conflict with the epic's branch or with main isn't solved."""
-        marked = self.with_marks(tree, self.central.short(self.central.epic(epic)))
-        return [one for one in changed if one in marked]
-
-    def with_marks(self, tree: str, *others: str) -> set[str]:
-        """The files with marks of a conflict with `others`, as Git was given their names, or with any commit."""
-        names_of = "|".join(["[0-9a-f]{40}", *(other.replace(".", "[.]") for other in others)])
-        tree = self._git.run("rev-parse", "--verify", tree).decode().strip()
-        found = self._git.run("grep", "-z", "-l", "-a", "-E", "-e", f"^>{{7,}} ({names_of})", tree, ok=(0, 1))
-        return {one.removeprefix(f"{tree}:") for one in names(found)}
-
-    def _unsolved(self, epic: int, ref: str, tree: str) -> set[str]:
-        """The files with conflicts that unfinished work since the last hand-in left as Git had merged them.
-
-        This is for those without marks, such as binary files. Git writes other names into the marks here than in
-        `prepare`, so files with marks always differ, and `_marked` finds them.
-        """
-        found: set[str] = set()
-        for one in self.central.commits(self.central.epic(epic), ref):
-            if one.work and not one.unfinished:
-                break
-            if one.unfinished and len(one.parents) == 2:
-                merged, conflicts = self.central.merge_trees(*one.parents)
-                found |= set(conflicts) - set(self.central.changed(merged, tree))
-        return found
-
-    # ---- commits and branches ---------------------------------------------------------------------------------------
-
-    def _save(self, task: int, tree: str, message: str, employee: str, path: Path) -> str:
-        ref = self.central.task(task)
-        before, merging = self.central.commit(ref), self._merging(path, ref)
-        assert before is not None  # HEAD names it
-        commit = self.central.commit_tree(tree, (before, merging) if merging else (before,), message, employee)
-        self._git.run("update-ref", ref, commit, before)
-        self._git.run("reset", "--quiet", "--mixed", worktree=path)  # also ends the merge
-        return commit
+        return self._folders.take(epic, self._usable, fill)
 
 
-def _nested_in(name: str) -> str:
-    return f"{shown(name)}/.git is a Git repository inside the project. Remove that .git, or the whole folder"
+def worktrees_of(
+    home: ProjectHome,
+    settings: Settings,
+    access: Mapping[str, Access] | None = None,
+    stop: threading.Event | None = None,
+) -> Worktrees:
+    """Those of a project, with what the settings have for its gates. `access`: for the repositories on GitHub. `stop`:
+    ends what waits for a remote."""
+    person = settings.author or person_of_machine()
+    sources = [
+        Source(
+            one.name,
+            home.repository(one.name) if at else home.repo,
+            one.address,
+            one.branch,
+            (access or {}).get(one.name),
+        )
+        for at, one in enumerate(settings.repositories)
+    ]
+    gates = None
+    if home.gates_copy.exists() or has_scripts(home):
+        SettingsRepository(home.of.settings, person=person).commit(BY_HAND)
+        gates = Gates(home.gates_copy, home.of.settings, home.name, settings.branch_prefix, person)
+    return Worktrees(
+        *(sources, home.worktrees, settings.branch_prefix),
+        owners=home.owners,
+        versions=home.versions,
+        gates=gates,
+        person=person,
+        stop=stop,
+    )
 
 
-def _is_protected(name: str) -> str:
-    return f"{shown(name)} is protected, and only the product manager changes it. Put it back as it was"
-
-
-def _is_something_else(path: Path) -> bool:
-    """Where a worktree is or would be."""
-    return os.path.lexists(path) and not is_folder(path)
-
-
-def _delete(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
+def has_scripts(home: ProjectHome) -> bool:
+    """Whether the settings have a gate of the project. Without one, all its repositories have their own."""
+    return any((home.settings / GATES / name).exists() for name in SCRIPTS)

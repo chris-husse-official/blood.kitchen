@@ -13,9 +13,10 @@ from swarm_cafe.core.shown import Shown
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout
 from swarm_cafe.runner import record, request
-from swarm_cafe.runner.agent import OVER, AgentRun, ChatRun, Command, Ending, Session
+from swarm_cafe.runner.agent import AgentRun, ChatRun, Session
 from swarm_cafe.runner.commands import Misused, Problems, Refused, as_number, split
 from swarm_cafe.runner.desk import Shop
+from swarm_cafe.runner.talk import OVER, Command, Ending
 from swarm_cafe.runner.tool import Reply
 from swarm_cafe.workflow.types import Level
 
@@ -192,7 +193,7 @@ class Chats:
                 self._copied = work
                 return copy
         one = tickets[0] if len(tickets) == 1 else None
-        if one is not None and worktrees.central.commit(worktrees.central.epic(one.epic)) is not None:
+        if one is not None and worktrees.has_branch(one.epic):
             commit = worktrees.newest(one.epic, one.id if one.level == Level.TASK else None)
         else:
             commit = self._main()
@@ -218,7 +219,7 @@ class Chats:
         if work.checkout is None:
             return None
         try:
-            copy = self._shop.worktrees.copy(work.checkout.path)
+            copy = self._shop.worktrees.copy(work.checkout.folder)
         except GitFailed, OSError:
             return None
         if work.decided:
@@ -261,6 +262,12 @@ class Chats:
     def over(self, ending: Ending) -> None:
         if self._run.checkout is not None:
             self._shop.worktrees.give_back(self._run.checkout)
+
+    def pause(self) -> Mapping[str, Any]:
+        return {}
+
+    def go_on(self, kept: Mapping[str, Any], checkout: Checkout) -> None:
+        pass
 
     # ---- its commands -----------------------------------------------------------------------------------------------
 

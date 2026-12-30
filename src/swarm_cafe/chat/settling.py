@@ -15,7 +15,9 @@ from swarm_cafe.workflow.shared import TRIES
 from swarm_cafe.workflow.types import FINAL
 
 COUNTS_AS = {"agreement": "an agreement to", "approval": "an approval of", "answer": "an answer to the question of"}
-BY_SOMEBODY_ELSE = "mr-findings-while-waiting"  # decided together with your approval, but not about your message
+# decided together with your approval, but not about your message
+BY_SOMEBODY_ELSE = frozenset({"mr-findings-while-waiting", "mr-findings-half-way"})
+CHANGES_WANTED = frozenset({"changes-wanted", "changes-wanted-half-way"})
 
 
 def settle(con: sqlite3.Connection, event: int, place: Place, text: str, id: str) -> Use | None:
@@ -89,13 +91,13 @@ def _moved_on(con: sqlite3.Connection, message: int) -> bool:
 
 def _decided(true: set[str], counts: str, ticket: str) -> str:
     """`true`: the transitions that a model said yes to. One of them can be about what somebody else wrote."""
-    if "changes-wanted" in true:  # it comes before an approval
+    if CHANGES_WANTED & true:  # it comes before an approval
         said = f"This is no approval of {ticket}: a model decided that it asks for a change before the merge."
-    elif true - {BY_SOMEBODY_ELSE}:
+    elif true - BY_SOMEBODY_ELSE:
         said = f"{counts} A model decided that it settles that."
     else:
         said = f"{counts} A model decided that it doesn't settle that."
-    if BY_SOMEBODY_ELSE in true:
+    if BY_SOMEBODY_ELSE & true:
         said += " Somebody else asks for a change on the merge request, so it isn't merged yet."
     return said
 

@@ -4,8 +4,11 @@ import json
 from collections.abc import Iterator, Mapping
 from typing import Any, cast
 
-from swarm_cafe.core.inputs import Problem, ReplaceTask, StoryText, TaskPlan, WriteEpic
+from swarm_cafe.core.inputs import Problem, ReplaceTask, StoryText, TaskKind, TaskPlan, WriteEpic
 from swarm_cafe.runner.commands import Refused
+from swarm_cafe.workflow.types import CHANGE, MERGE, WAIT, WORK
+
+KINDS: tuple[TaskKind, ...] = (WORK, MERGE, WAIT, CHANGE)
 
 
 class Incomplete(Refused):
@@ -17,7 +20,7 @@ class Incomplete(Refused):
 
 def epic(text: str) -> WriteEpic:
     """A new one, or with `ticket` a new version of that one."""
-    there = _File(text)
+    there = File(text)
     top = there.group("", there.top, "title", "text", "ticket", "stories")
     title, purpose = there.text(top, "title"), there.text(top, "text", empty=True)
     ticket = there.maybe_number(top, "ticket")
@@ -30,14 +33,14 @@ def epic(text: str) -> WriteEpic:
 
 
 def plan(text: str) -> tuple[TaskPlan, ...]:
-    there = _File(text)
+    there = File(text)
     tasks = there.tasks(there.group("", there.top, "tasks"), needed=True)
     there.done()
     return tasks
 
 
 def findings(text: str) -> tuple[Problem, ...]:
-    there = _File(text)
+    there = File(text)
     keys = ("what", "place", "fix", "ticket", "needs_plan")
     found = tuple(
         Problem(
@@ -55,8 +58,8 @@ def findings(text: str) -> tuple[Problem, ...]:
 
 def problems(text: str) -> tuple[Problem, ...]:
     """What the CI agent found. Its tests and the missing check are part of what a coder reads."""
-    there = _File(text)
-    keys = ("what", "tests", "place", "fix", "check")
+    there = File(text)
+    keys = ("what", "tests", "place", "fix", "check", "repository")
     found: list[Problem] = []
     for one in there.groups(there.group("", there.top, "problems"), "problems", keys, needed=True):
         what, tests = there.text(one, "what"), there.texts(one, "tests")
@@ -66,6 +69,7 @@ def problems(text: str) -> tuple[Problem, ...]:
                 what=f"{what.rstrip(' .')}. These tests failed: {', '.join(tests)}",
                 place=place,
                 fix=f"{fix.rstrip(' .')}. A fast check that would have caught it: {check}",
+                repository=there.text(one, "repository") if "repository" in one else None,
             )
         )
     there.done()
@@ -73,7 +77,7 @@ def problems(text: str) -> tuple[Problem, ...]:
 
 
 def replacement(text: str) -> ReplaceTask:
-    there = _File(text)
+    there = File(text)
     top = there.group("", there.top, "text", "tasks", "settled")
     why, tasks = there.text(top, "text"), there.tasks(top, needed=False)
     settled = there.numbered(top, "settled", "finding")
@@ -82,11 +86,11 @@ def replacement(text: str) -> ReplaceTask:
     return ReplaceTask(id="", ticket=0, text=why, tasks=tasks, settled=by)
 
 
-def _ticket(there: _File, group: _Group) -> int | None:
+def _ticket(there: File, group: Group) -> int | None:
     return there.maybe_number(group, "ticket")
 
 
-class _Group(dict[str, Any]):
+class Group(dict[str, Any]):
     """A group in the file, with its place."""
 
     def __init__(self, place: str, values: Mapping[str, Any]):
@@ -97,7 +101,7 @@ class _Group(dict[str, Any]):
         return f"{self.place}.{key}" if self.place else key
 
 
-class _File:
+class File:
     """Reads on after a problem, so that all of them come at once. They're in the order of the file's keys."""
 
     def __init__(self, text: str):
@@ -118,17 +122,17 @@ class _File:
     def wrong(self, place: str, what: str) -> None:
         self.problems.append(f"{place}: {what}")
 
-    def group(self, place: str, value: object, *keys: str) -> _Group:
+    def group(self, place: str, value: object, *keys: str) -> Group:
         if not isinstance(value, dict):
             self.wrong(place, "isn't a group in braces")
-            return _Group(place, {key: _WRONG for key in keys})
-        there = _Group(place, cast(dict[str, Any], value))
+            return Group(place, {key: _WRONG for key in keys})
+        there = Group(place, cast(dict[str, Any], value))
         for key in there:
             if key not in keys:
                 self.wrong(there.at(key), f"there is no such key, only {', '.join(keys)}")
         return there
 
-    def groups(self, there: _Group, key: str, keys: tuple[str, ...], *, needed: bool) -> Iterator[_Group]:
+    def groups(self, there: Group, key: str, keys: tuple[str, ...], *, needed: bool) -> Iterator[Group]:
         place = there.at(key)
         given = self.items(there, key)
         if needed and key not in there:
@@ -138,7 +142,7 @@ class _File:
         for at, one in enumerate(given):
             yield self.group(f"{place}[{at}]", one, *keys)
 
-    def items(self, there: _Group, key: str) -> list[object]:
+    def items(self, there: Group, key: str) -> list[object]:
         value = there.get(key, [])
         if isinstance(value, list):
             return cast(list[object], value)
@@ -146,7 +150,7 @@ class _File:
             self.wrong(there.at(key), "isn't a list in brackets")
         return []
 
-    def text(self, there: _Group, key: str, *, empty: bool = False) -> str:
+    def text(self, there: Group, key: str, *, empty: bool = False) -> str:
         if key not in there:
             self.wrong(there.at(key), "is missing")
             return ""
@@ -162,7 +166,7 @@ class _File:
             self.wrong(place, "is empty")
         return value
 
-    def texts(self, there: _Group, key: str) -> list[str]:
+    def texts(self, there: Group, key: str) -> list[str]:
         """At least one."""
         if key not in there:
             self.wrong(there.at(key), "is missing")
@@ -177,20 +181,20 @@ class _File:
         self.wrong(place, f"{value!r} isn't a whole number")
         return 0
 
-    def maybe_number(self, there: _Group, key: str) -> int | None:
+    def maybe_number(self, there: Group, key: str) -> int | None:
         value = there.get(key)
         return None if value is None or value is _WRONG else self.number(there.at(key), value)
 
-    def numbers(self, there: _Group, key: str) -> tuple[int, ...]:
+    def numbers(self, there: Group, key: str) -> tuple[int, ...]:
         return tuple(self.number(f"{there.at(key)}[{at}]", one) for at, one in enumerate(self.items(there, key)))
 
-    def flag(self, there: _Group, key: str) -> bool:
+    def flag(self, there: Group, key: str) -> bool:
         value = there.get(key, False)
         if not isinstance(value, bool) and value is not _WRONG:
             self.wrong(there.at(key), "isn't true or false")
         return value is True
 
-    def numbered(self, there: _Group, key: str, what: str) -> dict[int, object]:
+    def numbered(self, there: Group, key: str, what: str) -> dict[int, object]:
         """A group whose keys are numbers of something. JSON has them as text."""
         value = there.get(key, {})
         if value is _WRONG:
@@ -204,7 +208,7 @@ class _File:
                 self.wrong(there.at(key), f"{name!r} isn't the number of a {what}")
         return {int(name): one for name, one in given.items() if name.isascii() and name.isdecimal()}
 
-    def rules(self, there: _Group) -> dict[int, str]:
+    def rules(self, there: Group) -> dict[int, str]:
         place = there.at("rules")
         if "rules" not in there:
             self.wrong(place, "is missing")
@@ -216,8 +220,27 @@ class _File:
             self.wrong(f"{place}.0", "a rule's number is 1 or more")
         return rules
 
-    def tasks(self, there: _Group, *, needed: bool) -> tuple[TaskPlan, ...]:
-        keys = ("title", "text", "covers", "fixes", "builds_on", "after", "requires_ci")
+    def kind(self, there: Group) -> TaskKind:
+        value = there.get("kind", WORK)
+        if value in KINDS:
+            return value
+        if value is not _WRONG:
+            self.wrong(there.at("kind"), f"{value!r} is no kind of task. It's one of {', '.join(KINDS)}")
+        return WORK
+
+    def tasks(self, there: Group, *, needed: bool) -> tuple[TaskPlan, ...]:
+        keys = (
+            "title",
+            "text",
+            "covers",
+            "fixes",
+            "builds_on",
+            "after",
+            "requires_ci",
+            "repository",
+            "kind",
+            "command",
+        )
         return tuple(
             TaskPlan(
                 title=self.text(one, "title"),
@@ -227,6 +250,9 @@ class _File:
                 builds_on=self.numbers(one, "builds_on"),
                 after=self.numbers(one, "after"),
                 requires_ci=self.flag(one, "requires_ci"),
+                repository=self.words(one.at("repository"), one.get("repository", ""), empty=True),
+                kind=self.kind(one),
+                command=self.text(one, "command") if "command" in one else None,
             )
             for one in self.groups(there, "tasks", keys, needed=needed)
         )

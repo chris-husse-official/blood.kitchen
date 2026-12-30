@@ -242,7 +242,7 @@ def test_who_has_to_answer_and_doesnt_is_reminded_once(running_swarm: SwarmUnder
     assert f"message {message}" in reminder and "swarm message" in reminder
     (said,) = [line for line in there.says if line.startswith("for you: ")]
     assert "Ada" in said and "without an answer" in said and "how is it going?" in said
-    assert f'swarmcafe chat write {message} "@ada ' in said
+    assert f'swarmcafe chat --project shop write {message} "@ada ' in said
     there.you("#general", "@ada hello?")
     quiet(there)
     assert ends(there, "Ada") == ["failed"] * 3 + ["handed_in"]
@@ -341,15 +341,14 @@ def test_what_a_broken_session_answered_needs_no_other_answer(running_swarm: Swa
 
 def test_a_usage_limit_is_no_try(running_swarm: SwarmUnderTest):
     there = running_swarm
-    script = does(f"fail {json.dumps(LIMIT)}\nnext run\nswarm message {{here}} Hello")
+    script = does(f"fail {json.dumps(LIMIT)}\nswarm message {{here}} Hello")
     there.you("#general", f"@ada hello?\n\n{script}")
     quiet(there)
     assert ends(there, "Ada") == ["interrupted"]
-    (line,) = [line for line in there.says if line.startswith("scripted: the usage limit")]
-    assert "1 answer in the chat waits until" in line
-    there.move_clock(16)
-    quiet(there)
-    assert ends(there, "Ada") == ["interrupted", "handed_in"]
+    assert len(there.told()) == 1 and "is used up" in there.told()[0]
+    there.move_clock(16)  # a small request says that it can be used again
+    there.until(lambda: ends(there, "Ada") == ["interrupted", "handed_in"])
+    assert there.said("#general")[-1] == ("Ada", "Hello")
 
 
 def test_only_the_sessions_of_that_provider_wait(opens: Opens):
@@ -364,8 +363,7 @@ def test_only_the_sessions_of_that_provider_wait(opens: Opens):
         there.you("#dev", "@ada and you?")
         quiet(there)
         assert ends(there, "Ada") == ["interrupted"]
-        (line,) = [line for line in there.says if "the usage limit" in line]
-        assert line.startswith("scripted: ") and "1 answer in the chat waits until" in line
+        assert len(there.told()) == 1 and "The account for scripted is used up" in there.told()[0]
 
 
 @pytest.mark.rule("R11.1-3")

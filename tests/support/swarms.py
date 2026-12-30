@@ -15,11 +15,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -34,17 +35,22 @@ from swarm_cafe.chat.team import HUMAN
 from swarm_cafe.connectors.stand_in import StandIn
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.core import Core
-from swarm_cafe.home import Home
+from swarm_cafe.home import Home, ProjectHome, write_whole
+from swarm_cafe.projects.accounts import Accounts, Asks
+from swarm_cafe.projects.outages import Outages, Reached
+from swarm_cafe.projects.settings import settings_of, write_project
+from swarm_cafe.projects.store import shared_store
 from swarm_cafe.providers import REAL, Provider, Trouble
+from swarm_cafe.repo.central import github_repository
 from swarm_cafe.repo.epics import Epics
-from swarm_cafe.repo.folder import ProjectFolder
-from swarm_cafe.repo.worktrees import Worktrees
+from swarm_cafe.repo.worktrees import worktrees_of
 from swarm_cafe.runner.containers import Containers
-from swarm_cafe.runner.machine import of_namespace
-from swarm_cafe.runner.service import OnGitHub, Pauses
-from swarm_cafe.runner.swarm import Swarm
-from swarm_cafe.settings import Model, read
-from swarm_cafe.store.db import Store
+from swarm_cafe.runner.crew import THINKER, Thinker
+from swarm_cafe.runner.machine import machine_of
+from swarm_cafe.runner.service import OnGitHub, Pauses, _OfVersions  # pyright: ignore[reportPrivateUsage]
+from swarm_cafe.runner.swarm import WAIT, Swarm
+from swarm_cafe.settings import Model
+from swarm_cafe.store.db import Store, take_lock
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
 from tests.repo.conftest import Project
 from tests.support import fake_github
@@ -62,7 +68,10 @@ echo checking
 test ! -e bad || { echo "bad is there"; exit 1; }
 test ! -e left || test ! -e right || { echo "left and right are there"; exit 1; }
 """
+OWNER = {"name": "Olive Owner", "address": "olive@example.com"}  # whose name all commits have
 ONLY_CHECK = {"check": {"command": "sh check.sh"}}  # without a command for the whole suite, an epic stays in CI
+USUAL = {**ONLY_CHECK, "verify": {"command": "sh verify.sh"}}
+TOOLS = {"caches": {"SCRIPTED": "scripted"}}
 # The whole suite. It fails when the file `broken` is there
 VERIFY = """\
 echo testing
@@ -92,14 +101,16 @@ class Scripted:
     def agent(self, model: Model) -> list[str]:
         # the CI agent's container has other package folders
         either = f'"{self._agent}" "$SCRIPTED/{self._agent.name}"'
-        return ["--agent", f"sh -c 'exec python3 \"$(ls {either} 2>/dev/null | head -n 1)\"'"]
+        # and the one that all projects share for questions to a model has none of a project
+        own = f'export SCRIPTED="${{SCRIPTED:-{self._agent.parent}}}"'
+        return ["--agent", f"sh -c '{own}; exec python3 \"$(ls {either} 2>/dev/null | head -n 1)\"'"]
 
     def trouble(self, line: Mapping[str, Any]) -> Trouble | None:
         return REAL["claude"].trouble(line)
 
 
-def scripted(home: Home) -> dict[str, Scripted]:
-    """Two of them, with their agent where the containers of this namespace see it. CI's has it in its own folder."""
+def scripted(home: ProjectHome) -> dict[str, Scripted]:
+    """Two of them, with their agent where the containers of this project see it. CI's has it in its own folder."""
     for caches in (home.caches, home.ci_caches):
         folder = caches / "scripted"
         folder.mkdir(parents=True, exist_ok=True)
@@ -139,32 +150,55 @@ class SwarmUnderTest:
     on_commit: Callable[[], None] = lambda: None
     real: Mapping[str, Provider] = field(default_factory=dict[str, Provider])  # beside the scripted ones
     github: str | None = None  # where the fake GitHub with the project is
+    stop_waiting: threading.Event = field(default_factory=threading.Event)
+    works: bool = False  # something runs, as far as the last `tick` knows
 
     def open(self) -> None:
-        self.home = Home(self.root, self.namespace)
+        self.home = Home(self.root, self.namespace).project("shop")
         providers: dict[str, Provider] = {**scripted(self.home), **self.real}
-        settings = self.settings = read(self.home.config.read_text(), providers)
-        assert settings.project is not None
+        settings = self.settings = settings_of(self.home, providers)
         self.store = Store.open(self.home.database, on_commit=lambda: self.on_commit())
-        self.core = Core(self.store, self.clock, team=settings.team)
-        there = (self.home.repo, self.home.worktrees, settings.project, settings.main_branch, settings.branch_prefix)
         github = self.on_github()
-        self.worktrees = Worktrees(*there, None if github is None else github.access, owners=self.home.owners)
+        access = {name: one.access for name, one in github.items()}
+        self.worktrees = worktrees_of(self.home, settings, access)
+        self.core = Core(
+            self.store, self.clock, team=settings.team, repositories=tuple(self.worktrees.each), needs=settings.needs
+        )
         given = (self.core, settings, self.home, self.worktrees, self.containers, providers, self.clock)
-        self.swarm = _Swarm(*given, self.says.append, github=github)
+        self.lock = take_lock(self.home.of.shared_database, "")
+        self.shared = shared_store(self.home.of, self.lock, self.clock, self.says.append)
+        self.outages = Outages(self.shared, self.clock, self.says.append)
+        self.thinker = Thinker(self.containers, self.home.agents / THINKER, self.home.caches, settings.tools)
+        asks = Asks(providers, self.thinker, self.stop_waiting.set)
+        self.accounts = Accounts(self.home.of, self.clock, self.says.append, self.shared, asks)
+        shares: dict[str, Any] = {
+            "allowed": lambda: settings.limits.coders - self.swarm.coders,
+            "accounts": self.accounts,
+            "stop_waiting": self.stop_waiting,
+            "thinker": self.thinker,
+        }
+        self.swarm = _Swarm(*given, self.says.append, **shares, github=github, pauses=SHORT)
         self.swarm.at = lambda point: self.at(point)
         self.swarm.recover()
 
-    def on_github(self) -> OnGitHub | None:
-        """The way to the project, when it's there."""
+    def on_github(self) -> dict[str, OnGitHub]:
+        """The way to each repository that is there."""
         if self.github is None:
-            return None
-        page = fake_github.PAGE
-        return OnGitHub(self.home, "acme/shop", self.clock, run=_gh, address=self.github, page=page, pauses=SHORT)
+            return {}
+        given: dict[str, Any] = {"run": _gh, "address": self.github, "page": fake_github.PAGE, "pauses": SHORT}
+        return {
+            one.name: OnGitHub(self.home.of, there, self.clock, **given)
+            for one in self.settings.repositories
+            if (there := github_repository(one.address)) is not None
+        }
 
     def close(self) -> None:
         self.swarm.stop()
+        self.accounts.stop()
+        self.thinker.stop()
         self.store.close()
+        self.shared.close()
+        self.lock.close()
 
     def restart(self) -> None:
         self.open()
@@ -184,7 +218,18 @@ class SwarmUnderTest:
         assert done.returncode == -signal.SIGKILL, done.stdout + done.stderr
 
     def tick(self) -> bool:
-        return self.swarm.tick()
+        """As the outer loop does it, which waits when something runs."""
+        if self.works:
+            self.stop_waiting.wait(WAIT)
+        self.stop_waiting.clear()
+        self.accounts.look(self.clock())
+        self.works = self.swarm.tick()
+        self.outages.look([Reached(self.swarm.contact, self.swarm.where)])
+        return self.works
+
+    def told(self) -> list[str]:
+        """What you were told in `#help`."""
+        return [text for _, text in self.shared.help()]
 
     def until(self, condition: Callable[[], object], seconds: float | None = None) -> None:
         end = time.monotonic() + (seconds or self.patience)
@@ -201,16 +246,29 @@ class SwarmUnderTest:
 
     # ---- you ---------------------------------------------------------------------------------------------------------
 
-    def epic(self, *tasks: str | Mapping[str, str], chained: bool = False, text: str = "What it's for") -> int:
+    def epic(
+        self,
+        *tasks: str | Mapping[str, str],
+        chained: bool = False,
+        text: str = "What it's for",
+        repositories: Sequence[str] = (),
+    ) -> int:
         """Started and planned, with one story and its rule, and a task for each script. Gives back its number.
 
-        A script is what the coder does, or what each role does.
+        A script is what the coder does, or what each role does. `repositories`: where each task works, when the
+        project has several.
         """
         epic = self.agreed(text=text)
         number = self.one("SELECT id FROM ticket WHERE parent = ?", epic)
         self.start(epic)
         plans = [
-            i.TaskPlan(f"Task {n}", plan(script), (1,), after=(n - 1,) if chained and n > 0 else ())
+            i.TaskPlan(
+                f"Task {n}",
+                plan(script),
+                (1,),
+                after=(n - 1,) if chained and n > 0 else (),
+                repository=repositories[n] if repositories else "",
+            )
             for n, script in enumerate(tasks)
         ]
         if plans:
@@ -225,7 +283,10 @@ class SwarmUnderTest:
         self.core.run_until_quiet()
 
     def planned(self, story: int, *tasks: i.TaskPlan) -> list[int]:
-        """Gives back their numbers."""
+        """Gives back their numbers. With several repositories, a task that names none is for the first one."""
+        if len(self.worktrees.each) > 1:
+            first = self.settings.repository.name
+            tasks = tuple(replace(one, repository=one.repository or first) for one in tasks)
         made = self.core.created(self._hand(i.Plan, ticket=story, tasks=tasks))
         self.core.run_until_quiet()
         return list(made)
@@ -337,11 +398,11 @@ class SwarmUnderTest:
 
     def told_in(self, run: int) -> list[str]:
         """What its agent was told in each turn."""
-        return _asked(self._lines_of(self.one("SELECT file FROM run WHERE id = ?", run)))
+        return asked(self._lines_of(self.one("SELECT file FROM run WHERE id = ?", run)))
 
     def heard_in(self, run: int) -> str:
         """What its agent's commands printed."""
-        return _printed(self._lines_of(self.one("SELECT file FROM run WHERE id = ?", run)))
+        return printed(self._lines_of(self.one("SELECT file FROM run WHERE id = ?", run)))
 
     def lines(self, ticket: int, run: int = -1, role: str = CODER) -> list[dict[str, Any]]:
         """The file of a run, the last one if nothing else is said."""
@@ -354,11 +415,11 @@ class SwarmUnderTest:
 
     def requests(self, ticket: int, run: int = -1, role: str = CODER) -> list[str]:
         """What the agent was told in each turn."""
-        return _asked(self.lines(ticket, run, role))
+        return asked(self.lines(ticket, run, role))
 
     def heard(self, ticket: int, run: int = -1, role: str = CODER) -> str:
         """What the agent's commands printed."""
-        return _printed(self.lines(ticket, run, role))
+        return printed(self.lines(ticket, run, role))
 
     def gates(self, task: int, gate: str = "check") -> list[int]:
         query = "SELECT ok FROM gate_run WHERE ticket = ? AND gate = ? ORDER BY id"
@@ -371,15 +432,12 @@ class SwarmUnderTest:
     @property
     def service(self) -> StandIn:
         """Where the merge requests are."""
-        there = self.swarm._service.requests  # pyright: ignore[reportPrivateUsage]
-        assert isinstance(there, StandIn)
-        return there
+        return self.service_of(self.settings.repository.name)
 
-    @property
-    def folder(self) -> ProjectFolder:
-        """What the swarm does in the project's folder."""
-        there = self.swarm._folder  # pyright: ignore[reportPrivateUsage]
-        assert isinstance(there, ProjectFolder)
+    def service_of(self, repository: str) -> StandIn:
+        there = self.swarm._service.of(repository).requests  # pyright: ignore[reportPrivateUsage]
+        there = there._there if isinstance(there, _OfVersions) else there  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(there, StandIn)
         return there
 
     def git(self, *args: str) -> str:
@@ -400,16 +458,20 @@ class SwarmUnderTest:
         """The commits of the epic, the first one first."""
         return self.git("log", "--reverse", "--format=%H", f"origin/main..swarm/epic-{epic}").split()
 
+    def made_by(self, commit: str) -> str | None:
+        """Whose work a commit is. Git only knows you."""
+        return self.one("SELECT employee FROM commit_fact WHERE sha = ?", commit)
+
     def files(self, commit: str) -> list[str]:
         return self.git("ls-tree", "-r", "--name-only", commit).split("\n")
 
 
-def _asked(lines: list[dict[str, Any]]) -> list[str]:
+def asked(lines: list[dict[str, Any]]) -> list[str]:
     asked = [line["params"] for line in lines if line.get("method") == "session/prompt"]
     return [one["prompt"][0]["text"] for one in asked]
 
 
-def _printed(lines: list[dict[str, Any]]) -> str:
+def printed(lines: list[dict[str, Any]]) -> str:
     updates = [line["params"]["update"] for line in lines if line.get("method") == "session/update"]
     return "".join(one["content"]["text"] for one in updates if "content" in one)
 
@@ -427,7 +489,7 @@ def plan(script: str | Mapping[str, str]) -> str:
     )
 
 
-def says(*answers: Mapping[str, bool] | str) -> str:
+def says(*answers: Mapping[str, Any] | str) -> str:
     """A part of what you say, with what a model answers when it has to decide what that means: one for each try, and
     the last one from then on. A mapping has what isn't a yes, `wait` waits like `HOLD`, and any other text is raw."""
     runs = [one if isinstance(one, str) else json.dumps(one) for one in answers]
@@ -450,18 +512,61 @@ def team(provider: str = "scripted") -> list[dict[str, str]]:
     return [{"name": name, "role": role, "provider": provider, "model": "one"} for name, role in TEAM.items()]
 
 
-def settings_for(project: Path | str | None, **others: Any) -> str:
-    """`others` come above those that all these tests have."""
-    usual = {
-        "project": project and str(project),
+def own_gates(gates: Mapping[str, Mapping[str, Any]] = USUAL, tools: Mapping[str, Any] = TOOLS) -> dict[str, str]:
+    """The files of a project that has its gates itself, as `configure` gets them. It's only adopted when it has a whole
+    suite: that is what a `swarm.yaml` promises."""
+    commands = {gate: one["command"] for gate, one in gates.items() if "command" in one}
+    files: dict[str, str] = {}
+    recipes: list[str] = []
+    for gate, what in commands.items():
+        if what == f"just {gate}":  # it has that already
+            continue
+        if "\n" in what:
+            files[f"{gate}-lines.sh"], what = what, f"sh {gate}-lines.sh"
+        recipes.append(f"[no-exit-message]\n{gate}:\n    @{what}\n")
+    if recipes:
+        files["justfile"] = "\n".join(recipes)
+    if "verify" in commands:
+        files["swarm.yaml"] = yaml.safe_dump({**_quiet(gates), "tools": dict(tools)})
+    return files
+
+
+def _quiet(gates: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {gate: {key: one[key] for key in one if key == "silence_minutes"} for gate, one in gates.items()}
+
+
+def configure(home: Home, project: str | None, *, name: str = "shop", **others: Any) -> ProjectHome:
+    """Writes the settings of a project with this name, and gives back its home.
+
+    `others` come above those that all these tests have.
+
+    `gates` has for each its `slots` and `silence_minutes`, and its `command`, which is only for `own_gates`. `project`
+    is the address of the only repository, with `main_branch` and `merge`. None: there is no project yet."""
+    given = {
         "protected": ["docs/design/**"],
         "default_provider": "scripted",
         "providers": {},
         "employees": [{"name": "Ada", "role": "coder", "provider": "scripted", "model": "one high"}, *team()],
-        "gates": {**ONLY_CHECK, "verify": {"command": "sh verify.sh"}},
-        "tools": {"caches": {"SCRIPTED": "scripted"}},
+        "gates": USUAL,
+        "tools": TOOLS,
+        "author": OWNER,
+    } | others
+    gates: dict[str, dict[str, Any]] = given.pop("gates")
+    shared = {
+        "limits": given.pop("limits", {}),
+        "slots": {gate: one["slots"] for gate, one in gates.items() if "slots" in one},
     }
-    return yaml.safe_dump(usual | others)
+    write_whole(home.shared, yaml.safe_dump(shared), 0o644)
+    there = home.project(name)
+    shutil.rmtree(there.settings, ignore_errors=True)
+    if project is None:
+        return there
+    repository = {"name": name, "address": str(project), "branch": given.pop("main_branch", "main")}
+    repository |= {"merge": given.pop("merge")} if "merge" in given else {}
+    where = {key: one[key] for one in gates.values() for key in one if key == "where"}
+    text = yaml.safe_dump({**_quiet(gates), "tools": given.pop("tools")})
+    write_project(there, yaml.safe_dump({"repositories": [repository], **where, **given}), text)
+    return there
 
 
 @contextmanager
@@ -474,28 +579,48 @@ def swarm(
     namespace: str = "default",
     patience: float = PATIENCE,
     on_github: FakeGitHub | None = None,
+    imported: bool = False,
+    also: str | None = None,
     **settings: Any,
 ) -> Generator[SwarmUnderTest]:
-    """The project gets a check and a whole suite. `on_github`: it's there, and not in a folder."""
-    project.save({"check.sh": CHECK, "verify.sh": VERIFY}, "a check")
+    """The project gets a check and a whole suite. `on_github`: it's there, and not on another remote. `imported`: what
+    they are is only in the settings, as it always is with several repositories. `also`: the name of a second one."""
+    imported = imported or also is not None
+    if also is not None:
+        others = {"shop": project.address, also: Project(tmp_path / also).address}
+        settings["repositories"] = [{"name": name, "address": address} for name, address in others.items()]
+        settings.setdefault("protected", ["shop/docs/design/**"])
+    gates = {} if imported else own_gates(settings.get("gates", USUAL), settings.get("tools", TOOLS))
+    project.save({"check.sh": CHECK, "verify.sh": VERIFY, **gates}, "a check")
     home = Home(tmp_path / "home", namespace)
-    home.create()
-    home.config.write_text(settings_for(project.path, **settings))
+    configure(home, project.address, **settings)
     for provider in ("scripted", "other"):
         home.save_sign_in(provider, SECRET)
     there = SwarmUnderTest(home.root, containers, says, namespace=namespace, patience=patience)
     if on_github is not None:
         there.github = on_github.url
-        home.config.write_text(settings_for("https://github.com/acme/shop", **settings))
+        configure(home, "https://github.com/acme/shop", **settings)
         home.save_sign_in("github", '{"way": "account"}')
+    if imported:
+        for gate, one in settings.get("gates", USUAL).items():
+            if "command" in one:
+                write_whole(home.project("shop").settings / "gates" / gate, f"cd shop\n{one['command']}\n", 0o755)
+    with running(there):
+        yield there
+
+
+@contextmanager
+def running(there: SwarmUnderTest) -> Generator[SwarmUnderTest]:
+    """From its start to its end, at which nothing may have gone wrong."""
     there.open()
+    says, home = there.says, Home(there.root, there.namespace)
     try:
         yield there
         refused = there.all("SELECT ticket, transition, assumption FROM refusal")
         assert refused == [], f"the database refused something: {refused}"
         assert not [line for line in says if "bug" in line], says
     except BaseException:
-        of_namespace(home, {}).clean()  # a test that fails can leave what a killed swarm has started
+        machine_of(home, {}).clean()  # a test that fails can leave what a killed swarm has started
         raise
     finally:
         there.close()

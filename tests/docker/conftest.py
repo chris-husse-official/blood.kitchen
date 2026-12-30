@@ -11,14 +11,13 @@ from typing import Any
 import pytest
 
 from swarm_cafe.home import Home
-from swarm_cafe.providers import REAL
 from swarm_cafe.repo.worktrees import Checkout
 from swarm_cafe.runner.containers import Job, package_folders
 from swarm_cafe.runner.crew import Crew, what_it_sees
 from swarm_cafe.runner.docker import LABEL, Docker
-from swarm_cafe.settings import read
 from tests.docker.image import TOOLS, USER, Sharing, shared
 from tests.repo.conftest import EPIC, Manager, Project
+from tests.support.settings import made
 from tests.support.swarms import SwarmUnderTest, swarm
 
 pytest.register_assert_rewrite("tests.support.detours")
@@ -45,7 +44,7 @@ class own_namespace:
 
     def __enter__(self) -> tuple[Docker, str]:
         self.name = f"test-{secrets.token_hex(4)}"
-        self.docker = Sharing(self.name, USER)
+        self.docker = Sharing(self.name, "shop", USER)
         return self.docker, self.name
 
     def __exit__(self, *_: object) -> None:
@@ -56,9 +55,9 @@ class own_namespace:
 @contextmanager
 def real_swarm(tmp_path: Path, project: Project, **settings: Any) -> Generator[SwarmUnderTest]:
     """In a namespace of its own, with real containers."""
+    settings["tools"] = {"setup": list(TOOLS.setup)} | settings.get("tools", {"caches": {"SCRIPTED": "scripted"}})
     with own_namespace() as (containers, name):
         with swarm(tmp_path, project, containers=containers, says=[], namespace=name, **settings) as there:
-            containers.build(there.settings.tools)
             yield there
 
 
@@ -74,7 +73,7 @@ def namespace() -> str:
 
 @pytest.fixture(scope="session")
 def real(namespace: str) -> Generator[Docker]:
-    there = Sharing(namespace, USER)
+    there = Sharing(namespace, "shop", USER)
     assert there.problems() == []
     there.build(TOOLS)
     yield there
@@ -90,15 +89,14 @@ class Place:
     """A worktree, and jobs in it, each of an agent that is a coder."""
 
     def __init__(self, real: Docker, folder: Path, namespace: str):
-        self.home = Home(folder / "home", namespace)
-        self.home.create()
+        self.home = Home(folder / "home", namespace).project("shop")
+        self.home.of.create()
         self.home.save_sign_in("claude", "a secret")
         project = Project(folder / "project")
-        manager = Manager(self.home.folder, str(project.path))
+        manager = Manager(self.home.folder, project.address)
         self.checkout: Checkout = manager.prepare(EPIC, 1)
         _, self.variables = package_folders(self.home.caches, TOOLS)
-        caches = "{" + ", ".join(f"{variable}: {name}" for variable, name in TOOLS.caches.items()) + "}"
-        self.crew = Crew(real, self.home, read(f"tools: {{caches: {caches}}}", REAL))
+        self.crew = Crew(real, self.home, made(gates={"tools": {"caches": dict(TOOLS.caches)}}))
         self._number = 0
 
     def job(self, *command: str, secrets: Mapping[str, str] = {}) -> Job:  # noqa: B006
@@ -113,7 +111,7 @@ class Place:
 
     def unprotected(self, image: str, *command: str) -> Ended:
         """The same in an ordinary container, in which everything can be written."""
-        mounts = what_it_sees(self.home, TOOLS)
+        mounts = what_it_sees(self.home, made(), TOOLS)
         options = [f"--mount=type=bind,source={mount.source},target={mount.source}" for mount in mounts]
         user = f"--user={USER[0]}:{USER[1]}"
         asked = ["docker", "run", "--rm", user, *options, f"--workdir={self.checkout.path}", image, *command]

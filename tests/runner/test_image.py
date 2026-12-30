@@ -38,25 +38,28 @@ def test_the_command_of_agents_is_on_the_path(tmp_path: Path):
 
 
 def test_the_name_changes_with_what_is_in_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    name = image.name("default", RUST)
-    assert name == image.name("default", RUST)
+    name = image.name("default", "shop", RUST)
+    assert name == image.name("default", "shop", RUST)
     others = [
-        image.name("other", RUST),
-        image.name("default", Tools("rust:2-slim", RUST.setup, {})),
-        image.name("default", Tools(RUST.base, RUST.setup[:1], {})),
+        image.name("other", "shop", RUST),
+        image.name("default", "web", RUST),
+        image.name("default", None, RUST),
+        image.name("default", "shop", Tools("rust:2-slim", RUST.setup, {})),
+        image.name("default", "shop", Tools(RUST.base, RUST.setup[:1], {})),
     ]
     shutil.copytree(image.SOURCE, tmp_path / "inside")
     monkeypatch.setattr(image, "SOURCE", tmp_path / "inside")
-    assert image.name("default", RUST) == name
+    assert image.name("default", "shop", RUST) == name
     (tmp_path / "inside" / "gate.py").write_text("print('another')")
-    assert len({name, *others, image.name("default", RUST)}) == 5
+    assert len({name, *others, image.name("default", "shop", RUST)}) == 7
     # package folders are mounted, so they aren't part of it
-    assert image.name("other", Tools(RUST.base, RUST.setup, {"CARGO_HOME": "cargo"})) == image.name("other", RUST)
+    with_folder = Tools(RUST.base, RUST.setup, {"CARGO_HOME": "cargo"})
+    assert image.name("other", "shop", with_folder) == image.name("other", "shop", RUST)
 
 
 @pytest.mark.parametrize("namespace", ["default", "-a", "_.b", "A" * 250])
 def test_every_namespace_can_have_an_image(namespace: str):
-    assert re.fullmatch(r"swarm-cafe:\w[\w.-]{0,127}", image.name(namespace, RUST), re.ASCII)
+    assert re.fullmatch(r"swarm-cafe:\w[\w.-]{0,127}", image.name(namespace, "shop", RUST), re.ASCII)
 
 
 def test_the_end_of_all_processes_is_refused_outside_of_a_container(monkeypatch: pytest.MonkeyPatch):

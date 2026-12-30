@@ -10,19 +10,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from swarm_cafe.core import shown
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.choose import choose
 from swarm_cafe.workflow.epic import unwritten
-from swarm_cafe.workflow.shared import has_to_act
-from swarm_cafe.workflow.types import OWNER, Facts, Level, Machine, State
+from swarm_cafe.workflow.shared import builds_on_done, has_to_act
+from swarm_cafe.workflow.types import OWNER, WAIT, Facts, Level, Machine, State
 
 type UsedAs = Literal["agreement", "approval", "answer"]
 
 
 @dataclass(frozen=True)
 class LlmQuestion:
-    """All transitions of a ticket that a model has to decide at this moment, or whether a comment asks something."""
+    """All transitions of a ticket that a model has to decide at this moment, whether a comment asks something, or how
+    much a review wants changed."""
 
     id: int
     ticket: int
@@ -32,6 +32,7 @@ class LlmQuestion:
     given: Mapping[str, Any]  # what the model gets to read
     since: datetime
     comment: int | None = None  # on the merge request: does it ask something? Without transitions, that is all
+    review: bool = False  # it's no comment but a review, and the only question is how much it wants changed
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,9 @@ def waits_for_you(facts: Facts) -> UsedAs | None:
             return "approval" if facts.epic.approval == "owner" else None
         asked = facts.question.asked if facts.question is not None else None
         return "answer" if asked == OWNER and me.id not in facts.answered else None
+    if me.kind == WAIT:  # you can say that it's there at any time once it has begun, also while the epic is blocked
+        begun = me.state == State.READY and builds_on_done(facts)
+        return "answer" if begun and facts.latest("waited") is None else None
     # once it's Ready, a yes to what changed counts at once. So the product manager judges it, and not a model
     backlog = me.level == Level.EPIC and me.state == State.BACKLOG and not me.from_improvement
     return "agreement" if backlog and unwritten(facts) is None else None
@@ -124,22 +128,23 @@ def questions(
         if (row["about"], transitions) == (facts.about, still_open):
             found.append(_question(row, transitions))
     alone = con.execute(
-        """SELECT q.*, v.at FROM llm_question q JOIN event v ON v.id = q.id JOIN change_request r ON r.id = q.comment
-          WHERE q.transitions = '[]' AND r.asks IS NULL ORDER BY q.id"""
+        """SELECT q.*, v.at, r.kind FROM llm_question q JOIN event v ON v.id = q.id
+          JOIN change_request r ON r.id = q.comment
+          WHERE q.transitions = '[]' AND iif(r.kind = 'review', r.size IS NULL AND r.state = 'open', r.asks IS NULL)
+          ORDER BY q.id"""
     )
-    return found + [_question(row, ()) for row in alone]
+    return found + [_question(row, (), review=row["kind"] == "review") for row in alone]
 
 
-def _question(row: sqlite3.Row, transitions: tuple[str, ...]) -> LlmQuestion:
+def _question(row: sqlite3.Row, transitions: tuple[str, ...], *, review: bool = False) -> LlmQuestion:
     there = (row["id"], row["ticket"], row["visit"], row["about"], transitions, json.loads(row["given"]))
-    return LlmQuestion(*there, datetime.fromisoformat(row["at"]), row["comment"])
+    return LlmQuestion(*there, datetime.fromisoformat(row["at"]), row["comment"], review)
 
 
 def waiting(con: sqlite3.Connection, machines: Mapping[Level, Machine], refused: Collection[int]) -> list[Waiting]:
     """What each open ticket waits for that nobody is working on, in the order of the epics."""
     found: list[Waiting] = []
     asked = {question.ticket: question for question in questions(con, machines, refused) if question.transitions}
-    in_the_way = shown.in_the_way(con)
     rows = con.execute(
         """SELECT t.id, t.waits_for, v.at, p.until FROM ticket t LEFT JOIN pause p ON p.ticket = t.id
           JOIN ticket e ON e.id = t.epic JOIN event v ON v.id = t.waits_since
@@ -161,7 +166,5 @@ def waiting(con: sqlite3.Connection, machines: Mapping[Level, Machine], refused:
                 reason = choice.waits_for or reason
             elif ticket in facts.answered:
                 reason = choice.asked["answered"].reason
-            if in_the_way and (facts.ticket.level, facts.ticket.state) == (Level.EPIC, State.RELEASE):
-                reason = str(in_the_way)
         found.append(Waiting(ticket, role, reason, datetime.fromisoformat(at), not_before))
     return found

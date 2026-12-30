@@ -11,18 +11,21 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO, override
+from unittest.mock import patch
 
 from checks import stamp
 from swarm_cafe.cli import run
-from swarm_cafe.home import Home
-from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed, Job, Mount, Process
-from swarm_cafe.runner.docker import Docker
-from swarm_cafe.settings import Settings, Tools
-from swarm_cafe.store.versions import CHAIN
+from swarm_cafe.home import Home, ProjectHome
+from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed, Image, Job, Mount, Process
+from swarm_cafe.runner.docker import Docker, DockerContainer
+from swarm_cafe.settings import Tools
+from swarm_cafe.store.db import reading
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN
 from tests.support.containers import Local, Room
 from tests.support.gates import Clock
-from tests.support.swarms import Scripted, scripted, settings_for
+from tests.support.projects import WithScripted
+from tests.support.swarms import Scripted, configure, scripted
 
 
 class Machine(Local):
@@ -38,12 +41,13 @@ class Machine(Local):
     def problems(self) -> list[str]:
         return self.wrong
 
-    def build(self, tools: Tools) -> None:
+    def build(self, tools: Tools) -> Image:
         if self.unbuildable:
             raise BuildFailed(self.unbuildable)
+        return super().build(tools)
 
-    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...]) -> Room:
-        room = super().begin(name, folder, mounts)
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...], image: Image) -> Room:
+        room = super().begin(name, folder, mounts, image)
         run = room.run
 
         def stuck(job: Job, on_line: Callable[[str], None]) -> Process:
@@ -114,10 +118,11 @@ class Commands:
     def home(self, namespace: str = "default") -> Home:
         return Home(self.root, namespace)
 
-    def configure(self, project: Path | None, namespace: str = "default", **others: object) -> None:
-        home = self.home(namespace)
-        home.folder.mkdir(parents=True, exist_ok=True)
-        home.config.write_text(settings_for(project, **others))
+    def project(self, namespace: str = "default") -> ProjectHome:
+        return self.home(namespace).project("shop")
+
+    def configure(self, project: str | None, namespace: str = "default", **others: Any) -> None:
+        configure(self.home(namespace), project, **others)
 
     def __call__(
         self, *arguments: str, stdin: str | TextIO = "", when: Mapping[str, Callable[[], object]] | None = None
@@ -128,11 +133,20 @@ class Commands:
         code = self._run(list(arguments), out, err, typed)
         return Ended(code, out.getvalue(), err.getvalue())
 
-    def containers(self, namespace: str, settings: Settings) -> Containers:
+    def start(self, namespace: str = "default") -> Ended:
+        """`serve` until everything has started, and then it's stopped."""
+        return self("serve", "--namespace", namespace, when={"is running": ctrl_c})
+
+    def told(self, namespace: str = "default") -> str:
+        """What you were told in `#help`."""
+        with reading(self.home(namespace).shared_database, SHARED_CHAIN) as con:
+            return "\n".join(row["text"] for row in con.execute("SELECT text FROM chat_message ORDER BY id"))
+
+    def containers(self, namespace: str, project: str | None) -> Containers:
         return self.machine(namespace)
 
     def providers(self, namespace: str) -> dict[str, Scripted]:
-        return scripted(Home(self.root.parent / "agents", "default"))
+        return scripted(Home(self.root.parent / "agents", "default").project("shop"))
 
     @contextmanager
     def serving(self, namespace: str = "default") -> Generator[subprocess.Popen[str]]:
@@ -153,28 +167,44 @@ class Commands:
     def _run(self, arguments: list[str], out: TextIO, err: TextIO, stdin: TextIO) -> int:
         named = arguments.index("--namespace") + 1 if "--namespace" in arguments else None
         providers = self.providers("default" if named is None else "".join(arguments[named : named + 1]))
-        return run(
-            arguments,
-            root=self.root,
-            containers=self.containers,
-            providers=providers,
-            clock=self.clock,
-            out=out,
-            err=err,
-            stdin=stdin,
-            chain=self.chain,
-            github=self.github,
-        )
+        with patch("swarm_cafe.cli.Projects", WithScripted):  # for those that are added
+            return run(
+                arguments,
+                root=self.root,
+                containers=self.containers,
+                providers=providers,
+                clock=self.clock,
+                out=out,
+                err=err,
+                stdin=stdin,
+                chain=self.chain,
+                github=self.github,
+            )
+
+
+class WithAgent(Docker):
+    """Its containers belong to no project, so they have none of its package folders. They see the scripted agent all
+    the same, as the image has the real ones."""
+
+    def __init__(self, namespace: str, agent: Path):
+        super().__init__(namespace, None, (os.getuid(), os.getgid()))
+        self._agent = agent
+
+    @override
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...], image: Image) -> DockerContainer:
+        return super().begin(name, folder, (*mounts, Mount(self._agent, writable=True)), image)
 
 
 class RealCommands(Commands):
     """With Docker. The scripted agents are where the containers of a namespace see them."""
 
-    def containers(self, namespace: str, settings: Settings) -> Containers:
-        return Docker(namespace, (os.getuid(), os.getgid()))
+    def containers(self, namespace: str, project: str | None) -> Containers:
+        if project is None:
+            return WithAgent(namespace, self.project(namespace).caches / "scripted")
+        return Docker(namespace, project, (os.getuid(), os.getgid()))
 
     def providers(self, namespace: str) -> dict[str, Scripted]:
-        return scripted(self.home(namespace))
+        return scripted(self.project(namespace))
 
 
 def serve(file: str, namespace: str) -> None:

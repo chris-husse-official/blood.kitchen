@@ -1,17 +1,18 @@
 """Has a coder build one task in a repository of yours: `python -m checks.try_task <repository> <task-file>`.
 
 It plays everybody but the coder: the epic with your yes, the plan, and both reviews. You answer the coder's
-questions. Everything happens in a namespace of its own, and the repository is only read.
+questions. Everything happens in a namespace of its own, and the repository is only read: a project is a remote, so this
+serves a copy of it to this machine while it runs.
 """
 
 import argparse
-import json
 import os
 import re
 import shlex
 import signal
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -19,25 +20,40 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import unquote, urlsplit
+
+import yaml
 
 from swarm_cafe import cli
 from swarm_cafe.core import inputs as i
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.shown import Task
-from swarm_cafe.home import Damaged, Home
+from swarm_cafe.home import Damaged, Home, ProjectHome, remove_folder
+from swarm_cafe.projects.accounts import Accounts, Asks
+from swarm_cafe.projects.adding import hidden
+from swarm_cafe.projects.projects import IDLE
+from swarm_cafe.projects.settings import project_text, settings_of, write_project
+from swarm_cafe.projects.store import Refusal as DatabaseRefusal
+from swarm_cafe.projects.store import migrated_store
 from swarm_cafe.providers import REAL, Provider
 from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.git import GitFailed
-from swarm_cafe.repo.worktrees import Worktrees
+from swarm_cafe.repo.worktrees import has_scripts, worktrees_of
 from swarm_cafe.runner.containers import BuildFailed, Containers, ContainersFailed
+from swarm_cafe.runner.crew import Thinker
 from swarm_cafe.runner.docker import Docker
-from swarm_cafe.runner.swarm import IDLE, Swarm
-from swarm_cafe.settings import DEFAULT, Settings, Wrong, read
+from swarm_cafe.runner.gates import gates_in
+from swarm_cafe.runner.swarm import WAIT, Swarm
+from swarm_cafe.settings import GATES_YAML, Repository, Settings, Wrong
 from swarm_cafe.store.db import Store, StoreInUse, take_lock
 from swarm_cafe.store.versions import CHAIN, Chain
-from swarm_cafe.workflow.types import CODER, DEV_LEAD, OWNER, QA_LEAD, Level, State
+from swarm_cafe.workflow.types import CODER, DEV_LEAD, GATES, OWNER, QA_LEAD, Level, State
+from tests.support.git_daemon import daemon
 
 REVIEWERS = {State.CODE_REVIEW: DEV_LEAD, State.QA_REVIEW: QA_LEAD}
+
+
+_SERVED = re.compile(r"git://127\.0\.0\.1:\d+/[^\s'\"]*")  # an address of `git daemon`
 
 
 class Refusal(Exception):
@@ -54,7 +70,7 @@ def main() -> int:
     return run(
         sys.argv[1:],
         root=Path.home() / ".swarmcafe",
-        containers=lambda namespace, settings: Docker(namespace, (os.getuid(), os.getgid())),
+        containers=lambda namespace, project: Docker(namespace, project, (os.getuid(), os.getgid())),
         providers=REAL,
         clock=lambda: datetime.now(UTC),
         variables=os.environ,
@@ -67,7 +83,7 @@ def run(
     arguments: list[str],
     *,
     root: Path,
-    containers: Callable[[str, Settings], Containers],
+    containers: Callable[[str, str | None], Containers],
     providers: Mapping[str, Provider],
     clock: Callable[[], datetime],
     variables: Mapping[str, str],
@@ -89,11 +105,10 @@ def run(
         wanted = _wanted(given.task_file)
         repository = _repository(given.repository)
         home = _home(root, repository, say)
-        settings = _settings(home, repository, providers)
-        command = settings.gates["check"].command
-        assert command is not None  # only `verify` can be without one
-        if (wrong := missing(command, repository, settings.main_branch)) is not None:
-            raise Refusal(f"check's command doesn't fit the project: {wrong}. Set gates.check.command in {home.config}")
+        settings = _settings(home, providers)
+        if (wrong := missing(_check(home, settings, repository), repository, settings.repository.branch)) is not None:
+            where, how = home.settings / GATES / "check", f"cd {settings.repository.name} && <your command>"
+            raise Refusal(f"check's command doesn't fit the project: {wrong}. Write another one into {where}: `{how}`")
         names = {employee.model.provider for employee in settings.employees if employee.role == CODER}
         used = [providers[name] for name in sorted(names)]
         for provider in used:
@@ -112,22 +127,35 @@ def run(
         )
         if ready != 0:
             return 1
-        docker = containers(home.namespace, settings)
-        docker.build(settings.tools)
+        docker = containers(home.namespace, home.name)
         with _store(home, clock(), say, chain) as store:
             try:
-                place = (home.repo, home.worktrees, str(repository), settings.main_branch, settings.branch_prefix)
-                core = Core(store, clock, team=settings.team)
-                worktrees = Worktrees(*place, owners=home.owners)
-                swarm = Swarm(core, settings, home, worktrees, docker, providers, clock, say, only_coders=True)
-                swarm.recover()
-                trying = _Try(store, core, swarm, Epics(worktrees), stdin, say)
-                task = trying.task(wanted)
-                stopped = trying.until_merged(task, used)
+                worktrees = worktrees_of(home, settings)
+                core = Core(store, clock, team=settings.team, repositories=tuple(worktrees.each))
+                there = (core, settings, home, worktrees, docker, providers, clock, say)
+                thinker = Thinker(containers(home.namespace, None), home.of.thinker, home.caches, settings.tools)
+                happened = threading.Event()
+                accounts = Accounts(home.of, clock, say, asks=Asks(providers, thinker, happened.set))
+                swarm = Swarm(
+                    *there,
+                    allowed=lambda: settings.limits.coders - swarm.coders,
+                    accounts=accounts,
+                    stop_waiting=happened,
+                    thinker=thinker,
+                    only_coders=True,
+                )
+                try:
+                    swarm.recover()
+                    trying = _Try(store, core, swarm, accounts, clock, happened, Epics(worktrees), stdin, say)
+                    task = trying.task(wanted)
+                    stopped = trying.until_merged(task, used)
+                finally:
+                    accounts.stop()
+                    thinker.stop()
                 return _result(store, core, home, repository, settings, task, stopped, say)
             finally:
                 docker.clean()
-    except (Refusal, cli.Refusal, Damaged, BuildFailed, ContainersFailed, GitFailed, OSError) as refused:
+    except (Refusal, DatabaseRefusal, Damaged, BuildFailed, ContainersFailed, GitFailed, OSError) as refused:
         say(str(refused))
         return 1
     except KeyboardInterrupt:  # before any work runs
@@ -151,27 +179,97 @@ def _repository(path: Path) -> Path:
     return path
 
 
-def _home(root: Path, repository: Path, say: Callable[[str], None]) -> Home:
-    """Of a namespace that belongs to this repository, with its settings."""
+def _home(root: Path, repository: Path, say: Callable[[str], None]) -> ProjectHome:
+    """Of a namespace that belongs to this repository, with its settings and a new copy of it."""
     home = Home(root, "try-" + re.sub(r"[^A-Za-z0-9._-]", "-", repository.name))
-    if home.create():
-        project = json.dumps(str(repository), ensure_ascii=False)  # which YAML reads too
-        home.config.write_text(DEFAULT.replace("project: null ", f"project: {project} ", 1), encoding="utf-8")
-        say(f"Its settings are in {home.config}. `tools` there has to have what the project needs.")
-    return home
+    home.create()
+    copy = home.folder / "repository.git"
+    address = daemon().address(copy)
+    if there := home.projects():
+        file = there[0].settings / "project.yaml"
+        text = file.read_text()
+        its = _belongs_to(copy, text)
+        if its is None:
+            named = _address_in(text)
+            address = "no address" if named is None else f"the address {hidden(named)}"
+            raise Refusal(
+                f"{file} has {address}, which isn't one of a copy that this serves, so nobody can say to which "
+                f"repository the namespace {home.namespace} belongs. If it's {repository}, write "
+                f"{daemon().address(repository)} there. Otherwise remove it with `swarmcafe remove{home.option}`"
+            )
+        if its != repository:
+            raise Refusal(
+                f"the namespace {home.namespace} belongs to {its} already, which has the same folder name. "
+                f"Rename one of the two folders, or remove it with `swarmcafe remove{home.option}`"
+            )
+        _copy(repository, copy)
+        file.write_text(_SERVED.sub(address, text))  # each time it's served at another port
+        return there[0]
+    _copy(repository, copy)
+    project = home.project("project")
+    write_project(project, project_text([Repository("project", address, "main", "rebase")]), GATES_YAML)
+    say(f"Its settings are in {home.settings}. `tools` in gates.yaml has to have what the project needs.")
+    return project
 
 
-def _settings(home: Home, repository: Path, providers: Mapping[str, Provider]) -> Settings:
+def _new(copy: Path) -> Path:
+    """The next copy, until it's in the place of this one."""
+    return copy.with_name(f"{copy.name}.new")
+
+
+def _belongs_to(copy: Path, project: str) -> Path | None:
+    """The repository of a namespace that is there. `project`: its settings, which once named the repository itself."""
+    if there := next((one for one in (copy, _new(copy)) if one.exists()), None):
+        its = _git(there, "config", "remote.origin.url")
+        return None if its is None else Path(its.removesuffix("\n"))
+    served = _SERVED.search(project)
+    return None if served is None else Path(unquote(urlsplit(served[0]).path))
+
+
+def _address_in(project: str) -> str | None:
+    """The one in these settings, which can be broken by hand."""
     try:
-        settings = read(home.config.read_text(encoding="utf-8"), providers)
+        return str(yaml.safe_load(project)["repositories"][0]["address"])
+    except yaml.YAMLError, KeyError, IndexError, TypeError:
+        return None
+
+
+def _copy(repository: Path, to: Path) -> None:
+    """Its branches and tags as they are now."""
+    new = _new(to)
+    if new.exists():
+        remove_folder(new)
+    done = subprocess.run(
+        ["git", "clone", "--quiet", "--bare", str(repository), str(new)], capture_output=True, text=True
+    )
+    if done.returncode != 0:
+        raise Refusal(f"{repository} couldn't be copied: {done.stderr.strip()}")
+    if to.exists():
+        remove_folder(to)
+    new.rename(to)
+
+
+def _settings(home: ProjectHome, providers: Mapping[str, Provider]) -> Settings:
+    try:
+        return settings_of(home, providers)
     except Wrong as wrong:
-        raise Refusal(f"{wrong}\nCorrect that in {home.config}") from None
-    if settings.project is None or Path(settings.project).resolve() != repository:
-        raise Refusal(
-            f"the namespace {home.namespace} belongs to {settings.project} already, which has the same folder name. "
-            f"Rename one of the two folders, or remove it with `swarmcafe remove{home.option}`"
-        )
-    return settings
+        raise Refusal(f"{wrong}\nCorrect that in {home.of.settings}") from None
+
+
+def _check(home: ProjectHome, settings: Settings, repository: Path) -> str:
+    """What check runs, as the project and the settings are now."""
+
+    def text(where: str, name: str) -> str | None:
+        if where != GATES:
+            return _git(repository, "cat-file", "blob", f"{settings.repository.branch}:{name}")
+        file = home.settings / GATES / name
+        return file.read_text() if file.exists() else None
+
+    names = [settings.repository.name, *([GATES] if has_scripts(home) else [])]
+    try:
+        return gates_in(text, names, settings, home).check
+    except Wrong as wrong:
+        raise Refusal(str(wrong)) from None
 
 
 def missing(command: str, repository: Path, branch: str) -> str | None:
@@ -213,9 +311,9 @@ def _git(repository: Path, *arguments: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def _sign_in(home: Home, provider: Provider, variables: Mapping[str, str]) -> None:
+def _sign_in(home: ProjectHome, provider: Provider, variables: Mapping[str, str]) -> None:
     """Only this command copies one. The namespaces of the product share nothing."""
-    default = Home(home.root, "default")
+    default = Home(home.of.root, "default")
     secret = variables.get(provider.secret_variable, "").strip() or default.sign_in(provider.name)
     if secret is None:
         raise Refusal(f"there is no sign-in for {provider.name}. {_how_to_sign_in(provider)}")
@@ -227,13 +325,13 @@ def _how_to_sign_in(provider: Provider) -> str:
 
 
 @contextmanager
-def _store(home: Home, now: datetime, say: Callable[[str], None], chain: Chain) -> Generator[Store]:
+def _store(home: ProjectHome, now: datetime, say: Callable[[str], None], chain: Chain) -> Generator[Store]:
     try:
         lock = take_lock(home.database, f"`just try-task`, process {os.getpid()}")
     except StoreInUse as used:
         who = used.holder or "another process"
         raise Refusal(f"the namespace {home.namespace} is in use by {who}. Stop that first") from None
-    with lock, cli.migrated_store(home, lock, now, say, chain) as store:
+    with lock, migrated_store(home, lock, now, say, chain) as store:
         yield store
 
 
@@ -241,10 +339,25 @@ def _store(home: Home, now: datetime, say: Callable[[str], None], chain: Chain) 
 
 
 class _Try:
-    def __init__(self, store: Store, core: Core, swarm: Swarm, epics: Epics, stdin: TextIO, say: Callable[[str], None]):
+    def __init__(
+        self,
+        store: Store,
+        core: Core,
+        swarm: Swarm,
+        accounts: Accounts,
+        clock: Callable[[], datetime],
+        happened: threading.Event,
+        epics: Epics,
+        stdin: TextIO,
+        say: Callable[[str], None],
+    ):
+        """`happened`: what the swarm sets when it would do something."""
         self._store = store
         self._core = core
         self._swarm = swarm
+        self._accounts = accounts
+        self._clock = clock
+        self._happened = happened
         self._epics = epics
         self._stdin = stdin
         self._say = say
@@ -289,6 +402,8 @@ class _Try:
         with cli.ctrl_c(self._say) as stop:
             try:
                 while not stop.is_set():
+                    self._happened.clear()
+                    self._accounts.look(self._clock())
                     runs = self._swarm.tick()
                     self._play()
                     now = self._core.task(task)
@@ -303,7 +418,9 @@ class _Try:
                         self._hand_in(i.Reply, ticket=task, role=OWNER, text=answer)
                     elif refused := self._refused(providers):
                         return f"{refused.name} refused the sign-in. {_how_to_sign_in(refused)}"
-                    elif not runs and now.state != State.DONE:
+                    elif runs:
+                        self._happened.wait(WAIT)
+                    elif now.state != State.DONE:
                         stop.wait(IDLE)
                 return "you stopped it"
             finally:
@@ -338,8 +455,7 @@ class _Try:
         return None
 
     def _refused(self, providers: list[Provider]) -> Provider | None:
-        waiting = {name for name, wait in self._core.providers_waiting().items() if wait.reason == "sign_in"}
-        return next((provider for provider in providers if provider.name in waiting), None)
+        return next((provider for provider in providers if self._accounts.is_refused(provider.name)), None)
 
     def _commit(self, task: int) -> str:
         """The last one that was handed in."""
@@ -357,7 +473,7 @@ class _Try:
 def _result(
     store: Store,
     core: Core,
-    home: Home,
+    home: ProjectHome,
     repository: Path,
     settings: Settings,
     number: int,

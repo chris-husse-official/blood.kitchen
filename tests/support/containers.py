@@ -24,6 +24,7 @@ from swarm_cafe.runner import image
 from swarm_cafe.runner.containers import (
     Containers,
     ContainersFailed,
+    Image,
     Job,
     Mount,
     Process,
@@ -44,26 +45,31 @@ class Local(Containers):
         self.running: dict[str, Process] = {}  # the last one with each name
         self.there: dict[str, Room] = {}
         self.begun: list[str] = []  # the names of all containers that there ever were
+        self.rooms: list[Room] = []  # the containers themselves
+        self.built: list[Tools] = []  # from which there is an image
         self.broken = False  # as when Docker isn't running
         self._mark = uuid.uuid4().hex[:12]
         self._older = processes()  # none of them is of a job, and reading them all each time takes long
 
     def __getstate__(self) -> dict[str, Any]:
-        return {**self.__dict__, "jobs": [], "running": {}, "there": {}, "begun": []}
+        return {**self.__dict__, "jobs": [], "running": {}, "there": {}, "begun": [], "rooms": []}
 
     def problems(self) -> list[str]:
         return []
 
-    def build(self, tools: Tools) -> None:
-        pass
+    def build(self, tools: Tools) -> Image:
+        if tools not in self.built:
+            self.built.append(tools)
+        return Image(f"image-{self.built.index(tools) + 1}", tools)
 
-    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...]) -> Room:
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...], image: Image) -> Room:
         if self.broken:
             raise ContainersFailed("it isn't running. Start Docker")
         assert name not in self.there, f"Docker refuses a second container with the name {name}"
         create_own(folder)
         self.begun.append(name)
-        self.there[name] = room = Room(self, name, folder, mounts)
+        self.there[name] = room = Room(self, name, folder, mounts, image)
+        self.rooms.append(room)
         return room
 
     def programs(self, mounts: tuple[Mount, ...]) -> tuple[Path, Callable[[str], str]]:
@@ -118,15 +124,18 @@ class Local(Containers):
             time.sleep(0.01)
 
     def remove_images(self) -> list[str]:
-        return []
+        gone = [f"image-{number}" for number, _ in enumerate(self.built, start=1)]
+        self.built.clear()
+        return gone
 
 
 class Room:
     """A container."""
 
-    def __init__(self, containers: Local, name: str, folder: Path, mounts: tuple[Mount, ...]):
+    def __init__(self, containers: Local, name: str, folder: Path, mounts: tuple[Mount, ...], its: Image):
         self.containers = containers
         self.name = name
+        self.image = its
         self.folder = folder / "swarm"
         self.mounts = mounts
         self._all = folder

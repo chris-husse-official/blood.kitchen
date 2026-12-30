@@ -126,6 +126,8 @@ def always_answers(con: sqlite3.Connection, team: Team, message: Message) -> Mem
     """Who answers a message without a tag in any case. None: a model says who wakes up."""
     if message.author != HUMAN:
         return None
+    if team.of_help:
+        return team.members[0]
     ticket = message.place.ticket
     if ticket is None:
         return with_fewest_runs(con, team, PRODUCT_MANAGER) if message.place.channel == PRODUCT else None
@@ -172,7 +174,7 @@ def wake(con: sqlite3.Connection, team: Team, message: int, tagged: Collection[s
     """Runs in the transaction that saves the message. Without a tag it may wait for a call, which needs no row."""
     for name in woken:
         insert(con, "chat_wake", message=message, employee=name, why="tag")
-    if tagged:
+    if woken or tagged and not team.of_help:
         return
     there = reading.by_number(con, [message])[message]
     if not _replied_later(there):
@@ -348,7 +350,7 @@ def _session(
     if not reasons:
         return None
     held = {place for (place,) in con.execute("SELECT place FROM chat_holds WHERE employee = ?", (member.name,))}
-    held |= {*undecided}
+    held |= {*undecided} | _halted_in(con, member.name)
     there = reading.by_number(con, sorted({*reasons, *_new(con, team, member)}))
     free = [one for one in there.values() if _key(one.place) not in held and one.place not in stopped]
     woken = [message for message in free if message.id in reasons]
@@ -367,6 +369,16 @@ def _session(
     )
 
 
+def _halted_in(con: sqlite3.Connection, employee: str) -> set[int]:
+    """The places of its halted sessions, which go on there."""
+    rows = con.execute(
+        """SELECT s.message FROM halted h JOIN run r ON r.id = h.run JOIN chat_shown s ON s.run = r.id
+          WHERE h.ended IS NULL AND r.employee = ? AND r.chat = 'session'""",
+        (employee,),
+    )
+    return {_key(message.place) for message in reading.by_number(con, [number for (number,) in rows]).values()}
+
+
 def _new(con: sqlite3.Connection, team: Team, member: Member) -> list[int]:
     """What others wrote in all that it follows, and it hasn't handled."""
     own = [channel for channel, names in team.channels.items() if member.name in names]
@@ -382,9 +394,16 @@ def _new(con: sqlite3.Connection, team: Team, member: Member) -> list[int]:
 
 
 def start_session(
-    con: sqlite3.Connection, event: int, team: Team, given: RunFacts, employee: str, messages: Sequence[int]
+    con: sqlite3.Connection,
+    event: int,
+    team: Team,
+    given: RunFacts,
+    employee: str,
+    messages: Sequence[int],
+    continues: int | None = None,
 ) -> None:
-    """It holds the places of these messages until it ends. The database refuses a second one there."""
+    """It holds the places of these messages until it ends. The database refuses a second one there. `continues`: the
+    halted session that goes on in this one, so it knows what that one was shown."""
     member = team.named(employee)
     need(member, f"there is no employee {employee}")
     assert member is not None
@@ -393,7 +412,12 @@ def start_session(
     for number in messages:
         need(number in there, f"there is no message {number}")
     runs.start_in_chat(con, event, "session", given, role=member.role, employee=employee)
-    _show(con, event, there)
+    seen = con.execute("SELECT message FROM chat_shown WHERE run = ?", (continues,))
+    _show(con, event, dict.fromkeys([*there, *(message for (message,) in seen)]))
+    if continues is not None:
+        query = "SELECT 1 FROM run WHERE id = ? AND chat = 'session' AND employee = ?"
+        need(con.execute(query, (continues, employee)).fetchone(), f"run {continues} is no session of {employee}")
+        runs.goes_on(con, event, continues)
     for place in dict.fromkeys(_key(message.place) for message in there.values()):
         insert(con, "chat_holds", employee=employee, place=place, run=event)
 

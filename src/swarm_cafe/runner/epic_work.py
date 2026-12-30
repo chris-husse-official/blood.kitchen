@@ -11,12 +11,19 @@ from typing import Any, Literal
 
 from swarm_cafe.connectors.merge_requests import Refused, Unreachable
 from swarm_cafe.core.core import Core
-from swarm_cafe.core.inputs import FailedTry, Interrupted, MainBroughtIn, MainMoved, MergeResult, NotAllowed
+from swarm_cafe.core.inputs import (
+    FailedTry,
+    Interrupted,
+    MainBroughtIn,
+    MainMoved,
+    MergeResult,
+    NotAllowed,
+    RepositoryMerged,
+)
 from swarm_cafe.core.runs import Work
 from swarm_cafe.core.shown import Sending
 from swarm_cafe.repo.central import matches, shown
 from swarm_cafe.repo.git import GitFailed
-from swarm_cafe.repo.worktrees import Checkout
 from swarm_cafe.runner.desk import Shop, output
 from swarm_cafe.runner.gates import BROKE, STOPPED
 from swarm_cafe.workflow.types import SWARM, Level
@@ -37,48 +44,97 @@ def merge_id(epic: int, visit: int) -> str:
     return f"epic-{epic}-visit-{visit}-merge"
 
 
-def hand_in_merge(core: Core, merge: Sending, main: str | None = None, *, other_main: bool = False) -> None:
+def part_id(epic: int, task: int) -> str:
+    """Of the merge of one repository, for which there is this task. It can be tried in several visits of Release."""
+    return f"epic-{epic}-merge-task-{task}"
+
+
+def merged_in(shop: Shop, merge: Sending) -> str:
+    """The repository that it's merged into, which is the only one that it changes."""
+    if (repository := merge.payload.get("repository")) is not None:
+        return repository
+    moved = shop.worktrees.moved(merge.payload["base"], merge.payload["commit"])
+    return next(iter(moved), shop.service.repository)
+
+
+def hand_in_merge(shop: Shop, core: Core, merge: Sending, landed: str, *, other_main: bool = False) -> None:
     """Main has it. The epic may have moved on since it was saved, and may know it already.
 
-    `main`: what it became, when that isn't the commit that was saved. `other_main`: with something else in it that
-    wasn't tested.
+    `landed`: what main became in its repository. `other_main`: with something else in it that wasn't tested.
     """
+    where, id = merged_in(shop, merge), f"{merge.id}-done"
+    if merge.payload.get("repository") is not None:
+        if not core.is_known(id):
+            # what else has moved in main is only known once that is handed in
+            main = shop.worktrees.main_with(where, landed, core.main())
+            it: dict[str, Any] = {"repository": where, "sha": landed, "main": main, "other_main": other_main}
+            core.hand_in(RepositoryMerged(id=id, ticket=merge.ticket, **it))
+        core.sent(merge.id)
+        return
     release = core.release(merge.ticket)
     if release is not None and merge.id == merge_id(merge.ticket, release.visit):
-        who: dict[str, Any] = {"id": f"{merge.id}-done", "ticket": merge.ticket, "role": SWARM}
-        main = main or merge.payload["commit"]
+        who: dict[str, Any] = {"id": id, "ticket": merge.ticket, "role": SWARM}
+        main = shop.worktrees.main_with(where, landed, merge.payload["base"])
         given = MergeResult(**who, ok=True, sha=release.sha, base=release.base, main=main, other_main=other_main)
         core.hand_in(given)
     core.sent(merge.id)
 
 
-def is_other_main(shop: Shop, merge: Sending, landed: str) -> bool:
-    """Whether main has something else in it than what was tested, now that a service has merged the epic."""
-    service, central = shop.service, shop.worktrees.central
-    assert service.remote is not None
+def what_landed(shop: Shop, merge: Sending, main: str | None = None) -> str | None:
+    """What main became in the repository of this merge, for the time after a crash or a lost answer. None: the remote
+    doesn't have it.
+
+    `main`: when it was fetched just now."""
+    service, commit, where = shop.service, merge.payload["commit"], merged_in(shop, merge)
+    requests = service.of(where).requests
+    if service.of(where).remote is not None:
+        there = requests.landed(merge.ticket)
+        return None if there is None else there.commit
     try:
-        service.remote.fetch(landed)
-        other = central.tree(landed) != central.tree(merge.payload["commit"])
+        there = shop.worktrees.has_landed(main or shop.epics.main(), commit, where)
+    except GitFailed as failed:  # nobody can tell yet
+        raise _not_known(
+            shop, merge, "whether it's merged isn't known yet", f"main can't be fetched: {failed}"
+        ) from None
+    service.is_over(merge.id)
+    if not there:
+        return None
+    try:
+        requests.merged(merge.id, merge.ticket, commit)
+    except Exception as error:  # main counts, whatever its merge request says
+        shop.say(f"epic {merge.ticket}: its merge request doesn't say that it's merged. {error}")
+    return shop.worktrees.commit_in(commit, where)
+
+
+def is_other_main(shop: Shop, merge: Sending, landed: str) -> bool:
+    """Whether main has something else in it than what was tested, now that this repository is merged."""
+    service, where = shop.service, merged_in(shop, merge)
+    remote, central = service.of(where).remote, shop.worktrees.each[where].central
+    if remote is None:  # it's the commit that was pushed
+        return False
+    try:
+        remote.fetch(landed)
+        other = central.tree(landed) != central.tree(shop.worktrees.commit_in(merge.payload["commit"], where))
     except GitFailed as failed:  # it's merged all the same, so this can only wait
         why = f"what was merged can't be fetched: {failed}"
-        if service.is_new(merge.id):
-            shop.say(f"epic {merge.ticket}: it's merged, but it isn't done yet, since {why}. It's tried again")
-        raise Unreachable(why) from None
+        raise _not_known(shop, merge, "it's merged, but it isn't done yet", why) from None
     service.is_over(merge.id)
     return other
+
+
+def _not_known(shop: Shop, merge: Sending, what: str, why: str) -> Unreachable:
+    """It's said once, however often it's tried again."""
+    if shop.service.is_new(merge.id):
+        shop.say(f"epic {merge.ticket}: {what}, since {why}. It's tried again")
+    return Unreachable(why)
 
 
 def _hand_in_what_is_merged(shop: Shop, main: str) -> None:
     """`main`: as it was fetched just now."""
     for merge in shop.desk.ask(lambda core: core.sending("merge")):
-        commit = merge.payload["commit"]
-        if shop.service.remote is None:
-            if shop.worktrees.central.has(main, commit):
-                shop.service.requests.merged(merge.id, merge.ticket, commit)
-                shop.desk.ask(lambda core, merge=merge: hand_in_merge(core, merge))
-        elif (landed := shop.service.requests.landed(merge.ticket)) is not None:
-            hand_in = partial(hand_in_merge, merge=merge, main=landed.commit)
-            other = is_other_main(shop, merge, landed.commit)
+        if (landed := what_landed(shop, merge, main)) is not None:
+            hand_in = partial(hand_in_merge, shop, merge=merge, landed=landed)
+            other = is_other_main(shop, merge, landed)
             shop.desk.ask(lambda core, hand_in=hand_in, other=other: hand_in(core, other_main=other))
 
 
@@ -166,10 +222,7 @@ class WithGates(EpicWork):
         """What it said when it failed, or why its pass doesn't count."""
         shop, epic = self._shop, self._epic
 
-        def checkout() -> Checkout:
-            path = shop.worktrees.check_out(epic, commit)
-            return Checkout(path, ())
-
+        checkout = partial(shop.worktrees.check_out, epic, commit)
         now_there = partial(shop.worktrees.tree, epic)
         result = shop.check(epic, tree, checkout, now_there, order=self._order, stop=self._stop)
         if result is None or result.why == STOPPED:

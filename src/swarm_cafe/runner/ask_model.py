@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any, cast
 
-from swarm_cafe.home import Home, remove_folder
+from swarm_cafe.home import remove_folder
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.runner.containers import Container, Job, package_folders
 from swarm_cafe.runner.image import INSIDE, LIVES, PYTHON
@@ -28,7 +28,7 @@ def ask_model(
     model: Model,
     provider: Provider,
     secret: str,
-    home: Home,
+    caches: Path,
     tools: Tools,
     container: Container,
     record: Path,
@@ -37,7 +37,8 @@ def ask_model(
 ) -> str | Trouble:
     """What it answers, or why there is no answer.
 
-    `name`: of its job and its folder, so no other request has it. `record`: the file that keeps what is said.
+    `name`: of its job and its folder, so no other request has it. `caches`: where the package
+    folders are. `record`: the file that keeps what is said.
     """
     folder, inside = container.folder / name, f"{LIVES}/{name}"
     for part in ("work", "home", "tmp"):
@@ -66,7 +67,7 @@ def ask_model(
     def heard(line: str) -> None:
         kept.heard(line)
 
-    _, variables = package_folders(home.caches, tools)
+    _, variables = package_folders(caches, tools)
     job = Job(
         name=name,
         command=(PYTHON, f"{INSIDE}/agent.py", model.effort or "", *provider.agent(model)),

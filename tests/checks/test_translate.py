@@ -101,7 +101,14 @@ def test_every_action_has_a_cause(store: Store):
             for action in sorted(actions):
                 arguments = {"TaskCancel": (2, 0), "WorkProductFinds": (frozenset({0}),)}.get(action)
                 if arguments is None:
-                    alone = ("WorkMainConflict", "WorkConflictSolved", "WorkProductOk", "WorkApprovalsNeeded")
+                    alone = (
+                        "WorkMainConflict",
+                        "WorkConflictSolved",
+                        "WorkProductOk",
+                        "WorkApprovalsNeeded",
+                        "WorkMainMovesHalfWay",
+                        "WorkPlanRelease",
+                    )
                     arguments = () if action.startswith("Epic") or action in alone else (1,)
                 if action in clashes:
                     with pytest.raises(LookupError, match=action):

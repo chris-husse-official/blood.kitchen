@@ -13,6 +13,7 @@
 | 5 | the website | you see and follow everything there | [Website](../architecture/website.md) |
 | 5b | the role that decides whether a human has to look, and reviews in the workflow | changed screens wait for you, everything else goes through | [Website](../architecture/website.md) |
 | 6 | the GitHub connector, projects that are on GitHub, and the whole suite in a project's own CI | the swarm merges into a real `main` on GitHub | [Connectors](../architecture/connectors.md) |
+| 6b | several projects in one swarm, each with one or several repositories on a remote, and `#help` | you add a project while the swarm runs, and epics of several projects are merged at the same time | [Data](../architecture/data.md), [Repository](../architecture/repository.md), [Connectors](../architecture/connectors.md) |
 | 7 | the engineering manager, time limits and measuring | improvements are proposed, and stuck work gets moving | [Scheduling](../architecture/scheduling.md) |
 | 8 | connectors for an external chat, a board, notifiers and a source | it works with the tools of your company | [Connectors](../architecture/connectors.md) |
 
@@ -25,17 +26,39 @@
 
 ## This repository as a project
 
-With these settings, the swarm builds its own next steps. They go into the `config.yaml` of a namespace, beside the
-employees.
+`swarmcafe projects add https://github.com/swarm-cafe/swarm.cafe#main` adds it, and then the swarm builds its own
+next steps. An agent finds out how it's checked. These files say the same, and can take the place of what it finds. They are in the
+folder `settings/swarm-cafe/` of a namespace.
+
+In `project.yaml`, beside what is there after the import:
 
 ```yaml
-project: https://github.com/swarm-cafe/swarm.cafe
+repositories:
+  - name: swarm-cafe
+    address: https://github.com/swarm-cafe/swarm.cafe
+    branch: main
 protected: [docs/design/**]
-gates:
-  check:
-    command: just check
-  verify:
-    command: just verify
+```
+
+`gates/check`:
+
+```sh
+set -e
+cd swarm-cafe
+just check
+```
+
+`gates/verify`:
+
+```sh
+set -e
+cd swarm-cafe
+just verify
+```
+
+`gates/gates.yaml`:
+
+```yaml
 tools:
   setup:
     - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git git-lfs just libatomic1 nix-bin unzip xz-utils

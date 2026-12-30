@@ -27,6 +27,11 @@ from tests.support import git_over_http
 PAGE = 2
 MOVED = "Base branch was modified. Review and try the merge again."
 VIOLATED = "Repository rule violations found\n\n"
+NOT_ALLOWED = {
+    "merge": "Merge commits are not allowed on this repository.",
+    "squash": "Squash merges are not allowed on this repository.",
+    "rebase": "Rebase merges are not allowed on this repository.",
+}
 LIMIT = "API rate limit exceeded for installation ID 1."
 HIDDEN = "Resource not accessible by integration"
 BUSY = "This workflow is already running"
@@ -80,10 +85,18 @@ class Page:
 
 
 class FakeGitHub:
-    def __init__(self, git: Git, repository: str = "acme/shop", main: str = "main"):
+    """With one repository, and with each that `also` adds. Every one of them has all of what is below for itself."""
+
+    def __init__(
+        self, git: Git, repository: str = "acme/shop", main: str = "main", *, beside: FakeGitHub | None = None
+    ):
+        """`beside`: the one whose web server this one shares."""
         self.git = git
+        self._first = beside or self
+        self._all: list[FakeGitHub] = [self] if beside is None else beside._all
         self.repository = repository
         self.main = main
+        self._known: dict[tuple[str, str], bool] = {}
         self.token = "a-token"
         self.me = "swarm-cafe-trial[bot]"  # whose token that is
         self.scopes: str | None = None  # what it says that this token may do. None: it says nothing about it
@@ -104,6 +117,8 @@ class FakeGitHub:
         self.required_approvals = 0
         self.code_owner: str | None = None  # who has to approve too
         self.strict = False
+        self.protects: str | None = None  # what else its rules say to every merge
+        self.open_conversation = False  # and all of them have to be resolved
         self.dismisses_stale = False
         self.classic_protection = False  # the older kind, not a ruleset
         self.may_read_protection = True
@@ -121,7 +136,10 @@ class FakeGitHub:
         # what is there
         self.asked: list[Asked] = []
         self.requests: dict[int, Request] = {}
-        self.ci: Callable[[str], object] = lambda commit: None  # once for each commit that a pull request has
+        self.before = 0  # so many pull requests there were already, which a test isn't about
+        self.ci: Callable[[str], object] = lambda commit: (
+            None
+        )  # with every push to a pull request, and when it's opened
         self.between: Callable[[], None] = lambda: None  # once a push of the swarm has arrived, before it hears so
         self._people = {self.me: "write"}
         self._bots = {self.me}
@@ -138,6 +156,11 @@ class FakeGitHub:
         self._logs: dict[int, str] = {}
         self._attempts: dict[int, int] = {}  # of its run, in which a job ran
         self._begins: dict[int, list[dict[str, Any]]] = {}  # runs that begin again, with the jobs they had
+        if beside is not None:
+            self._count = 100 + 100_000 * len(self._all)  # no ID is there twice
+            self._all.append(self)
+            self._lock, self.url = beside._lock, beside.url
+            return
         self._count = 100
         self._lock = threading.RLock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -154,6 +177,10 @@ class FakeGitHub:
         self._server.server_close()
 
     # ---- what tests do ----------------------------------------------------------------------------------------------
+
+    def also(self, git: Git, repository: str, main: str = "main") -> FakeGitHub:
+        """Another repository there, with the same sign-in."""
+        return FakeGitHub(git, repository, main, beside=self)
 
     def slow(self, seconds: float) -> None:
         """Every answer takes so long."""
@@ -375,8 +402,11 @@ class FakeGitHub:
         if there is None:
             raise Answer(404, "Not Found")
         if there.open:
-            there.head = self.at(there.branch) or there.head
-            if there.merged_as is None and self._contains(self.main, there.head):  # main got it by a push
+            refs = [f"refs/heads/{branch}" for branch in (there.branch, self.main)]
+            found = self.git.run("for-each-ref", "--format=%(refname) %(objectname)", *refs).decode().split()
+            at = dict(zip(found[::2], found[1::2], strict=True))  # both at once, since every list asks for them
+            there.head = at.get(refs[0]) or there.head
+            if there.merged_as is None and self._has(at[refs[1]], there.head):  # main got it by a push
                 self._merged(there, there.head, self.me)
         return there
 
@@ -415,6 +445,12 @@ class FakeGitHub:
     def _contains(self, commit: str, older: str) -> bool:
         return self.git.run("rev-list", "--count", "--max-count=1", older, f"^{commit}").strip() == b"0"
 
+    def _has(self, commit: str, older: str) -> bool:
+        """The same between the names of two commits, for which it never changes."""
+        if (commit, older) not in self._known:
+            self._known[commit, older] = self._contains(commit, older)
+        return self._known[commit, older]
+
     def _commit(self, files: dict[str, str], parent: str, message: str) -> str:
         index = self.git.repo / "index-of-somebody"
         self.git.run("read-tree", parent, index=index)
@@ -428,7 +464,8 @@ class FakeGitHub:
         return self.git.run(*args, input=input.encode(), author="somebody").decode().strip()
 
     def _starts_ci(self, there: Request) -> None:
-        if there.open and not self._latest_checks(there.head):
+        """Also for a commit that has passed before."""
+        if there.open:
             self.ci(there.head)
 
     # ---- a merge ----------------------------------------------------------------------------------------------------
@@ -448,7 +485,7 @@ class FakeGitHub:
         if sha is not None and sha != there.head:
             raise Answer(409, "Head branch was modified. Review and try the merge again.")
         if method not in self.methods:
-            raise Answer(405, f"{method.capitalize()} merges are not allowed on this repository.")
+            raise Answer(405, NOT_ALLOWED[method])
         self._allows(there)
         landed = self._landing(there, method, message)
         self._move(login, self.main, landed)
@@ -469,6 +506,10 @@ class FakeGitHub:
             wrong.append(f'Required status check "{missing[0]}" is expected.')
         elif missing:
             wrong.append(f"{len(missing)} of {len(self.required_checks)} required status checks are expected.")
+        if self.protects is not None:
+            wrong.append(self.protects)
+        if self.open_conversation:
+            wrong.append("A conversation must be resolved before this pull request can be merged.")
         if wrong:
             raise Answer(405, VIOLATED + "".join(f"{one}\n\n" for one in wrong))
 
@@ -593,7 +634,7 @@ class FakeGitHub:
             raise invalid(f"A pull request already exists for {self.repository.partition('/')[0]}:{given['head']}.")
         if self._contains(self.main, head):
             raise invalid(f"No commits between {self.main} and {given['head']}")
-        number = max(self.requests, default=0) + 1
+        number = max(self.requests, default=self.before) + 1
         self.requests[number] = Request(number, given["head"], given["title"], given["body"], given["draft"], head, by)
         self._starts_ci(self.requests[number])
         return self._shown(self.requests[number])
@@ -614,6 +655,7 @@ class FakeGitHub:
                 raise invalid(f"state cannot be changed. There is already an open pull request from {there.branch}.")
             there.open = True
             self._happened(number, "reopened", self.me)
+            self._starts_ci(there)
         return self._shown(there)
 
     def _put_merge(self, number: int, given: dict[str, Any]) -> Any:
@@ -801,6 +843,8 @@ class FakeGitHub:
 
     def _about_apps(self, http: BaseHTTPRequestHandler, path: str, given: Any) -> Any:
         """None: it's about something else."""
+        if self._first is not self and path == f"/repos/{self.repository}/installation":
+            return self._first._about_apps(http, f"/repos/{self._first.repository}/installation", given)
         asked, owner = f"{http.command} {path}", self.repository.split("/")[0]
         if asked == f"GET /users/{owner}":
             return {"login": owner, "type": "Organization" if self.organization else "User"}
@@ -811,12 +855,13 @@ class FakeGitHub:
                 raise Answer(404, "Not Found")
             return self.make_app()
         installation = f"GET /repos/{self.repository}/installation"
-        if asked not in ("GET /app", installation, "POST /app/installations/9/access_tokens"):
+        others = re.fullmatch(r"GET /repos/[^/]+/[^/]+/installation", asked) is not None and asked != installation
+        if not others and asked not in ("GET /app", installation, "POST /app/installations/9/access_tokens"):
             return None
         self._let_the_app_in(http)
         if asked == "GET /app":
             return self.app
-        if not self.installed:
+        if others or not self.installed:
             raise Answer(404, "Not Found")
         if asked == installation:
             return {"id": 9, "app_slug": (self.app or {})["slug"]}
@@ -857,6 +902,22 @@ class FakeGitHub:
 
     def _handle(self, http: BaseHTTPRequestHandler) -> None:
         text = http.rfile.read(int(http.headers.get("Content-Length", 0)))
+        self._which(urlsplit(http.path).path, text)._deal_with(http, text)
+
+    def _which(self, path: str, text: bytes) -> FakeGitHub:
+        """The repository that is asked about. What is about none, or about an unknown one, is for the first."""
+        given: dict[str, Any] = json.loads(text)["variables"] if path == "/graphql" else {}
+        for one in self._all:
+            name = one.repository
+            if path.startswith((f"/repos/{name}/", f"/{name}.git/")) or path == f"/repos/{name}":
+                return one
+            if path.startswith("/logs/") and int(path.rpartition("/")[2]) in one._logs:
+                return one
+            if given.get("repository") == f"id-of-{name}" or f"{given.get('owner')}/{given.get('name')}" == name:
+                return one
+        return self
+
+    def _deal_with(self, http: BaseHTTPRequestHandler, text: bytes) -> None:
         there = urlsplit(http.path)
         asked = {name: values[0] for name, values in parse_qs(there.query).items()}
         time.sleep(self._slow)
@@ -951,6 +1012,8 @@ class FakeGitHub:
         return dict(line.split(" ") for line in found.splitlines())
 
     def _good_tokens(self) -> list[str]:
+        if self._first is not self:
+            return self._first._good_tokens()
         given = [self.token, *(f"app-token-{number + 1}" for number in range(len(self.tokens_for)))]
         return [token for token in given if token not in self.withdrawn]
 

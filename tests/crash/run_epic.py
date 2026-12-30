@@ -127,7 +127,16 @@ THERE = [
     *("github has merged", "main has it", "merge handed in", "news saved"),
 ]
 BEFORE = [
-    *("taken", "container started", "agent works", "gate runs", "tree checked", "committed", "reviewed"),
+    *(
+        "taken",
+        "container started",
+        "agent works",
+        "gate runs",
+        "tree checked",
+        "commit known",
+        "committed",
+        "reviewed",
+    ),
     *("merge computed", "merge checked", "branch moved", "result handed in"),
     *("epic work taken", "main computed", "main checked", "main is in"),
 ]

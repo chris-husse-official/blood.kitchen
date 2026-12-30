@@ -5,11 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from swarm_cafe.connectors.merge_requests import SignInRefused, Unreachable
+from swarm_cafe.connectors.merge_requests import Blocked, SignInRefused, Unreachable
 from swarm_cafe.repo.central import Access, Central
 from swarm_cafe.repo.git import Git, GitFailed
 from swarm_cafe.repo.remote import Remote
 from tests.repo.conftest import Project
+from tests.support.git_daemon import daemon
 from tests.support.git_over_http import GitOverHttp, git_over_http
 
 BRANCH = "swarm/epic-1"
@@ -51,15 +52,38 @@ def there(tmp_path: Path, project: Project) -> Generator[There]:
             lambda: "a-token",
             lambda _: None,
             "swarmcafe login github",
-            noted.append,
         )
         central = Central(tmp_path / "repo.git", "git@github.com:acme/shop.git", "main", "swarm/", access)
+        central.noted = noted.append
         central.sync()
         yield There(central, server, noted)
 
 
 def test_the_address_of_the_settings_isnt_what_git_uses(there: There, project: Project):
     assert there.central.commit(there.central.main) == project.git("rev-parse", "main")
+
+
+def test_a_file_of_a_commit_is_read_once_and_that_of_a_branch_each_time(there: There, monkeypatch: pytest.MonkeyPatch):
+    central, asked = there.central, list[tuple[str, ...]]()
+    first, second = there.commit("first"), there.commit("second")
+    central.git.run("update-ref", "refs/heads/somebody", first)
+    assert (central.text("somebody", "one"), central.text(first, "one"), central.text(first, "two")) == (
+        "first",
+        "first",
+        None,
+    )
+    central.git.run("update-ref", "refs/heads/somebody", second)
+    assert central.text("somebody", "one") == "second"
+
+    monkeypatch.setattr(central.git, "run", lambda *args, **_: asked.append(args))
+    assert central.text(first, "one") == "first" and central.text(first, "two") is None and not asked
+
+
+def test_a_file_is_found_once_its_commit_is_fetched(there: There):
+    theirs = there.somebody_pushes()
+    assert there.central.text(theirs, "one") is None
+    there.central.git.run("fetch", "--quiet", str(there.git.repo), theirs)
+    assert there.central.text(theirs, "one") == "theirs"
 
 
 def test_push_a_new_branch(there: There):
@@ -193,3 +217,61 @@ def test_a_push_that_the_service_doesnt_take(there: There):
     with pytest.raises(GitFailed, match="GH013"):
         there.remote.push(there.commit("ours"), BRANCH, None)
     assert there.at() is None
+
+
+# ---- main on a remote that nothing more is known of -----------------------------------------------------------------
+
+
+@pytest.fixture
+def plain(tmp_path: Path, project: Project) -> Central:
+    """What an epic would be is the commit `lands`, on the `main` of `project`."""
+    central = Central(tmp_path / "plain.git", project.address, "main", "swarm/")
+    central.sync()
+    return central
+
+
+def lands(central: Central, text: str = "an epic\n") -> tuple[str, str]:
+    """The commit, and the one that it was tested on."""
+    tested = central.commit(central.main)
+    assert tested is not None
+    return central.commit_tree(central.tree(tested), [tested], text), tested
+
+
+def test_main_gets_what_was_tested(plain: Central, project: Project):
+    commit, tested = lands(plain)
+    assert plain.land(commit, tested) is None and project.git("rev-parse", "main") == commit
+    assert plain.land(commit, tested) is None  # after a lost answer it's done again
+    project.save({"yours": "yours\n"}, "Yours")
+    assert plain.land(commit, tested) is None  # also when somebody came right after it
+    assert project.git("log", "-1", "--format=%s", "main") == "Yours"
+
+
+def test_main_that_has_moved_stays(plain: Central, project: Project):
+    commit, tested = lands(plain)
+    project.save({"yours": "yours\n"}, "Yours")
+    yours = project.git("rev-parse", "main")
+    assert plain.land(commit, tested) == Blocked(f"main isn't at {tested} any more")
+    assert project.git("rev-parse", "main") == yours
+
+
+def test_a_remote_that_refuses_main_says_why(plain: Central, project: Project):
+    hook = project.path / ".git/hooks/pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'main is protected' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    commit, tested = lands(plain)
+    blocked = plain.land(commit, tested)
+    assert blocked is not None and blocked.refused and "main is protected" in blocked.why and "\n" not in blocked.why
+    assert project.git("rev-parse", "main") == tested
+
+
+def test_a_remote_that_hangs_up_without_a_word_is_away(plain: Central, project: Project):
+    commit, tested = lands(plain)
+    there = str(project.path / ".git")
+    daemon().gone.add(there)
+    try:
+        with pytest.raises(Unreachable, match="127.0.0.1 can't be reached"):
+            plain.land(commit, tested)
+    finally:
+        daemon().gone.discard(there)
+    assert project.git("rev-parse", "main") == tested

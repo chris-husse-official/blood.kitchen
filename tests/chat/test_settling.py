@@ -13,7 +13,6 @@ from swarm_cafe.core.inputs import (
     Ask,
     Cancel,
     FailedTry,
-    FolderSeen,
     LlmAnswer,
     MergeResult,
     MrApprovals,
@@ -508,15 +507,19 @@ def test_the_database_refuses_two_runs_about_the_same(chat: Timed):
         running.change(again)
 
 
-def test_a_usage_limit_of_a_session_holds_up_the_provider(chat: Timed):
+def test_a_halted_session_goes_on_with_what_it_was_shown(chat: Timed):
+    """Nobody else is woken up there meanwhile, and what came since then is for the next one."""
     chat.you("#product", "Hello")
-    for reason in ("usage_limit", "sign_in"):
-        run = chat.session(PM)
-        ending = RunEnded(id=chat.id(), run=run, how="interrupted", provider_waits=reason)
-        chat.chat.end_session(run, ending)
-        assert chat.running.core.providers_waiting()["claude"].reason == reason
-        there = chat.waits(PM)
-        assert there is not None and there.not_before is None
+    first = chat.session(PM)
+    chat.chat.end_session(first, RunEnded(id=chat.id(), run=first, how="interrupted", halted="halted/1"))
+    (there,) = chat.running.core.halted()
+    assert (there.run, there.work, there.ticket, there.employee) == (first, None, None, PM)
+    assert chat.waits(PM) is None
+    shown = [number for (number,) in chat.running.all("SELECT message FROM chat_shown WHERE run = ?", first)]
+    again = chat.chat.start_session(chat.id(), FACTS, PM, shown, continues=first)
+    assert chat.running.core.halted() == []
+    chat.ends(again, "handed_in")
+    assert chat.waits(PM) is None  # the message is handled
 
 
 @pytest.mark.rule("R11.3-2")
@@ -584,13 +587,6 @@ def test_you_are_told_once_and_for_as_long_as_it_holds(alone: Timed):
     chat.you(f"#{epic}", "Yes")
     running.run()
     assert told(chat) == {}
-    running.hand(FolderSeen, files=("notes.txt",))
-    ((third, text),) = told(chat).items()
-    assert "notes.txt" in text
-    running.hand(FolderSeen, files=())
-    assert told(chat) == {}
-    running.hand(FolderSeen, files=("notes.txt",))
-    assert list(told(chat)) != [third]  # it's there again
 
 
 @pytest.mark.rule("R7.4-4")
@@ -631,13 +627,3 @@ def test_the_last_merged_epics_are_told(running: Running):
     assert [key.split("-")[-1] for key in told(chat)] == [str(one) for one in [*done[2:], epic]]
     last = list(told(chat).values())[-1]
     assert f"epic {epic}" in last and 'swarmcafe chat write "#product"' in last
-
-
-def test_a_provider_that_cant_be_used_is_told_with_its_end(alone: Timed):
-    alone.you("#product", "Hello")
-    run = alone.chat.start_session(alone.id(), FACTS, PM, [alone.running.one("SELECT id FROM chat_message")])
-    alone.chat.end_session(run, RunEnded(id=alone.id(), run=run, how="interrupted", provider_waits="usage_limit"))
-    until = alone.running.core.providers_waiting()["claude"].until
-    assert until is not None
-    ((_, text),) = told(alone).items()
-    assert text.startswith("claude: ") and f"{until.astimezone():%Y-%m-%d %H:%M}" in text

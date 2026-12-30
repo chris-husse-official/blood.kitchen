@@ -4,22 +4,24 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable
-from contextlib import closing, suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from swarm_cafe.connectors.merge_requests import Blocked
 from swarm_cafe.core.inputs import MainMoved, NotAllowed, StoryText
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.runner.epic_work import latest_main
 from swarm_cafe.runner.request import ticket
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD
-from tests.repo.conftest import CLEAN_UP, Project, write
+from tests.repo.conftest import CLEAN_UP, Project
 from tests.runner.conftest import Opens, each_kill
 from tests.support.containers import Local
-from tests.support.swarms import APPROVE, HAND_IN, SwarmUnderTest, gives, says
+from tests.support.git_daemon import daemon
+from tests.support.swarms import APPROVE, HAND_IN, ONLY_CHECK, SwarmUnderTest, gives, says
 
 FIXED = "swarm hand-in --message 'Put it right'"  # there is no rule in a follow-up
 BREAKS = f"echo no > broken\n{HAND_IN}"  # check doesn't see that, but the whole suite does
@@ -59,7 +61,7 @@ def test_an_epic_that_passes_is_merged_without_an_agent(running_swarm: SwarmUnde
     epic = there.agreed()
     until_done(there, epic)
     assert there.ends(epic, CI_AGENT) == [] and there.gates(epic, "verify") == [1]
-    assert (there.home.holders / "verify" / "1.holder").read_text() == f"default, epic {epic}"
+    assert (there.home.holders / "verify" / "1.holder").read_text() == f"default, shop, epic {epic}"
     passed = there.one("SELECT sha FROM result WHERE ticket = ? AND kind = 'ci'", epic)
     assert head(project) == passed and project.git("log", "-1", "--format=%P", "main") == before
     assert results(there, epic) == [(1, [])]
@@ -124,8 +126,8 @@ def test_check_of_a_fix_has_the_package_folders_of_ci(running_swarm: SwarmUnderT
     epic = there.agreed(story=script(CODER, BREAKS))
     until_done(there, epic)
     checks = [job for job in containers.jobs if job.name.startswith("check-")]
-    in_ci = {job.variables["SCRIPTED"] for job in checks if job.folder == there.home.ci_worktree}
-    others = {job.variables["SCRIPTED"] for job in checks if job.folder != there.home.ci_worktree}
+    in_ci = {job.variables["SCRIPTED"] for job in checks if job.folder == there.home.ci_worktree / "shop"}
+    others = {job.variables["SCRIPTED"] for job in checks if job.folder != there.home.ci_worktree / "shop"}
     assert in_ci == {str(there.home.ci_caches / "scripted")} and others == {str(there.home.caches / "scripted")}
 
 
@@ -141,6 +143,21 @@ def test_nothing_of_the_epic_is_left_after_the_merge(running_swarm: SwarmUnderTe
     there.until(lambda: there.state(second) == "in_progress")
     assert [file.read_text() for file in there.home.owners.glob("*.epic")] == [str(second)]
     assert worktree.read_text() == str(second)
+
+
+@pytest.mark.rule("R9.1-8")
+def test_your_own_clone_is_never_touched(running_swarm: SwarmUnderTest, project: Project, tmp_path: Path):
+    """The swarm has its own, in its own folder. Yours only gets what you pull."""
+    there, yours = running_swarm, tmp_path / "yours"
+    project.git("clone", "--quiet", project.address, str(yours))
+    (yours / "notes.txt").write_text("half done\n")
+    before = {path: path.read_bytes() for path in yours.rglob("*") if path.is_file()}
+    epic = there.agreed()
+    until_done(there, epic)
+    assert {path: path.read_bytes() for path in yours.rglob("*") if path.is_file()} == before
+    assert landed(project) == [str(epic)]
+    home = there.home.of.root
+    assert all(place.is_relative_to(home) for place in (there.home.repo, there.home.worktrees, there.home.ci_worktree))
 
 
 def test_main_that_moved_meanwhile_is_tested_too(running_swarm: SwarmUnderTest, project: Project):
@@ -364,16 +381,12 @@ def test_a_fix_of_a_killed_agent_stays(running_swarm: SwarmUnderTest):
     assert there.ends(epic, CI_AGENT) == ["interrupted"]
 
 
-def test_a_suite_that_passes_the_second_time_needs_no_fix(running_swarm: SwarmUnderTest):
-    there = running_swarm
+def test_a_suite_that_passes_the_second_time_needs_no_fix(opens: Opens):
     flaky = 'test -e "$SCRIPTED/again" || { touch "$SCRIPTED/again"; echo "not yet"; exit 1; }'
-    there.close()
-    config = there.home.config
-    config.write_text(config.read_text().replace("sh verify.sh", json.dumps(flaky)))
-    there.restart()
-    epic = there.agreed(text=script(CI_AGENT, "swarm hand-in\nswarm verify\nswarm hand-in"))
-    until_done(there, epic)
-    assert there.gates(epic, "verify") == [0, 1] and results(there, epic) == [(1, [])]
+    with opens(gates={**ONLY_CHECK, "verify": {"command": flaky}}) as there:
+        epic = there.agreed(text=script(CI_AGENT, "swarm hand-in\nswarm verify\nswarm hand-in"))
+        until_done(there, epic)
+        assert there.gates(epic, "verify") == [0, 1] and results(there, epic) == [(1, [])]
 
 
 def test_a_protected_file_isnt_for_the_ci_agent(running_swarm: SwarmUnderTest):
@@ -405,11 +418,11 @@ def test_a_command_runs_on_the_machine_and_is_recorded(running_swarm: SwarmUnder
     epic = there.agreed(story=script(CODER, BREAKS), text=script(CI_AGENT, lines))
     there.until(lambda: there.ends(epic, CI_AGENT) == ["handed_in"])
     said = there.heard(epic, role=CI_AGENT)
-    assert f"SCRIPTED={there.home.ci_caches / 'scripted'}\n" in said and f"\n{there.home.ci_worktree}\n" in said
+    assert f"SCRIPTED={there.home.ci_caches / 'scripted'}\n" in said and f"\n{there.home.ci_worktree}/shop\n" in said
     assert "exit code 4" in said and "SCRIPTED_SIGN_IN" not in said and "Use `swarm run" in said
     (ran,) = [line for line in there.lines(epic, role=CI_AGENT) if line.get("swarm") == "run"]
     assert ran["command"] == away and ran["code"] == 4 and str(there.home.ci_worktree) in Path(ran["file"]).read_text()
-    process = Path("/proc", (there.home.ci_worktree / "pid").read_text().strip())
+    process = Path("/proc", (there.home.ci_worktree / "shop/pid").read_text().strip())
     assert not process.exists()
     assert all("SWARM_CAFE_JOB" not in job.variables and "env;" not in str(job.command) for job in containers.jobs)
 
@@ -525,86 +538,88 @@ def test_a_tagged_task_doesnt_wait_for_an_epic_in_release(running_swarm: SwarmUn
     there = running_swarm
     first = there.epic(HAND_IN.join(["echo one > one\n", ""]))
     second = there.epic(f'until [ -e "$SCRIPTED/go" ]; do sleep 0.02; done; echo two > two\n{TAGGED}')
-    write(project.path, {"mine.txt": "mine\n"})
-    there.until(lambda: there.state(first) == "release")
-    there.let_go()
-    (task,) = there.tasks(second)
-    there.until_done(task)
-    assert there.state(first) == "release" and there.gates(task, "verify") == [1]
+    waits = threading.Event()
+
+    def at(point: str) -> None:
+        if point == "merge begins":
+            waits.wait(60)
+
+    there.at = at
+    try:
+        there.until(lambda: there.state(first) == "release")
+        there.let_go()
+        (task,) = there.tasks(second)
+        there.until_done(task)
+        assert there.state(first) == "release" and there.gates(task, "verify") == [1]
+    finally:
+        waits.set()
 
 
-# ---- something is in the way ----------------------------------------------------------------------------------------
+# ---- the remote -----------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.rule("R7.4-8")
-def test_an_epic_waits_in_release_while_something_is_in_the_way(running_swarm: SwarmUnderTest, project: Project):
-    there = running_swarm
-    epic = there.agreed()
-    there.until(lambda: there.state(epic) == "in_progress")
-    write(project.path, {"mine.txt": "mine\n"})
-    there.until(lambda: there.state(epic) == "release" and not there.tick())
-    before = there.all("SELECT visit, turn FROM ticket WHERE id = ?", epic)
-    for _ in range(4):
-        there.move_clock(5)
-        there.until(lambda: not there.tick())
-    assert there.all("SELECT visit, turn FROM ticket WHERE id = ?", epic) == before and before[0][1] == 1
-    assert there.results(epic, "failure") == there.results(epic, "merge") == []
-    (waiting,) = [one for one in there.core.waiting() if one.ticket == epic]
-    assert waiting.reason == "uncommitted changes in the project's folder: mine.txt"
-    assert len([line for line in there.says if "mine.txt" in line]) == 1
-    (project.path / "mine.txt").unlink()
-    there.move_clock(1)
-    until_done(there, epic)
-    assert there.gates(epic, "verify") == [1]
+@contextmanager
+def away(project: Project) -> Generator[None]:
+    """Nobody answers there."""
+    there = str(project.path / ".git")
+    daemon().gone.add(there)
+    try:
+        yield
+    finally:
+        daemon().gone.discard(there)
 
 
-def test_an_ignored_file_that_the_merge_would_overwrite(running_swarm: SwarmUnderTest, project: Project):
-    """Nothing else sees it. You're told once, however often the swarm looks."""
-    there = running_swarm
-    lines = f"echo epics > notes.log; sed -i /notes/d .gitignore\n{HAND_IN}"
-    project.save({".gitignore": "target/\nnotes.log\n"}, "Ignore it")
-    epic = there.agreed(story=script(CODER, lines))
-    there.until(lambda: there.state(epic) == "in_progress")
-    write(project.path, {"notes.log": "mine\n"})
-    there.until(lambda: there.state(epic) == "release" and there.core.in_the_way() and not there.tick())
-    for _ in range(3):
-        there.move_clock(1)
-        there.until(lambda: not there.tick())
-    assert there.results(epic, "failure") == [] and there.core.in_the_way().files == ("notes.log",)
-    assert len([line for line in there.says if "notes.log" in line]) == 1
-    assert (project.path / "notes.log").read_text() == "mine\n"
-    (project.path / "notes.log").unlink()
-    there.move_clock(1)
-    until_done(there, epic)
-    assert (project.path / "notes.log").read_text() == "epics\n"
-
-
-def test_a_leftover_lock_is_named_and_stays(running_swarm: SwarmUnderTest, project: Project):
-    there = running_swarm
-    epic = there.agreed()
-    there.until(lambda: there.state(epic) == "in_progress")
-    lock = project.path / ".git" / "index.lock"
-    lock.touch()
-    there.until(lambda: there.state(epic) == "release" and not there.tick())
-    (said,) = [line for line in there.says if line.startswith("engineering manager: ")]
-    assert said.startswith(f"engineering manager: In the way in {project.path}: ")
-    assert f"remove {lock}" in said and "uncommitted" not in said
-    assert lock.exists() and there.results(epic, "failure") == []
-    lock.unlink()
-    there.move_clock(1)
-    until_done(there, epic)
-
-
-def test_a_waiting_epic_can_be_cancelled(running_swarm: SwarmUnderTest, project: Project):
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_an_epic_waits_in_release_while_the_remote_is_away(
+    running_swarm: SwarmUnderTest, project: Project, cancelled: bool
+):
+    """You're told once. Nobody knows whether main has it, so until then it can't be cancelled either."""
     there, before = running_swarm, head(project)
-    epic = there.agreed()
-    there.until(lambda: there.state(epic) == "in_progress")
-    write(project.path, {"mine.txt": "mine\n"})
-    there.until(lambda: there.state(epic) == "release" and not there.tick())
-    there.cancel(epic)
-    there.until(lambda: there.state(epic) == "cancelled" and not there.tick())
-    assert head(project) == before
-    assert there.git("for-each-ref", "refs/heads", "refs/swarm") == ""
+    epic, gone = there.agreed(), away(project)
+
+    def at(point: str) -> None:
+        if point == "merge begins":
+            there.at = lambda _: None
+            gone.__enter__()
+
+    there.at = at
+    there.until(lambda: there.swarm._service.contact.outage("away") is not None)  # pyright: ignore[reportPrivateUsage]
+    there.move_clock(11)
+    there.until(lambda: any("127.0.0.1 can't be reached since" in line for line in there.says))
+    if cancelled:
+        there.cancel(epic)
+        for _ in range(3):
+            there.tick()
+    assert there.state(epic) == "release" and head(project) == before
+    gone.__exit__(None, None, None)
+    if cancelled:
+        there.until(lambda: there.state(epic) == "cancelled" and not there.tick())
+        assert head(project) == before
+    else:
+        until_done(there, epic)
+        assert landed(project) == [str(epic)] and there.gates(epic, "verify") == [1]
+        assert any("127.0.0.1 can be reached again" in line for line in there.says)
+    assert len([line for line in there.says if "can't be reached since" in line]) == 1
+    assert there.results(epic, "failure") == []
+
+
+@pytest.mark.rule("R7.4-13")
+def test_a_remote_that_refuses_the_push(running_swarm: SwarmUnderTest, project: Project):
+    """Such as for a protected branch. You're asked with what it said, and after your answer it's tried again."""
+    there = running_swarm
+    epic, hook = there.agreed(), project.path / ".git/hooks/pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'only the release team may push to main' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    there.until(lambda: any("only the release team may push to main" in text for _, text in there.said(f"#{epic}")))
+    there.until(lambda: not there.tick())
+    assert landed(project) == [] and there.results(epic, "failure") == [] and there.state(epic) == "blocked"
+    (asked,) = [text for _, text in there.said(f"#{epic}") if "waits for your answer" in text]
+    assert "into main" in asked
+    hook.unlink()
+    there.answer(epic, "It may push now")
+    until_done(there, epic)
+    assert landed(project) == [str(epic)]
 
 
 def test_a_merge_that_fails_three_times_goes_back_to_ci(
@@ -613,15 +628,15 @@ def test_a_merge_that_fails_three_times_goes_back_to_ci(
     """It's tried again first. The suite has passed on exactly this before, so it doesn't run again."""
     there = running_swarm
     epic, failed = there.agreed(), list[str]()
-    take: Callable[[str, str], bool] = there.folder.take
+    land = there.service._land  # pyright: ignore[reportPrivateUsage]
 
-    def fails(new: str, old: str) -> bool:
+    def fails(new: str, old: str) -> Blocked | None:
         if len(failed) < 3:
             failed.append(new)
             raise GitFailed("no space left")
-        return take(new, old)
+        return land(new, old)
 
-    monkeypatch.setattr(there.folder, "take", fails)
+    monkeypatch.setattr(there.service, "_land", fails)
     for number in range(1, 4):
         there.until(lambda number=number: len(failed) == number and not there.tick())
         there.move_clock(10)
@@ -646,17 +661,17 @@ def test_no_merge_is_left_unsent_after_release(
 ):
     there = running_swarm
     epic, begun = there.agreed(), list[str]()
-    take: Callable[[str, str], bool] = there.folder.take
+    land = there.service._land  # pyright: ignore[reportPrivateUsage]
 
-    def takes(new: str, old: str) -> bool:
+    def lands(new: str, old: str) -> Blocked | None:
         begun.append(new)
         if way == "blocked" and len(begun) == 1:
             project.save({"yours": "yours\n"}, "Yours")
         if way != "blocked" and len(begun) <= 3:
             raise GitFailed("no space left")
-        return take(new, old)
+        return land(new, old)
 
-    monkeypatch.setattr(there.folder, "take", takes)
+    monkeypatch.setattr(there.service, "_land", lands)
     there.until(lambda: begun and not there.tick())
     if way == "cancelled":
         assert merges(there) == [(0, 0)]  # it's tried again
@@ -705,18 +720,13 @@ def test_an_unsent_merge_whose_commit_is_gone(running_swarm: SwarmUnderTest):
 
 
 def test_a_merge_that_waits_for_weeks_is_still_there(running_swarm: SwarmUnderTest, project: Project):
-    """Git removes what no branch has, in the central copy and in your folder."""
+    """Git removes what no branch has."""
     there = running_swarm
-    project.save({".gitignore": "target/\nnotes.log\n"}, "Ignore it")
-    epic = there.agreed(story=script(CODER, f"echo epics > notes.log; sed -i /notes/d .gitignore\n{HAND_IN}"))
-    there.until(lambda: there.state(epic) == "in_progress")
-    write(project.path, {"notes.log": "mine\n"})
-    there.until(lambda: there.state(epic) == "release" and there.core.in_the_way() and not there.tick())
-    (merge,) = there.core.sending("merge")
+    epic = there.epic(f"echo one > one\n{HAND_IN}")
+    there.kill("merge begins")
     there.git(*CLEAN_UP)
-    project.git(*CLEAN_UP)
-    (project.path / "notes.log").unlink()
-    there.move_clock(1)
+    there.restart()
+    (merge,) = there.core.sending("merge")
     until_done(there, epic)
     assert head(project) == merge.payload["commit"] and there.results(epic, "failure") == []
 
@@ -801,133 +811,15 @@ def test_a_merge_that_was_done_counts_first(running_swarm: SwarmUnderTest, proje
     there.kill("main has it", cancel=("merge begins", epic) if cancelled == "before" else None)
     merged = head(project)
     project.save({"yours": "yours\n"}, "Yours")
-    write(project.path, {"mine.txt": "mine\n"})  # so its own merge can't look again
     there.restart()
     if cancelled == "after":
-        with pytest.raises(NotAllowed):
+        with suppress(NotAllowed):  # it can be known already
             there.cancel(epic)
     there.until(lambda: not there.tick())
     assert there.state(epic) == "done" and "main-moved" not in there.moves(epic)
     assert there.all("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1") == [(merged,)]
     assert [request.merged for request in there.service.opened()] == [merged]
     assert there.core.sending("merge") == []
-
-
-def test_a_merge_counts_while_nobody_can_look_at_the_folder(running_swarm: SwarmUnderTest, project: Project):
-    """The main branch is checked out in another worktree, so the folder can't be switched to it."""
-    there = running_swarm
-    epic = there.epic(f"echo one > one\n{HAND_IN}")
-    there.kill("main has it", cancel=("merge begins", epic))
-    project.git("switch", "--quiet", "--create", "other")
-    project.git("worktree", "add", "--quiet", str(project.path.with_name("elsewhere")), "main")
-    there.restart()
-    assert there.core.in_the_way().error is not None and there.state(epic) == "done"
-
-
-def half_done(there: SwarmUnderTest, project: Project) -> str:
-    """As if it was killed between the files and the branch. Gives back what main becomes."""
-    with closing(sqlite3.connect(there.home.database)) as con:
-        ((payload,),) = con.execute("SELECT payload FROM outbox WHERE kind = 'merge'").fetchall()
-    commit = json.loads(payload)["commit"]
-    project.git("fetch", "--quiet", str(there.home.repo), commit)
-    there.home.folder_update.write_text(json.dumps({"old": head(project), "new": commit}))
-    project.git("read-tree", "-m", "-u", head(project), commit)
-    return commit
-
-
-def test_a_half_done_update_of_the_folder_counts_as_a_merge(running_swarm: SwarmUnderTest, project: Project):
-    """It's killed between the files and the branch, and it was cancelled just before."""
-    there, before = running_swarm, head(project)
-    epic = there.epic(f"echo one > one\n{HAND_IN}")
-    there.kill("merge begins", cancel=("merge begins", epic))
-    commit = half_done(there, project)
-    assert head(project) == before
-    there.restart()
-    assert head(project) == commit and project.git("status", "--porcelain") == ""
-    assert there.state(epic) == "done"
-
-
-@pytest.mark.parametrize("cancelled", ["before", "after"])
-@pytest.mark.parametrize("what", ["edit", "lock"])
-def test_a_half_done_update_is_finished_before_a_cancel(
-    running_swarm: SwarmUnderTest, project: Project, what: str, cancelled: str
-):
-    """The start can't finish it, since something of yours is in the way."""
-    there = running_swarm
-    epic = there.epic(f"echo one > one\n{HAND_IN}")
-    there.kill("merge begins", cancel=("merge begins", epic) if cancelled == "before" else None)
-    commit = half_done(there, project)
-    yours = project.path / ("mine.txt" if what == "edit" else ".git/index.lock")
-    yours.write_text("mine\n")
-    there.restart()
-    if cancelled == "after":
-        there.cancel(epic)
-    there.until(lambda: not there.tick())
-    there.close()
-    there.restart()  # which changes nothing
-    there.move_clock(1)
-    there.until(lambda: not there.tick())
-    assert there.state(epic) == "release" and head(project) != commit and yours.read_text() == "mine\n"
-    yours.unlink()
-    there.move_clock(1)
-    until_done(there, epic)
-    assert head(project) == commit and project.git("status", "--porcelain") == ""
-    assert landed(project) == [str(epic)] and "main-moved" not in there.moves(epic)
-    assert there.results(epic, "failure") == [] and there.core.sending("merge") == []
-
-
-def test_a_half_done_update_that_cant_be_finished_any_more(running_swarm: SwarmUnderTest, project: Project):
-    """You commit, so main isn't what the epic was tested with. Then it can be cancelled."""
-    there = running_swarm
-    epic = there.epic(f"echo one > one\n{HAND_IN}")
-    there.kill("merge begins")
-    commit = half_done(there, project)
-    write(project.path, {"mine.txt": "mine\n"})
-    there.restart()
-    there.cancel(epic)
-    there.until(lambda: not there.tick())
-    assert there.state(epic) == "release"
-    project.git("reset", "--quiet")
-    project.save({"mine.txt": "mine\n"}, "Yours")
-    yours = head(project)
-    there.move_clock(1)
-    there.until(lambda: there.state(epic) == "cancelled" and not there.tick())
-    assert head(project) == yours != commit and not there.home.folder_update.exists()
-
-
-@pytest.mark.parametrize("why", ["edit", "disk"])
-def test_an_update_that_stops_half_way_is_finished_before_a_cancel(
-    running_swarm: SwarmUnderTest, monkeypatch: pytest.MonkeyPatch, project: Project, why: str
-):
-    """Without any crash: Git fails between the files, and can't go on yet."""
-    there, before = running_swarm, head(project)
-    epic, broken = there.epic(f"echo one > one\n{HAND_IN}"), [True]
-    folder = there.folder
-    git: Callable[..., bytes] = folder._git  # pyright: ignore[reportPrivateUsage]
-
-    def fails(*args: str, **options: Any) -> bytes:
-        if broken and args[0] == "merge":
-            project.git("read-tree", "-m", "-u", before, args[-1])
-            if why == "edit":
-                write(project.path, {"mine.txt": "mine\n"})
-            raise GitFailed("no space left")
-        if broken and why == "disk" and args[:2] == ("read-tree", "--reset"):
-            raise GitFailed("no space left")
-        return git(*args, **options)
-
-    monkeypatch.setattr(folder, "_git", fails)
-    there.until(lambda: there.home.folder_update.exists() and not there.tick())
-    there.cancel(epic)
-    for _ in range(4):
-        there.move_clock(10)
-        there.until(lambda: not there.tick())
-    assert there.state(epic) == "release" and head(project) == before
-    assert ("mine.txt" if why == "edit" else "no space left") in str(there.core.in_the_way())
-    broken.clear()
-    (project.path / "mine.txt").unlink(missing_ok=True)
-    there.move_clock(1)
-    until_done(there, epic)
-    assert landed(project) == [str(epic)] and there.results(epic, "failure") == []
 
 
 @pytest.mark.parametrize("fails", ["git", "the merge request", "git, and main can't be read"])
@@ -938,12 +830,12 @@ def test_a_merge_that_is_done_counts_whatever_error_it_reported(
     there = running_swarm
     epic, broken = there.epic(f"echo one > one\n{HAND_IN}"), [True]
     swarm = there.swarm
-    take: Callable[[str, str], bool] = there.folder.take
+    land = there.service._land  # pyright: ignore[reportPrivateUsage]
     main = swarm._epics.main  # pyright: ignore[reportPrivateUsage]
     merged: list[str] = []
 
-    def takes(new: str, old: str) -> bool:
-        done = take(new, old)
+    def lands(new: str, old: str) -> Blocked | None:
+        done = land(new, old)
         merged.append(head(project))
         if fails != "the merge request":
             raise GitFailed("no space left")
@@ -957,14 +849,16 @@ def test_a_merge_that_is_done_counts_whatever_error_it_reported(
             raise GitFailed("no space left")
         return main()
 
-    monkeypatch.setattr(there.folder, "take", takes)
+    monkeypatch.setattr(there.service, "_land", lands)
     monkeypatch.setattr(swarm._epics, "main", reads)  # pyright: ignore[reportPrivateUsage]
     if fails == "the merge request":
         monkeypatch.setattr(there.service, "merged", writes)
-    there.until(lambda: merged and not there.tick())
+    unknown = "whether it's merged isn't known yet"
+    there.until(lambda: any(unknown in line for line in there.says) if fails.endswith("read") else merged)
     with suppress(NotAllowed):  # it can be done already
         there.cancel(epic)
-    there.until(lambda: not there.tick())
+    for _ in range(3):
+        there.tick()
     broken.clear()
     there.move_clock(1)
     until_done(there, epic)
@@ -972,39 +866,27 @@ def test_a_merge_that_is_done_counts_whatever_error_it_reported(
     assert there.results(epic, "failure") == [] and there.core.sending("merge") == []
 
 
-def test_the_loop_goes_on_during_a_merge_and_no_epic_gets_room(
-    running_swarm: SwarmUnderTest, monkeypatch: pytest.MonkeyPatch, project: Project
-):
-    """Git has its lock in the folder meanwhile, which isn't in anybody's way."""
+def test_the_loop_goes_on_during_a_merge(running_swarm: SwarmUnderTest, monkeypatch: pytest.MonkeyPatch):
+    """A remote can take long to answer."""
     there = running_swarm
     epic, merges, go_on = there.epic(f"echo one > one\n{HAND_IN}"), threading.Event(), threading.Event()
-    folder, lock = there.folder, project.path / ".git/index.lock"
-    git: Callable[..., bytes] = folder._git  # pyright: ignore[reportPrivateUsage]
+    land = there.service._land  # pyright: ignore[reportPrivateUsage]
 
-    def slow(*args: str, **options: Any) -> bytes:
-        if args[0] == "merge":
-            lock.touch()
-            merges.set()
-            go_on.wait(60)
-            lock.unlink()
-        return git(*args, **options)
+    def slow(new: str, old: str) -> Blocked | None:
+        merges.set()
+        go_on.wait(60)
+        return land(new, old)
 
-    monkeypatch.setattr(folder, "_git", slow)
+    monkeypatch.setattr(there.service, "_land", slow)
     try:
         there.until(merges.is_set)
         second = there.agreed()
-        for _ in range(5):
-            there.tick()
-        assert lock.exists()  # so no turn has waited for it
-        assert there.state(second) == "ready" and not there.core.in_the_way()
-        assert there.all("SELECT 1 FROM project_folder WHERE files <> '[]' OR error IS NOT NULL") == []
-        (needs_room,) = [one.needs_room for one in there.core.open_epics() if one.id == second]
-        assert needs_room
+        there.until(lambda: there.state(second) == "in_progress")
+        assert there.state(epic) == "release"
     finally:
         go_on.set()
-    there.until(lambda: there.state(epic) == "done" and there.state(second) == "in_progress")
+    there.until(lambda: there.state(epic) == "done")
     assert there.results(epic, "failure") == [] and "main-moved" not in there.moves(epic)
-    assert not [line for line in there.says if "In the way" in line]
 
 
 def test_a_merge_that_was_done_counts_before_another_epic_sees_it(
@@ -1013,11 +895,11 @@ def test_a_merge_that_was_done_counts_before_another_epic_sees_it(
     """Main has it, but there was an error, and nobody could look. Then you committed, and another epic sees that."""
     there = running_swarm
     epic, broken = there.epic(f"echo one > one\n{HAND_IN}"), list[bool]()
-    take: Callable[[str, str], bool] = there.folder.take
+    land = there.service._land  # pyright: ignore[reportPrivateUsage]
     main = there.swarm._epics.main  # pyright: ignore[reportPrivateUsage]
 
-    def takes(new: str, old: str) -> bool:
-        take(new, old)
+    def lands(new: str, old: str) -> Blocked | None:
+        land(new, old)
         broken.append(True)
         raise GitFailed("no space left")
 
@@ -1026,9 +908,9 @@ def test_a_merge_that_was_done_counts_before_another_epic_sees_it(
             raise GitFailed("no space left")
         return main()
 
-    monkeypatch.setattr(there.folder, "take", takes)
+    monkeypatch.setattr(there.service, "_land", lands)
     monkeypatch.setattr(there.swarm._epics, "main", reads)  # pyright: ignore[reportPrivateUsage]
-    there.until(lambda: broken and not there.tick())
+    there.until(lambda: any("whether it's merged isn't known yet" in line for line in there.says))
     broken.clear()
     merged = head(project)
     project.save({"yours": "yours\n"}, "Yours")

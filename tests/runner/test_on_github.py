@@ -11,13 +11,12 @@ from typing import Any
 import pytest
 
 from swarm_cafe.connectors.merge_requests import SignInRefused, Unreachable
-from swarm_cafe.connectors.stand_in import StandIn
+from swarm_cafe.connectors.stand_in import StandIn, requests_in
 from swarm_cafe.core.inputs import TaskPlan
-from swarm_cafe.repo.folder import NoFolder
 from swarm_cafe.repo.git import Git, GitFailed
 from swarm_cafe.repo.remote import Remote
 from swarm_cafe.runner.request import ticket
-from swarm_cafe.runner.service import Service
+from swarm_cafe.runner.service import Contact, Pauses, Service, There
 from swarm_cafe.workflow.types import CI_AGENT, CODER
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
@@ -63,11 +62,6 @@ def until_done(there: SwarmUnderTest, epic: int) -> None:
     there.until(lambda: there.state(epic) == "done" and not there.tick())
 
 
-def told(there: SwarmUnderTest) -> list[str]:
-    """What the engineering manager said to you."""
-    return [text for (text,) in there.all("SELECT text FROM chat_message WHERE channel = 'general' ORDER BY id")]
-
-
 def failures(there: SwarmUnderTest) -> list[Any]:
     return there.all("SELECT ticket, text FROM result WHERE kind = 'failure'")
 
@@ -100,7 +94,7 @@ def test_an_epic_is_merged_by_itself(there: SwarmUnderTest, project: Project, gi
     assert there.one("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1") == head(project)
     said = " ".join(text for _, text in there.said(f"#{epic}"))
     assert f"epic {epic}, An epic, is merged into main." in said and "isn't exactly" not in said
-    assert told(there) == []
+    assert there.told() == []
 
 
 def test_the_next_epic_begins_on_what_github_has_merged(there: SwarmUnderTest, project: Project, github: FakeGitHub):
@@ -130,6 +124,25 @@ def test_a_fix_of_the_ci_agent_is_pushed_too(there: SwarmUnderTest, project: Pro
     until_done(there, epic)
     is_merged_once(there, project, github, epic)
     assert there.ends(epic, CI_AGENT) == ["handed_in"] and "broken" not in there.files("origin/main")
+
+
+@pytest.mark.parametrize("lines", [ONE, f"echo no > broken\n{HAND_IN}"], ids=["as it was built", "with a fix"])
+def test_an_epic_of_a_project_whose_gates_are_only_in_the_settings(
+    on_github: Callable[..., AbstractContextManager[SwarmUnderTest]], project: Project, github: FakeGitHub, lines: str
+):
+    """What is tested is a version then, and what GitHub has is one commit of the project. With the fix, nothing is left
+    that the epic changes, and it's merged all the same."""
+    with on_github(imported=True) as there:
+        before, epic = head(project), there.epic(lines)
+        until_done(there, epic)
+        assert project.git("log", "--format=%s", f"{before}..main") == "An epic"
+        (request,) = github.requests.values()
+        assert request.merged_as == head(project) and failures(there) == []
+        tested = there.worktrees.commit_in(passed_ci(there, epic), "shop")
+        assert there.git("rev-parse", f"{tested}^{{tree}}") == project.git("rev-parse", "main^{tree}")
+        assert (there.ends(epic, CI_AGENT) == ["handed_in"]) == (lines != ONE)
+        assert not (project.git("log", "--format=%B", "main").count("Swarm-"))
+        assert there.git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm") == ""
 
 
 # ---- main moves -----------------------------------------------------------------------------------------------------
@@ -199,17 +212,17 @@ def test_github_is_away(there: SwarmUnderTest, project: Project, github: FakeGit
     there.until(gone.is_set)
     (there.home.caches / "scripted/on").touch()
     there.until(lambda: there.state(task) == "done")  # another epic goes on
-    assert told(there) == []
+    assert there.told() == []
     there.move_clock(11)
-    there.until(lambda: told(there))
+    there.until(lambda: there.told())
     for _ in range(3):
         there.move_clock(20)
         there.tick()
-    (away,) = told(there)
+    (away,) = there.told()
     assert away.startswith("GitHub can't be reached since ") and there.state(epic) != "done"
     github.away = False
     there.until(lambda: there.state(epic) == there.state(second) == "done" and not there.tick())
-    assert told(there) == [away, "GitHub can be reached again, so everything goes on."]
+    assert there.told() == [away, "GitHub can be reached again, so everything goes on."]
     assert failures(there) == [] and sorted(landed(project)) == [str(epic), str(second)]
     assert [request.merged_by for request in github.requests.values()] == [github.me] * 2
 
@@ -276,9 +289,15 @@ def test_an_outage_is_no_failed_try_of_the_ci_agent(there: SwarmUnderTest, proje
     assert there.ends(epic, CI_AGENT) == ["interrupted"] and there.gates(epic, "verify") == [0, 1]
 
 
+def _service() -> Service:
+    contact = Contact(lambda: datetime.now(UTC))
+    requests = StandIn(requests_in(None, "shop"), "shop", lambda new, old: None)
+    return Service([There("shop", "GitHub", requests)], {}, lambda: None, contact, Pauses())
+
+
 def test_the_pauses_of_an_epic_in_ci():
     """As long as those of any other work, and they begin again once the service has done what the epic needs."""
-    service, now = Service(NoFolder(), StandIn(None, lambda new, old: True), lambda: None), datetime.now(UTC)
+    service, now = _service(), datetime.now(UTC)
     assert service.not_before(1) is None
     waits: list[float] = []
     for _ in range(8):
@@ -318,7 +337,7 @@ def test_the_pauses_of_a_piece_of_work():
     def fails() -> str:
         raise Unreachable("the connection failed")
 
-    service, stopped = Service(NoFolder(), StandIn(None, lambda new, old: True), lambda: None), Stopped()
+    service, stopped = _service(), Stopped()
     assert service.patiently(lambda: "done", stopped) == "done" and stopped.waited == []
     assert service.patiently(fails, stopped) is None
     assert stopped.waited == [5, 10, 20, 40, 80, 160, 300, 300, 300]
@@ -334,7 +353,7 @@ def test_a_short_outage_isnt_told(there: SwarmUnderTest, github: FakeGitHub):
     there.tick()
     github.away = False
     until_done(there, epic)
-    assert told(there) == []
+    assert there.told() == []
 
 
 def _outages(there: SwarmUnderTest) -> list[Any]:
@@ -349,18 +368,18 @@ def test_an_outage_is_told_once_over_a_restart(there: SwarmUnderTest, github: Fa
     github.away = True
     there.until(lambda: _outages(there))
     there.move_clock(11)
-    there.until(lambda: told(there))
+    there.until(lambda: there.told())
     there.close()
     there.restart()
     there.until(lambda: _outages(there))
     there.move_clock(11)
     for _ in range(20):
         there.tick()
-    assert len(told(there)) == 1
-    assert [one.text for one in there.core.told() if one.key.startswith("github-")] == told(there)
+    assert len(there.told()) == 1
+    assert list(there.shared.outages().values()) == there.told()
     github.away = False
     until_done(there, epic)
-    assert len(told(there)) == 2 and not [one for one in there.core.told() if one.key.startswith("github-")]
+    assert len(there.told()) == 2 and there.shared.outages() == {}
 
 
 def test_an_epic_can_be_cancelled_while_github_is_away(there: SwarmUnderTest, project: Project, github: FakeGitHub):
@@ -424,13 +443,13 @@ def test_the_first_start_needs_github(there: SwarmUnderTest, github: FakeGitHub)
     there.close()
     (there.home.repo / "refs/remotes/origin/main").unlink()
     github.away = True
-    with pytest.raises(Unreachable, match="the first start needs the project's service"):
+    with pytest.raises(Unreachable, match="the first start needs the project's remote"):
         there.restart()
-    there.store.close()
+    there.close()
     github.away, github.token = False, "another"
     with pytest.raises(SignInRefused, match=LOGIN):
         there.restart()
-    there.store.close()
+    there.close()
     github.token = "a-token"
     there.restart()
 
@@ -442,15 +461,15 @@ def test_the_sign_in_stopped_working(there: SwarmUnderTest, project: Project, gi
     epic = there.epic(ONE)
     there.until(lambda: there.state(epic) == "ci")
     github.withdrawn.add("a-token")
-    there.until(lambda: told(there))
+    there.until(lambda: there.told())
     for _ in range(20):
         there.tick()
-    (said,) = told(there)
+    (said,) = there.told()
     assert said.startswith("The sign-in for GitHub doesn't work") and LOGIN in said and "a-token" not in said
     github.withdrawn.clear()
     until_done(there, epic)
     is_merged_once(there, project, github, epic)
-    assert told(there) == [said, "The sign-in for GitHub works again, so everything goes on."]
+    assert there.told() == [said, "The sign-in for GitHub works again, so everything goes on."]
 
 
 def test_the_token_is_nowhere(there: SwarmUnderTest, github: FakeGitHub):
@@ -526,33 +545,35 @@ def test_somebody_merges_it_by_hand(
 
 @pytest.mark.rule("R7.4-2", "R11.3-2", "R11.3-3")
 def test_github_goes_on_refusing_the_merge(there: SwarmUnderTest, project: Project, github: FakeGitHub):
-    """No waiting ends that, such as when its way to merge isn't allowed any more. You're told once, with the reason."""
+    """Until somebody resolves a conversation there, for example. You're told once, with the reason."""
 
     def refused() -> int:
         return sum(1 for one in github.asked if one.verb == "PUT" and one.path.endswith("/merge"))
 
     def about() -> list[str]:
-        return [text for _, text in there.said(f"#{epic}") if "Rebase merges are not allowed" in text]
+        """The other one with the reason is for the dev lead."""
+        both = [text for _, text in there.said(f"#{epic}") if "A conversation must be resolved" in text]
+        return [text for text in both if "`swarm require`" not in text]
 
-    github.methods = {"merge"}
+    github.open_conversation = True
     epic = there.epic(ONE)
     there.until(lambda: refused() == 1 and there.state(epic) == "ci")
     assert about() == []  # that can be over at once, such as when a check has just begun again
     there.until(lambda: refused() >= 4)
     (said,) = about()
-    assert "can't merge" in said and "no other epic is merged" in said and "by itself" in said
+    assert "doesn't let this epic into main" in said and "no other epic is merged" in said and "by itself" in said
     there.close()
     there.restart()
     there.until(lambda: refused() >= 7)
     assert len(about()) == 1 and failures(there) == []
-    github.methods = {"rebase"}
+    github.open_conversation = False
     until_done(there, epic)
     assert landed(project) == [str(epic)]
 
 
 def test_the_pauses_of_a_merge_that_stays_blocked():
     """They grow as long as the reason stays the same. What its work in CI does changes nothing about them."""
-    service, now = Service(NoFolder(), StandIn(None, lambda new, old: True), lambda: None), datetime.now(UTC)
+    service, now = _service(), datetime.now(UTC)
     waits: list[float] = []
     for times in range(1, 9):
         assert service.refused(1, "no", now) == times

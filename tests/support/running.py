@@ -1,7 +1,7 @@
 """A core that runs on a database of a test, and answers that a script gives."""
 
 import itertools
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm_cafe.core.core import Core, LlmQuestion
-from swarm_cafe.core.inputs import Input, LlmAnswer
+from swarm_cafe.core.inputs import Input, LlmAnswer, MrChangesRequested
 from swarm_cafe.core.steps import Step
 from swarm_cafe.store import facts
 from swarm_cafe.store.db import Store
@@ -32,17 +32,26 @@ class Script:
 
 
 class Running:
-    def __init__(self, path: Path, *, machines: Mapping[Level, Machine] = MACHINES):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        machines: Mapping[Level, Machine] = MACHINES,
+        repositories: Sequence[str] = (),
+        needs: Mapping[str, Sequence[str]] | None = None,
+    ):
         self.store = Store.open(path)
         self.script = Script()
         self.machines = machines
+        self.repositories = repositories
+        self.needs = needs
         self._ids = itertools.count(1)
         self._now = datetime(2026, 1, 1, tzinfo=UTC)
         self.restart()
 
     def restart(self) -> None:
         """A new core on the same database, as after a crash."""
-        self.core = Core(self.store, self._clock, self.machines)
+        self.core = Core(self.store, self._clock, self.machines, repositories=self.repositories, needs=self.needs)
 
     def _clock(self) -> datetime:
         self._now += timedelta(seconds=1)
@@ -52,8 +61,10 @@ class Running:
         world.save(self.store)
 
     def hand(self, kind: Callable[..., Input], ticket: int | None = None, **values: Any) -> int:
-        """Hands something in, with an id of its own."""
-        there = {} if ticket is None else {"ticket": ticket}
+        """Hands something in, with an id of its own. What somebody wants on the merge request is small, unless said."""
+        there: dict[str, Any] = {} if ticket is None else {"ticket": ticket}
+        if kind is MrChangesRequested:
+            there["size"] = "small"
         return self.core.hand_in(kind(**{"id": f"input-{next(self._ids)}"} | there | values))
 
     def facts(self, ticket: int) -> Facts:
@@ -109,9 +120,15 @@ class Running:
 
 
 @contextmanager
-def opened(path: Path, *, refusals: bool = False) -> Generator[Running]:
+def opened(
+    path: Path,
+    *,
+    refusals: bool = False,
+    repositories: Sequence[str] = (),
+    needs: Mapping[str, Sequence[str]] | None = None,
+) -> Generator[Running]:
     """Without `refusals`, it's an error at the end when the database refused anything."""
-    running = Running(path)
+    running = Running(path, repositories=repositories, needs=needs)
     try:
         yield running
         if not refusals:

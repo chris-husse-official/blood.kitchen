@@ -22,9 +22,12 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from swarm_cafe.connectors.github_api import ADDRESS, Anybody, Api, AppApi, Denied
 from swarm_cafe.connectors.github_token import (
+    GITHUB,
     INSTALL_GH,
     Tokens,
     install_link,
+    is_github,
+    name_for,
     of_account,
     run_gh,
     wrong_with_account,
@@ -48,66 +51,88 @@ class GitHubLogin:
     def __init__(
         self,
         home: Home,
-        repository: str,
         show: Callable[[str], None],
         clock: Callable[[], datetime],
         address: str = ADDRESS,
     ):
         self._home = home
-        self._repository = repository
-        self._owner = repository.split("/")[0]
         self._show = show
         self._address = address
         self._command = f"swarmcafe login github{home.option}"
-        self._tokens = Tokens(home, repository, run_gh, clock, address)
+        self._clock = clock
 
     # ---- as an app --------------------------------------------------------------------------------------------------
 
-    def as_app(self) -> None:
-        until = time.monotonic() + LIMIT
+    def as_app(self, repository: str) -> None:
+        """`repository`: one that it's for. The app then belongs to the owner, who can install it for more of them."""
+        until, owner = time.monotonic() + LIMIT, repository.split("/")[0]
+        tokens = Tokens(self._home, owner, run_gh, self._clock, self._address)
+
+        def works() -> None:
+            tokens.for_repository(repository)
+
         try:
-            slug = self._made_before()
+            slug = self._made_before(owner)
             if slug is not None:
                 self._show(f"The app {slug} is there from an earlier sign-in, so it's used again.")
                 try:
-                    self._tokens.token()
+                    works()
                     return
                 except SignInRefused as refused:
                     self._show(f"It doesn't work yet: {refused}")
                     self._show("Once that's done, this goes on by itself.")
-                self._wait_until_installed(until, threading.Event())
+                self._wait_until_installed(works, until, threading.Event())
                 return
-            organization = Anybody(self._address).is_organization(self._owner)
+            organization = Anybody(self._address).is_organization(owner)
         except Unreachable as away:
             raise NoLogin(f"{away}. Run `{self._command}` again later") from None
         except Denied:
-            wrong = f"nobody is named {self._owner} on GitHub"
-            raise NoLogin(f"{wrong}. Check the address of the project in {self._home.config}") from None
-        with _Page(self._repository, organization, self._make) as page:
+            raise NoLogin(f"nobody is named {owner} on GitHub. Check the address of the repository") from None
+        with _Page(repository, organization, lambda code: self._make(owner, code)) as page:
             self._how_to_get_there(page.port)
             self._show(f"Open this page in your browser: {page.url}/")
             slug = page.made(until)
             if slug is None:
                 raise NoLogin(f"nobody made the app within {LIMIT / 60:.0f} minutes. Run `{self._command}` again")
-            self._show(f"Install the app for {self._repository} there, if GitHub doesn't ask you: {install_link(slug)}")
-            self._wait_until_installed(until, page.back)
+            self._show(f"Install the app for {repository} there, if GitHub doesn't ask you: {install_link(slug)}")
+            self._wait_until_installed(works, until, page.back)
             page.back.wait(_RETURNS)
 
-    def _made_before(self) -> str | None:
+    def _made_before(self, owner: str) -> str | None:
         """A private app can only be installed by its owner. And one that was deleted is of no use."""
-        try:
-            secret = json.loads(self._home.sign_in("github") or "{}")
-            app = AppApi(secret["client_id"], secret["pem"], self._address)
-            return secret["slug"] if app.owner().lower() == self._owner.lower() else None
-        except ValueError, KeyError, TypeError, Denied, SignInRefused:
-            return None
+        for name in (name_for(owner), GITHUB):  # the other one is from when there was only one app
+            try:
+                secret = json.loads(self._home.sign_in(name) or "{}")
+                app = AppApi(secret["client_id"], secret["pem"], self._address)
+                if app.owner().lower() == owner.lower():
+                    self._save(owner, secret)
+                    return secret["slug"]
+            except ValueError, KeyError, TypeError, Denied, SignInRefused:
+                pass
+        return None
 
-    def _make(self, code: str) -> str:
+    def _make(self, owner: str, code: str) -> str:
         """Saves it at once, since GitHub gives the key only once."""
         made = Anybody(self._address).app_from(code)
-        secret = {"way": "app"} | {name: made[name] for name in ("id", "slug", "client_id", "pem")}
-        self._home.save_sign_in("github", json.dumps(secret))
+        self._save(owner, {"way": "app"} | {name: made[name] for name in ("id", "slug", "client_id", "pem")})
         return made["slug"]
+
+    def _keep_the_first_app(self) -> None:
+        """From when there was only one sign-in. Your own account is saved in its place, and its key would be gone."""
+        try:
+            secret = json.loads(self._home.sign_in(GITHUB) or "{}")
+            if secret["way"] != "app":
+                return
+        except ValueError, KeyError, TypeError:
+            return
+        try:
+            owner = AppApi(secret["client_id"], secret["pem"], self._address).owner()
+        except KeyError, TypeError, Denied, SignInRefused, Unreachable:
+            owner = f"#{secret.get('id')}"  # no owner's name can have that in it
+        self._save(owner, secret)
+
+    def _save(self, owner: str, secret: dict[str, Any]) -> None:
+        self._home.save_sign_in(name_for(owner), json.dumps(secret))
 
     def _how_to_get_there(self, port: int) -> None:
         """Over SSH, the browser is on another computer, where `localhost` is that one."""
@@ -119,12 +144,12 @@ class GitHubLogin:
         self._show("You're here over SSH. So run this on your own computer first, and leave it open:")
         self._show(f"  ssh -L {port}:localhost:{port}{other} {getpass.getuser()}@{host}")
 
-    def _wait_until_installed(self, until: float, back: threading.Event) -> None:
+    def _wait_until_installed(self, works: Callable[[], None], until: float, back: threading.Event) -> None:
         """`back`: the browser came back from GitHub, so it should be."""
         while True:
             came_back = back.is_set()
             try:
-                self._tokens.token()
+                works()
                 return
             except (SignInRefused, Unreachable) as error:  # GitHub may not know a new app everywhere yet
                 wrong = str(error)
@@ -137,7 +162,8 @@ class GitHubLogin:
 
     # ---- with your own account --------------------------------------------------------------------------------------
 
-    def as_account(self, stdin: TextIO) -> None:
+    def as_account(self, stdin: TextIO, repository: str | None) -> None:
+        """`repository`: one that it has to be able to write to. It covers every other one that it can reach too."""
         if shutil.which("gh") is None:
             raise NoLogin(f"{INSTALL_GH}. Then run `{self._command}` again, or sign in as an app")
         self._show("The pull requests will be your own, so you can't approve them on GitHub yourself.")
@@ -152,15 +178,22 @@ class GitHubLogin:
                 raise NoLogin(f"`gh auth login` ended without a sign-in. {again}") from None
         try:
             token = of_account(run_gh, self._command)
-            api = Api(self._repository, lambda: token, self._address, sign_in="gh auth login")
-            problems = wrong_with_account(api, self._repository)
+            wrong = None
+            if repository is not None:
+                api = Api(repository, lambda: token, self._address, sign_in="gh auth login")
+                wrong = wrong_with_account(api, repository)
         except SignInRefused as refused:
             raise NoLogin(str(refused)) from None
         except Unreachable as away:
             raise NoLogin(f"{away}. Run `{self._command}` again later") from None
-        if problems:
-            raise NoLogin("\n".join([*problems, f"Then run `{self._command}` again"]))
-        self._home.save_sign_in("github", json.dumps({"way": "account"}))
+        if wrong is not None:
+            raise NoLogin(f"{wrong}\nThen run `{self._command}` again")
+        self._keep_the_first_app()
+        self._home.save_sign_in(GITHUB, json.dumps({"way": "account"}))
+        if apps := sorted(
+            name.partition(":")[2] for name in self._home.sign_ins() if name != GITHUB and is_github(name)
+        ):
+            self._show(f"It's used from now on also where an app was: for {', '.join(apps)}. The apps stay saved.")
 
 
 class _Page:

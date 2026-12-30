@@ -5,13 +5,13 @@ import pytest
 
 from tests.repo.conftest import Project
 from tests.support.commands import Commands
-from tests.support.swarms import CHECK
+from tests.support.swarms import CHECK, own_gates
 
 
 @pytest.fixture
 def project(tmp_path: Path) -> Project:
     there = Project(tmp_path / "project")
-    there.save({"check.sh": CHECK}, "a check")
+    there.save({"check.sh": CHECK, **own_gates()}, "a check")
     return there
 
 
@@ -32,6 +32,6 @@ def swarmcafe(tmp_path: Path) -> Generator[Commands]:
 def ready(swarmcafe: Commands, project: Project) -> Commands:
     """Everything that `serve` needs."""
     project.save({"verify.sh": "true"}, "a whole suite")
-    swarmcafe.configure(project.path)
+    swarmcafe.configure(project.address)
     swarmcafe.home().save_sign_in("scripted", "right")
     return swarmcafe

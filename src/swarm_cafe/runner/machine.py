@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from swarm_cafe.home import Home
+from swarm_cafe.home import Home, ProjectHome
 from swarm_cafe.inside.end import kill
 from swarm_cafe.providers import Provider
 from swarm_cafe.runner.containers import ContainersFailed, Job, Process, Running
@@ -25,15 +25,15 @@ def environment(given: Mapping[str, str], providers: Mapping[str, Provider]) -> 
 
 
 class Machine:
-    def __init__(self, namespace: str, base: Mapping[str, str]):
-        """`base`: the environment of every job, see `environment`."""
-        self._namespace = namespace
+    def __init__(self, folder: str, base: Mapping[str, str]):
+        """`folder`: whose jobs these are. `base`: the environment of every job, see `environment`."""
+        self._folder = folder
         self._base = base
 
     def start(self, job: Job, on_line: Callable[[str], None]) -> Running:
         """Like `Container.run`, but it sees the whole machine."""
         assert not job.secrets, "a sign-in is never in the environment of a command on the machine"
-        mark = f"{self._namespace}/{job.name}"
+        mark = f"{self._folder}/{job.name}"
         started: list[Process] = []
 
         def end() -> None:
@@ -50,8 +50,8 @@ class Machine:
         return process
 
     def clean(self) -> list[str]:
-        """Ends every job of the namespace, and says which there were."""
-        mine = f"{self._namespace}/"
+        """Ends every job of this folder and of those in it, and says which there were."""
+        mine = f"{self._folder}/"
         return sorted(name.removeprefix(mine) for name in self._end(lambda one: one.startswith(mine)))
 
     def _end(self, which: Callable[[str], bool]) -> set[str]:
@@ -64,8 +64,9 @@ class Machine:
         return ended
 
 
-def of_namespace(home: Home, base: Mapping[str, str]) -> Machine:
-    """Its folder is what tells a namespace from one with the same name somewhere else, such as in a test."""
+def machine_of(home: Home | ProjectHome, base: Mapping[str, str]) -> Machine:
+    """Its folder is what tells it from one with the same name somewhere else, such as in a test. What a namespace
+    cleans is that of all its projects, since their folders are in its own."""
     return Machine(str(home.folder.absolute()), base)
 
 

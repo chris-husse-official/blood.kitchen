@@ -32,7 +32,7 @@ def test_a_task_becomes_one_commit(manager: Manager):
     merge = manager.merge(EPIC, 3, "Say hello")
     assert merge.commit is not None and merge.tree is not None
     assert (merge.onto, merge.conflicts, manager.tip(EPIC)) == (start, (), start)
-    path = manager.check_out(EPIC, merge.commit)
+    path = manager.check_out(EPIC, merge.commit).path
     assert (path / "half.txt").read_text() == "whole\n"
     assert manager.advance(EPIC, merge.onto, merge.commit)
     assert manager.show("rev-list", f"{start}..swarm/epic-1") == merge.commit

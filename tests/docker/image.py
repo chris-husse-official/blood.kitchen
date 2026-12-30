@@ -15,12 +15,13 @@ from pathlib import Path
 from typing import override
 
 from swarm_cafe.runner import image
-from swarm_cafe.runner.containers import BuildFailed
+from swarm_cafe.runner.containers import BuildFailed, Image
 from swarm_cafe.runner.docker import LABEL, Docker
 from swarm_cafe.settings import Tools
 
 NAMESPACE = "tests"
-TOOLS = Tools("debian:trixie-slim", (), {"CARGO_HOME": "cargo"})
+JUST = "apt-get update && apt-get install -y --no-install-recommends just && rm -rf /var/lib/apt/lists/*"
+TOOLS = Tools("debian:trixie-slim", (JUST,), {"CARGO_HOME": "cargo"})  # all gates are recipes of the project
 USER = (os.getuid(), os.getgid())
 USED = Path.home() / ".cache/swarm-cafe-tests/images"  # a file for each image, as old as its last use
 DAY = 24 * 60 * 60
@@ -38,9 +39,9 @@ def _alone() -> Generator[None]:
 @cache
 def shared() -> str:
     """Its name. It's built when it isn't there."""
-    name = image.name(NAMESPACE, TOOLS)
+    name = image.name(NAMESPACE, "shop", TOOLS)
     with _alone():
-        Docker(NAMESPACE, USER).build(TOOLS)
+        Docker(NAMESPACE, "shop", USER).build(TOOLS)
         (USED / name).touch()
     return name
 
@@ -61,11 +62,11 @@ class Sharing(Docker):
     """Containers of a namespace of its own, with the shared image. Only for other tools it builds one."""
 
     @override
-    def build(self, tools: Tools) -> None:
-        if image.name(NAMESPACE, tools) != image.name(NAMESPACE, TOOLS):
-            super().build(tools)
-        else:
-            self._image, self._volumes = shared(), []
+    def build(self, tools: Tools) -> Image:
+        if image.name(NAMESPACE, "shop", tools) != image.name(NAMESPACE, "shop", TOOLS):
+            return super().build(tools)
+        self._volumes[shared()] = []
+        return Image(shared(), tools)
 
 
 if __name__ == "__main__":

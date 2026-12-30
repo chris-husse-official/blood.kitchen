@@ -6,14 +6,17 @@ import subprocess
 import threading
 from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from checks import stamp, try_task
-from swarm_cafe.home import Home
+from swarm_cafe.home import Home, ProjectHome
+from swarm_cafe.projects.accounts import BETWEEN
+from swarm_cafe.projects.settings import settings_of
 from swarm_cafe.providers import REAL, Provider
-from swarm_cafe.settings import read
 from swarm_cafe.store.db import Store
 from swarm_cafe.store.versions import CHAIN, Chain
 from tests.repo.conftest import Project
@@ -21,7 +24,8 @@ from tests.support.chains import after_ours, ours
 from tests.support.commands import Ended, ctrl_c
 from tests.support.containers import Local
 from tests.support.gates import Clock, until
-from tests.support.swarms import CHECK, HAND_IN, SwarmUnderTest, plan, scripted, settings_for
+from tests.support.git_daemon import daemon
+from tests.support.swarms import CHECK, HAND_IN, SwarmUnderTest, configure, own_gates, plan, scripted
 
 
 @dataclass
@@ -31,16 +35,16 @@ class Trying:
     containers: Local = field(default_factory=Local)
     variables: dict[str, str] = field(default_factory=lambda: {"SCRIPTED_SIGN_IN": "from a variable"})
     chain: Chain = CHAIN
+    clock: Clock = field(default_factory=Clock)
 
     @property
     def root(self) -> Path:
         return self.folder / "home"
 
-    def configure(self, project: Project, **settings: object) -> Home:
-        home = Home(self.root, f"try-{project.path.name}")
-        home.create()
-        home.config.write_text(settings_for(project.path, **settings))
-        return home
+    def configure(self, project: Project, **settings: Any) -> ProjectHome:
+        """As the last time left it, when it was served at another port."""
+        address = f"git://127.0.0.1:1{project.path}"
+        return configure(Home(self.root, f"try-{project.path.name}"), address, **settings)
 
     def __call__(self, project: Path, task: str, *, stdin: str = "", stops_with: str | None = None) -> Ended:
         """Ctrl-C is pressed when a coder has made the file `stops_with`."""
@@ -52,9 +56,9 @@ class Trying:
         code = try_task.run(
             [str(project), str(file)],
             root=self.root,
-            containers=lambda namespace, settings: self.containers,
+            containers=lambda namespace, project: self.containers,
             providers=self.providers,
-            clock=Clock(),
+            clock=self.clock,
             variables=self.variables,
             out=out,
             stdin=io.StringIO(stdin),
@@ -63,13 +67,13 @@ class Trying:
         return Ended(code, out.getvalue(), "")
 
     def _stop(self, name: str) -> None:
-        until(lambda: list(self.root.glob(f"*/worktrees/*/{name}")))
+        until(lambda: list(self.root.glob(f"*/projects/*/worktrees/*/*/{name}")))
         ctrl_c()
 
 
 @pytest.fixture
 def trying(tmp_path: Path) -> Generator[Trying]:
-    there = Trying(tmp_path, scripted(Home(tmp_path / "agents", "default")))
+    there = Trying(tmp_path, scripted(Home(tmp_path / "agents", "default").project("shop")))
     try:
         yield there
         assert there.containers.left() == []
@@ -80,7 +84,8 @@ def trying(tmp_path: Path) -> Generator[Trying]:
 @pytest.fixture
 def project(tmp_path: Path) -> Project:
     there = Project(tmp_path / "shop")
-    there.save({"check.sh": CHECK}, "a check")
+    there.save({"check.sh": CHECK, **own_gates()}, "a check")
+    there.git("config", "--unset", "daemon.receivepack")  # as in any repository, so nobody can push there
     return there
 
 
@@ -98,6 +103,18 @@ def test_a_task_is_built_and_the_repository_stays_as_it_was(trying: Trying, proj
     assert project.git("log", "-1", "--format=%s", "swarm/epic-1") == "Carts can be empty"
     assert project.git("show", "swarm/epic-1:one") == "one"
     assert home.sign_in("scripted") == "from a variable"
+
+
+def test_only_a_copy_is_served(trying: Trying, project: Project):
+    """Each time as the repository is then, and nothing of the swarm asks the repository itself."""
+    trying.configure(project)
+    daemon().asked.clear()
+    assert trying(project.path, "One\n" + plan(f"echo one > one\n{HAND_IN}")).code == 0
+    project.save({"later": "later\n"}, "later")
+    assert trying(project.path, "Two\n" + plan(f"cat later && echo two > two\n{HAND_IN}")).code == 0
+    asked = {Path(there) for there in daemon().asked}
+    assert asked and not any(there.is_relative_to(project.path) for there in asked)
+    assert all(there.is_relative_to(trying.root) for there in asked)
 
 
 def test_an_older_database_is_migrated_first(trying: Trying, project: Project, tmp_path: Path):
@@ -141,16 +158,41 @@ def test_another_repository_with_the_same_folder_name(trying: Trying, project: P
     said = trying(other.path, "A title")
     assert said.code == 1 and "try-shop" in said.out and str(project.path) in said.out
     assert trying.containers.jobs == []
+    assert trying(project.path, "A title\n" + plan(f"echo one > one\n{HAND_IN}")).code == 0
+    jobs = len(trying.containers.jobs)
+    said = trying(other.path, "A title")  # also when a copy is there
+    assert said.code == 1 and str(project.path) in said.out and len(trying.containers.jobs) == jobs
+
+
+def test_an_address_that_isnt_served(trying: Trying, project: Project):
+    """It was changed by hand, and there is no copy that says whose namespace it is."""
+    file = trying.configure(project).settings / "project.yaml"
+    before = file.read_text()
+    by_hand = "https://me:a-password@example.com/shop.git"
+    file.write_text(before.replace(f"git://127.0.0.1:1{project.path}", by_hand))
+    assert file.read_text() != before
+    said = trying(project.path, "A title")
+    assert said.code == 1 and "None" not in said.out and trying.containers.jobs == []
+    assert "the address https://example.com/shop.git" in said.out and str(file) in said.out
+    assert "a-password" not in said.out + said.err
+    file.write_text(file.read_text().replace(by_hand, daemon().address(project.path)))
+    assert trying(project.path, "A title\n" + plan(f"echo one > one\n{HAND_IN}")).code == 0
+
+
+def without_gates(project: Project) -> None:
+    project.git("rm", "--quiet", "justfile", "swarm.yaml")
+    project.git("commit", "--quiet", "-m", "No gates")
 
 
 def test_the_first_time_it_says_where_the_settings_are(trying: Trying, project: Project):
-    """The project has no `just check`, which the settings begin with."""
+    """The project has no `just check`, which is what runs without settings."""
+    without_gates(project)
     trying.providers = REAL
     said = trying(project.path, "A title")
-    config = Home(trying.root, "try-shop").config
-    assert said.code == 1 and "just check" in said.out and "justfile" in said.out and str(config) in said.out
-    assert read(config.read_text(), REAL).project == str(project.path)
-    assert "# at once" in config.read_text()  # with all explanations
+    home = Home(trying.root, "try-shop").project("project")
+    assert said.code == 1 and "just check" in said.out and "justfile" in said.out and str(home.of.settings) in said.out
+    assert settings_of(home, REAL).repository.address == daemon().address(home.of.folder / "repository.git")
+    assert "# any text" in (home.settings / "project.yaml").read_text()  # with all explanations
 
 
 @pytest.mark.parametrize(
@@ -174,6 +216,7 @@ def test_the_first_time_it_says_where_the_settings_are(trying: Trying, project: 
     ],
 )
 def test_whether_checks_command_is_in_the_project(project: Project, command: str, files: dict[str, str], missing: bool):
+    without_gates(project)
     if files:
         project.save(files, "more")
     assert (try_task.missing(command, project.path, "main") is not None) == missing
@@ -191,7 +234,7 @@ def test_a_repository_with_checks_of_its_own(tmp_path: Path):
 
 
 def test_damaged_sign_ins_are_refused(trying: Trying, project: Project):
-    file = trying.configure(project).folder / "sign-ins.json"
+    file = trying.configure(project).of.folder / "sign-ins.json"
     file.write_text("{")
     said = trying(project.path, "A title")
     assert said.code == 1 and str(file) in said.out and "Remove it" in said.out
@@ -262,3 +305,28 @@ def test_a_refused_sign_in_ends_it(trying: Trying, project: Project):
     refused = 'fail {"code": -32000, "message": "Authentication required"}'
     said = trying(project.path, "A title\n" + plan(refused))
     assert said.code == 1 and "SCRIPTED_SIGN_IN" in said.out
+
+
+def test_it_goes_on_after_the_account_was_loaded_up(trying: Trying, project: Project):
+    """Nobody knows when its limit resets, so a small request finds out."""
+    home = trying.configure(project)
+    trying.variables = {"SCRIPTED_SIGN_IN": "used-up"}
+
+    def asked() -> int:
+        return len(list(home.of.trials.glob("account-*")))
+
+    def load_up() -> None:
+        until(lambda: list(home.halted.glob("*/state.json")))
+        (home.caches / "scripted" / "loaded-up").touch()
+        trying.clock.ahead += BETWEEN + timedelta(minutes=1)
+        if not ended.wait(60):
+            ctrl_c()  # else it would wait forever
+
+    ended = threading.Event()
+    threading.Thread(target=load_up).start()
+    used_up = """fail {"code": -32003, "message": "You've hit your session limit"}"""
+    said = trying(project.path, "A title\n" + plan(f"echo half > half\n{used_up}\n{HAND_IN}"))
+    ended.set()
+    assert said.code == 0, said.out
+    assert "is used up since" in said.out and "can be used again" in said.out and asked() == 1
+    assert trying.containers.there == {}

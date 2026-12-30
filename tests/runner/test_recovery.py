@@ -30,6 +30,7 @@ POINTS = [
     "agent works",
     "gate runs",
     "tree checked",
+    "commit known",  # and no branch has it yet
     "committed",
     "merge computed",
     "merge checked",
@@ -38,7 +39,7 @@ POINTS = [
 ]
 
 
-@pytest.mark.parametrize("point", each_kill(POINTS, "gate runs", "committed", "branch moved"))
+@pytest.mark.parametrize("point", each_kill(POINTS, "gate runs", "commit known", "committed", "branch moved"))
 def test_killed_at(opens: Opens, containers: Local, point: str):
     """Each task is merged once, and it doesn't count as a try."""
     with opens(gates=ONLY_CHECK) as there:
@@ -68,7 +69,7 @@ def test_the_swarm_starts_although_a_worktree_became_a_link(running_swarm: Swarm
     waits = "touch held; sleep 1000\nnext run\necho again\nsleep 1000"
     scripts = {CODER: waits} if role == CODER else {CODER: f"echo one > one\n{HAND_IN}", DEV_LEAD: waits}
     (task,) = there.tasks(there.epic(scripts))
-    there.until(lambda: list(there.home.worktrees.glob("*/held")))
+    there.until(lambda: list(there.home.worktrees.glob("*/shop/held")))
     there.kill("agent works")
     path = there.home.worktrees / "1"
     path.rename(tmp_path / "moved")
@@ -105,7 +106,7 @@ def test_killed_after_a_question(running_swarm: SwarmUnderTest):
 def test_a_restart_goes_on_with_what_was_stopped(opens: Opens):
     with opens() as there:
         (task,) = there.tasks(there.epic(f"echo half > half\ntouch begun; sleep 1000\nnext run\nrm begun\n{HAND_IN}"))
-        there.until(lambda: list(there.home.worktrees.glob("*/begun")))
+        there.until(lambda: list(there.home.worktrees.glob("*/shop/begun")))
         there.close()
         there.restart()
         assert there.ends(task) == ["interrupted"]
@@ -119,7 +120,7 @@ def test_killed_during_a_review(running_swarm: SwarmUnderTest, containers: Local
     there = running_swarm
     review = f"echo tried > one; echo new > new\ntouch held; sleep 1000\nnext run\ngit status --porcelain\n{APPROVE}"
     (task,) = there.tasks(there.epic({"coder": f"echo one > one\n{HAND_IN}", role: review}))
-    there.until(lambda: list(there.home.worktrees.glob("*/held")))
+    there.until(lambda: list(there.home.worktrees.glob("*/shop/held")))
     there.kill("agent works")
     there.restart()
     assert containers.left() == []

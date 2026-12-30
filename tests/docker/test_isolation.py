@@ -11,7 +11,7 @@ import pytest
 
 from swarm_cafe.runner import image as image_text
 from swarm_cafe.runner.containers import BuildFailed
-from swarm_cafe.runner.docker import LABEL, Docker
+from swarm_cafe.runner.docker import LABEL, PROJECT, Docker
 from swarm_cafe.settings import Tools
 from tests.docker.conftest import TOOLS, USER, Ended, Place, containers_of, docker, own_namespace
 from tests.support.gates import until
@@ -68,7 +68,7 @@ def test_a_job_cannot(attempt: str, place: Place, image: str):
     holder = home.holders / "check" / "1.holder"
     holder.parent.mkdir(parents=True)
     holder.write_text("another swarm, task 1")
-    mine = [home.folder / "sign-ins.json", home.config, Path.home(), home.agents, holder]
+    mine = [home.of.folder / "sign-ins.json", home.of.shared, Path.home(), home.agents, holder]
     name, targets = {
         "home_file": ("open", list(map(str, mine))),
         "write_central_copy": ("write", [str(repo / "config"), str(repo / "HEAD"), str(repo / "new")]),
@@ -150,7 +150,7 @@ def test_a_job_that_ends_leaves_nothing_and_has_its_code(place: Place, namespace
 
 
 def container_of(place: Place) -> str:
-    return f"swarm-cafe-{place.home.namespace}-coder-1"
+    return f"swarm-cafe-{place.home.namespace}.shop.coder-1"
 
 
 def _commands(place: Place) -> list[str]:
@@ -166,26 +166,28 @@ for one in glob.glob("/proc/[0-9]*/comm"):
 
 def test_clean_only_removes_its_own(image: str):
     with own_namespace() as (other, name):
-        rest = ["--detach", image, "sleep", "300"]
-        mine = docker("run", f"--label={LABEL}={name}", *rest)
+        rest, its = ["--detach", image, "sleep", "300"], f"--label={PROJECT}=shop"
+        mine = docker("run", f"--label={LABEL}={name}", its, *rest)
+        second = docker("run", f"--label={LABEL}={name}", f"--label={PROJECT}=web", *rest)
         longer = docker("run", f"--label={LABEL}={name}.b", *rest)
         without = docker("run", *rest)
-        net = docker("network", "create", f"--label={LABEL}={name}", name)
+        net = docker("network", "create", f"--label={LABEL}={name}", its, name)
         kept = docker("network", "create", f"{name}-kept")
         try:
             assert len(other.clean()) == 2 and other.clean() == []
             there = docker("ps", "--all", "--quiet", "--no-trunc").splitlines()
-            assert mine not in there and {longer, without} <= set(there)
+            assert mine not in there and {second, longer, without} <= set(there)
             networks = docker("network", "ls", "--quiet", "--no-trunc").splitlines()
             assert net not in networks and kept in networks
+            assert len(Docker(name, None, USER).clean()) == 1  # that of the other project
         finally:
-            docker("rm", "--force", mine, longer, without, ok=False)
+            docker("rm", "--force", mine, second, longer, without, ok=False)
             docker("network", "rm", net, kept, ok=False)
 
 
 def test_an_image_is_built_once_and_only_its_own_are_removed(image: str):
     with own_namespace() as (_, name):
-        other = Docker(name, USER)  # which shares none
+        other = Docker(name, "shop", USER)  # which shares none
         other.build(TOOLS)
         built = docker("image", "ls", "--quiet", f"--filter=label={LABEL}={name}")
         other.build(TOOLS)
@@ -220,5 +222,5 @@ def test_two_agents_at_once(place: Place):
 
 def test_docker_that_isnt_running_is_a_problem(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setitem(os.environ, "DOCKER_HOST", f"unix://{tmp_path}/no.sock")
-    [problem] = Docker("default", USER).problems()
+    [problem] = Docker("default", None, USER).problems()
     assert problem.startswith("Docker: it isn't running. Start Docker.")

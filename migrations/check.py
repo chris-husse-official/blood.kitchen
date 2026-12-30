@@ -19,7 +19,7 @@ import yaml
 from ci.release import newest
 from migrations.prove import fits
 from migrations.tools import ROOT, ToolsFailed, files
-from swarm_cafe.store.versions import CHAIN, Chain, joined, shape_of, tokens
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN, Chain, joined, shape_of, tokens
 
 _FOLDER = ROOT / "tests/migrations/example"
 EXAMPLE = Chain(_FOLDER, _FOLDER / "schema.sql")  # what could come after version 1, treated like our own ones
@@ -28,6 +28,7 @@ EXAMPLE = Chain(_FOLDER, _FOLDER / "schema.sql")  # what could come after versio
 # left out on purpose, though the recorded epics go on with it: docs/architecture/testing.md, section 8
 TOUCHES = [
     str(CHAIN.folder.relative_to(ROOT)),
+    str(SHARED_CHAIN.folder.relative_to(ROOT)),
     "tests/migrations",  # the example, the recorded databases and the tests
     "migrations",
     "tests/store/test_migrating.py",  # the tests of the example use it
@@ -150,7 +151,7 @@ def main() -> int:
     except ToolsFailed as error:
         print(error)
         return 1
-    found = [problem for chain in (CHAIN, EXAMPLE) for problem in problems(chain, git)]
+    found = [problem for chain in (CHAIN, SHARED_CHAIN, EXAMPLE) for problem in problems(chain, git)]
     print("\n".join(found or ["The schema has its migrations, and they have their proofs"]))
     return 1 if found else 0
 

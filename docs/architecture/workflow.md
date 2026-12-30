@@ -115,8 +115,8 @@ While the tests run:
 - Every kind of work was interrupted and repeated.
 
 The tests write down which transitions were asked, taken and refused, and `check` looks for gaps when they have ended.
-One transition is never taken: `cancel` from Release, since a merge that is running is finished first. The tests show that it
-doesn't apply there.
+One transition is never taken: `cancel` of a task in Release, since a merge that is running is finished first. The tests show
+that it doesn't apply there.
 
 LLM transitions run with scripted answers in `check` and `verify`. Only `e2e-tests` ask real models, with the examples from
 the transition's definition (see [Testing](testing.md)).
@@ -129,11 +129,13 @@ all.
 - Every state in the ticket workflow lists what is always true there. Each of these assumptions has a name.
 - The workflow is also written as a model in TLA+, [workflow.tla](../implementation/workflow.tla), with the same names for
   transitions and assumptions. TLC, its checker, goes through every order in which things can happen to an epic with a few
-  stories and tasks. A second model, [epics.tla](../implementation/epics.tla), does the same for several epics on their
-  way into `main`.
+  stories and tasks. One of them changes two repositories, and has something to wait for and something to change between their
+  merges. A second model, [epics.tla](../implementation/epics.tla), does the same for several epics on their way into the `main`
+  of two repositories.
 - What the model can't see, such as commits or agents, is marked "(code)" and checked by tests instead.
 - The code is compared with the model step by step. For every state of a small epic, the database is put into that state,
-  and the core has to take every step that the model allows there, with the same result, and no other.
+  and the core has to take every step that the model allows there, with the same result, and no other. An epic with several
+  repositories isn't compared like that. The recorded histories below cover it.
 - Whole epics, played by scripted agents, record their steps, and TLC replays them. That finds what the comparison can't:
   something left over from earlier that changes a later step.
 - When an assumption can be broken, TLC shows the shortest way there. Then the workflow changes or the assumption does,

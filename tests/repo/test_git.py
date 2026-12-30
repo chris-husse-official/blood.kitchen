@@ -1,15 +1,20 @@
 """Git runs with no settings but the swarm's own, and what kind of project it can read."""
 
+import os
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from swarm_cafe.repo.git import Git, GitFailed, LedAway
+from swarm_cafe.repo.git import Git, GitFailed, LedAway, Person, Stopped, TookTooLong, person_of_machine
 from tests.repo.conftest import EPIC, Manager, Project, write
+from tests.support.git_daemon import holding
 from tests.support.git_over_http import GitOverHttp, git_over_http
+from tests.support.slow_remote import slowly
 
 
 def test_a_failure_says_what_git_said(tmp_path: Path):
@@ -18,6 +23,51 @@ def test_a_failure_says_what_git_said(tmp_path: Path):
         git.run("rev-parse", "HEAD")
     git.run("init", "--quiet", "--bare")
     assert git.run("rev-parse", "--verify", "--quiet", "HEAD", ok=(1,)) == b""
+
+
+def test_what_waits_for_a_remote_ends_when_nobody_needs_it(tmp_path: Path):
+    """All else is finished, and nothing begins after that."""
+    there = Project(tmp_path / "shop")
+    stop = threading.Event()
+    git = Git(tmp_path / "repo.git", stop=stop)
+    git.run("init", "--quiet", "--bare")
+    assert b"refs/heads/main" in git.run("ls-remote", "--", there.address)
+    timer = threading.Timer(0.3, stop.set)
+    with holding(there.path / ".git"):
+        timer.start()
+        with pytest.raises(Stopped):
+            git.run("ls-remote", "--", there.address)
+    timer.join()
+    with pytest.raises(Stopped, match="git rev-parse"):
+        git.run("rev-parse", "--git-dir")
+
+
+def test_a_fetch_ends_when_nothing_comes_any_more(tmp_path: Path):
+    """And never while something does, however long that takes."""
+    there = Project(tmp_path / "shop")
+    (there.path / "big").write_bytes(os.urandom(500_000))
+    there.git("add", "--all")
+    there.git("commit", "--quiet", "-m", "One big file")
+    git = Git(tmp_path / "repo.git", silence=1)
+    git.run("init", "--quiet", "--bare")
+    with slowly(there.address, 0.1) as address:
+        begun = time.monotonic()
+        git.run("fetch", "--progress", "--", address, "+refs/heads/main:refs/heads/there")
+        assert time.monotonic() - begun > 2
+    assert git.run("rev-parse", "there").decode().strip() == there.git("rev-parse", "main").strip()
+    other = Git(tmp_path / "other.git", silence=1)
+    other.run("init", "--quiet", "--bare")
+    with slowly(there.address, 0.01, stops_after=100_000) as address:
+        with pytest.raises(TookTooLong, match="nothing for 1 seconds"):
+            other.run("fetch", "--progress", "--", address, "+refs/heads/main:refs/heads/there")
+
+
+def test_all_commands_have_one_end(tmp_path: Path):
+    git = Git(tmp_path / "repo.git", until=time.monotonic() + 0.5)
+    git.run("init", "--quiet", "--bare")
+    time.sleep(0.5)
+    with pytest.raises(TookTooLong, match="git rev-parse"):
+        git.run("rev-parse", "--git-dir")
 
 
 def test_your_own_settings_and_variables_dont_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -111,13 +161,13 @@ class Started:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch):
         self.all: list[tuple[list[str], dict[str, str]]] = []
-        run = subprocess.run
+        start = subprocess.Popen[bytes]
 
         def noted(command: list[str], **options: Any) -> Any:
             self.all.append((command, options["env"]))
-            return run(command, **options)
+            return start(command, **options)
 
-        monkeypatch.setattr("swarm_cafe.repo.git.subprocess.run", noted)
+        monkeypatch.setattr("swarm_cafe.repo.git.subprocess.Popen", noted)
 
 
 @pytest.fixture
@@ -206,19 +256,6 @@ def test_the_same_token_isnt_tried_twice(tmp_path: Path, service: GitOverHttp):
 # ---- projects -------------------------------------------------------------------------------------------------------
 
 
-def test_what_kind_of_project_is_refused(tmp_path: Path, project: Project):
-    def problems(address: str, main_branch: str = "main") -> str:
-        (problem,) = Manager(tmp_path / "new", address, main_branch).problems()
-        return problem
-
-    assert Manager(tmp_path / "new", str(project.path)).problems() == []
-    assert "there is no folder" in problems(str(tmp_path / "nowhere"))
-    (tmp_path / "empty").mkdir()
-    assert "can't be read as a Git repository" in problems(str(tmp_path / "empty"))
-    assert "there is no branch master in" in problems(str(project.path), "master")
-    assert not (tmp_path / "new").exists()
-
-
 def test_the_central_copy_has_main_and_nobody_elses_branches(manager: Manager, project: Project):
     project.git("tag", "swarm/epic-1")  # would be taken for the branch
     manager.sync()
@@ -237,3 +274,42 @@ def test_locks_of_a_killed_git_are_removed_at_the_start(manager: Manager, restar
     after = restarted()
     after.sync()
     after.build(3, {"b.txt": "b\n"})
+
+
+# ---- who the commits are from ----------------------------------------------------------------------------------------
+
+
+def yours(home: Path, monkeypatch: pytest.MonkeyPatch, settings: str) -> None:
+    write(home, {".gitconfig": settings})
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def test_the_tests_have_an_identity_of_their_own():
+    """Not that of the machine: GitHub's has none, and yours must not end up in what a test saves."""
+    assert person_of_machine() == Person("Ada", "ada@example.com")
+
+
+def test_your_own_git_says_who_you_are(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    yours(tmp_path, monkeypatch, "[user]\nname = Nora Lind\nemail = nora@example.com\n")
+    assert person_of_machine() == Person("Nora Lind", "nora@example.com")
+    yours(tmp_path, monkeypatch, "[user]\nname = Nora Lind\n")
+    assert person_of_machine() is None
+
+
+def test_a_person_is_author_and_committer_of_everything(tmp_path: Path):
+    git = Git(tmp_path / "repo.git", person=Person("Nora Lind", "nora@example.com"))
+    git.run("init", "--quiet", "--bare")
+    for role in "AUTHOR", "COMMITTER":
+        assert git.run("var", f"GIT_{role}_IDENT", author="Ada").startswith(b"Nora Lind <nora@example.com>")
+
+
+def test_no_commit_is_signed(tmp_path: Path):
+    """It would wait for a passphrase."""
+    (tmp_path / "work").mkdir()
+    git, there = Git(tmp_path / "work/.git"), tmp_path / "work"
+    git.run("init", "--quiet", inside=there)
+    git.run("config", "commit.gpgSign", "true", inside=there)
+    git.run("config", "gpg.program", "false", inside=there)
+    git.run("commit", "--quiet", "--allow-empty", "-m", "One", inside=there)
+    assert b"gpgsig" not in git.run("cat-file", "commit", "HEAD", inside=there)

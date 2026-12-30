@@ -13,7 +13,7 @@ from swarm_cafe.runner.agent import AgentRun, ChatRun, Session
 from swarm_cafe.runner.desk import Shop
 from swarm_cafe.runner.roles import in_chat, part
 from swarm_cafe.runner.tool import Request
-from swarm_cafe.settings import Employee, Model, read
+from swarm_cafe.settings import Employee, Model
 from swarm_cafe.workflow.types import (
     CI_AGENT,
     CODER,
@@ -26,6 +26,7 @@ from swarm_cafe.workflow.types import (
 )
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
+from tests.support.settings import made
 from tests.support.swarms import (
     APPROVE,
     HAND_IN,
@@ -33,8 +34,6 @@ from tests.support.swarms import (
     finds,
     gives,
     says,
-    scripted,
-    settings_for,
     team,
 )
 
@@ -51,7 +50,7 @@ ROLES = tuple(CAN)
 VERBS = sorted(set().union(*CAN.values()) | {"verify", "run", "problems", "merge", "approve"})
 KINDS = {
     PRODUCT_MANAGER: (("start", Level.EPIC), ("review", Level.EPIC), ("conflict", Level.EPIC)),
-    DEV_LEAD: (("plan", Level.STORY), ("review", Level.TASK)),
+    DEV_LEAD: (("plan", Level.STORY), ("review", Level.TASK), ("review", Level.EPIC)),
     CODER: (("task", Level.TASK),),
     QA_LEAD: (("review", Level.TASK),),
     CI_AGENT: (("ci", Level.EPIC),),
@@ -70,9 +69,9 @@ def answers(tmp_path: Path, role: str, verb: str) -> list[str]:
     runs: list[Session] = []
     nobody = cast(Any, Nobody())
     employee = Employee("Ada", role, Model("scripted", "one", None))
-    settings = read(settings_for(None), scripted(Home(tmp_path, "default")))
+    settings = made()
     shop = Shop(
-        nobody, settings, Home(tmp_path, "default"), nobody, nobody, nobody, nobody, nobody, nobody,
+        nobody, settings, Home(tmp_path, "default").project("shop"), nobody, nobody, nobody, nobody, nobody, nobody,
         lambda: datetime.now(UTC), print, lambda point: None,
     )  # fmt: skip
     for number, (kind, level) in enumerate([*KINDS[role], ("question", Level.TASK)]):
@@ -138,7 +137,8 @@ def test_protect_takes_only_protected_files(opens: Opens):
         assert "$ git status --porcelain\n(exit code 0)" in said[4]
         assert "It's started" in said[5]
         (commit,) = there.built(epic)
-        assert there.git("log", "-1", "--format=%an %s", commit) == "Pam A new rule"
+        assert there.git("log", "-1", "--format=%an %s", commit) == "Olive Owner A new rule"
+        assert there.made_by(commit) == "Pam"
         assert there.git("show", "--name-only", "--format=", commit).split() == ["bad", "docs/design/T2.md"]
         ((sha, failed),) = told(there, "SELECT sha, check_failed FROM protected_change")
         assert sha == commit and "bad is there" in failed
@@ -328,7 +328,7 @@ def test_the_approval_is_the_one_from_when_the_epic_was_created(opens: Opens):
         there.until(lambda: there.ends(first, PRODUCT_MANAGER) == ["handed_in"])
         assert "It's epic 3, with the stories 4 and 5." in there.heard(first, role=PRODUCT_MANAGER)
         there.close()
-        config = there.home.config
+        config = there.home.settings / "project.yaml"
         config.write_text(config.read_text().replace("approval: owner", "approval: none"))
         there.restart()
         assert there.settings.approval == "none"
@@ -560,8 +560,8 @@ def test_a_coder_can_ask_for_ci(running_swarm: SwarmUnderTest):
     assert there.one("SELECT requires_ci FROM ticket WHERE id = ?", task) == 1
 
 
-def test_what_waits_for_a_provider_is_named(opens: Opens):
-    """Not everything that waits is a task."""
+def test_reviewers_of_a_refused_account_wait(opens: Opens):
+    """And the coders of another one go on."""
     people = [{"name": "Ada", "role": "coder", "provider": "scripted", "model": "one"}, *team("other")]
     refused = 'fail {"code": -32000, "message": "Authentication required"}'
     with opens(employees=people) as there:
@@ -569,4 +569,5 @@ def test_what_waits_for_a_provider_is_named(opens: Opens):
         there.until(lambda: there.ends(there.tasks(first)[0], DEV_LEAD) == ["interrupted"])
         (second,) = there.tasks(there.epic(ONE))
         there.until(lambda: there.state(second) == "code_review" and not there.tick())
-        assert any("other: there is no sign-in that works, 2 reviews wait. " in line for line in there.says)
+        assert there.ends(second, DEV_LEAD) == [] and len(there.told()) == 1
+        assert "The sign-in for other is refused" in there.told()[0]

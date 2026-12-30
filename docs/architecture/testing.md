@@ -37,7 +37,8 @@
 **`github-tests`** show that it does. They ask no model and take a few minutes. They are part of no gate and don't run in CI,
 so no secret is kept there.
 
-- They only ever use the repository `swarm-cafe/test-project`. The swarm signs in as an app from the file that
+- They only ever use the repository `swarm-cafe/test-project`, and `swarm-cafe/test-project-2` for an epic over two
+  repositories. While that one doesn't exist, this test is skipped and says so. The swarm signs in as an app from the file that
   `SWARM_GITHUB_APP` names, and once more with your own account. The colleague is always your own account, from `gh`.
 - The connector passes the suite of all connectors there. Four small epics with scripted agents get into `main`: one by
   itself, one after an approval, one after a requested change, and one after a failed job has run again.
@@ -73,11 +74,15 @@ They test:
   QA lead gets a test that can't fail and has to find it, and the CI agent has to tell a minor error from a real problem
 - one task, built by a real coder up to the merge into its epic's branch. When the coder asks something, the test fails
 - one small epic with two stories, built by real agents from your wish in the chat to `main`. You only say yes to it
+- the import of small projects: with Node, with Python, with Rust and a release workflow, without tests, and with a test that
+  fails. What the agent hands in has to run, and the requirements have to name how the project is released
+- a coder that is halted in the middle and goes on with the same session in another container
 
 When a model decides wrongly in real use, that case becomes a new example.
 
-`just try-task <repository> <task-file>` has a real coder build a task of yours in the same way. The repository itself
-stays as it is, and at the end you get the command that fetches the result.
+`just try-task <repository> <task-file>` has a real coder build a task of yours in the same way. It serves a copy of
+the repository to this machine, made anew each time. So the repository itself stays as it is, and at the end you get the command
+that fetches the result.
 
 ## 3. Scripted agents
 
@@ -96,6 +101,8 @@ stays as it is, and at the end you get the command that fetches the result.
   outside its database. `verify` does so in every detour. `check` only does it at a few points, to stay fast.
 - One way has all that is said on it too: a comment on a story, questions to you, one that you pass on, and a coder that
   answers while all coders are busy. Each message has to be there once and be handled once, however often it was killed.
+- The swarm is killed after everything it saves while a project is added, gets another repository, is archived, taken back or
+  deleted, and while an import ends.
 - A conversation is also killed on its own, without tickets, and once more while it recovers.
 - After a stop, and after a kill and a restart, nothing that CI started is left on the machine. `verify` tests that with
   a server that was started in the background.
@@ -186,12 +193,13 @@ its limit only in CI:
 
 | Gate | Limit |
 |---|---|
-| `check` | 15 minutes |
-| `verify` | 60 minutes |
+| `check` | 30 minutes |
+| `verify` | 120 minutes |
 | `migrations` | 30 minutes |
 
-A `check` is to be done within 5 minutes ([R12.4-2](../design/T12-keeping-work-flowing.md)), and alone it takes two to three. The
-limits are longer because two checks and a `verify` can run at the same time on your machine, and share the cores.
+A `check` is to be done within 5 minutes ([R12.4-2](../design/T12-keeping-work-flowing.md)). The limits are much longer because
+two checks and a `verify` can run at the same time on your machine, and share the cores, and because GitHub's machines have
+only a few.
 
 ## 9. Pictures of the website
 

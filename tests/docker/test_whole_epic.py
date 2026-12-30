@@ -102,8 +102,9 @@ def test_three_epics_at_once(tmp_path: Path, project: Project):
         is_as_it_should_be(there, THREE)
         coders = [name for name in containers_of(there.namespace) if "-coder-" in name]
         assert len(coders) <= 3  # those that build, and one for a check or an answer meanwhile
-        there.swarm.stop()
+        there.close()  # with what answers questions to a model, which belongs to no project
         assert containers_of(there.namespace) == []
+        there.open()
         assert most["coders"] == 2 and most["in progress"] >= 2 and most["in release"] == 1
         # each was merged into what the one before it had made of main, or your commit
         line = project.git("log", "--first-parent", "--reverse", "--format=%H", "main").split()
@@ -157,6 +158,8 @@ LONG = {
     "a story changes in the review",
     "changes wanted instead of an approval",
     "a real problem in CI",
+    "a release with a step in between",
+    "a release that waits for you while main moves",
 }
 assert DETOURS.keys() >= LONG
 

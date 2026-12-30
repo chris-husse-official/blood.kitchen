@@ -19,7 +19,7 @@ verify, end-to-end tests and device tests. So each has its own limit, and neithe
 
 | What | Limited by |
 |---|---|
-| coders that build | the maximum number of coders in the settings. A coder that answers in the chat, or a question on a ticket, doesn't count, and neither does a check that no agent runs |
+| coders that build | the maximum number of coders in the settings, for all projects together. A coder that answers in the chat, or a question on a ticket, doesn't count, and neither does a check that no agent runs |
 | gates | how many runs of each gate may go on at once on the machine, set for each gate, and one where nothing is set |
 
 Nothing else limits how many agents there are. When all agents of an employee are busy, one more starts, and it stays
@@ -29,10 +29,11 @@ until the swarm stops.
 
 - Every run of a gate needs a slot. The slots count for the whole machine, over all swarms and projects.
 - When all slots of a gate are taken, a run waits for one. The agent waits with it, and the record says who holds the
-  slots.
+  slots. The agent itself only reads that another project holds one, and not which.
 - Within a swarm, no more runs try to get a slot than are left for it, and those are the first ones in the order of
-  section 4. When a run comes that is earlier in that order, the last one that still waits steps back, and tries again
-  after it. A run that has its slot is never interrupted for another.
+  section 4. When several projects wait, they take turns, each with its first one. When a run comes that is earlier in
+  that order, the last one that still waits steps back, and tries again after it. A run that has its slot is never
+  interrupted for another.
 - Between swarms, whoever asks first gets the slot.
 - Waiting doesn't count towards the time a gate took, and neither does stepping back.
 - The gate itself holds its slot: check from inside the agent's container, the whole suite from its process on the
@@ -50,11 +51,22 @@ until the swarm stops.
 - Tests an agent runs one by one while it's coding need no slot.
 - Gates that run in the project's own CI need no slot on the machine.
 
-**The project's own CI.** Only a project on GitHub waits for it.
+**Waiting in a release.** Something outside of the swarm has to be there before the next repository is merged.
 
-- Check and the whole suite pass on the machine first, and then the epic is pushed. With `where: project` for `verify`,
-  only check runs on the machine. That setting is refused for a project in a folder, and where `main` requires no checks,
-  since then nothing would guarantee that the suite ran at all.
+- When the task has a command, it runs every 5 minutes in an idle coder's container, in a reading worktree with the epic's
+  files. What it changes there counts for nothing: the worktree is put in order before its next use. It's no gate, so it needs
+  no slot. It has no sign-in, and is stopped after 5 minutes.
+- Without a command, you're told, and you say when it's there.
+- Meanwhile the epic gives up its turn, and only epics that change what it still has to merge wait for it.
+
+**The project's own CI.** Only a repository on GitHub waits for it.
+
+- Check and the whole suite pass on the machine first, and then the epic is pushed. With `where: project` for `verify`, only
+  check runs on the machine. That setting is refused for a project that isn't on GitHub, and where `main` requires no
+  checks, since then nothing would guarantee that the suite ran at all.
+- With several repositories, the CI of each is waited for by itself. It has to pass before that repository is merged. For
+  each one that needs no other repository of the epic, that is before the first merge. One that needs another may fail until
+  that one is merged. Then it runs again.
 - Waiting holds no slot and no worktree, so the tasks of other epics go through CI meanwhile. The epic keeps its turn.
 - When `main` requires checks, only those count, and a missing one keeps the epic waiting. Otherwise all count, once
   there is one, none is open, no run of GitHub's own CI goes on, and none was new or changed for a minute.
@@ -67,6 +79,8 @@ until the swarm stops.
 - When something fails there, a CI agent gets the ends of the failed jobs' logs. It fixes what is small, or has the
   failed jobs run again. GitHub only allows that once the other jobs of the same run have ended, so plain code does it
   then, and the agent doesn't wait. After three tries it can only hand in what is left as problems.
+- When `main` has only got a whole suite since an epic began, its tasks that require CI are tested together with that
+  `main`.
 - A task that requires CI runs on the machine. With `where: project`, it's a draft on a branch of its own instead,
   together with the latest `main`. When it has a conflict with `main` or no check starts within 10 minutes, the suite
   runs on the machine after all, and the task says so. The draft is closed and its branch deleted as soon as it isn't
@@ -74,12 +88,18 @@ until the swarm stops.
 
 ## 4. What goes first
 
-1. answers to you, because a person is waiting
-2. LLM transitions and wake-up calls, because they're short and other work waits for them
-3. CI and Release
-4. reviews
-5. tasks that came back, then new tasks
-6. planning, and starting epics
+This is the order within a project. Between projects there is none, they take turns: a free coder goes to the next project
+that has work for one, after the project that got one last. The same holds for starting an epic. A project that is alone, or
+the only one with work, gets everything. All other work needs no turn, since nothing limits it. A project whose coders
+can't be used now has no work for one, so nobody waits behind it.
+
+1. agents that were halted and can go on, because their work has begun already
+2. answers to you, because a person is waiting
+3. LLM transitions and wake-up calls, because they're short and other work waits for them
+4. CI and Release
+5. reviews
+6. tasks that came back, then new tasks
+7. planning, and starting epics
 
 What is close to its end goes first, so that work gets finished before new work starts. Within each group, the order of
 the epics decides. Runs waiting for a slot are served in the same order.
@@ -98,19 +118,17 @@ followed by the ticket's number.
 - Answers to you never wait for a coder to finish: only coders that build count towards the maximum number of coders.
 - An employee can have several runs at once. Of several employees with the same role, the one with the fewest runs is
   taken.
-- Work that changes or builds something in an epic's worktree takes turns.
-- No epic is merged into `main` while something is in the way in the project's folder.
+- Work that changes or builds something in an epic's worktree takes turns. The worktree of a halted agent is kept for it.
 - LLM transitions and wake-up calls wait while the provider of their model can't be used.
 - There is at most one wake-up call at a time. When one is due is in [Chat](chat.md).
 
 ## 5. When the next epic starts
 
-It gets room when all of this holds:
+It gets room when it's the project's turn and all of this holds:
 
 - There are fewer tasks that a coder could take now than free coders.
 - No epic has room without having started, and no started one has a story that still waits for its first plan. An epic
   or a story that is Blocked meanwhile doesn't hold up the others.
-- There are no uncommitted changes in the project's folder.
 
 An epic's tasks are built one after another, so each epic has at most one task that can start. Epics are started until
 all coders are busy, with no other limit on their number. The next epic is the first Ready one by priority.
@@ -121,11 +139,12 @@ all coders are busy, with no other limit on their number. The next epic is the f
 |---|---|---|
 | the time was up, the agent ended without a result, its container broke | tried again after 1 minute, then after 5. The third time the ticket is stuck | yes |
 | a lost connection, a busy provider | the same, once the agent's own tries are over | yes |
-| a usage limit | all work for that provider waits until the reset, or 15 minutes if it doesn't say when | no |
-| a sign-in that is refused | all work for that provider waits until the next start | no |
+| a usage limit | everybody who works with that account is halted, in all projects, and goes on when the limit resets, once it was loaded up, or with another sign-in ([Agents](agents.md), section 8) | no |
+| a sign-in that is refused | the same, but only another sign-in ends it | no |
 | the swarm was stopped or killed | it goes on at the next start | no |
 | the ticket moved on while an agent worked on it | the agent is stopped | no |
-| GitHub can't be reached, or refuses the sign-in | what needs it waits, and is tried again with longer and longer pauses | no |
+| GitHub can't be reached, or refuses the sign-in | what needs it waits, and is tried again with longer and longer pauses. `#help` says so once for all projects, and once when it's over | no |
+| the loop of a project has an error | that project stops until the next start, and `#help` says why | no |
 | the project's CI fails for an epic | a CI agent looks at it | no |
 | what GitHub has merged can't be fetched | it's tried again, and `serve` says why once | no |
 

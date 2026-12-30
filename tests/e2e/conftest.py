@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import pytest
-import yaml
 
 from swarm_cafe.core.inputs import StoryText
 from swarm_cafe.home import Home
@@ -24,10 +23,11 @@ from swarm_cafe.runner.containers import Container
 from swarm_cafe.settings import Tools
 from swarm_cafe.workflow.types import OWNER
 from tests.docker.conftest import own_namespace
+from tests.docker.image import JUST
 from tests.repo.conftest import Project
 from tests.support import shop
 from tests.support.machines_sign_in import FILE, VARIABLE, NoSignIn, only_in_memory, token
-from tests.support.swarms import SECRET, TEAM, SwarmUnderTest
+from tests.support.swarms import SECRET, TEAM, SwarmUnderTest, configure, own_gates
 
 MODEL = "sonnet medium"
 ROLES = {**TEAM, "Ada": "coder"}
@@ -54,8 +54,7 @@ def without_project(tmp_path_factory: pytest.TempPathFactory) -> Generator[tuple
     with own_namespace() as (containers, name):
         home = Home(tmp_path_factory.mktemp("asked"), name)
         home.create()
-        containers.build(NO_PROJECT)
-        container = containers.begin("asked", home.agents / "asked", ())
+        container = containers.begin("asked", home.trials / "asked", (), containers.build(NO_PROJECT))
         try:
             yield home, container
         finally:
@@ -71,7 +70,7 @@ def asks(without_project: tuple[Home, Container], sign_in: dict[str, str]) -> As
     def ask(request: str) -> str:
         number = f"asked-{secrets.token_hex(4)}"
         who = (provider.cheapest, provider, sign_in[VARIABLE])
-        where = (home, NO_PROJECT, container, home.root / f"{number}.ndjson")
+        where = (home.trials / "cache", NO_PROJECT, container, home.root / f"{number}.ndjson")
         said = ask_model(request, number, *who, *where, lambda: datetime.now(UTC), threading.Event())
         assert isinstance(said, str), said
         return said
@@ -84,8 +83,8 @@ class RealTeam(SwarmUnderTest):
         """Doesn't go on without a provider: a usage limit can last for hours."""
 
         def happened() -> object:
-            waiting = self.core.providers_waiting()
-            assert "claude" not in waiting, f"Claude can't be used now: {waiting['claude']}, {self.says}"
+            troubles = self.accounts.troubles()
+            assert "claude" not in troubles, f"Claude can't be used now: {troubles['claude']}, {self.says}"
             return condition()
 
         super().until(happened, seconds)
@@ -127,12 +126,11 @@ def opens(tmp_path: Path, sign_in: dict[str, str]) -> Opens:
     def open_it(*real: str, **settings: Any) -> Generator[RealTeam]:
         project = Project(tmp_path / "shop")
         project.git("rm", "--quiet", "-r", ".")
-        project.save(shop.FILES, "a shop")
+        tools = {"setup": [JUST], "caches": {"SCRIPTED": "scripted"}}
+        project.save(shop.FILES | own_gates(tools=tools), "a shop")
         with own_namespace() as (containers, name):
             home = Home(tmp_path / "home", name)
-            home.create()
             usual = {
-                "project": str(project.path),
                 "protected": [shop.PAGE],
                 "default_provider": "scripted",
                 "providers": {},
@@ -146,16 +144,14 @@ def opens(tmp_path: Path, sign_in: dict[str, str]) -> Opens:
                     for name, role in ROLES.items()
                 ],
                 "channels": {"product": ["Pam"], "dev": ["Dev", "Ada", "Quinn", "Cy"]},
-                "gates": {"check": {"command": "sh check.sh"}, "verify": {"command": "sh verify.sh"}},
-                "tools": {"caches": {"SCRIPTED": "scripted"}},
+                "tools": tools,
             }
-            home.config.write_text(yaml.safe_dump(usual | settings))
+            configure(home, project.address, **usual | settings)
             home.save_sign_in("scripted", SECRET)
             home.save_sign_in("claude", sign_in[VARIABLE])
             there = RealTeam(home.root, containers, [], namespace=name, patience=20 * 60, real=REAL)
             there.open()
             try:
-                containers.build(there.settings.tools)
                 yield there
             finally:
                 there.close()

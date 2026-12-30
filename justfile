@@ -16,7 +16,7 @@ verify *args:
 pictures:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m website pictures update
 
-# Makes the migration for a changed src/swarm_cafe/store/schema.sql: drafts it, proves it with CQL and tries it on fuzzed data
+# Makes the migration for a changed src/swarm_cafe/store/schema.sql or projects/shared.sql: drafts it, proves it with CQL and tries it on fuzzed data
 migration *args:
     @unset UV_PROJECT_ENVIRONMENT VIRTUAL_ENV; uv run --frozen python -m migrations.make "$@"
 

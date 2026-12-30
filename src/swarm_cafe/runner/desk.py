@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -13,30 +14,51 @@ from swarm_cafe.chat.chat import Place
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import GateEnded
 from swarm_cafe.core.told import Told
-from swarm_cafe.home import Home
+from swarm_cafe.home import ProjectHome
+from swarm_cafe.providers import Trouble
 from swarm_cafe.repo.epics import Epics
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
-from swarm_cafe.runner.containers import Container
+from swarm_cafe.runner.containers import BuildFailed, Container, ContainersFailed, Image
 from swarm_cafe.runner.crew import Crew
-from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, TAIL, VERIFY, GateRun, Gates
+from swarm_cafe.runner.gates import (
+    BROKE,
+    CHECK,
+    STOPPED,
+    TAIL,
+    VERIFY,
+    GateRun,
+    Gates,
+    GatesThere,
+    Held,
+    gates_of,
+    without_waiting,
+)
 from swarm_cafe.runner.machine import Machine
 from swarm_cafe.runner.service import Service
-from swarm_cafe.settings import Settings
+from swarm_cafe.settings import Model, Settings, Tools, Wrong
 from swarm_cafe.workflow.types import ENGINEERING_MANAGER, Level
 
 WIDEST = 2000  # characters of a line of a gate's output that an agent gets
+SUITE_GONE = (
+    "Nothing says any more what the whole suite is, and in main something does. Put it back: the script `verify` of "
+    "the project's gates, or the `swarm.yaml` of a repository that has its own"
+)
 
 
-class Desk:
-    """The loop's thread is the only one that uses the core. All others ask here, and wait."""
+class Desk[C = Core]:
+    """The loop's thread is the only one that uses the core. All others ask here, and wait. So it is with what else
+    belongs to that thread."""
 
-    def __init__(self, core: Core):
+    def __init__(self, core: C, stop_waiting: Event | None = None):
+        """`stop_waiting`: is set when somebody asks, for a loop that waits for more than this."""
         self._core = core
-        self._asked: queue.SimpleQueue[tuple[Callable[[Core], Any], Future[Any]]] = queue.SimpleQueue()
+        self._stop_waiting = stop_waiting or Event()
+        self._asked: queue.SimpleQueue[tuple[Callable[[C], Any], Future[Any]]] = queue.SimpleQueue()
 
-    def ask[T](self, call: Callable[[Core], T]) -> T:
+    def ask[T](self, call: Callable[[C], T]) -> T:
         answer = Future[T]()
         self._asked.put((call, answer))
+        self._stop_waiting.set()
         return answer.result()
 
     def work_off(self, wait: float) -> None:
@@ -59,7 +81,7 @@ class Shop:
 
     desk: Desk
     settings: Settings
-    home: Home
+    home: ProjectHome
     worktrees: Worktrees
     epics: Epics
     crew: Crew
@@ -69,6 +91,8 @@ class Shop:
     clock: Callable[[], datetime]
     say: Callable[[str], None]  # for you
     reached: Callable[[str], None]  # tests stop the swarm at these points
+    # halts everybody who works with the provider of this model and this sign-in
+    refused: Callable[[Trouble, Model, str], None] = lambda trouble, model, secret: None
 
     def tell(self, ticket: int, key: str, text: str) -> None:
         """What you have to know about a ticket: once on it, and once in the terminal, with its number."""
@@ -76,6 +100,52 @@ class Shop:
         self.desk.ask(lambda core: core.chat.tell(told))
         if self.service.is_new(key):
             self.say(f"for you: #{ticket}: {text}")
+
+    # ---- what the gates of a version are ----------------------------------------------------------------------------
+
+    def gates_at(self, version: str) -> GatesThere:
+        """`version`: also only its content. Raises `Wrong`."""
+        return gates_of(self.worktrees, self.settings, self.home, version)
+
+    def tools_at(self, version: str) -> Tools:
+        """Those of main when the files that name them are wrong there, and else the settings'."""
+        return self._tools(version)[0]
+
+    def image_at(self, folder: Path) -> Image:
+        """For whoever works in this folder. When no image can be built for it, it's main's, since somebody has to put
+        that right. Raises `ContainersFailed`."""
+        why = ""
+        for tools in self._tools(self.worktrees.checked_out(folder)):
+            try:
+                return self.crew.image(tools)
+            except BuildFailed as failed:
+                why = why or str(failed)
+        raise ContainersFailed(f"the image of the agents can't be built: {why}")
+
+    def mains_of(self, epic: int, task: int | None = None) -> list[str]:
+        """The versions of main whose gates an epic or its task can have without having changed them: the one that it
+        has in it, and the latest, which may just be coming in."""
+        its = self.worktrees.base(epic, self.worktrees.newest(epic, task), task=False)
+        return list(dict.fromkeys(one for one in (its, self.worktrees.main()) if one is not None))
+
+    def has_suite(self, version: str) -> bool:
+        """Whether something says there what the whole suite is."""
+        try:
+            return self.gates_at(version).verify is not None
+        except Wrong:
+            return False
+
+    def _tools(self, version: str) -> list[Tools]:
+        there: list[Tools] = []
+        for one in (version, self.worktrees.main()):
+            try:
+                if one is not None and (tools := self.gates_at(one).tools) not in there:
+                    there.append(tools)
+            except Wrong:
+                pass
+        return [*there, *([] if self.settings.tools in there else [self.settings.tools])]
+
+    # ---- the gates --------------------------------------------------------------------------------------------------
 
     def check(
         self,
@@ -87,14 +157,14 @@ class Shop:
         order: tuple[int, int, int],
         run: int | None = None,
         container: Container | None = None,
-        on_line: Callable[[str], None] = lambda _: None,
         on_wait: Callable[[bool], None] = lambda _: None,
+        on_held: Callable[[Held], None] = lambda _: None,
         stop: Event,
     ) -> GateRun | None:
         """The gate `check`. When it passes on files that change meanwhile, whoever asked for it says so."""
         given = (ticket, tree, checkout, now)
         return self.gate(
-            CHECK, *given, order=order, run=run, container=container, on_line=on_line, on_wait=on_wait, stop=stop
+            CHECK, *given, order=order, run=run, container=container, on_wait=on_wait, on_held=on_held, stop=stop
         )
 
     def gate(
@@ -108,8 +178,8 @@ class Shop:
         order: tuple[int, int, int],
         run: int | None = None,
         container: Container | None = None,
-        on_line: Callable[[str], None] = lambda _: None,
         on_wait: Callable[[bool], None] = lambda _: None,
+        on_held: Callable[[Held], None] = lambda _: None,
         stop: Event,
     ) -> GateRun | None:
         """None: it has passed on exactly this content before. Only one at a time for each ticket.
@@ -118,25 +188,49 @@ class Shop:
         the same: otherwise nobody knows what it passed on. For the whole suite of an epic that is a failure, and it
         names the files. That of a task has passed without them, but nothing is saved, so that the epic's own suite
         still runs on the same content. `order` says who gets a slot first. `container`: that of the agent that runs
-        it, if one does.
+        it, if one does. What can't even begin because of these files has failed.
         """
-        command = self.settings.gates[name].command
-        assert command is not None  # nothing starts before it's set
-        if self.desk.ask(lambda core: core.passed(name, command, tree)):
-            return None
-        number = self._number(ticket)
         place = self.desk.ask(lambda core: core.place(ticket))
         assert place is not None
+        whose = place.epic, None if place.level == Level.EPIC else ticket
+        there: GatesThere | None = None
+        command, wrong = f"just {name}", ""
+        try:
+            there = self.gates_at(tree)
+            if there.verify is None and all(map(self.has_suite, self.mains_of(*whose))):
+                there = None
+                raise Wrong(SUITE_GONE)  # else it would wait in CI until somebody says what the suite is
+        except Wrong as error:
+            wrong = str(error)
+        else:
+            command = there.command(name) or ""
+            assert command  # nothing starts before it's set
+            if self.desk.ask(lambda core: core.passed(name, command, tree)):
+                return None
+        number = self._number(ticket)
         what = f"{place.level} {ticket}"
 
-        def heard(line: str) -> None:
-            on_line(line)
+        def heard(_: str) -> None:
             self.reached("gate runs")
 
-        given = (name, checkout(), tree, number)
-        result = self.gates.run(
-            *given, container=container, what=what, order=order, on_line=heard, on_wait=on_wait, stop=stop
-        )
+        def begun() -> GateRun:
+            if there is None:
+                return self._not_begun(name, tree, number, command, wrong)
+            image, its = None, container
+            if name == CHECK and (its is None or its.image.tools != there.tools):
+                its = None
+                try:
+                    image = self.crew.image(there.tools)
+                except BuildFailed as failed:
+                    known = there.tools in [self.tools_at(one) for one in self.mains_of(*whose)]
+                    said = f"The image of the agents can't be built from the tools in these files.\n{failed}"
+                    return self._not_begun(name, tree, number, command, said, BROKE if known else "")
+                except ContainersFailed as failed:
+                    return self._not_begun(name, tree, number, command, str(failed), BROKE)
+            run = partial(self.gates.run, name, checkout(), tree, number, there, container=its, image=image)
+            return run(what=what, order=order, on_line=heard, on_wait=on_wait, on_held=on_held, stop=stop)
+
+        result = begun()
         if result.why in (STOPPED, BROKE):
             return result  # which says nothing about the content
         after = now() if result.ok else tree
@@ -164,6 +258,13 @@ class Shop:
             self.desk.ask(lambda core: core.hand_in(ended))
         return result
 
+    def _not_begun(self, gate: str, tree: str, number: str, command: str, said: str, why: str = "") -> GateRun:
+        """Of one that couldn't start. `why`: as in a `GateRun`, when these files aren't the reason."""
+        lines, file = said.splitlines(), self.home.gates / f"{number}.log"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("\n".join([f"{gate} of {tree}: {command}", *lines, *([why] if why else [])]) + "\n", "utf-8")
+        return GateRun(False, 0.0, 0.0, file, len(lines), tuple(lines[-TAIL:]), why)
+
     def _ends_with(self, result: GateRun, line: str) -> GateRun:
         """The same with one more line at the end of its output."""
         with result.file.open("a", encoding="utf-8") as log:
@@ -186,7 +287,8 @@ def output(result: GateRun) -> str:
 
 def logged(file: Path, *, all_of_it: bool = False) -> str:
     """The same from its file, for whoever goes on after a restart. `all_of_it`: each of its parts is an end already."""
-    _, *lines = file.read_text(encoding="utf-8", errors="replace").splitlines()  # the first one says what it ran on
+    _, *there = file.read_text(encoding="utf-8", errors="replace").splitlines()  # the first one says what it ran on
+    lines = without_waiting(there)
     return the_end(lines if all_of_it else lines[-TAIL:], len(lines))
 
 

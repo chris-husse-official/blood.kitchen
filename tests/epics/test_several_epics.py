@@ -12,6 +12,7 @@ MERGED = {
     "one waits for what a review wants changed": ["B epic", "C epic", "A epic"],
     "somebody else moves main": ["A epic", "B epic", "C epic"],
     "the epic whose turn it is gets cancelled": ["B epic", "C epic"],
+    "one waits in the middle of its release": ["C epic", "A epic", "B epic"],
 }
 
 

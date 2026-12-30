@@ -3,8 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass
 
 from swarm_cafe.chat.reading import Place
 from swarm_cafe.chat.team import GENERAL, HUMAN, Team, for_wishes, tag_of
@@ -12,11 +11,13 @@ from swarm_cafe.core import runs, shown
 from swarm_cafe.core.waiting import questions, waits_for_you
 from swarm_cafe.store import facts as stored
 from swarm_cafe.workflow.epic import not_agreed, unwritten
-from swarm_cafe.workflow.shared import TRIES
+from swarm_cafe.workflow.shared import TRIES, change_left
 from swarm_cafe.workflow.types import (
     ENGINEERING_MANAGER,
+    MERGE,
     PRODUCT_MANAGER,
     SWARM,
+    WAIT,
     Facts,
     Level,
     Machine,
@@ -38,31 +39,29 @@ class Told:
     said: bool = False  # already, when it's only said once
     place: Place | None = None  # where it's written in the chat. None: whoever asks you says it there
     author: str = PRODUCT_MANAGER  # the role of who says it there
+    wakes: str | None = None  # the role of somebody who has to do something about it
 
 
 def told(
     con: sqlite3.Connection,
     machines: Mapping[Level, Machine],
     refused: Collection[int],
-    now: datetime,
     option: str,
     team: Team | None,
     stopped: Sequence[Place] = (),
 ) -> list[Told]:
-    """`option`: what a command needs to be about this namespace. `stopped`: where employees have reached the limit.
+    """`option`: what a command needs to be about this project. `stopped`: where employees have reached the limit.
 
     `team`: None when the settings can't be read, and then every employee counts as one of it.
     """
     return [
         *_merged(con, option, team),
+        *_cancelled(con),
         *_asked(con, machines, refused, option),
         *_undecided(con, machines, refused, option),
         *_nobody_woke_up(con, option),
         *_nobody_answered(con, option, team),
         *_stopped(con, stopped, option),
-        *_providers(con, now),
-        *_folder(con),
-        *_outages(con),
     ]
 
 
@@ -85,6 +84,23 @@ def _merged(con: sqlite3.Connection, option: str, team: Team | None) -> list[Tol
     ]
 
 
+def _cancelled(con: sqlite3.Connection) -> list[Told]:
+    """What stays in main of an epic, when that came after it was asked to be cancelled, so nobody was told first."""
+    query = """SELECT t.id, o.id, o.sent_at IS NOT NULL FROM ticket t
+      LEFT JOIN outbox o ON o.id = 'moved-' || t.step || '-' || t.id
+      WHERE t.level = 'epic' AND t.state = 'cancelled' AND (SELECT max(id) FROM repository_merged WHERE epic = t.id)
+        > (SELECT coalesce(max(id), 0) FROM result WHERE ticket = t.id AND kind = 'cancel')
+      ORDER BY t.step DESC LIMIT ?"""
+    found: list[Told] = []
+    for epic, line, said in con.execute(query, (MERGED,)).fetchall()[::-1]:
+        there = sorted(stored.load(con, epic).ever_merged)
+        stays = "stays" if len(there) == 1 else "stay"
+        what = f"{' and '.join(there)} {_are(there)} in main already, and {stays} so"
+        text = f"{_named(con, epic)} is cancelled, but {what}."
+        found.append(Told(f"stays-{epic}", text, line, bool(said), _home(con, epic)))
+    return found
+
+
 def _how_it_was_merged(con: sqlite3.Connection, epic: int) -> list[str]:
     """What is unusual about it."""
     row = con.execute("SELECT who, passed_ci FROM merged_by_hand WHERE epic = ?", (epic,)).fetchone()
@@ -96,7 +112,11 @@ def _how_it_was_merged(con: sqlite3.Connection, epic: int) -> list[str]:
         return [*said, f"What was still open is cancelled: {'; '.join(with_it)}."] if with_it else said
     query = "SELECT 1 FROM result WHERE ticket = ? AND kind = 'merge' AND ok = 1 AND late = 0 AND other_main = 1"
     if con.execute(query, (epic,)).fetchone() is None:
-        return []
+        query = "SELECT repository FROM repository_merged WHERE epic = ? AND other_main = 1 ORDER BY id"
+        there = " and ".join(row[0] for row in con.execute(query, (epic,)))
+        if not there:
+            return []
+        return [f"Something else came into main of {there} in the same moment, so that isn't exactly what was tested."]
     return ["Something else came into main in the same moment, so main isn't exactly what was tested."]
 
 
@@ -146,20 +166,56 @@ def _asks_you(con: sqlite3.Connection, facts: Facts, option: str) -> list[Told]:
     waits = waits_for_you(facts)
     if waits not in ("approval", "answer"):
         return []
+    if me.kind == WAIT:
+        return [_wait(con, me.id, name, option)] if facts.epic.state == State.RELEASE else []
     assert facts.question is not None
     key, here = f"question-{facts.question.id}", Place(ticket=me.id)
     if waits == "approval":
         what = "has passed everything, and waits for your approval before it's merged"
-        return [Told(key, f"{name} {what}. Say yes or what should be different first: {how}.", place=here)]
+        text = f"{name} {what}. Say yes or what should be different first: {how}.{_half_way(facts)}"
+        return [Told(key, text, place=here)]
     by = "the swarm" if facts.question.role == SWARM else f"the {(facts.question.role or '').replace('_', ' ')}"
     there = shown.passed_on(con, facts.question.id)
     why = f" The {there[-1].by.replace('_', ' ')} passed it on to you: {there[-1].why}." if there else ""
     if there and there[-1].by == SWARM:
         why = f" Whoever was asked first couldn't answer: {there[-1].why}."
     text = f"{name} waits for your answer. It's {by} who asks: {facts.question.text}{why} Answer: {how}."
+    text += _half_way(facts) if me.level == Level.EPIC else ""
     by_the_swarm = SWARM in (facts.question.role, *(one.by for one in there[-1:]))  # else an employee wrote it there
     # you can pass it on, and be asked again
     return [Told(f"{key}-{len(there)}", text, place=here if by_the_swarm else None)]
+
+
+def _wait(con: sqlite3.Connection, task: int, name: str, option: str) -> Told:
+    """Once, when it begins. It ends when you say so, also when it has a command that looks for it."""
+    command = con.execute("SELECT command FROM current_place WHERE task = ?", (task,)).fetchone()[0]
+    looks = "" if command is None else f" The swarm goes on by itself once `{command}` succeeds."
+    how = f'`swarmcafe chat{option} write "#{task}" "It\'s there"`'
+    text = f"{name} waits for something outside of the swarm: {shown.what_it_waits_for(con, task)}.{looks}"
+    text += f" When it's there, say so: {how}."
+    return Told(f"wait-{task}", text, place=Place(ticket=task))
+
+
+def _half_way(facts: Facts) -> str:
+    """What of an epic is merged and what isn't, once a part of it is."""
+    done = sorted(facts.ever_merged)
+    if not done:
+        return ""
+    merges = sorted(facts.tasks, key=lambda task: task.kind != MERGE)  # they come first, since they have an order
+    there = dict.fromkeys(t.repository for t in merges if t.repository and t.state != State.CANCELLED)
+    left = [name for name in there if name not in facts.ever_merged]
+    again = [name for name in done if name not in facts.in_main or change_left(facts, name) is not None]
+    said = [f"{' and '.join(done)} {_are(done)} merged already, and {'stays' if len(done) == 1 else 'stay'} so."]
+    if left:
+        said.append(f"{' and '.join(left)} {_are(left)}n't yet.")
+    if again:
+        what = f"what changed in {' and '.join(again)} since then"
+        said.append(f"Neither is {what}." if left else f"But {what} isn't yet.")
+    return " " + " ".join(said)
+
+
+def _are(names: Sequence[str]) -> str:
+    return "is" if len(names) == 1 else "are"
 
 
 def _undecided(
@@ -167,6 +223,8 @@ def _undecided(
 ) -> list[Told]:
     found: list[Told] = []
     for question in questions(con, machines, refused):
+        if question.review:
+            continue  # after so many tries you're asked what to do with it
         failed = runs.failed(con, question.id)
         if len(failed) >= TRIES and not question.transitions:
             what = f"A model couldn't say {TRIES} times whether a comment on GitHub asks something: {failed[-1].why}"
@@ -251,48 +309,6 @@ def _stopped(con: sqlite3.Connection, places: Sequence[Place], option: str) -> l
         text = f"{what}. The work on tickets goes on. {how}."
         found.append(Told(key, text, said=said, place=place, author=ENGINEERING_MANAGER))
     return found
-
-
-def _providers(con: sqlite3.Connection, now: datetime) -> list[Told]:
-    found: list[Told] = []
-    for provider, wait in runs.providers_waiting(con, now).items():
-        if wait.until is None:
-            text = "the sign-in was refused, and all its work waits. Sign in again, and then start the swarm again."
-        else:
-            text = f"the usage limit is reached. All its work waits until {wait.until.astimezone():%Y-%m-%d %H:%M}."
-        found.append(_about_the_swarm(f"provider-{runs.trouble(con, provider, wait)}", f"{provider}: {text}"))
-    return found
-
-
-def _folder(con: sqlite3.Connection) -> list[Told]:
-    there = shown.in_the_way(con)
-    if not there:
-        return []
-    # while you work there, it's other files each time, and still the same problem
-    clean = "SELECT coalesce(max(id), 0) FROM project_folder WHERE files = '[]' AND error IS NULL"
-    since = con.execute(f"SELECT min(id) FROM project_folder WHERE id > ({clean})").fetchone()[0]
-    how = "Until that is gone, no new epic starts and none is merged. Commit your changes, or put them away."
-    return [_about_the_swarm(f"folder-{since}", f"Something is in the way in the project's folder: {there}. {how}")]
-
-
-OUTAGES = ("github-away-", "github-sign-in-")  # how the keys begin, before the time since when
-OVER = "over-"  # and before that, once it's over
-
-
-def outage(con: sqlite3.Connection, begins: str) -> str | None:
-    """The key of the one that you were told about last, unless you were told that it's over."""
-    query = "SELECT substr(input, ?) FROM event WHERE input GLOB ? ORDER BY id DESC LIMIT 1"
-    row = con.execute(query, (len(TOLD) + 1, f"{TOLD}{begins}*")).fetchone()
-    if row is None or con.execute("SELECT 1 FROM event WHERE input = ?", (f"{TOLD}{OVER}{row[0]}",)).fetchone():
-        return None
-    return row[0]
-
-
-def _outages(con: sqlite3.Connection) -> list[Told]:
-    """The swarm's loop tells them, since only it knows. For whoever asks later, they are here until they are over."""
-    keys = [key for begins in OUTAGES if (key := outage(con, begins)) is not None]
-    query = "SELECT text FROM chat_message WHERE told = ?"
-    return [replace(_about_the_swarm(key, con.execute(query, (key,)).fetchone()[0]), said=True) for key in keys]
 
 
 def _named(con: sqlite3.Connection, ticket: int) -> str:

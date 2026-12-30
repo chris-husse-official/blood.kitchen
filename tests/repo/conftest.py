@@ -8,15 +8,18 @@ from typing import Any, Self
 
 import pytest
 
+from swarm_cafe.repo.central import Access
 from swarm_cafe.repo.epics import Epics
-from swarm_cafe.repo.worktrees import Checkout, Worktrees
+from swarm_cafe.repo.worktrees import Checkout, Source, Worktrees
+from tests.support.git_daemon import serve
 
 EPIC, OTHER_EPIC = 1, 2
 CLEAN_UP = ("-c", "gc.reflogExpire=now", "-c", "gc.reflogExpireUnreachable=now", "gc", "--quiet", "--prune=now")
 
 
 class Project:
-    """An ordinary repository, as its owner uses it."""
+    """An ordinary repository, as its owner uses it, and the remote with it. What is pushed there is in its files at
+    once, and what is committed in it is there at once."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -26,12 +29,13 @@ class Project:
         self.save({"src/main.txt": "code\n"}, "second")
         self.git("tag", "v1")
         self.git("branch", "somebodys")
+        self.address = serve(path / ".git")
 
     @classmethod
-    def at(cls, path: Path) -> Self:
-        """One that is there already."""
+    def at(cls, path: Path, address: str) -> Self:
+        """One that is there already, and served."""
         there = cls.__new__(cls)
-        there.path = path
+        there.path, there.address = path, address
         return there
 
     def git(self, *args: str) -> str:
@@ -52,18 +56,19 @@ class Project:
 class Manager(Worktrees):
     """With short ways to do what a coder's run does."""
 
-    def __init__(self, folder: Path, project: str, main_branch: str = "main"):
+    def __init__(self, folder: Path, project: str, main_branch: str = "main", access: Access | None = None):
         self.repo = folder / "repo.git"
         self.folder = folder / "worktrees"
         self.owners = folder / "worktree-owners"
-        super().__init__(self.repo, self.folder, project, main_branch, "swarm/", owners=self.owners)
+        its = Source("shop", self.repo, project, main_branch, access)
+        super().__init__([its], self.folder, "swarm/", owners=self.owners, versions=folder / "versions.git")
         self.follow = Epics(self)
 
-    def prepare(self, epic: int, task: int, **options: Any) -> Checkout:
+    def prepare(self, epic: int, task: int, repository: str | None = None, **options: Any) -> Checkout:
         """The epic begins with its first task, if it hasn't before."""
         if self.central.commit(self.central.epic(epic)) is None:
             self.follow.begin(epic)
-        return super().prepare(epic, task, **options)
+        return super().prepare(epic, task, repository, **options)
 
     def build(self, task: int, files: dict[str, str], *, epic: int = EPIC, work: int | None = None) -> str:
         checkout = self.prepare(epic, task)
@@ -125,10 +130,10 @@ def project(tmp_path: Path) -> Project:
 
 @pytest.fixture
 def manager(tmp_path: Path, project: Project) -> Manager:
-    return Manager(tmp_path / "namespace", str(project.path))
+    return Manager(tmp_path / "namespace", project.address)
 
 
 @pytest.fixture
 def restarted(tmp_path: Path, project: Project) -> Callable[[], Manager]:
     """The manager of the next start, which only knows what is on the disk."""
-    return lambda: Manager(tmp_path / "namespace", str(project.path))
+    return lambda: Manager(tmp_path / "namespace", project.address)

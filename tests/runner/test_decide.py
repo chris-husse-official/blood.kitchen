@@ -2,13 +2,16 @@
 
 import json
 import shlex
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from swarm_cafe.core.core import LlmQuestion
-from swarm_cafe.runner.containers import Job
-from swarm_cafe.runner.decide import answers, definitions, request
+from swarm_cafe.core.inputs import Size
+from swarm_cafe.runner.containers import BuildFailed, Image, Job
+from swarm_cafe.runner.decide import SIZE, Decided, answers, definitions, read, request
+from swarm_cafe.settings import Tools
 from swarm_cafe.workflow.types import CODER, SWARM
 from tests.runner.conftest import Opens
 from tests.support.containers import Local
@@ -75,8 +78,81 @@ def test_a_comment_on_the_merge_request_is_asked_about_once(transitions: tuple[s
     asked = request(question, definitions())
     assert json.loads(asked.splitlines()[-1]) == dict.fromkeys((*transitions, "asks"), False)
     assert "## `asks`" in asked and "bob: Why a queue?" in asked
+    assert "or says what the project always requires of a merge or a release" in asked
     without = request(LlmQuestion(7, 3, 5, 6, ("changes-wanted",), given, Clock()()), definitions())
     assert "asks`" not in without
+
+
+@pytest.mark.rule("R7.4-9")
+@pytest.mark.parametrize("review", [True, False])
+def test_how_much_is_wanted_is_asked_with_the_epic(*, review: bool):
+    given: dict[str, Any] = {"said": [], "question": None, "replies": [], "findings": []}
+    given |= {"merge_request": ["bob: Use a database"], "epic": "Carts\n\n1. A cart takes 100 items"}
+    question = LlmQuestion(7, 3, 5, 6, () if review else ("mr-findings",), given, Clock()(), comment=9, review=review)
+    asked = request(question, definitions())
+    for part in ("a missing test", "in two ways", "changes the direction", "When you aren't sure, it isn't small"):
+        assert part in asked
+    assert "    1. A cart takes 100 items" in asked and "bob: Use a database" in asked
+    names = {} if review else {"mr-findings": False, "asks": False}
+    assert json.loads(asked.splitlines()[-1]) == names | {SIZE: "unclear"}
+
+
+@pytest.mark.rule("R7.4-9")
+def test_each_comment_is_sized_by_its_number():
+    question = two_comments()
+    asked = request(question, definitions())
+    assert "comment 1:\n\n    ann: Why a queue?" in asked and "comment 2:\n\n    bob: Rename it" in asked
+    assert '`"none"`' in asked and "for each one alone" in asked
+    names = {"mr-findings": False, "asks": False}
+    assert json.loads(asked.splitlines()[-1]) == names | {SIZE: {"1": "unclear", "2": "unclear"}}
+    assert "It's decided" not in asked
+
+
+@pytest.mark.rule("R7.4-9")
+def test_what_was_found_small_is_shown_but_not_asked_about():
+    question = two_comments()
+    asked = request(replace(question, given={**question.given, "small": ["eve: Use tabs"]}), definitions())
+    assert "It's decided, so it gets no answer:\n\n    eve: Use tabs" in asked
+    assert json.loads(asked.splitlines()[-1])[SIZE] == {"1": "unclear", "2": "unclear"}
+
+
+@pytest.mark.rule("R7.4-9")
+@pytest.mark.parametrize(
+    ("said", "sizes"),
+    [
+        ({"1": "none", "2": "small"}, {11: None, 12: "small"}),
+        ({"1": "large", "2": "tiny"}, {11: "large", 12: "unclear"}),
+        ({"2": "small"}, {11: "unclear", 12: "small"}),
+        ({"1": "none", "2": "none"}, {11: "unclear", 12: "unclear"}),  # although somebody wants a change
+        ("small", {11: "unclear", 12: "unclear"}),
+        (None, {11: "unclear", 12: "unclear"}),
+    ],
+)
+def test_the_sizes_of_several_comments(said: Any, sizes: dict[int, str | None]):
+    yes = {"mr-findings": True, "asks": False}
+    decided = read(json.dumps(yes | {SIZE: said}), two_comments())
+    assert decided is not None and (decided.answers, decided.sizes) == (yes, sizes)
+
+
+def two_comments() -> LlmQuestion:
+    given: dict[str, Any] = {"said": [], "question": None, "replies": [], "findings": [], "epic": "Carts"}
+    given |= {"merge_request": ["ann: Why a queue?", "bob: Rename it"], "comments": [11, 12]}
+    return LlmQuestion(7, 3, 5, 6, ("mr-findings",), given, Clock()(), comment=12)
+
+
+@pytest.mark.rule("R7.4-9")
+@pytest.mark.parametrize(
+    ("said", "size"),
+    [('"small"', "small"), ('"large"', "large"), ('"Small"', "unclear"), ("true", "unclear"), ("[]", "unclear")],
+)
+def test_any_other_size_is_unclear(said: str, size: Size):
+    review = LlmQuestion(7, 3, 5, 6, (), {}, Clock()(), comment=9, review=True)
+    comment = LlmQuestion(7, 3, 5, 6, ("mr-findings",), {}, Clock()(), comment=9)
+    assert read(f'{{"size": {said}}}', review) == Decided({}, size)
+    yes = {"mr-findings": True, "asks": False}
+    assert read(f'{{"mr-findings": true, "asks": false, "size": {said}}}', comment) == Decided(yes, size)
+    assert read(json.dumps(yes), comment) == Decided(yes, "unclear")
+    assert read("It's small", review) == Decided({}, "unclear") and read("It's small", comment) is None
 
 
 @pytest.mark.parametrize(
@@ -148,6 +224,23 @@ def test_questions_at_once_have_one_container_and_a_folder_each(running_swarm: S
     assert list(folder.iterdir()) == [] and containers.begun.count("thinker") == 1
 
 
+def test_an_image_that_cant_be_built_is_a_failed_try(running_swarm: SwarmUnderTest, containers: Local):
+    there, real = running_swarm, containers.build
+
+    def no_build(tools: Tools) -> Image:
+        raise BuildFailed("the registry is away")
+
+    containers.build = no_build
+    epic = there.written()
+    there.you(f"#{epic}", "Yes")
+    there.until(lambda: there.ends(epic, SWARM) == ["failed"] and not there.tick())
+    why = there.one("SELECT why FROM run WHERE ticket = ? AND role = ?", epic, SWARM)
+    assert why == "the image of the agents can't be built: the registry is away"
+    containers.build = real
+    there.move_clock(6)
+    there.until(lambda: there.state(epic) != "backlog")
+
+
 def test_after_three_failures_you_are_told(running_swarm: SwarmUnderTest):
     there = running_swarm
     epic = there.written()
@@ -173,11 +266,10 @@ def test_a_usage_limit_is_no_failure(opens: Opens):
         limit = {"code": -32003, "message": "You've hit your session limit"}
         there.you(f"#{epic}", "Yes\n\n" + says(f"fail {json.dumps(limit)}", {"agreed": True}))
         there.until(lambda: there.ends(epic, SWARM) == ["interrupted"] and not there.tick())
-        assert there.core.providers_waiting()["scripted"].reason == "usage_limit"
+        assert "used up" in there.accounts.troubles()["scripted"]
         (question,) = there.core.questions()
         there_is = there.core.next_try(question=question.id)
         assert there_is.not_before is None and not there_is.given_up
-        assert [line for line in there.says if line.startswith("scripted: the usage limit") and "decision" in line]
         there.move_clock(20)
         there.until(lambda: there.state(epic) != "backlog")
 

@@ -42,7 +42,7 @@ class Mount:
 
 @dataclass(frozen=True)
 class Job:
-    name: str  # of only one at a time in a namespace
+    name: str  # of only one at a time in a project
     command: tuple[str, ...]
     folder: Path
     variables: Mapping[str, str]
@@ -59,8 +59,19 @@ class Running(Protocol):
     def kill(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class Image:
+    name: str
+    tools: Tools  # that it was built from
+
+
 class Container(Protocol):
     """An agent lives in it. It runs one job after the other, or several at once."""
+
+    @property
+    def image(self) -> Image:
+        """The one that it was started with."""
+        ...
 
     @property
     def name(self) -> str: ...
@@ -90,11 +101,12 @@ class Containers(Protocol):
         """Why no container can be started. Changes nothing."""
         ...
 
-    def build(self, tools: Tools) -> None:
-        """The image of all containers from now on. Raises `BuildFailed`."""
+    def build(self, tools: Tools) -> Image:
+        """Again, it's the one that is there. Raises `BuildFailed` when these tools can't be installed, and
+        `ContainersFailed` when it's nobody's fault."""
         ...
 
-    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...]) -> Container:
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...], image: Image) -> Container:
         """One that stays until it's stopped. `folder`: for all that can be written in it beside the mounts.
 
         Raises `ContainersFailed`, and then nothing of it is left.
@@ -102,7 +114,7 @@ class Containers(Protocol):
         ...
 
     def clean(self) -> list[str]:
-        """Removes the namespace's containers and networks, and says which."""
+        """Removes the project's containers and networks, and says which."""
         ...
 
     def remove_images(self) -> list[str]: ...

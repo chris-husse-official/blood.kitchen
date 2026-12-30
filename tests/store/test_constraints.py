@@ -671,6 +671,40 @@ def test_StoryChangesOnlyInReview_is_refused(store: Store):
         version(con, in_review, rules=[1])
 
 
+@pytest.mark.rule("R4.2-7")
+def test_StoryChangesOnlyInReview_but_after_a_large_change_that_you_agreed_to(store: Store):
+    world = World()
+    epic = world.epic()
+    building, done = world.story(epic), world.story(epic, "done")
+    world.task(done, "done")
+    world.save(store)
+    with store.transaction() as con:
+        there = event(con)
+        insert(con, "change_request", id=there, epic=epic, author="Eve", text="Use a database", size="large")
+    with refused(store, "StoryChangesOnlyInReview") as con:  # you haven't agreed to it
+        version(con, done, rules=[1])
+    with store.transaction() as con:
+        con.execute("UPDATE change_request SET answered = ?", (event(con),))
+        agree(con, done, version(con, done, rules=[1]))
+        agree(con, epic, version(con, epic))
+        create(con, "story", epic, rules=[1])
+    with refused(store, "StoryChangesOnlyInReview") as con:  # what is being built has its plan
+        version(con, building, rules=[1])
+
+
+def test_you_are_only_asked_about_what_isnt_small(store: Store):
+    world = World()
+    epic = world.epic("ci")
+    world.save(store)
+    with store.transaction() as con:
+        asked = question(con, epic, "owner")
+        insert(con, "change_request", id=event(con), epic=epic, author="Eve", text="Rename it", size="small")
+    declined, stories = "state = 'declined', size = 'large'", "state = 'stories', size = 'large'"
+    for wrong in (f"question = {asked}", declined, stories):
+        with pytest.raises((sqlite3.IntegrityError, Refused)), store.transaction() as con:
+            con.execute(f"UPDATE change_request SET {wrong}")
+
+
 def test_PlanIsFixed_is_refused(store: Store):
     world = World()
     story = world.story(world.epic())
@@ -703,6 +737,33 @@ def test_PlanIsFixed_looks_at_who_has_the_question_now(store: Store):
     pass_on(DEV, PM)
     with refused(store, "PlanIsFixed") as con:
         version(con, task, covers=[1])
+
+
+@pytest.mark.rule("R7.4-12")
+def test_PlanIsFixed_during_a_release_until_you_have_a_say(store: Store):
+    world = World()
+    there = an_epic(world)
+    values: dict[str, Any] = {"kind": "change", "repository": "web", "covers": []}
+    task = world.task(there["epic"], "blocked", came_from="in_progress", **values)
+    world.save(store)
+    place = ("change", "web")
+
+    def pass_on(by: str, to: str) -> None:
+        with store.transaction() as con:
+            asked = con.execute("SELECT question FROM ticket WHERE id = ?", (task,)).fetchone()[0]
+            insert(con, "passed_on", id=event(con), question=asked, by_role=by, to_role=to, text="It needs more")
+
+    with refused(store, "PlanIsFixed") as con:
+        version(con, task, place=place)
+    pass_on(DEV, "owner")
+    pass_on("owner", DEV)
+    for other in (("change", "api"), ("merge", "web"), ("work", "web")):
+        with refused(store, "PlanIsFixed") as con:
+            version(con, task, place=other)
+    with store.transaction() as con:
+        version(con, task, place=place)
+    with refused(store, "PlanIsFixed") as con:  # you had a say about that one plan
+        version(con, task, place=place)
 
 
 def test_PlanIsFixed_from_the_step_that_creates_the_task(store: Store):
@@ -1438,3 +1499,350 @@ def test_a_constraint_is_named_after_an_assumption_or_like_this():
     schema = SCHEMA.read_text()
     others = rules.refusals(schema) - rules.constraints(schema)
     assert all(re.fullmatch(r"[a-z-]+", name) for name in others)
+
+
+# ---- an epic that changes several repositories ----------------------------------------------------------------------
+
+
+def an_epic(world: World, state: str = "release", *more: str, half_way: bool = True, **values: Any) -> dict[str, int]:
+    """It changes two repositories and has merged the first one. `more`: the kinds of what else is open."""
+    there = {"epic": world.epic(state, **values)}
+    there["story"] = world.story(there["epic"], "done")
+    for repository in ("api", "web"):
+        world.task(there["story"], "done", repository=repository)
+    first = there["first"] = world.task(there["epic"], "done" if half_way else "ready", kind="merge", repository="api")
+    for kind in more:
+        where = None if kind == "wait" else "web"
+        there[kind] = world.task(there["epic"], kind=kind, repository=where, builds_on=[first])
+    there["last"] = world.task(there["epic"], kind="merge", repository="web", builds_on=[first])
+    return there
+
+
+def in_main(con: sqlite3.Connection, epic: int, repository: str = "web", **values: Any) -> None:
+    there: dict[str, Any] = {"epic": epic, "repository": repository, "sha": f"{repository}-merged", "by_hand": 0}
+    insert(con, "repository_merged", id=event(con), **there | values)
+
+
+@pytest.mark.rule("R7.4-11")
+def test_NothingMergedBeforeReady_is_refused(store: Store):
+    world = World()
+    epic = an_epic(world, approval="owner", half_way=False)["epic"]
+    world.save(store)
+    with refused(store, "NothingMergedBeforeReady") as con:
+        in_main(con, epic, "api")
+    for who in ("product_manager", "dev_lead", "qa_lead", "ci"):
+        with refused(store, "NothingMergedBeforeReady") as con:
+            passes(con, epic, "approval")
+            con.execute("DELETE FROM passed WHERE ticket = ? AND who = ?", (epic, who))
+            in_main(con, epic, "api")
+    with store.transaction() as con:
+        passes(con, epic, "approval")
+        in_main(con, epic, "api")
+
+
+def test_NothingMergedBeforeReady_only_writes_down_what_somebody_else_merged(store: Store):
+    world = World()
+    epic = an_epic(world, "qa_review", half_way=False)["epic"]
+    world.save(store)
+    with refused(store, "NothingMergedBeforeReady") as con:
+        in_main(con, epic, "api")
+    with store.transaction() as con:
+        in_main(con, epic, "api", by_hand=1)
+
+
+@pytest.mark.rule("R4.1-6")
+def test_TaskWorksInOneRepository_is_refused(store: Store):
+    world = World()
+    epic = world.epic()
+    story = world.story(epic)
+    world.save(store)
+    with refused(store, "TaskWorksInOneRepository") as con:
+        create(con, "task", story, covers=[1], place=("work", None))
+    with refused(store, "TaskWorksInOneRepository") as con:  # what only waits works in none
+        create(con, "task", epic, place=("wait", "api"))
+    with store.transaction() as con:
+        create(con, "task", story, covers=[1], place=("work", "api"))
+        create(con, "task", epic, place=("wait", None))
+
+
+@pytest.mark.rule("R4.1-6")
+@pytest.mark.parametrize("level", ["epic", "story"])
+def test_TaskWorksInOneRepository_and_epics_and_stories_name_none(store: Store, level: str):
+    world = World()
+    epic = world.epic("backlog")
+    ticket = {"epic": epic, "story": world.story(epic, "backlog")}[level]
+    world.save(store)
+    with refused(store, "TaskWorksInOneRepository") as con:
+        version(con, ticket, rules=[1] if level == "story" else [])
+        insert(con, "task_place", task=ticket, version=2, kind="work", repository="api")
+
+
+def test_ticket_is_in_its_epic_and_so_are_its_release_tasks(store: Store):
+    world = World()
+    story = world.story(world.epic())
+    world.save(store)
+    with refused(store, "ticket-is-in-its-epic") as con:
+        create(con, "task", story, covers=[1], place=("merge", "api"))
+
+
+@pytest.mark.rule("R7.4-6")
+def test_OneEpicAtATime_lets_an_epic_that_waits_half_way_give_up_its_turn(store: Store):
+    world = World()
+    waits, other, before = an_epic(world), world.epic("ci"), an_epic(world, "ci", half_way=False)
+    world.save(store)
+    with store.transaction() as con:
+        con.execute("UPDATE ticket SET turn = 0 WHERE id = ?", (waits["epic"],))
+        con.execute("UPDATE ticket SET turn = 1 WHERE id = ?", (other,))
+    with refused(store, "OneEpicAtATime") as con:  # but there's still only one turn
+        con.execute("UPDATE ticket SET turn = 1 WHERE id = ?", (waits["epic"],))
+    with refused(store, "OneEpicAtATime") as con:  # and before its first merge it needs that
+        passes(con, before["epic"], "ci")
+        take(con, before["epic"], "ci-passed", "release")
+
+
+def test_OneEpicAtATime_keeps_an_epic_without_release_tasks_to_its_turn(store: Store):
+    world = World()
+    epic = world.epic("release")
+    world.save(store)
+    with refused(store, "OneEpicAtATime") as con:
+        con.execute("UPDATE ticket SET turn = 0 WHERE id = ?", (epic,))
+
+
+@pytest.mark.rule("R7.4-14")
+def test_EpicReleaseIsUndisturbed_keeps_an_epic_there_half_way(store: Store):
+    world = World()
+    epic = an_epic(world)["epic"]
+    world.save(store)
+    with refused(store, "EpicReleaseIsUndisturbed") as con:
+        con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+        take(con, epic, "main-moved", "ci")
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+        take(con, epic, "ci-failed-half-way", "release")
+
+
+def test_EpicReleaseIsUndisturbed_allows_cancel_half_way(store: Store):
+    world = World()
+    there = an_epic(world)
+    world.save(store)
+    with store.transaction() as con:
+        step = begin_step(con)
+        move(con, step, there["last"], "cancel", "cancelled")
+        move(con, step, there["epic"], "cancel", "cancelled", turn=0)
+        end_step(con, step, there["epic"], "cancel")
+
+
+def test_BlockedKnowsTheWayBack_of_an_epic_in_Release(store: Store):
+    world = World()
+    before, half_way = world.epic("release"), an_epic(world, turn=False)["epic"]
+    world.save(store)
+    for epic, wrong, right in ((before, "release", "ci"), (half_way, "ci", "release")):
+        name = "BlockedKnowsTheWayBack" if epic == before else "EpicReleaseIsUndisturbed"
+        with refused(store, name) as con:
+            con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+            take(con, epic, "ask", "blocked", came_from=wrong, turn=0, question=question(con, epic))
+        with store.transaction() as con:
+            con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+            take(con, epic, "ask", "blocked", came_from=right, turn=0, question=question(con, epic))
+
+
+@pytest.mark.rule("R4.4-2")
+def test_NothingOpenInReview_but_what_is_done_during_the_release(store: Store):
+    world = World()
+    epic = world.epic()
+    world.task(epic, kind="merge", repository="api")
+    follow_up = world.task(epic, repository="api")
+    world.save(store)
+    with refused(store, "NothingOpenInReview") as con:
+        take(con, epic, "built", "product_review")
+    with store.transaction() as con:
+        take(con, follow_up, "cancel", "cancelled")
+        take(con, epic, "built", "product_review")
+
+
+def test_NothingOpenInReview_when_an_epic_is_done(store: Store):
+    world = World()
+    epic = an_epic(world)["epic"]
+    world.save(store)
+    with refused(store, "NothingOpenInReview") as con:
+        take(con, epic, "merged", "done", turn=0)
+
+
+@pytest.mark.rule("R7.4-12")
+def test_TaskBuildsInItsStory_or_during_the_release(store: Store):
+    world = World()
+    early, there = an_epic(world, "ci", "change", half_way=False), an_epic(world, "release", "change", "wait")
+    world.save(store)
+    with refused(store, "TaskBuildsInItsStory") as con:
+        con.execute("UPDATE ticket SET turn = 0")
+        take(con, early["change"], "take", "in_progress")
+    for kind in ("last", "wait"):  # no agent works on those
+        with refused(store, "TaskBuildsInItsStory") as con:
+            take(con, there[kind], "take", "in_progress")
+    with store.transaction() as con:
+        take(con, there["change"], "take", "in_progress")
+
+
+def test_EpicReviewedInOrder_lets_the_suite_run_again_half_way(store: Store):
+    world = World()
+    epic = an_epic(world)["epic"]
+    world.save(store)
+    with refused(store, "EpicReviewedInOrder") as con:
+        con.execute("DELETE FROM passed WHERE ticket = ? AND who IN ('ci', 'qa_lead')", (epic,))
+        take(con, epic, "ci-failed-half-way", "release")
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+        take(con, epic, "ci-failed-half-way", "release")
+
+
+def test_TaskReviewedInOrder_but_nobody_reviews_a_merge_or_a_wait(store: Store):
+    world = World()
+    there = an_epic(world, "release", "wait")
+    change = world.task(there["epic"], "code_review", kind="change", repository="web")
+    world.save(store)
+    with refused(store, "TaskReviewedInOrder") as con:
+        take(con, change, "code-approved", "qa_review")
+    with store.transaction() as con:
+        result(con, there["wait"], "waited")
+        take(con, there["wait"], "wait-over", "done")
+
+
+def test_MergedIsWhatPassed_for_each_repository(store: Store):
+    world = World()
+    there = an_epic(world)
+    world.save(store)
+    with refused(store, "MergedIsWhatPassed") as con:
+        take(con, there["last"], "repository-merged", "done")
+    with refused(store, "MergedIsWhatPassed") as con:  # an epic is done with all of them
+        take(con, there["last"], "cancel", "cancelled")
+        take(con, there["epic"], "merged", "done", turn=0)
+    with store.transaction() as con:
+        in_main(con, there["epic"])
+        take(con, there["last"], "repository-merged", "done")
+        take(con, there["epic"], "merged", "done", turn=0)
+
+
+@pytest.mark.rule("R7.4-14")
+def test_MergedIsWhatPassed_with_the_last_change_of_each_repository(store: Store):
+    """What was merged before that isn't all of it."""
+    world = World()
+    there = an_epic(world)
+    change = world.task(there["epic"], "release", kind="change", repository="web")
+    world.save(store)
+    with store.transaction() as con:
+        in_main(con, there["epic"], by_hand=1)
+        result(con, change, "merge", ok=1, sha=SHA)
+        take(con, change, "merged", "done")
+    with refused(store, "MergedIsWhatPassed") as con:
+        take(con, there["last"], "repository-merged", "done")
+    with store.transaction() as con:
+        in_main(con, there["epic"], by_hand=1)
+        take(con, there["last"], "repository-merged", "done")
+
+
+@pytest.mark.rule("R7.4-14")
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_MergedIsWhatPassed_when_an_epic_is_done(store: Store, by_hand: bool):
+    """`api` changed again after its merge. That `web` was merged by somebody else says nothing about it."""
+    world = World()
+    there = an_epic(world)
+    change = world.task(there["epic"], "release", kind="change", repository="api")
+    world.save(store)
+    epic, name = there["epic"], "merged-by-hand" if by_hand else "merged"
+    with store.transaction() as con:
+        result(con, change, "merge", ok=1, sha=SHA)
+        take(con, change, "merged", "done")
+        in_main(con, epic, by_hand=1)
+        take(con, there["last"], "repository-merged", "done")
+        if by_hand:
+            last = con.execute("SELECT max(id) FROM repository_merged").fetchone()[0]
+            insert(con, "merged_by_hand", id=last, epic=epic, who="Ben", sha=SHA, passed_ci=1)
+    with refused(store, "MergedIsWhatPassed") as con:
+        take(con, epic, name, "done", turn=0)
+    with store.transaction() as con:
+        in_main(con, epic, "api", by_hand=1)
+        take(con, epic, name, "done", turn=0)
+
+
+@pytest.mark.rule("R7.4-14")
+def test_MergedIsWhatPassed_with_a_task_that_does_not_say_where_it_works(store: Store):
+    """It's from before there were several repositories, and only the code knows the first one. One was merged since."""
+    world = World()
+    epic = world.epic("release")
+    world.task(world.story(epic, "done"), "done")
+    world.task(epic, "done", kind="merge", repository="web")
+    world.save(store)
+    with store.transaction() as con:  # as if that merge had come before
+        con.execute("DROP TRIGGER repository_merged_d")
+        con.execute("DELETE FROM repository_merged")
+    with refused(store, "MergedIsWhatPassed") as con:
+        take(con, epic, "merged", "done", turn=0)
+    with store.transaction() as con:
+        in_main(con, epic, "api", by_hand=1)
+        take(con, epic, "merged", "done", turn=0)
+
+
+@pytest.mark.rule("R7.4-11", "R7.4-12")
+def test_NothingMergedBeforeReady_with_a_change_that_the_suite_did_not_see(store: Store):
+    world = World()
+    there = an_epic(world)
+    epic, change = there["epic"], world.task(there["epic"], "release", kind="change", repository="web")
+    world.save(store)
+    with refused(store, "NothingMergedBeforeReady") as con:  # it's still open
+        in_main(con, epic)
+    with store.transaction() as con:
+        result(con, change, "merge", ok=1, sha=SHA)
+        take(con, change, "merged", "done")
+    with refused(store, "NothingMergedBeforeReady") as con:
+        in_main(con, epic)
+    with store.transaction() as con:
+        con.execute("DELETE FROM passed WHERE ticket = ? AND who = 'ci'", (epic,))
+        passes(con, epic, "ci")
+        in_main(con, epic)
+
+
+def test_nothing_is_over_by_itself(store: Store):
+    world = World()
+    task = an_epic(world, "release", "wait")["wait"]
+    world.save(store)
+    with refused(store, "nothing-is-over-by-itself") as con:
+        take(con, task, "wait-over", "done")
+    with store.transaction() as con:
+        result(con, task, "waited")
+        take(con, task, "wait-over", "done")
+
+
+@pytest.mark.rule("R7.4-14")
+def test_MergedOnLatestMain_but_for_what_the_epic_merged_itself(store: Store):
+    world = World()
+    epic = an_epic(world, half_way=False)["epic"]
+    world.save(store)
+
+    def main(con: sqlite3.Connection, sha: str) -> None:
+        insert(con, "main_version", id=con.execute("SELECT max(id) FROM event").fetchone()[0], sha=sha)
+
+    with store.transaction() as con:
+        event(con)
+        main(con, MAIN)
+        in_main(con, epic, "api")
+        main(con, "api-merged")
+    with refused(store, "MergedOnLatestMain") as con:
+        event(con)
+        main(con, "theirs")
+        in_main(con, epic)
+    with store.transaction() as con:
+        in_main(con, epic)
+
+
+def test_StoryChangesOnlyInReview_whatever_is_done_during_the_release(store: Store):
+    world = World()
+    epic = world.epic("product_review")
+    story = world.story(epic, "product_review")
+    for repository in ("api", "web"):
+        world.task(story, "done", repository=repository)
+    world.task(epic, kind="merge", repository="api")
+    world.save(store)
+    with store.transaction() as con:
+        version(con, story, rules=[1])
+    with refused(store, "StoryChangesOnlyInReview") as con:
+        create(con, "story", epic, rules=[1])

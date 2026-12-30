@@ -10,7 +10,7 @@ import pytest
 
 from swarm_cafe.connectors.github import GitHub
 from swarm_cafe.connectors.github_api import Denied
-from swarm_cafe.connectors.heard import Heard
+from swarm_cafe.connectors.heard import Heard, heard_in
 from swarm_cafe.connectors.merge_requests import (
     Approvals,
     Blocked,
@@ -23,7 +23,7 @@ from swarm_cafe.connectors.merge_requests import (
     SomebodyPushed,
 )
 from tests.connectors.suite import EPIC, ConnectorTests, Service
-from tests.support.real_github import REPOSITORY, AnotherRun, RealMain, Trial, Who, only_run, only_there, until
+from tests.support.real_github import REPOSITORY, SECOND, AnotherRun, RealMain, Trial, Who, only_run, only_there, until
 
 COLLEAGUE = "bob"  # as these tests call them, whatever their name is there
 WORKFLOW = ".github/workflows/ci.yml"
@@ -146,7 +146,7 @@ def opens(tmp_path: Path, trial: Trial, name: str) -> Opens:
             if not main.remote.push(commit, branch, expected):
                 raise SomebodyPushed(branch)
 
-        heard = Heard(tmp_path / "github.db")
+        heard = Heard(heard_in(tmp_path / "github.db", "shop"), "shop")
         api = trial.api(who)
         requests = GitHub(api, heard, REPOSITORY, "rebase", push, main=main.branch, prefix=main.prefix)
         yield _Service(requests, main, trial=trial, who=who)
@@ -157,13 +157,15 @@ def opens(tmp_path: Path, trial: Trial, name: str) -> Opens:
 
 def test_no_other_repository_is_asked():
     """Not on the real GitHub: the requests of the connector's tests go through this. The small epics only know
-    `REPOSITORY`."""
+    `REPOSITORY` and `SECOND`."""
     for path in ("", "/pulls/1", "?per_page=2"):
         only_there(f"/repos/{REPOSITORY}{path}")
+        only_there(f"/repos/{SECOND}{path}")
     only_there("https://api.github.com/graphql")
     for path in (
         "/user",
-        f"/repos/{REPOSITORY}-2",
+        f"/repos/{REPOSITORY}-3",
+        f"/repos/{SECOND}2",
         "/repos/acme/shop/pulls",
         f"/repos/{REPOSITORY}/../shop",
         "/orgs/x",

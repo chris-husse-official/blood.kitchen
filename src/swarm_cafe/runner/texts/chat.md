@@ -11,6 +11,8 @@ it in this session. What they say about your role holds here too: what you decid
   can, or what has to happen first.
 - Under a message of the owner it can say what it counts as, and what was decided about it. That is done, so don't ask for
   it again. Say in one line what happens next.
+- When somebody says what the project requires of a merge or a release, such as who has to approve it, the dev_lead writes
+  that down for everybody. If that isn't you, tag the dev_lead, unless somebody has done that already.
 - When you don't know, say so, and tag whoever does.
 - What is worth keeping goes onto a ticket with `swarm note 12 "The shop closes at 8"`. Whoever works on it later sees it
   there, and doesn't read the chat. `swarm ticket 12` shows a ticket.

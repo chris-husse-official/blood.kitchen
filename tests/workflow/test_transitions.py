@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from checks import coverage
+from swarm_cafe.core.handin import NotAllowed
 from swarm_cafe.core.inputs import (
     Agree,
     Approval,
@@ -26,11 +27,14 @@ from swarm_cafe.core.inputs import (
     MrMergedByHand,
     MrReviewWithdrawn,
     Problem,
+    ReadyFromImport,
     Reply,
+    RepositoryMerged,
     Review,
     RoomForEpic,
     StoryText,
     TakeWork,
+    WaitOver,
     WriteEpic,
 )
 from swarm_cafe.workflow import MACHINES
@@ -735,6 +739,183 @@ def test_epic_findings_accepted_does_not_apply(running: Running):
     assert running.applies(epic, "findings-accepted") is False  # it was only a question of the dev lead
 
 
+# ---- epic: a part of it is merged ------------------------------------------------------------------------------------
+
+
+def half_way(running: Running, state: str = "release", *, change: bool = False, **values: object) -> int:
+    """An epic that has merged one of its two repositories."""
+    world = World()
+    epic = world.epic(state, **values)  # pyright: ignore[reportArgumentType]
+    story = world.story(epic, "done")
+    for repository in ("api", "web"):
+        world.task(story, "done", repository=repository)
+    first = world.task(epic, "done", kind="merge", repository="api")
+    world.task(epic, kind="merge", repository="web", builds_on=[first])
+    running.save(world)
+    if change:
+        running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts", repository="web")
+        assert running.step(epic) is not None
+    return epic
+
+
+def test_epic_ready_at_once_applies(running: Running):
+    epic = written(running)
+    running.hand(ReadyFromImport, epic)
+    assert running.applies(epic, "ready-at-once")
+    assert running.step(epic) is not None and running.state(epic) == "ready"
+
+
+def test_epic_ready_at_once_does_not_apply(running: Running):
+    epic = written(running)
+    assert not running.applies(epic, "ready-at-once")
+
+
+def written(running: Running) -> int:
+    given = running.hand(WriteEpic, title="Fix", text="Text", stories=(StoryText("A story", "Text", {1: "A rule"}),))
+    return running.core.created(given)[0]
+
+
+@pytest.mark.rule("R7.4-2")
+def test_epic_ci_passed_half_way_applies(running: Running):
+    epic = half_way(running)
+    running.hand(MainMoved, sha="m2")
+    running.hand(CiResult, epic, ok=True, sha=SHA, base="m2")
+    assert running.applies(epic, "ci-passed-half-way")
+    assert running.names() == [(epic, "ci-passed-half-way")]
+    assert running.facts(epic).passed["ci"].base == "m2"
+
+
+def test_epic_ci_passed_half_way_does_not_apply(running: Running):
+    epic = half_way(running)
+    assert not running.applies(epic, "ci-passed-half-way")  # there is nothing to test
+    running.hand(MainMoved, sha="m2")
+    running.hand(CiResult, epic, ok=False, sha=SHA, base="m2", findings=(WRONG,))
+    assert not running.applies(epic, "ci-passed-half-way")
+
+
+@pytest.mark.rule("R7.4-3")
+def test_epic_ci_failed_half_way_applies(running: Running):
+    epic = half_way(running)
+    running.hand(MainMoved, sha="m2")
+    running.hand(CiResult, epic, ok=False, sha=SHA, base="m2", findings=(WRONG,))
+    assert running.applies(epic, "ci-failed-half-way")
+    assert running.step(epic) is not None and running.state(epic) == "release"
+
+
+def test_epic_ci_failed_half_way_does_not_apply(running: Running):
+    epic = half_way(running)
+    running.hand(MainMoved, sha="m2")
+    running.hand(CiResult, epic, ok=True, sha=SHA, base="m2")
+    assert not running.applies(epic, "ci-failed-half-way")
+
+
+@pytest.mark.rule("R7.4-7")
+def test_epic_mr_findings_half_way_applies(running: Running):
+    epic = half_way(running)
+    running.hand(MrComment, epic, author="Eve", text="This breaks for empty carts", repository="web")
+    assert running.applies(epic, "mr-findings-half-way") is None
+    assert running.step(epic) is not None and running.state(epic) == "release"
+
+
+def test_epic_mr_findings_half_way_does_not_apply(running: Running):
+    epic = half_way(running)
+    assert running.applies(epic, "mr-findings-half-way") is False
+    running.script.says["mr-findings-half-way"] = False
+    running.hand(MrComment, epic, author="Eve", text="Why a queue?", repository="web")
+    assert running.names() == []
+
+
+@pytest.mark.rule("R7.4-7")
+def test_epic_mr_changes_requested_half_way_applies(running: Running):
+    epic = half_way(running)
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts", repository="web")
+    assert running.applies(epic, "mr-changes-requested-half-way")
+    assert running.step(epic) is not None and running.state(epic) == "release"
+
+
+def test_epic_mr_changes_requested_half_way_does_not_apply(running: Running):
+    epic = half_way(running)
+    running.hand(TakeWork, epic, role="swarm", employee="swarm")
+    running.hand(MrChangesRequested, epic, author="Eve", text="Handle empty carts", repository="web")
+    assert not running.applies(epic, "mr-changes-requested-half-way")  # the merge has begun
+
+
+@pytest.mark.rule("R7.4-4")
+def test_epic_mr_approved_half_way_applies(running: Running):
+    epic = half_way(running, approval="merge_request")
+    running.hand(MrApprovals, epic, sha=SHA)
+    assert running.applies(epic, "mr-approved-half-way")
+    assert running.names() == [(epic, "mr-approved-half-way")]
+
+
+def test_epic_mr_approved_half_way_does_not_apply(running: Running):
+    epic = half_way(running, approval="merge_request")
+    assert not running.applies(epic, "mr-approved-half-way")
+    running.hand(MrApprovals, epic, sha=SHA, ok=False)
+    assert not running.applies(epic, "mr-approved-half-way")
+
+
+def asked_half_way(running: Running) -> int:
+    epic = half_way(running, approval="owner")
+    assert running.names() == [(epic, "needs-approval")]
+    return epic
+
+
+@pytest.mark.rule("R7.4-4")
+def test_epic_approved_half_way_applies(running: Running):
+    epic = asked_half_way(running)
+    running.script.says["changes-wanted-half-way"] = False
+    running.hand(Approval, epic, text="Ok, merge the rest")
+    assert running.applies(epic, "approved-half-way") is None
+    assert running.names() == [(epic, "approved-half-way")]
+    assert running.state(epic) == "release" and "ci" in running.facts(epic).passed
+
+
+def test_epic_approved_half_way_does_not_apply(running: Running):
+    epic = asked_half_way(running)
+    assert running.applies(epic, "approved-half-way") is False
+    running.script.says |= {"approved-half-way": False, "changes-wanted-half-way": False}
+    running.hand(Approval, epic, text="What is still missing?")
+    assert running.names() == [] and running.state(epic) == "blocked"
+
+
+def test_epic_changes_wanted_half_way_applies(running: Running):
+    epic = asked_half_way(running)
+    running.hand(Approval, epic, text="Not yet, the button has to go first")
+    assert running.applies(epic, "changes-wanted-half-way") is None
+    assert running.step(epic) is not None and running.state(epic) == "release"
+    assert running.facts(epic).open_change is not None
+
+
+def test_epic_changes_wanted_half_way_does_not_apply(running: Running):
+    epic = asked_half_way(running)
+    assert running.applies(epic, "changes-wanted-half-way") is False
+    assert running.applies(epic, "changes-wanted") is False
+
+
+def pushed_half_way(running: Running, what: Mapping[str, object]) -> int:
+    epic = half_way(running)
+    running.hand(MrInterfered, epic, **what, repository="web")
+    assert running.names() == [(epic, "interfered")]
+    assert running.facts(epic).ticket.came_from == "release"
+    return epic
+
+
+@pytest.mark.rule("R9.1-7")
+def test_epic_import_wanted_half_way_applies(running: Running):
+    epic = pushed_half_way(running, PUSHED)
+    running.hand(Reply, epic, role="owner", text="Keep them")
+    assert running.applies(epic, "import-wanted-half-way") is None
+    assert running.step(epic) is not None and running.state(epic) == "release"
+    assert running.facts(epic).open_change is not None
+
+
+def test_epic_import_wanted_half_way_does_not_apply(running: Running):
+    epic = pushed_half_way(running, CLOSED)
+    running.hand(Reply, epic, role="owner", text="Keep it")
+    assert running.applies(epic, "import-wanted-half-way") is False  # there are no commits
+
+
 # ---- story ----------------------------------------------------------------------------------------------------------
 
 
@@ -948,6 +1129,59 @@ def test_task_take_applies(running: Running):
     running.save(world)
     running.hand(TakeWork, task, role="coder", employee="Ada")
     assert running.applies(task, "take")
+
+
+def test_task_repository_merged_applies(running: Running):
+    epic = half_way(running)
+    (task,) = [task.id for task in running.facts(epic).release_tasks if task.state == "ready"]
+    running.hand(RepositoryMerged, epic, repository="web", sha="web-merged")
+    assert running.applies(task, "repository-merged")
+    assert running.names() == [(task, "repository-merged"), (epic, "merged")]
+
+
+def test_task_repository_merged_does_not_apply(running: Running):
+    epic = half_way(running)
+    (task,) = [task.id for task in running.facts(epic).release_tasks if task.state == "ready"]
+    assert not running.applies(task, "repository-merged")
+    with pytest.raises(NotAllowed):
+        running.hand(RepositoryMerged, epic, repository="api", sha="api-again")
+    assert not running.applies(task, "repository-merged")
+
+
+def waiting_task(running: Running) -> int:
+    world = World()
+    epic = world.epic("release")
+    world.task(world.story(epic, "done"), "done", repository="api")
+    task = world.task(epic, kind="wait", builds_on=[world.task(epic, "done", kind="merge", repository="api")])
+    running.save(world)
+    return task
+
+
+def test_task_wait_over_applies(running: Running):
+    task = waiting_task(running)
+    running.hand(WaitOver, task)
+    assert running.applies(task, "wait-over")
+    assert (task, "wait-over") in running.names()
+
+
+def test_task_wait_over_does_not_apply(running: Running):
+    assert not running.applies(waiting_task(running), "wait-over")
+
+
+def test_task_said_over_applies(running: Running):
+    task = waiting_task(running)
+    running.hand(WaitOver, task, role="owner", text="It's there")
+    assert running.applies(task, "said-over") is None  # a model decides
+    assert (task, "said-over") in running.names()
+
+
+def test_task_said_over_does_not_apply(running: Running):
+    task = waiting_task(running)
+    assert running.applies(task, "said-over") is False
+    running.script.says["said-over"] = False
+    running.hand(WaitOver, task, role="owner", text="Tomorrow")
+    assert running.names() == []
+    assert running.applies(task, "said-over") is False
 
 
 def test_task_take_does_not_apply(running: Running):

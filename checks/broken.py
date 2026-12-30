@@ -69,7 +69,7 @@ BROKEN: list[Broken] = [
         r'EpicGoes("code_review", "in_progress") /\ Keep',
     ),
     # an epic doesn't wait for its own follow-ups
-    _workflow("NothingOpenInReview", r" /\ \A k \in TasksOf(0) : t[k] \in Final", ""),
+    _workflow("NothingOpenInReview", r" /\ \A k \in TasksOf(0) \ ReleaseTasks : t[k] \in Final", ""),
     # an epic doesn't wait for its stories
     _workflow("StoriesBuiltForReview", r'(\A i \in Stories : s[i] \in {"product_review"} \cup Final)', "TRUE"),
     # the epic goes on while its stories still have to be finished
@@ -77,9 +77,13 @@ BROKEN: list[Broken] = [
     # the dev lead's approval isn't saved
     _workflow("EpicReviewedInOrder", r"""passed' = passed \cup {"dev"}""", "passed' = passed"),
     # an epic can be cancelled in the middle of its merge
-    _workflow("EpicReleaseIsUndisturbed", r'Final \cup {"release"} /\ ~Merging(Tasks)', r"Final /\ ~Merging(Tasks)"),
+    _workflow(
+        "EpicReleaseIsUndisturbed",
+        r"""e \notin Final /\ (e = "release" => HalfWay) /\ ~Merging(Tasks) /\ e'""",
+        r"e \notin Final /\ ~Merging(Tasks) /\ e'",
+    ),
     # an epic is merged without asking for the approval
-    _workflow("ManualNeedsApproval", r' /\ (manual # "none" => approved)', ""),
+    _workflow("ManualNeedsApproval", r'(manual # "none" => approved) /\ Keep', "Keep"),
     # the dev lead plans a story before it starts
     _workflow(
         "StoryNotStarted",
@@ -113,9 +117,11 @@ BROKEN: list[Broken] = [
     # an epic is merged although `main` has moved since CI
     _epics(
         "MergedOnLatestMain",
-        r'/\ tested[i] = main /\ (manual # "none" => approved[i])',
-        r'/\ (manual # "none" => approved[i])',
+        r'/\ OnLatest(i) /\ IsApproved(i) /\ Go(i, "release", "done")',
+        r'/\ IsApproved(i) /\ Go(i, "release", "done")',
     ),
+    # a repository is merged before the epic has its approval
+    _epics("NothingMergedBeforeReady", r"/\ OnLatest(i) /\ IsApproved(i) /\ merged'", r"/\ OnLatest(i) /\ merged'"),
     # an epic keeps its turn while it waits for an approval
     _epics(
         "WaitingHoldsUpNobody",

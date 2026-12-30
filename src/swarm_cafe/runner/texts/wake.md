@@ -4,6 +4,7 @@ it. You only read: there are no files, and nothing to do but to answer.
 
 - When the owner asks or wants something, somebody wakes up, and usually only one: whoever can answer it best. When it's
   unclear who, it's the product manager.
+- When somebody says what the project requires of a merge or a release, it's the dev lead, who writes that down for all.
 - When the owner only thanks somebody or agrees, nobody wakes up.
 - Between employees it's nobody, unless a message clearly needs somebody. Whoever expects an answer names them, and then
   you aren't asked.

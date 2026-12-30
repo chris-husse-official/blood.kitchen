@@ -6,10 +6,10 @@ What a role does in it is a `Part`: roles/ has one for each kind of work.
 import threading
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Protocol
 
 from swarm_cafe.chat import reading
 from swarm_cafe.chat.chat import Place, Post, React
@@ -33,33 +33,21 @@ from swarm_cafe.core.shown import Shown
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.repo.worktrees import Checkout
-from swarm_cafe.runner import request
-from swarm_cafe.runner.commands import Misused, Refused, answer_reminder, listed, refusal, reminder
-from swarm_cafe.runner.containers import Container, ContainersFailed, Job, Running, package_folders
-from swarm_cafe.runner.desk import Shop
-from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, GateRun
-from swarm_cafe.runner.image import INSIDE, PYTHON, SOCKET
-from swarm_cafe.runner.record import Record, cost_of
-from swarm_cafe.runner.tool import Reply, Request, Tool
+from swarm_cafe.runner import halting, request
+from swarm_cafe.runner.commands import Refused, answer_reminder, listed, reminder
+from swarm_cafe.runner.containers import Container, ContainersFailed, Running, package_folders
+from swarm_cafe.runner.desk import Shop, output
+from swarm_cafe.runner.gates import BROKE, CHECK, STOPPED, GateRun, Held
+from swarm_cafe.runner.image import SOCKET
+from swarm_cafe.runner.talk import OVER, Account, Command, Ending, Talk
+from swarm_cafe.runner.tool import Reply, Tool
 from swarm_cafe.settings import Employee
+from swarm_cafe.workflow.types import CODER, DEV_LEAD
 
 LOOK = 0.1  # seconds between two looks at whether it has to stop
 LAST_WORDS = 30.0  # seconds that an agent has to end its turn after it handed in; what it cost comes at the very end
 
-OVER = Reply(False, "This run is over. Stop now.", ends=True)
 KEPT = Commit | Review | Ask | CheckedAgainstMain | CheckResult | CiResult  # also when it comes too late
-
-type Command = Callable[[list[str]], Reply]  # with the words after it
-type Reason = Literal["stopped", "crashed", "usage_limit", "sign_in", "moved_on"]
-
-
-@dataclass(frozen=True)
-class Ending:
-    how: Literal["handed_in", "asked", "failed", "interrupted"]
-    why: str
-    reason: Reason | None = None  # only when it was interrupted
-    until: datetime | None = None  # when the usage limit is over
-
 
 MOVED_ON = Ending("interrupted", "the ticket has moved on", "moved_on")
 WENT_THROUGH = Ending("handed_in", "went through what is new")
@@ -87,40 +75,53 @@ class Part(Protocol):
         """What is saved or thrown away in its workplace."""
         ...
 
+    # while it's halted, its workplace stays as it is
 
-class Session:
+    def pause(self) -> Mapping[str, Any]:
+        """What it has to know to go on, as JSON can have it."""
+        ...
+
+    def go_on(self, kept: Mapping[str, Any], checkout: Checkout) -> None:
+        """Instead of `workplace` and `request`, with what `pause` gave. Raises `Lost`."""
+        ...
+
+
+class Session(Talk):
     """An agent at work in its container, whatever it's for. What that is, its subclasses say."""
 
     name: str  # what it's for, as you read it
     key: str  # begins the ID of all that it hands in
 
+    starts_over = "the work"
     _part: Part
 
-    def __init__(self, shop: Shop, number: int, employee: Employee, provider: Provider, secret: str, file: Path):
+    def __init__(
+        self,
+        shop: Shop,
+        number: int,
+        employee: Employee,
+        provider: Provider,
+        secret: str,
+        file: Path,
+        before: halting.Paused | None = None,
+    ):
+        """`before`: a session that was halted, and goes on in this run."""
+        super().__init__(file, Account(provider, employee.model, secret), shop.clock, before)
         self.employee = employee
         self.number = number
-        self.record = Record(file, secret)
         self._shop = shop
-        self._provider = provider
-        self._secret = secret
-        self._started = shop.clock()
+        self._started = self._decided_at
         self._waited = 0.0  # seconds, for a slot
         self._waiting: datetime | None = None
-        self._slots: list[str] = []  # who held them while the agent's command waited
+        self._slots: list[str] = []  # who held them while the agent's command waited, as it may see that
         self._wish: Ending | None = None
-        self._deciding = threading.RLock()  # it ends in one way only
-        self._ending: Ending | None = None
-        self._decided_at = self._started
         self._over = threading.Event()  # nothing in it may go on, also no gate
-        self._busy = threading.Lock()  # an agent can start several commands at once, but there is only one worktree
         self._checkout: Checkout | None = None
         self._container: Container | None = None  # as long as it has one
         self._request = ""
-        self._files: Mapping[str, str] = {}  # what the words of the current command name
         self._names = 0
-        self._worked = False
-        self._trouble: Trouble | None = None
-        self._cost: float | None = None
+        self._late: list[str] = []  # what came of a gate that ran on after it was halted
+        self.kept = None if before is None else before.folder  # where its session is, when it's halted
 
     # ---- what only one kind of them knows ---------------------------------------------------------------------------
 
@@ -135,15 +136,14 @@ class Session:
     def _save_end(self, core: Core, given: RunEnded) -> None:
         core.hand_in(given)
 
-    def _stopped_by_itself(self) -> Reply:
-        """Its turn has ended, and it hasn't said that it's finished."""
+    def _pause(self) -> dict[str, Any]:
+        """What it has to know to go on, as JSON can have it."""
+        raise NotImplementedError
+
+    def _go_on(self, kept: Mapping[str, Any]) -> None:
         raise NotImplementedError
 
     # ---- for the loop -----------------------------------------------------------------------------------------------
-
-    @property
-    def decided(self) -> bool:
-        return self._ending is not None
 
     @property
     def checkout(self) -> Checkout | None:
@@ -151,13 +151,17 @@ class Session:
         return self._checkout
 
     def stop(self, ending: Ending) -> None:
-        """Doesn't wait for it."""
+        """Doesn't wait for it. When it's halted, a gate that runs for it goes on, but not after any other end."""
         self._wish = self._wish or ending
+        if self.halts and ending.reason != "halted":
+            self._over.set()
 
     def run(self) -> None:
         """Returns when it's over and everything is saved."""
         try:
             self._work_on_it()
+        except halting.Lost as lost:
+            self._is_lost(str(lost))
         except (ContainersFailed, GitFailed, OSError) as error:
             self._decide(Ending("failed", str(error)))
         except Exception as error:
@@ -170,32 +174,62 @@ class Session:
 
     def _work_on_it(self) -> None:
         shop = self._shop
-        self._checkout = checkout = self._part.workplace()
-        wanted = shop.desk.ask(lambda core: core.chat.instructions())
-        self._request = request.with_instructions(self._part.request(), wanted)
+        if self._before is not None:
+            checkout = self._continued(self._before)
+        else:
+            checkout = self._begun()
         if self._wish is not None:
             self._decide(self._wish)
             return
-        with shop.crew.agent(self.employee.name, ci=self._part.in_ci) as container:
+        with shop.crew.agent(self.employee.name, shop.image_at(checkout.folder), ci=self._part.in_ci) as container:
             self._container = container
             try:
+                if self._before is not None:
+                    halting.put_back(container, self._before.folder)
                 self._work_in(container, checkout)
             finally:
                 self._container = None
 
+    def _begun(self) -> Checkout:
+        shop = self._shop
+        self._checkout = checkout = self._part.workplace()
+        wanted = shop.desk.ask(lambda core: core.chat.instructions())
+        said = self._part.request()
+        if self.employee.role in (DEV_LEAD, CODER):
+            said = request.with_requirements(said, _requirements(shop.home.requirements))
+        self._request = request.with_instructions(said, wanted)
+        return checkout
+
+    def _continued(self, before: halting.Paused) -> Checkout:
+        """Its workplace is as it was. Raises `Lost`."""
+        there = before.state
+        try:
+            its = there["checkout"]
+            folders = {name: Path(folder) for name, folder in its["repositories"].items()}
+            checkout = Checkout(Path(its["path"]), Path(its["folder"]), folders, tuple(its["conflicts"]))
+            self._checkout = checkout
+            if not self._shop.worktrees.is_still_there(checkout.folder):
+                raise halting.Lost("its worktree is gone")
+            self._part.go_on(there["part"], checkout)
+            self._go_on(there["own"])
+            self._names = there["names"]
+            self._started -= timedelta(seconds=there["used"])
+            again = halting.goes_on(there["why"], "\n\n".join(there["late"]))
+            self._request = there["request"] or again
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise halting.Lost(f"what was kept of it can't be read: {error}") from None
+        except (GitFailed, OSError) as error:
+            raise halting.Lost(f"its workplace couldn't be checked: {error}") from None
+        self.record.say("goes on", self._shop.clock(), run=self.number)
+        return checkout
+
     def _work_in(self, container: Container, checkout: Checkout) -> None:
         """Returns when it has ended, with everything that it started here."""
-        shop, model = self._shop, self.employee.model
+        shop = self._shop
         _, variables = package_folders(
-            shop.home.ci_caches if self._part.in_ci else shop.home.caches, shop.settings.tools
+            shop.home.ci_caches if self._part.in_ci else shop.home.caches, container.image.tools
         )
-        job = Job(
-            name=f"run-{self.number}",
-            command=(PYTHON, f"{INSIDE}/agent.py", model.effort or "", *self._provider.agent(model)),
-            folder=checkout.path,
-            variables={**variables, "SWARM_SOCKET": SOCKET},
-            secrets={self._provider.secret_variable: self._secret},
-        )
+        job = self._job(f"run-{self.number}", checkout.path, variables)
         tool = Tool(container.folder / Path(SOCKET).name, self._handle)
         try:
             running = container.run(job, self._heard)
@@ -205,8 +239,40 @@ class Session:
             finally:
                 running.kill()
         finally:
+            if not self.halts:
+                self._over.set()
+            tool.close()  # it waits for a gate that goes on
+        if self.halts and self._asked:
+            self._keep(container)
+
+    def _keep(self, container: Container) -> None:
+        """Before the container is emptied."""
+        shop, ending, checkout = self._shop, self._ending, self._checkout
+        assert ending is not None and checkout is not None
+        folder = shop.home.halted / str(self.number)
+        self.kept = None
+        halting.keep_session(container, folder, halting.without(self._account.secret))
+        its = {"path": str(checkout.path), "folder": str(checkout.folder), "conflicts": checkout.conflicts}
+        state = {
+            "why": ending.why,
+            "used": self._used(self._decided_at),
+            "names": self._names,
+            "late": self._late,
+            "request": None if self._worked else self._request,  # it may not know it yet
+            "checkout": its | {"repositories": {name: str(one) for name, one in checkout.repositories.items()}},
+            "part": self._part.pause(),
+            "own": self._pause(),
+        }
+        halting.keep_state(folder, state)
+        self.kept = folder
+        shop.reached("session kept")
+
+    def _is_lost(self, why: str) -> None:
+        """What is in the worktree stays."""
+        with self._deciding:
+            self.kept = None
+            super()._is_lost(why)
             self._over.set()
-            tool.close()
 
     def _watch(self, running: Running) -> None:
         """Returns when it has to end, or has ended."""
@@ -225,8 +291,12 @@ class Session:
     def _finish(self) -> None:
         shop, ending = self._shop, self._ending
         assert ending is not None
+        if self.halts and self.kept is None:  # its agent hadn't begun, so there is nothing to go on with
+            ending = replace(ending, reason="stopped")
+        halted = ending.reason == "halted"
         try:
-            self._part.over(ending)
+            if not halted:
+                self._part.over(ending)
         except (GitFailed, OSError) as error:
             shop.say(f"{self.name}: what it left in its worktree couldn't be put away. {error}")
         try:
@@ -234,95 +304,85 @@ class Session:
             self.record.close()
         except OSError as error:
             shop.say(f"{self.name}: the end of its run couldn't be written. {error}")
-        given = self._ended(ending)
+        given = self._halted(ending) if halted else self._ended(ending)
         shop.desk.ask(lambda core: self._save_end(core, given))
+        if halted:
+            shop.reached("halted")
+        if self._before is not None and self._before.folder != (self.kept if halted else None):
+            try:
+                halting.forget(self._before.folder)
+            except OSError as error:  # the next start tries it again
+                shop.say(f"{self.name}: what was kept of its session couldn't be removed. {error}")
         shop.say(f"{self.name}: {_said(ending)}")
+
+    def _halted(self, ending: Ending) -> RunEnded:
+        """What the core gets when it's halted. Whatever its work is, that isn't over."""
+        assert self.kept is not None
+        return RunEnded(
+            id=f"run-{self.number}-halted",
+            ticket=self._ticket_id,
+            run=self.number,
+            how=ending.how,
+            cost=self.cost,
+            why=ending.why,
+            halted=str(self.kept),
+        )
+
+    @property
+    def _ticket_id(self) -> int | None:
+        return None
 
     def _decide(self, ending: Ending) -> None:
         """The first one counts."""
         with self._deciding:
             if self._ending is None:
                 self._end_with(ending)
-                if ending.how in ("failed", "interrupted"):
+                # a gate that only waits for its turn doesn't go on for one that is halted
+                if ending.how in ("failed", "interrupted") and (ending.reason != "halted" or self._waiting is not None):
                     self._over.set()
 
-    def _end_with(self, ending: Ending) -> None:
-        why = self.record.clean(ending.why)
-        self._decided_at = self._shop.clock()  # before the ending, as `_watch` reads them without the lock
-        self._ending = Ending(ending.how, why, ending.reason, ending.until)
-
     def _time_is_up(self) -> bool:
-        """Waiting for a slot doesn't count."""
-        now, waiting = self._shop.clock(), self._waiting
+        return self._used(self._shop.clock()) > self._part.limit.total_seconds()
+
+    def _used(self, now: datetime) -> float:
+        """How many seconds it has worked. Waiting for a slot doesn't count, and neither does a pause."""
+        waiting = self._waiting
         waited = self._waited + (0.0 if waiting is None else (now - waiting).total_seconds())
-        return (now - self._started).total_seconds() - waited > self._part.limit.total_seconds()
+        return (now - self._started).total_seconds() - waited
 
     # ---- what comes from its container ------------------------------------------------------------------------------
 
-    def _heard(self, line: str) -> None:
-        message = self.record.heard(line)
-        self._trouble = self._provider.trouble(message) or self._trouble
-        self._cost = cost_of(message) or self._cost
-        if message.get("method") == "session/update" and not self._worked:
-            self._worked = True
-            self._shop.reached("agent works")
+    @property
+    def _role(self) -> str:
+        return self.employee.role
 
-    def _handle(self, given: Request) -> Reply:
-        try:
-            match given.verb:
-                case "line":
-                    self._heard(str(given.arguments.get("text", "")))
-                    return Reply(True, "")
-                case "request":
-                    return Reply(True, self._request)
-                case "turn-ended":
-                    return self._turn_ended(given.arguments.get("code"))
-                case verb:
-                    words, files = given.arguments.get("words"), given.arguments.get("files")
-                    there = cast(list[object], words) if isinstance(words, list) else []
-                    texts = cast(dict[str, object], files) if isinstance(files, dict) else {}
-                    clean = self.record.clean
-                    return self._command(
-                        verb,
-                        [clean(str(word)) for word in there],
-                        {clean(name): clean(str(text)) for name, text in texts.items()},
-                    )
-        except Exception as error:
-            self._decide(Ending("failed", f"{type(error).__name__}: {error}"))
-            return Reply(False, f"The swarm couldn't do that, so this run is over: {error}", ends=True)
+    @property
+    def _commands(self) -> Mapping[str, Command]:
+        return self._part.commands
+
+    def _first_request(self) -> str:
+        return self._request
+
+    def _begins_to_work(self) -> None:
+        self._shop.reached("agent works")
 
     def _turn_ended(self, code: object) -> Reply:
-        """It has stopped by itself. Whether it goes on is the answer."""
         with self._deciding:
-            if self._ending is not None:
-                return OVER
-            if code != 0:
-                self._decide(_failed(self._trouble, code))
-                return OVER
-            return self._stopped_by_itself()
+            return super()._turn_ended(code)
 
-    # ---- its commands -----------------------------------------------------------------------------------------------
+    def _account_refused(self, trouble: Trouble, ending: Ending) -> None:
+        self._shop.refused(trouble, self.employee.model, self._account.secret)
+        self._decide(ending)
 
-    def _command(self, verb: str, words: list[str], files: Mapping[str, str]) -> Reply:
-        there = self._part.commands
-        if verb == "help":
-            return Reply(True, f"The commands are {listed(there)}. Your instructions have an example of each.")
-        refused = refusal(self.employee.role, verb, there)
-        if refused is not None:
-            return Reply(False, refused)
-        with self._busy:
-            if self._ending is not None:
-                return OVER
-            self._slots, self._files = [], files
-            try:
-                reply = there[verb](words)
-            except (Refused, Misused) as error:
-                reply = Reply(False, str(error))
-            except GitFailed as error:
-                reply = Reply(False, f"The files can't be read as they are. {error}")
-            if self._slots:
-                reply = replace(reply, text="\n".join([*self._slots, "", reply.text]))
-            return reply if reply.ends or self._ending is not None else self._with_news(reply)
+    def _carry_out(self, verb: str, command: Callable[[], Reply]) -> Reply:
+        self._slots = []
+        try:
+            reply = command()
+        except GitFailed as error:
+            reply = Reply(False, f"The files can't be read as they are. {error}")
+        if self._slots:
+            reply = replace(reply, text="\n".join([*self._slots, "", reply.text]))
+        return reply if reply.ends or self._ending is not None else self._with_news(reply)
 
     def _with_news(self, reply: Reply) -> Reply:
         """What it has to know beside what the command says."""
@@ -333,7 +393,7 @@ class Session:
     @property
     def is_over(self) -> bool:
         """Nothing in it may go on, also nothing that it started on the machine."""
-        return self._over.is_set()
+        return self._over.is_set() or self.halts
 
     def leave_the_rest(self, why: str) -> Reply:
         """Ends it without a result, which is no failed try: somebody else goes on from what is saved."""
@@ -347,12 +407,6 @@ class Session:
         """Whether it still goes on. Nothing else can end it meanwhile."""
         with self._deciding:
             yield self._ending is None
-
-    def file(self, name: str) -> str:
-        """What is in a file that the current command names. It can be anywhere in the container."""
-        if name not in self._files:
-            raise Refused(f"there is no file {name}, or it's larger than 1 MB")
-        return self._files[name]
 
     def id(self, what: str) -> str:
         """For something that can be handed in several times in a run."""
@@ -390,7 +444,8 @@ class Session:
                 core.run_until_quiet()
             if not self._is_mine(core):
                 self._end_with(how)
-                self._over.set()
+                if how is MOVED_ON:  # else it has ended by itself, and still ends its turn
+                    self._over.set()
             return event, self._ending is None
 
         with self.undecided() as goes_on:
@@ -438,15 +493,19 @@ class AgentRun(Session):
         before: str | None,
         order: tuple[int, int, int],
         part: Callable[[AgentRun], Part],
+        paused: halting.Paused | None = None,
+        kind: str = "",
     ):
-        """`before`: how the last run for this ticket ended, if nothing was handed in. `order`: of its gates."""
-        super().__init__(shop, number, employee, provider, secret, file)
+        """`before`: how the last run for this ticket ended, if nothing was handed in. `order`: of its gates.
+        `kind`: of its work, for whoever goes on with it."""
+        super().__init__(shop, number, employee, provider, secret, file, paused)
         self.name = f"{ticket.level} {ticket.id}"
         self.key = f"work-{work.id}"
         self.ticket = ticket
         self.work = work
         self.before = before
         self._order = order
+        self._kind = kind
         self._reminded = False
         self._read_until = number  # what was written on its ticket up to this event
         self._part = part(self)
@@ -456,7 +515,17 @@ class AgentRun(Session):
         return work is not None and work.id == self.work.id
 
     def _ended(self, ending: Ending) -> RunEnded:
-        return ended(self.number, self.work, ending, self._cost)
+        return ended(self.number, self.work, ending, self.cost)
+
+    @property
+    def _ticket_id(self) -> int | None:
+        return self.ticket.id
+
+    def _pause(self) -> dict[str, Any]:
+        return {"reminded": self._reminded, "read_until": self._read_until, "kind": self._kind}
+
+    def _go_on(self, kept: Mapping[str, Any]) -> None:
+        self._reminded, self._read_until = kept["reminded"], kept["read_until"]
 
     def _stopped_by_itself(self) -> Reply:
         if self._reminded:
@@ -490,6 +559,8 @@ class AgentRun(Session):
         `files`: gives the tree of the files as they are now.
         """
         after = tree
+        if self.halts:  # no other one begins
+            self._over.set()
 
         def now() -> str:
             nonlocal after
@@ -500,14 +571,16 @@ class AgentRun(Session):
             now = self._shop.clock()
             if begins:
                 self._waiting = now
+                if self.halts:
+                    self._over.set()
             elif self._waiting is not None:
                 self._waited += (now - self._waiting).total_seconds()
                 self._waiting = None
 
-        def on_line(line: str) -> None:
-            if self._waiting is not None:  # who has the slot. What a gate prints is in its own file
-                self.record.say("waiting", self._shop.clock(), text=line)
-                self._slots.append(line)
+        def on_held(held: Held) -> None:
+            self.record.say("waiting", self._shop.clock(), text=str(held))
+            if (seen := held.for_agent()) not in self._slots[-1:]:
+                self._slots.append(seen)
 
         def checkout() -> Checkout:
             assert self._checkout is not None
@@ -522,8 +595,8 @@ class AgentRun(Session):
             order=self._order,
             run=self.number,
             container=self._container,
-            on_line=on_line,
             on_wait=on_wait,
+            on_held=on_held,
             stop=self._over,
         )
         if result is None:
@@ -536,6 +609,9 @@ class AgentRun(Session):
                     pass  # that it failed counts more than what changed
             ran = {"ok": result.ok, "why": result.why, "waited": result.waited, "seconds": result.seconds}
             self.record.say(name, self._shop.clock(), tree=tree, after=after, file=str(result.file), **ran)
+            if self.halts and result.why not in (STOPPED, BROKE):
+                said = f"`{name}` {'passed' if result.ok else 'failed'} on the files as they were when it began."
+                self._late.append(f"{said}\n\n{output(result)}".rstrip())
         return result, after
 
 
@@ -553,9 +629,10 @@ class ChatRun(Session):
         file: Path,
         works: tuple[AgentRun, ...],
         part: Callable[[ChatRun], Part],
+        paused: halting.Paused | None = None,
     ):
         """`messages`: what is new for it. `works`: what the employee is working on at the same time."""
-        super().__init__(shop, number, employee, provider, secret, file)
+        super().__init__(shop, number, employee, provider, secret, file, paused)
         self.name = f"{employee.name} in the chat"
         self.key = handed_in_by(number).removesuffix("-")
         self.messages = messages
@@ -571,7 +648,13 @@ class ChatRun(Session):
         return True  # nothing that happens to a ticket ends it
 
     def _ended(self, ending: Ending) -> RunEnded:
-        return ended_without_work(self.number, None, ending, self._cost)
+        return ended_without_work(self.number, None, ending, self.cost)
+
+    def _pause(self) -> dict[str, Any]:
+        return {"reminded": self._reminded, "messages": [message.id for message in self.messages]}
+
+    def _go_on(self, kept: Mapping[str, Any]) -> None:
+        self._reminded = kept["reminded"]
 
     def _save_end(self, core: Core, given: RunEnded) -> None:
         core.chat.end_session(self.number, given)
@@ -595,12 +678,20 @@ class ChatRun(Session):
 # ---- what the core gets, also after a crash -------------------------------------------------------------------------
 
 
+def _requirements(file: Path) -> str:
+    """As they're saved now. Empty: none are."""
+    try:
+        return file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def ended(run: int, work: Work, ending: Ending, cost: float | None = None) -> RunEnded:
     then: FailedTry | Interrupted | None = None
     who: dict[str, Any] = {"id": "", "ticket": work.ticket, "role": work.role, "employee": work.employee}
     if ending.how == "failed":
         then = FailedTry(**who, text=ending.why)
-    elif ending.reason is not None:
+    elif ending.reason is not None and ending.reason != "halted":
         then = Interrupted(**who, reason=ending.reason, text=ending.why)
     return RunEnded(
         id=f"work-{work.id}-ended",
@@ -609,7 +700,6 @@ def ended(run: int, work: Work, ending: Ending, cost: float | None = None) -> Ru
         how=ending.how,
         cost=cost,
         then=then,
-        provider_until=ending.until,
     )
 
 
@@ -622,25 +712,10 @@ def ended_without_work(run: int, ticket: int | None, ending: Ending, cost: float
         how=ending.how,
         cost=cost,
         why=None if ending.how == "handed_in" else ending.why,
-        provider_waits=ending.reason if ending.reason in ("usage_limit", "sign_in") else None,
-        provider_until=ending.until,
     )
 
 
-def because_of(trouble: Trouble) -> Ending:
-    """How a run ends when that is why the model didn't answer."""
-    if trouble.kind == "passing":
-        return Ending("failed", trouble.text)
-    return Ending("interrupted", trouble.text, trouble.kind, trouble.until)
-
-
 # ---- small things ---------------------------------------------------------------------------------------------------
-
-
-def _failed(trouble: Trouble | None, code: object) -> Ending:
-    if trouble is None:
-        return Ending("failed", f"the agent broke, with exit code {code}. The end of its file says more")
-    return because_of(trouble)
 
 
 def _said(ending: Ending) -> str:
@@ -651,4 +726,4 @@ def _said(ending: Ending) -> str:
         case "failed":
             return f"failed, {ending.why}"
         case "interrupted":
-            return f"interrupted, {ending.why}"
+            return f"{'halted' if ending.reason == 'halted' else 'interrupted'}, {ending.why}"

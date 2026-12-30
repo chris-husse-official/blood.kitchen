@@ -26,7 +26,11 @@ PARTS = {
         {"migrations"},
         cores=of_15(8),
         workers=lambda there: min(2, there),  # each runs several programs of CQL, two at a time
-        first=[sys.executable, "-m", "migrations.prove", "src/swarm_cafe/store/migrations", "tests/migrations/example"],
+        first=[
+            *(sys.executable, "-m", "migrations.prove"),
+            *("src/swarm_cafe/store/migrations", "src/swarm_cafe/projects/shared_migrations"),
+            "tests/migrations/example",
+        ],
     ),
 }
 

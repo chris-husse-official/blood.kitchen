@@ -1,4 +1,4 @@
-"""Runs of agents and of gates, and the providers that can't be used for a while."""
+"""Runs of agents and of gates, and the sessions that are halted for a while."""
 
 import sqlite3
 from dataclasses import dataclass, replace
@@ -9,7 +9,6 @@ from swarm_cafe.core.inputs import (
     FailedTry,
     GateEnded,
     Interrupted,
-    ProviderReady,
     RunEnded,
     RunFacts,
     RunStarted,
@@ -19,7 +18,6 @@ from swarm_cafe.core.steps import insert, time_of
 from swarm_cafe.workflow.shared import TRIES
 from swarm_cafe.workflow.types import SWARM
 
-UNKNOWN_LIMIT = timedelta(minutes=15)  # how long a provider waits that doesn't say when its limit is over
 type ChatRun = Literal["call", "session"]
 PAUSES = (timedelta(minutes=1), timedelta(minutes=5))  # after the first failed try, and after each one that follows
 
@@ -48,9 +46,17 @@ class Run:
 
 
 @dataclass(frozen=True)
-class ProviderWait:
-    reason: Literal["usage_limit", "sign_in"]
-    until: datetime | None  # None: until somebody signs in again
+class Halted:
+    """A run that was stopped in the middle, and whose session can go on."""
+
+    run: int
+    work: int | None  # None: it's a session of the chat
+    ticket: int | None
+    role: str
+    employee: str
+    account: str  # the provider that it worked with
+    file: str  # what happened in it
+    folder: str  # of what is kept of its session
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,16 @@ def start(con: sqlite3.Connection, event: int, given: RunStarted) -> None:
         file=given.file,
         started=time_of(con, event).isoformat(),
     )
+    if given.continues is not None:
+        before = con.execute("SELECT work FROM run WHERE id = ?", (given.continues,)).fetchone()
+        need(before is not None and before["work"] == given.work, f"run {given.continues} had another work")
+        goes_on(con, event, given.continues)
+
+
+def goes_on(con: sqlite3.Connection, event: int, run: int) -> None:
+    """In another run, or not at all. Nobody else can go on with it then."""
+    there = con.execute("UPDATE halted SET ended = ? WHERE run = ? AND ended IS NULL", (event, run)).rowcount
+    need(there == 1, f"run {run} isn't halted")
 
 
 def start_in_chat(
@@ -135,16 +151,16 @@ def end(
     is_one = f"run {given.run} isn't a {chat}" if run["chat"] is None else f"run {given.run} is a {run['chat']}"
     need(run["chat"] == chat, f"{is_one} of the chat, and is ended as such")
     need(run["ended"] is None, f"run {given.run} has ended already")
-    until, then = given.provider_until, given.then
-    need(until is None or until.tzinfo is not None, "the end of a usage limit needs a time zone")
+    then = given.then
     now = time_of(con, event)
     values = (now.isoformat(), given.how, given.why, given.cost, given.run)
     con.execute("UPDATE run SET ended = ?, how = ?, why = ?, cost = ? WHERE id = ?", values)
-    waits = then.reason if isinstance(then, Interrupted) else given.provider_waits
-    if waits == "sign_in":
-        _wait(con, event, run["provider"], ProviderWait("sign_in", None))
-    elif waits == "usage_limit":
-        _wait(con, event, run["provider"], ProviderWait("usage_limit", until or now + UNKNOWN_LIMIT))
+    if given.halted is not None:
+        need(
+            given.how == "interrupted" and then is None, "a run that is halted was interrupted, and its work isn't over"
+        )
+        need(run["work"] is not None or run["chat"] == "session", "only the session of an agent can be halted")
+        insert(con, "halted", run=given.run, account=run["provider"], folder=given.halted)
     if then is None:
         return None
     need(run["work"] is not None, f"run {given.run} has no work that could end")
@@ -153,19 +169,6 @@ def end(
     need(then.ticket == given.ticket, "what the run ended with is about another ticket")
     need(then.work in (None, run["work"]), "what the run ended with is about another work")
     return replace(then, work=run["work"])
-
-
-def _wait(con: sqlite3.Connection, event: int, provider: str, new: ProviderWait) -> None:
-    """Of several runs that say it, the one that waits longest counts."""
-    if _began(con, provider) is None:
-        query = "INSERT INTO provider_trouble VALUES (?, ?) ON CONFLICT (provider) DO UPDATE SET began = excluded.began"
-        con.execute(query, (provider, event))
-    there = _waits(con).get(provider)
-    if there is not None and new.until is not None and (there.until is None or there.until >= new.until):
-        return
-    query = """INSERT INTO provider_wait VALUES (?, ?, ?)
-        ON CONFLICT (provider) DO UPDATE SET reason = excluded.reason, until = excluded.until"""
-    con.execute(query, (provider, new.reason, None if new.until is None else new.until.isoformat()))
 
 
 def gate_ended(con: sqlite3.Connection, event: int, given: GateEnded) -> None:
@@ -186,10 +189,6 @@ def gate_ended(con: sqlite3.Connection, event: int, given: GateEnded) -> None:
         seconds=given.seconds,
         file=given.file,
     )
-
-
-def provider_ready(con: sqlite3.Connection, given: ProviderReady) -> None:
-    con.execute("DELETE FROM provider_wait WHERE provider = ?", (given.provider,))
 
 
 # ---- what is there --------------------------------------------------------------------------------------------------
@@ -213,6 +212,12 @@ def open_runs(con: sqlite3.Connection) -> list[Run]:
     return [Run(*row) for row in con.execute(query)]
 
 
+def halted(con: sqlite3.Connection) -> list[Halted]:
+    query = """SELECT h.run, r.work, r.ticket, r.role, r.employee, h.account, r.file, h.folder
+        FROM halted h JOIN run r ON r.id = h.run WHERE h.ended IS NULL ORDER BY h.run"""
+    return [Halted(*row) for row in con.execute(query)]
+
+
 def failed(con: sqlite3.Connection, question: int, since: int = 0) -> list[Failed]:
     """The runs about this question for a model that failed. `since`: only those that began after this event."""
     query = "SELECT ended, why FROM run WHERE question = ? AND how = 'failed' AND id > ? ORDER BY id"
@@ -234,44 +239,3 @@ def pause(tries: int) -> timedelta:
 def passed(con: sqlite3.Connection, gate: str, command: str, tree: str) -> bool:
     query = "SELECT 1 FROM gate_run WHERE gate = ? AND command = ? AND tree = ? AND ok = 1"
     return con.execute(query, (gate, command, tree)).fetchone() is not None
-
-
-def providers_waiting(con: sqlite3.Connection, now: datetime) -> dict[str, ProviderWait]:
-    return {provider: wait for provider, wait in _waits(con).items() if wait.until is None or wait.until > now}
-
-
-def trouble(con: sqlite3.Connection, provider: str, wait: ProviderWait) -> str:
-    """A name for it. It stays the same until this provider has worked again, so it's told once, also after a restart.
-
-    When the limit ends is a part of it, if the provider says so. Else that is only a guess, and another one each time.
-    """
-    began = _began(con, provider)
-    if began is None:  # no run had it: there is no sign-in at all
-        began = _last_success(con, provider)
-    parts = [provider, wait.reason, str(began)]
-    if wait.until is not None:
-        ended = (wait.until - UNKNOWN_LIMIT).isoformat()
-        guess = con.execute("SELECT 1 FROM run WHERE provider = ? AND ended = ?", (provider, ended)).fetchone()
-        parts += [] if guess else [wait.until.isoformat()]
-    return "-".join(parts)
-
-
-def _began(con: sqlite3.Connection, provider: str) -> int | None:
-    """None: it had no problem yet, or has worked since. A run that was going on already when it began doesn't count."""
-    row = con.execute("SELECT began FROM provider_trouble WHERE provider = ?", (provider,)).fetchone()
-    return None if row is None or _last_success(con, provider) > row["began"] else row["began"]
-
-
-def _last_success(con: sqlite3.Connection, provider: str) -> int:
-    """The last run that was started of those that succeeded. 0: none did."""
-    query = "SELECT coalesce(max(id), 0) FROM run WHERE provider = ? AND how IN ('handed_in', 'asked')"
-    return con.execute(query, (provider,)).fetchone()[0]
-
-
-def _waits(con: sqlite3.Connection) -> dict[str, ProviderWait]:
-    return {
-        row["provider"]: ProviderWait(
-            row["reason"], None if row["until"] is None else datetime.fromisoformat(row["until"])
-        )
-        for row in con.execute("SELECT provider, reason, until FROM provider_wait ORDER BY provider")
-    }

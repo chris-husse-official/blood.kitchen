@@ -10,7 +10,7 @@ from swarm_cafe.store.versions import tokens
 def test_our_schema_is_read_completely():
     schema = SCHEMA.read_text()
     ours = tables(schema)
-    assert len(ours) == 47
+    assert len(ours) == 52
     assert "chat_search" not in ours and "ticket" in ours
     assert [column.name for column in ours["ticket"].columns if column.generated] == ["counts_as"]
     assert ours["chat_seen"].key == ours["chat_holds"].key == ()
@@ -18,7 +18,13 @@ def test_our_schema_is_read_completely():
     assert Reference(("story", "version"), "version", ("ticket", "number")) in ours["rule"].references
     assert sum(len(table.rules) for table in ours.values()) == tokens(schema).count("CHECK")
     names = {rule.name for table in ours.values() for rule in table.rules}
-    assert {"BlockedKnowsTheWayBack", "OneEpicAtATime", "a-message-has-one-place", None} == names
+    assert {
+        "BlockedKnowsTheWayBack",
+        "OneEpicAtATime",
+        "TaskWorksInOneRepository",
+        "a-message-has-one-place",
+        None,
+    } == names
     assert Rule(None, "level IN ('epic', 'story', 'task')", "level") in ours["ticket"].rules
     only = {unique.name: unique for table in ours.values() for unique in table.unique}
     assert only["one-session-in-a-thread"] == Unique("one-session-in-a-thread", ("employee", "place"), None)

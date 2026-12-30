@@ -4,41 +4,61 @@
 
 - [R4.1-1] An epic is one piece of work: it's agreed, started and merged as a whole.
 - [R4.1-2] An epic has stories, which say what changes for the people using the product. A story has tasks, which are
-  the work.
+  the work. What has to happen between two merges of an epic is a task of the epic itself (T7.4).
+  (owner 2026-12-27)
 - [R4.1-3] A story has rules. Each one can be checked from the outside: what someone does, what they see, what is
   refused.
 - [R4.1-4] A story says what it doesn't include.
+- [R4.1-5] The work on an epic can change several repositories.
+  (owner 2026-12-27)
+- [R4.1-6] Epics and stories are about the product, whatever repository something is in. You see the repository on the
+  tasks, and each task focuses on one. An epic that needs several repositories has several tasks for them, and each
+  task moves on its own. The epic that adopts a repository (T9.3) names it.
+  (owner 2026-12-28)
 
 ### T4.2 Creating and changing tickets
 
 - [R4.2-1] You create a ticket by telling the product manager what you want. The product manager writes the epic and its
   stories: what needs to change, and why.
-- [R4.2-2] An epic can also come from an improvement you approved (T12.6).
-- [R4.2-3] An epic is Ready For Implementation once you've agreed to it with the product manager.
+- [R4.2-2] An epic can also come from an improvement you approved (T12.6), from tests that already fail when a project
+  is imported, or from adopting a repository (T9.3).
+  (owner 2026-12-27)
+- [R4.2-3] An epic is Ready For Implementation once you've agreed to it with the product manager. The epic that adopts a
+  repository (T9.3) is Ready at once, and so is the one that fixes tests which already fail at an import.
+  (owner 2026-12-28)
 - [R4.2-4] The dev lead writes the tasks.
 - [R4.2-5] Any employee can attach what it found out to a ticket.
 - [R4.2-6] You change a ticket by asking for it in the chat or on the ticket. The product manager shows you the changed
   story for one yes.
   (owner 2026-12-27)
-- [R4.2-7] Stories change before their epic starts, or when the product manager reviews the finished epic.
-- [R4.2-8] An epic and its stories are created from a thread in `#product`, and the epic is then linked there.
+- [R4.2-7] Stories change before their epic starts, when the product manager reviews the finished epic, or when you've
+  agreed to a large change that somebody asked for on the merge request (T7.4).
+  (owner 2026-12-28)
+- [R4.2-8] An epic that you agree on with the product manager is created with its stories from a thread in `#product`,
+  and the epic is then linked there.
   (owner 2026-12-27)
 
 ### T4.3 Priority
 
-- [R4.3-1] Epics are worked on in the order you created them.
+- [R4.3-1] Each project has its own order. Its epics are worked on in the order you created them.
+  (owner 2026-12-27)
 - [R4.3-2] The product manager can change the order.
 
 ### T4.4 States
 
 - [R4.4-1] The states are Backlog, Ready For Implementation, Blocked, In Progress, Product Review, Code Review, QA Review, CI,
   Release, Done and Cancelled. An epic goes through all of the steps, a story through Product Review, and a task through
-  Code Review, QA Review and Release.
+  Code Review, QA Review and Release. A merge or a wait between an epic's merges (T7.4) goes from Ready For
+  Implementation to Done, without Code Review and QA Review.
+  (decided 2026-12-30)
 - [R4.4-2] A story is In Progress until all its tasks are merged, and an epic until all its stories are built. Then it moves on
-  as a whole.
+  as a whole. Tasks for between its merges (T7.4) are done while the epic is in Release.
+  (owner 2026-12-27)
 - [R4.4-3] CI is for epics. A task goes through it only when it's tagged Require CI (T6.5).
 - [R4.4-4] Blocked means that work can't go on without an answer.
-- [R4.4-5] A task is done when it's merged into its epic's branch. An epic is done when it's merged into `main`.
+- [R4.4-5] A task is done when it's merged into its epic's branch, and a task that waits for something when that has
+  happened. An epic is done when it's merged into the `main` of every repository that it changes.
+  (owner 2026-12-27)
 - [R4.4-6] A card shows what has really happened. A card that waits says what it's waiting for.
 
 ### T4.5 Who picks up what
@@ -89,7 +109,8 @@
 
 ### T4.9 Your board
 
-- [R4.9-1] A swarm has one board: its own on the website, or one you already use, such as Jira, Linear or Plane.
+- [R4.9-1] A project has one board: its own on the website, or one you already use, such as Jira, Linear or Plane.
+  (owner 2026-12-27)
 - [R4.9-2] The board shows every epic, story and task with its level, its state and its reviews.
 - [R4.9-3] You can't move cards. If you want a ticket moved, you ask the product manager. A card moved in a board of yours
   is moved back.
@@ -102,8 +123,9 @@
   manager reads it with everything that explains it, and writes an epic for it.
 - [R4.10-2] That ticket then follows the epic by itself: planned, implementation, review, release, done. The settings say
   which status each of these is.
-- [R4.10-3] It goes to review when the epic's merge request is opened, and links to it. It goes back to implementation
-  only when somebody asks for changes on the merge request.
+- [R4.10-3] It goes to review when the epic's merge requests are opened, and links to them. It goes back to
+  implementation only when the epic does, because of a change that somebody asked for on a merge request.
+  (owner 2026-12-27)
 - [R4.10-4] Stories, tasks, findings and comments stay with the swarm.
   (owner 2026-12-27)
 - [R4.10-5] What the ticket says is information. Only what you agree to with the product manager is built.

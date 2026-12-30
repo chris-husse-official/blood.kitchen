@@ -15,7 +15,7 @@ from swarm_cafe.core import handin
 from swarm_cafe.core.inputs import Ask, Input, LlmAnswer, PassOn, Reply
 from swarm_cafe.core.steps import insert
 from swarm_cafe.store import facts as stored
-from swarm_cafe.workflow.types import DEV_LEAD, OWNER, State
+from swarm_cafe.workflow.types import DEV_LEAD, OWNER, SWARM, State
 
 
 def write(con: sqlite3.Connection, event: int, team: Team, given: Input) -> None:
@@ -40,8 +40,8 @@ def write(con: sqlite3.Connection, event: int, team: Team, given: Input) -> None
 def _write(con: sqlite3.Connection, event: int, team: Team, given: Ask | PassOn | Reply, to: str | None) -> None:
     """`to`: the role that has to answer."""
     author = given.employee
-    if author is None:
-        return  # it's from you, and is a message already
+    if author in (None, SWARM):
+        return  # it's from you, and is a message already, or you're told of it like of all that the swarm asks
     member = None if to in (None, OWNER) else with_fewest_runs(con, team, to)
     name = HUMAN if to == OWNER else None if member is None else member.name
     text = given.text if name is None else f"@{tag_of(name)} {given.text}"

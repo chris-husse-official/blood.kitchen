@@ -8,17 +8,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-import yaml
 
 from checks import try_task
 from swarm_cafe.home import Home
 from swarm_cafe.providers import REAL
 from swarm_cafe.runner.docker import Docker
-from swarm_cafe.settings import Settings
 from swarm_cafe.store.db import Store
 from tests.e2e.conftest import MODEL
 from tests.repo.conftest import Project
 from tests.support import rust
+from tests.support.git_daemon import daemon
+from tests.support.swarms import configure
 
 TITLE = "A cart counts its items above a price"
 TASK = f"""{TITLE}
@@ -33,26 +33,24 @@ def test_a_real_coder_builds_a_task(tmp_path: Path, sign_in: dict[str, str]):
     project = Project(tmp_path / f"cart-{secrets.token_hex(4)}")  # the namespace is named after it
     project.git("rm", "--quiet", "-r", ".")
     project.save(rust.files(), "a cart")
-    home = Home(tmp_path / "home", f"try-{project.path.name}")
-    home.create()
     settings = {
-        "project": str(project.path),
         "employees": [{"name": "coder", "role": "coder", "provider": "claude", "model": MODEL}],
         "gates": {"check": {"command": "just check"}},
         "tools": rust.TOOLS,
     }
-    home.config.write_text(yaml.safe_dump(settings))
+    of = Home(tmp_path / "home", f"try-{project.path.name}")
+    home = configure(of, daemon().address(project.path), default_provider="claude", **settings)
     (tmp_path / "task.md").write_text(TASK)
 
-    def containers(namespace: str, settings: Settings) -> Docker:
-        return Docker(namespace, (os.getuid(), os.getgid()))
+    def containers(namespace: str, name: str | None) -> Docker:
+        return Docker(namespace, name, (os.getuid(), os.getgid()))
 
     out = io.StringIO()
-    docker = Docker(home.namespace, (os.getuid(), os.getgid()))
+    docker = Docker(home.namespace, None, (os.getuid(), os.getgid()))
     try:
         code = try_task.run(
             [str(project.path), str(tmp_path / "task.md")],
-            root=home.root,
+            root=of.root,
             containers=containers,
             providers=REAL,
             clock=lambda: datetime.now(UTC),

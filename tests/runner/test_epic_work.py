@@ -1,10 +1,10 @@
-"""What the swarm itself does for an epic: its branch, the latest main in it, and the project's folder."""
+"""What the swarm itself does for an epic: its branch, and the latest main in it."""
 
 import pytest
 
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.workflow.types import CODER, DEV_LEAD, PRODUCT_MANAGER, SWARM
-from tests.repo.conftest import Project, write
+from tests.repo.conftest import Project
 from tests.runner.conftest import Opens, each_kill
 from tests.support.containers import Local
 from tests.support.swarms import APPROVE, HAND_IN, SwarmUnderTest, finds
@@ -100,7 +100,7 @@ def test_main_comes_in_by_itself(running_swarm: SwarmUnderTest, project: Project
     there.until(lambda: there.state(epic) == "ci")
     (tip,) = there.built(epic)
     assert brought_in(there, epic) == [(1, tip, main, None)]
-    assert there.git("log", "-1", "--format=%P %an", tip) == f"{main} Ada"
+    assert there.git("log", "-1", "--format=%P %an", tip) == f"{main} Olive Owner" and there.made_by(tip) == "Ada"
     assert {"one", "main.txt"} <= set(there.files(tip))
     assert there.one("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1") == main
 
@@ -226,78 +226,7 @@ def test_what_was_cancelled_while_nothing_ran_goes_at_the_next_start(running_swa
     assert there.state(epic) == "cancelled" and refs(there) == []
 
 
-# ---- the project's folder -------------------------------------------------------------------------------------------
-
-
-@pytest.mark.rule("R9.1-6")
-def test_no_epic_starts_while_something_is_in_the_way(running_swarm: SwarmUnderTest, project: Project):
-    """What was started goes on, and once it's gone the next one starts without a restart."""
-    there = running_swarm
-    first = there.agreed()
-    there.until(lambda: there.state(first) == "in_progress")
-    write(project.path, {"mine.txt": "mine\n"})
-    second = there.agreed()
-    there.until(lambda: there.state(first) == "release" and not there.tick())
-    there.move_clock(5)
-    there.until(lambda: not there.tick())
-    assert there.state(second) == "ready" and there.ends(second, PRODUCT_MANAGER) == []
-    said = f"engineering manager: There are uncommitted changes in {project.path}: mine.txt. "
-    assert len([line for line in there.says if line.startswith(said)]) == 1
-    assert there.core.in_the_way().files == ("mine.txt",)
-    (project.path / "mine.txt").unlink()
-    there.tick()
-    assert there.core.in_the_way().files == ("mine.txt",)  # it only looks every now and then
-    there.move_clock(0.6)
-    there.until(lambda: there.state(second) == "in_progress")
-    assert not there.core.in_the_way()
-    assert any("Nothing is in the way" in line for line in there.says)
-
-
-@pytest.mark.rule("R9.1-5")
-def test_the_start_puts_the_folder_on_main_and_says_what_is_in_the_way(running_swarm: SwarmUnderTest, project: Project):
-    there = running_swarm
-    there.close()
-    project.git("switch", "--quiet", "--create", "mine")
-    there.restart()
-    assert project.git("symbolic-ref", "--short", "HEAD") == "main" and not there.core.in_the_way()
-    write(project.path, {"a.txt": "mine\n"})
-    for number in (1, 2):  # each start says it, although nothing has changed
-        there.close()
-        there.restart()
-        assert len([line for line in there.says if "uncommitted changes" in line and "a.txt" in line]) == number
-    assert there.one("SELECT count(*) FROM project_folder WHERE files <> '[]'") == 1
-    assert (project.path / "a.txt").read_text() == "mine\n"
-
-
-def test_a_folder_that_cant_be_looked_at_is_in_the_way(running_swarm: SwarmUnderTest, project: Project):
-    there = running_swarm
-    there.agreed()
-    aside = project.path.rename(project.path.with_name("aside"))
-    epic = 1
-    there.until(lambda: not there.tick())
-    assert there.state(epic) == "ready" and there.core.in_the_way().error
-    (said,) = [line for line in there.says if line.startswith("engineering manager: ")]
-    assert f"In the way in {project.path}: " in said and "Make sure that the folder is there" in said
-    assert "uncommitted" not in said
-    aside.rename(project.path)
-    there.move_clock(1)
-    there.until(lambda: there.state(epic) == "in_progress")
-
-
-def test_when_main_is_checked_out_somewhere_else_you_are_told_that(running_swarm: SwarmUnderTest, project: Project):
-    there = running_swarm
-    there.close()
-    project.git("switch", "--quiet", "--create", "mine")
-    other = project.path.with_name("other")
-    project.git("worktree", "add", "--quiet", str(other), "main")
-    there.restart()
-    (said,) = [line for line in there.says if line.startswith("engineering manager: ")]
-    assert str(other) in said and "main isn't checked out in another worktree" in said and "uncommitted" not in said
-    project.git("worktree", "remove", str(other))
-    epic = there.agreed()
-    there.move_clock(1)
-    there.until(lambda: there.state(epic) == "in_progress")
-    assert project.git("symbolic-ref", "--short", "HEAD") == "main"
+# ---- who does it ----------------------------------------------------------------------------------------------------
 
 
 def test_the_swarm_is_who_makes_the_branch(running_swarm: SwarmUnderTest):

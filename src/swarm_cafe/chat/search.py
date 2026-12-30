@@ -53,10 +53,15 @@ def index_ticket(con: sqlite3.Connection, ticket: int) -> None:
 
 def refill(con: sqlite3.Connection) -> None:
     """Writes all of it anew from the messages and tickets. Runs in the transaction of a migration."""
-    con.execute("DELETE FROM chat_search")
-    con.execute("INSERT INTO chat_search (rowid, title, text) SELECT id, '', text FROM chat_message")
+    refill_messages(con)
     for (ticket,) in con.execute("SELECT DISTINCT ticket FROM version").fetchall():
         index_ticket(con, ticket)
+
+
+def refill_messages(con: sqlite3.Connection) -> None:
+    """The same for a chat without tickets."""
+    con.execute("DELETE FROM chat_search")
+    con.execute("INSERT INTO chat_search (rowid, title, text) SELECT id, '', text FROM chat_message")
 
 
 def _ticket(con: sqlite3.Connection, row: sqlite3.Row) -> FoundTicket:

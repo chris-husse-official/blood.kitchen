@@ -1,19 +1,93 @@
 """The machine of a task: docs/implementation/workflow.md, "Task"."""
 
 from swarm_cafe.workflow.plugins import code, llm, no, yes
-from swarm_cafe.workflow.shared import TRIES, builds_on_done, can_go_back, import_or_drop, machine, reopen, worktree
-from swarm_cafe.workflow.types import CODER, DEV_LEAD, QA_LEAD, Answer, Effect, Facts, Level, Result, State
+from swarm_cafe.workflow.shared import (
+    TRIES,
+    builds_on_done,
+    can_go_back,
+    change_left,
+    import_or_drop,
+    machine,
+    reopen,
+    too_early,
+    worktree,
+)
+from swarm_cafe.workflow.types import (
+    CHANGE,
+    CODER,
+    DEV_LEAD,
+    MERGE,
+    QA_LEAD,
+    WAIT,
+    Answer,
+    Effect,
+    Facts,
+    Level,
+    Result,
+    State,
+)
 
 S, E = State, Effect
 
 
 def _take(facts: Facts) -> Answer:
+    if facts.ticket.kind in (MERGE, WAIT):
+        return no("no coder works on it")
     if not builds_on_done(facts):
         return no("a task it builds on isn't merged yet")
+    early = too_early(facts)
+    if early:
+        return no(early)
     taken = worktree(facts)
     if taken:
         return no(taken)
     return yes("a coder is free, and so is the worktree") if facts.worker == CODER else no("no coder has taken it")
+
+
+def _in_release(facts: Facts, kind: str) -> str | None:
+    """Why something that no agent works on can't be over yet."""
+    if facts.ticket.kind != kind:
+        return f"it's no task of the kind {kind}"
+    return None if facts.epic.state == S.RELEASE else "its epic isn't in Release"
+
+
+def _in_its_turn(facts: Facts) -> str | None:
+    return None if builds_on_done(facts) else "a task it builds on isn't done yet"
+
+
+def _repository_merged(facts: Facts) -> Answer:
+    """Somebody else can merge it in another order. That counts, unless the release still changes it."""
+    early = _in_release(facts, MERGE)
+    if early:
+        return no(early)
+    where = facts.ticket.repository
+    if where not in facts.in_main:
+        return no(f"{where} isn't merged yet")
+    change = change_left(facts, where)
+    if change is not None:
+        return no(f"task {change.id} still changes {where}, so it's merged again after that")
+    if where in facts.in_order:
+        return yes(f"{where} is in main")
+    early = _in_its_turn(facts)
+    if early:
+        return no(early)
+    if facts.missing:
+        return no(facts.missing)
+    return yes(f"{where} is in main")
+
+
+def _wait_over(facts: Facts) -> Answer:
+    early = _in_release(facts, WAIT) or _in_its_turn(facts)
+    if early:
+        return no(early)
+    return yes("what it waits for has happened") if facts.latest("waited") else no("what it waits for hasn't happened")
+
+
+def _said_over(facts: Facts) -> Answer:
+    early = _in_release(facts, WAIT) or _in_its_turn(facts)
+    if early:
+        return no(early)
+    return yes("you said something about it") if facts.latest("agreement") else no("you haven't said that it's there")
 
 
 def _built(facts: Facts) -> Answer:
@@ -87,6 +161,8 @@ def _ci_failed(facts: Facts) -> Answer:
 
 
 def _merged(facts: Facts) -> Answer:
+    if facts.ticket.kind == CHANGE and facts.merging:  # what is merged there now was tested without this
+        return no("a merge of its epic is finished first")
     merged = any(result.kind == "merge" and result.ok for result in facts.results)
     return yes("it's merged into the epic's branch") if merged else no("it isn't merged")
 
@@ -116,6 +192,9 @@ TASK = machine(
     (S.READY, S.IN_PROGRESS, S.CODE_REVIEW, S.QA_REVIEW, S.CI, S.RELEASE, S.BLOCKED, S.DONE, S.CANCELLED),
     (
         code("take", S.READY, S.IN_PROGRESS, _take, E.START_WORK),
+        code("repository-merged", S.READY, S.DONE, _repository_merged),
+        code("wait-over", S.READY, S.DONE, _wait_over),
+        llm("said-over", S.READY, S.DONE, _said_over, E.WAITED),
         code("built", S.IN_PROGRESS, S.CODE_REVIEW, _built),
         code("code-approved", S.CODE_REVIEW, S.QA_REVIEW, _code_approved, E.PASS),
         code("code-findings", S.CODE_REVIEW, S.IN_PROGRESS, _code_findings, E.LOSE_APPROVALS),
@@ -138,8 +217,12 @@ TASK = machine(
         llm("import-wanted", S.BLOCKED, S.IN_PROGRESS, import_or_drop, E.LOSE_APPROVALS, free=can_go_back),
         llm("drop-wanted", S.BLOCKED, None, import_or_drop, free=can_go_back),
         llm("reopen-wanted", S.BLOCKED, None, reopen, free=can_go_back),
-        code("merged", S.RELEASE, S.DONE, _merged),
+        code("merged", S.RELEASE, S.DONE, _merged, E.EPIC_CHANGED),
         code("merge-failed", S.RELEASE, S.IN_PROGRESS, _merge_failed, E.LOSE_APPROVALS),
     ),
-    {S.RELEASE: (("merged", "merge-failed"),), S.BLOCKED: (("import-wanted", "drop-wanted"),)},
+    {
+        S.READY: (("wait-over", "said-over"),),
+        S.RELEASE: (("merged", "merge-failed"),),
+        S.BLOCKED: (("import-wanted", "drop-wanted"),),
+    },
 )

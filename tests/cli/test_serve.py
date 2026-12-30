@@ -13,7 +13,7 @@ import pytest
 from checks import stamp
 from tests.repo.conftest import Project
 from tests.support.commands import Commands, Machine, ctrl_c, read_until
-from tests.support.swarms import HAND_IN, SwarmUnderTest, swarm
+from tests.support.swarms import HAND_IN, SwarmUnderTest, swarm, team
 
 WORKS = "echo half > half\ntouch begun; sleep 1000\nnext run\nrm begun\ncat half\n" + HAND_IN
 
@@ -37,7 +37,7 @@ def opened(tmp_path: Path, project: Project) -> Generator[tuple[SwarmUnderTest, 
 
 def wait_for(there: SwarmUnderTest, name: str) -> None:
     end = time.monotonic() + 120
-    while not list(there.home.worktrees.glob(f"*/{name}")):
+    while not list(there.home.worktrees.glob(f"*/*/{name}")):
         assert time.monotonic() < end, f"no coder has made {name}"
         time.sleep(0.02)
 
@@ -47,16 +47,14 @@ def test_serve_reports_everything_before_any_work(tmp_path: Path, project: Proje
     with opened(tmp_path, project) as (there, swarmcafe):
         (task,) = there.tasks(there.epic(HAND_IN))
         there.close()
-        config = there.home.config.read_text()
-        swarmcafe.configure(None)
-        (there.home.folder / "sign-ins.json").rename(tmp_path / "sign-ins.json")
-        said = swarmcafe("serve")
-        assert said.code == 1
-        assert "project: there is none" in said.err and "sign-in for scripted: there is none" in said.err
+        swarmcafe.configure(project.address, main_branch="trunk", employees=team()[:1])
+        said = swarmcafe.start()
+        assert said.code == 0
+        told = swarmcafe.told()
+        assert "there is no branch trunk" in told and "nobody is dev_lead, coder" in told
         assert swarmcafe.machine().jobs == []
 
-        there.home.config.write_text(config)
-        (tmp_path / "sign-ins.json").rename(there.home.folder / "sign-ins.json")
+        swarmcafe.configure(project.address)
         said = swarmcafe("serve", when={f"task {task}: Ada starts": ctrl_c})
         assert said.code == 0 and f"task {task}: Ada starts" in said.out
         there.restart()
@@ -71,8 +69,8 @@ def test_a_failed_start_leaves_nothing(tmp_path: Path, project: Project):
         machine = swarmcafe.machine()
         assert machine.left() != []
         machine.unbuildable = "no such package: jsut"
-        said = swarmcafe("serve")
-        assert said.code == 1 and "no such package: jsut" in said.err and "`tools`" in said.err
+        said = swarmcafe.start()
+        assert said.code == 0 and "no such package: jsut" in swarmcafe.told() and "`tools`" in swarmcafe.told()
         assert machine.left() == [] and machine.jobs == []
         there.restart()  # the lock is free
 
@@ -88,7 +86,7 @@ def test_a_second_serve_says_where_the_first_is(tmp_path: Path, project: Project
                 assert said.code == 1
                 for part in (str(first.pid), platform.node(), str(stamp.ROOT), "Ctrl-C"):
                     assert part in said.err
-            assert there.home.config.exists() and swarmcafe.machine().images != []
+            assert there.home.settings.exists() and swarmcafe.machine().images != []
             assert swarmcafe("check").code == 0  # that's possible meanwhile
             first.send_signal(signal.SIGINT)
             assert first.wait(60) == 0
@@ -100,7 +98,7 @@ def test_settings_apply_from_the_next_start(tmp_path: Path, project: Project):
     with opened(tmp_path, project) as (there, swarmcafe):
         one, two = there.tasks(there.epic("swarm ask owner Well", "swarm ask owner Well"))
         there.close()
-        config = there.home.config
+        config = there.home.settings / "project.yaml"
 
         def rename() -> None:
             config.write_text(config.read_text().replace("Ada", "Bea"))

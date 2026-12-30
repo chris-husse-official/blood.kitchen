@@ -14,7 +14,7 @@ from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import DoesNotFit, NotAllowed, Note, Problem
 from swarm_cafe.core.shown import Sending
 from swarm_cafe.core.steps import these_commits
-from swarm_cafe.repo.central import matches, message_for, shown
+from swarm_cafe.repo.central import Central, Made, matches
 from swarm_cafe.repo.git import GitFailed
 from swarm_cafe.runner.commands import listed
 from swarm_cafe.runner.desk import Shop
@@ -32,66 +32,69 @@ class Imported:
     since: str  # what their changes are compared with
 
 
-def import_commits(shop: Shop, ticket: int, theirs: str) -> Imported:
+def import_commits(shop: Shop, ticket: int, theirs: str, where: str) -> Imported:
     """What they change comes on top of the epic, or of the task, as one commit. `theirs`: the last one of them.
+    `where`: the repository that they were pushed to.
 
     What also came from a newer main with them is no change of theirs."""
-    worktrees, central, service = shop.worktrees, shop.worktrees.central, shop.service
+    worktrees, service = shop.worktrees, shop.service.of(where)
+    central = worktrees.each[where].central
     place = shop.desk.ask(lambda core: core.place(ticket))
     assert place is not None and service.remote is not None  # in a folder nobody else can push anything
     epic, task = place.epic, ticket if place.level == Level.TASK else None
-    main, ours = latest_main(shop), _ours(shop, ticket, theirs)
+    main, ours = worktrees.commit_in(latest_main(shop), where), _ours(shop, ticket, theirs, where)
     for commit in filter(None, (theirs, ours)):
         service.remote.fetch(commit)
         central.keep(epic, commit)
     shop.reached("commits are fetched")
     base = central.common(ours or main, theirs)
     protected = shop.settings.protected
-    names = [name for name in _changed(shop, base, theirs, main) if matches(name, protected)]
-    left_out, conflicts = tuple(map(shown, names)), tuple[str, ...]()
+    names = [name for name in _changed(central, base, theirs, main) if matches(central.before + name, protected)]
+    left_out, conflicts = tuple(map(central.shown, names)), tuple[str, ...]()
     while True:
-        onto = worktrees.tip(epic) if task is None else worktrees.newest(epic, task)
+        before = worktrees.tip(epic) if task is None else worktrees.newest(epic, task)
+        onto = worktrees.commit_in(before, where)
         tree, both = central.merge_trees(onto, theirs, base=base)
-        conflicts = tuple(shown(name) for name in both if not matches(name, protected))
-        tree = central.with_files(tree, onto, (*left_out, *map(shown, both)))
+        conflicts = tuple(central.shown(name) for name in both if not matches(central.before + name, protected))
+        tree = central.with_files(tree, onto, (*left_out, *map(central.shown, both)))
         if tree == central.tree(onto):  # there is nothing else in them, or they are in already
-            commit = onto
+            commit = before
             break
         # a coder goes on with it, so to that one it's work that somebody has begun
-        message = message_for("What somebody pushed to the pull request", ticket, unfinished=task is not None)
-        commit = central.commit_tree(tree, (onto,), message, central.author(theirs))
-        if worktrees.advance(epic, onto, commit) if task is None else worktrees.advance_task(task, onto, commit):
+        its = Made(ticket, unfinished=task is not None)
+        new = central.save(tree, (onto,), "What somebody pushed to the pull request", its)
+        commit = worktrees.together(epic, before, {where: new})
+        if worktrees.advance(epic, before, commit) if task is None else worktrees.advance_task(task, before, commit):
             break
     shop.reached("commits are in")
     service.requests.accept(ticket, theirs)
     return Imported(commit, left_out, conflicts, base)
 
 
-def drop_commits(shop: Shop, ticket: int, theirs: str) -> bool:
+def drop_commits(shop: Shop, ticket: int, theirs: str, where: str) -> bool:
     """The branch is again what the swarm had pushed. False: there are newer ones, and you're asked about those."""
-    ours = _ours(shop, ticket, theirs)
+    ours = _ours(shop, ticket, theirs, where)
     shop.reached("commits will be dropped")
-    if not shop.service.requests.put_back(ticket, theirs, ours):
+    if not shop.service.of(where).requests.put_back(ticket, theirs, ours):
         return False
     shop.reached("commits are dropped")
     return True
 
 
-def _ours(shop: Shop, ticket: int, theirs: str) -> str | None:
+def _ours(shop: Shop, ticket: int, theirs: str, where: str) -> str | None:
     """What the swarm had pushed before them."""
     id = f"ours-{ticket}-{theirs}"
 
     def save(core: Core) -> str | None:
-        saved = core.send(id, "ours", ticket, commit=shop.service.requests.pushed(ticket))
+        saved = core.send(id, "ours", ticket, commit=shop.service.of(where).requests.pushed(ticket))
         core.sent(id)
         return saved["commit"]
 
     return shop.desk.ask(save)
 
 
-def _changed(shop: Shop, base: str, theirs: str, main: str) -> list[str]:
+def _changed(central: Central, base: str, theirs: str, main: str) -> list[str]:
     """The files that they changed themselves, and not only by bringing in a newer main."""
-    central = shop.worktrees.central
     newer = central.common(main, theirs)
     from_main = set(central.changed(central.common(base, newer), newer)) - set(central.changed(newer, theirs))
     return [name for name in central.changed(base, theirs) if name not in from_main]
@@ -124,6 +127,11 @@ def deal_with(shop: Shop, one: Sending, stop: Event) -> None:
         wait = min(wait * 2, shop.service.pauses.longest)
 
 
+def _where(shop: Shop, one: Sending) -> str:
+    """The repository that they were pushed to."""
+    return one.payload.get("repository") or shop.service.repository
+
+
 def _level(shop: Shop, ticket: int) -> Level:
     place = shop.desk.ask(lambda core: core.place(ticket))
     assert place is not None
@@ -133,12 +141,12 @@ def _level(shop: Shop, ticket: int) -> Level:
 def _do(shop: Shop, one: Sending, level: Level) -> bool:
     theirs, by = one.payload["commit"], one.payload["by"]
     if one.payload["what"] == "drop":
-        dropped = drop_commits(shop, one.ticket, theirs)
+        dropped = drop_commits(shop, one.ticket, theirs, _where(shop, one))
         shop.desk.ask(lambda core: core.sent(one.id))
         what = f"what {by} pushed is thrown away" if dropped else f"{by} has pushed more, so you're asked again"
         shop.say(f"{level} {one.ticket}: {what}")
         return True
-    done = import_commits(shop, one.ticket, theirs)
+    done = import_commits(shop, one.ticket, theirs, _where(shop, one))
     _say_what_is_left_out(shop, one, done, level)
     notes = _notes(shop, one, done, level)
 
@@ -158,17 +166,19 @@ def _do(shop: Shop, one: Sending, level: Level) -> bool:
 
 def _notes(shop: Shop, one: Sending, done: Imported, level: Level) -> list[Note | DoesNotFit]:
     """What whoever goes on has to know."""
-    central, theirs, by = shop.worktrees.central, one.payload["commit"], one.payload["by"]
+    where, theirs, by = _where(shop, one), one.payload["commit"], one.payload["by"]
+    central = shop.worktrees.each[where].central
+    diff = f"{shop.worktrees.in_git(where)} diff {done.since} {theirs} -- <file>"
     place = shop.desk.ask(lambda core: core.place(one.ticket))
     assert place is not None
     found: list[Note | DoesNotFit] = []
 
     def shows(files: Sequence[str]) -> str:
-        names = [name for name in central.changed(done.since, theirs) if shown(name) in files]
+        names = [name for name in central.changed(done.since, theirs) if central.shown(name) in files]
         lines = central.diff(done.since, theirs, names).splitlines()
         more = [f"({len(lines) - LINES} more lines)"] if len(lines) > LINES else []
         text = textwrap.indent("\n".join([*lines[:LINES], *more]), "    ")
-        return f"`git diff {done.since} {theirs} -- <file>` shows what was meant:\n\n{text}"
+        return f"`{diff}` shows what was meant:\n\n{text}"
 
     if done.left_out:
         text = (
@@ -189,8 +199,10 @@ def _notes(shop: Shop, one: Sending, done: Imported, level: Level) -> list[Note 
         found.append(Note(id=f"{one.id}-note", ticket=one.ticket, role=SWARM, employee=None, text=text))
     elif done.conflicts:
         what = f"{by} pushed changes to {files}. They don't fit what is there now, so they were left out"
-        fix = f"Build in what was meant. `git diff {done.since} {theirs} -- <file>` shows it"
-        found.append(DoesNotFit(id=f"{one.id}-conflict", ticket=one.ticket, problem=Problem(what, files, fix)))
+        fix = f"Build in what was meant. `{diff}` shows it"
+        several = len(shop.worktrees.each) > 1
+        problem = Problem(what, files, fix, repository=where if several else None)
+        found.append(DoesNotFit(id=f"{one.id}-conflict", ticket=one.ticket, problem=problem))
     return found
 
 

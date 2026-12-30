@@ -1,6 +1,7 @@
-"""The settings file of a namespace: what it means, and what is refused."""
+"""What each setting means, and what is refused. How the files belong together is in tests/projects."""
 
 import ast
+import re
 from collections.abc import Callable, Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -10,8 +11,9 @@ import pytest
 import yaml
 
 from swarm_cafe.chat.team import Member
+from swarm_cafe.projects.settings import read_project, read_shared
 from swarm_cafe.providers import REAL, Provider, Trouble
-from swarm_cafe.settings import DEFAULT, Employee, Gate, Model, Wrong, read
+from swarm_cafe.settings import GATES_YAML, PROJECT, SHARED, Employee, Gate, Model, Person, Repository, Settings, Wrong
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, ENGINEERING_MANAGER, PRODUCT_MANAGER, QA_LEAD
 
 
@@ -41,30 +43,43 @@ BOTH: dict[str, Provider] = {**REAL, "scripted": Scripted()}
 NO_BRANCHES = ("a/", "x.lock", "x.lock/a", "a.", "a/.b", "a..b", "a//b", "HEAD")
 
 
-def changed(*changes: str) -> str:
-    """The default file after changes such as `limits.coders=0`."""
-    there = yaml.safe_load(DEFAULT)
-    for change in changes:
+ONE = "repositories=[{'name': 'shop', 'address': 'https://github.com/acme/shop'}]"
+ELSEWHERE = "repositories=[{'name': 'shop', 'address': 'ssh://git@example.com/shop'}]"
+
+
+def changed(*changes: str) -> tuple[str, str, str]:
+    """The three default files after changes such as `limits.coders=0`. Each finds its file by itself."""
+    files: list[dict[str, Any]] = [yaml.safe_load(text) for text in (SHARED, PROJECT, GATES_YAML)]
+    for change in (ONE, *changes):
         path, _, value = change.partition("=")
         *way, last = [int(key) if key.isdigit() else key for key in path.split(".")]
-        place = there
+        first = (way or [last])[0]
+        place: Any = next((file for file in files if first in file), files[1])
         for key in way:
             place = place[key]
         place[last] = ast.literal_eval(value)
-    return yaml.safe_dump(there, sort_keys=False)
+    shared, project, gates = (yaml.safe_dump(file, sort_keys=False) for file in files)
+    return shared, project, gates
 
 
-def problems(text: str) -> tuple[str, ...]:
+def read(files: tuple[str, str, str], providers: Mapping[str, Provider] = REAL, swarm: Path | None = None) -> Settings:
+    shared, project, gates = files
+    return read_project("shop", project, gates, read_shared(shared, providers), providers, adopted=None, swarm=swarm)
+
+
+def problems(files: tuple[str, str, str]) -> tuple[str, ...]:
+    """Without the names of the files."""
     with pytest.raises(Wrong) as wrong:
-        read(text, REAL)
-    return wrong.value.problems
+        read(files)
+    return tuple(re.sub(r"^\S+\.yaml: ", "", problem) for problem in wrong.value.problems)
 
 
 @pytest.mark.rule("R8.1-2")
-def test_the_default_file_is_valid():
-    settings = read(DEFAULT, REAL)
-    assert settings.project is None
-    assert (settings.main_branch, settings.branch_prefix, settings.protected) == ("main", "swarm/", ())
+def test_the_default_files_are_valid():
+    settings = read(changed())
+    (repository,) = settings.repositories
+    assert (settings.repository, repository.branch, settings.author) == (repository, "main", None)
+    assert (settings.branch_prefix, settings.protected) == ("swarm/", ())
     assert settings.limits.coders == 2
     assert settings.limits.coder == timedelta(minutes=60)
     assert settings.limits.answer == timedelta(minutes=15)
@@ -77,19 +92,10 @@ def test_the_default_file_is_valid():
     assert (settings.tools.base, settings.tools.setup, settings.tools.caches) == ("debian:trixie-slim", (), {})
 
 
-@pytest.mark.parametrize("text", ["", "limits:\n", "limits:\n  coders: 2\n", "gates:\n  check:\n    slots: 1\n"])
-def test_what_is_left_out_has_its_default(text: str):
-    assert read(text, REAL) == read(DEFAULT, REAL)
-
-
-def test_a_file_with_the_name_servers_of_before_is_still_read():
-    assert read("name_servers: ['192.168.1.1']", REAL) == read("", REAL)
-
-
 @pytest.mark.rule("R2.2-2", "R2.2-3")
 def test_a_difficulty_picks_the_default_providers_model():
     high, medium = Model("claude", "fable", "high"), Model("claude", "opus", "high")
-    assert read(DEFAULT, REAL).employees == (
+    assert read(changed()).employees == (
         Employee("product manager", PRODUCT_MANAGER, high),
         Employee("dev lead", DEV_LEAD, high),
         Employee("coder", CODER, medium),
@@ -103,8 +109,9 @@ def test_a_difficulty_picks_the_default_providers_model():
 
 def test_a_model_for_transitions_that_is_left_out_is_the_providers_cheapest():
     """The default file names one of Claude's."""
-    assert read("{default_provider: scripted, employees: []}", BOTH).transitions == Model("scripted", "script", None)
-    assert problems("transitions: gpt\n") == (
+    project = "\n".join([ONE.replace("=", ": "), "default_provider: scripted", "employees: []"])
+    assert read(("", project, ""), BOTH).transitions == Model("scripted", "script", None)
+    assert problems(changed("transitions='gpt'")) == (
         "transitions: claude has no model 'gpt', only fable, opus, sonnet, haiku",
     )
 
@@ -112,41 +119,42 @@ def test_a_model_for_transitions_that_is_left_out_is_the_providers_cheapest():
 @pytest.mark.rule("R2.1-8")
 def test_an_employee_can_have_a_personality():
     text = changed("employees.2.personality='Patient, and likes tables'")
-    assert [employee.personality for employee in read(text, REAL).employees[1:3]] == ["", "Patient, and likes tables"]
+    assert [employee.personality for employee in read(text).employees[1:3]] == ["", "Patient, and likes tables"]
     assert problems(changed("employees.2.personality=3")) == ("employees[2].personality: 3 isn't text",)
 
 
 def test_all_roles_that_nobody_has_are_named():
     """An epic needs all of them, but not the engineering manager."""
     one = {"name": "Ada", "role": CODER, "difficulty": "low"}
-    missing = read(changed(f"employees={[one]}"), REAL).missing_roles()
+    missing = read(changed(f"employees={[one]}")).missing_roles()
     assert missing == [PRODUCT_MANAGER, DEV_LEAD, QA_LEAD, CI_AGENT]
-    assert read(DEFAULT, REAL).missing_roles() == []
+    assert read(changed()).missing_roles() == []
 
 
 def test_you_can_approve_every_merge():
-    assert read(changed("approval='owner'"), REAL).approval == "owner"
+    assert read(changed("approval='owner'")).approval == "owner"
 
 
 @pytest.mark.rule("R7.4-4")
 def test_your_colleagues_can_approve_on_the_pull_request():
-    there = read(changed("project='https://github.com/acme/shop'", "approval='merge_request'"), REAL)
+    there = read(changed("approval='merge_request'"))
     assert there.approval == "merge_request"
-    (folder,) = problems(changed("project='/srv/shop'", "approval='merge_request'"))
+    (folder,) = problems(changed(ELSEWHERE, "approval='merge_request'"))
     assert folder.startswith("approval: 'merge_request' is for a project on GitHub") and "Set it to owner" in folder
 
 
 @pytest.mark.rule("R7.4-1")
 def test_merge_is_rebase_or_commit():
-    assert (read("", REAL).merge, read(DEFAULT, REAL).merge) == ("rebase", "rebase")
-    assert read(changed("merge='commit'"), REAL).merge == "commit"
-    assert problems(changed("merge='squash'")) == ("merge: there is no 'squash', only rebase, commit",)
+    assert read(changed()).repository.merge == "rebase"
+    assert read(changed("repositories.0.merge='commit'")).repository.merge == "commit"
+    squash = problems(changed("repositories.0.merge='squash'"))
+    assert squash == ("repositories[0].merge: there is no 'squash', only rebase, commit",)
 
 
 def test_difficulties_can_be_renamed():
     one = {"name": "Ada", "role": CODER, "difficulty": "quick"}
     text = changed("providers.claude.difficulties={'quick': 'sonnet'}", f"employees={[one]}")
-    assert read(text, REAL).employees[0].model == Model("claude", "sonnet", None)
+    assert read(text).employees[0].model == Model("claude", "sonnet", None)
 
 
 @pytest.mark.rule("R2.2-4")
@@ -182,72 +190,61 @@ def test_any_provider_and_model():
 
 @pytest.mark.rule("R9.2-1")
 def test_protected_files_come_from_the_settings():
-    assert read(changed("protected=['docs/design/**', 'LICENSE']"), REAL).protected == ("docs/design/**", "LICENSE")
+    assert read(changed("protected=['docs/design/**', 'LICENSE']")).protected == ("docs/design/**", "LICENSE")
 
 
 def test_everything_else_comes_from_the_settings_too():
     settings = read(
         changed(
-            "project='git@example.com:me/shop.git'",
-            "gates.verify={'command': 'just verify', 'slots': 3}",
+            "repositories.0.address='git@example.com:me/shop.git'",
+            "author={'name': 'Ada', 'address': 'ada@example.com'}",
+            "slots.verify=3",
             "tools.setup=['apt-get install -y just']",
             "tools.caches={'CARGO_HOME': 'cargo', '/nix': 'nix', '/opt/sdk': 'sdk'}",
-        ),
-        REAL,
+        )
     )
-    assert settings.project == "git@example.com:me/shop.git"
+    assert settings.repository == Repository("shop", "git@example.com:me/shop.git", "main", "rebase")
+    assert settings.author == Person("Ada", "ada@example.com")
     verify = settings.gates["verify"]
-    assert verify == Gate("just verify", 3, timedelta(minutes=30), "machine")
+    assert verify == Gate(None, 3, timedelta(minutes=30), "machine")
     assert settings.tools.setup == ("apt-get install -y just",)
     assert settings.tools.caches == {"CARGO_HOME": "cargo", "/nix": "nix", "/opt/sdk": "sdk"}
 
 
-def test_a_path_can_start_at_your_home(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("HOME", "/home/ada")
-    assert read(changed("project='~/shop'"), REAL).project == "/home/ada/shop"
-
-
 @pytest.mark.parametrize("path", ["/srv", "/srv/swarms", "/srv/swarms/default/worktrees/epic-1"])
 def test_no_package_folder_hides_the_worktrees(path: str):
-    change = changed(f"tools.caches={{{path!r}: 'x'}}")
     with pytest.raises(Wrong) as wrong:
-        read(change, REAL, Path("/srv/swarms"))
+        read(changed(f"tools.caches={{{path!r}: 'x'}}"), swarm=Path("/srv/swarms"))
     (problem,) = wrong.value.problems
-    assert problem.startswith(f"tools.caches: {path} can't be a package folder, since the swarm's own files are in")
+    assert problem.startswith(
+        f"shop/gates/gates.yaml: tools.caches: {path} can't be a package folder, since the swarm's own files are in"
+    )
 
 
-@pytest.mark.parametrize("address", ["ssh://git@example.com/x", "https://example.com/x", "/srv/x", "file:///srv/x"])
+@pytest.mark.parametrize("address", ["ssh://git@example.com/x", "https://example.com/x", "git@example.com:x.git"])
 def test_an_address_without_a_password_is_fine(address: str):
-    assert read(changed(f"project={address!r}"), REAL).project == address
-
-
-def test_the_settings_for_this_repository_are_valid():
-    page = (Path(__file__).parents[2] / "docs/implementation/build-order.md").read_text()
-    settings = read(page.partition("```yaml\n")[2].partition("```")[0], REAL)
-    assert settings.gates["verify"].command == "just verify" and len(settings.tools.setup) > 1
+    assert read(changed(f"repositories.0.address={address!r}")).repository.address == address
 
 
 def test_where_the_whole_suite_runs():
-    address = "project='https://github.com/acme/shop'"
-    for there, where in ((address,), "machine"), ((address, "gates.verify.where='project'"), "project"):
-        gates = read(changed(*there), REAL).gates
+    for there, where in ((), "machine"), (("where='project'",), "project"):
+        gates = read(changed(*there)).gates
         assert (gates["verify"].where, gates["check"].where) == (where, "container")
-    assert problems(changed(address, "gates.check.where='project'"))
-    folder = problems(changed("project='/srv/shop'", "gates.verify.where='project'"))
-    assert len(folder) == 1 and folder[0].startswith("gates.verify.where: 'project' is for a project on GitHub")
+    (elsewhere,) = problems(changed(ELSEWHERE, "where='project'"))
+    assert elsewhere.startswith("where: 'project' is for a project on GitHub")
 
 
 @pytest.mark.parametrize(
     ("main", "prefix"), [("release/2.0", "swarm/"), ("x.locked", "x.lock"), ("a-", "a."), ("HEAD/a", "HEAD")]
 )
 def test_branches_that_git_allows(main: str, prefix: str):
-    settings = read(changed(f"main_branch={main!r}", f"branch_prefix={prefix!r}"), REAL)
-    assert (settings.main_branch, settings.branch_prefix) == (main, prefix)
+    settings = read(changed(f"repositories.0.branch={main!r}", f"branch_prefix={prefix!r}"))
+    assert (settings.repository.branch, settings.branch_prefix) == (main, prefix)
 
 
 @pytest.mark.parametrize("role", [PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD, CI_AGENT, ENGINEERING_MANAGER])
 def test_an_employee_can_have_any_role_of_the_workflow(role: str):
-    employee, *_ = read(changed(f"employees.0.role={role!r}"), REAL).employees
+    employee, *_ = read(changed(f"employees.0.role={role!r}")).employees
     assert employee.role == role
 
 
@@ -261,7 +258,7 @@ def test_an_employee_can_have_any_role_of_the_workflow(role: str):
             "limits.coder_minutes=99999999999",
             "limits.coder_minutes: 99999999999 isn't allowed, it has to be 525600 or less",
         ),
-        ("gates.check.slots=-1", "gates.check.slots: -1 isn't allowed, it has to be 1 or more"),
+        ("slots.check=-1", "slots.check: -1 isn't allowed, it has to be 1 or more"),
         ("limits.coder_minutes='sixty'", "limits.coder_minutes: 'sixty' isn't a number"),
         ("limits=3", "limits: 3 isn't a group of settings"),
         ("employees.0.difficulty='hard'", "employees[0].difficulty: there is no 'hard', only high, medium, low"),
@@ -279,22 +276,25 @@ def test_an_employee_can_have_any_role_of_the_workflow(role: str):
         ("providers.codex={}", "providers.codex: there is no such provider, only claude"),
         ("default_provider='codex'", "default_provider: there is no provider 'codex', only claude"),
         ("colour='red'", "colour: there is no such setting"),
+        ("check.colour='red'", "check.colour: there is no such setting, only silence_minutes"),
+        ("check.command='just check'", "check.command: there is no such setting"),
+        ("slots.lint=1", "slots.lint: there is no such setting, only check, verify"),
+        ("verify.silence_minutes=0", "verify.silence_minutes: 0 isn't allowed"),
+        ("where='moon'", "where: there is no 'moon', only machine, project"),
+        ("assistant.model='gpt'", "assistant.model: claude has no model 'gpt'"),
         (
-            "gates.check.colour='red'",
-            "gates.check.colour: there is no such setting, only command, slots",
+            "importer={'provider': 'codex', 'model': 'x'}",
+            "importer.provider: there is no provider 'codex'",
         ),
-        ("gates.lint={}", "gates.lint.command: is missing"),
-        ("gates.check.command=None", "gates.check.command: has no value"),
-        ("gates.check.where='machine'", "gates.check.where: there is no such setting"),
-        (
-            "gates.verify.where='project'",
-            "gates.verify.where: 'project' is for a project on GitHub, and this one has no CI of its own there. "
-            "Set it to machine",
-        ),
-        ("gates.verify.where='moon'", "gates.verify.where: there is no 'moon', only machine, project"),
+        ("importer={'provider': 'claude'}", "importer.model: is missing"),
+        ("backup='https://me:secret@example.com/x'", "backup: there is a password in it"),
+        ("author={'name': 'Ada'}", "author.address: is missing"),
+        ("author={'name': 'A <b>', 'address': 'x'}", "author.name: 'A <b>' isn't allowed"),
+        ("repositories=[]", "repositories: there are none"),
+        ("repositories=[{'name': 'shop'}]", "repositories[0].address: is missing"),
+        ("repositories.0.name='gates'", "repositories[0].name: 'gates' can't be a name, since the gates' own folder"),
         ("approval='boss'", "approval: there is no 'boss', only none, owner, merge_request"),
         ("limits.plan_minutes=0", "limits.plan_minutes: 0 isn't allowed, it has to be 1 or more"),
-        ("gates={'../x': {'command': 'x'}}", "gates: '../x' can't be the name of a folder"),
         ("tools.caches={'CARGO_HOME': '../..'}", "tools.caches.CARGO_HOME: '../..' can't be the name of a folder"),
         ("tools.caches={'A B': 'x'}", "tools.caches: 'A B' can't be the name of a variable"),
         ("tools.caches={'nix/store': 'x'}", "tools.caches: 'nix/store' can't be the name of a variable"),
@@ -313,16 +313,20 @@ def test_an_employee_can_have_any_role_of_the_workflow(role: str):
         ),
         ("tools.caches={'/nix': 'a', '/nix/store': 'b'}", "tools.caches: /nix/store is inside of /nix"),
         ("branch_prefix=''", "branch_prefix: '' can't begin the name of a branch"),
-        ("main_branch=None", "main_branch: has no value"),
-        *((f"main_branch={name!r}", f"main_branch: {name!r} can't be the name of a branch") for name in NO_BRANCHES),
+        ("repositories.0.branch=None", "repositories[0].branch: has no value"),
+        *(
+            (f"repositories.0.branch={name!r}", f"].branch: {name!r} can't be the name of a branch")
+            for name in NO_BRANCHES
+        ),
         *((f"branch_prefix={name!r}", f"branch_prefix: {name!r} can't begin") for name in ("x.lock/", "a/.", "/a")),
         ("protected='docs/**'", "protected: 'docs/**' isn't a list"),
         ("protected=[1]", "protected[0]: 1 isn't text"),
-        ("project='https://me:secret@example.com/x'", "the address of the project has a password in it"),
-        ("project='https://secret@example.com/x'", "the address of the project has a password in it"),
-        ("project='ssh://me:secret@example.com/x'", "the address of the project has a password in it"),
-        ("project={'https://me:secret@example.com/x': 1}", "project: isn't a path or an address"),
-        ("main_branch='https://me:secret@example.com/x'", "main_branch: 'https://***@example.com/x' can't be"),
+        *(
+            (f"repositories.0.address={address!r}", "repositories[0].address: there is a password in it")
+            for address in ("https://me:secret@example.com/x", "https://secret@example.com/x", "ssh://me:secret@a/x")
+        ),
+        ("repositories.0.address={'https://me:secret@example.com/x': 1}", "address: isn't the address of a Git"),
+        ("repositories.0.branch='https://me:secret@example.com/x'", "branch: 'https://***@example.com/x' can't be"),
         ("protected='https://me:my secret/@example.com'", "protected: 'https://***@example.com' isn't a list"),
         ("limits.coders=['ssh://secret@example.com']", "limits.coders: ['ssh://***@example.com'] isn't a number"),
         ("tools={'https://me:secret@example.com': 1}", "tools.https://***@example.com: there is no such setting"),
@@ -346,7 +350,7 @@ def people(*names: str, role: str = CODER) -> str:
 
 @pytest.mark.rule("R3.1-1", "R3.1-2")
 def test_channels_and_who_is_in_them():
-    team = read(DEFAULT, REAL).team
+    team = read(changed()).team
     everyone = ("product manager", "dev lead", "coder", "QA lead", "CI agent")
     assert team.channels == {
         "general": everyone,
@@ -356,9 +360,12 @@ def test_channels_and_who_is_in_them():
     }
     assert team.limit == 50
     assert team.members[3] == Member("QA lead", QA_LEAD, "qa-lead")
-    own = read(changed("channels={'help-2': ['coder', 'dev lead', 'coder']}", "limits.thread_messages=7"), REAL).team
+    own = read(changed("channels={'help-2': ['coder', 'dev lead', 'coder']}", "limits.thread_messages=7")).team
     assert own.channels == {"general": everyone, "help-2": ("coder", "dev lead"), "instructions": ()}
     assert own.limit == 7
+
+
+KEYS = ("repositories", "employees")
 
 
 def test_the_default_channels_leave_out_who_isnt_there():
@@ -366,16 +373,16 @@ def test_the_default_channels_leave_out_who_isnt_there():
     left = ("dev lead", "coder")
     for text in (
         changed(people(*left)),
-        yaml.safe_dump({"employees": yaml.safe_load(changed(people(*left)))["employees"]}),
+        ("", yaml.safe_dump({key: yaml.safe_load(changed(people(*left))[1])[key] for key in KEYS}), ""),
     ):
-        channels = read(text, REAL).team.channels
+        channels = read(text).team.channels
         assert (channels["product"], channels["dev"]) == ((), left)
-    more = read(changed(people(*left), "channels.help=['coder']"), REAL).team.channels
-    assert (more["dev"], more["help"]) == (left, ("coder",))
+    more = read(changed(people(*left), "channels.extra=['coder']")).team.channels
+    assert (more["dev"], more["extra"]) == (left, ("coder",))
 
 
 def test_the_tag_of_an_employee():
-    team = read(changed(people("Jörg  Müller", "Dr. Ada", "engineering manager", role=ENGINEERING_MANAGER)), REAL).team
+    team = read(changed(people("Jörg  Müller", "Dr. Ada", "engineering manager", role=ENGINEERING_MANAGER))).team
     assert [member.tag for member in team.members] == ["jörg-müller", "dr.-ada", "engineering-manager"]
     assert team.tagged("JÖRG-MÜLLER") == team.members[0]
     assert team.tagged("coder") is None
@@ -389,6 +396,7 @@ ONLY = "only lowercase letters, digits and - can be in it, and it begins with a 
     ("change", "says"),
     [
         ("channels={'general': ['coder']}", "channels.general: is always there, with everyone in it. Leave it out"),
+        ("channels={'help': ['coder']}", "channels.help: belongs to no project, you talk to the assistant there"),
         ("channels={'instructions': []}", "channels.instructions: is always there, and only you write in it"),
         ("channels={'Dev': ['coder']}", f"channels: 'Dev' can't be the name of a channel, {ONLY}"),
         ("channels={'2nd': ['coder']}", f"channels: '2nd' can't be the name of a channel, {ONLY}"),
@@ -416,24 +424,25 @@ def test_your_own_channel_names_only_who_is_there():
 
 
 def test_all_problems_come_at_once():
-    text = changed("limits.coders=0", "colour='red'", "gates.check.slots=-1", "employees.0.difficulty='hard'")
+    text = changed("check.silence_minutes=0", "colour='red'", "approval='boss'", "employees.0.difficulty='hard'")
     assert len(problems(text)) == 4
-    with pytest.raises(Wrong, match=r"(?s)colour.*limits\.coders"):
-        read(text, REAL)
+    with pytest.raises(Wrong, match=r"(?s)silence.*colour"):
+        read(text)
 
 
 @pytest.mark.parametrize(
     ("text", "says"),
     [
-        ("main_branch: main\nproject: 'https://me:secret@example.com\n", "line 3"),
-        ("main_branch: main\nproject: [secret\nlimits: 1\n", "line 3"),
+        ("where: machine\nprotected: 'https://me:secret@example.com\n", "line 3"),
+        ("where: machine\nprotected: [secret\nlimits: 1\n", "line 3"),
         ("- secret\n", "the file isn't a group of settings"),
-        ("project: secret\x07\n", "isn't valid YAML"),
-        ("project: 2026-13-45\n", "isn't valid YAML"),
-        ("project: !https://me:secret@example.com x\n", "line 1"),
+        ("where: secret\x07\n", "isn't valid YAML"),
+        ("where: 2026-13-45\n", "isn't valid YAML"),
+        ("where: !https://me:secret@example.com x\n", "line 1"),
     ],
 )
 def test_broken_yaml_says_the_line(text: str, says: str):
-    (problem,) = problems(text)
-    assert says in problem
-    assert "secret" not in problem
+    for files in (text, "", ""), ("", text, ""), ("", ONE.replace("=", ": "), text):
+        (problem,) = problems(files)
+        assert says in problem
+        assert "secret" not in problem

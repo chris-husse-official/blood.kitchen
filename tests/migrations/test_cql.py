@@ -52,7 +52,7 @@ def test_a_program_has_only_the_table_and_its_neighbours():
         "c_id : t_ticket -> Varchar"
     ]
     assert block(of(OURS, swapped(OURS, "work"))["work"], "schema New")[0].split()[1:] == [
-        *("t_event", "t_ticket", "t_protected__change", "t_work", "t_run", "t_step"),
+        *("t_event", "t_ticket", "t_commit__fact", "t_protected__change", "t_work", "t_run", "t_step"),
     ]
 
 

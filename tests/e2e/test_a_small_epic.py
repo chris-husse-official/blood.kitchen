@@ -1,14 +1,19 @@
-"""The whole team on real models, from your wish to main."""
+"""The whole team on real models, from your wish to main, and a coder that is halted on the way."""
 
 import subprocess
 import sys
+from datetime import timedelta
 
 import pytest
 
+from swarm_cafe.core.inputs import StoryText, TaskPlan
+from swarm_cafe.providers import Trouble
+from swarm_cafe.runner.halting import PAUSED
 from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD
 from tests.e2e.conftest import MODEL, Opens
 from tests.support.detours import epics, folder
 from tests.support.shop import PAGE
+from tests.support.swarms import SwarmUnderTest
 
 pytestmark = [pytest.mark.e2e, pytest.mark.lasts(40)]
 
@@ -53,3 +58,26 @@ def test_a_small_epic_from_a_wish_to_main(opens: Opens):
         assert shop("tea=450", "cup=1200").stdout.splitlines()[-2:] == ["Items 2", "Total 1650"]
         assert shop("--discount", "10", "tea=1000").stdout.splitlines()[-1] == "Total 900"
         assert shop("--discount", "101", "tea=1000").returncode != 0
+
+
+@pytest.mark.rule("R11.2-2")
+def test_a_halted_coder_goes_on_with_its_session(opens: Opens):
+    """In another real container, as soon as the account can be used again."""
+    with opens(CODER) as there:
+        rule = "`python3 -m shop tea=450 cup=1200` prints `Items 2` in the line before the total"
+        epic, (story,) = there.begun("Items", "It's for long carts", StoryText("The number", "How many", {1: rule}))
+        plan = "Print the number of items in shop/__main__.py, right before the total. Nothing else changes."
+        [task] = there.planned(story, TaskPlan("Print the number of items", plan, (1,)))
+
+        def works() -> bool:
+            begun = there.ends(task) == [None]
+            return begun and any(line.get("method") == "session/update" for line in there.lines(task))
+
+        there.until(works)
+        there.accounts.refused("claude", Trouble("usage_limit", "it's used up", there.clock() + timedelta(hours=1)))
+        SwarmUnderTest.until(there, lambda: there.ends(task) == ["interrupted"] and not there.tick())
+        there.move_clock(61)
+        there.until(lambda: there.state(epic) == "done")
+        assert there.ends(task) == ["interrupted", "handed_in"] and there.results(task, "failure") == []
+        assert any(text.startswith(PAUSED) for text in there.requests(task))
+        assert "session/new" not in [line.get("method") for line in there.lines(task)]

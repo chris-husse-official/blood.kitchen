@@ -1,7 +1,7 @@
 """Whole epics that don't go straight to main: what goes wrong inside of them, and what happens outside meanwhile.
 
 You say each wish and your yes as `swarmcafe chat` does, so everything from there on is the swarm's. What happens
-outside is decided anew after each turn, from what is saved and what is in the project's folder. So nothing gets lost
+outside is decided anew after each turn, from what is saved and what the project's remote has. So nothing gets lost
 and nothing happens twice when the swarm is killed at any moment, which `killed_everywhere` does.
 """
 
@@ -19,21 +19,22 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from checks import stamp
 from swarm_cafe import letters
 from swarm_cafe.chat.chat import Post
 from swarm_cafe.chat.team import GENERAL, HUMAN, PRODUCT
+from swarm_cafe.home import write_whole
 from swarm_cafe.runner.swarm import CRASHED
 from swarm_cafe.workflow.types import OWNER
 from tests.repo.conftest import Project
-from tests.support.swarms import HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, does, finds, gives, says
+from tests.support.swarms import APPROVE, HAND_IN, HOLD, ONLY_CHECK, SwarmUnderTest, does, finds, gives, plan, says
 from tests.support.world import TABLES
 
 DONE, CANCELLED = "done", "cancelled"
 FIXED = "swarm hand-in --message 'Put it right'"  # there is no rule in a follow-up
 PAGE = "docs/design/T1.md"  # it's protected
-NOTES = "notes.txt"  # yours, and never committed
 AS_USUAL = "\nnext run\nas usual"
 BREAKS = f"echo no > broken\n{HAND_IN}"  # check doesn't see that, but the whole suite does
 FAILS = 'fail {"code": -32603, "message": "Something new"}'
@@ -81,16 +82,17 @@ def tell_once(there: SwarmUnderTest, text: str, ticket: int | None = None, chann
         there.you(f"#{channel if ticket is None else ticket}", text)
 
 
-def folder(there: SwarmUnderTest) -> Project:
-    assert there.settings.project is not None
-    return Project.at(Path(there.settings.project))
+def folder(there: SwarmUnderTest, repository: str = "shop") -> Project:
+    """Its owner's, which is the remote too."""
+    (address,) = [one.address for one in there.settings.repositories if one.name == repository]
+    return Project.at(Path(urlsplit(address).path).parent, address)
 
 
-def commit_once(there: SwarmUnderTest, files: dict[str, str], message: str) -> None:
-    """On main, while no epic is being merged there."""
-    project = folder(there)
+def commit_once(there: SwarmUnderTest, files: dict[str, str], message: str, repository: str = "shop") -> None:
+    """On main, while no epic is being merged there: none is in Release, or it waits between two merges."""
+    project = folder(there, repository)
     if message not in project.git("log", "--format=%s", "main").split("\n"):
-        assert "release" not in there.states().values()
+        assert "release" not in there.states().values() or there.core.sending("merge") == []
         project.save(files, message)
 
 
@@ -156,30 +158,26 @@ def _accepts_the_findings(there: SwarmUnderTest) -> None:
         tell_once(there, f"Leave those, they don't matter\n\n{says({'answered': False})}", 1)
 
 
-def _edits(there: SwarmUnderTest, *, until: bool) -> None:
-    """Something of yours is in the folder from the reviews on, `until` that. Nobody else touches it."""
-    notes, yours = folder(there).path / NOTES, there.home.folder / "yours"  # what you did last, also before a kill
-    last = yours.read_text() if yours.exists() else None
-    if last == "wrote it":
-        assert notes.exists() and notes.read_text() == "mine\n", f"somebody changed {NOTES}"
-        if until:
-            notes.unlink()
-            yours.write_text("removed it")
-    elif last is None and there.states().get(1) in ("code_review", "qa_review"):
-        notes.write_text("mine\n")
-        yours.write_text("wrote it")
-
-
-def _waits_for_the_folder(there: SwarmUnderTest) -> None:
-    """You only remove it when the merge is held up. If it never is, the file is still there at the end."""
-    seen = NOTES in there.core.in_the_way().files
-    _edits(there, until=seen and there.states().get(1) == "release" and there.core.open_work() == [])
-
-
 def _cancels_in_release(there: SwarmUnderTest) -> None:
-    _edits(there, until=there.states().get(1) == CANCELLED)
     if there.states().get(1) == "release":
         tell_once(there, wish("I don't need it", product_manager="swarm cancel 1 'Nobody needs it'"))
+
+
+def _cancels_while_main_is_refused(there: SwarmUnderTest) -> None:
+    """The remote lets nothing into main, as when a check of its own has to run again. So the merge can't come first."""
+    refuses = folder(there).path / ".git" / "hooks" / "update"
+    if not refuses.exists():
+        write_whole(refuses, '#!/bin/sh\n[ "$1" != refs/heads/main ] || { echo "not now" >&2; exit 1; }\n', 0o755)
+    _cancels_in_release(there)
+
+
+def _says_that_its_there(there: SwarmUnderTest) -> None:
+    """Nobody else can see it. Meanwhile main moves in the repository that isn't merged yet."""
+    if there.all("SELECT 1 FROM repository_merged"):
+        ((wait,),) = there.all("SELECT task FROM current_place WHERE kind = 'wait'")
+        if there.state(wait) == "ready":
+            commit_once(there, {"main.txt": "main's\n"}, "On main", "web")
+            tell_once(there, "It's there", wait)
 
 
 # ---- the detours ----------------------------------------------------------------------------------------------------
@@ -192,6 +190,28 @@ _AGREED = "swarm agreed 'Make it blue'\nswarm review --text Fine"
 # with its new text the epic needs another script: whoever goes on after a crash finds that one
 _new = {"ticket": 1, "title": "A cart", "text": wish("It is blue", product_manager=_AGREED), "stories": [_blue]}
 _CHANGES_THE_STORY = f'{gives("epic.json", _new)}\nswarm epic "$HOME/epic.json"\n{_AGREED}'
+
+# ---- a release of two repositories ----
+_BOTH = [
+    {"title": f"Write {name}", "text": plan(f"echo {name} > {name}/one\n{HAND_IN}"), "covers": [1], "repository": name}
+    for name in ("shop", "web")
+]
+
+
+def _in_both(release: list[dict[str, Any]]) -> str:
+    """A wish that changes both, and what the dev lead plans for its release: once, whatever crashes after that."""
+
+    def plans(tasks: list[dict[str, Any]]) -> str:
+        return f'{gives("plan.json", {"tasks": tasks})}\nswarm plan "$HOME/plan.json"'
+
+    return wish(
+        "A cart", story_dev_lead=plans(_BOTH), epic_dev_lead=f"{plans(release)}\n{APPROVE}\nnext run\n{APPROVE}"
+    )
+
+
+def _step(kind: str, *after: int, **more: str) -> dict[str, Any]:
+    return {"title": f"A {kind}", "text": "It has to be there", "kind": kind, "after": after, **more}
+
 
 DETOURS: Mapping[str, Detour] = {
     # ---- main ----
@@ -321,13 +341,50 @@ DETOURS: Mapping[str, Detour] = {
         ("changes-wanted", "approved"),
         settings={"approval": "owner"},
     ),
-    # ---- cancelling, and the project's folder ----
+    # ---- cancelling ----
     "a cancelled epic": Detour((wish("A cart", story_coder=HOLD),), cancels(1), {1: CANCELLED}, ("cancel",)),
     "all stories are cancelled": Detour((wish("A cart", story_coder=HOLD),), cancels(2), {1: CANCELLED}, ("cancel",)),
     "a cancellation in Release": Detour(
-        (wish("A cart"),), _cancels_in_release, {1: CANCELLED}, ("ci-passed", "main-moved", "cancel")
+        (wish("A cart"),),
+        _cancels_while_main_is_refused,
+        {1: CANCELLED},
+        ("ci-passed", "main-moved", "cancel"),
+        files={"one": None},
     ),
-    "uncommitted changes in the folder": Detour((wish("A cart"),), _waits_for_the_folder, ONE_DONE, ("merged",)),
+    "a cancellation in a release of two": Detour(  # nothing is merged there while it waits for you
+        (_in_both([_step("wait"), _step("merge", 0, repository="shop"), _step("merge", 1, repository="web")]),),
+        _cancels_in_release,
+        {1: CANCELLED},
+        ("ci-passed", "cancel"),
+        files={"one": None, "web/one": None},
+        settings={"also": "web"},
+    ),
+    # ---- several repositories ----
+    "a release with a step in between": Detour(
+        (
+            _in_both(
+                [
+                    _step("merge", repository="shop"),
+                    _step("wait", 0, command="true"),
+                    _step("change", 1, repository="web") | {"text": plan(f"echo two > web/two\n{FIXED}")},
+                    _step("merge", 2, repository="web"),
+                ]
+            ),
+        ),
+        nothing,
+        ONE_DONE,
+        ("repository-merged", "wait-over"),
+        files={"one": "shop\n", "web/one": "web\n", "web/two": "two\n"},
+        settings={"also": "web"},
+    ),
+    "a release that waits for you while main moves": Detour(
+        (_in_both([_step("merge", repository="shop"), _step("wait", 0), _step("merge", 1, repository="web")]),),
+        _says_that_its_there,
+        ONE_DONE,
+        ("repository-merged", "said-over"),
+        files={"one": "shop\n", "web/one": "web\n", "web/main.txt": "main's\n"},
+        settings={"also": "web"},
+    ),
 }
 
 
@@ -429,7 +486,7 @@ def play(
             return False
         if over():
             return True
-        there.move_clock(1)  # it may wait for a try, or for its next look at the folder
+        there.move_clock(1)  # it may wait for a try, or for its next look at the remote
         return False
 
     there.until(turn)
@@ -447,7 +504,8 @@ def you_talk(there: SwarmUnderTest, detour: Detour) -> None:
 
 def is_as_it_should_be(there: SwarmUnderTest, detour: Detour) -> None:
     """At the end, however often it was killed on its way: nothing is lost, and nothing was done or sent twice."""
-    states, project = there.states(), folder(there)
+    states = there.states()
+    projects = {one.name: folder(there, one.name) for one in there.settings.repositories}
     known = epics(there)
     assert {number: states[epic] for number, epic in enumerate(known, 1)} == detour.ends
     assert set(states.values()) <= {DONE, CANCELLED}
@@ -455,14 +513,21 @@ def is_as_it_should_be(there: SwarmUnderTest, detour: Detour) -> None:
     moves = {row[0] for row in there.all("SELECT name FROM move")}
     assert set(detour.moves) <= moves, moves
     # each epic is in main once, and nothing of the others is
-    landed = project.git("log", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main")
-    assert sorted(map(int, landed.split())) == done
-    assert project.git("status", "--porcelain") == "" and project.git("symbolic-ref", "--short", "HEAD") == "main"
-    for name, text in {"broken": None, NOTES: None, **detour.files}.items():
-        file = project.path / name
+    for repository, project in projects.items():
+        if len(projects) == 1:
+            landed = project.git("log", "--first-parent", "--format=%(trailers:key=Swarm-Ticket,valueonly)", "main")
+            assert sorted(map(int, landed.split())) == done
+        else:  # nothing of the swarm is in what it merges there
+            assert project.git("log", "--first-parent", "--format=%s", "v1..main").split("\n").count("A cart") == len(
+                done
+            )
+        assert project.git("status", "--porcelain") == "" and project.git("symbolic-ref", "--short", "HEAD") == "main"
+        merged = [request.epic for request in there.service_of(repository).opened() if request.merged is not None]
+        assert sorted(merged) == done
+    for name, text in {"broken": None, **detour.files}.items():
+        repository, _, inside = name.partition("/")
+        file = projects[repository].path / inside if repository in projects else projects["shop"].path / name
         assert (file.read_text() if file.exists() else None) == text, name
-    merged = [request.epic for request in there.service.opened() if request.merged is not None]
-    assert sorted(merged) == done
     # everything that you said was taken up once, and every epic is said to be done
     yours = there.all("SELECT text, ticket FROM chat_message WHERE author = ?", HUMAN)
     assert len(yours) == len(set(yours))
@@ -476,8 +541,9 @@ def is_as_it_should_be(there: SwarmUnderTest, detour: Detour) -> None:
     assert there.one("SELECT count(*) FROM result WHERE kind = 'failure'") == detour.failures
     # nothing is still going on, or left behind
     assert there.core.open_runs() == [] and there.core.open_work() == [] and there.core.sending("merge") == []
-    assert there.git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm") == ""
-    assert there.worktrees.epics() == [] and not there.home.folder_update.exists()
+    for one in there.worktrees.each.values():
+        assert one.central.git.run("for-each-ref", "refs/heads", "refs/swarm") == b"", one.name
+    assert there.worktrees.epics() == []
 
 
 # ---- killed after everything ----------------------------------------------------------------------------------------
@@ -571,8 +637,6 @@ class Changes:
                 parts += [f"coalesce(' {one}=' || {row}.{one}, '')" for one in _TELLING if one in columns]
                 if table == "result":
                     parts.append(f"coalesce(' asked=' || {row}.asked, '')")
-                if table == "project_folder":
-                    parts.append(f"' ' || {row}.files")
                 if table == "event":
                     parts.append(f"' ' || coalesce({row}.input, '')")
                 if table == "outbox":

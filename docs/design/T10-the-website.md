@@ -12,6 +12,8 @@
 - [R10.1-6] When an external chat or board is connected, the website shows that, and what you write on the website also
   appears there: in an external chat only the chat, on an external board only the tickets and their comments.
   (owner 2026-12-27)
+- [R10.1-7] There is one website for all your projects. It also opens when you don't have a project yet.
+  (owner 2026-12-27)
 
 ### T10.2 Activity
 
@@ -26,7 +28,9 @@
 
 ### T10.3 Finding your way
 
-- [R10.3-1] The sidebar lists the board, the workflow, the channels and the employees.
+- [R10.3-1] The sidebar lists your projects under "Projects", where you add a new one with (+). It also lists the board,
+  the workflow, the channels and the employees.
+  (owner 2026-12-27)
 - [R10.3-2] Channels and threads with something new are marked and show how many messages you haven't read. Opening one
   marks it as read.
 - [R10.3-3] Search finds messages in every channel and thread, and opens a result where it was written.
@@ -87,5 +91,8 @@
 
 ### T10.12 Settings
 
-- [R10.12-1] You can see and change the swarm's settings on the website.
+- [R10.12-1] You can see and change the settings of the swarm and of each project on the website.
+  (owner 2026-12-27)
 - [R10.12-2] It shows whether each connection to a chat, a board or another service works.
+- [R10.12-3] The settings have a page for provider connections, where you add providers and manage the ones you have.
+  (owner 2026-12-27)

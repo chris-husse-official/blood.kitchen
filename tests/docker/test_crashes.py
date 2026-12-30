@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from swarm_cafe.home import Home
+from swarm_cafe.home import ProjectHome
 from tests.docker.conftest import containers_of, real_swarm
 from tests.repo.conftest import Project
 from tests.support.gates import taken
@@ -47,7 +47,7 @@ echo "end $(date +%s%N)" >> "$TIMES/log"
         "tools": {"caches": {"SCRIPTED": "scripted", "TIMES": "times"}},
     }
 
-    def said(home: Home) -> list[tuple[int, str]]:
+    def said(home: ProjectHome) -> list[tuple[int, str]]:
         lines = [line.split() for line in (home.caches / "times" / "log").read_text().splitlines()]
         return [(int(at), what) for what, at in lines]
 
@@ -61,7 +61,7 @@ echo "end $(date +%s%N)" >> "$TIMES/log"
         (other.home.caches / "times" / "go").touch()
         killed.kill("gate runs")
         assert taken(killed.home.slots / "check" / "1.lock")
-        waiting = f"waiting for a slot of check, held by {killed.namespace}, task {mine[0]}"
+        waiting = f"waiting for a slot of check, held by {killed.namespace}, shop, task {mine[0]}"
         other.until(lambda: other.ends(others[0]) and waiting in [line.get("text") for line in other.lines(others[0])])
         assert [what for _, what in said(killed.home)] == ["start"]
         (killed.home.caches / "times" / "go").touch()

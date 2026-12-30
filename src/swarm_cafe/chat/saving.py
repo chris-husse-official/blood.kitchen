@@ -213,6 +213,8 @@ def _tagged(team: Team, text: str) -> list[str]:
     found: list[str] = []
     for tag in tags_in(text):
         member = team.tagged(tag)
+        if team.of_help and tag != HUMAN and member is None:  # such as an employee of a project, who isn't there
+            continue
         every = ", ".join(f"@{one}" for one in (HUMAN, *(member.tag for member in team.members)))
         how = f"When it isn't meant as one, write it as code: `@{tag}`"
         need(tag == HUMAN or member, f"nobody has the tag @{tag}, only {every}. {how}")

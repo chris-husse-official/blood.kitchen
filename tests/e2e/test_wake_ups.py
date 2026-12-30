@@ -75,6 +75,9 @@ TALKS = {
         (QA, "None of the rules covers a voucher that runs out while somebody is paying."),
         wakes=[PM],
     ),
+    "13-what-is-required": talk(
+        GENERAL, (HUMAN, "By the way, Velvet has to sign off everything that goes into main."), wakes=[LEAD]
+    ),
 }
 
 

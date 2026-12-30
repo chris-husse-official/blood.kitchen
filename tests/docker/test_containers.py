@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from swarm_cafe.runner import image as image_text
-from swarm_cafe.runner.containers import Container, ContainersFailed, Job, Mount, package_folders
-from swarm_cafe.runner.docker import LABEL, Docker
+from swarm_cafe.runner.containers import Container, ContainersFailed, Image, Job, Mount, package_folders
+from swarm_cafe.runner.docker import LABEL, PROJECT, Docker
 from swarm_cafe.settings import Tools
 from tests.docker.conftest import TOOLS, USER, Ended, containers_of, docker, own_namespace
 from tests.docker.image import shared
@@ -39,13 +39,15 @@ def own() -> Generator[tuple[Docker, str]]:
 class There:
     """A container with a project's folder, and jobs in it."""
 
-    def __init__(self, containers: Docker, namespace: str, folder: Path):
+    def __init__(self, containers: Docker, namespace: str, folder: Path, image: Image | None = None):
         self.project = folder / "project"
         self.project.mkdir()
         self.agents = folder / "agents"
         mounts = (Mount(self.project, writable=True),)
-        self.container: Container = containers.begin("coder-1", self.agents / "coder-1", mounts)
-        self.name = f"swarm-cafe-{namespace}-coder-1"
+        self.container: Container = containers.begin(
+            "coder-1", self.agents / "coder-1", mounts, image or containers.build(TOOLS)
+        )
+        self.name = f"swarm-cafe-{namespace}.shop.coder-1"
         self._number = 0
 
     def job(self, *command: str, **secrets: str) -> Job:
@@ -167,7 +169,9 @@ def test_the_system_cannot_be_changed(there: There):
 def test_a_package_folder_at_a_fixed_path_is_kept(own: tuple[Docker, str], tmp_path: Path):
     """Also when the image doesn't have that folder. Another container finds the same in it."""
     mounts, _ = package_folders(tmp_path / "cache", Tools("debian", (), {"/nix": "nix"}))
-    boxes = [own[0].begin(name, tmp_path / "agents" / name, mounts) for name in ("coder-1", "coder-2")]
+    boxes = [
+        own[0].begin(name, tmp_path / "agents" / name, mounts, own[0].build(TOOLS)) for name in ("coder-1", "coder-2")
+    ]
     try:
         said: list[str] = []
         write = Job("one", ("sh", "-c", "mkdir -p /nix/store && echo kept > /nix/store/file"), Path("/"), {}, {})
@@ -239,7 +243,9 @@ def test_stop_leaves_nothing(there: There, own: tuple[Docker, str]):
 def test_a_container_that_cannot_begin_leaves_nothing(own: tuple[Docker, str], tmp_path: Path):
     containers, name = own
     with pytest.raises(ContainersFailed):
-        containers.begin("coder-1", tmp_path / "agents" / "coder-1", (Mount(tmp_path / "missing"),))
+        containers.begin(
+            "coder-1", tmp_path / "agents" / "coder-1", (Mount(tmp_path / "missing"),), containers.build(TOOLS)
+        )
     assert containers_of(name) == [] and list((tmp_path / "agents").iterdir()) == []
 
 
@@ -247,7 +253,7 @@ def test_a_container_begins_without_what_is_there(own: tuple[Docker, str], tmp_p
     """Such as what a killed swarm left."""
     folder = tmp_path / "coder-1"
     (folder / "home" / "old").mkdir(parents=True)
-    container = own[0].begin("coder-1", folder, ())
+    container = own[0].begin("coder-1", folder, (), own[0].build(TOOLS))
     try:
         assert sorted(path.name for path in folder.iterdir()) == ["home", "swarm", "tmp", "var-tmp"]
         assert container.folder == folder / "swarm" and list((folder / "home").iterdir()) == []
@@ -323,6 +329,16 @@ def test_what_jobs_share_in_memory_is_gone(there: There):
     assert left() == 0
 
 
+def test_a_container_of_nobody_has_the_image_of_a_project(own: tuple[Docker, str], tmp_path: Path):
+    """As the check of an import. So it stays when the project's containers are removed."""
+    containers, name = own
+    there = Docker(name, None, USER).begin("check", tmp_path / "check", (), containers.build(TOOLS))
+    try:
+        assert containers.clean() == [] and there.is_there()
+    finally:
+        there.stop()
+
+
 VOLUMES = ("/data", "/srv/a b", "/home")  # the last one is around a folder that is emptied anyway
 
 
@@ -331,11 +347,12 @@ def test_the_volumes_of_an_image_are_emptied_too(own: tuple[Docker, str], tmp_pa
     containers, name = own
     tools = Tools("one-with-volumes", (), {})
     (tmp_path / "Dockerfile").write_text(f"FROM {shared()}\nVOLUME {json.dumps(VOLUMES)}\n")
-    docker("build", f"--tag={image_text.name(name, tools)}", f"--label={LABEL}={name}", str(tmp_path))
-    containers.build(tools)  # it's there already
+    labels = f"--label={LABEL}={name}", f"--label={PROJECT}=shop"
+    docker("build", f"--tag={image_text.name(name, 'shop', tools)}", *labels, str(tmp_path))
+    image = containers.build(tools)  # it's there already
     folder = tmp_path / "there"
     folder.mkdir()
-    there = There(containers, name, folder)
+    there = There(containers, name, folder, image)
     try:
         for place in (*VOLUMES, "/home/agent"):
             assert there.run("sh", "-c", 'echo mine > "$1/left"; mkdir -m 555 "$1/more"', "sh", place).code == 0
@@ -348,4 +365,3 @@ def test_the_volumes_of_an_image_are_emptied_too(own: tuple[Docker, str], tmp_pa
         assert volumes == ""  # else Docker would keep them until the container is gone
     finally:
         there.container.stop()
-        containers.build(TOOLS)  # for the tests after this one
