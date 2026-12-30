@@ -19,6 +19,7 @@ ROLES = tuple(OWN)
 FORMS: dict[str, tuple[Callable[[str], object], set[str]]] = {
     "epic": (forms.epic, {"ticket", "title", "text", "stories", "rules"}),
     "plan": (forms.plan, {"tasks", "title", "text", "covers", "fixes", "builds_on", "after", "requires_ci"}),
+    "release": (forms.plan, {"tasks", "title", "text", "kind", "repository", "command", "after"}),
     "replacement": (forms.replacement, {"text", "tasks", "settled", "title", "covers"}),
     "findings": (forms.findings, {"findings", "what", "place", "fix"}),
     "problems": (forms.problems, {"problems", "what", "tests", "place", "fix", "check"}),
@@ -26,7 +27,7 @@ FORMS: dict[str, tuple[Callable[[str], object], set[str]]] = {
 # What each role hands in, with the keys that are only for it
 HANDS_IN = {
     PRODUCT_MANAGER: {"epic": set[str](), "findings": {"ticket"}},
-    DEV_LEAD: {"plan": set[str](), "replacement": set[str](), "findings": set[str]()},
+    DEV_LEAD: {"plan": set[str](), "release": set[str](), "replacement": set[str](), "findings": set[str]()},
     CODER: {},
     QA_LEAD: {"findings": {"needs_plan"}},
     CI_AGENT: {"problems": set[str]()},
@@ -46,7 +47,9 @@ def examples(role: str) -> list[str]:
 def kind_of(example: str) -> str:
     there = json.loads(example)
     if "tasks" in there:
-        return "replacement" if "text" in there else "plan"
+        if "text" in there:
+            return "replacement"
+        return "release" if any("kind" in task for task in there["tasks"]) else "plan"
     return next(name for name in ("stories", "findings", "problems") if name in there).replace("stories", "epic")
 
 
@@ -84,6 +87,13 @@ def test_a_text_has_a_complete_example_of_each_file(role: str):
 @pytest.mark.parametrize("role", ROLES)
 def test_a_text_says_what_its_role_relies_on(role: str):
     assert len(re.findall(r"^(?:- )?You can rely on this: \w", text_of(role), re.MULTILINE)) == 1
+
+
+@pytest.mark.parametrize("role", [role for role in ROLES if role != PRODUCT_MANAGER])
+def test_a_text_says_where_the_gates_are(role: str):
+    """With one repository they are beside its folder, where everything else belongs to others."""
+    said = " ".join(text_of(role).split())
+    assert "The folders beside it belong to others, except for `../gates`:" in said
 
 
 def test_the_stories_of_the_example_say_what_they_leave_out():

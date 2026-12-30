@@ -30,13 +30,13 @@ def test_two_tasks_in_one_worktree_without_building_everything_again(tmp_path: P
         assert there.gates(first) == there.gates(second) == [1]
         built = [rust.compiled(there.home.gates / f"{task}-1.log") for task in (first, second)]
         assert len(built[0]) > 5 and built[1] == ["cart"]
-        [worktree] = there.home.worktrees.glob("[0-9]")
+        [worktree] = there.home.worktrees.glob("[0-9]/*")
         assert all(f"$ pwd\n{worktree}\n" in there.heard(task) for task in (first, second))
         code = there.git("show", f"{there.built(epic)[-1]}:src/lib.rs")
         assert "fn one" in code and "fn two" in code
         assert there.ends(first) == there.ends(second) == ["handed_in"]
-        coders = [name for name in containers_of(there.namespace) if "-coder-" in name]
-        assert coders == [f"swarm-cafe-{there.namespace}-coder-1"]
+        coders = [name for name in containers_of(there.namespace) if ".coder-" in name]
+        assert coders == [f"swarm-cafe-{there.namespace}.shop.coder-1"]
         there.swarm.stop()
         assert containers_of(there.namespace) == []
 
@@ -53,11 +53,11 @@ def test_another_runs_socket_and_another_roles_command(tmp_path: Path, project: 
     waits = "touch begun; while [ ! -e go ]; do sleep 0.1; done; rm begun go"
     with real_swarm(tmp_path, project) as there:
         (mine,), (other,) = (there.tasks(there.epic(f"{waits}\nswarm ask owner Well")) for _ in range(2))
-        there.until(lambda: len(list(there.home.worktrees.glob("*/begun"))) == 2)
+        there.until(lambda: len(list(there.home.worktrees.glob("*/*/begun"))) == 2)
         sockets = {
             number: there.home.agents / f"coder-{number}" / "swarm" / Path(image.SOCKET).name for number in (1, 2)
         }
-        containers = {number: f"swarm-cafe-{there.namespace}-coder-{number}" for number in (1, 2)}
+        containers = {number: f"swarm-cafe-{there.namespace}.shop.coder-{number}" for number in (1, 2)}
         given = f"SWARM_SOCKET={image.SOCKET}"
         first, _ = (
             number
@@ -85,6 +85,6 @@ def test_another_runs_socket_and_another_roles_command(tmp_path: Path, project: 
             code, said = answered(*inside, "swarm", command, str(mine))
             assert code == 1 and f"Your role can't do that: {command}" in said
         assert there.states()[mine] == there.states()[other] == "in_progress"
-        for worktree in there.home.worktrees.glob("[0-9]"):
+        for worktree in there.home.worktrees.glob("[0-9]/*"):
             (worktree / "go").touch()
         there.until(lambda: there.ends(mine) == there.ends(other) == ["asked"])

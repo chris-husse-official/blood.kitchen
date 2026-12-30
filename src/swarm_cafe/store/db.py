@@ -58,6 +58,7 @@ def in_use(path: Path) -> bool:
 def take_lock(path: Path, holder: str) -> IO[str]:
     """Nobody else can open this database until the lock is closed. Raises `StoreInUse`."""
     file = Path(f"{path}.lock")
+    file.parent.mkdir(parents=True, exist_ok=True)
     lock = file.open("a")
     try:
         _lock(lock)

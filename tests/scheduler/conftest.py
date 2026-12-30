@@ -8,6 +8,7 @@ from swarm_cafe.workflow.types import CODER, DEV_LEAD, PRODUCT_MANAGER, QA_LEAD,
 NOW = datetime(2026, 12, 26, 12, tzinfo=UTC)
 TEAM = tuple(Person(role, role, True) for role in (PRODUCT_MANAGER, DEV_LEAD, CODER, QA_LEAD))
 ROLES = {
+    Group.HALTED: CODER,
     Group.ANSWER: PRODUCT_MANAGER,
     Group.MODEL: SWARM,
     Group.CI: SWARM,
@@ -24,7 +25,7 @@ def wait(ticket: int, group: Group = Group.NEW, *, place: int = 0, worktree: int
 
 
 def there(*waits: Wait, busy: tuple[Busy, ...] = (), people: tuple[Person, ...] = TEAM, coders: int = 9) -> Snapshot:
-    return Snapshot(NOW, waits, busy, people, coders, ready=(), starting=False, in_the_way=False, can_decide=True)
+    return Snapshot(NOW, waits, busy, people, coders, ready=(), starting=False, can_decide=True)
 
 
 def started(plan: Plan) -> list[int]:

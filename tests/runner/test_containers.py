@@ -20,6 +20,8 @@ from swarm_cafe.settings import Tools
 from tests.support.containers import Local, Room
 from tests.support.gates import until
 
+IMAGE = containers.Image("an image", Tools("debian", (), {}))
+
 
 def lines(output: bytes) -> list[str]:
     there, back = os.pipe()
@@ -81,7 +83,7 @@ def test_a_job_ends_when_nobody_can_take_its_output(tmp_path: Path):
     def full(line: str) -> None:
         raise OSError("no space left")
 
-    room = Local().begin("coder-1", tmp_path / "coder-1", ())
+    room = Local().begin("coder-1", tmp_path / "coder-1", (), IMAGE)
     job = Job("one", ("sh", "-c", "echo begun; exec sleep 1000"), tmp_path, {}, {})
     assert room.run(job, full).wait(60) == -9
     room.stop()
@@ -151,7 +153,9 @@ def test_a_place_that_was_moved_and_moved_back_is_the_same(tmp_path: Path):
 @pytest.fixture
 def room(tmp_path: Path) -> Generator[Room]:
     (tmp_path / "project").mkdir()
-    one = Local().begin("coder-1", tmp_path / "agents" / "coder-1", (Mount(tmp_path / "project", writable=True),))
+    one = Local().begin(
+        "coder-1", tmp_path / "agents" / "coder-1", (Mount(tmp_path / "project", writable=True),), IMAGE
+    )
     yield one
     one.stop()
 
@@ -220,7 +224,7 @@ def test_stop_leaves_nothing_of_a_room(room: Room):
 
 def test_two_rooms_know_nothing_of_each_other(tmp_path: Path):
     containers = Local()
-    one, other = (containers.begin(name, tmp_path / name, ()) for name in ("coder-1", "coder-2"))
+    one, other = (containers.begin(name, tmp_path / name, (), IMAGE) for name in ("coder-1", "coder-2"))
     found: list[str] = []
     running = other.run(Job("run-1", ("sh", "-c", "echo begun; sleep 1000"), tmp_path, {}, {}), found.append)
     until(lambda: found)

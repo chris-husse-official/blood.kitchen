@@ -28,7 +28,7 @@ from migrations.operations import (
 from migrations.prove import NotProved, fits, main, prove, run
 from migrations.sql import script
 from migrations.tools import ROOT, Tools, cql_version, e_path, ready
-from swarm_cafe.store.versions import CHAIN, Chain
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN, Chain
 from tests.migrations.conftest import SMALL
 
 STEP = "CREATE TABLE step (id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES ticket (id)) STRICT;"
@@ -467,4 +467,5 @@ def test_every_version_in_a_folder_is_proved_anew(
 
 
 def test_our_own_versions_have_their_proofs():
-    assert [reason for number in CHAIN.numbers()[1:] for reason in fits(CHAIN, number)] == []
+    for chain in (CHAIN, SHARED_CHAIN):
+        assert [reason for number in chain.numbers()[1:] for reason in fits(chain, number)] == []

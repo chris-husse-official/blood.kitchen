@@ -77,6 +77,8 @@ class Chain:
 
 
 CHAIN = Chain(Path(__file__).with_name("migrations"), Path(__file__).with_name("schema.sql"))
+_SHARED = Path(__file__).parents[1] / "projects"
+SHARED_CHAIN = Chain(_SHARED / "shared_migrations", _SHARED / "shared.sql")  # of what all projects share
 
 
 def version_of(con: sqlite3.Connection, chain: Chain = CHAIN) -> int:

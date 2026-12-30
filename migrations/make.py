@@ -2,7 +2,10 @@
 
 It drafts the list of operations, generates the SQL, proves it, tries it on fuzzed databases and records databases of
 the new version. Only when all of that has passed is the version saved. What it can't know it names, and the coder adds
-that to the list and runs it again. A version that isn't in main yet is made anew each time.
+that to the list and runs it again. A version that isn't in main yet is made anew each time. The first one of a schema
+is only its snapshot, since no database has to be brought to it.
+
+There are two schemas: that of a project, and the one of what all projects share.
 """
 
 import argparse
@@ -12,6 +15,7 @@ import signal
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 
 from migrations.check import NO_MAIN, git, last_in_main, left_main
@@ -21,7 +25,7 @@ from migrations.schema import Refused, tables
 from migrations.sql import script
 from migrations.tools import ROOT, ToolsFailed
 from migrations.trial import try_out
-from swarm_cafe.store.versions import CHAIN, Chain, shape_of
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN, Chain, shape_of
 
 SEEDS = 5
 KINDS = ("yaml", "run.sql", "proof.json", "sql")  # in the order they are saved: the last one makes it a version
@@ -47,6 +51,10 @@ def make(
         say(f"{error}\nCorrect {chain.schema}, and run this again.")
         return 1
     numbers = chain.numbers()
+    if numbers == [1] and shape_of(new) != shape_of(chain.snapshot(1)) and not in_main(1):
+        (chain.folder / "0001.sql").write_text(new, encoding="utf-8")
+        say(f"Version 1 is saved in {chain.folder}. Commit it together with the schema.")
+        return 0
     replaced = numbers[-1] if len(numbers) > 1 and not in_main(numbers[-1]) else None
     if shape_of(new) == shape_of(chain.snapshot(numbers[-1])) and (replaced is None or not fits(chain, replaced)):
         say(f"The schema hasn't changed since version {numbers[-1]}.")
@@ -141,9 +149,10 @@ def _complete(
 
 
 def _main_has(chain: Chain) -> Callable[[int], bool] | None:
-    """Looks at main as it was where this branch left it, and at everything before that. None: Git can't tell."""
+    """Looks at main as it was where this branch left it, and at everything before that. None: Git can't tell. Of a
+    chain that isn't ours, only the first version is taken for one that a database has."""
     if not chain.folder.resolve().is_relative_to(ROOT):
-        return lambda _: False
+        return lambda number: number == 1
     start = left_main(git)
     return None if start is None else lambda number: bool(last_in_main(chain, number, git, start))
 
@@ -167,12 +176,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="just migration", description="Makes the migration for a changed schema.")
     parser.add_argument("--chain", type=Path, help="a folder with other versions, and their schema.sql")
     folder: Path | None = parser.parse_args(arguments).chain
-    chain = CHAIN if folder is None else Chain(folder, folder / "schema.sql")
-    in_main = _main_has(chain)
-    if in_main is None:
-        print(NO_MAIN)
-        return 1
-    return make(chain, prove=prove, record=_records(chain), in_main=in_main, say=lambda line: print(line, flush=True))
+    code = 0
+    for chain in (CHAIN, SHARED_CHAIN) if folder is None else (Chain(folder, folder / "schema.sql"),):
+        in_main = _main_has(chain)
+        if in_main is None:
+            print(NO_MAIN)
+            return 1
+        say = partial(print, flush=True)
+        code = max(code, make(chain, prove=prove, record=_records(chain), in_main=in_main, say=say))
+    return code
 
 
 def _stopped(*_: object) -> None:

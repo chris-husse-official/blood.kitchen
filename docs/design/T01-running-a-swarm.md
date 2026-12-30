@@ -19,7 +19,10 @@
 - [R1.2-2] Once the swarm is ready, `serve` prints the website's address.
 - [R1.2-3] A start that fails leaves nothing running.
 - [R1.2-4] A swarm runs once at a time. A second `serve` for it is refused and says where the first one is running.
-- [R1.2-5] Changed settings apply from the next start.
+- [R1.2-5] Changed settings apply from the next start. New projects and changed provider accounts are there at once.
+  (owner 2026-12-27)
+- [R1.2-6] Docker is required to start the swarm. Without it, `serve` refuses.
+  (owner 2026-12-27)
 
 ### T1.3 Stopping
 

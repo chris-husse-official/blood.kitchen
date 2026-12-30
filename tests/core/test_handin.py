@@ -2,7 +2,8 @@
 
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -35,12 +36,14 @@ from swarm_cafe.core.inputs import (
     Reply,
     Review,
     RoomForEpic,
+    Sorted,
     StoryText,
     TakeWork,
     TaskPlan,
     WriteEpic,
 )
-from tests.support.running import Running
+from swarm_cafe.runner.roles import forms
+from tests.support.running import Running, opened
 from tests.support.world import DEV, MAIN, PM, QA, SHA, World, contents, result
 
 WRONG = Problem("wrong", "here", "so")
@@ -1128,3 +1131,65 @@ def test_main_moved_in_the_moment_of_the_merge(running: Running):
     assert running.names() == [(epic, "merged")]
     assert running.core.main() == "m3"
     assert "isn't exactly what was tested" in said(running, "is merged into main")
+
+
+# ---- repositories ----------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def several(tmp_path: Path) -> Generator[Running]:
+    """A project with more than one repository."""
+    with opened(tmp_path / "several.db", repositories=("api", "web")) as running:
+        yield running
+
+
+@pytest.mark.rule("R4.1-6")
+def test_a_task_without_a_repository(several: Running):
+    story = a_story(several)
+    refused(
+        several,
+        "Do it has to say in which repository it works: api, web",
+        Plan,
+        story,
+        tasks=(TaskPlan("Do it", "", (1,)),),
+    )
+    elsewhere = TaskPlan("Do it", "", (1,), repository="docs")
+    refused(several, "which is no repository of the project. It has api, web", Plan, story, tasks=(elsewhere,))
+    several.hand(Plan, story, tasks=(TaskPlan("Do it", "", (1,), repository="web"),))
+    assert several.all("SELECT kind, repository FROM task_place") == [("work", "web")]
+
+
+def test_a_task_of_a_project_with_one_repository_needs_not_name_it(running: Running):
+    story = a_story(running)
+    running.hand(Plan, story, tasks=(TaskPlan("Do it", "", (1,)),))
+    assert running.all("SELECT * FROM task_place") == []
+
+
+@pytest.mark.rule("R4.1-6")
+def test_a_story_with_a_repository():
+    """The product manager has no words for it, and `test_constraints.py` shows that the database refuses it."""
+    story = {"title": "S", "text": "", "rules": {"1": "R"}, "repository": "api"}
+    with pytest.raises(forms.Incomplete) as error:
+        forms.epic(json.dumps({"title": "E", "text": "", "stories": [story], "repository": "api"}))
+    assert [problem.partition(",")[0] for problem in error.value.problems] == [
+        "repository: there is no such key",
+        "stories[0].repository: there is no such key",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["merge", "wait", "change"])
+def test_a_story_has_no_task_for_the_release(several: Running, kind: str):
+    story = a_story(several)
+    task: Any = TaskPlan("Do it", "Text", (1,), repository="" if kind == "wait" else "web", kind=kind)  # pyright: ignore[reportArgumentType]
+    refused(several, f"a {kind} belongs to the epic", Plan, story, tasks=(task,))
+
+
+def test_a_comment_is_sorted(running: Running):
+    world = World()
+    epic = world.epic("ci")
+    running.save(world)
+    running.hand(MrComment, epic, author="Eve", text="Use another database")
+    comment = running.one("SELECT id FROM change_request")
+    running.hand(Sorted, epic, comment=comment, size="large")
+    assert running.one("SELECT size FROM change_request") == "large"
+    refused(running, "there is no comment 99", Sorted, epic, comment=99, size="small")

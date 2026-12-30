@@ -3,6 +3,7 @@
 import html
 import json
 import re
+import shutil
 import socket
 import stat
 import sys
@@ -65,12 +66,11 @@ class There:
         self.project("git@github.com:acme/shop.git")
 
     def project(self, address: str | None) -> None:
-        self.swarmcafe.configure(None)
-        config = self.swarmcafe.home().config
-        config.write_text(config.read_text().replace("project: null", f"project: {address or 'null'}"))
+        self.swarmcafe.configure(address)
 
-    def login(self, way: str, browser: Callable[[], object] | None = None) -> Ended:
+    def login(self, way: str, browser: Callable[[], object] | None = None, repository: str | None = None) -> Ended:
         """`browser`: what somebody does there once the page is there. Its address is `page` then."""
+        self.page = ""
         self.terminal.type(f"{way}\n")
         threads: list[threading.Thread] = []
 
@@ -94,7 +94,7 @@ class There:
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(Screen, "write", write)
-            said = self.swarmcafe("login", "github", stdin=self.terminal.stdin)
+            said = self.swarmcafe("login", "github", *([repository] if repository else []), stdin=self.terminal.stdin)
         for thread in threads:
             thread.join()
         assert self.failed == []
@@ -116,8 +116,14 @@ class There:
 
     @property
     def saved(self) -> Any:
-        secret = self.swarmcafe.home().sign_in("github")
-        return secret and json.loads(secret)
+        """The last one."""
+        there = self.swarmcafe.home().sign_ins()
+        found = [json.loads(secret) for name, secret in there.items() if name.startswith("github")]
+        return found[-1] if found else None
+
+    @property
+    def names(self) -> list[str]:
+        return list(self.swarmcafe.home().sign_ins())
 
     @property
     def ran(self) -> list[str]:
@@ -131,6 +137,9 @@ def there(swarmcafe: Commands, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     programs.mkdir()
     (programs / "gh").write_text(GH.format(python=sys.executable))
     (programs / "gh").chmod(0o755)
+    git = shutil.which("git")
+    assert git is not None
+    (programs / "git").symlink_to(git)
     with FakeGitHub(Git(tmp_path / "there.git")) as fake:
         monkeypatch.setenv("PATH", str(programs))  # nothing else, so the real `gh` never runs
         monkeypatch.delenv("SSH_CONNECTION", raising=False)
@@ -258,7 +267,7 @@ def test_an_earlier_app_that_isnt_installed_any_more(there: There, monkeypatch: 
 def test_an_app_of_somebody_else_isnt_taken_again(there: There):
     assert there.login("1", there.agree).code == 0
     first = there.saved
-    there.page, there.fake.app, there.fake.installed = "", None, False  # it was deleted there
+    there.fake.app, there.fake.installed = None, False  # it was deleted there
     assert there.login("1", there.agree).code == 0
     assert there.page and there.saved["pem"] != first["pem"]
 
@@ -325,19 +334,55 @@ def test_it_asks_again_for_a_way_that_isnt_there(there: There):
 
 @pytest.mark.rule("R1.1-5")
 def test_what_it_needs_first(there: There):
-    there.project(None)
-    said = there.login("1")
-    assert said.code == 1 and "project: there is none" in said.err and "https://github.com/" in said.err
-    there.project("https://example.com/team/shop.git")
-    said = there.login("1")
-    assert said.code == 1 and "isn't on GitHub" in said.err
-    there.project("https://github.com/acme/shop")
     said = there.swarmcafe("login", "github", stdin="a-token")
     assert said.code == 1 and "at a terminal" in said.err and "standard input" not in said.err
-    there.project("https://github.com/nobody/shop")
-    said = there.login("1")
+    said = there.login("1", repository="nobody/shop")
     assert said.code == 1 and "nobody is named nobody" in said.err
+    said = there.swarmcafe("login", "github", "ghp_secret", stdin=there.terminal.stdin)
+    assert said.code == 1 and "owner/name" in said.err and "ghp_secret" not in said.err + said.out
     assert there.saved is None
+
+
+@pytest.mark.parametrize("address", [None, "https://example.com/team/shop.git"])
+def test_an_app_needs_no_project(there: There, address: str | None):
+    """You sign in before you add the first one, so it asks for whom the app is."""
+    there.project(address)
+    said = there.login("1\nsomething\nhttps://github.com/acme/shop", there.agree)
+    assert said.code == 0 and said.out.count("owner/name") == 2 and "Which one is it for?" in said.out
+    assert there.names == ["github:acme"]
+
+
+def test_your_own_account_needs_no_project(there: There):
+    there.project(None)
+    (there.programs / "token").write_text(there.fake.token)
+    said = there.login("2")
+    assert said.code == 0 and "Which one is it for?" not in said.out and there.saved == {"way": "account"}
+
+
+@pytest.mark.rule("R9.1-9")
+def test_an_app_for_a_second_owner(there: There):
+    assert there.login("1", there.agree).code == 0
+    first = there.saved
+    there.fake.repository, there.fake.app_owner = "globex/library", "globex"
+    there.fake.app, there.fake.installed = None, False
+    said = there.login("1", there.agree, "globex/library")
+    assert said.code == 0 and "used again" not in said.out
+    assert there.names == ["github:acme", "github:globex"] and there.saved["pem"] != first["pem"]
+    assert json.loads(there.swarmcafe.home().sign_ins()["github:acme"]) == first
+
+
+def test_your_own_account_keeps_the_app_of_step_6(there: There):
+    """Its key is on this machine only, and it was saved where the account is now."""
+    assert there.login("1", there.agree).code == 0
+    app = there.swarmcafe.home().sign_ins()["github:acme"]
+    (there.swarmcafe.home().folder / "sign-ins.json").write_text(json.dumps({"github": app}))
+    (there.programs / "token").write_text(there.fake.token)
+    said = there.login("2")
+    assert said.code == 0 and "where an app was: for acme" in said.out
+    saved = there.swarmcafe.home().sign_ins()
+    assert saved["github:acme"] == app and json.loads(saved["github"]) == {"way": "account"}
+    again = there.login("1")
+    assert again.code == 0 and "used again" in again.out and there.saved["way"] == "app"
 
 
 def test_check_without_a_sign_in_and_without_github(there: There):

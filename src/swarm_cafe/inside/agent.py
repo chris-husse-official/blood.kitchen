@@ -1,8 +1,10 @@
 """Starts an agent through ACPX and passes on everything it says: agent.py <effort, or ''> <what ACPX needs for it>…
 
 The swarm says what the agent is asked. After each turn it says how it goes on: with another request, or not at all.
+With the variable SWARM_GOES_ON, its session was put back into the home of this container, and goes on.
 """
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,8 +18,9 @@ LONGEST = 1_000_000  # characters of a line that go through the socket
 
 def main(arguments: list[str]) -> int:
     effort, *agent = arguments
-    code = _run([*ACPX, *agent, "sessions", "new", "--name", SESSION])
-    if code == 0 and effort:
+    is_new = not os.environ.get("SWARM_GOES_ON")
+    code = _run([*ACPX, *agent, "sessions", "new", "--name", SESSION]) if is_new else 0
+    if code == 0 and effort and is_new:  # one that goes on has it already
         code = _run([*ACPX, *agent, "set", "effort", effort, "-s", SESSION])
     request = swarm.ask("request")["text"]
     while True:

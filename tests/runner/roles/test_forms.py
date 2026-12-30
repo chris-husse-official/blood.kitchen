@@ -56,6 +56,33 @@ def test_a_plan():
     assert second == TaskPlan("Show it", "How", (3,), (12,), (5,), (0,), requires_ci=True)
 
 
+def test_a_plan_for_a_release():
+    tasks: list[dict[str, object]] = [
+        {"title": "Merge", "text": "", "kind": "merge", "repository": "api"},
+        {"title": "There", "text": "In the registry", "kind": "wait", "command": "curl x", "after": [0]},
+    ]
+    assert forms.plan(json.dumps({"tasks": tasks})) == (
+        TaskPlan("Merge", "", repository="api", kind="merge"),
+        TaskPlan("There", "In the registry", after=(0,), kind="wait", command="curl x"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("values", "says"),
+    [
+        ({"kind": "deploy"}, "tasks[0].kind: 'deploy' is no kind of task. It's one of work, merge, wait, change"),
+        ({"kind": ["merge"]}, "tasks[0].kind: ['merge'] is no kind of task"),
+        ({"repository": 3}, "tasks[0].repository: 3 isn't text"),
+        ({"command": ""}, "tasks[0].command: is empty"),
+    ],
+)
+def test_a_wrong_plan_for_a_release(values: dict[str, object], says: str):
+    with pytest.raises(forms.Incomplete) as incomplete:
+        forms.plan(json.dumps({"tasks": [{"title": "Do", "text": ""} | values]}))
+    (problem,) = incomplete.value.problems
+    assert problem.startswith(says)
+
+
 def test_findings():
     assert forms.findings(json.dumps(FINDINGS)) == (
         Problem("It has no colour", "a.txt:3", "Give it one"),
@@ -98,7 +125,8 @@ def test_a_replacement():
             forms.plan,
             {"tasks": [{"title": "x", "cover": [1], "covers": ["1"], "after": 1}]},
             (
-                "tasks[0].cover: there is no such key, only title, text, covers, fixes, builds_on, after, requires_ci",
+                "tasks[0].cover: there is no such key, only title, text, covers, fixes, builds_on, after, "
+                "requires_ci, repository, kind, command",
                 "tasks[0].text: is missing",
                 "tasks[0].covers[0]: '1' isn't a whole number",
                 "tasks[0].after: isn't a list in brackets",

@@ -17,6 +17,7 @@ from tests.repo.conftest import Project
 from tests.support.commands import Commands, Ended, Machine, read_until
 from tests.support.swarms import SwarmUnderTest, swarm
 
+SHOP = ("--project", "shop")
 TAKEN = {True: "The swarm takes it in now.", False: "The next start of the swarm takes it in."}
 
 
@@ -30,14 +31,14 @@ class Desk:
 
     def __call__(self, *words: str) -> str:
         """What it prints. It has to work."""
-        said = self.swarmcafe("chat", *words)
+        said = self.swarmcafe("chat", *SHOP, *words)
         assert (said.code, said.err) == (0, ""), said.err
         return said.out
 
     def refused(self, *words: str) -> str:
         """Why. No file is written."""
         before = self.waiting()
-        said: Ended = self.swarmcafe("chat", *words)
+        said: Ended = self.swarmcafe("chat", *SHOP, *words)
         assert said.code == 1 and said.out == "" and self.waiting() == before, words
         return said.err
 
@@ -253,18 +254,18 @@ def test_everything_that_is_refused(either: Desk):
         ("search", "cart", "\udcff"): ["UTF-8"],
         ("write", "general", "Hi"): ['"#general"'],
         ("write", "#general"): ["the text is missing"],
-        ("write",): ["swarmcafe chat write", "quotes"],
+        ("write",): ["swarmcafe chat --project shop write", "quotes"],
         ("write", "#general", "Hi", "there"): ["quotes"],
         ("write", "#general", "Hi", "--replaces"): ["expected one argument"],
-        ("read",): ["swarmcafe chat read", "quotes"],
+        ("read",): ["swarmcafe chat --project shop read", "quotes"],
         ("read", "#sales"): ["there is no channel #sales", "#general"],
         ("read", "#999"): ["there is no ticket 999"],
         ("read", "999"): ["there is no message 999"],
         ("react", str(message), "ok"): ["isn't an emoji"],
         ("react", "999", "👍"): ["there is no message 999"],
-        ("react", str(message)): ["swarmcafe chat react"],
-        ("search",): ["swarmcafe chat search"],
-        ("search", " "): ["swarmcafe chat search"],
+        ("react", str(message)): ["swarmcafe chat --project shop react"],
+        ("search",): ["swarmcafe chat --project shop search"],
+        ("search", " "): ["swarmcafe chat --project shop search"],
         ("read", "#general", "--replaces", "1"): ["--replaces"],
         ("dance",): ["read", "write", "react", "search"],
     }.items():
@@ -275,7 +276,7 @@ def test_everything_that_is_refused(either: Desk):
 def test_a_channel_that_is_gone_can_be_read(desk: Desk):
     old = desk.says(HUMAN, Place("product"), "A wish")
     desk.stop()
-    config = desk.there.home.config
+    config = desk.there.home.settings / "project.yaml"
     before = config.read_text()
     config.write_text(before + "channels: {}\n")
     assert "A wish" in desk("read", "#product") and "A wish" in desk("read", str(old))
@@ -284,23 +285,23 @@ def test_a_channel_that_is_gone_can_be_read(desk: Desk):
 
 
 def test_before_the_first_start(swarmcafe: Commands, project: Project):
-    said = swarmcafe("chat")
+    said = swarmcafe("chat", *SHOP)
     assert said.code == 1 and "there is no namespace default" in said.err and not swarmcafe.root.exists()
-    swarmcafe.configure(project.path)
-    assert "nothing new" in swarmcafe("chat").out
-    assert "Nobody has written" in swarmcafe("chat", "read", "#general").out
-    assert "Nothing" in swarmcafe("chat", "search", "cart").out
+    swarmcafe.configure(project.address)
+    assert "nothing new" in swarmcafe("chat", *SHOP).out
+    assert "Nobody has written" in swarmcafe("chat", *SHOP, "read", "#general").out
+    assert "Nothing" in swarmcafe("chat", *SHOP, "search", "cart").out
     for words in (("read", "1"), ("write", "1", "Hi"), ("react", "1", "👍"), ("write", "#1", "Hi")):
-        said = swarmcafe("chat", *words)
+        said = swarmcafe("chat", *SHOP, *words)
         assert said.code == 1 and "there is no" in said.err
-    said = swarmcafe("chat", "write", "#general", "Hello")
-    assert TAKEN[False] in said.out and len(letters.read(swarmcafe.home().chat)) == 1
-    assert not swarmcafe.home().database.exists()
+    said = swarmcafe("chat", *SHOP, "write", "#general", "Hello")
+    assert TAKEN[False] in said.out and len(letters.read(swarmcafe.project().chat)) == 1
+    assert not swarmcafe.project().database.exists()
 
 
 def test_wrong_settings_are_refused(swarmcafe: Commands, project: Project):
-    swarmcafe.configure(project.path, channels={"Dev": []})
-    said = swarmcafe("chat")
+    swarmcafe.configure(project.address, channels={"Dev": []})
+    said = swarmcafe("chat", *SHOP)
     assert said.code == 1 and "'Dev' can't be the name of a channel" in said.err
 
 
@@ -308,14 +309,14 @@ def test_beside_serve(ready: Commands):
     """In a process of its own, which knows the team."""
     with ready.serving() as serving:
         read_until(serving, "is running")
-        assert TAKEN[True] in ready("chat", "write", "#dev", "@quinn is it slow?").out
+        assert TAKEN[True] in ready("chat", *SHOP, "write", "#dev", "@quinn is it slow?").out
         end = time.monotonic() + 120
-        while "woken up: Quinn" not in (said := ready("chat", "read", "#dev").out):
+        while "woken up: Quinn" not in (said := ready("chat", *SHOP, "read", "#dev").out):
             assert time.monotonic() < end, said
             time.sleep(0.05)
         serving.send_signal(signal.SIGINT)
         assert serving.wait(60) == 0
-    assert letters.read(ready.home().chat) == []
+    assert letters.read(ready.project().chat) == []
 
 
 def test_its_help_says_how_long_it_is_there(swarmcafe: Commands, capsys: pytest.CaptureFixture[str]):

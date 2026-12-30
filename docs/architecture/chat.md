@@ -24,7 +24,8 @@ What one of your messages can settle:
   then no session starts at that place, for anybody. Whoever answers is told what was decided, and the ticket's state.
 - After three failed tries of the model the sessions start anyway, and are told that nothing is decided.
 
-Until there is a website, you read and write with `swarmcafe chat`, whether the swarm runs or not:
+Until there is a website, you read and write with `swarmcafe chat --project shop`, whether the swarm runs or not. Without a
+project it's `#help`.
 
 - It reads the database without changing it. What you write, and up to where you have read, it leaves as files in the
   namespace's folder. The swarm takes them in, in the order they were written, and removes each once it's saved.
@@ -64,6 +65,7 @@ Until there is a website, you read and write with `swarmcafe chat`, whether the 
 - A question on the merge request is a message on the epic, by `<login> on GitHub`. There the dev lead always answers, not
   the product manager. A model has said before that it's a question ([connectors](connectors.md), section 5). A tag in it
   wakes nobody.
+- Whoever says there what the project requires of a merge or a release reaches the dev lead in the same way.
 - Each such question needs its answer. A message sent to the question's number answers only that one. One sent to the epic
   answers all of them that the session was shown there.
 - A message in `#instructions` and a reaction wake nobody.
@@ -102,6 +104,7 @@ employees it's nobody, unless a message clearly needs somebody who isn't tagged.
 | 10 | `#dev` | coder: "I turned off the upload test, it fails now and then." | QA lead |
 | 11 | a thread of the dev lead and a coder | dev lead: "Agreed, then we do it that way." | nobody |
 | 12 | `#dev`, with the product manager in it | QA lead: "The story doesn't say what happens to orders without an address." | product manager |
+| 13 | `#general` | you: "Nothing may be released here without a yes from the security team." | dev lead |
 
 ## 4. Second step: what is relevant for me
 
@@ -112,6 +115,8 @@ employees it's nobody, unless a message clearly needs somebody who isn't tagged.
 - Then all of it counts as handled, so nothing wakes it up twice.
 - A session that failed or was interrupted handles nothing. It's tried again like a call, for each employee on its own.
   After the third time, the next start or something new that wakes it up tries again.
+- When somebody says what the project requires of a merge or a release, and somebody else than the dev lead answers it,
+  such as the product manager on an epic, that one tags the dev lead, who adds it to the requirements.
 - An employee has only one session at a time for a thread. What is written there meanwhile comes right after. Its other
   threads don't have to wait for that.
 - If somebody wrote in the thread while an employee was preparing its answer, the answer isn't saved. The employee is
@@ -136,7 +141,7 @@ employees it's nobody, unless a message clearly needs somebody who isn't tagged.
 - What is written there meanwhile waits for no call and comes along in no session. A session that is already running may
   still post. Other threads go on.
 - When an employee was tagged or has to answer and fails to, you're told why.
-- What you're told (section 11) doesn't count, and neither does a question from the merge request. Such a question doesn't
+- What you're told (section 12) doesn't count, and neither does a question from the merge request. Such a question doesn't
   start the count again either. At the limit, it waits for your next message too.
 
 ## 7. What a session gets to read
@@ -177,32 +182,53 @@ employees it's nobody, unless a message clearly needs somebody who isn't tagged.
 - When the model says that it's an answer, it is one, and whoever is tagged is woken up as usual.
 - When you tag whoever asked, you want to know more. The question stays yours, and the one who asked is woken up.
 
-## 11. What you're told
+## 11. `#help`
+
+- It belongs to no project, so it's a small chat of its own in the swarm's own database, with the assistant as its only
+  employee. The code is that of a project's chat. There is no `#general` and no `#instructions`, and nothing there is
+  about a ticket, so no model decides anything.
+- The assistant answers every message of yours, whomever it tags. The tag of an employee is only text there, and no
+  project can have a channel with this name. So no employee finds it by searching, reading or being tagged.
+- It answers all threads with something new in one session after the other. What it couldn't answer in three tries is told in
+  the thread.
+- As long as there is no sign-in for its provider, or that is refused or used up, code answers with a fixed text: what is
+  missing, and the command that puts it right. The assistant answers the message itself once it can. When no provider at all
+  is connected, you're told so without asking.
+- A password, a token or a key is taken out of your message before anything of it is written to a file or saved, and
+  `•••` stands there instead. Code answers that, so no model sees it and no record has it: replace it, and sign in with
+  a command. It's found by how the services begin theirs, by the word in front of it, or because it's long and random.
+  So it can be missed, and a harmless word can be taken for one.
+
+## 12. What you're told
 
 | What | Where | Who says it |
 |---|---|---|
 | an epic is merged, and whether `main` had moved in that moment | in the thread or on the ticket that it comes from, or else on the epic | product manager |
 | somebody else merged an epic: who, whether it had passed CI, and what was cancelled with it | the same | product manager |
+| what stays in `main` of a cancelled epic, when it was merged after you wanted it cancelled | the same | product manager |
 | an epic waits for your approval | on the epic | product manager |
 | somebody else pushed commits to an epic's branch, closed its merge request or deleted its branch, and what you can choose | on the epic | product manager |
 | the same for the draft of a task | on the task | product manager |
 | what was left out of commits that you wanted, or that they can't be imported or dropped yet | on that ticket | engineering manager |
 | somebody merged the draft of a task, or pushed commits to one that isn't needed any more | on the task | engineering manager |
 | the service goes on refusing to merge an epic, with its reason | on the epic | engineering manager |
+| a merge was refused, and maybe that's something that the project always requires. It wakes the dev lead | on the epic | engineering manager |
 | the team can't solve something, or a model can't decide what you said | on the ticket | product manager |
 | an employee failed to answer | in that thread or on that ticket | product manager |
 | the employees reached the limit on messages | in that thread or on that ticket | engineering manager |
-| a usage limit is reached or a sign-in is refused, with how much waits and until when | in `#general` | engineering manager |
-| GitHub can't be reached for 10 minutes, or refuses the sign-in, and when that is over | in `#general` | engineering manager |
+| a usage limit is reached or a sign-in is refused, since when and until when, and what you can do: once for all projects | in `#help` | assistant |
+| no account is connected for a provider that work waits for, or the file with the sign-ins is damaged: once for all projects | in `#help` | assistant |
+| the remote of a project can't be reached for 10 minutes, or refuses the sign-in, and when that is over: once for all projects | in `#help` | assistant |
+| no provider is connected, and how to connect one | in `#help` | assistant |
 | the project's CI takes longer than 30 minutes | on that ticket | engineering manager |
 | no check has started in the project's CI within 10 minutes, so the suite on your machine is what counts | on the epic | engineering manager |
 | the whole suite runs on your machine for a task instead of in the project's CI, and why | on the task | engineering manager |
-| something is in the way in the project's folder | in `#general` | engineering manager |
 | no model could say who has to wake up | in `#general` | engineering manager |
 
 - It says what happened, what that holds up, and what you can do.
-- Each problem is one message, also after a restart. When it was over and comes back, it's told again. A provider's
-  problem is over when a run that was started after it began succeeds.
-- It wakes nobody and needs no model, so it also works while no model can be asked.
+- Each problem is one message, also after a restart. When it was over and comes back, it's told again. That of an
+  account is over as soon as it can be used again.
+- It wakes nobody but the dev lead where the table says so, and needs no model, so it also works while no model can be
+  asked.
 - What an employee asks you is its own message, also whether you agree to an epic. Nothing is written beside it.
 - `serve` prints all of it too.

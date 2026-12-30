@@ -12,19 +12,28 @@ from swarm_cafe.chat.search import FoundTicket
 from swarm_cafe.chat.team import HUMAN, INSTRUCTIONS, Team
 from swarm_cafe.core.shown import PROJECT_CI, Conflict, Found, Reviewed, Shown
 from swarm_cafe.repo.epics import Misfits
+from swarm_cafe.repo.worktrees import Compared
 from swarm_cafe.runner.commands import NAMES, called, listed, named
 from swarm_cafe.settings import Employee
-from swarm_cafe.workflow.types import CODER, SWARM, Level
+from swarm_cafe.workflow.order import in_words
+from swarm_cafe.workflow.types import CODER, GATES, SWARM, Level
 
 TEXTS = Path(__file__).with_name("texts")
 FIRST, LAST = 5, 20  # so many messages of a long thread are given, from its beginning and from its end
 
 
 def coder(
-    employee: Employee, task: Shown, conflicts: tuple[str, ...], ended: str | None, main: str | None = None
+    employee: Employee,
+    task: Shown,
+    conflicts: tuple[str, ...],
+    ended: str | None,
+    main: str | None = None,
+    *,
+    alone: bool = True,
 ) -> str:
-    """`ended`: how the last run for this task ended, if nothing was handed in. `main`: the version it brings in."""
-    parts = [*_who(employee), _what_it_is(task)]
+    """`ended`: how the last run for this task ended, if nothing was handed in. `main`: the version it brings in.
+    `alone`: the project has only one repository."""
+    parts = [*_who(employee), _what_it_is(task), *_where(task.repository, alone=alone)]
     if ended is not None:
         parts.append(
             "## Somebody has worked on it before\n\n"
@@ -51,8 +60,22 @@ def coder(
         parts.append("## It came back from its review\n\nFix all of this:\n\n" + "\n\n".join(map(_review, new)))
     parts += _notes(task)
     parts += _questions(task)
-    parts += [f"## What failed last\n\n{_block(failed)}" for failed in task.failed]
+    parts += [f"## What failed last\n\n{quoted(failed)}" for failed in task.failed]
     return _together(parts)
+
+
+def _where(repository: str | None, *, alone: bool) -> list[str]:
+    """In which repository a task works, when that isn't clear."""
+    if repository is None or alone and repository != GATES:
+        return []
+    if repository == GATES:
+        folder = f"`{'../' if alone else ''}{GATES}`"
+        what = (
+            f"It changes what the project's check or whole suite runs, in the folder {folder}. Only change files there."
+        )
+    else:
+        what = f"It's for the repository `{repository}`, which is the folder with that name. Only change files there."
+    return [f"## Where it works\n\n{what} Everything beside it is only for reading."]
 
 
 def _marks(sides: str) -> str:
@@ -73,37 +96,87 @@ def start(employee: Employee, epic: Shown, misfits: Misfits | None = None) -> st
     if misfits is None:
         return _asked(employee, what, epic)
     files = "\n".join(f"- {file}" for file in misfits.files)
+    show = " and ".join(f"`{command}`" for command in misfits.shows)
+    show += " shows a file of it" if len(misfits.shows) == 1 else " show a file of it"
     more = (
         f"## Main doesn't fit\n\nMain has moved to {misfits.main}, and what was changed in protected files for this "
         f"epic doesn't fit on that in these files:\n\n{files}\n\nSo the files here are still on an older main. Compare "
-        f"the epic with the latest one too: `git show {misfits.main}:<file>` shows a file of it. When the epic still "
-        "makes sense, start it all the same. You get this conflict to solve once everything is built."
+        f"the epic with the latest one too: {show}. When the epic still makes sense, "
+        "start it all the same. You get this conflict to solve once everything is built."
     )
     return _asked(employee, what, epic, more)
 
 
-def review(employee: Employee, there: Shown, commit: str, base: str, before: str | None, changed: list[str]) -> str:
-    """`before`: the commit that this role reviewed last, and `changed`: the files that differ since."""
+@dataclass(frozen=True)
+class Before:
+    """What a role reviewed last."""
+
+    commit: str
+    changed: Sequence[str]  # the files that differ since
+    since: Compared
+
+
+def review(employee: Employee, there: Shown, commit: str, all_of_it: Compared, before: Before | None) -> str:
+    """The commits are as agents can look them up."""
     what = f"Review {there.level} {there.id} at commit {commit}."
     if before is None:
-        return _asked(employee, f"{what} `git diff {base} {commit}` shows all that it changes.", there)
-    files = "\n".join(f"- {file}" for file in changed) or "Nothing of it is different."
+        shows = _shows(all_of_it, "shows all that it changes.", "show all that it changes")
+        return _asked(employee, f"{what} {shows}", there)
+    files = "\n".join(f"- {file}" for file in before.changed) or "Nothing of it is different."
     what += (
-        f" You have reviewed it before, at commit {before}. Only what was changed since is reviewed now, in "
+        f" You have reviewed it before, at commit {before.commit}. Only what was changed since is reviewed now, in "
         "these files:"
-        f"\n\n{files}\n\n`git diff {before} {commit} -- <file>` shows what. Look whether what you found then is right "
-        "now, and whether something else broke with it. The rest isn't reviewed again. "
-        f"`git diff {base} {commit}` shows all of it, where you need that to understand the changes."
+        f"\n\n{files}\n\n{_shows(before.since, 'shows what.', 'show what', ' -- <file>')} "
+        "Look whether what you found then is right now, and whether something else broke with it. The rest isn't "
+        "reviewed again. "
+        + _shows(
+            all_of_it,
+            "shows all of it, where you need that to understand the changes.",
+            "show all of it, where you need that to understand the changes",
+        )
     )
     return _asked(employee, what, there)
 
 
-def plan(employee: Employee, there: Shown) -> str:
+def with_order(request: str, names: Sequence[str], needs: Mapping[str, Sequence[str]]) -> str:
+    """For the review of an epic that changes several repositories. `names`: in the order of their merges."""
+    known = f"It follows from what they need of each other:\n\n{in_words(needs, [n for n in names if n != GATES])}"
+    if not needs:
+        known = "It's the one in the project's settings, since nobody has said there what they need of each other."
+    return (
+        f"{request.rstrip()}\n\n## The order of its merges\n\nWithout a plan of yours for the release, this order "
+        f"holds: {', '.join(f'`{name}`' for name in names)}. {known}"
+        "\n\nPlan the release when something has to happen in between, or when the order has to be another one.\n"
+    )
+
+
+def _shows(there: Compared, one: str, several: str, more: str = "") -> str:
+    """How to see what differs. `one` and `several` say of one command, or of what is listed, what it shows."""
+    if len(there.commands) == 1 and not there.text:
+        return f"`{there.commands[0]}{more}` {one}"
+    commands = "".join(f"\n- `{command}{more}`" for command in there.commands)
+    parts = [f"These {several}:\n{commands}"] if commands else []
+    if there.text:  # no command can show it there
+        parts.append(f"The change of the gates:\n\n{quoted(there.text)}")
+    return "\n\n".join(parts) + "\n\n"
+
+
+def plan(
+    employee: Employee, there: Shown, repositories: Sequence[str] = (), needs: Mapping[str, Sequence[str]] | None = None
+) -> str:
+    """`repositories`: those that a task can work in. `needs`: which others each of them needs, where that is known."""
     more: list[str] = []
+    if len(repositories) > 1:
+        what = ", which has what check and the whole suite run beside what each repository has itself"
+        names = "\n".join(f"- `{name}`{what if name == GATES else ''}" for name in repositories)
+        more.append(f"## The repositories\n\nEach task names one of these as its `repository`:\n\n{names}")
+        if needs:
+            known = in_words(needs, [name for name in repositories if name != GATES])
+            more.append(f"## What they need of each other\n\n{known}")
     if there.protected_failed is not None:
         more.append(
             "## Check fails\n\nThe product manager has changed protected files for this epic, and check fails since:"
-            f"\n\n{_block(there.protected_failed)}\n\nThe first task has to make check pass again, unless another "
+            f"\n\n{quoted(there.protected_failed)}\n\nThe first task has to make check pass again, unless another "
             "task of the epic does that already."
         )
     if not there.findings:
@@ -115,12 +188,13 @@ def plan(employee: Employee, there: Shown) -> str:
     return _asked(employee, what, there, *more)
 
 
-def conflict(employee: Employee, epic: Shown, there: Conflict) -> str:
+def conflict(employee: Employee, epic: Shown, there: Conflict, main: str) -> str:
+    """`main`: the version of it that comes in."""
     files = "\n".join(f"- {file} (yours)" for file in there.protected)
     others = [file for file in there.files if file not in there.protected]
     what = (
         f"Solve a conflict of epic {epic.id} with main. Both changed these protected files, which only you may change:"
-        f"\n\n{files}\n\nMain at {there.base} is merged into the files here. {_marks("the epic's branch and in main")} "
+        f"\n\n{files}\n\nMain at {main} is merged into the files here. {_marks("the epic's branch and in main")} "
         "Then use `swarm protect`. That ends your work."
     )
     if others:
@@ -128,13 +202,35 @@ def conflict(employee: Employee, epic: Shown, there: Conflict) -> str:
     return _asked(employee, what, epic)
 
 
-def fix(employee: Employee, epic: Shown, commit: str, base: str, failed: str, output: str, *, here: bool) -> str:
+def stories(employee: Employee, epic: Shown, wanted: Mapping[int, str]) -> str:
+    """`wanted`: what the owner agreed to, each with who wants it, by its number."""
+    listed = "\n\n".join(f"Change {number}:\n\n{quoted(text)}" for number, text in wanted.items())
+    what = (
+        f"Change the stories of epic {epic.id}. It's built already, and somebody wants a large change on its merge "
+        "request. The owner agreed to that, and what they said is among the questions and answers. Nothing of it is "
+        "built before the epic and its stories say it.\n\nFirst show the owner what they would say then, with "
+        '`swarm ask owner "<the new text of all that changes>"`. After a clear yes, change the protected files that '
+        "have to say something else now, commit that with `swarm protect`, and use "
+        '`swarm epic <file> --agreed "<the owner\'s words>"`. That ends your work, and the dev_lead plans it. When '
+        "they want it otherwise, ask again.\n\nWhen they don't want a change any more after seeing the text, use "
+        '`swarm turn-down <number of the change> "<the owner\'s words>"`. Whoever asked for it gets these words as the '
+        "answer. Before that, put back what you've changed for it in protected files, also what is committed already. "
+        "Then go on with the other changes. When none is left, that ends your work, and the epic goes on as it was."
+        "\n\nThe stories are built, so a new rule needs a new story. A rule that is "
+        "there can say something else, and keeps its number."
+    )
+    return _asked(employee, what, epic, f"## What is wanted on the merge request\n\n{listed}")
+
+
+def fix(
+    employee: Employee, epic: Shown, commit: str, all_of_it: Compared, failed: str, output: str, *, here: bool
+) -> str:
     """`failed`: the gate that did, and `output` what it said. `here`: the whole suite runs on the machine."""
     called = {"check": "check", PROJECT_CI: "the project's own CI"}.get(failed, "the whole suite")
     what = (
         f"Test epic {epic.id}: {called} failed on it, at commit {commit}. Find out why. Put right what is "
-        f"small, and use `swarm hand-in`. Hand in everything else with `swarm problems`. `git diff {base} {commit}` "
-        "shows all that the epic changes."
+        f"small, and use `swarm hand-in`. Hand in everything else with `swarm problems`. "
+        + _shows(all_of_it, "shows all that the epic changes.", "show all that the epic changes").rstrip()
     )
     if failed == PROJECT_CI and here:
         what += " The whole suite has passed on the machine, so look for what is different there."
@@ -148,7 +244,7 @@ def fix(employee: Employee, epic: Shown, commit: str, base: str, failed: str, ou
             " In this project the whole suite only runs in its own CI, after you have handed in. So before that, run "
             "the tests that failed with `swarm run`."
         )
-    more = [f"## What {called} said\n\n{_block(output)}"] if output else []
+    more = [f"## What {called} said\n\n{quoted(output)}"] if output else []
     return _asked(employee, what, epic, *more)
 
 
@@ -237,7 +333,7 @@ def _working(there: Working) -> str:
             " The files here are a copy of the files there as they are now, also with what isn't committed yet. What "
             "you change here doesn't get there."
         )
-    return f"{said} This is the end of what you've said and done there:\n\n{_block(there.end)}" if there.end else said
+    return f"{said} This is the end of what you've said and done there:\n\n{quoted(there.end)}" if there.end else said
 
 
 def meanwhile(ticket: Shown, said: Sequence[reading.Message], me: str, team: Team) -> str:
@@ -252,8 +348,16 @@ def with_instructions(request: str, wanted: Sequence[str]) -> str:
     """What the owner wrote in `#instructions` comes last. It applies to everybody, whatever they do."""
     if not wanted:
         return request
-    said = "\n\n".join(_block(one) for one in wanted)
+    said = "\n\n".join(quoted(one) for one in wanted)
     return f"{request.rstrip()}\n\n## What the owner wants from everybody\n\n{said}\n"
+
+
+def with_requirements(request: str, required: str) -> str:
+    """For who plans and builds. `required`: as the settings have it."""
+    if not required.strip():
+        return request
+    what = "What has to be observed in this project when something is merged or released"
+    return f"{request.rstrip()}\n\n## What the project requires\n\n{what}:\n\n{quoted(required.strip())}\n"
 
 
 def _news(there: News, me: str, team: Team) -> str:
@@ -309,7 +413,7 @@ def found(there: Sequence[FoundInChat], me: str, team: Team) -> str:
     said: list[str] = []
     for one in there:
         if isinstance(one, FoundTicket):
-            said.append(f"{one.level.capitalize()} {one.id}: {one.title}\n\n{_block(one.text)}")
+            said.append(f"{one.level.capitalize()} {one.id}: {one.title}\n\n{quoted(one.text)}")
         else:
             where = str(one.place)
             said.append(f"{where[0].upper()}{where[1:]}: {message(one, me, team)}")
@@ -334,7 +438,7 @@ def message(one: reading.Message, me: str, team: Team, *, new: bool = False, mus
         about.append(f"replaced by {one.replaced_by}")
     about += [f"{emoji} from {who(name)}" for name, emoji in one.reactions]
     more = f" ({'; '.join(about)})" if about else ""
-    return f"Message {one.id} from {who(one.author)}{more}:\n\n{_block(one.text)}"
+    return f"Message {one.id} from {who(one.author)}{more}:\n\n{quoted(one.text)}"
 
 
 # ---- the parts of all of them ---------------------------------------------------------------------------------------
@@ -382,7 +486,7 @@ def _around(there: Shown) -> list[str]:
         parts.append("## What CI fixed\n\n" + "\n".join(f"- {fix}" for fix in there.small_fixes))
     parts += _notes(there)
     parts += _questions(there)
-    parts += [f"## What failed last\n\n{_block(failed)}" for failed in there.failed]
+    parts += [f"## What failed last\n\n{quoted(failed)}" for failed in there.failed]
     return parts
 
 
@@ -439,6 +543,6 @@ def _questions(there: Shown) -> list[str]:
     return ["## Questions and answers\n\n" + "\n\n".join(said)]
 
 
-def _block(text: str) -> str:
+def quoted(text: str) -> str:
     """Indented, since the text can have any fence in it."""
     return "\n".join(f"    {line}" for line in text.splitlines())

@@ -4,6 +4,7 @@ What the swarm needs of it is on Git's command line, since it ignores your own s
 files that the project gives to it, so nobody else has to have it.
 """
 
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -27,26 +28,36 @@ _FILTERS = {
     # lines that Git has instead of the content, and nobody would find them once that is a file of Git LFS again
     "merge.lfs.driver": "false",
 }
+_OVER_SSH = re.compile(r"ssh://(?:[^@/]*@)?([^:/]+)(?::\d+)?/(.*)|(?:[^@/:]*@)?([^:/]+):(?!//)(.*)")
 # a line of a .gitattributes, or a macro in it
 _GIVEN = r"^[[:space:]]*[^#[:space:]].*[[:space:]]filter=lfs([[:space:]]|$)"
 
 
 def settings(address: str) -> dict[str, str]:
-    """For everything that Git does with this project. `address`: its own, which begins with `https://` or `file://`.
+    """For everything that Git does with this repository. `address`: its own.
 
-    A `.lfsconfig` in the project can name other servers. These here win, so nothing is ever asked or sent there."""
-    there = address if address.startswith("file:") else f"{address}/info/lfs"
-    asks = {} if there.startswith("file:") else {f"lfs.{there}.access": "basic"}  # with the sign-in from the beginning
+    A `.lfsconfig` in the project can name other servers. These here win, so nothing is ever asked or sent there. Over
+    SSH, Git LFS asks the same machine there where the files are."""
+    over_the_web = address.startswith(("https://", "http://"))
+    there = f"{address}/info/lfs" if over_the_web else address
+    asks = {f"lfs.{there}.access": "basic"} if over_the_web else {}  # with the sign-in from the beginning
     return _FILTERS | asks | {
         "lfs.url": there,
         "lfs.pushurl": there,
-        f"lfs.{there}.locksverify": "false",
+        f"lfs.{_web_form(there)}.locksverify": "false",
         "lfs.skipdownloaderrors": "false",
         "lfs.allowincompletepush": "false",
         "lfs.transfer.maxretries": "1",  # the swarm's own tries are the ones that count
         # by this name, `git lfs push` knows what of main is there already
         "remote.origin.url": address,
     }  # fmt: skip
+
+
+def _web_form(address: str) -> str:
+    """How Git LFS names a server in its settings, also one that it reaches over SSH."""
+    if found := _OVER_SSH.fullmatch(address):
+        return f"https://{found[1] or found[3]}/{(found[2] or found[4]).lstrip('/')}"
+    return address
 
 
 def uses_lfs(central: Central, commit: str) -> bool:
@@ -76,12 +87,6 @@ def push(central: Central, commit: str) -> None:
     """What the project doesn't have yet of the files in this commit and those before it."""
     if _uses(central.git, commit):
         central.reach("lfs", "push", "origin", commit)
-
-
-def push_to_folder(central: Git, commit: str) -> None:
-    """The same for a project in a folder, into what is beside its repository."""
-    if _uses(central, commit):
-        central.run("lfs", "push", "origin", commit)
 
 
 def problems(central: Central) -> list[str]:

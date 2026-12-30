@@ -7,11 +7,11 @@ from typing import Any
 import pytest
 
 from swarm_cafe.repo.git import Git
-from swarm_cafe.workflow.types import CI_AGENT, DEV_LEAD
+from swarm_cafe.workflow.types import CI_AGENT, DEV_LEAD, PRODUCT_MANAGER
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
 from tests.support.fake_github import FakeGitHub, Request
-from tests.support.swarms import HAND_IN, HOLD, SwarmUnderTest, does, says
+from tests.support.swarms import HAND_IN, HOLD, SwarmUnderTest, does, gives, says
 
 ONE, TWO = f"echo one > one\n{HAND_IN}", f"echo two > two\n{HAND_IN}"
 AGAIN = "Please approve"
@@ -259,7 +259,7 @@ def waiting(there: SwarmUnderTest, github: FakeGitHub) -> tuple[int, list[int]]:
 
 @pytest.mark.rule("R7.4-7")
 def test_a_requested_change_sends_the_epic_back_and_its_merged_after_the_fix(there: SwarmUnderTest, github: FakeGitHub):
-    """No model has to say whether it asks for one."""
+    """No model has to say whether it asks for one, only how much it changes."""
     epic, _ = waiting(there, github)
     request = request_of(github, epic)
     github.ci = lambda commit: github.check("verify", commit, "success")
@@ -267,7 +267,7 @@ def test_a_requested_change_sends_the_epic_back_and_its_merged_after_the_fix(the
     until_done(there, epic)
     ((what,),) = there.all("SELECT what FROM finding WHERE ticket = ?", epic)
     assert what == "bob: Too short\n\none:1: Say more here"
-    assert "mr-changes-requested" in there.moves(epic) and decisions(there) == 0
+    assert "mr-changes-requested" in there.moves(epic) and decisions(there) == 1
     assert request.asked == ["bob"] and reviews(github) == ["CHANGES_REQUESTED"]
     assert request.merged_as is not None and failures(there) == [] and answers(github, request.number) == []
 
@@ -322,6 +322,281 @@ def test_after_a_crash_nobody_is_asked_twice(there: SwarmUnderTest, github: Fake
     assert len(answers(github, number)) == 1
 
 
+# ---- changes that aren't small --------------------------------------------------------------------------------------
+
+YES = says({"import-wanted": True, "drop-wanted": False})
+NO = says({"import-wanted": False, "drop-wanted": True})
+
+
+def sized(what: str, size: str) -> str:
+    return f"{what}\n\n{says({'size': size})}"
+
+
+def wants(there: SwarmUnderTest, github: FakeGitHub, how: str, what: str) -> tuple[int, Request, list[int]]:
+    """An epic on whose pull request Bob wants a change. CI hasn't ended there."""
+    epic, checks = waiting(there, github)
+    request = request_of(github, epic)
+    if how == "a review":
+        github.review("bob", request.number, "CHANGES_REQUESTED", what)
+    else:
+        github.comment("bob", request.number, what)
+    return epic, request, checks
+
+
+def requests(there: SwarmUnderTest) -> list[tuple[Any, ...]]:
+    return there.all("SELECT state, size FROM change_request ORDER BY id")
+
+
+def asked_of_you(there: SwarmUnderTest, epic: int) -> str:
+    until_it_waits(there, epic)
+    query = "SELECT r.text FROM ticket t JOIN result r ON r.id = t.question WHERE t.id = ? AND r.asked = 'owner'"
+    return there.one(query, epic)
+
+
+HOWS = pytest.mark.parametrize("how", ["a review", "a comment"])
+
+
+@pytest.mark.rule("R7.4-9")
+@HOWS
+def test_a_small_one_becomes_a_finding(there: SwarmUnderTest, github: FakeGitHub, how: str):
+    """You aren't asked."""
+    epic, request, _ = wants(there, github, how, sized("Rename it", "small"))
+    github.ci = lambda commit: github.check("verify", commit, "success")
+    until_done(there, epic)
+    assert "interfered" not in there.moves(epic)
+    assert requests(there) == [("finding", "small")] and answers(github, request.number) == []
+    ((what,),) = there.all("SELECT what FROM finding WHERE ticket = ?", epic)
+    assert what.startswith("bob: Rename it") and decisions(there) == 1
+
+
+@pytest.mark.rule("R7.4-9")
+@HOWS
+def test_an_unclear_one_asks_you_and_nothing_moves(there: SwarmUnderTest, github: FakeGitHub, how: str):
+    epic, request, (check,) = wants(there, github, how, sized("Make it nicer", "unclear"))
+    said = asked_of_you(there, epic)
+    assert "bob wants a change" in said and "> Make it nicer" in said and "clear" in said
+    assert there.all("SELECT 1 FROM finding") == [] and requests(there) == [("open", "unclear")]
+    github.ends(check, "success")
+    some_turns(there, github)
+    assert there.state(epic) == "blocked" and request.merged_as is None
+    github.ci = lambda commit: github.check("verify", commit, "success")
+    there.you(f"#{epic}", f"Yes, with a colour\n\n{YES}")
+    until_done(there, epic)
+    ((what, fix),) = there.all("SELECT what, fix FROM finding WHERE ticket = ?", epic)
+    assert what.startswith("bob: Make it nicer") and "Yes, with a colour" in fix
+    assert request.merged_as is not None and failures(there) == []
+
+
+@pytest.mark.rule("R7.4-9")
+@HOWS
+def test_a_large_one_changes_nothing_until_you_agree(there: SwarmUnderTest, github: FakeGitHub, how: str):
+    epic, request, (check,) = wants(there, github, how, sized("Use a database", "large"))
+    said = asked_of_you(there, epic)
+    assert "bob wants a change" in said and "> Use a database" in said and "changes the stories with you first" in said
+    github.ends(check, "success")
+    some_turns(there, github)
+    assert there.state(epic) == "blocked" and request.merged_as is None and len(there.tasks(epic)) == 1
+    assert there.all("SELECT 1 FROM finding") == [] and requests(there) == [("open", "large")]
+    assert there.one("SELECT max(number) FROM version") == 1
+
+
+@pytest.mark.rule("R7.4-7", "R7.4-9")
+def test_a_question_beside_an_unclear_one_is_only_answered(there: SwarmUnderTest, github: FakeGitHub):
+    """You're asked about Bob's comment alone, and only he hears that it's being looked at."""
+    epic, _ = waiting(there, github)
+    number = request_of(github, epic).number
+    each = says({"mr-findings": True, "asks": False, "size": {"1": "none", "2": "unclear"}})
+    with github._lock:  # both are there before the next look  # pyright: ignore[reportPrivateUsage]
+        github.comment("carol", number, asks("Why a file?", "It is the simplest"))
+        github.comment("bob", number, asks("Make it nicer", model=each))
+    said = asked_of_you(there, epic)
+    assert "bob wants a change" in said and "carol" not in said and "Why a file?" not in said
+    assert requests(there) == [("no_change", None), ("open", "unclear")]
+    there.until(lambda: len(answers(github, number)) == 2)
+    (looked_at,) = [one for one in answers(github, number) if "looked at" in one]
+    (answer,) = [one for one in answers(github, number) if one != looked_at]
+    assert "@bob" in looked_at and "It is the simplest" in answer
+
+
+@pytest.mark.rule("R4.2-7")
+def test_the_story_that_comes_of_it_is_planned_and_built(there: SwarmUnderTest, github: FakeGitHub):
+    epic, request, _ = wants(there, github, "a comment", sized("Use a database", "large"))
+    asked_of_you(there, epic)
+    github.ci = lambda commit: github.check("verify", commit, "success")
+    there.you(f"#{epic}", f"Yes\n\n{YES}")
+    there.until(lambda: "another story" in asked_of_you(there, epic))
+    there.you(f"#{epic}", "Yes")
+    until_done(there, epic)
+    assert there.one("SELECT count(*) FROM ticket WHERE level = 'story' AND state = 'done'") == 2
+    assert requests(there) == [("stories", "large")] and there.all("SELECT 1 FROM finding") == []
+    assert request.merged_as is not None and failures(there) == [] and len(there.tasks(epic)) == 2
+
+
+def new_text(epic: int, rule: str) -> str:
+    there = {"title": "Files", "text": "What it does", "rules": {"1": rule}}
+    return gives("epic.json", {"ticket": epic, "title": "An epic", "text": "It has a database", "stories": [there]})
+
+
+@pytest.mark.rule("R7.4-9", "R4.2-7")
+def test_after_your_yes_the_stories_change_first(there: SwarmUnderTest, github: FakeGitHub):
+    """The product manager shows you the new text. Only after a yes to that, it's written, planned and built."""
+    epic, request, _ = wants(there, github, "a review", sized("Use a database", "large"))
+    asked_of_you(there, epic)
+    text = new_text(epic, "It is in a database")
+    write = f'{text}\nswarm epic "$HOME/epic.json"'
+    there.script(
+        PRODUCT_MANAGER,
+        epic,
+        f"{write} --agreed Yes || true\n{write} || true\nswarm ask owner 'It would have a database'\n"
+        f"next run\n{write} --agreed 'Yes, like that'\nnext run\nas usual",
+    )
+    github.ci = lambda commit: github.check("verify", commit, "success")
+    there.you(f"#{epic}", f"Good idea\n\n{YES}")
+    there.until(lambda: "It would have a database" in asked_of_you(there, epic))
+    assert there.one("SELECT max(number) FROM version") == 1 and len(there.tasks(epic)) == 1
+    heard = there.heard(epic, role=PRODUCT_MANAGER)
+    assert "the owner hasn't seen it yet" in heard and "ask the owner first" in heard
+    told = there.requests(epic, role=PRODUCT_MANAGER)[0]
+    assert "bob: Use a database" in told and "Good idea" in told
+    there.you(f"#{epic}", "Yes, like that")
+    until_done(there, epic)
+    texts = there.all(
+        "SELECT v.text, a.ticket IS NOT NULL FROM version v LEFT JOIN agreement a "
+        "ON a.ticket = v.ticket AND a.version = v.number WHERE v.ticket = ? ORDER BY number",
+        epic,
+    )
+    assert texts[-1] == ("It has a database", 1)
+    tasks = there.tasks(epic)
+    assert len(tasks) > 1
+    written = there.one("SELECT max(event) FROM version WHERE ticket = ?", epic)
+    assert written < there.one("SELECT min(event) FROM version WHERE ticket = ?", tasks[1])
+    assert request.merged_as is not None and failures(there) == []
+
+
+@pytest.mark.rule("R7.4-9")
+@HOWS
+@pytest.mark.parametrize("size", ["unclear", "large"])
+def test_you_turn_it_down(there: SwarmUnderTest, github: FakeGitHub, how: str, size: str):
+    """It says there why, and the epic goes on."""
+    epic, request, (check,) = wants(there, github, how, sized("Use a database", size))
+    asked_of_you(there, epic)
+    github.ends(check, "success")
+    there.you(f"#{epic}", f"No, @pam wants files\n\n{NO}")
+    if how == "a review":  # it still holds up the merge on GitHub's side, until Bob takes it back
+        there.until(lambda: len(answers(github, request.number)) == 2)
+        github.review("bob", request.number, "APPROVED")
+    until_done(there, epic)
+    first, second = answers(github, request.number)
+    assert "looked at" in first and "turned down" in second and "No, Pam wants files" in second
+    assert requests(there) == [("declined", size)] and there.all("SELECT 1 FROM finding") == []
+    assert request.merged_as is not None and len(there.tasks(epic)) == 1
+
+
+@pytest.mark.rule("R7.4-9")
+def test_you_turn_it_down_after_you_have_seen_the_text(there: SwarmUnderTest, github: FakeGitHub):
+    """The product manager hands in your no. Bob gets your words, and the epic is merged as it was."""
+    epic, request, (check,) = wants(there, github, "a comment", sized("Use a database", "large"))
+    asked_of_you(there, epic)
+    change = there.one("SELECT id FROM change_request")
+    there.script(
+        PRODUCT_MANAGER,
+        epic,
+        "swarm ask owner 'It would have a database'\nnext run\n"
+        "swarm turn-down || true\nswarm turn-down 999 No || true\n"
+        "echo database > docs/design/T2.md\nswarm turn-down 999 No || true\nrm docs/design/T2.md\n"
+        # and it has the time to end its turn, since what it cost comes at the very end
+        f"swarm turn-down {change} 'No, @pam, files are enough' && sleep 1 && echo Bye\nnext run\nas usual",
+    )
+    github.ends(check, "success")  # it's the same commit at the end
+    there.you(f"#{epic}", f"Good idea\n\n{YES}")
+    there.until(lambda: "It would have a database" in asked_of_you(there, epic))
+    there.you(f"#{epic}", "No, files are enough")
+    until_done(there, epic)
+    heard = there.heard(epic, -2, PRODUCT_MANAGER)
+    assert "Use `swarm turn-down <number of the change>" in heard and "there is no change 999" in heard
+    assert "Commit that with `swarm protect` first" in heard
+    assert "You're finished" in heard and "Bye" in heard.splitlines()
+    assert f"Change {change}:\n\n    bob: Use a database" in there.requests(epic, -2, PRODUCT_MANAGER)[0]
+    looked_at, agreed, turned_down = answers(github, request.number)
+    assert "looked at" in looked_at and "agreed to" in agreed
+    assert "turned down" in turned_down and "No, Pam, files are enough" in turned_down
+    assert requests(there) == [("declined", "large")] and len(there.tasks(epic)) == 1
+    assert request.merged_as is not None and failures(there) == []
+
+
+@pytest.mark.rule("R7.4-9")
+@pytest.mark.parametrize("answer", ["I don't know", {"size": "tiny"}, {"size": True}])
+def test_an_answer_nobody_can_read_is_unclear(there: SwarmUnderTest, github: FakeGitHub, answer: Any):
+    epic, _, _ = wants(there, github, "a review", f"Rename it\n\n{says(answer)}")
+    assert "> Rename it" in asked_of_you(there, epic)
+    assert requests(there) == [("open", "unclear")] and decisions(there) == 1
+
+
+def test_without_an_answer_of_a_model_its_unclear_too(there: SwarmUnderTest, github: FakeGitHub):
+    epic, _, _ = wants(there, github, "a review", f"Rename it\n\n{says('fail "it broke"')}")
+
+    def asked() -> bool:
+        there.move_clock(1)
+        return there.state(epic) == "blocked"
+
+    there.until(asked)
+    assert requests(there) == [("open", "unclear")] and decisions(there) == 3
+
+
+@pytest.mark.rule("R7.4-9")
+@HOWS
+@pytest.mark.parametrize("size", ["unclear", "large"])
+def test_the_author_hears_that_it_is_looked_at(there: SwarmUnderTest, github: FakeGitHub, how: str, size: str):
+    """Once, and later what was decided."""
+    epic, request, _ = wants(there, github, how, sized("Make it nicer", size))
+    asked_of_you(there, epic)
+    there.until(lambda: answers(github, request.number))
+    there.close()
+    there.restart()
+    some_turns(there, github)
+    (said,) = answers(github, request.number)
+    assert "@bob, " in said and "being looked at" in said
+    there.script(PRODUCT_MANAGER, epic, HOLD)
+    there.you(f"#{epic}", f"Yes\n\n{YES}")
+    there.until(lambda: len(answers(github, request.number)) == 2)
+    assert "agreed" in answers(github, request.number)[1]
+
+
+@pytest.mark.rule("R7.4-9")
+def test_an_empty_review_is_asked_about_there(there: SwarmUnderTest, github: FakeGitHub):
+    """No model gets it, and you don't either."""
+    epic, request, _ = wants(there, github, "a review", "")
+    until_it_waits(there, epic)
+    there.until(lambda: answers(github, request.number))
+    assert "What should change?" in answers(github, request.number)[0] and decisions(there) == 0
+    assert there.moves(epic)[-1] == "needs-explanation"
+
+
+@pytest.mark.rule("R7.4-9")
+def test_nothing_is_merged_while_you_are_asked(there: SwarmUnderTest, github: FakeGitHub):
+    """Also not while a model still has to say how much it is. Another epic goes on."""
+    held = f"Make it nicer\n\n{says('wait')}"
+    epic, request, (check,) = wants(there, github, "a review", held)
+    github.ends(check, "success")
+    there.until_held()
+    some_turns(there, github)
+    assert there.state(epic) == "ci" and request.merged_as is None
+    there.let_go()  # the usual answer is that it's small
+    github.ci = lambda commit: github.check("verify", commit, "success")
+    until_done(there, epic)
+    second = there.epic(TWO)
+    github.ci = lambda commit: None
+    there.until(lambda: any(one.branch == f"swarm/epic-{second}" for one in github.requests.values()))
+    other = request_of(github, second)
+    github.review("bob", other.number, "CHANGES_REQUESTED", sized("Why not three?", "unclear"))
+    asked_of_you(there, second)
+    github.check("verify", other.head, "success")
+    third = there.epic(f"echo three > three\n{HAND_IN}")
+    github.ci = lambda commit: github.check("verify", commit, "success")
+    until_done(there, third)
+    assert there.state(second) == "blocked" and other.merged_as is None
+
+
 # ---- questions ------------------------------------------------------------------------------------------------------
 
 ONLY_ASKS = says({"mr-findings": False, "asks": True})
@@ -362,6 +637,17 @@ def test_the_dev_lead_answers_a_question(there: SwarmUnderTest, github: FakeGitH
     assert decisions(there) == 1 and there.state(epic) == "ci"
 
 
+@pytest.mark.rule("R9.3-6")
+def test_a_requirement_reaches_the_dev_lead_like_a_question(there: SwarmUnderTest, github: FakeGitHub):
+    """Which adds it, and says so under the comment."""
+    epic, _ = waiting(there, github)
+    number = request_of(github, epic).number
+    lines = "swarm require 'Velvet approves each merge' --source 'bob, on the pull request'\nswarm message {here} Added"
+    github.comment("bob", number, "\n\n".join(["Velvet approves every merge here.", ONLY_ASKS, does(lines)]))
+    there.until(lambda: answers(github, number))
+    assert "- Velvet approves each merge (bob, on the pull request)" in there.home.requirements.read_text()
+
+
 def test_a_question_doesnt_hold_up_the_merge(there: SwarmUnderTest, github: FakeGitHub):
     epic, (check,) = waiting(there, github)
     request = request_of(github, epic)
@@ -387,7 +673,8 @@ def test_a_question_is_answered_while_the_epic_is_built(there: SwarmUnderTest, g
     github.comment("bob", number, asks("Why a file?", "It is the simplest"))
     there.until(lambda: answers(github, number))
     assert there.state(epic) == "in_progress"
-    assert there.all("SELECT transitions FROM llm_question WHERE comment IS NOT NULL") == [("[]",)]
+    query = "SELECT q.transitions FROM llm_question q JOIN change_request r ON r.id = q.comment AND r.kind = 'comment'"
+    assert there.all(query) == [("[]",)]
 
 
 @pytest.mark.parametrize("point", ["message sent", "reply sent"])

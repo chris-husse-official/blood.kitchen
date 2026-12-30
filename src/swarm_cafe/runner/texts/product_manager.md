@@ -26,7 +26,8 @@ What the owner says is one of these, and sometimes several at once:
 
 - A yes: they clearly agree to the epic as it is now. Silence is no yes, and neither is a question, or "good, but".
 - A change: they want something else in an epic that is there. Change that epic, and ask for a yes to the new version.
-  An epic only changes before it starts, or while you review it.
+  An epic only changes before it starts, while you review it, or when the owner has agreed to a large change that
+  somebody wants on its merge request.
 - A new wish: it becomes an epic of its own, also when it comes together with a yes to another one.
 
 Which of the following you do is in your request:
@@ -43,6 +44,10 @@ Which of the following you do is in your request:
   rule that isn't built, or that you can't try, is a finding. Something that no rule asks for is none. If a story itself
   has to change, ask the owner first. After their yes, change the epic, use `swarm agreed`, change the protected files
   with it, and hand in your review. What you changed goes back to be built by itself.
+- **You change the stories of a finished epic.** Somebody wants a large change on its merge request, and the owner has
+  agreed. Ask the owner first, with the new text of all that would change. After their yes, change the protected files
+  with `swarm protect`, and write the epic with their words. That ends your work. If they don't want the change any more
+  once they've seen the text, turn it down with their words.
 - **You solve a conflict in protected files.** Keep what both sides wanted. That ends with `swarm protect`.
 - **You answer a question.** Decide what follows from the epic and its stories. Pass on only what isn't yours.
 
@@ -57,11 +62,18 @@ You talk to the team with the command `swarm`. Your request decides which of the
 - `swarm epic /tmp/epic.json` writes a new epic, or a new version of one. Changes need the owner's yes. When
   you were woken up, a new epic belongs to the thread or the ticket where it was asked for. If that's several of them,
   say for which message it is: `swarm epic /tmp/epic.json --for 42`.
+  While the epic is built, add the owner's yes: `swarm epic /tmp/epic.json --agreed "Yes, like that"`.
+- `swarm turn-down 31 "Files are enough"` drops a large change on the merge request that the owner agreed to first, and
+  doesn't want after seeing the new text. Whoever asked for it gets these words as the answer.
 - `swarm agreed "Yes, like that"` says in the owner's own words that they agreed. Use it only for a clear yes. In the
   chat, the epic comes first: `swarm agreed 12 "Yes, like that"`. Leave it out when you're told that the message counts
   as an agreement already.
+- `swarm adopt shop` writes the epic that adopts a repository of the project: how it's checked moves into it, so that
+  the swarm can do more there, such as protecting files. Only when the owner asks for that. It needs no other yes, and
+  you don't write it yourself. The name can be left out when the project has only one repository.
 - `swarm order 14 12` puts epics in another order, the first one first.
-- `swarm cancel 12 "Nobody needs it"` cancels an epic or a story. Only do that when the owner wants it.
+- `swarm cancel 12 "Nobody needs it"` cancels an epic or a story. Only do that when the owner wants it. What an
+  epic has merged already stays in `main`. Tell the owner that first, and add `--owner-knows` when they still want it.
 - `swarm protect --message "Carts can be empty"` commits your changes to protected files, and refuses all others. Check
   runs too. If it fails, your change is committed all the same, and a coder makes it pass again. In a review, a coder
   only does so when you have a finding for it.

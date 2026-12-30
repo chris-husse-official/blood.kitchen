@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from swarm_cafe.core.core import ProviderWait, Waiting
+from swarm_cafe.core.core import Waiting
 from swarm_cafe.core.handin import NotAllowed
 from swarm_cafe.core.inputs import (
     Checked,
@@ -17,9 +17,9 @@ from swarm_cafe.core.inputs import (
     Commit,
     FailedTry,
     GateEnded,
+    GivenUp,
     Interrupted,
     MergeResult,
-    ProviderReady,
     Reply,
     RunEnded,
     RunStarted,
@@ -81,7 +81,7 @@ def saved_at(running: Running, event: int) -> datetime:
 # ---- how work ends --------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("reason", ["stopped", "crashed", "usage_limit", "sign_in", "moved_on"])
+@pytest.mark.parametrize("reason", ["stopped", "crashed", "moved_on"])
 def test_an_interruption_ends_the_work_and_is_no_try(running: Running, reason: str):
     task = a_task(running)
     for _ in range(4):  # more often than a task may fail
@@ -248,86 +248,82 @@ def test_a_run_whose_ticket_has_moved_on_ends_without_a_try(running: Running):
     assert running.facts(task).counts.tries == 0
 
 
-# ---- providers ------------------------------------------------------------------------------------------------------
+# ---- halted sessions ------------------------------------------------------------------------------------------------
 
 
-def test_a_usage_limit_holds_up_the_provider(running: Running):
+def halts(running: Running, ticket: int, run: int) -> None:
+    given: dict[str, Any] = {"how": "interrupted", "why": "its account is used up", "halted": f"halted/{run}"}
+    running.hand(RunEnded, ticket, run=run, **given)
+    running.run()
+
+
+@pytest.mark.rule("R11.2-2")
+def test_the_work_of_a_halted_run_is_not_over(running: Running):
+    """Neither is it a try. The next run goes on with the session, once."""
     task = a_task(running)
     run = starts(running, task)
-    given: dict[str, Any] = {"how": "interrupted", "then": interrupted(task, "usage_limit")}
-    event = running.hand(RunEnded, task, run=run, **given)
-    until = saved_at(running, event) + timedelta(minutes=15)
-    assert running.core.providers_waiting() == {"claude": ProviderWait("usage_limit", until)}
-    assert running.facts(task).counts.tries == 0
-    running.restart()
-    assert "claude" in running.core.providers_waiting()
-    running._now = until  # pyright: ignore[reportPrivateUsage]
-    assert running.core.providers_waiting() == {}
-    known = running._now + timedelta(hours=3)  # pyright: ignore[reportPrivateUsage]
-    running.hand(RunEnded, task, run=starts(running, task), provider_until=known, **given)
-    assert running.core.providers_waiting() == {"claude": ProviderWait("usage_limit", known)}
-    running.hand(RunEnded, task, run=starts(running, task), **given)  # another run that couldn't say when
-    assert running.core.providers_waiting() == {"claude": ProviderWait("usage_limit", known)}
-
-
-def test_a_refused_sign_in_waits_until_the_provider_is_ready(running: Running):
-    task = a_task(running)
-    for reason in ("sign_in", "usage_limit"):  # a limit doesn't make a sign-in work again
-        run = starts(running, task)
-        then = interrupted(task, reason)
-        running.hand(RunEnded, task, run=run, how="interrupted", then=then, provider_until=None)
-    running._now = LATER  # pyright: ignore[reportPrivateUsage]
-    assert running.core.providers_waiting() == {"claude": ProviderWait("sign_in", None)}
-    running.hand(ProviderReady, provider="other")
-    assert "claude" in running.core.providers_waiting()
-    running.hand(ProviderReady, provider="claude")
-    assert running.core.providers_waiting() == {}
-
-
-@pytest.mark.parametrize("reason", ["usage_limit", "sign_in"])
-def test_a_problem_of_a_provider_is_the_same_until_a_new_run_succeeds(running: Running, reason: str):
-    """One that was going on already when it began says nothing about it."""
-    world = World()
-    tasks = [world.task(world.story(world.epic()), "in_progress") for _ in range(2)]
-    running.save(world)
-    first, other = (starts(running, task) for task in tasks)
-
-    def breaks(run: int) -> str:
-        then = interrupted(tasks[0], reason)
-        running.hand(RunEnded, tasks[0], run=run, how="interrupted", then=then)
-        return name()
-
-    def name() -> str:
-        return running.core.trouble("claude", running.core.providers_waiting()["claude"])
-
-    began = breaks(first)
-    running.hand(RunEnded, tasks[1], run=other, how="handed_in")
-    assert name() == began
-    running.restart()
-    assert name() == began
-    running.hand(ProviderReady, provider="claude")  # as each start does for a sign-in
-    assert breaks(starts(running, tasks[0])) == began
-    work = running.core.work(tasks[1])
+    work = running.core.work(task)
     assert work is not None
-    running.hand(RunEnded, tasks[1], run=starts(running, tasks[1], work.id), how="handed_in")
-    assert breaks(starts(running, tasks[0])) != began
+    halts(running, task, run)
+    for _ in range(2):
+        assert running.core.work(task) == work and running.core.open_runs() == []
+        assert running.facts(task).counts.tries == 0
+        (there,) = running.core.halted()
+        assert (there.run, there.work, there.ticket) == (run, work.id, task)
+        assert (there.role, there.employee, there.account) == ("coder", "Ada", "claude")
+        assert (there.file, there.folder) == ("runs/1.ndjson", f"halted/{run}")
+        running.restart()
+    how: dict[str, Any] = {"provider": "claude", "model": "opus", "effort": "high", "file": "runs/1.ndjson"}
+    again = running.hand(RunStarted, task, work=work.id, continues=run, **how)
+    assert running.core.halted() == [] and [one.id for one in running.core.open_runs()] == [again]
+    refused(running, "still going on", RunStarted, task, work=work.id, continues=run, **how)
+    halts(running, task, again)
+    assert [one.run for one in running.core.halted()] == [again]
 
 
-def test_a_reset_without_a_time_zone_is_refused(running: Running):
+def test_only_a_run_of_the_same_work_goes_on(running: Running):
+    world = World()
+    first, second = (world.task(world.story(world.epic()), "in_progress") for _ in range(2))
+    running.save(world)
+    run = starts(running, first)
+    halts(running, first, run)
+    other: dict[str, Any] = {"provider": "claude", "model": "opus", "effort": "high", "file": "runs/2.ndjson"}
+    refused(running, "had another work", RunStarted, second, work=takes(running, second), continues=run, **other)
+    assert [one.run for one in running.core.halted()] == [run]
+
+
+def test_a_halted_session_that_is_given_up(running: Running):
+    """What becomes of its work is said beside it."""
     task = a_task(running)
     run = starts(running, task)
-    then, naive = interrupted(task, "usage_limit"), datetime(2026, 1, 2)
-    refused(running, "time zone", RunEnded, task, run=run, how="interrupted", then=then, provider_until=naive)
+    halts(running, task, run)
+    running.hand(GivenUp, run=run)
+    assert running.core.halted() == []
+    work = running.core.work(task)
+    assert work is not None
+    running.hand(Interrupted, task, role="coder", work=work.id, reason="crashed")
+    running.run()
+    assert running.core.work(task) is None and running.facts(task).counts.tries == 0
+    with pytest.raises(NotAllowed, match="isn't halted"):
+        running.hand(GivenUp, run=run)
+
+
+@pytest.mark.parametrize(
+    "ends", [{"how": "failed"}, {"how": "interrupted", "then": interrupted(1, "stopped")}, {"how": "handed_in"}]
+)
+def test_a_run_that_ended_otherwise_is_not_halted(running: Running, ends: dict[str, Any]):
+    task = a_task(running)
+    refused(running, "was interrupted", RunEnded, task, run=starts(running, task), halted="halted/1", **ends)
 
 
 @pytest.mark.refusals
-def test_what_the_database_refuses_of_a_run_is_recorded_with_its_times(running: Running):
+def test_what_the_database_refuses_of_a_run_is_recorded(running: Running):
     task = a_task(running)
     run = starts(running, task)
     running.change("CREATE TRIGGER no_end BEFORE UPDATE ON run BEGIN SELECT RAISE (ABORT, 'no-end'); END")
     with pytest.raises(Refused):
-        running.hand(RunEnded, task, run=run, how="interrupted", provider_until=LATER)
-    assert LATER.isoformat() in running.one("SELECT facts FROM refusal")
+        running.hand(RunEnded, task, run=run, how="interrupted", why="The end of it")
+    assert "The end of it" in running.one("SELECT facts FROM refusal")
 
 
 # ---- gates ----------------------------------------------------------------------------------------------------------

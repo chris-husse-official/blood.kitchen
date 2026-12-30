@@ -13,6 +13,7 @@ from checks import coverage
 from tests.support.running import Running, opened
 
 MEMORY = Path("/dev/shm")  # a killed process leaves the same files there as on a disk
+GIT_CONFIG = Path(__file__).parent / "support" / "gitconfig"
 SEEN = pytest.StashKey[coverage.Seen]()
 
 
@@ -27,6 +28,8 @@ def _part(config: pytest.Config) -> str | None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[SEEN] = coverage.Seen()
+    # GitHub's machines have no name and address for Git, and yours must not end up in what a test saves
+    os.environ |= {"GIT_CONFIG_GLOBAL": str(GIT_CONFIG), "GIT_CONFIG_NOSYSTEM": "1"}
     part = _part(config)
     if part and "PYTEST_XDIST_WORKER" not in os.environ:  # before any worker starts
         coverage.forget(part)

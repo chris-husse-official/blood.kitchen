@@ -1,6 +1,7 @@
-"""Projects that keep files in Git LFS, in a folder and on a service."""
+"""Projects that keep files in Git LFS, on GitHub and behind SSH."""
 
 import hashlib
+import os
 import shutil
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -9,14 +10,12 @@ import pytest
 
 from swarm_cafe.connectors.merge_requests import SignInRefused, Unreachable
 from swarm_cafe.repo.central import Access
-from swarm_cafe.repo.epics import Epics
-from swarm_cafe.repo.folder import ProjectFolder
 from swarm_cafe.repo.git import Git, GitFailed
 from swarm_cafe.repo.lfs import uses_lfs
 from swarm_cafe.repo.remote import Remote
-from swarm_cafe.repo.worktrees import Worktrees
 from tests.repo.conftest import EPIC, Manager, Project, read, write
 from tests.support.git_over_http import GitOverHttp, file_of, git_over_http
+from tests.support.ssh import Ssh
 
 BRANCH = "swarm/epic-1"
 POINTER = "version https://git-lfs.github.com/spec/v1\n"
@@ -38,13 +37,8 @@ def pictures(project: Project) -> Project:
 
 class OnService(Manager):
     def __init__(self, folder: Path, server: GitOverHttp, token: Callable[[], str] = lambda: "a-token"):
-        self.repo = folder / "repo.git"
-        self.folder = folder / "worktrees"
         access = Access(f"{server.url}/shop.git", server.url, token, lambda _: None, "swarmcafe login github")
-        address = "git@github.com:acme/shop.git"
-        self.owners = folder / "worktree-owners"
-        Worktrees.__init__(self, self.repo, self.folder, address, "main", "swarm/", access, owners=self.owners)
-        self.follow = Epics(self)
+        super().__init__(folder, "git@github.com:acme/shop.git", access=access)
         self.remote = Remote(self.central)
         self.there = server.folder / "shop.git"
 
@@ -67,12 +61,22 @@ def service(tmp_path: Path, server: GitOverHttp) -> OnService:
     return OnService(tmp_path / "on-service", server)
 
 
-@pytest.fixture(params=["folder", "service"])
+@pytest.fixture
+def ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ssh:
+    there = Ssh(tmp_path)
+    monkeypatch.setenv("PATH", f"{there.programs}{os.pathsep}{os.environ['PATH']}")
+    return there
+
+
+@pytest.fixture
+def behind_ssh(tmp_path: Path, server: GitOverHttp, ssh: Ssh) -> Manager:
+    ssh.has_lfs(server)
+    return Manager(tmp_path / "behind-ssh", f"ssh://git@example.com:2222{server.folder / 'shop.git'}")
+
+
+@pytest.fixture(params=["ssh", "service"])
 def either(request: pytest.FixtureRequest) -> Manager:
-    if request.param == "service":
-        return request.getfixturevalue("service")
-    request.getfixturevalue("pictures")
-    return request.getfixturevalue("manager")
+    return request.getfixturevalue("service" if request.param == "service" else "behind_ssh")
 
 
 def test_which_projects_use_it(manager: Manager, project: Project):
@@ -108,22 +112,22 @@ def test_a_new_file_is_committed_through_lfs(either: Manager):
     assert read(either.reading(commit), "web/two.png") == "another\n"
 
 
-def test_a_file_that_isnt_there_is_no_worktree(pictures: Project, manager: Manager):
+def test_a_file_that_isnt_there_is_no_worktree(pictures: Project, either: Manager, server: GitOverHttp):
     """Nobody gets a pointer instead of the picture, and main stays where it was."""
-    manager.sync()
-    before = manager.central.commit(manager.central.main)
+    either.sync()
+    before = either.central.commit(either.central.main)
     pictures.save({"web/one.png": "a newer one\n"}, "Newer")
-    shutil.rmtree(pictures.path / ".git/lfs/objects")
+    pictures.git("push", "--quiet", "--no-verify", str(server.folder / "shop.git"), "main")
     with pytest.raises(GitFailed, match="git lfs failed"):
-        manager.sync()
-    assert manager.central.commit(manager.central.main) == before
+        either.sync()
+    assert either.central.commit(either.central.main) == before
 
 
 def test_two_versions_of_a_picture_are_a_conflict(either: Manager):
     either.prepare(EPIC, 3)
     either.build(4, {"web/one.png": "theirs\n"})
     either.prepare(EPIC, 3)
-    write(either.folder / "1", {"web/one.png": "ours\n"})
+    write(either.folder / "1/shop", {"web/one.png": "ours\n"})
     either.hand_in(3)
     either.finish(4)
     checkout = either.prepare(EPIC, 3)
@@ -132,17 +136,33 @@ def test_two_versions_of_a_picture_are_a_conflict(either: Manager):
     assert either.show("show", f"{either.hand_in(3)}:web/one.png").startswith(POINTER)
 
 
-# ---- a project's folder ---------------------------------------------------------------------------------------------
+# ---- behind SSH -----------------------------------------------------------------------------------------------------
 
 
-def test_the_folder_gets_the_files_too(pictures: Project, manager: Manager, tmp_path: Path):
-    old = pictures.git("rev-parse", "main")
-    manager.build(3, {"web/two.png": "another\n"})
-    new = manager.finish(3)
-    folder = ProjectFolder(pictures.path, "main", manager.central.git, tmp_path / "note")
-    assert folder.take(new, old)
-    assert (pictures.path / "web/two.png").read_text() == "another\n" and has(pictures.path / ".git", "another\n")
-    assert pictures.git("status", "--porcelain") == ""
+def test_main_gets_the_files_too(behind_ssh: Manager, server: GitOverHttp, ssh: Ssh):
+    behind_ssh.build(3, {"web/two.png": "another\n"})
+    old, new = behind_ssh.central.commit(behind_ssh.central.main), behind_ssh.finish(3)
+    assert old is not None and behind_ssh.central.land(new, old) is None
+    assert behind_ssh.central.there("main") == new and has(server.folder / "shop.git", "another\n")
+    for words in ssh.asked:  # nothing can wait for somebody to type
+        assert "BatchMode=yes" in words and any(word.startswith("ConnectTimeout=") for word in words)
+
+
+def test_a_server_without_lfs(tmp_path: Path, server: GitOverHttp, ssh: Ssh):
+    """It's asked for its program, and then over the web, where nobody is."""
+    manager = Manager(tmp_path / "behind-ssh", f"git@127.0.0.1:{server.folder / 'shop.git'}")
+    with pytest.raises((GitFailed, Unreachable)):
+        manager.sync()
+    assert any("git-lfs-authenticate" in words[-1] for words in ssh.asked)
+
+
+def test_a_machine_that_isnt_let_in(behind_ssh: Manager, ssh: Ssh):
+    ssh.refuses("git@example.com: Permission denied (publickey).")
+    with pytest.raises(SignInRefused, match="example.com doesn't let this machine in.*git ls-remote ssh://"):
+        behind_ssh.sync()
+    ssh.refuses("ssh: connect to host example.com port 2222: No route to host")
+    with pytest.raises(Unreachable, match="example.com can't be reached"):
+        behind_ssh.sync()
 
 
 # ---- a service ------------------------------------------------------------------------------------------------------
@@ -238,20 +258,20 @@ def test_an_address_that_lets_anybody_in_isnt_repeated(service: OnService, serve
 
 @pytest.fixture
 def without(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only Git is there."""
+    """Only Git is there, and the way to a server."""
     (tmp_path / "programs").mkdir()
-    git = shutil.which("git")
-    assert git is not None
-    (tmp_path / "programs/git").symlink_to(git)
+    for name in ("git", "sh", "ssh"):
+        if program := shutil.which(name):
+            (tmp_path / "programs" / name).symlink_to(program)
     monkeypatch.setenv("PATH", str(tmp_path / "programs"))
 
 
 @pytest.mark.usefixtures("without")
-def test_a_project_without_lfs_doesnt_need_it(manager: Manager, project: Project, tmp_path: Path):
+def test_a_project_without_lfs_doesnt_need_it(manager: Manager, project: Project):
     assert manager.lfs_problems() == []
     manager.build(3, {"one.png": "a picture\n"})
     old, new = project.git("rev-parse", "main"), manager.finish(3)
-    assert ProjectFolder(project.path, "main", manager.central.git, tmp_path / "note").take(new, old)
+    assert manager.central.land(new, old) is None and project.git("rev-parse", "main") == new
     assert manager.lfs_problems() == []
 
 

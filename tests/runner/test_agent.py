@@ -55,7 +55,7 @@ def test_everything_a_run_did_is_kept(running_swarm: SwarmUnderTest, how: str):
     last = {"handed_in": HAND_IN, "failed": "true", "stopped": "touch begun; sleep 1000"}[how]
     (task,) = there.tasks(there.epic(f"echo one > one.txt; echo the first line\necho the last line\n{last}"))
     if how == "stopped":
-        there.until(lambda: list(there.home.worktrees.glob("*/begun")))
+        there.until(lambda: list(there.home.worktrees.glob("*/shop/begun")))
         there.swarm.stop()
     else:
         there.until(lambda: there.ends(task) == [how])
@@ -83,7 +83,7 @@ def test_a_sign_in_never_reaches_the_file(running_swarm: SwarmUnderTest):
 def test_a_run_that_takes_too_long_is_stopped(running_swarm: SwarmUnderTest):
     there = running_swarm
     (task,) = there.tasks(there.epic(f"echo half > half.txt\n{WAITS}\nnext run\n{HAND_IN}"))
-    there.until(lambda: list(there.home.worktrees.glob("*/begun")))
+    there.until(lambda: list(there.home.worktrees.glob("*/shop/begun")))
     there.move_clock(59)
     for _ in range(3):
         there.tick()
@@ -115,20 +115,31 @@ def test_waiting_for_a_slot_doesnt_count(running_swarm: SwarmUnderTest):
 
 
 @pytest.mark.parametrize("command", ["swarm check", HAND_IN])
-def test_the_agent_sees_who_held_the_slot(running_swarm: SwarmUnderTest, command: str):
+@pytest.mark.parametrize(
+    ("holder", "seen"),
+    [
+        ("default, shop, task 9", "default, shop, task 9"),
+        ("default, web, task 9", "another project"),
+        ("other, shop, task 9", "another project"),
+        ("default, shop-2, task 9", "another project"),
+        ("other, task 9", "another project"),  # as a version before wrote it
+    ],
+)
+def test_the_agent_sees_who_held_the_slot(running_swarm: SwarmUnderTest, command: str, holder: str, seen: str):
+    """But for the name of another project and its ticket."""
     there = running_swarm
     (task,) = there.tasks(there.epic(f"echo one > one.txt\n{command}\n{HAND_IN}"))
     slots = there.home.slots / "check"
     slots.mkdir(parents=True)
     (there.home.holders / "check").mkdir(parents=True)
-    (there.home.holders / "check" / "1.holder").write_text("other, task 9")
+    (there.home.holders / "check" / "1.holder").write_text(holder)
     with (slots / "1.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         there.until(lambda: there.ends(task) and any(line.get("swarm") == "waiting" for line in there.lines(task)))
         fcntl.flock(lock, fcntl.LOCK_UN)
     there.until_done(task)
     passed = "Check passed." if command == "swarm check" else "It's handed in."
-    assert f"$ {command}\nwaiting for a slot of check, held by other, task 9\n\n{passed}" in there.heard(task)
+    assert f"$ {command}\nwaiting for a slot of check, held by {seen}\n\n{passed}" in there.heard(task)
     assert there.heard(task).count("waiting for a slot") == 1  # the next command didn't wait
 
 
@@ -146,7 +157,7 @@ def test_only_what_was_looked_at_is_handed_in(
     def looks_too_early(*given: Any, **options: Any) -> list[str]:
         looked.append(looks(*given, **options))
         if len(looked) == 1:
-            (path,) = (one for one in there.home.worktrees.iterdir() if one.is_dir())
+            (path,) = there.home.worktrees.glob("*/shop")
             _write_late(path, what, epic)
         return looked[-1]
 
@@ -188,12 +199,13 @@ def test_what_the_coder_is_told(opens: Opens):
         (task,) = there.tasks(epic)
         there.until(lambda: there.state(task) == "blocked" and there.ends(task) == ["handed_in", "asked"])
         # meanwhile, somebody else's work comes into the epic
-        there.worktrees.prepare(epic, 99)
-        path = there.home.worktrees / "1"
+        story, work = there.one("SELECT parent FROM ticket WHERE id = ?", task), there.one("SELECT min(id) FROM work")
+        there.worktrees.prepare(epic, story)
+        path = there.home.worktrees / "1/shop"
         (path / "a.txt").write_text("another\n")
-        other = there.worktrees.commit(epic, 99, 1, "Bob", "Another", there.worktrees.tree(epic))
+        other = there.worktrees.commit(epic, story, work, "Bob", "Another", there.worktrees.tree(epic))
         assert there.worktrees.advance(epic, there.worktrees.tip(epic), other)
-        there.worktrees.drop_task(99)
+        there.worktrees.drop_task(story)
         there.answer(task, "Blue")
         there.until(lambda: there.ends(task)[2:] == ["failed"])
         there.move_clock(1)
@@ -223,11 +235,12 @@ def test_a_conflict_that_isnt_solved_is_refused(opens: Opens):
         epic = there.epic(f"echo one > a.txt\nswarm ask owner Well\nnext run\n{HAND_IN}\necho both > a.txt\n{HAND_IN}")
         (task,) = there.tasks(epic)
         there.until(lambda: there.ends(task) == ["asked"])
-        there.worktrees.prepare(epic, 99)
-        (there.home.worktrees / "1" / "a.txt").write_text("another\n")
-        other = there.worktrees.commit(epic, 99, 1, "Bob", "Another", there.worktrees.tree(epic))
+        story, work = there.one("SELECT parent FROM ticket WHERE id = ?", task), there.one("SELECT min(id) FROM work")
+        there.worktrees.prepare(epic, story)
+        (there.home.worktrees / "1/shop" / "a.txt").write_text("another\n")
+        other = there.worktrees.commit(epic, story, work, "Bob", "Another", there.worktrees.tree(epic))
         assert there.worktrees.advance(epic, there.worktrees.tip(epic), other)
-        there.worktrees.drop_task(99)
+        there.worktrees.drop_task(story)
         there.answer(task)
         there.until_done(task)
         assert "a.txt still has conflict marks" in there.heard(task)

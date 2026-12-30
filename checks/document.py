@@ -204,6 +204,10 @@ def _shared(
     sources = {
         "every state but Done and Cancelled": states - FINAL,
         "every working state but Release": states - FINAL - {"blocked", "release"},
+        "every working state but a task's Release": states
+        - FINAL
+        - {"blocked"}
+        - ({"release"} if level == "task" else set()),
         "every state from In Progress to Release, and Blocked after that": states - FINAL - {"backlog", "ready"},
         "ci, and Blocked after that": {"ci", "blocked"},
         "blocked": {"blocked"},

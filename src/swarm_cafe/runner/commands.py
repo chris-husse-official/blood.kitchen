@@ -16,8 +16,8 @@ NAMES = {
 # "ask" is only for the work on a ticket, and the last two only for a question about one
 EVERYONE = ("ticket", "note", "ask", "answer", "pass")
 OWN: Mapping[str, tuple[str, ...]] = {
-    PRODUCT_MANAGER: ("epic", "order", "cancel", "protect", "start", "review", "agreed"),
-    DEV_LEAD: ("plan", "review", "replace"),
+    PRODUCT_MANAGER: ("epic", "order", "cancel", "protect", "start", "review", "agreed", "turn-down", "adopt"),
+    DEV_LEAD: ("plan", "review", "replace", "require"),
     CODER: ("check", "hand-in"),
     QA_LEAD: ("review", "check"),
     CI_AGENT: ("verify", "run", "hand-in", "again", "problems"),

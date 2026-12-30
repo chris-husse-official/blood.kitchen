@@ -15,7 +15,7 @@ import pytest
 from swarm_cafe.connectors import github, github_api
 from swarm_cafe.connectors.github import GitHub, pause
 from swarm_cafe.connectors.github_api import Api, Denied
-from swarm_cafe.connectors.heard import Heard
+from swarm_cafe.connectors.heard import Heard, heard_in
 from swarm_cafe.connectors.merge_requests import (
     Approvals,
     Blocked,
@@ -44,7 +44,9 @@ class _Clock:
 
 
 def _connector(fake: FakeGitHub, file: Path, clock: _Clock, how: Literal["rebase", "commit"] = "rebase") -> GitHub:
-    return GitHub(_api(fake), Heard(file), fake.repository, how, fake.swarm_pushes, lambda: clock.at)
+    return GitHub(
+        _api(fake), Heard(heard_in(file, "shop"), "shop"), fake.repository, how, fake.swarm_pushes, lambda: clock.at
+    )
 
 
 def _api(fake: FakeGitHub) -> Api:
@@ -422,9 +424,9 @@ def test_a_stranger_cant_pretend_that_we_have_answered(service: _Service):
 
 def test_replies_of_your_own_account_are_no_news(service: _Service):
     """Without the app, the swarm writes with the account of somebody whose comments count."""
-    service.fake.me = service.fake.person("mara", "admin")
+    service.fake.me = service.fake.person("nora", "admin")
     service.open()
-    service.comment(EPIC, "mara", "Why cents?")
+    service.comment(EPIC, "nora", "Why cents?")
     (news,) = service.listen()
     service.requests.reply("reply-1", EPIC, news.number, "They don't get rounded")
     assert service.listen() == [news]
@@ -574,6 +576,24 @@ def test_approvals_are_told_when_they_change(service: _Service):
     assert service.news()[2:] == [Approvals(service.fixed(), True)]  # GitHub counts it still
     service.fake.required_approvals = 0
     assert service.news()[3:] == [Approvals(service.fixed(), True, needed=False)]
+
+
+def test_whether_its_approved_is_known_without_asking(service: _Service):
+    """As it was told last, and only about what is there now."""
+    service.fake.required_approvals = 1
+    assert service.requests.approved(EPIC) is None
+    service.open()
+    assert service.requests.approved(EPIC) is None  # nobody has looked yet
+    service.requests.look()
+    assert service.requests.approved(EPIC) == Approvals(service.work(), False)
+    service.approve(EPIC, service.work())
+    service.requests.look()
+    service.fake.asked.clear()
+    assert service.requests.approved(EPIC) == Approvals(service.work(), True) and service.fake.asked == []
+    service.open(commit=service.fixed())
+    assert service.requests.approved(EPIC) is None  # that was about another commit
+    service.requests.look()
+    assert service.requests.approved(EPIC) == Approvals(service.fixed(), True)
 
 
 def test_an_epic_that_waits_for_an_approval_hears_that_none_is_needed(service: _Service):
@@ -1145,7 +1165,9 @@ def test_somebody_makes_the_deleted_branch_again_meanwhile(service: _Service):
         service.fake.make_branch("bob", BRANCH, theirs)
         service.fake.swarm_pushes(commit, branch, expected)
 
-    service.requests = GitHub(_api(service.fake), Heard(service.file), service.fake.repository, "rebase", push)
+    service.requests = GitHub(
+        _api(service.fake), Heard(heard_in(service.file, "shop"), "shop"), service.fake.repository, "rebase", push
+    )
     with pytest.raises(SomebodyPushed):
         service.open(commit=service.fixed())
     assert service.commit(EPIC) == theirs
@@ -1187,6 +1209,86 @@ def test_somebodys_commits_are_dropped(service: _Service, gone: str):
         assert service.commit(EPIC) == ours and service.fake.requests[int(number)].open
     assert service.open(commit=service.fixed()) == number
     assert service.commit(EPIC) == service.fixed() and len(service.listen()) == before
+
+
+def _dropped(service: _Service, conclusion: str) -> Callable[[], str]:
+    """The CI had ended before Bob's commits came, which are dropped. Gives back what tells the state of it."""
+    service.open()
+    service.fake.check("verify", service.work(), conclusion)
+    service.requests.look()
+    theirs = service.fake.push(service.fake.person("bob"), BRANCH, {"b.txt": "b\n"})
+    service.news()
+    assert service.requests.put_back(EPIC, theirs, service.requests.pushed(EPIC))
+    assert service.commit(EPIC) == service.work()
+
+    def state() -> str:
+        service.requests.look()
+        return service.requests.checks(service.work()).state
+
+    return state
+
+
+@pytest.mark.rule("R7.4-11")
+@pytest.mark.parametrize("required", [("verify",), ()])
+@pytest.mark.parametrize("before", ["success", "failure"])
+def test_after_a_drop_only_a_new_run_counts(service: _Service, before: str, required: tuple[str, ...]):
+    """It's the same commit, and GitHub needs a moment until the run is there."""
+    service.fake.required_checks = required
+    state = _dropped(service, before)
+    assert service.requests.checks(service.work()).state == "none"  # also before the next look
+    assert state() == "none"
+    service.requests = service.another()
+    assert state() == "none"
+    check = service.fake.check("verify", service.work(), None)
+    assert state() == "running"
+    service.fake.ends(check, "failure")
+    assert state() == "failed" and service.requests.log(service.work()).count("verify:") == 1
+    service.fake.rerun(check)
+    assert state() == "running"
+
+
+def test_when_no_new_run_comes_after_a_drop_the_old_one_counts(service: _Service):
+    """Such as with a CI that runs once for each commit."""
+    state = _dropped(service, "success")
+    service.clock.at += timedelta(minutes=9)
+    assert state() == "none"
+    service.clock.at += timedelta(minutes=1)
+    assert state() == "passed"
+    service.clock.at += timedelta(minutes=1)
+    assert state() == "passed"
+
+
+def test_a_look_that_began_before_a_drop_says_nothing_about_it(service: _Service, monkeypatch: pytest.MonkeyPatch):
+    state, ask = _dropped(service, "success"), Api.checks
+
+    def meanwhile(api: Api, commit: str) -> Any:
+        there = ask(api, commit)
+        monkeypatch.setattr(Api, "checks", ask)
+        service.requests._heard.will_push_again(  # pyright: ignore[reportPrivateUsage]
+            commit, [one.id for one in there], service.clock.at
+        )
+        return there
+
+    service.fake.check("verify", service.work(), "success")
+    monkeypatch.setattr(Api, "checks", meanwhile)
+    assert state() == "none"
+
+
+def test_an_epic_that_changes_again_after_its_merge_gets_another_request(service: _Service):
+    """Only when it's opened anew, and only with something new in it."""
+    first = service.open()
+    merged = service.merge()
+    assert isinstance(merged, MergedAs)
+    given = (EPIC, "An epic", "What it's for")
+    more = service.main.commit({"more.txt": "more\n"}, service.main.at, "More of it")
+    assert service.requests.open("again", *given, service.work(), service.main.at, anew=True) == first
+    assert service.requests.open("again", *given, more, service.main.at) == first
+    assert service.number_of_requests() == 0
+    second = service.requests.open("again", *given, more, service.main.at, anew=True)
+    assert second != first and service.commit(EPIC) == more and service.number_of_requests() == 1
+    assert service.requests.open("again", *given, more, service.main.at, anew=True) == second
+    landed = service.requests.merge("the second", EPIC, more, service.main.at)
+    assert isinstance(landed, MergedAs) and service.main.at == landed.commit != merged.commit
 
 
 def test_newer_commits_arent_dropped(service: _Service):
@@ -1386,7 +1488,9 @@ def test_a_commit_that_github_doesnt_have_yet_isnt_asked_about(service: _Service
         raise Unreachable("the connection failed")
 
     api = Api(service.fake.repository, lambda: "a-token", service.fake.url, timeout=5, apart=0)
-    service.requests = GitHub(api, Heard(service.file), service.fake.repository, "rebase", not_there)
+    service.requests = GitHub(
+        api, Heard(heard_in(service.file, "shop"), "shop"), service.fake.repository, "rebase", not_there
+    )
     with pytest.raises(Unreachable):
         service.open(commit=service.fixed())
     service.requests.look()

@@ -63,8 +63,8 @@ def watch(seen: Seen) -> Generator[None]:
         seen.choice(machine, facts, choice)
         return choice
 
-    def taking(con: Any, event: int, machine: Machine, facts: Facts, choice: Choice, *also: Any) -> Any:
-        step = take(con, event, machine, facts, choice, *also)
+    def taking(con: Any, event: int, machine: Machine, facts: Facts, choice: Choice, *also: Any, **more: Any) -> Any:
+        step = take(con, event, machine, facts, choice, *also, **more)
         seen.taken.add((machine.level.value, facts.ticket.state.value, step.name))
         return step
 
@@ -113,8 +113,8 @@ def missing(seen: Seen, machines: Machines = MACHINES) -> list[str]:
     for level, machine in machines.items():
         for t in machine.transitions:
             place = (level.value, t.source.value, t.name)
-            # a merge that is running is finished first, so nothing is ever cancelled from Release
-            if place not in seen.taken and (t.source, t.name) != (State.RELEASE, "cancel"):
+            # a task's merge that is running is finished first, so none is ever cancelled from Release
+            if place not in seen.taken and place != ("task", State.RELEASE.value, "cancel"):
                 gaps.append(f"{level} {t.source}: `{t.name}` was never taken")
             if place not in seen.not_applying:
                 gaps.append(f"{level} {t.source}: `{t.name}` was never seen not to apply")

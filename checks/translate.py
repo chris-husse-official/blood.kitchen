@@ -14,7 +14,18 @@ from typing import Any
 from checks import names
 from checks.shapes import Shape
 from swarm_cafe.core import inputs as i
-from swarm_cafe.workflow.types import CI_AGENT, CODER, DEV_LEAD, OWNER, PRODUCT_MANAGER, QA_LEAD, SWARM
+from swarm_cafe.workflow.types import (
+    CHANGE,
+    CI_AGENT,
+    CODER,
+    DEV_LEAD,
+    MERGE,
+    OWNER,
+    PRODUCT_MANAGER,
+    QA_LEAD,
+    SWARM,
+    WAIT,
+)
 from tests.support import world
 
 type Value = str | int | bool | tuple[Value, ...] | frozenset[Value]
@@ -23,6 +34,7 @@ type Argument = int | frozenset[int]
 type Action = tuple[str, tuple[Argument, ...]]
 
 FINAL = ("done", "cancelled")
+RELEASE_KINDS = (MERGE, WAIT, CHANGE)  # nothing led to these: a change with a finding is a follow-up
 WHO = {PRODUCT_MANAGER: "pm", DEV_LEAD: "dev", QA_LEAD: "qa", "ci": "ci"}  # approvals, and their names in the model
 ROLES = {name: who for who, name in WHO.items()}
 SHA, MAIN, RULE = "c1", "m1", 1
@@ -131,26 +143,33 @@ class Tickets:
 
 
 def tickets(con: sqlite3.Connection, shape: Shape, epic: int | None = None) -> Tickets:
-    """The first tasks of a story are the planned ones, all others follow-ups, each in the order they were created."""
+    """The first tasks of a story are the planned ones, and those for the release are found by what they are. All others
+    are follow-ups, each in the order they were created."""
     if epic is None:
         ((epic,),) = con.execute("SELECT id FROM ticket WHERE level = 'epic'").fetchall()
     assert epic is not None
     rows = con.execute(
-        """SELECT t.id, t.level, t.parent, m.step FROM ticket t
-          JOIN move m ON m.ticket = t.id AND m.from_state = '' WHERE t.epic = ? ORDER BY t.id""",
+        """SELECT t.id, t.level, t.parent, m.step,
+            CASE WHEN EXISTS (SELECT 1 FROM current_fixes WHERE task = t.id) THEN NULL
+              ELSE (SELECT kind FROM release_task WHERE id = t.id) END
+          FROM ticket t JOIN move m ON m.ticket = t.id AND m.from_state = '' WHERE t.epic = ? ORDER BY t.id""",
         (epic,),
     ).fetchall()
     stories = [row[0] for row in rows if row[1] == "story"]
     planned = {
         story: [k for k, task in enumerate(shape.tasks, 1) if task.story == n] for n, story in _numbered(stories)
     }
+    release = {kind: [k for k, task in enumerate(shape.tasks, 1) if task.kind == kind] for kind in RELEASE_KINDS}
     follow_ups = list(range(len(shape.tasks) + 1, len(shape.tasks) + shape.follow_ups + 1))
     first: dict[int, int] = {}
     tasks: dict[int, int] = {}
-    for ticket, level, parent, step in rows:
+    for ticket, level, parent, step, kind in rows:
         if level != "task":
             continue
-        free = planned[parent] if parent != epic and first.setdefault(parent, step) == step else follow_ups
+        if kind is not None:
+            free = release[kind]
+        else:
+            free = planned[parent] if parent != epic and first.setdefault(parent, step) == step else follow_ups
         if not free:
             raise LookupError(f"the shape has no place for task {ticket}")
         tasks[free.pop(0)] = ticket
@@ -284,7 +303,8 @@ class _Loading:
         deps = {(number[task], number[other]) for task, other in self.con.execute(query, (self.where.epic,))}
 
         def lost(k: int) -> bool:
-            ticket = self.where.tasks.get(k, self.where.stories[self.shape.tasks[k - 1].story])
+            story = self.shape.tasks[k - 1].story
+            ticket = self.where.tasks.get(k, self.where.stories.get(story, self.where.epic))
             return self.rows[ticket][1] == "cancelled"
 
         for k, task in enumerate(self.shape.tasks, 1):
@@ -596,7 +616,7 @@ class _Saving:
             self.last = "created"
         for k in numbers:
             builds_on = [where.tasks[on] for task, on in self.state.deps if task == k]
-            content = {"builds_on": builds_on, "covers": (RULE,) if self.state.owner[k - 1] else ()}
+            content: dict[str, Any] = {"builds_on": builds_on, "covers": (RULE,) if self.state.owner[k - 1] else ()}
             fixes = [self.fixes[k]] if k in self.fixes else []
             world.version(con, where.tasks[k], source=self.step, fixes=fixes, **content)
 
@@ -710,6 +730,8 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
     match (action[0], *action[1]):
         case ("EpicAgreed",):
             return to.epic_agreed()
+        case ("EpicReadyAtOnce",):
+            return [[i.ReadyFromImport(id="1", ticket=to.epic)]]
         case ("EpicStarted",):
             return to.epic_started()
         case ("EpicBuilt",):
@@ -722,13 +744,13 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.review(QA_LEAD)
         case ("EpicQaFindings",):
             return to.review(QA_LEAD, WRONG)
-        case ("EpicCiPassed",):
+        case ("EpicCiPassed" | "EpicCiPassedHalfWay",):
             return to.epic_ci_passed()
-        case ("EpicCiFailed",):
+        case ("EpicCiFailed" | "EpicCiFailedHalfWay",):
             return to.epic_ci_failed()
-        case ("EpicMrFindings",):
+        case ("EpicMrFindings" | "EpicMrFindingsHalfWay",):
             return to.mr_comment()
-        case ("EpicMrChangesRequested" | "EpicMrChangesRequestedWhileWaiting",):
+        case ("EpicMrChangesRequested" | "EpicMrChangesRequestedWhileWaiting" | "EpicMrChangesRequestedHalfWay",):
             return to.changes_requested("Please change this")
         case ("EpicNeedsExplanation",):
             return to.changes_requested("")
@@ -740,7 +762,7 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.interfered(to.tasks[k])
         case ("TaskImportWanted" | "TaskDropWanted" | "TaskReopenWanted", int(k)):
             return to.reply(to.tasks[k])
-        case ("EpicImportWanted" | "EpicDropWanted" | "EpicReopenWanted",):
+        case ("EpicImportWanted" | "EpicImportWantedHalfWay" | "EpicDropWanted" | "EpicReopenWanted",):
             return to.reply(to.epic)
         case ("EpicMergedByHand",):
             return to.merged_by_hand()
@@ -748,13 +770,15 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.approvals_needed()
         case ("EpicMainMoved",):
             return to.main_moved()
+        case ("WorkMainMovesHalfWay",):
+            return [[i.MainMoved(id="1", sha="m2")]]
         case ("EpicMerged",):
             return to.epic_merged()
-        case ("EpicApproved",):
+        case ("EpicApproved" | "EpicApprovedHalfWay",):
             return to.approval()
-        case ("EpicMrApproved",):
+        case ("EpicMrApproved" | "EpicMrApprovedHalfWay",):
             return to.mr_approved()
-        case ("EpicChangesWanted",):
+        case ("EpicChangesWanted" | "EpicChangesWantedHalfWay",):
             return to.approval()
         case ("EpicMrFindingsWhileWaiting",):
             return to.mr_comment()
@@ -778,6 +802,8 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.plan(story)
         case ("WorkPlanFollowUp", int(of)):
             return to.plan_follow_up(of)
+        case ("WorkPlanRelease",):
+            return to.plan_release()
         case ("StoryAsk", int(n)):
             return to.ask(to.stories[n], WORKER.get(to.state.s[n - 1], PRODUCT_MANAGER))
         case ("StoryAnswered", int(n)):
@@ -808,6 +834,13 @@ def causes(case: Case, action: Action, con: sqlite3.Connection) -> Ways:
             return to.task_merge(k, True)
         case ("TaskMergeFailed", int(k)):
             return to.task_merge(k, False)
+        case ("TaskRepositoryMerged", int()):
+            # never played: the core refuses a merge that names no repository, and `plan_release` has only one
+            return [[i.RepositoryMerged(id="1", ticket=to.epic, repository="", sha="m2", by_hand=False)]]
+        case ("TaskWaitOver", int(k)):
+            return [[i.WaitOver(id="1", ticket=to.tasks[k])]]
+        case ("TaskSaidOver", int(k)):
+            return [[i.WaitOver(id="1", ticket=to.tasks[k], role=OWNER, text="It's there")]]
         case ("TaskAsk", int(k)):
             return to.ask(to.tasks[k], TASK_WORKER.get(to.state.t[k - 1], CODER))
         case ("TaskAnswered", int(k)):
@@ -871,7 +904,7 @@ class _Causing:
         return [[i.MrComment(id="1", ticket=self.epic, author="Ben", text="Please change this")]]
 
     def changes_requested(self, text: str) -> Ways:
-        return [[i.MrChangesRequested(id="1", ticket=self.epic, author=REVIEWER, text=text)]]
+        return [[i.MrChangesRequested(id="1", ticket=self.epic, author=REVIEWER, text=text, size="small")]]
 
     def review_withdrawn(self) -> Ways:
         return [[i.MrReviewWithdrawn(id="1", ticket=self.epic, author=REVIEWER)]]
@@ -954,6 +987,10 @@ class _Causing:
         task = i.TaskPlan("Follow-up", "", (RULE,) if of else (), fixes)
         return [[i.Plan(id="1", ticket=ticket, tasks=(task,))]]
 
+    def plan_release(self) -> Ways:
+        """One merge does: a release with several isn't compared step by step."""
+        return [[i.Plan(id="1", ticket=self.epic, tasks=(i.TaskPlan("Merge", "", kind="merge"),))]]
+
     def _findings(self, query: str, ticket: int) -> tuple[int, ...]:
         return tuple(row[0] for row in self.con.execute(query, (ticket,)))
 
@@ -1020,6 +1057,9 @@ def event(con: sqlite3.Connection, where: Tickets, number: int) -> Action | None
         steps = [row[0] for row in con.execute(query, (ticket,))]
         if number not in steps:
             return None  # an epic or a story was written
+        planned = "SELECT 1 FROM move m JOIN release_task r ON r.id = m.ticket WHERE m.step = ? AND m.from_state = ''"
+        if con.execute(planned, (number,)).fetchone() is not None:
+            return "WorkPlanRelease", ()
         first = story and min(steps) == number
         return ("WorkPlan" if first else "WorkPlanFollowUp"), (story,)
     if ticket == where.epic:

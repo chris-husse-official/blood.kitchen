@@ -12,9 +12,6 @@
 - **The engineering manager**, started only when one of these needs judgement. It gets the right employee to act.
 - **Proposals:** one thread for each problem, with the numbers, which you approve or deny. An approved one becomes an epic
   that is Ready at once.
-- **The message about uncommitted changes** in the project's folder. The swarm already notices them, holds up new epics
-  and merges, and tells you in the engineering manager's name. From now on the engineering manager says it itself, in a
-  thread, and says when they're gone. That still needs no model.
 - **The page about speed** on the website, with its stories and pictures.
 
 ## Not in this step
@@ -24,7 +21,7 @@ Starting epics, which the scheduler does since step 3.
 ## Documents
 
 - `docs/architecture/scheduling.md` (sections 1 and 7), `website.md` (section 3)
-- Rules: T2.1, T4.2, T9.1, T10.11, T12.1, T12.3, T12.4, T12.5, T12.6
+- Rules: T2.1, T4.2, T10.11, T12.1, T12.3, T12.4, T12.5, T12.6
 
 ## Done when
 

@@ -1,22 +1,28 @@
 import fcntl
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from checks import stamp
+from swarm_cafe.home import Home
 from swarm_cafe.runner.containers import ContainersFailed
-from swarm_cafe.runner.gates import Turnstile
+from swarm_cafe.runner.desk import logged, output
+from swarm_cafe.runner.gates import GatesThere, Turnstile, gates_in, with_just
 from swarm_cafe.scheduler.plan import Group
+from swarm_cafe.settings import Tools, Wrong
 from tests.support.containers import Local, kill_group
 from tests.support.gates import TREE, Suite, taken, until
+from tests.support.settings import made
 
-HELD = "waiting for a slot of check, held by default, task 3"
+HELD = "waiting for a slot of check, held by default, shop, task 3"
 # It ends when the file `go` is there
 WAITS = "echo begun; while [ ! -e go ]; do sleep 0.02; done; echo done"
 
@@ -66,8 +72,22 @@ def test_waiting_says_who_has_the_slot(tmp_path: Path):
                 until(lambda: third.lines)
                 for suite in (one, other):
                     (suite.checkout.path / "go").touch()
-    assert third.lines == [f"{HELD} and other, epic 12"]
+    assert third.lines == [f"{HELD} and other, shop, epic 12"]
     assert third.lines[0] in result[0].file.read_text()
+
+
+def test_an_agent_that_reads_the_log_doesnt_see_who_had_the_slot(tmp_path: Path):
+    """The CI agent gets the end of the suite's log, and another project can have had the slot."""
+    one = Suite(Local(), tmp_path, WAITS)
+    other = Suite(Local(), tmp_path, "echo waiting for a slot of my own; exit 3", namespace="other")
+    with one.running("3-1"):
+        begun(one)
+        with other.running("5-1") as result:
+            until(lambda: other.lines)
+            (one.checkout.path / "go").touch()
+    assert HELD in result[0].file.read_text()
+    assert logged(result[0].file) == output(result[0])
+    assert logged(result[0].file).splitlines()[0] == "waiting for a slot of my own"
 
 
 def test_a_swarm_only_takes_its_own_number(tmp_path: Path):
@@ -94,7 +114,7 @@ from tests.support.gates import Suite
 Suite(Local(), Path({str(tmp_path)!r}), {command!r}).run()
 """
     lock = tmp_path / "slots" / "check" / "1.lock"
-    written = tmp_path / "default" / "worktrees" / "1" / "gate"
+    written = tmp_path / "default" / "projects" / "shop" / "worktrees" / "1/shop" / "gate"
     with subprocess.Popen([sys.executable, "-c", code], cwd=stamp.ROOT) as swarm:
         until(lambda: written.exists() and written.read_text().strip())
         gate = int(written.read_text())
@@ -331,3 +351,71 @@ def test_an_agent_cannot_lead_the_swarm_away_with_a_link(tmp_path: Path):
                 until(lambda: containers.running["check-4-1"].wait(0) is not None)
                 fcntl.flock(lock, fcntl.LOCK_UN)
     assert first[0].ok and second[0].ok and not yours.exists()
+
+
+# ---- what the gates of a version are ---------------------------------------------------------------------------------
+
+
+OWN = """\
+check: {silence_minutes: 25}
+tools: {base: debian, setup: [install jq], caches: {CARGO_HOME: cargo}}
+"""
+
+
+def gates(home: Path, files: Mapping[str, Mapping[str, str]]) -> GatesThere:
+    """`files`: of each repository. Those of the settings are `gates`."""
+    shared = made(gates={"tools": {"base": "alpine", "setup": ["install git"], "caches": {"UV_CACHE_DIR": "uv"}}})
+    where = Home(home, "default").project("shop")
+    return gates_in(lambda repository, name: files[repository].get(name), list(files), shared, where)
+
+
+def test_an_adopted_repository_says_itself_what_its_gates_are(tmp_path: Path):
+    there = gates(tmp_path, {"shop": {"swarm.yaml": OWN}})
+    assert (there.check, there.verify, there.beside) == ("just check", "just verify", False)
+    assert there.tools == with_just(Tools("debian", ("install jq",), {"CARGO_HOME": "cargo"}))
+    assert there.silence["check"] == timedelta(minutes=25)
+
+
+def test_as_long_as_nobody_says_more_check_is_the_usual_one(tmp_path: Path):
+    """And the whole suite isn't known, so an epic waits for somebody to say it."""
+    there = gates(tmp_path, {"web": {}, "api": {}})
+    assert (there.check, there.verify) == ("(cd web && just check) && (cd api && just check)", None)
+    assert there.tools == Tools("alpine", ("install git",), {"UV_CACHE_DIR": "uv"})
+    assert gates(tmp_path, {"shop": {}}).check == "just check"
+
+
+def test_the_script_comes_after_what_each_repository_has_itself(tmp_path: Path):
+    shared = {"check": "cd web && npm test\n", "verify": "#!/usr/bin/env python3\n", "gates.yaml": ""}
+    there = gates(tmp_path, {"web": {}, "api": {"swarm.yaml": OWN}, "gates": shared})
+    assert there.beside and there.check == "(cd api && just check) && sh gates/check"
+    assert there.verify == "(cd api && just verify) && ./gates/verify"
+
+
+def test_the_image_has_what_all_of_them_install(tmp_path: Path):
+    """On the base of the settings, since there can only be one."""
+    shared = {"gates.yaml": "tools: {base: alpine, setup: [install git], caches: {UV_CACHE_DIR: uv}}"}
+    there = gates(tmp_path, {"web": {}, "api": {"swarm.yaml": OWN}, "gates": shared})
+    caches = {"UV_CACHE_DIR": "uv", "CARGO_HOME": "cargo"}
+    assert there.tools == with_just(Tools("alpine", ("install git", "install jq"), caches))
+    assert there.silence["check"] == timedelta(minutes=25)  # the longest of them
+
+
+def test_the_image_of_an_adopted_repository_has_just(tmp_path: Path):
+    """Its gates are recipes, and the default image can't run them. The line does nothing when it's there already."""
+    plain = "check: {}\n"
+    (line,) = gates(tmp_path, {"shop": {"swarm.yaml": plain}}).tools.setup
+    assert line.startswith("command -v just")
+    for own in ("cargo install just", "npm install just-extend", "true # it's just for the tests"):
+        tools = json.dumps({"tools": {"setup": [own]}})
+        assert gates(tmp_path, {"shop": {"swarm.yaml": tools}}).tools.setup == (own, line)
+    beside = {"check": "true\n", "verify": "true\n", "gates.yaml": ""}
+    assert gates(tmp_path, {"web": {}, "api": {"swarm.yaml": plain}, "gates": beside}).tools.setup == (line,)
+    assert gates(tmp_path, {"web": {}, "gates": beside}).tools.setup == ()
+
+
+def test_all_that_is_wrong_with_the_gates_is_told_with_its_file(tmp_path: Path):
+    files = {"web": {"swarm.yaml": "chekc: {}"}, "api": {"swarm.yaml": OWN}, "gates": {"gates.yaml": "tolos: {}"}}
+    with pytest.raises(Wrong) as wrong:
+        gates(tmp_path, files)
+    first, second = wrong.value.problems
+    assert "web/swarm.yaml: chekc" in first and "gates/gates.yaml: tolos" in second

@@ -13,7 +13,7 @@ from swarm_cafe.chat.search import Found
 from swarm_cafe.chat.team import GENERAL, HUMAN, MANAGER, Member, Team
 from swarm_cafe.chat.waking import Call, Newer, SessionWait
 from swarm_cafe.core.inputs import RunEnded, RunFacts, need
-from swarm_cafe.core.steps import known, new_event
+from swarm_cafe.core.steps import insert, known, new_event
 from swarm_cafe.core.told import TOLD, Told
 from swarm_cafe.core.waiting import LlmQuestion
 from swarm_cafe.store.db import Store
@@ -72,7 +72,7 @@ class Chat:
         return event
 
     def tell(self, one: Told) -> None:
-        """Writes what you have to know where it belongs, once. It wakes nobody."""
+        """Writes what you have to know where it belongs, once. It wakes nobody but who it says."""
         assert one.place is not None
         place = one.place
         if place.channel is not None and place.channel not in self.team.channels:  # nobody can write there any more
@@ -81,7 +81,14 @@ class Chat:
         author = next((member.name for member in self.team.members if member.role == one.author), MANAGER)
         add = partial(saving.add, author=author, place=place, text=one.text, told=one.key)
         with self._recorded(one, lambda _: place.ticket):
-            self._once(f"{TOLD}{one.key}", lambda con, event: add(con, event))
+
+            def save(con: sqlite3.Connection, event: int) -> None:
+                add(con, event)
+                member = None if one.wakes is None else waking.with_fewest_runs(con, self.team, one.wakes)
+                if member is not None:
+                    insert(con, "chat_wake", message=event, employee=member.name, why="always")
+
+            self._once(f"{TOLD}{one.key}", save)
 
     def asked(self, ticket: int) -> str | None:
         """Who was tagged to answer the question of this ticket. None: anybody with the role that is asked."""
@@ -156,9 +163,19 @@ class Chat:
             waking.wake_who_answers(con, self.team, questions, self._pauses)
             return waking.sessions(con, self.team, questions, self._pauses, self._clock())
 
-    def start_session(self, id: str, run: RunFacts, employee: str, messages: Sequence[int]) -> int:
-        """`messages`: those of its `SessionWait`. Gives back the number of the run."""
-        return self._once(id, lambda con, event: waking.start_session(con, event, self.team, run, employee, messages))
+    def start_session(
+        self, id: str, run: RunFacts, employee: str, messages: Sequence[int], *, continues: int | None = None
+    ) -> int:
+        """`messages`: those of its `SessionWait`. `continues`: the halted session that goes on in this one, with all
+        that was shown to it. Gives back the number of the run."""
+        there = (self.team, run, employee, messages, continues)
+        return self._once(id, lambda con, event: waking.start_session(con, event, *there))
+
+    def by_number(self, messages: Sequence[int]) -> tuple[Message, ...]:
+        """These messages, in this order."""
+        with self._store.transaction() as con:
+            there = reading.by_number(con, [*messages])
+        return tuple(there[number] for number in messages)
 
     def newer(self, run: int, place: Place) -> list[Message]:
         """What others wrote there and this session doesn't know yet. It counts as shown to it from now on.

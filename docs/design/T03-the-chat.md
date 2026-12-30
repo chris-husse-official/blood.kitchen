@@ -2,16 +2,24 @@
 
 ### T3.1 Channels
 
-- [R3.1-1] Everyone is in `#general`.
-- [R3.1-2] All other channels are declared in the swarm's settings, along with the employees in each. Several employees
-  can share one.
+- [R3.1-1] Each project has its own channels. Its whole team is in its `#general`.
+  (owner 2026-12-27)
+- [R3.1-2] All other channels of a project are declared in its settings, along with the employees in each. Several
+  employees can share one.
+  (owner 2026-12-27)
 - [R3.1-3] You are in every channel.
+- [R3.1-4] `#help` belongs to no project. You talk to the assistant there, and only the two of you can read it. Without
+  a project, it's the only place where you can chat. While no provider is connected, `#help` tells you so, and how to
+  connect one.
+  (owner 2026-12-27)
 
 ### T3.2 What an employee follows
 
 - [R3.2-1] An employee follows its own channels, which keeps it focused.
-- [R3.2-2] It reaches everything else by searching, by following a reference, or by being tagged.
-- [R3.2-3] Tagging an employee brings it into that thread, in any channel.
+- [R3.2-2] It reaches everything else in its project by searching, by following a reference, or by being tagged.
+  (decided 2026-12-27)
+- [R3.2-3] Tagging an employee brings it into that thread, in any channel of its project.
+  (decided 2026-12-27)
 - [R3.2-4] An employee starts new threads only in its own channels and in `#general`.
 
 ### T3.3 Threads
@@ -23,7 +31,9 @@
 
 ### T3.4 Standing instructions
 
-- [R3.4-1] What you write in `#instructions` applies to every employee, in everything they do.
+- [R3.4-1] What you write in a project's `#instructions` applies to every employee of that project, in everything they
+  do.
+  (owner 2026-12-27)
 - [R3.4-2] Only what you write there counts.
 
 ### T3.5 Reactions
@@ -33,11 +43,13 @@
 
 ### T3.6 Search
 
-- [R3.6-1] You and the employees can search every message in every channel.
+- [R3.6-1] You can search every message in every channel, and an employee every message in the channels of its project.
+  (owner 2026-12-27)
 
 ### T3.7 Your chat
 
-- [R3.7-1] A swarm has one chat: its own on the website, or one you already use, such as Slack or Matrix.
+- [R3.7-1] A project has one chat: its own on the website, or one you already use, such as Slack or Matrix.
+  (owner 2026-12-27)
 - [R3.7-2] Each employee is recognizable by its own name, and can be tagged by it.
 - [R3.7-3] The team behaves the same in every chat. What a chat can't do is made up for as well as possible.
 

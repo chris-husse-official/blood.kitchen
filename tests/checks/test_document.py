@@ -25,10 +25,12 @@ def test_every_state_and_transition_is_read():
     assert {level: len(machine.states) for level, machine in machines.items()} == {"epic": 11, "story": 7, "task": 9}
     epic, story, task = machines["epic"], machines["story"], machines["task"]
     others = {"merged-by-hand", "interfered"}  # what somebody else does, in a table of its own for many states
+    half_way = {f"{name}-half-way" for name in ("ci-passed", "ci-failed", "mr-findings", "mr-approved")}
+    half_way |= {"mr-changes-requested-half-way"}
     reviewed = {"mr-findings", "mr-changes-requested", "needs-explanation"}
     assert names(epic, "ci") == {"ci-passed", "ci-failed"} | reviewed | others | SHARED
-    assert names(epic, "release") == {"main-moved", "merged", "needs-approval", "cancel"} | others
-    assert names(epic, "backlog") == {"agreed", "proposal-approved", "merged-by-hand"} | SHARED
+    assert names(epic, "release") == {"main-moved", "merged", "needs-approval"} | half_way | others | SHARED - {"clash"}
+    assert names(epic, "backlog") == {"agreed", "ready-at-once", "proposal-approved", "merged-by-hand"} | SHARED
     assert {"merged-by-hand", "interfered", "drop-wanted", "reopen-wanted"} <= names(epic, "blocked")
     assert names(epic, "done") == names(epic, "cancelled") == set()
     assert names(story, "blocked") == {"answered", "cancel"}
@@ -101,7 +103,15 @@ def test_a_state_without_a_definition_fails(tmp_path: Path):
     with pytest.raises(document.DocumentError, match="task: done is in the diagram, but has no section"):
         document.read(changed(tmp_path, "### Task: done\n", "### The end of a task\n"))
     with pytest.raises(document.DocumentError, match="task: nothing says what ready is for"):
-        document.read(changed(tmp_path, "The task waits for a coder.\n", ""))
+        document.read(
+            changed(
+                tmp_path,
+                next(
+                    line for line in PATH.read_text().splitlines(True) if line.startswith("The task waits for a coder.")
+                ),
+                "",
+            )
+        )
 
 
 @pytest.mark.parametrize(

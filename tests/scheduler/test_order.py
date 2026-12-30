@@ -14,6 +14,7 @@ from tests.scheduler.conftest import NOW, TEAM, started, there, wait
 @pytest.mark.rule("R4.5-1", "R6.1-1", "R6.1-6")
 def test_the_order_of_the_groups():
     groups = [
+        Group.HALTED,
         Group.ANSWER,
         Group.MODEL,
         Group.CI,
@@ -46,6 +47,15 @@ def test_a_worktree_has_one_at_a_time():
     assert started(decide(there(*waits, busy=(busy,)))) == [3, 4, 5]
 
 
+def test_a_halted_agent_keeps_its_worktree():
+    """Only it goes on there, and it doesn't wait behind anybody."""
+    halted, others = wait(3, Group.HALTED, worktree=7), (wait(1, Group.REVIEW, worktree=7), wait(2, worktree=8))
+    snapshot = replace(there(*others), kept=frozenset({7}))  # its account can't be used yet
+    assert started(decide(snapshot)) == [2]
+    snapshot = replace(there(halted, *others, coders=1), kept=frozenset({7}))
+    assert started(decide(snapshot)) == [3]
+
+
 def test_nothing_starts_before_its_time():
     """And it doesn't keep the worktree from the others meanwhile."""
     first, second = wait(1, worktree=7), wait(2, worktree=7)
@@ -68,15 +78,6 @@ def test_a_wake_up_call_goes_with_what_a_model_decides():
     assert started(decide(there(call, busy=(Busy("wake", SWARM, None, None),)))) == []
     plan = decide(replace(there(*waits), can_decide=False))
     assert started(plan) == [2, 4] and plan.held_up == (call, waits[1])
-
-
-@pytest.mark.rule("R7.4-8")
-def test_no_merge_into_main_while_something_is_in_the_way():
-    """The rest of CI and Release goes on."""
-    waits = (replace(wait(1, Group.CI), into_main=True), wait(2, Group.CI))
-    assert started(decide(there(*waits))) == [1, 2]
-    plan = decide(replace(there(*waits), in_the_way=True))
-    assert started(plan) == [2] and plan.held_up == ()
 
 
 # ---- sessions of the chat --------------------------------------------------------------------------------------------

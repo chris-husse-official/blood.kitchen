@@ -5,8 +5,10 @@ Only `open` can come again with something new, and then that counts.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, Protocol
+
+NONE_COMES = timedelta(minutes=10)  # without any check, so there is no CI that would run
 
 
 class Unreachable(Exception):
@@ -14,7 +16,15 @@ class Unreachable(Exception):
 
 
 class SignInRefused(Exception):
-    """The sign-in doesn't work any more. Its text says which command fixes it."""
+    """The sign-in doesn't work any more. Its text says which command fixes it, or `fix` has that or a link alone."""
+
+    def __init__(self, text: str, fix: str | None = None):
+        super().__init__(text)
+        self.fix = fix
+
+
+class SignInsDamaged(SignInRefused):
+    """The file with all of them is, so it says nothing about the one for this service."""
 
 
 class Refused(Exception):
@@ -82,6 +92,7 @@ class News:
     number: int  # later news has a higher one
     epic: int  # or the task of a draft, which only has news about what somebody did to it
     what: Comment | ChangesRequested | Withdrawn | Approvals | Merged | Interfered
+    repository: str = ""  # the name of the one it's in, in the project
 
 
 @dataclass(frozen=True)
@@ -127,13 +138,15 @@ class MergeRequests(Protocol):
     """Every method that reaches the service can raise `Unreachable`, `SignInRefused` and `Refused`."""
 
     def open(
-        self, id: str, epic: int, title: str, text: str, commit: str, base: str, *, waits_for_approval: bool = False
-    ) -> str:
+        self, id: str, epic: int, title: str, text: str, commit: str, base: str, *, waits_for_approval: bool = False,
+        anew: bool = False,
+    ) -> str:  # fmt: skip
         """Gives back its number. An epic has one, so what is there already is updated to what is given now.
 
         Also with the same ID: after a fix in CI it comes again with the new commit. One that was closed is opened
         again. `waits_for_approval`: the epic isn't merged without one there, so `listen` also says when the service
-        requires none. Raises `SomebodyPushed`."""
+        requires none. `anew`: it was merged, and the epic has changed again, so it gets another one. Raises
+        `SomebodyPushed`."""
         ...
 
     def listen(self, after: int) -> list[News]:
@@ -158,6 +171,11 @@ class MergeRequests(Protocol):
     def landed(self, epic: int) -> MergedAs | None:
         """Whether the service has merged what was opened last, for the time after a crash. With commits of somebody
         else in it, that's something else, and `listen` tells about it."""
+        ...
+
+    def approved(self, epic: int) -> Approvals | None:
+        """What `listen` told last, when that is about what was opened last. The commit is always one of this
+        repository. Never over the network."""
         ...
 
     def close(self, epic: int) -> None:

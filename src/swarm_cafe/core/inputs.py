@@ -5,7 +5,6 @@ Each has an id from its caller. The same id twice is the same input, and the sec
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Literal
 
 from swarm_cafe.workflow.types import (
@@ -15,6 +14,7 @@ from swarm_cafe.workflow.types import (
     OWNER,
     PRODUCT_MANAGER,
     SWARM,
+    WORK,
 )
 
 
@@ -42,6 +42,7 @@ class Problem:
     needs_plan: bool = False  # a coder can't fix it within the plan
     conflicts: tuple[str, ...] = ()  # the files that don't fit with main, when it's about bringing main in
     protected: tuple[str, ...] = ()  # those of them that only the product manager may change
+    repository: str | None = None  # what it's about; None: nobody said it, or the epic has only one
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,9 @@ class StoryText:
     text: str
     rules: Mapping[int, str]  # a rule keeps its number from version to version
     ticket: int | None = None  # None: a new story
+
+
+type TaskKind = Literal["work", "merge", "wait", "change"]
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,13 @@ class TaskPlan:
     builds_on: tuple[int, ...] = ()  # tasks that exist already
     after: tuple[int, ...] = ()  # tasks of the same plan, by their place in it from 0
     requires_ci: bool = False
+    repository: str = ""  # the one it works in. Empty: the project has only one, or it only waits
+    # the others are planned with the epic's review, and done while it's released
+    kind: TaskKind = WORK
+    command: str | None = None  # succeeds once a wait is over. None: you say it
+
+
+type Size = Literal["small", "unclear", "large"]  # of a change that somebody asks for on the merge request
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -93,6 +104,18 @@ class WriteEpic(_Input):
     from_improvement: bool = False
     approval: Literal["none", "owner", "merge_request"] = "none"
     wished_in: int | None = None  # a message. The epic is linked to its thread, or to the ticket it's on
+    # only once you've agreed to a large change on the merge request: your words, after you've seen what is written here
+    agreed: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class TurnDown(_Input):
+    """You've seen what the stories would say with a large change on the merge request, and don't want it after all."""
+
+    ticket: int
+    change: int
+    text: str  # your words, which its author gets as the answer
+    role: str = PRODUCT_MANAGER
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -129,7 +152,8 @@ class TakeWork(_Input):
 
 @dataclass(frozen=True, kw_only=True)
 class Plan(_Work):
-    """The tasks of a story, or the follow-ups of a story or an epic."""
+    """The tasks of a story, or the follow-ups of a story or an epic. In the epic's Code Review: what its release needs,
+    in place of what was planned for it before."""
 
     tasks: tuple[TaskPlan, ...]
     role: str = DEV_LEAD
@@ -188,6 +212,7 @@ class CiResult(_Work):
     role: str = CI_AGENT
     findings: tuple[Problem, ...] = ()  # the real problems of an epic
     small_fixes: tuple[str, ...] = ()  # what the CI agent fixed itself
+    fixed_in: tuple[str, ...] = ()  # the repositories of these fixes. Only asked for once a part of the epic is merged
     output: str | None = None
     seconds: float | None = None
 
@@ -297,14 +322,6 @@ class DoesNotFit(_Input):
 
 
 @dataclass(frozen=True, kw_only=True)
-class FolderSeen(_Input):
-    """What is in the way in the project's folder, and nothing when both are empty."""
-
-    files: tuple[str, ...]  # with uncommitted changes
-    error: str | None = None  # what else it is, such as an unfinished merge, or why nobody can look
-
-
-@dataclass(frozen=True, kw_only=True)
 class Approval(_Input):
     """What you said when you were asked to approve the merge. A model decides whether it's a yes."""
 
@@ -319,6 +336,7 @@ class MrComment(_Input):
     author: str
     text: str
     news: int | None = None  # the number that the connector gave it. Without one, it can't be answered there
+    repository: str | None = None  # None: the epic has only one merge request
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -329,6 +347,8 @@ class MrChangesRequested(_Input):
     author: str
     text: str
     news: int | None = None  # as for a comment
+    repository: str | None = None  # the same
+    size: Size | None = None  # how much it wants changed. None: a model says it
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -358,16 +378,57 @@ class MrInterfered(_Input):
     by: str
     commit: str | None  # what the branch is now, after commits
     commits: tuple[str, ...]  # their titles
+    repository: str | None = None  # None: the epic has only one
 
 
 @dataclass(frozen=True, kw_only=True)
 class MrMergedByHand(_Input):
-    """Somebody else merged the epic's merge request."""
+    """Somebody else merged the epic's merge request, the only one that it has."""
 
     ticket: int
     by: str
     commit: str
     passed_ci: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class RepositoryMerged(_Input):
+    """One of the repositories that an epic changes is in `main`."""
+
+    ticket: int  # the epic
+    repository: str
+    sha: str  # what it became
+    by_hand: bool = False  # somebody else merged it
+    by: str | None = None  # who that was
+    main: str | None = None  # the version of main afterwards, of all repositories; None: the merged commit itself
+    other_main: bool = False  # its main had moved in the moment of the merge, so it isn't exactly what was tested
+
+
+@dataclass(frozen=True, kw_only=True)
+class WaitOver(_Input):
+    """What a task waited for has happened, since its command succeeded. Or it's what you said about it: whether that
+    ends the wait, a model decides."""
+
+    ticket: int
+    role: str = SWARM
+    text: str = ""  # what you said
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadyFromImport(_Input):
+    """An epic is Ready at once, since you've said yes to the import, or to adopting a repository."""
+
+    ticket: int
+    holds_up: bool = True  # no other epic starts before it's merged or cancelled
+
+
+@dataclass(frozen=True, kw_only=True)
+class Sorted(_Input):
+    """How much a comment or a review on the merge request wants changed, when no model could say it."""
+
+    ticket: int
+    comment: int  # or the review
+    size: Size
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -377,6 +438,7 @@ class Cancel(_Input):
     ticket: int
     role: str = OWNER
     text: str | None = None
+    knows_what_stays: bool = False  # you were told which repositories of the epic stay merged
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -401,7 +463,7 @@ class FailedTry(_Work):
 class Interrupted(_Work):
     """The work ended for a reason that says nothing about it. It's no try."""
 
-    reason: Literal["stopped", "crashed", "usage_limit", "sign_in", "moved_on"]
+    reason: Literal["stopped", "crashed", "moved_on"]
     text: str = ""
 
 
@@ -419,6 +481,7 @@ class RunStarted(_Input):
     model: str
     effort: str | None
     file: str  # what happens in it
+    continues: int | None = None  # the halted run whose session goes on in this one
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -438,9 +501,8 @@ class RunEnded(_Input):
     how: Literal["handed_in", "asked", "failed", "interrupted"]
     cost: float | None = None
     then: FailedTry | Interrupted | None = None  # what its work ends with, saved together with the end of the run
-    why: str | None = None  # only without a work, which says it otherwise
-    provider_waits: Literal["usage_limit", "sign_in"] | None = None  # the same
-    provider_until: datetime | None = None  # when the usage limit is over, if the provider said so
+    why: str | None = None  # only without an end of its work, which says it otherwise
+    halted: str | None = None  # the folder that keeps its session, which can go on. Its work isn't over
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -457,10 +519,10 @@ class GateEnded(_Input):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ProviderReady(_Input):
-    """Work for this provider can go on, whatever it waited for."""
+class GivenUp(_Input):
+    """The session of this halted run doesn't go on. Whatever its work was begins again, unless that is over too."""
 
-    provider: str
+    run: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -471,6 +533,9 @@ class LlmAnswer(_Input):
     question: int
     answers: Mapping[str, bool]  # yes or no for each of its transitions
     asks: bool = False  # whether the comment that the question names asks something
+    # how much each comment on the merge request wants changed, by its ID. None: it wants no change
+    sizes: Mapping[int, Size | None] = field(default_factory=dict[int, Size | None])
+    size: Size | None = None  # the same for a review, or for each comment that isn't in `sizes`
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -483,6 +548,7 @@ class Reorder(_Input):
 
 type Input = (
     WriteEpic
+    | TurnDown
     | Agree
     | RoomForEpic
     | CheckedAgainstMain
@@ -502,7 +568,6 @@ type Input = (
     | PassOn
     | Note
     | DoesNotFit
-    | FolderSeen
     | Approval
     | MrComment
     | MrChangesRequested
@@ -510,6 +575,10 @@ type Input = (
     | MrApprovals
     | MrInterfered
     | MrMergedByHand
+    | RepositoryMerged
+    | WaitOver
+    | ReadyFromImport
+    | Sorted
     | Cancel
     | ReplaceTask
     | FailedTry
@@ -517,7 +586,7 @@ type Input = (
     | RunStarted
     | RunEnded
     | GateEnded
-    | ProviderReady
+    | GivenUp
     | LlmAnswer
     | Reorder
 )

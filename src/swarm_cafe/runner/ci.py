@@ -1,38 +1,25 @@
-"""What plain code does in CI and Release: the whole suite on the machine, and the merge into main.
+"""What plain code does in CI: the whole suite on the machine, and opening the merge requests.
 
 All of CI is in one worktree, so an epic and the tasks that ask for CI take turns there. An agent only starts when
 something failed on an epic (roles/ci_agent.py). Only a pass that the swarm saw itself counts, on exactly what is
-merged. What a project on GitHub has to pass there comes afterwards (project_ci.py).
+merged. What a repository on GitHub has to pass there comes afterwards (project_ci.py), and then the merge (release.py).
 """
 
-import hashlib
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from threading import Event
-from typing import Any, Literal
+from typing import Any
 
-from swarm_cafe.connectors.merge_requests import Blocked, MergedAs, SignInRefused, SomebodyPushed, Unreachable
+from swarm_cafe.connectors.merge_requests import SignInRefused, SomebodyPushed, Unreachable
 from swarm_cafe.core.core import Core
-from swarm_cafe.core.inputs import CiResult, MergeResult, Problem
-from swarm_cafe.core.runs import Work
-from swarm_cafe.core.shown import Release, Sending
+from swarm_cafe.core.inputs import CiResult, Problem
 from swarm_cafe.repo.central import matches, shown
-from swarm_cafe.repo.folder import InTheWay
-from swarm_cafe.repo.git import GitFailed
+from swarm_cafe.runner.commands import listed
 from swarm_cafe.runner.desk import Shop, output
-from swarm_cafe.runner.epic_work import (
-    EpicWork,
-    GateBroke,
-    WithGates,
-    hand_in_merge,
-    is_other_main,
-    latest_main,
-    merge_id,
-    not_finished,
-)
+from swarm_cafe.runner.epic_work import GateBroke, WithGates, latest_main, not_finished
 from swarm_cafe.runner.gates import BROKE, STOPPED, VERIFY, GateRun
+from swarm_cafe.settings import Wrong
 from swarm_cafe.workflow.types import Level
 
 RENEWED = "The epic was changed since it was approved, so it needs a new approval."
@@ -59,33 +46,82 @@ def save_place(shop: Shop, epic: int, commit: str, base: str) -> str:
     return shop.desk.ask(save)
 
 
-def open_request(shop: Shop, epic: int, commit: str, base: str) -> str:
-    """Opens the epic's merge request, or updates it to this commit, on which the suite has passed. Gives back its
-    number.
+def goes_there(shop: Shop, commit: str, base: str) -> list[str]:
+    """The repositories on GitHub that this version of an epic changes, so that a CI of their own can look at it."""
+    moved = shop.worktrees.moved(base, commit)
+    return [name for name in shop.service.on_github if name in moved or len(shop.worktrees.each) == 1]
+
+
+def watched(shop: Shop, core: Core, epic: int, commit: str, base: str) -> list[str]:
+    """The repositories whose own CI has to pass before anything else is merged. What needs another repository can
+    only pass once that one is merged, so its CI is looked at then (release.py)."""
+    there = goes_there(shop, commit, base)
+    return there if len(shop.worktrees.each) == 1 else [n for n in there if n in core.merges(epic).on_their_own]
+
+
+def run_again(shop: Shop, commit: str, names: Sequence[str]) -> None:
+    """The failed jobs in the CI of each of these repositories."""
+    for name in names:
+        requests = shop.service.of(name).requests
+        if len(names) == 1 or requests.checks(commit).state == "failed":
+            requests.run_again(commit)
+
+
+def open_request(shop: Shop, epic: int, commit: str, base: str) -> None:
+    """Opens the epic's merge request in each repository that it changes, or updates it to this commit, on which the
+    suite has passed. One in a repository that the epic doesn't change any more is closed.
 
     When somebody has changed the epic since it was there last, the approvals are withdrawn first. So none of them is
     ever heard as one of what is pushed now. A new version of main alone changes nothing about them."""
+    worktrees, service = shop.worktrees, shop.service
+    names = worktrees.moved(base, commit) or [service.repository]
     id, seen = save_place(shop, epic, commit, base), f"epic-{epic}-seen"
     there = shop.desk.ask(lambda core: core.shown(epic))
     assert there is not None
     built = shop.desk.ask(lambda core: core.built_since(epic))
-    now = {"built": built, "fixes": list(shop.worktrees.central.fixes(base, commit))}
+    now = {"built": built, "fixes": all_fixes(worktrees.fixes(base, commit))}
     before = shop.desk.ask(lambda core: core.saved(seen))
     if before is not None and {name: before[name] for name in now} != now:
-        shop.service.requests.renew_approvals(epic, RENEWED)
+        for name in names:
+            if len(names) == 1 or service.of(name).requests.pushed(epic) is not None:  # else it's new there
+                service.of(name).requests.renew_approvals(epic, RENEWED)
         shop.reached("approvals are withdrawn")
     waits = shop.desk.ask(lambda core: core.waits_for_colleagues(epic))
-    given = (id, epic, there.title, there.text, commit, base)
-    number = shop.service.requests.open(*given, waits_for_approval=waits)
+    merges = shop.desk.ask(lambda core: core.merges(epic))
+    said = dict[str, str]()
+
+    def open_in(name: str) -> None:
+        text = said[name] = _with_the_others(shop, epic, name, names, there.text)
+        # with several, each says so when it needs no approval. Else nobody knew when all are there
+        asks = waits or len(names) > 1
+        given = (id, epic, there.title, text, commit, base)
+        service.of(name).requests.open(*given, waits_for_approval=asks, anew=name in merges.again)
+        if len(names) > 1:
+            shop.reached("one is open")
+
+    for name in names:
+        open_in(name)
+    for name in names:  # what was opened after it had no number before
+        if _with_the_others(shop, epic, name, names, there.text) != said[name]:
+            open_in(name)
+    for name in service.on_github:
+        requests = service.of(name).requests
+        if name not in names and name in merges.left and requests.pushed(epic) is not None:
+            requests.close(epic)
 
     def save(core: Core) -> None:
-        core.send(seen, "seen", epic, again=True, **now)
+        core.send(seen, "seen", epic, again=True, **now, commit=commit)
         core.sent(seen)
         core.sent(id)
 
     shop.desk.ask(save)
     shop.reached("epic is open")
-    return number
+
+
+def _with_the_others(shop: Shop, epic: int, repository: str, names: Sequence[str], text: str) -> str:
+    """The text of the epic, with where the rest of it is, for whoever looks at only one of them."""
+    links = [link for name in names if name != repository and (link := shop.service.of(name).link(epic)) is not None]
+    return f"{text}\n\nThis belongs together with {listed(links)}." if links else text
 
 
 def is_pushed(core: Core, epic: int, commit: str) -> bool:
@@ -97,21 +133,45 @@ def is_pushed(core: Core, epic: int, commit: str) -> bool:
     return all(one.id != id for one in core.sending("open"))
 
 
-def unlisted_fixes(shop: Shop, epic: int, commit: str, base: str) -> tuple[str, ...]:
-    """What CI fixed on the epic's branch, and no result says yet: a run can end between the two."""
-    listed = Counter(shop.desk.ask(lambda core: core.listed_fixes(epic)))
-    found: list[str] = []
-    for fix in shop.worktrees.central.fixes(base, commit):
-        if listed[fix] > 0:
-            listed[fix] -= 1
-        else:
-            found.append(fix)
-    return tuple(found)
+def all_fixes(there: Mapping[str, Sequence[str]]) -> list[str]:
+    """Those of all repositories. One that needed several of them is in each, and counts once."""
+    found, counted = list[str](), Counter[str]()
+    for fixes in there.values():
+        here = Counter[str]()
+        for fix in fixes:
+            here[fix] += 1
+            if here[fix] > counted[fix]:
+                counted[fix] += 1
+                found.append(fix)
+    return found
+
+
+def unlisted_fixes(shop: Shop, epic: int, commit: str, base: str) -> dict[str, Any]:
+    """What CI fixed on the epic's branch, and where. No result says so yet: a run can end between the two."""
+    listed_ones = Counter(shop.desk.ask(lambda core: core.listed_fixes(epic)))
+
+    def new(fixes: Sequence[str]) -> list[str]:
+        left, found = listed_ones.copy(), list[str]()
+        for fix in fixes:
+            if left[fix] > 0:
+                left[fix] -= 1
+            else:
+                found.append(fix)
+        return found
+
+    there = shop.worktrees.fixes(base, commit)
+    return {
+        "small_fixes": tuple(new(all_fixes(there))),
+        "fixed_in": tuple(name for name, fixes in there.items() if new(fixes)),
+    }
 
 
 def has_passed(shop: Shop, core: Core, tree: str) -> bool:
     """Whether the swarm has seen the whole suite pass on exactly this content."""
-    command = shop.settings.gates[VERIFY].command
+    try:
+        command = shop.gates_at(tree).verify
+    except Wrong:
+        return False
     return command is not None and core.passed(VERIFY, command, tree)
 
 
@@ -132,7 +192,7 @@ class _Tests(WithGates):
     def _suite(self, commit: str) -> _Ran | None:
         """On this commit, in CI's worktree. None: it was stopped."""
         shop, place = self._shop, self._shop.home.ci_worktree
-        tree = shop.worktrees.central.tree(commit)
+        tree = shop.worktrees.content(commit)
         checkout, now = partial(shop.worktrees.ci, place, commit), partial(shop.worktrees.tree_of, place)
         result: GateRun | None = shop.gate(
             VERIFY, self._work.ticket, tree, checkout, now, order=self._order, stop=self._stop
@@ -145,8 +205,9 @@ class _Tests(WithGates):
             raise GateBroke(f"the whole suite couldn't run to its end. {output(result)}")
         return _Ran(result.ok, output(result), result.seconds, result.left_out)
 
-    def _passed(self, given: CiResult, ran: _Ran) -> None:
-        tree = self._shop.worktrees.central.tree(given.sha)
+    def _passed(self, given: CiResult, ran: _Ran, tested: str | None = None) -> None:
+        """`tested`: what it ran on, if that isn't the commit itself."""
+        tree = self._shop.worktrees.content(tested or given.sha)
 
         def save(core: Core) -> None:
             if not ran.left_out and not has_passed(self._shop, core, tree):
@@ -188,7 +249,8 @@ class CiRun(_Tests):
         commit, base = there
         shop = self._shop
         save_place(shop, self._epic, commit, base)
-        here = shop.service.remote is None or self._suite_runs_here(commit)
+        there_too = goes_there(shop, commit, base)
+        here = not there_too or self._suite_runs_here(commit)
         ran = self._check_of_all(commit)
         if ran is not None and ran.ok and here:
             ran = self._suite(commit)
@@ -198,11 +260,11 @@ class CiRun(_Tests):
             self._goes_on("something failed, and the CI agent goes on")
             self._say("it failed on this machine, so a CI agent looks at it")
         elif self._open(commit, base):
-            if shop.service.remote is not None:
+            if there_too:
                 self._goes_on("it's pushed, and the project's CI goes on")
                 return
             fixes = unlisted_fixes(shop, self._epic, commit, base)
-            self._passed(self._result(ok=True, sha=commit, base=base, small_fixes=fixes, **_said(ran)), ran)
+            self._passed(self._result(ok=True, sha=commit, base=base, **fixes, **_said(ran)), ran)
 
     def _suite_runs_here(self, commit: str) -> bool:
         """Also when the settings leave it to the project's CI, but main requires no check there. Then nothing would
@@ -213,7 +275,7 @@ class CiRun(_Tests):
 
     def _check_of_all(self, commit: str) -> _Ran | None:
         """In the epic's own worktree. Mostly it has passed on the same content before, and doesn't run again."""
-        tree = self._shop.worktrees.central.tree(commit)
+        tree = self._shop.worktrees.content(commit)
         said = self._check(commit, tree)
         if self._stop.is_set():
             return None
@@ -247,15 +309,10 @@ class CiRun(_Tests):
             there = shop.epics.bring_in(epic, base)
             if there.commit is None:
                 files = tuple(map(shown, there.conflicts))
-                problem = Problem(
-                    what=f"There is a conflict with main in {', '.join(files)}",
-                    place=f"main at {base}",
-                    fix="Bring main in and solve the conflict",
-                    conflicts=files,
-                    protected=tuple(shown(name) for name in there.conflicts if matches(name, shop.settings.protected)),
-                )
+                protected = [shown(name) for name in there.conflicts if matches(name, shop.settings.protected)]
+                found = self._conflicts(base, files, protected)
                 fixes = unlisted_fixes(shop, epic, there.onto, base)
-                given = self._result(ok=False, sha=there.onto, base=base, findings=(problem,), small_fixes=fixes)
+                given = self._result(ok=False, sha=there.onto, base=base, findings=found, **fixes)
                 self._hand_in(lambda core, given=given: core.hand_in(given))
                 self._say(f"main doesn't fit in {', '.join(files)}")
                 return None
@@ -266,6 +323,24 @@ class CiRun(_Tests):
         self._stopped()
         return None
 
+    def _conflicts(self, base: str, files: Sequence[str], protected: Sequence[str]) -> tuple[Problem, ...]:
+        """One for each repository once a part of the epic is merged, since each becomes a task there."""
+        worktrees = self._shop.worktrees
+        half_way = self._shop.desk.ask(lambda core: core.merges(self._epic)).half_way
+        where = {file: worktrees.repository_with(file) if half_way else None for file in files}
+        return tuple(
+            Problem(
+                what=f"There is a conflict with main in {', '.join(there)}",
+                place=f"main at {worktrees.called(base, there)}",
+                fix="Bring main in and solve the conflict",
+                conflicts=there,
+                protected=tuple(file for file in there if file in protected),
+                repository=name,
+            )
+            for name in dict.fromkeys(where.values())
+            if (there := tuple(file for file in files if where[file] == name))
+        )
+
     def _result(self, **values: Any) -> CiResult:
         return CiResult(id=f"work-{self._work.id}-ci", **self._who, **values)
 
@@ -273,221 +348,38 @@ class CiRun(_Tests):
 class TaskCiRun(_Tests):
     """A task that asks for CI. A failure goes to its coder, with the output.
 
-    What a suite that passed changed is left out: the epic's own suite decides before anything gets into main."""
+    What a suite that passed changed is left out: the epic's own suite decides before anything gets into main. When main
+    has only got a suite since the epic began, the task is tested together with main, and stays as it is."""
 
     level = Level.TASK
 
     def _do(self) -> None:
         there = self._shop.desk.ask(lambda core: core.shown(self._work.ticket))
         assert there is not None and there.commit is not None  # it passed check, else it wouldn't be here
-        ran = self._suite(there.commit)
+        tested, conflicts = self._to_test(there.commit)
+        ran = _Ran(False, conflicts) if tested is None else self._suite(tested)
         if ran is None:
             self._stopped()
             return
         given = CiResult(id=f"work-{self._work.id}-ci", **self._who, ok=ran.ok, sha=there.commit, **_said(ran))
-        if ran.ok:
-            self._passed(given, ran)
+        if tested is not None and ran.ok:
+            self._passed(given, ran, tested)
         else:
             self._hand_in(lambda core: core.hand_in(given))
             self._say("the whole suite failed, so it goes back to a coder")
 
+    def _to_test(self, commit: str) -> tuple[str | None, str]:
+        """What the suite runs on. None: main doesn't fit, and why."""
+        shop, main = self._shop, self._shop.worktrees.main()
+        if main is None or shop.has_suite(commit) or not shop.has_suite(main):
+            return commit, ""
+        there = shop.epics.bring_in(self._epic, main, commit)
+        if there.commit is None:
+            files = ", ".join(map(shown, there.conflicts))
+            return None, f"Only main says what the whole suite is, and there is a conflict with main in {files}"
+        shop.worktrees.keep(self._epic, there.commit)
+        return there.commit, ""
+
 
 def _said(ran: _Ran) -> dict[str, Any]:
     return {"output": ran.output, "seconds": ran.seconds}
-
-
-# ---- the merge ------------------------------------------------------------------------------------------------------
-
-
-class _Release(EpicWork):
-    called = "the merge into main"
-
-    def _begun(self, land: Callable[[Release], str]) -> tuple[Release, Sending] | None:
-        """What is merged, and as what, saved before anything else. None: it isn't, and this work has ended.
-
-        `land`: the commit that main is to get. What was saved in an earlier try counts."""
-        shop, epic = self._shop, self._epic
-        there = shop.desk.ask(lambda core: core.release(epic))
-        if there is None:
-            self._waits("it can't be merged any more")
-            return None
-        id = merge_id(epic, there.visit)
-        would_be = self._result("done", ok=True, sha=there.sha, base=there.base)
-        if wrong := shop.desk.ask(lambda core: core.refusals(would_be)):  # afterwards it would be too late for that
-            self._waits("; ".join(wrong))
-            return None
-        begun = shop.desk.ask(lambda core: core.sending("merge"))
-        saved = next((merge.payload for merge in begun if merge.id == id), None)
-        if saved is None:
-            commit = land(there)
-
-            def begin(core: Core) -> Mapping[str, Any] | None:
-                if core.release(epic) != there:  # main has moved just now, so nobody would give this merge up later
-                    return None
-                return core.send(id, "merge", epic, commit=commit, base=there.base)
-
-            saved = shop.desk.ask(begin)
-            if saved is None:
-                self._waits("it can't be merged any more")
-                return None
-        shop.reached("merge begins")
-        return there, Sending(id, epic, saved)
-
-    def _blocked(self, there: Release, why: str) -> None:
-        blocked = self._result("blocked", ok=False, sha=there.sha, base=there.base, text=why)
-        self._hand_in(lambda core: core.hand_in(blocked))
-        self._say(f"not merged, {why}. It goes through CI again")
-
-    def _merged(self, save: Callable[[Core], None]) -> None:
-        self._shop.reached("main has it")
-        self._hand_in(save)
-        self._shop.reached("merge handed in")
-        self._say(f"merged into {self._shop.settings.main_branch}")
-
-    def _waits(self, why: str, also: Callable[[], None] = lambda: None) -> None:
-        """That's no failed try."""
-
-        def save(core: Core) -> None:
-            core.hand_in(not_finished(self._work, "moved_on", why))
-            also()
-
-        self._hand_in(save)
-
-    def _result(self, what: str, **values: Any) -> MergeResult:
-        return MergeResult(id=f"work-{self._work.id}-{what}", **self._who, **values)
-
-
-class ReleaseRun(_Release):
-    """Merges the epic into main in the project's folder. Once that has begun, nothing interrupts it.
-
-    What it can do twice after a crash is found again: what main becomes is saved before anything else. The loop removes
-    what the epic leaves, once it's done.
-    """
-
-    def __init__(
-        self,
-        shop: Shop,
-        work: Work,
-        stop: Event,
-        held_up: Callable[[str, str], None],
-        half_done: Callable[[], str | None],
-        stopped_half_way: Callable[[Work], None],
-    ):
-        """`half_done`: what main becomes once an interrupted update is finished. It waits for another epic's merge, so
-        it's called in this thread. The others are called in the loop's.
-
-        `held_up`: something is in the way of main becoming the first commit, coming from the second one.
-        `stopped_half_way`: the merge has begun, and can't go on, or nobody can tell whether it's done. The loop ends
-        the work, once the rest is done.
-        """
-        super().__init__(shop, work, stop)
-        self._held_up = held_up
-        self._half_done = half_done
-        self._stopped_half_way = stopped_half_way
-
-    def _do(self) -> None:
-        shop, epic = self._shop, self._epic
-        begun = self._begun(lambda it: shop.epics.to_land(epic, it.sha, it.base, it.title, shop.settings.merge))
-        if begun is None:
-            return
-        there, merge = begun
-        id, commit, base = merge.id, merge.payload["commit"], there.base
-        try:
-            answer = shop.service.requests.merge(id, epic, commit, base)
-        except Exception as error:
-            try:
-                answer = self._as_it_is(id, commit, error)
-            except GitFailed, OSError:  # nobody can tell yet. Until somebody can, nothing cancels the epic
-                answer = None
-            if answer is None:
-                shop.desk.ask(lambda _: self._stopped_half_way(self._work))
-                return
-            if answer is False:
-                if not isinstance(error, InTheWay):
-                    raise
-                self._waits(str(error), lambda: self._held_up(commit, base))
-                return
-        if isinstance(answer, Blocked):
-            self._blocked(there, answer.why)
-            return
-        landed = answer.commit
-        self._merged(lambda core: hand_in_merge(core, merge, landed))
-
-    def _as_it_is(self, id: str, commit: str, error: Exception) -> MergedAs | Literal[False] | None:
-        """After an error, which says nothing about main: it can have the epic all the same. False: it hasn't.
-
-        None: its update has begun, and isn't finished.
-        """
-        if self._half_done() == commit:
-            return None
-        if not self._shop.worktrees.central.has(self._shop.epics.main(), commit):
-            return False
-        self._say(f"main has it, although there was an error. {error}")
-        try:
-            self._shop.service.requests.merged(id, self._epic, commit)
-        except Exception as again:  # main counts, whatever its merge request says
-            self._say(f"its merge request doesn't say that it's merged. {again}")
-        return MergedAs(commit)
-
-
-class RemoteRelease(_Release):
-    """Has a service such as GitHub merge the epic. Main gets another commit there, with the same content.
-
-    When the answer is lost, nobody knows whether it's merged. Until somebody does, this work stays open, also over a
-    restart, and so nothing cancels the epic.
-    """
-
-    def __init__(self, shop: Shop, work: Work, stop: Event, *, before: Sending | None = None):
-        """`before`: this merge had begun when the swarm ended, so the first question is what became of it."""
-        super().__init__(shop, work, stop)
-        self._before = before
-
-    def _do(self) -> None:
-        shop, epic, requests = self._shop, self._epic, self._shop.service.requests
-        there = None
-        if self._before is None:
-            begun = self._begun(lambda it: it.sha)
-            if begun is None:
-                return
-            there, merge = begun
-        else:
-            merge = self._before
-        asked = there is None
-
-        def ask() -> tuple[MergedAs | Blocked | None]:
-            """To merge it, but only once: after a lost answer it's asked whether it was done."""
-            nonlocal asked
-            if asked:
-                return (requests.landed(epic),)
-            asked = True
-            with shop.service.moving_main:
-                return (requests.merge(merge.id, epic, merge.payload["commit"], merge.payload["base"]),)
-
-        answer = self._patiently(ask)
-        if answer is None:
-            return  # the next start goes on from here
-        match answer[0]:
-            case None:
-                self._waits("the service hasn't merged it")
-            case Blocked(why, refused):
-                assert there is not None  # only a merge says that
-                if refused:
-                    self._is_refused(why)
-                self._blocked(there, why)
-            case MergedAs(landed):
-                other = self._patiently(lambda: is_other_main(shop, merge, landed))
-                if other is not None:
-                    self._merged(lambda core: hand_in_merge(core, merge, landed, other_main=other))
-
-    def _is_refused(self, why: str) -> None:
-        """That can be over at once, such as when a check has just begun again. You're told when it isn't."""
-        shop, epic = self._shop, self._epic
-        main, reason = shop.settings.main_branch, why.strip().rstrip(".")
-        if shop.desk.ask(lambda _: shop.service.refused(epic, why, shop.clock())) < 2:
-            return
-        text = (
-            f"The service can't merge this epic into {main}. It says: {reason}.\n\nUntil that is over, no other epic "
-            f"is merged either. Look at the pull request, and at what the project requires for {main}. The swarm tries "
-            "it again by itself."
-        )
-        shop.tell(epic, f"refused-{epic}-{hashlib.sha256(why.encode()).hexdigest()[:16]}", text)

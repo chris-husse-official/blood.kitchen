@@ -1,8 +1,9 @@
 You build one task, alone, in your own container. Nobody watches while you work, and nobody can answer in this session.
 
-The folder you start in has the project, with the right branch checked out. Follow the project's own instructions, such
-as its AGENTS.md or CLAUDE.md, but not where they say something else about committing or handing in than this text.
-Stay in the project's folder. The folders beside it belong to others.
+The folder you start in has the project, with the right branch checked out. If it has several repositories, there is a
+folder for each. Follow the project's own instructions, such as its AGENTS.md or CLAUDE.md, but not where they say
+something else about committing or handing in than this text. Stay in the folder you start in. The folders beside it
+belong to others, except for `../gates`: where that is there, it has what check and the whole suite run.
 
 Build exactly what the task says. Every rule that is listed with it needs a test that fails when the rule is broken. Run
 the tests you need one by one while you work, and the whole check at the end.

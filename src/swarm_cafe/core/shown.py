@@ -4,9 +4,11 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
-from swarm_cafe.workflow.types import CODER, Level, State
+from swarm_cafe.store.facts import import_first
+from swarm_cafe.workflow.types import CODER, WORK, Level, State
 
 PROJECT_CI = "the project's CI"  # as a gate, beside those of the settings. None of them can have such a name
 
@@ -27,6 +29,9 @@ class Task:
     visit: int
     tries: int  # that failed in this visit
     passed: str | None  # the commit that may be merged now
+    kind: str = WORK
+    repository: str | None = None  # None: the project's first one, or none for one that waits
+    command: str | None = None  # of one that waits
 
 
 @dataclass(frozen=True)
@@ -47,21 +52,6 @@ class Place:
 
 
 @dataclass(frozen=True)
-class InTheWay:
-    """What is in the way in the project's folder. False when nothing is."""
-
-    files: tuple[str, ...] = ()  # with uncommitted changes
-    error: str | None = None  # what else it is, or why nobody can look
-
-    def __bool__(self) -> bool:
-        return bool(self.files or self.error)
-
-    def __str__(self) -> str:
-        changes = f"uncommitted changes in the project's folder: {', '.join(self.files)}" if self.files else ""
-        return "; ".join(part for part in (changes, self.error and f"in the project's folder: {self.error}") if part)
-
-
-@dataclass(frozen=True)
 class Release:
     """An epic that may be merged now."""
 
@@ -69,6 +59,17 @@ class Release:
     title: str
     sha: str  # the commit that passed
     base: str  # the version of main it passed on
+
+
+@dataclass(frozen=True)
+class Merges:
+    """What an epic merges, one repository after the other. Their names are in that order."""
+
+    alone: bool  # it's merged as a whole, since it changes only one, and nothing else is planned for its release
+    half_way: bool  # at least one is merged
+    left: tuple[str, ...]  # what isn't yet, or changes again
+    again: tuple[str, ...]  # those of them that were merged before
+    on_their_own: tuple[str, ...]  # those that need no other one of them
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,7 @@ class Shown:
     reviewed: Mapping[str, str]  # by role: the commit of its last review
     failed: tuple[str, ...]  # since the last hand-in: what check, CI or the merge said when it failed
     last_run: str | None  # the file of the last coder's run
+    repository: str | None = field(default=None, kw_only=True)  # of a task: where it works, if its plan says so
 
 
 def task(con: sqlite3.Connection, ticket: int) -> Task | None:
@@ -164,14 +166,17 @@ def task(con: sqlite3.Connection, ticket: int) -> Task | None:
     row = con.execute(
         """SELECT t.epic, t.state, t.visit, v.title, m.sha, (
             SELECT count(*) FROM result r
-            WHERE r.ticket = t.id AND r.visit = t.visit AND r.kind = 'failure' AND r.late = 0) AS tries
+            WHERE r.ticket = t.id AND r.visit = t.visit AND r.kind = 'failure' AND r.late = 0) AS tries,
+            coalesce(p.kind, 'work') AS kind, p.repository, p.command
           FROM ticket t JOIN version v ON v.ticket = t.id LEFT JOIN mergeable m ON m.ticket = t.id
+            LEFT JOIN current_place p ON p.task = t.id
           WHERE t.id = ? AND t.level = 'task' ORDER BY v.number DESC LIMIT 1""",
         (ticket,),
     ).fetchone()
     if row is None:
         return None
-    return Task(ticket, row["epic"], State(row["state"]), row["title"], row["visit"], row["tries"], row["sha"])
+    place = row["kind"], row["repository"], row["command"]
+    return Task(ticket, row["epic"], State(row["state"]), row["title"], row["visit"], row["tries"], row["sha"], *place)
 
 
 def open_epics(con: sqlite3.Connection) -> list[OpenEpic]:
@@ -185,12 +190,13 @@ def open_epics(con: sqlite3.Connection) -> list[OpenEpic]:
                 AND NOT EXISTS (SELECT 1 FROM ticket WHERE parent = s.id)) AS unplanned
           FROM ticket e WHERE e.level = 'epic' AND e.state NOT IN ('done', 'cancelled') ORDER BY e.priority, e.id"""
     )
+    first = import_first(con)
     return [
         OpenEpic(
             id=row["id"],
             place=row["priority"],
-            needs_room=bool(row["ready"] and not row["room"]),
-            starting=bool(row["ready"] and row["room"] or row["unplanned"]),
+            needs_room=bool(row["ready"] and not row["room"] and first in (None, row["id"])),
+            starting=bool(row["ready"] and row["room"] and first in (None, row["id"]) or row["unplanned"]),
         )
         for row in rows
     ]
@@ -273,12 +279,6 @@ def main(con: sqlite3.Connection) -> str | None:
     return None if row is None else row[0]
 
 
-def in_the_way(con: sqlite3.Connection) -> InTheWay:
-    """As it was seen last."""
-    row = con.execute("SELECT files, error FROM project_folder ORDER BY id DESC LIMIT 1").fetchone()
-    return InTheWay() if row is None else InTheWay(tuple(json.loads(row["files"])), row["error"])
-
-
 def release(con: sqlite3.Connection, epic: int) -> Release | None:
     row = con.execute(
         """SELECT t.visit, m.sha, m.base FROM ticket t JOIN mergeable m ON m.ticket = t.id
@@ -288,11 +288,13 @@ def release(con: sqlite3.Connection, epic: int) -> Release | None:
     return None if row is None else Release(row["visit"], _text(con, epic)[0], row["sha"], row["base"])
 
 
-def contents(con: sqlite3.Connection, epic: int) -> tuple[str, tuple[str, ...]]:
-    """Its title, and those of the tasks that were built."""
-    query = "SELECT id FROM ticket WHERE epic = ? AND level = 'task' AND state = 'done' ORDER BY id"
+def contents(con: sqlite3.Connection, epic: int) -> tuple[str, tuple[tuple[str, str | None], ...]]:
+    """Its title, and those of the tasks that were built, each with its repository."""
+    query = """SELECT t.id, p.repository FROM ticket t LEFT JOIN current_place p ON p.task = t.id
+      WHERE t.epic = ? AND t.level = 'task' AND t.state = 'done' AND coalesce(p.kind, 'work') NOT IN ('merge', 'wait')
+      ORDER BY t.id"""
     tasks = con.execute(query, (epic,)).fetchall()
-    return title(con, epic), tuple(title(con, task["id"]) for task in tasks)
+    return title(con, epic), tuple((title(con, task["id"]), task["repository"]) for task in tasks)
 
 
 def listed_fixes(con: sqlite3.Connection, epic: int) -> list[str]:
@@ -371,6 +373,7 @@ def shown(con: sqlite3.Connection, ticket: int) -> Shown | None:
         "SELECT file FROM run WHERE ticket = ? AND role = ? ORDER BY id DESC LIMIT 1", (ticket, CODER)
     ).fetchone()
     reviews = _reviews(con, ticket, handed_in)
+    where = con.execute("SELECT repository FROM current_place WHERE task = ?", (ticket,)).fetchone()
     notes = con.execute("SELECT role, text FROM note WHERE ticket = ? ORDER BY id", (ticket,))
     return Shown(
         id=ticket,
@@ -393,6 +396,7 @@ def shown(con: sqlite3.Connection, ticket: int) -> Shown | None:
         reviewed={review.role: review.sha for review in reviews},
         failed=tuple(latest.values()),
         last_run=None if last_run is None else last_run[0],
+        repository=None if where is None else where[0],
     )
 
 
@@ -406,6 +410,22 @@ ORDER BY r.number
 
 def title(con: sqlite3.Connection, ticket: int) -> str:
     return _text(con, ticket)[0]
+
+
+def what_it_says(con: sqlite3.Connection, epic: int) -> str:
+    """The epic and its stories, with their rules."""
+    parts = ["\n\n".join(filter(None, _text(con, epic)))]
+    stories = con.execute("SELECT id FROM ticket WHERE epic = ? AND level = 'story' AND state <> 'cancelled'", (epic,))
+    for (story,) in stories.fetchall():
+        rules = con.execute(_RULES, {"story": story, "task": story, "level": Level.STORY})
+        listed = "\n".join(f"{number}. {text}" for number, text in rules)
+        parts.append("\n\n".join(filter(None, [f"Story {story}: {title(con, story)}", _text(con, story)[1], listed])))
+    return "\n\n".join(parts)
+
+
+def what_it_waits_for(con: sqlite3.Connection, task: int) -> str:
+    """What the dev lead wrote about it, without the point at its end."""
+    return _text(con, task)[1].strip().removesuffix(".")
 
 
 def _text(con: sqlite3.Connection, ticket: int) -> tuple[str, str]:
@@ -450,3 +470,10 @@ def _questions(con: sqlite3.Connection, ticket: int) -> tuple[Asked, ...]:
 def passed_on(con: sqlite3.Connection, question: int) -> tuple[PassedOn, ...]:
     query = "SELECT by_role, to_role, text FROM passed_on WHERE question = ? ORDER BY id"
     return tuple(PassedOn(*one) for one in con.execute(query, (question,)))
+
+
+def as_time(at: datetime, now: datetime) -> str:
+    """As a clock here shows it, with its day when that isn't today."""
+    here = at.astimezone()
+    same = here.date() == now.astimezone().date()
+    return f"{here:%H:%M}" if same else f"{here:%Y-%m-%d %H:%M}"

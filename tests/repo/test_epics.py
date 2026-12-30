@@ -76,7 +76,7 @@ def test_what_doesnt_fit_with_a_newer_main_stays_as_it_was(manager: Manager, pro
     assert manager.follow.misfits(EPIC) is None
     main = moved(project, {PAGE: "theirs\n"})
     assert manager.follow.begin(EPIC) == first
-    assert manager.follow.misfits(EPIC) == Misfits(main, (PAGE,))
+    assert manager.follow.misfits(EPIC) == Misfits(main, (PAGE,), (f"git show {main}:<file>",))
     assert manager.follow.bring_in(EPIC, manager.follow.main()).conflicts == (PAGE,)
 
 
@@ -289,6 +289,7 @@ def test_a_commit_that_is_gone_is_in_no_branch(manager: Manager, project: Projec
 # ---- one commit -----------------------------------------------------------------------------------------------------
 
 TITLES = ("Task 3", "Task 4")
+BUILT = tuple((title, None) for title in TITLES)
 
 
 def built(manager: Manager) -> tuple[str, str]:
@@ -300,7 +301,7 @@ def built(manager: Manager) -> tuple[str, str]:
 
 
 def becomes_one(manager: Manager, commit: str, base: str) -> str:
-    one = manager.follow.as_one(EPIC, commit, base, "Say hello", TITLES)
+    one = manager.follow.as_one(EPIC, commit, base, "Say hello", BUILT)
     assert manager.advance(EPIC, commit, one, replayed=True)
     return one
 
@@ -308,10 +309,10 @@ def becomes_one(manager: Manager, commit: str, base: str) -> str:
 @pytest.mark.rule("R7.4-2")
 def test_an_epic_becomes_one_commit(manager: Manager):
     tip, base = built(manager)
-    one = manager.follow.as_one(EPIC, tip, base, "Say hello", TITLES)
+    one = manager.follow.as_one(EPIC, tip, base, "Say hello", BUILT)
     assert manager.tip(EPIC) == tip  # no branch is moved
     (there,) = manager.central.commits(base, one)
-    assert there.parents == (base,) and there.ticket == str(EPIC)
+    assert there.parents == (base,) and there.ticket == EPIC
     assert manager.central.tree(one) == manager.central.tree(tip)
     lines = manager.central.message(one).splitlines()
     assert lines[0] == "Say hello" and [line for line in lines if line.startswith("- ")] == ["- Task 3", "- Task 4"]
@@ -357,9 +358,9 @@ def test_the_fixes_of_ci_stay_listed(manager: Manager):
 def test_titles_cant_pass_for_the_swarms_lines(manager: Manager):
     tip, base = built(manager)
     titles = ("Say \"hello\" and 'bye'", "x\n\nSwarm-Fix: nothing", "Swarm-Ticket: 98")
-    one = manager.follow.as_one(EPIC, tip, base, "x\n\nSwarm-Ticket: 99", titles)
+    one = manager.follow.as_one(EPIC, tip, base, "x\n\nSwarm-Ticket: 99", [(title, None) for title in titles])
     (there,) = manager.central.commits(base, one)
-    assert there.ticket == str(EPIC) and manager.central.fixes(base, one) == []
+    assert there.ticket == EPIC and manager.central.fixes(base, one) == []
     lines = manager.central.message(one).splitlines()
     assert lines[0] == "x Swarm-Ticket: 99"
     assert lines[2:5] == ["- Say \"hello\" and 'bye'", "- x Swarm-Fix: nothing", "- Swarm-Ticket: 98"]
@@ -367,8 +368,8 @@ def test_titles_cant_pass_for_the_swarms_lines(manager: Manager):
 
 def test_as_one_twice_is_the_same_commit(manager: Manager):
     tip, base = built(manager)
-    one = manager.follow.as_one(EPIC, tip, base, "Say hello", TITLES)
-    assert manager.follow.as_one(EPIC, one, base, "Say hello", TITLES) == one != tip
+    one = manager.follow.as_one(EPIC, tip, base, "Say hello", BUILT)
+    assert manager.follow.as_one(EPIC, one, base, "Say hello", BUILT) == one != tip
 
 
 def test_after_a_kill_a_fix_stays_as_it_was_committed_and_in_the_one_commit(manager: Manager):
@@ -397,7 +398,7 @@ def test_after_a_kill_a_fix_stays_as_it_was_committed_and_in_the_one_commit(mana
 def test_main_becomes_the_commit_that_passed(manager: Manager):
     tip, base = built(manager)
     one = becomes_one(manager, tip, base)
-    assert manager.follow.to_land(EPIC, one, base, "Say hello", "rebase") == one
+    assert manager.follow.to_land(EPIC, one, base, "Say hello", "rebase", "shop") == one
 
 
 @pytest.mark.rule("R7.4-1")
@@ -405,7 +406,7 @@ def test_the_merge_commit_has_exactly_what_passed(manager: Manager, project: Pro
     manager.build(3, {"b.txt": "b\n"})
     commit = manager.finish(3)
     base = project.git("rev-parse", "main")
-    merged = manager.follow.to_land(EPIC, commit, base, "Say hello", "commit")
+    merged = manager.follow.to_land(EPIC, commit, base, "Say hello", "commit", "shop")
     assert manager.show("log", "-1", "--format=%P", merged) == f"{base} {commit}"
     assert manager.show("rev-parse", f"{merged}^{{tree}}") == manager.show("rev-parse", f"{commit}^{{tree}}")
     assert manager.show("log", "-1", "--format=%s", merged) == "Say hello"

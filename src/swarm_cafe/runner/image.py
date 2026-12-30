@@ -1,4 +1,4 @@
-"""The image of a namespace: the project's tools from the settings, and what the swarm needs beside them.
+"""The image of a project: the project's tools from the settings, and what the swarm needs beside them.
 
 What is the swarm's own is in /opt/swarm. Its Node isn't on the PATH, so that a project never gets it by mistake.
 """
@@ -58,13 +58,14 @@ def dockerfile(tools: Tools) -> str:
     return "".join([_OWN, f"FROM {tools.base}\nUSER root\n", *setup, _BESIDE])
 
 
-def name(namespace: str, tools: Tools) -> str:
-    """Another one whenever something in the image changes."""
-    content = hashlib.sha256(json.dumps([namespace, dockerfile(tools)]).encode())
+def name(namespace: str, project: str | None, tools: Tools) -> str:
+    """Another one whenever something in the image changes. `project`: None for one that belongs to none."""
+    content = hashlib.sha256(json.dumps([namespace, project, dockerfile(tools)]).encode())
     for file in _files():
         content.update(json.dumps([file.name, file.read_text()]).encode())
-    # The hash comes first, since a namespace can begin with a character that a tag can't, and can be too long
-    return f"swarm-cafe:{content.hexdigest()[:16]}-{namespace[:100]}"
+    # The hash comes first, since a namespace can begin with a character that a tag can't, and both can be too long
+    whose = namespace if project is None else f"{namespace}-{project}"
+    return f"swarm-cafe:{content.hexdigest()[:16]}-{whose[:100]}"
 
 
 def write(folder: Path, tools: Tools) -> None:

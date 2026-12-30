@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,31 +75,40 @@ def without_new_columns(store: Store, there: dict[str, list[tuple[Any, ...]]]) -
     return there
 
 
-# the transitions that the code asks about since version 2, and that none of the recorded steps took
-SINCE_2 = {"merged-by-hand", "interfered", "import-wanted", "drop-wanted", "reopen-wanted"}
-SINCE_2 |= {"mr-changes-requested", "needs-explanation"}
+# What a version writes in its own way, such as the reasons of a step. It stays as it was written, whatever today's
+# code would write there
+AS_WRITTEN = (("step", "asked"), ("llm_question", "given"), ("result", "tested"))
 
 
-def begun_in_version_1(
-    store: Store, end: dict[str, list[tuple[Any, ...]]], last: int
-) -> dict[str, list[tuple[Any, ...]]]:
-    """The same end when everything up to the event `last` was saved in version 1: no result says where CI ran, and no
-    step was asked about a transition that came later. Whatever is saved after that is as in a new database."""
-
-    def before(table: str, column: str, value: Callable[[Any], Any]) -> list[tuple[Any, ...]]:
-        with store.transaction() as con:
-            place = [row["name"] for row in con.execute(f"PRAGMA table_info({table})")].index(column)
-        return [
-            (*row[:place], value(row[place]), *row[place + 1 :]) if row[0] <= last else row  # the id comes first
-            for row in end[table]
-        ]
-
-    def known(asked: str) -> str:
-        answers = json.loads(asked)
-        assert not any(answers[name]["applies"] for name in SINCE_2 & answers.keys())
-        return json.dumps({name: answer for name, answer in answers.items() if name not in SINCE_2})
-
-    return end | {"result": before("result", "tested", lambda _: None), "step": before("step", "asked", known)}
+def begun_there(recorded: Path, path: Path, end: dict[str, list[tuple[Any, ...]]]) -> dict[str, list[tuple[Any, ...]]]:
+    """The same end when the epic has come as far as in this recorded database, which was just migrated in `path`. What
+    was written before is byte for byte what was recorded, and what is saved after that is as in a new database."""
+    end = dict(end)
+    with closing(sqlite3.connect(recorded)) as old, closing(sqlite3.connect(path)) as con:
+        [last] = old.execute("SELECT max(id) FROM event").fetchone()
+        for table, column in AS_WRITTEN:
+            place = [row[1] for row in con.execute(f"PRAGMA table_info({table})")].index(column)
+            is_there = column in [row[1] for row in old.execute(f"PRAGMA table_info({table})")]
+            # a column that came later says nothing about what was written before
+            then = dict(old.execute(f"SELECT id, {column if is_there else 'NULL'} FROM {table}"))
+            assert set(then) == {row[0] for row in end[table] if row[0] <= last}  # the id comes first
+            if column == "asked":  # the version didn't ask about some transitions of today, and none of them applied
+                for id, now in ((row[0], json.loads(row[place])) for row in end[table] if row[0] in then):
+                    known = json.loads(then[id])
+                    assert known.keys() <= now.keys()
+                    assert not [name for name in now.keys() - known.keys() if now[name]["applies"]]
+            if column == "given":  # only what a model gets to read since then may be new
+                for id, now in ((row[0], json.loads(row[place])) for row in end[table] if row[0] in then):
+                    known = json.loads(then[id])
+                    assert known == {name: now[name] for name in known}
+                    assert not any(now[name] for name in now.keys() - known.keys())
+            end[table] = [
+                (*row[:place], then[row[0]], *row[place + 1 :]) if row[0] in then else row for row in end[table]
+            ]
+        # before version 3, only the result of the merge says that the epic is merged
+        there = {id for (id,) in con.execute("SELECT id FROM repository_merged")}
+        end["repository_merged"] = [row for row in end["repository_merged"] if row[0] > last or row[0] in there]
+    return end
 
 
 @pytest.fixture(scope="module")
@@ -120,14 +129,13 @@ def test_the_epic_goes_on_after_the_migration(
     if chain is EXAMPLE and CHAIN.last() > 1:
         pytest.skip("today's code may need columns that our own versions have by now, and the example doesn't")
     path = migrated(moment, chain, tmp_path / "swarm.db")
-    with closing(sqlite3.connect(path)) as con:
-        [last] = con.execute("SELECT max(id) FROM event").fetchone()
+    if chain is not EXAMPLE:
+        unpack(moment, recorded := tmp_path / "recorded.db")
+        expected_end = begun_there(recorded, path, expected_end)
     with open_core(path, RECORDED, chain=chain) as core:
         there = saved(run(core, RECORDED).store)
         if chain is EXAMPLE:
             there = without_new_columns(core._store, there)
-        elif moment.startswith("0001/"):
-            expected_end = begun_in_version_1(core._store, expected_end, last)
         assert there == expected_end
 
 

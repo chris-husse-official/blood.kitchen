@@ -13,6 +13,7 @@ from swarm_cafe.workflow.types import (
     CI_AGENT,
     CODER,
     DEV_LEAD,
+    OWNER,
     PRODUCT_MANAGER,
     QA_LEAD,
     SWARM,
@@ -24,6 +25,7 @@ from tests.support.team import (
     ANYONE,
     CHANGE_IT,
     IT_BREAKS,
+    IT_IS_THERE,
     KEEP_THEM,
     LEAVE_THEM,
     RULES,
@@ -35,6 +37,7 @@ from tests.support.team import (
     Here,
     Moment,
     Script,
+    release,
     usually,
 )
 
@@ -42,6 +45,26 @@ S = State
 # One story and two stories, with enough follow-ups for every detour
 ONE = Shape(1, (TaskShape(1), TaskShape(1, (1,), True)), follow_ups=6, max_findings=8)
 TWO = Shape(2, (TaskShape(1), TaskShape(1, (1,)), TaskShape(2, (1,), True)), follow_ups=6, max_findings=8)
+
+
+API_AND_WEB = ("api", "web")
+# One story in two repositories: the swarm adds their merges itself, or the dev lead plans something for between them
+_BUILT = (TaskShape(1), TaskShape(1, (1,), True))
+MERGES = Shape(1, (*_BUILT, TaskShape(0, kind="merge"), TaskShape(0, (3,), kind="merge")), 6, 8)
+IN_MERGES = ("api", "web", "api", "web")
+PUBLISHED = Shape(
+    1,
+    (
+        *_BUILT,
+        TaskShape(0, kind="merge"),
+        TaskShape(0, (3,), kind="wait"),
+        TaskShape(0, (4,), kind="change"),
+        TaskShape(0, (5,), kind="merge"),
+    ),
+    follow_ups=6,
+    max_findings=8,
+)
+IN_PUBLISHED = ("api", "web", "api", "", "web", "web")
 
 
 # ---- what somebody does in one turn ---------------------------------------------------------------------------------
@@ -166,7 +189,9 @@ def comments(text: str) -> Do:
 
 def requests_changes(text: str) -> Do:
     """A colleague does it in a review, and perhaps doesn't say which."""
-    return _one(lambda here: i.MrChangesRequested(id="", ticket=here.me.id, author="Eve", text=text), ALWAYS)
+    return _one(
+        lambda here: i.MrChangesRequested(id="", ticket=here.me.id, author="Eve", text=text, size="small"), ALWAYS
+    )
 
 
 def _pushes(here: Here) -> i.Input:
@@ -193,8 +218,10 @@ def _merges_by_hand(here: Here) -> i.Input:
     return i.MrMergedByHand(id="", ticket=here.names["epic"], by="Ben", commit=f"merged {here.turn}", passed_ci=False)
 
 
-def cancels(ticket: str) -> Do:
-    return _one(lambda here: i.Cancel(id="", ticket=here.names[ticket], text="Not needed any more"), ALWAYS)
+def cancels(ticket: str, *, knows: bool = False) -> Do:
+    """`knows`: what is merged already stays in main."""
+    text = "Not needed any more"
+    return _one(lambda here: i.Cancel(id="", ticket=here.names[ticket], text=text, knows_what_stays=knows), ALWAYS)
 
 
 def replaces(*, by_a_new_one: bool) -> Do:
@@ -237,6 +264,9 @@ pushes, closes, merges_by_hand = _one(_pushes, ALWAYS), _one(_closes, ALWAYS), _
 pushes_to_the_draft, closes_the_draft = _one(_of_the_draft(_pushes), ALWAYS), _one(_of_the_draft(_closes), ALWAYS)
 the_try_fails = _one(lambda here: i.FailedTry(id="", ticket=here.me.id, role=str(here.role), text="No connection"))
 changes_a_story, agrees = _one(_changes_a_story), _one(_agrees)
+says_its_there = _one(lambda here: i.WaitOver(id="", ticket=here.me.id, role=OWNER, text=IT_IS_THERE), SWARM)
+plans_the_release = _one(release, DEV_LEAD)
+is_from_an_import = _one(lambda here: i.ReadyFromImport(id="", ticket=here.me.id))
 passes_check = _one(_check(True, lambda here: here.turn))  # what was committed in the same turn
 
 
@@ -255,9 +285,10 @@ def _script(
     from_improvement: bool = False,
     ends: State = State.DONE,
     without: tuple[Level, str, str] | None = None,
+    works_in: tuple[str, ...] = (),
 ) -> Script:
-    epic = EpicScript(shape, approval=approval, from_improvement=from_improvement, ends=ends)
-    return Script((epic,), turns, shows, without)
+    epic = EpicScript(shape, approval=approval, from_improvement=from_improvement, ends=ends, works_in=works_in)
+    return Script((epic,), turns, shows, without, repositories=API_AND_WEB if works_in else ())
 
 
 MAIN_NAME = "the main epic"
@@ -282,6 +313,15 @@ def _asked_in(ticket: str, states: tuple[State, ...]) -> dict[Moment, Act]:
 
 def _found_in_reviews(rounds: int) -> dict[Moment, Act]:
     return {Moment("epic", S.PRODUCT_REVIEW, n): (finds(),) for n in range(1, rounds + 1)}
+
+
+def _in_two(turns: dict[Moment, Act], *shows: str, **values: Any) -> Script:
+    return _script(MERGES, turns, *shows, works_in=IN_MERGES, **values)
+
+
+def half_way(do: Do) -> Do:
+    """Once the first of the two repositories is merged."""
+    return once(do, task_3=S.DONE)
 
 
 DETOURS: dict[str, Script] = {
@@ -515,7 +555,61 @@ DETOURS: dict[str, Script] = {
         *("story cancel", "story cancel", "epic cancel"),
         ends=State.CANCELLED,
     ),
+    # ---- several repositories ----
+    "two repositories are merged one after the other": _in_two(
+        {}, "epic ci-passed", *["task repository-merged"] * 2, "epic merged"
+    ),
+    "something has to happen between two merges": _script(
+        PUBLISHED,
+        at("epic", S.CODE_REVIEW, plans_the_release),
+        *("task repository-merged", "task wait-over", "epic ci-passed-half-way", "task repository-merged"),
+        works_in=IN_PUBLISHED,
+    ),
+    "the owner says that a wait is over": _script(
+        PUBLISHED,
+        at("epic", S.CODE_REVIEW, plans_the_release) | at("task 4", S.READY, says_its_there),
+        *("task repository-merged", "task said-over", "epic ci-passed-half-way", "task repository-merged"),
+        works_in=IN_PUBLISHED,
+    ),
+    "main moves half way, and then CI fails": _in_two(
+        at("epic", S.RELEASE, half_way(main_moves), ci_fails),
+        *("epic ci-failed-half-way", "epic ci-passed-half-way"),
+    ),
+    "a comment asks for a change half way": _in_two(
+        at("epic", S.RELEASE, half_way(comments(IT_BREAKS))), "epic mr-findings-half-way", "epic ci-passed-half-way"
+    ),
+    "a review requests changes half way": _in_two(
+        at("epic", S.RELEASE, half_way(requests_changes(IT_BREAKS))),
+        *("epic mr-changes-requested-half-way", "epic ci-passed-half-way"),
+    ),
+    "the owner is asked again half way, and wants changes first": _in_two(
+        # the first time in Release it's only asked for the approval, and goes through CI again
+        at("epic", S.RELEASE, half_way(requests_changes(IT_BREAKS)), visit=2)
+        | at("epic", S.BLOCKED, says(CHANGE_IT), visit=2),
+        *("epic approved", "epic changes-wanted-half-way", "epic approved-half-way"),
+        approval="owner",
+    ),
+    "approvals on the merge request are needed again half way": _in_two(
+        at("epic", S.RELEASE, half_way(requests_changes(IT_BREAKS)), visit=2)
+        | at("epic", S.RELEASE, approves_on_the_merge_request, visit=4),
+        *("epic mr-approved", "epic mr-approved-half-way"),
+        approval="merge_request",
+    ),
+    "commits of somebody else become a change half way": _in_two(
+        at("epic", S.RELEASE, half_way(pushes)) | at("epic", S.BLOCKED, says(KEEP_THEM)),
+        *("epic interfered", "epic import-wanted-half-way"),
+    ),
+    "commits of somebody else are thrown away half way": _in_two(
+        at("epic", S.RELEASE, half_way(pushes)), "epic interfered", "epic drop-wanted", "epic ci-passed-half-way"
+    ),
+    "a merge is refused half way": _in_two(
+        at("epic", S.RELEASE, half_way(asks())), "epic ask", "epic answered", "task repository-merged"
+    ),
+    "an epic is cancelled half way": _in_two(
+        at("epic", S.RELEASE, half_way(cancels("epic", knows=True))), "epic cancel", ends=State.CANCELLED
+    ),
     # ---- the rest ----
+    "an epic from an import": _script(ONE, at("epic", S.BACKLOG, is_from_an_import), "epic ready-at-once"),
     "an epic from an improvement": _script(ONE, {}, "epic proposal-approved", from_improvement=True),
     "a clash of an epic": _script(
         ONE,
@@ -583,6 +677,19 @@ SEVERAL: dict[str, Script] = {
         _arrive_in_ci("C", "B") | at("A epic", S.CI, once(cancels("A epic"), **_ALL_THERE)),
         "epic cancel",
         first_ends=State.CANCELLED,
+    ),
+    # A changes both repositories, B what A still has to merge, and C what A has merged already
+    "one waits in the middle of its release": Script(
+        (
+            EpicScript(PUBLISHED, "A", works_in=IN_PUBLISHED),
+            EpicScript(ONE, "B", works_in=("web", "web")),
+            EpicScript(ONE, "C", works_in=("api", "api")),
+        ),
+        at("A epic", S.CODE_REVIEW, plans_the_release)
+        | at("A epic", S.CI, usual(B_epic=S.CI, C_epic=S.CI))
+        | at("A task 4", S.READY, usual(C_epic=S.DONE)),
+        ("task wait-over", "epic ci-passed-half-way", "epic merged"),
+        repositories=API_AND_WEB,
     ),
 }
 

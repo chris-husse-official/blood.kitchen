@@ -98,6 +98,7 @@ def version(
     builds_on: Iterable[int] = (),
     covers: Iterable[int] = (),
     fixes: Iterable[int] = (),
+    place: tuple[str, str | None] | None = None,
     source: int | None = None,
 ) -> int:
     """The next version of a ticket's content, all of it from one event."""
@@ -107,6 +108,8 @@ def version(
     insert(con, "version", ticket=ticket, number=number, event=source, title=f"Ticket {ticket}", text="What to do")
     for rule in rules:
         insert(con, "rule", story=ticket, version=number, number=rule, text=f"Rule {rule}")
+    if place is not None:
+        insert(con, "task_place", task=ticket, version=number, kind=place[0], repository=place[1])
     for table, column, values in (
         ("builds_on", "other", builds_on),
         ("covers", "rule", covers),
@@ -196,9 +199,10 @@ class _Ticket:
     passed: list[str]
     asked: str
     columns: dict[str, Any] = field(default_factory=dict[str, Any])
-    content: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
+    content: dict[str, Any] = field(default_factory=dict[str, Any])
     agreed: bool = True
     tested: bool = True
+    place: tuple[str, str | None] | None = None  # the kind of a task and its repository; None: nobody said it
 
     @property
     def counts_as(self) -> str:
@@ -260,6 +264,8 @@ class World:
         passed: list[str] | None = None,
         tested: bool = True,
         asked: str = DEV,
+        kind: str = "work",
+        repository: str | None = None,
     ) -> int:
         """`covers` is left out: all rules of its story. `tested`: from Release on, each of them has a test."""
         above = next(ticket for ticket in self._tickets if ticket.id == parent)
@@ -270,6 +276,10 @@ class World:
         ticket.columns = {"requires_ci": int(requires_ci)}
         ticket.content = {"builds_on": list(builds_on), "covers": list(rules)}
         ticket.tested = tested
+        if kind != "work" or repository is not None:
+            ticket.place = (kind, repository)
+        if kind in ("merge", "wait"):  # nobody reviews those
+            ticket.passed = []
         return ticket.id
 
     def finding(self, ticket: int, fixed_by: Iterable[int] = ()) -> None:
@@ -335,9 +345,13 @@ class World:
         for ticket in tickets:
             for who in ticket.passed:
                 passes(con, ticket.id, who, visit=past)
-            if ticket.state == "done" and ticket.level != "story":
+            kind, _ = ticket.place or ("work", None)
+            if ticket.state == "done" and kind == "wait":
+                result(con, ticket.id, "waited", visit=past)
+            elif ticket.state == "done" and ticket.level != "story" and kind != "merge":
                 result(con, ticket.id, "merge", visit=past, ok=1, sha=SHA, base=MAIN)
-            if ticket.state in ("release", "done") and ticket.level == "task" and ticket.tested:
+            built = ticket.level == "task" and kind in ("work", "change")
+            if ticket.state in ("release", "done") and built and ticket.tested:
                 proof = result(con, ticket.id, "commit", visit=past, sha=SHA, branch=f"task-{ticket.id}")
                 for rule in ticket.content["covers"]:
                     insert(con, "rule_test", result=proof, story=ticket.parent, rule=rule, test=f"test_{rule}")
@@ -346,7 +360,8 @@ class World:
         event(con, now)
         for ticket in tickets:
             if ticket.level == "task":
-                version(con, ticket.id, source=now, fixes=fixes.get(ticket.id, []), **ticket.content)
+                there = {"fixes": fixes.get(ticket.id, []), "place": ticket.place}
+                version(con, ticket.id, source=now, **there, **ticket.content)
         for ticket in sorted(tickets, key=lambda ticket: ticket.state != "blocked"):  # those give up the worktree again
             columns = {name: ticket.columns[name] for name in ("turn", "question") if name in ticket.columns}
             if ticket.state == "blocked":
@@ -356,6 +371,10 @@ class World:
                 move(con, now, ticket.id, "world", "product_review")
             if ticket.state != FIRST[ticket.level]:
                 move(con, now, ticket.id, "world", ticket.state, visit=now, **columns)
+        for ticket in tickets:  # after what was built in it
+            if ticket.state == "done" and ticket.place is not None and ticket.place[0] == "merge":
+                there = {"repository": ticket.place[1], "sha": SHA, "by_hand": 1}
+                insert(con, "repository_merged", id=event(con), epic=epic, **there)
         moved = con.execute("SELECT name FROM move WHERE step = ? ORDER BY name DESC", (now,)).fetchone()
         if moved is not None:  # an epic in Backlog without stories is there already
             end_step(con, now, epic, moved[0])

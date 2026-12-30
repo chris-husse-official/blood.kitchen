@@ -19,13 +19,12 @@ def test_room_when_coders_lack_work():
     assert decide(replace(ROOM, waits=())).room == 5
 
 
-@pytest.mark.parametrize("why", ["enough tasks", "all coders are busy", "starting", "in the way", "none is ready"])
+@pytest.mark.parametrize("why", ["enough tasks", "all coders are busy", "starting", "none is ready"])
 def test_no_room(why: str):
     changed = {
         "enough tasks": replace(ROOM, waits=(TASK, wait(2, worktree=8))),
         "all coders are busy": replace(ROOM, waits=(), busy=tuple(Busy(key, CODER, CODER, None) for key in "ab")),
         "starting": replace(ROOM, starting=True),
-        "in the way": replace(ROOM, in_the_way=True),
         "none is ready": replace(ROOM, ready=()),
     }
     assert decide(changed[why]).room is None

@@ -40,6 +40,7 @@ BUILT = [
     "reviewed",
     "gate runs",
     "tree checked",
+    "commit known",
     "committed",
     "merge computed",
     "merge checked",
@@ -133,9 +134,7 @@ def test_a_merge_right_before_a_kill_is_still_said_once(running_swarm: SwarmUnde
     there = running_swarm
     epic = there.epic(f"echo one > one\n{HAND_IN}")
     there.kill("main has it")
-    there.restart()
-    assert there.state(epic) == "done"
-    there.close()  # before its first turn, which would have said it
+    there.kill("merge handed in")  # the next start asked the remote, and nobody has been told yet
     for _ in range(3):
         there.restart()
         until_quiet(there)

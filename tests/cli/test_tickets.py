@@ -7,7 +7,8 @@ import pytest
 from swarm_cafe.chat.chat import Place, Post
 from swarm_cafe.chat.team import HUMAN
 from swarm_cafe.core.core import Core
-from swarm_cafe.core.inputs import CiResult, FolderSeen, Note, Review, TakeWork
+from swarm_cafe.core.inputs import CiResult, Note, Review, TakeWork
+from swarm_cafe.projects.store import shared_store
 from swarm_cafe.store.db import Store, StoreInUse, take_lock
 from tests.repo.conftest import Project
 from tests.support.commands import Commands, ctrl_c, read_until
@@ -22,37 +23,31 @@ def test_it_lists_open_epics_and_what_they_wait_for(ready: Commands):
     world.task(story, "done")
     world.task(story, "done")
     asks = world.task(story, "blocked", came_from="in_progress", asked="owner")
-    with Store.open(ready.home().database) as store:
-        core = Core(store, Clock())
+    with Store.open(ready.project().database) as store:
+        Core(store, Clock())  # saves the moves that exist
         world.save(store)
         with store.transaction() as con:
             con.execute("UPDATE ticket SET waits_for = 'an answer from the owner: How?' WHERE id = ?", (asks,))
-        core.hand_in(FolderSeen(id="folder", files=("notes.txt",)))
     said = ready("tickets")
     assert (said.code, said.err) == (0, "")
     first, second, told = said.out.split("\n\n")[:3]
-    assert first.startswith(f"{release}: ") and "release" in first and "notes.txt" in first
+    assert first.startswith(f"{release}: ") and "release" in first
     assert second.startswith(f"{building}: ") and "in progress" in second and "2 of 3 tasks merged" in second
     assert f"task {asks} waits for an answer from the owner: How?" in second
-    assert "is merged into main" in told and "How?" in told and "notes.txt" in told
+    assert "is merged into main" in told and "How?" in told
     assert len(said.out.split("\n\n")) == 3
 
 
 def test_work_that_is_going_on_says_who_does_it(ready: Commands):
-    """Also of a merge that stopped half way: there it's the folder that everything waits for."""
     world = World()
     epic, other = world.epic("release"), world.epic("product_review")
-    with Store.open(ready.home().database) as store:
+    with Store.open(ready.project().database) as store:
         core = Core(store, Clock())
         world.save(store)
         for ticket, role, name in ((epic, "swarm", "swarm"), (other, PM, "Pam")):
             core.hand_in(TakeWork(id=f"take-{ticket}", ticket=ticket, role=role, employee=name))
     first, second = ready("tickets").out.split("\n\n")[:2]
     assert "the swarm works on it" in first and "Pam works on it" in second
-    with Store.open(ready.home().database) as store:
-        Core(store, Clock()).hand_in(FolderSeen(id="folder", files=("notes.txt",)))
-    first, second = ready("tickets").out.split("\n\n")[:2]
-    assert "uncommitted changes in the project's folder: notes.txt" in first and "notes.txt" not in second
 
 
 def test_one_ticket_with_everything_said_about_it(ready: Commands):
@@ -60,7 +55,7 @@ def test_one_ticket_with_everything_said_about_it(ready: Commands):
     epic = world.epic("product_review")
     story = world.story(epic, "product_review")
     world.task(story, "done")
-    with Store.open(ready.home().database) as store:
+    with Store.open(ready.project().database) as store:
         core = Core(store, Clock())
         world.save(store)
         shown = core.shown(epic)
@@ -90,7 +85,7 @@ def test_one_ticket_with_everything_said_about_it(ready: Commands):
 def test_an_epic_lists_what_ci_fixed(ready: Commands):
     world = World()
     epic, fixes = world.epic("ci", turn=True), ("An import was missing", "A name was misspelled")
-    with Store.open(ready.home().database) as store:
+    with Store.open(ready.project().database) as store:
         core = Core(store, Clock())
         world.save(store)
         for number, fix in enumerate(fixes):
@@ -103,29 +98,31 @@ def test_an_epic_lists_what_ci_fixed(ready: Commands):
 def test_nothing_is_there_yet(swarmcafe: Commands, project: Project):
     said = swarmcafe("tickets")
     assert said.code == 1 and "there is no namespace default" in said.err
-    swarmcafe.configure(project.path)
+    swarmcafe.configure(project.address)
     said = swarmcafe("tickets")
-    assert said.code == 0 and "no tickets yet" in said.out and 'swarmcafe chat write "#product"' in said.out
-    assert not swarmcafe.home().database.exists()
-    with Store.open(swarmcafe.home().database):
+    assert (
+        said.code == 0 and "no tickets yet" in said.out and 'swarmcafe chat --project shop write "#product"' in said.out
+    )
+    assert not swarmcafe.project().database.exists()
+    with Store.open(swarmcafe.project().database):
         pass
     said = swarmcafe("tickets")
     assert said.code == 0 and "There is no open epic" in said.out
 
 
 def test_a_first_wish_goes_where_you_can_write(swarmcafe: Commands, project: Project):
-    swarmcafe.configure(project.path, channels={"dev": []})
+    swarmcafe.configure(project.address, channels={"dev": []})
     said = swarmcafe("tickets").out
-    assert 'swarmcafe chat write "#general"' in said and "#product" not in said
-    swarmcafe.home().config.write_text("channels: 7\n")  # nobody knows which channels there are
-    assert 'swarmcafe chat write "#product"' in swarmcafe("tickets").out
+    assert 'swarmcafe chat --project shop write "#general"' in said and "#product" not in said
+    (swarmcafe.project().settings / "project.yaml").write_text("channels: 7\n")  # nobody knows which channels there are
+    assert 'swarmcafe chat --project shop write "#product"' in swarmcafe("tickets").out
 
 
 def test_it_only_reads_and_works_while_serve_runs(ready: Commands):
-    home = ready.home()
+    home = ready.project()
     with ready.serving() as serving:
         read_until(serving, "is running")
-        assert ready("chat", "write", "#product", "I'd like a cart").code == 0
+        assert ready("chat", "--project", "shop", "write", "#product", "I'd like a cart").code == 0
         read_until(serving, "for you: epic 1, I'd like a cart,")
         lock = Path(f"{home.database}.lock").read_text()
         with pytest.raises(StoreInUse):
@@ -141,11 +138,28 @@ def test_it_only_reads_and_works_while_serve_runs(ready: Commands):
 
 @pytest.mark.rule("R4.2-1")
 def test_a_wish_that_was_written_while_nothing_ran_is_there(ready: Commands):
-    assert ready("chat", "write", "#product", "I'd like a cart").code == 0
+    assert ready("chat", "--project", "shop", "write", "#product", "I'd like a cart").code == 0
     said = ready("serve", when={"for you: epic 1, ": ctrl_c})
     assert said.code == 0, said.err
     said = ready("tickets")
-    assert "I'd like a cart" in said.out and "backlog" in said.out and 'swarmcafe chat write "#1"' in said.out
+    assert (
+        "I'd like a cart" in said.out
+        and "backlog" in said.out
+        and 'swarmcafe chat --project shop write "#1"' in said.out
+    )
+
+
+def test_it_says_which_service_is_away_and_why_the_project_does_not_run(ready: Commands):
+    ready.configure("git://127.0.0.1:9/shop.git", main_branch=7)
+    assert ready.start().code == 0
+    home = ready.home()
+    with take_lock(home.shared_database, "") as lock:
+        shared = shared_store(home, lock, ready.clock, print)
+        shared.tell("outage away of GitHub since 2026-12-29", "GitHub can't be reached")
+        shared.close()
+    said = ready("tickets")
+    assert said.code == 0 and "- GitHub can't be reached" in said.out
+    assert "The project shop doesn't run: settings: shop/project.yaml: repositories[0].branch: 7" in said.out
 
 
 def test_its_help_says_how_long_it_is_there(swarmcafe: Commands, capsys: pytest.CaptureFixture[str]):

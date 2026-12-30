@@ -101,14 +101,29 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
   ([scheduling](scheduling.md), section 3).
 - Plain code merges it too. It names the commit that passed and the `main` it was tested with. If `main` is another one by
   then, nothing is merged.
-- A project that is a folder on your machine has no such service. A stand-in takes its place: it keeps the merge requests
-  in a small file of the namespace, and merging moves `main` in the project's folder. Nobody comments or approves there.
-- When somebody asks for changes, the epic goes back to In Progress, and their comments become findings.
+- Of a remote that isn't GitHub, the swarm only knows Git. A stand-in takes the place of the service: it keeps the merge
+  requests in a small file of the project, and merging pushes `main`. Nobody comments or approves there.
+- **Several repositories.** Each has a connector of its own, for GitHub or a stand-in, and so has `gates`. An epic has a
+  merge request in each repository that it changes, and each names the others with a link. It's updated in all of them
+  before anything is merged. Each one on GitHub has a thread that asks what is new, and they share one file.
+- Every piece of news says which repository it's from. An approval counts for that repository alone, and the epic waits
+  until each one that requires approvals has them. What the swarm answers goes to the merge request that it's about.
+- They're merged one after the other, as the tasks of the release say. Before each merge, plain code looks once more
+  whether its approvals are there and its `main` is the one that was tested. If not, nothing is merged.
+- When somebody merges one of them by hand, its merge is done, and the release goes on with the others.
+- When somebody asks for a small change, the epic goes back to In Progress, and what they wrote becomes a finding.
+- A model says how much is wanted. When it isn't sure, the change isn't small, and you're asked in the chat. Until you've
+  answered, nothing is built or merged. Whoever wants the change is told that it's being looked at, and later what you
+  decided, with your words when you turn it down. No tag of the chat goes with them
+  ([workflow](../implementation/workflow.md)).
+  - When it can be meant in two ways, what you say goes with it into the finding.
+  - When it needs much rework or changes the direction, and you agree, the product manager changes the stories with you
+    first. Then the dev lead plans what they say now. A no to the new text turns the change down as well.
 - When a review asks for changes and doesn't say which, the swarm asks under it once. The epic waits until there is an
   answer, or until the review is withdrawn.
-- A model is asked once about each comment whether it asks something, in whatever state the epic is. A question is saved
-  as a comment on the epic and wakes the dev lead. What the dev lead answers there also goes under the question on the
-  merge request. No question holds up the merge.
+- A model is asked once about each comment whether it asks something, or says what the project always requires of a
+  merge or a release, in whatever state the epic is. Both are saved as a comment on the epic and wake the dev lead. What
+  the dev lead answers there also goes under it on the merge request. No question holds up the merge.
 - Who has to approve is up to the product and its settings. The connector only reports whether the approvals are there.
   When the service requires none, it reports that too for an epic that waits for one, so the epic goes on.
 - When somebody has changed the epic since it was pushed last, its approvals are withdrawn before the push, and the same
@@ -128,6 +143,8 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
 - A service can refuse a merge although all that is known is right, such as when a conversation is still open there or the
   way to merge isn't allowed any more. The epic then goes back to CI. As long as the reason stays the same, the pauses
   before the next try grow to 5 minutes, and from the second time on you're told once, with the service's reason.
+- Some refusals stay the same until a person changes something, such as when the swarm may not push to `main` or no way to
+  merge is allowed that it can use. Then the epic is blocked at once, and you're asked. It lets others through meanwhile.
 - When the service can't be reached, that is an answer of its own, and says nothing about the epic. No connection, an
   error of the service itself and a reached limit all count as that. A refusal is an answer about the epic, and a sign-in
   that no longer works is neither.
@@ -137,8 +154,8 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
 - A thread of its own asks what is new, about every 30 seconds and only while a pull request is open. It asks with the
   tag of the last answer, so when nothing is new, it costs nothing of GitHub's limit. While GitHub is away, the pauses
   grow to 5 minutes. Opening or updating a pull request wakes the thread.
-- What it hears goes into `github.db`, a small file of the namespace. `listen` and `checks` only read there, so the
-  swarm's loop never waits for the network.
+- What it hears goes into `github.db`, a small file of the project, for all its repositories. `listen` and `checks` only
+  read there, so the swarm's loop never waits for the network.
 - For each author of something new, it asks GitHub whether they may write to the repository. Of all others, and of bots,
   it only saves the ID, never a word.
 - A comment counts as it was when it was read first, whatever happens to it later.
@@ -157,6 +174,9 @@ The model: tickets with a level (epic, story, task) and a parent, states, an ord
   What `main` requires is read before every look at the checks, and saved together with them.
 - A run of GitHub's own CI that begins again shows none of its jobs for a moment, not even those that had passed. So as
   long as such a run goes on, what is missing isn't taken for passed.
+- GitHub runs the CI again with every push, also of a commit that has passed before, such as when somebody else's commits
+  are dropped. Then only the new runs count, and until they're there, nothing is merged. When none has begun after 10
+  minutes, those from before count again.
 - GitHub gives no reason when it refuses to delete a branch at a commit where it isn't any more. It says that something
   went wrong. So the connector looks where the branch is then.
 - GitHub doesn't always find a pull request that was opened just before. So for the first 10 seconds in which the connector

@@ -5,7 +5,7 @@ It never asks a model. What one has to decide is saved as a question, and the an
 
 import json
 import sqlite3
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -17,14 +17,14 @@ from statemachine.exceptions import TransitionNotAllowed
 from swarm_cafe.chat import questions, waking
 from swarm_cafe.chat.chat import Chat, Post, React, Seen
 from swarm_cafe.chat.team import NOBODY, Team
-from swarm_cafe.core import handin, runs, shown, told, waiting
-from swarm_cafe.core.inputs import FolderSeen, Input, MainMoved, NotAllowed, ProviderReady, Reorder
-from swarm_cafe.core.runs import NextTry, ProviderWait, Run, Work
+from swarm_cafe.core import handin, releasing, runs, shown, told, waiting
+from swarm_cafe.core.inputs import GivenUp, Input, MainMoved, NotAllowed, ReadyFromImport, Reorder, WriteEpic
+from swarm_cafe.core.runs import Halted, NextTry, Run, Work
 from swarm_cafe.core.shown import (
     Conflict,
     FailedGate,
-    InTheWay,
     MainToBring,
+    Merges,
     OpenEpic,
     Place,
     Release,
@@ -32,21 +32,27 @@ from swarm_cafe.core.shown import (
     Shown,
     Task,
 )
-from swarm_cafe.core.steps import Step, insert, known, new_event, take
+from swarm_cafe.core.steps import Step, changed, insert, known, new_event, take
 from swarm_cafe.core.told import BUG, Told
 from swarm_cafe.core.waiting import LlmQuestion, Waiting
 from swarm_cafe.store import facts as stored
 from swarm_cafe.store.db import Refused, Store
 from swarm_cafe.workflow import MACHINES
 from swarm_cafe.workflow.choose import Choice, choose
-from swarm_cafe.workflow.epic import not_agreed
+from swarm_cafe.workflow.epic import not_agreed, waits_outside
+from swarm_cafe.workflow.order import Repositories
 from swarm_cafe.workflow.shared import unbuilt
-from swarm_cafe.workflow.types import FINAL, Facts, Level, Machine, State
+from swarm_cafe.workflow.types import FINAL, ON_MERGE_REQUEST, WAIT, Facts, Level, Machine, State
 
 # Comments that can be answered, and no model has said yet whether they ask something. One that is asked alone already
 # stays so, whatever its ticket does
 _UNDECIDED = """r.kind = 'comment' AND r.news IS NOT NULL AND r.asks IS NULL
   AND NOT EXISTS (SELECT 1 FROM llm_question q WHERE q.comment = r.id AND q.transitions = '[]')"""
+
+
+# Reviews of which a model has to say how much they want changed, before anything is done about them
+_UNSORTED = """r.kind = 'review' AND r.state = 'open' AND r.text <> '' AND r.size IS NULL
+  AND t.state NOT IN ('done', 'cancelled') AND NOT EXISTS (SELECT 1 FROM llm_question q WHERE q.comment = r.id)"""
 
 
 class _OnlyAsked(Exception):
@@ -62,11 +68,17 @@ class Core:
         clock: Callable[[], datetime],
         machines: Mapping[Level, Machine] = MACHINES,
         team: Team = NOBODY,
+        repositories: Sequence[str] = (),
+        needs: Mapping[str, Collection[str]] | None = None,
     ):
+        """`repositories`: those of the project by their names. `needs`: which others each of them needs, as far as that
+        is known."""
         self._store = store
+        self._repositories = Repositories(repositories, needs)
         self._clock = clock
         self._machines = machines
         self._refused: set[int] = set()  # tickets whose step the database refused; only changed code can help
+        self._turn_is_free = False  # an epic gave it up, without a step of its own
         self._quiet: set[int] = set()  # epics where nothing moves until something new comes in
         # what a model still has to decide holds up whoever answers the message that it's about
         deciding = partial(waiting.questions, machines=machines, refused=self._refused)
@@ -82,6 +94,14 @@ class Core:
             event = self._save(con, given)
         self._quiet.clear()
         return event
+
+    def ready_at_once(self, epic: WriteEpic, *, holds_up: bool) -> int:
+        """An epic that needs no yes, saved together with that. Gives back its number. Again, it's the same one."""
+        with self._recorded(epic, lambda _: None), self._store.transaction() as con:
+            number = self._created(con, self._save(con, epic))[0]
+            self._save(con, ReadyFromImport(id=f"{epic.id}-ready", ticket=number, holds_up=holds_up))
+        self._quiet.clear()
+        return number
 
     def take_news(self, connector: str, number: int, given: Input | None) -> None:
         """Saves what a connector's news with this number led to, and that it was read, or neither.
@@ -115,7 +135,7 @@ class Core:
         if (first := known(con, given.id)) is not None:
             return first
         event = new_event(con, self._now(), given.id)
-        handin.save(con, event, given, self._machines)
+        handin.save(con, event, given, self._machines, self._repositories)
         questions.write(con, event, self.chat.team, given)
         return event
 
@@ -139,7 +159,7 @@ class Core:
         """Everything that `hand_in` wouldn't take this for. Nothing is saved."""
         try:
             with self._store.transaction() as con:
-                handin.save(con, new_event(con, self._now(), given.id), given, self._machines)
+                handin.save(con, new_event(con, self._now(), given.id), given, self._machines, self._repositories)
                 raise _OnlyAsked
         except NotAllowed as error:
             return error.problems
@@ -149,8 +169,14 @@ class Core:
     def created(self, event: int) -> list[int]:
         """The tickets that were created with what was handed in, in the order it named them."""
         with self._store.transaction() as con:
-            query = "SELECT ticket FROM move WHERE step = ? AND name = 'created' ORDER BY ticket"
-            return [row[0] for row in con.execute(query, (event,))]
+            return self._created(con, event)
+
+    def _created(self, con: sqlite3.Connection, event: int) -> list[int]:
+        query = "SELECT ticket FROM move WHERE step = ? AND name = 'created' ORDER BY ticket"
+        return [row[0] for row in con.execute(query, (event,))]
+
+    def _load(self, con: sqlite3.Connection, ticket: int) -> Facts:
+        return stored.load(con, ticket, self._repositories)
 
     # ---- moving -----------------------------------------------------------------------------------------------------
 
@@ -163,7 +189,7 @@ class Core:
         try:
             with self._store.transaction() as con:
                 self._give_turn(con, ticket)
-                facts = stored.load(con, ticket)
+                facts = self._load(con, ticket)
                 if facts.ticket.state in FINAL:
                     return None
                 machine = self._machines[facts.ticket.level]
@@ -174,7 +200,8 @@ class Core:
                     if choice.open:
                         self._save_question(con, facts, choice)
                     return None
-                step = take(con, new_event(con, self._now()), machine, facts, choice)
+                event = new_event(con, self._now())
+                step = take(con, event, machine, facts, choice, repositories=self._repositories)
         except (Refused, sqlite3.IntegrityError, TransitionNotAllowed) as error:
             if facts is None or choice is None:
                 raise
@@ -200,6 +227,10 @@ class Core:
             step = self.step_once(ticket)
             if step is not None:
                 return step
+        if self._turn_is_free:  # those that were asked before that can take it
+            self._turn_is_free = False
+            self._quiet.clear()
+            return self._next()
         self._quiet |= {epic for _, epic in order}
         return None
 
@@ -224,22 +255,52 @@ class Core:
                 WHEN t.parent = l.id THEN 2
                 WHEN EXISTS (SELECT 1 FROM current_builds_on WHERE task = t.id AND other = l.id) THEN 3
                 WHEN t.epic = l.epic AND t.level = 'task' THEN 4
-                WHEN t.level = 'epic' AND t.state = 'ci' THEN 5
-                ELSE 6
+                WHEN t.level = 'epic' AND t.state = 'release' THEN 5
+                WHEN t.level = 'epic' AND t.state = 'ci' THEN 6
+                ELSE 7
               END, e.priority, e.id, t.id""",
             {"last": last["ticket"]},
         )
         return [(row[0], row[1]) for row in rows]
 
     def _give_turn(self, con: sqlite3.Connection, ticket: int) -> None:
-        """When it's no epic's turn, the first one in CI gets it."""
-        first = con.execute(
-            """SELECT id FROM ticket WHERE level = 'epic' AND state = 'ci'
-              AND NOT EXISTS (SELECT 1 FROM ticket WHERE turn = 1) ORDER BY priority, id LIMIT 1"""
-        ).fetchone()
-        if first is not None and first[0] == ticket:
-            insert(con, "turn", id=new_event(con, self._now()), epic=ticket)
-            con.execute("UPDATE ticket SET turn = 1 WHERE id = ?", (ticket,))
+        """An epic that waits in the middle of its release gives up its turn, and takes the next one that is free.
+
+        Otherwise the first one in CI gets it, unless it changes what one that has merged a part still has to merge.
+        """
+        row = con.execute("SELECT level, state, turn FROM ticket WHERE id = ?", (ticket,)).fetchone()
+        if row is None or row["level"] != "epic":
+            return
+        if row["turn"]:
+            if row["state"] == "release" and waits_outside(self._load(con, ticket)) is not None:
+                self._turn(con, ticket, has_it=False)
+                self._turn_is_free = True
+            return
+        if con.execute("SELECT 1 FROM ticket WHERE turn = 1").fetchone() is None and self._next_turn(con) == ticket:
+            self._turn(con, ticket, has_it=True)
+
+    def _turn(self, con: sqlite3.Connection, epic: int, *, has_it: bool) -> None:
+        insert(con, "turn", id=new_event(con, self._now()), epic=epic, gives_up=int(not has_it))
+        con.execute("UPDATE ticket SET turn = ? WHERE id = ?", (int(has_it), epic))
+
+    def _next_turn(self, con: sqlite3.Connection) -> int | None:
+        query = "SELECT id FROM ticket WHERE level = 'epic' AND {} ORDER BY priority, id"
+        for (epic,) in con.execute(query.format("state = 'release'")).fetchall():
+            if epic not in self._refused and waits_outside(self._load(con, epic)) is None:
+                return epic
+        held = self._still_to_merge(con)
+        for (epic,) in con.execute(query.format("state = 'ci'")).fetchall():
+            others = {other: there for other, there in held.items() if other != epic}
+            if not others or releasing.held_up(changed(self._load(con, epic), self._repositories), others) is None:
+                return epic
+        return None
+
+    def _still_to_merge(self, con: sqlite3.Connection) -> dict[int, list[str]]:
+        """The repositories that each epic of which a part is merged still has to merge."""
+        query = """SELECT id FROM ticket WHERE level = 'epic' AND state NOT IN ('done', 'cancelled')
+          AND id IN (SELECT epic FROM half_way) ORDER BY priority, id"""
+        epics = [row[0] for row in con.execute(query)]
+        return {epic: releasing.left(self._load(con, epic), self._repositories) for epic in epics}
 
     # ---- models -----------------------------------------------------------------------------------------------------
 
@@ -262,31 +323,43 @@ class Core:
         ).fetchone()
         if there is not None:
             return
-        given = {
+        given: dict[str, Any] = {
             "said": [result.text for result in facts.results if result.kind == "agreement"],
-            "question": facts.question.text if facts.question else None,
+            "question": self._what_was_asked(con, facts),
             "replies": [{"from": reply.role, "text": reply.text} for reply in facts.replies],
-            "merge_request": [text for _, text in facts.requests],
+            "merge_request": [text for _, text in facts.new_requests],
+            "comments": [comment for comment, _ in facts.new_requests],  # their IDs, in the same order
+            "small": [text for comment, text in facts.requests if comment in facts.small],  # that is decided
             "findings": [finding.text for finding in facts.findings],
         }
+        if facts.requests and set(choice.open) & set(ON_MERGE_REQUEST):
+            given["epic"] = shown.what_it_says(con, me.epic)
         what: dict[str, int | str | None] = {"about": facts.about, "transitions": names, "given": json.dumps(given)}
         what["comment"] = self._comment_to_ask_about(con, facts, choice.open)
         insert(con, "llm_question", id=new_event(con, self._now()), ticket=me.id, visit=me.visit, **what)
 
+    def _what_was_asked(self, con: sqlite3.Connection, facts: Facts) -> str | None:
+        """Without a question: what a task waits for, since you were told that."""
+        if facts.ticket.kind == WAIT:
+            what = f"{shown.title(con, facts.ticket.id)}. {shown.what_it_waits_for(con, facts.ticket.id)}"
+            return f"A task waits until this is there. Is it?\n\n{what}"
+        return facts.question.text if facts.question else None
+
     def _comment_to_ask_about(self, con: sqlite3.Connection, facts: Facts, names: Sequence[str]) -> int | None:
         """The last comment on the merge request, when it's asked now whether it wants a change. So the model also says
         whether it asks something, unless it was asked that before."""
-        if not facts.requests or not set(names) & set(handin.ON_MERGE_REQUEST):
+        if not facts.new_requests or not set(names) & set(ON_MERGE_REQUEST):
             return None
         query = f"SELECT id FROM change_request r WHERE id = ? AND {_UNDECIDED}"
-        row = con.execute(query, (facts.requests[-1][0],)).fetchone()
+        row = con.execute(query, (facts.new_requests[-1][0],)).fetchone()
         return None if row is None else row[0]
 
     def _ask_about_comments(self) -> None:
-        """Whether each comment on a merge request asks something, where that isn't asked together with other things."""
+        """Whether each comment on a merge request asks something, where that isn't asked together with other things.
+        And how much each review wants changed."""
         with self._store.transaction() as con:
-            query = f"""SELECT r.id, r.epic, r.author || ': ' || r.text AS text, t.visit FROM change_request r
-                JOIN ticket t ON t.id = r.epic WHERE {_UNDECIDED} ORDER BY r.id"""
+            query = f"""SELECT r.id, r.epic, r.author || ': ' || r.text AS text, r.kind, t.visit FROM change_request r
+                JOIN ticket t ON t.id = r.epic WHERE {_UNDECIDED} OR {_UNSORTED} ORDER BY r.id"""
             there = con.execute(query).fetchall()
             if not there:
                 return
@@ -294,7 +367,10 @@ class Core:
             for row in there:
                 if row["id"] in asked:
                     continue
-                given = {"said": [], "question": None, "replies": [], "merge_request": [row["text"]], "findings": []}
+                given: dict[str, Any] = {"said": [], "question": None, "replies": [], "findings": []}
+                given["merge_request"] = [row["text"]]
+                if row["kind"] == "review":
+                    given["epic"] = shown.what_it_says(con, row["epic"])
                 what = {"about": row["id"], "transitions": "[]", "given": json.dumps(given), "comment": row["id"]}
                 who = {"ticket": row["epic"], "visit": row["visit"]}
                 insert(con, "llm_question", id=new_event(con, self._now()), **who, **what)
@@ -326,15 +402,10 @@ class Core:
     # ---- what you have to know --------------------------------------------------------------------------------------
 
     def told(self, option: str = "") -> list[Told]:
-        """What you have to know now. `option`: what a command needs to be about this namespace."""
+        """What you have to know now. `option`: what a command needs to be about this project."""
         with self._store.transaction() as con:
             stopped = waking.stopped(con, self.chat.team)
-            return told.told(con, self._machines, self._refused, self._clock(), option, self.chat.team, stopped)
-
-    def outage(self, begins: str) -> str | None:
-        """The key of the one that you were told about, and that isn't over as far as you know. `begins`: its kind."""
-        with self._store.transaction() as con:
-            return told.outage(con, begins)
+            return told.told(con, self._machines, self._refused, option, self.chat.team, stopped)
 
     def next_try(self, *, question: int) -> NextTry:
         """Of a model that has to decide this, after runs that failed."""
@@ -366,15 +437,10 @@ class Core:
         with self._store.transaction() as con:
             return runs.passed(con, gate, command, tree)
 
-    def providers_waiting(self) -> dict[str, ProviderWait]:
-        """The providers that can't be used now, by their names."""
+    def halted(self) -> list[Halted]:
+        """The runs whose sessions can go on, the first one that was halted first."""
         with self._store.transaction() as con:
-            return runs.providers_waiting(con, self._clock())
-
-    def trouble(self, provider: str, wait: ProviderWait) -> str:
-        """The same for as long as it's the same reason why this provider can't be used."""
-        with self._store.transaction() as con:
-            return runs.trouble(con, provider, wait)
+            return runs.halted(con)
 
     # ---- what is saved about a ticket --------------------------------------------------------------------------------
 
@@ -391,12 +457,12 @@ class Core:
     def blocked_by(self, ticket: int) -> str | None:
         """The transition that blocked it. None: it isn't Blocked."""
         with self._store.transaction() as con:
-            return stored.load(con, ticket).ticket.blocked_by
+            return self._load(con, ticket).ticket.blocked_by
 
     def counts_as(self, ticket: int) -> State:
         """Its state, or the one that it was in before it was blocked."""
         with self._store.transaction() as con:
-            return stored.load(con, ticket).ticket.counts_as
+            return self._load(con, ticket).ticket.counts_as
 
     def is_final(self, ticket: int) -> bool:
         with self._store.transaction() as con:
@@ -415,12 +481,18 @@ class Core:
     def not_agreed(self, epic: int) -> str | None:
         """What you haven't said yes to in this epic. It doesn't start before that."""
         with self._store.transaction() as con:
-            return not_agreed(stored.load(con, epic))
+            return not_agreed(self._load(con, epic))
 
     def conflict(self, epic: int) -> Conflict | None:
         """The one with main that the product manager has to solve now."""
         with self._store.transaction() as con:
             return shown.conflict(con, epic)
+
+    def agreed_changes(self, epic: int) -> dict[int, str]:
+        """What somebody wants changed on the merge request, with who it is, by its number. You've agreed to it, and the
+        stories don't say it yet."""
+        with self._store.transaction() as con:
+            return {one.id: f"{one.author}: {one.text}" for one in self._load(con, epic).to_write}
 
     def main_to_bring(self, task: int) -> MainToBring | None:
         """The version of main that comes in with this task. None: it's not for a conflict with main."""
@@ -435,7 +507,7 @@ class Core:
     def main_can_come_in(self, epic: int, conflict: Conflict) -> bool:
         """Whether this conflict is all that is left, once its protected files are solved."""
         with self._store.transaction() as con:
-            facts = stored.load(con, epic)
+            facts = self._load(con, epic)
         others = tuple(finding for finding in facts.findings if finding.id != conflict.finding)
         return set(conflict.files) == set(conflict.protected) and unbuilt(replace(facts, findings=others)) is None
 
@@ -448,6 +520,26 @@ class Core:
         """What may be merged of an epic in Release. None: it isn't there."""
         with self._store.transaction() as con:
             return shown.release(con, epic)
+
+    def merges(self, epic: int) -> Merges:
+        """What it still has to merge, and how."""
+        with self._store.transaction() as con:
+            facts = self._load(con, epic)
+        left = releasing.left(facts, self._repositories)
+        return Merges(
+            alone=not facts.release_tasks and len(changed(facts, self._repositories)) < 2,
+            half_way=facts.half_way,
+            left=tuple(left),
+            again=tuple(name for name in left if name in facts.ever_merged),
+            on_their_own=tuple(releasing.on_their_own(facts, self._repositories)),
+        )
+
+    def approved_there(self, epic: int) -> tuple[str, bool] | None:
+        """What was said last about the approvals on its merge requests: for which commit, and whether they are there.
+        None: nothing that still counts."""
+        with self._store.transaction() as con:
+            last = self._load(con, epic).on_merge_request
+        return None if last is None or last.sha is None else (last.sha, bool(last.ok))
 
     def visit(self, ticket: int) -> int:
         """Since when it's in its state. The number is another one each time that it comes there."""
@@ -465,8 +557,8 @@ class Core:
         with self._store.transaction() as con:
             return con.execute("SELECT approval FROM ticket WHERE id = ?", (epic,)).fetchone()[0] == "merge_request"
 
-    def contents(self, epic: int) -> tuple[str, tuple[str, ...]]:
-        """The epic's title, and those of its tasks that were built."""
+    def contents(self, epic: int) -> tuple[str, tuple[tuple[str, str | None], ...]]:
+        """The epic's title, and those of its tasks that were built, each with its repository. None: the first one."""
         with self._store.transaction() as con:
             return shown.contents(con, epic)
 
@@ -491,15 +583,10 @@ class Core:
         with self._store.transaction() as con:
             return shown.failures_there(con, epic)
 
-    def in_the_way(self) -> InTheWay:
-        """What is in the way in the project's folder. Meanwhile no epic starts or is merged."""
-        with self._store.transaction() as con:
-            return shown.in_the_way(con)
-
     def wrong_tests(self, ticket: int, tests: Mapping[int, tuple[str, ...]]) -> list[str]:
         """Why a commit that names these tests, by their rules, would be refused."""
         with self._store.transaction() as con:
-            return handin.wrong_tests(con, stored.load(con, ticket), tests)
+            return handin.wrong_tests(con, self._load(con, ticket), tests)
 
     # ---- what is sent to other services -----------------------------------------------------------------------------
 
@@ -517,7 +604,8 @@ class Core:
             elif not again:
                 return json.loads(row["payload"])
             else:
-                con.execute("UPDATE outbox SET payload = ?, sent_at = NULL WHERE id = ?", (json.dumps(payload), id))
+                query = "UPDATE outbox SET payload = ?, sent_at = NULL, given_up = NULL WHERE id = ?"
+                con.execute(query, (json.dumps(payload), id))
             return payload
 
     def saved(self, id: str) -> Mapping[str, Any] | None:
@@ -532,6 +620,17 @@ class Core:
             query = "UPDATE outbox SET sent_at = ?, given_up = NULL WHERE id = ? AND sent_at IS NULL"
             con.execute(query, (self._now(), id))
 
+    def not_sent(self, id: str) -> None:
+        """The answer was no, so nothing has arrived. It can be sent again, with new values."""
+        with self._store.transaction() as con:
+            query = "UPDATE outbox SET given_up = ? WHERE id = ? AND sent_at IS NULL AND given_up IS NULL"
+            con.execute(query, (new_event(con, self._now()), id))
+
+    def is_known(self, id: str) -> bool:
+        """Whether something with this ID was handed in."""
+        with self._store.transaction() as con:
+            return known(con, id) is not None
+
     def sending(self, kind: str) -> list[Sending]:
         """What was saved, wasn't given up, and hasn't arrived as far as anybody knows."""
         with self._store.transaction() as con:
@@ -542,7 +641,7 @@ class Core:
 
 
 def _ticket_of(given: Input | None) -> int | None:
-    if given is None or isinstance(given, MainMoved | Reorder | ProviderReady | FolderSeen):
+    if given is None or isinstance(given, MainMoved | Reorder | GivenUp):
         return None
     return given.ticket
 

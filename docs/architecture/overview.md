@@ -8,16 +8,33 @@
 | Part | What it does | What it never does |
 |---|---|---|
 | core, with the chat | keeps all data, runs the workflow, writes the history | talk to a model or an outside service |
+| projects | runs the loops of all projects, adds, imports, adopts and archives them, keeps the accounts | read or change a project's tickets past its core |
 | scheduler | decides what runs next, within the limits | change a ticket |
 | runner | sets up worktrees, starts agents, isolates them, records what they do | decide what they work on |
 | connectors | translate to and from the chat, the board, merge requests and sources | make decisions |
 | website | shows everything, and takes your input | keep data of its own |
 
-## 2. One process, one database
+## 2. One process, a database for each project
 
-- All five parts run in one process, with one SQLite database. Only agents and test runs are separate.
+- All these parts run in one process, for all projects of the swarm. Only agents and test runs are separate.
+- Each project has a loop, a core and an SQLite database of its own. So nothing of one can get into another.
+- One outer loop goes through the loops of all projects. Its thread is the only one that uses their cores, so none of them
+  ever waits for another's transaction. It waits only when none has anything to do.
+- What can take long has a thread of its own beside that loop: asking a remote, fetching the code, building an image, pushing
+  the settings, and removing what an archived or deleted project leaves. So a slow remote of one project never holds up the
+  others, neither at the start nor when a project is tried again, taken back or deleted.
+- One thing runs in that loop although it can take a while: the database of an archived project is brought up to date there,
+  once for each new version of the swarm.
+- They share the coders, the slots of the gates, the sign-ins, and the container that answers short questions to a model.
+  That one sees no file of any project.
+- What belongs to no project is in one more database: which projects there are and in which state, and the chat of `#help`.
+- An error in the loop of one project ends only that one. `#help` says why, and the next start tries it again. The same
+  goes for one that can't start, because its settings are wrong or its database can't be migrated. One that is kept out by
+  something else is tried again while the swarm runs ([data](data.md), section 9).
 - The chat, with the comments on tickets, is a part of the core with a package of its own.
-- Only the core writes to the database, and only the workflow moves a ticket. So nothing can get past the workflow.
+- Only the core writes to a project's database, and only the workflow moves a ticket. So nothing can get past the workflow.
+  There is one exception: what the swarm knows about a commit that it makes is saved over a connection of its own. It has to
+  be there before the branch moves, in the thread of the epic that commits, and it moves no ticket.
 - When an LLM transition has to be decided, the core saves the question and waits, like for any other work. The runner
   asks the model, and the core saves the answer.
 

@@ -13,7 +13,8 @@
 - [R12.2-1] A new epic starts only when the coders don't have enough to do.
 - [R12.2-2] The settings limit how many coders work at once, and how many runs of check, verify and the other test suites go on
   at once on the machine.
-- [R12.2-3] The next epic is always the first one in priority order.
+- [R12.2-3] The next epic of a project is always the first one in its priority order.
+  (owner 2026-12-27)
 
 ### T12.3 Work that's stuck
 

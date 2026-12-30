@@ -59,7 +59,7 @@ def test_no_other_role_reaches_the_machine(tmp_path: Path, project: Project):
         there.until(lambda: there.state(first) == "done")  # so CI has its worktree and its folders
         cache = home.ci_caches / "scripted"
         (cache / "secret").write_text("CI's\n")
-        reached = f"cat {home.ci_worktree}/check.sh\ncat {cache}/secret\ntouch {cache}/mine"
+        reached = f"cat {home.ci_worktree}/shop/check.sh\ncat {cache}/secret\ntouch {cache}/mine"
         marks = tmp_path / "on-the-machine"
         marks.mkdir()
 
@@ -82,7 +82,7 @@ def test_no_other_role_reaches_the_machine(tmp_path: Path, project: Project):
             said = there.heard(ticket, 0, role)
             for verb in ("run", "verify"):
                 assert f"Your role can't do that: {verb}. " in said, role
-            for file in (home.ci_worktree / "check.sh", cache / "secret"):
+            for file in (home.ci_worktree / "shop/check.sh", cache / "secret"):
                 assert f"cat: {file}: No such file or directory" in said, role
             assert "bad is there" not in said and "CI's" not in said and "touch: cannot touch" in said, role
         # and all of it is there for the CI agent, so the others were really kept out

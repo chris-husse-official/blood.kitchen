@@ -7,11 +7,12 @@ from swarm_cafe.core.inputs import Checked, CheckResult, Commit
 from swarm_cafe.core.runs import Work
 from swarm_cafe.repo.worktrees import Checkout
 from swarm_cafe.runner import request
-from swarm_cafe.runner.agent import OVER, AgentRun, Ending
+from swarm_cafe.runner.agent import AgentRun
 from swarm_cafe.runner.commands import Problems, split
 from swarm_cafe.runner.desk import Shop, output
 from swarm_cafe.runner.gates import BROKE, STOPPED, GateRun
 from swarm_cafe.runner.roles.shared import Does, no_result, the_message
+from swarm_cafe.runner.talk import OVER, Ending
 from swarm_cafe.runner.tool import Reply
 from swarm_cafe.workflow.types import CODER
 
@@ -28,24 +29,36 @@ class Builds(Does):
         self.commands = {**self.commands, "check": self._check, "hand-in": self._hand_in}
 
     def workplace(self) -> Checkout:
-        worktrees, me = self.shop.worktrees, self.ticket.id
+        worktrees, me, where = self.shop.worktrees, self.ticket.id, self.ticket.repository
         comes = self.shop.desk.ask(lambda core: core.main_to_bring(me))
-        if comes is None or worktrees.central.contains(worktrees.tip(self.epic), comes.base):
-            checkout = worktrees.prepare(self.epic, me)
+        if comes is None or worktrees.versions.contains(worktrees.tip(self.epic), comes.base):
+            checkout = worktrees.prepare(self.epic, me, where)
         else:
-            self._main, self._solution, self._solved = comes.base, comes.solution, comes.solved
-            checkout = worktrees.prepare(self.epic, me, main=comes.base, solution=comes.solution, solved=comes.solved)
+            self._main = worktrees.called(comes.base)
+            self._solution, self._solved = comes.solution, comes.solved
+            checkout = worktrees.prepare(
+                self.epic, me, where, main=comes.base, solution=comes.solution, solved=comes.solved
+            )
         self._conflicts = checkout.conflicts
         return checkout
 
     def request(self) -> str:
-        return request.coder(self.run.employee, self.ticket, self._conflicts, self.run.before, self._main)
+        worktrees = self.shop.worktrees
+        there = (self._conflicts, self.run.before, self._main)
+        return request.coder(self.run.employee, self.ticket, *there, alone=worktrees.alone)
 
     def over(self, ending: Ending) -> None:
         """What isn't handed in is saved for the next coder."""
         if ending.how != "handed_in":
             work = self.run.work
             self.shop.worktrees.save_unfinished(self.epic, self.ticket.id, work.id, work.employee, ending.why)
+
+    def pause(self) -> Mapping[str, Any]:
+        return {"main": self._main, "solution": self._solution, "solved": self._solved, "conflicts": self._conflicts}
+
+    def go_on(self, kept: Mapping[str, Any], checkout: Checkout) -> None:
+        self._main, self._solution = kept["main"], kept["solution"]
+        self._solved, self._conflicts = tuple(kept["solved"]), tuple(kept["conflicts"])
 
     # ---- its commands -----------------------------------------------------------------------------------------------
 

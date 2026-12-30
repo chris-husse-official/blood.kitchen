@@ -16,12 +16,13 @@ from pathlib import Path
 
 from swarm_cafe.home import remove_folder
 from swarm_cafe.inside.end import MARK
-from swarm_cafe.runner import image
+from swarm_cafe.runner import image as images
 from swarm_cafe.runner.containers import (
     OWN,
     BuildFailed,
     ContainersFailed,
     Identity,
+    Image,
     Job,
     Mount,
     Process,
@@ -31,20 +32,22 @@ from swarm_cafe.runner.containers import (
 from swarm_cafe.settings import Tools
 
 LABEL = "cafe.swarm.namespace"
+PROJECT = "cafe.swarm.project"
 ANSWER = 60.0  # seconds until Docker has to have done something small
 SHOWN = 40  # lines of a failed build
 
-_TARGETS = (image.LIVES, image.HOME, "/tmp", "/var/tmp")  # of the folders `OWN`, in their order
+_TARGETS = (images.LIVES, images.HOME, "/tmp", "/var/tmp")  # of the folders `OWN`, in their order
 _SAFE = ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--pull=never"]
 
 
 class Docker:
-    def __init__(self, namespace: str, user: tuple[int, int]):
+    def __init__(self, namespace: str, project: str | None, user: tuple[int, int]):
+        """`project`: None for what belongs to none. Then `clean` and `remove_images` are about all of the namespace."""
         self._namespace = namespace
+        self._project = project
         self._user = user
-        self._label = f"{LABEL}={namespace}"
-        self._image: str | None = None
-        self._volumes: list[Path] = []  # where the image wants a volume, which can be written too
+        self._labels = [f"{LABEL}={namespace}", *([] if project is None else [f"{PROJECT}={project}"])]
+        self._volumes: dict[str, list[Path]] = {}  # where each image wants a volume, which can be written too
 
     def problems(self) -> list[str]:
         try:
@@ -53,16 +56,13 @@ class Docker:
             return [f"Docker: {failed}"]
         return []
 
-    def build(self, tools: Tools) -> None:
-        name = image.name(self._namespace, tools)
-        try:
-            there = _docker("image", "ls", "--quiet", name)
-        except ContainersFailed as failed:
-            raise BuildFailed(str(failed)) from None
-        if not there:
+    def build(self, tools: Tools) -> Image:
+        name = images.name(self._namespace, self._project, tools)
+        if not _docker("image", "ls", "--quiet", name):
             with tempfile.TemporaryDirectory(prefix="swarm-cafe-") as folder:
-                image.write(Path(folder), tools)
-                command = ["docker", "build", "--progress=plain", f"--tag={name}", f"--label={self._label}", folder]
+                images.write(Path(folder), tools)
+                labels = [f"--label={label}" for label in self._labels]
+                command = ["docker", "build", "--progress=plain", f"--tag={name}", *labels, folder]
                 done = subprocess.run(
                     command,
                     stdin=subprocess.DEVNULL,
@@ -73,37 +73,39 @@ class Docker:
                     process_group=0,
                 )
             if done.returncode != 0:
+                _docker("version", "--format={{.Server.Version}}")  # else it's not about the tools
                 raise BuildFailed("\n".join(done.stdout.splitlines()[-SHOWN:]))
-        try:
-            self._volumes = _volumes(name)
-        except ContainersFailed as failed:
-            raise BuildFailed(str(failed)) from None
-        self._image = name
+        self._volumes[name] = _volumes(name)
+        return Image(name, tools)
 
-    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...]) -> DockerContainer:
-        if self._image is None:
-            raise ContainersFailed("the image isn't built yet")
+    def begin(self, name: str, folder: Path, mounts: tuple[Mount, ...], image: Image) -> DockerContainer:
         user, group = self._user
+        if image.name not in self._volumes:  # it was built for somebody else
+            self._volumes[image.name] = _volumes(image.name)
         taken = {*map(Path, _TARGETS), *(mount.target or mount.source for mount in mounts)}
-        volumes = {f"volume-{number}": place for number, place in enumerate(self._volumes) if place not in taken}
+        volumes = {
+            f"volume-{number}": place for number, place in enumerate(self._volumes[image.name]) if place not in taken
+        }
         targets = {**dict(zip(OWN, map(Path, _TARGETS), strict=True)), **volumes}
         own = [Mount(folder / name, writable=True, target=target) for name, target in targets.items()]
         inner = _inside_of(own, mounts)
-        there = DockerContainer(f"swarm-cafe-{self._namespace}-{name}", folder)
+        there = DockerContainer(f"swarm-cafe-{self._namespace}.{self._project or ''}.{name}", folder, image)
         try:
             there.kept = create_own(folder, inner, list(targets))
             _docker(
                 "run",
                 "--detach",
                 f"--name={there.name}",
-                f"--label={self._label}",
+                *(f"--label={label}" for label in self._labels),
+                # else it has that of its image, and the project whose image it is would end it
+                *([f"--label={PROJECT}="] if self._project is None else []),
                 *_SAFE,
                 "--read-only",
                 "--log-driver=none",
                 f"--user={user}:{group}",
-                f"--env=HOME={image.HOME}",
+                f"--env=HOME={images.HOME}",
                 *(f"--mount={_mount(mount)}" for mount in (*own, *mounts)),
-                self._image,
+                image.name,
                 *_program("live.py"),
             )
         except OSError as error:
@@ -116,19 +118,20 @@ class Docker:
 
     def clean(self) -> list[str]:
         removed: list[str] = []
+        filters = [f"--filter=label={label}" for label in self._labels]
         for listing, removal in (
             (("ps", "--all", "--format={{.Names}}"), ("rm", "--force", "--volumes")),
             (("network", "ls", "--format={{.Name}}"), ("network", "rm")),
         ):
-            names = _docker(*listing, f"--filter=label={self._label}").splitlines()
+            names = _docker(*listing, *filters).splitlines()
             if names:
                 _docker(*removal, *names)
             removed += names
         return removed
 
     def remove_images(self) -> list[str]:
-        listing = ("image", "ls", "--format={{.Repository}}:{{.Tag}}", f"--filter=label={self._label}")
-        names = _docker(*listing).splitlines()
+        filters = [f"--filter=label={label}" for label in self._labels]
+        names = _docker("image", "ls", "--format={{.Repository}}:{{.Tag}}", *filters).splitlines()
         if names:
             _docker("image", "rm", "--force", *names)
         return names
@@ -162,8 +165,9 @@ def _inside_of(own: list[Mount], mounts: tuple[Mount, ...]) -> list[Mount]:
 
 
 class DockerContainer:
-    def __init__(self, name: str, folder: Path):
+    def __init__(self, name: str, folder: Path, image: Image):
         self.name = name
+        self.image = image
         self.folder = folder / OWN[0]
         self._all = folder
         self.kept: Mapping[Path, Identity] = {}  # where something is mounted inside of its own folders
@@ -217,7 +221,7 @@ class DockerContainer:
 
 def _program(name: str) -> tuple[str, ...]:
     """One of the swarm's own. With `-I`, nothing that a job left in its home is loaded into it."""
-    return (image.PYTHON, "-I", f"{image.INSIDE}/{name}")
+    return (images.PYTHON, "-I", f"{images.INSIDE}/{name}")
 
 
 def _mount(mount: Mount) -> str:

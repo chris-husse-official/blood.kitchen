@@ -17,14 +17,15 @@ _CHECK = re.compile(r"^(INVARIANT|PROPERTY) (\w+)$", re.MULTILINE)
 
 @dataclass(frozen=True)
 class TaskShape:
-    story: int
+    story: int  # 0: it's a release task, which belongs to the epic
     depends_on: tuple[int, ...] = ()
     requires_ci: bool = False
+    kind: str = "work"  # of a release task: merge, wait or change
 
 
 @dataclass(frozen=True)
 class Shape:
-    """Stories and tasks are numbered from 1, and the follow-ups come after the planned tasks."""
+    """Stories and tasks are numbered from 1. The release tasks come after the planned ones, then the follow-ups."""
 
     stories: int
     tasks: tuple[TaskShape, ...]
@@ -32,14 +33,29 @@ class Shape:
     max_findings: int
 
     def __post_init__(self) -> None:
-        if {task.story for task in self.tasks} != set(range(1, self.stories + 1)):
+        if {task.story for task in self.tasks if task.kind == "work"} != set(range(1, self.stories + 1)):
             raise ValueError("every story needs a planned task, and every planned task a story")
+        if any((task.kind == "work") != (task.story > 0) for task in self.tasks):
+            raise ValueError("a release task belongs to the epic, and every other planned task to a story")
         if any(not 1 <= on < number for number, task in enumerate(self.tasks, 1) for on in task.depends_on):
             raise ValueError("a task can only build on one that comes before it")
 
 
 SMALL = Shape(1, (TaskShape(1), TaskShape(1, (1,), True)), follow_ups=1, max_findings=1)
 LARGER = Shape(2, (TaskShape(1), TaskShape(2, (1,), True)), follow_ups=1, max_findings=1)
+# Two repositories, with something to wait for and to change between their merges
+RELEASE = Shape(
+    1,
+    (
+        TaskShape(1),
+        TaskShape(0, kind="merge"),
+        TaskShape(0, (2,), kind="wait"),
+        TaskShape(0, (3,), kind="change"),
+        TaskShape(0, (2, 4), kind="merge"),
+    ),
+    follow_ups=1,
+    max_findings=1,
+)
 TODAY = Shape(2, (TaskShape(1), TaskShape(1, (1,)), TaskShape(2, (), True)), follow_ups=2, max_findings=2)
 
 
@@ -53,6 +69,7 @@ def module(shape: Shape, extends: str = "workflow") -> dict[str, str]:
         "FollowUps": f"{planned + 1}..{planned + shape.follow_ups}",
         "Deps": _set(f"<<{number}, {on}>>" for number, task in numbered for on in task.depends_on),
         "RequiresCI": _set(str(number) for number, task in numbered if task.requires_ci),
+        "Kind": f"<<{', '.join([f'"{task.kind}"' for task in shape.tasks] + ['"work"'] * shape.follow_ups)}>>",
         "Owner0": f"<<{', '.join([str(task.story) for task in shape.tasks] + ['0'] * shape.follow_ups)}>>",
     }
     lines = [f"Shape{name} == {value}" for name, value in values.items()]
@@ -65,7 +82,7 @@ def _set(items: Iterable[str]) -> str:
 
 def cfg(shape: Shape, *, bounded: bool, checks: Iterable[str]) -> str:
     """`bounded`: at most one setback, and work goes on, so that it can be asked whether the epic ends."""
-    names = ("Stories", "Tasks", "FollowUps", "Deps", "RequiresCI", "Owner0")
+    names = ("Stories", "Tasks", "FollowUps", "Deps", "RequiresCI", "Kind", "Owner0")
     return "\n".join(
         [
             f"SPECIFICATION {'Live' if bounded else 'Safe'}",
@@ -107,7 +124,7 @@ def search(
 
 def search_epics(*, checks: Iterable[str], model: str, workers: int = 4) -> tlc.TlcResult:
     """Searches `model`, a text in place of `epics.tla`."""
-    config = "\n".join(["SPECIFICATION Spec", *lines_for(checks)])
+    config = "\n".join(["SPECIFICATION Spec", "CONSTANT Changes <- Apart", *lines_for(checks)])
     with file("epics.tla", model) as path:
         return tlc.run(path, config, workers=workers)
 

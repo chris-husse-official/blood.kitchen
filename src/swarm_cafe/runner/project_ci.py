@@ -3,19 +3,19 @@
 It holds nothing on this machine: no slot, and no worktree. What it says is read from what the connector has heard.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from functools import partial
 from threading import Event
 from typing import Any, Literal
 
-from swarm_cafe.connectors.merge_requests import MergeRequests, NotYet, Refused, SomebodyPushed
+from swarm_cafe.connectors.merge_requests import NONE_COMES, MergeRequests, NotYet, Refused, SomebodyPushed
 from swarm_cafe.core.core import Core
 from swarm_cafe.core.inputs import CiResult, GateEnded
 from swarm_cafe.core.runs import Work
 from swarm_cafe.core.shown import PROJECT_CI
-from swarm_cafe.repo.central import message_for, shown
-from swarm_cafe.runner.ci import has_passed, unlisted_fixes
+from swarm_cafe.repo.central import Made
+from swarm_cafe.runner.ci import has_passed, run_again, unlisted_fixes, watched
 from swarm_cafe.runner.desk import Shop
 from swarm_cafe.runner.epic_work import EpicWork, GateBroke, latest_main, not_finished
 from swarm_cafe.runner.gates import VERIFY
@@ -23,10 +23,9 @@ from swarm_cafe.workflow.types import Level
 
 type Outcome = Literal["passed", "failed", "nothing_ran", "none_required", "stopped"]
 
-NONE_COMES = timedelta(minutes=10)  # without any check, so there is no CI that would run
 SETTLED = timedelta(minutes=1)  # so long no check is new or changes, and then those are all
-LONG = timedelta(minutes=30)
-_LONG = (
+SLOW_AFTER = timedelta(minutes=30)
+SLOW = (
     "The project's CI hasn't finished after 30 minutes. The swarm goes on waiting for it. If that's unusual, look at "
     "the checks there: one that has to pass may never start."
 )
@@ -70,9 +69,9 @@ def wait_for_ci(
             return "passed" if there.state == "passed" else "failed"
         if there.state == "none" and quiet >= NONE_COMES and not (merges and there.required):
             return "nothing_ran"
-        if not long and heard - began >= LONG:
+        if not long and heard - began >= SLOW_AFTER:
             long = True
-            told(_LONG)
+            told(SLOW)
         stop.wait(LOOK)
     return "stopped"
 
@@ -80,16 +79,16 @@ def wait_for_ci(
 class _WaitsThere(EpicWork):
     called = "waiting for the project's CI"
 
-    def _wait(self, commit: str, *, merges: bool = True, only_there: bool) -> Outcome:
-        requests, clock = self._shop.service.requests, self._shop.clock
+    def _wait(self, repository: str, commit: str, *, merges: bool = True, only_there: bool) -> Outcome:
+        requests, clock = self._shop.service.of(repository).requests, self._shop.clock
         slow = partial(self._shop.tell, self._work.ticket, f"slow-ci-{commit}")
         outcome = wait_for_ci(requests, commit, self._stop, clock, slow, merges=merges, only_there=only_there)
         self._shop.reached("the project's CI has ended")
         return outcome
 
-    def _log(self, commit: str, first: str = "") -> str | None:
+    def _log(self, repository: str, commit: str, first: str = "") -> str | None:
         """What the failed jobs said. None: it was stopped."""
-        log = self._patiently(lambda: self._shop.service.requests.log(commit))
+        log = self._patiently(lambda: self._shop.service.of(repository).requests.log(commit))
         return None if log is None else f"{first}{log}"
 
     def _ended(self, commit: str, ok: bool, began: datetime, log: str = "") -> GateEnded:
@@ -102,7 +101,7 @@ class _WaitsThere(EpicWork):
             ticket=self._work.ticket,
             gate=PROJECT_CI,
             command=PROJECT_CI,
-            tree=self._shop.worktrees.central.tree(commit),
+            tree=self._shop.worktrees.content(commit),
             ok=ok,
             waited=0,
             seconds=(self._shop.clock() - began).total_seconds(),
@@ -118,8 +117,8 @@ class _WaitsThere(EpicWork):
 
         self._hand_in(save)
 
-    def _has_passed_there(self, commit: str) -> None:
-        if self._shop.service.requests.checks(commit).state != "passed":
+    def _has_passed_there(self, repository: str, commit: str) -> None:
+        if self._shop.service.of(repository).requests.checks(commit).state != "passed":
             raise GateBroke("nobody has seen the project's CI pass on this commit")
 
 
@@ -128,6 +127,8 @@ class _WaitsThere(EpicWork):
 
 class EpicThere(_WaitsThere):
     """An epic that is pushed. When something fails, a CI agent looks at it, and may want the failed jobs to run again.
+
+    With several repositories, it waits for the CI of each that needs no other one of the epic.
 
     When main moves meanwhile, the loop stops it: what is tested there can't be merged any more.
     """
@@ -139,17 +140,24 @@ class EpicThere(_WaitsThere):
     def _do(self) -> None:
         shop, began = self._shop, self._shop.clock()
         commit = shop.worktrees.tip(self._epic)
-        refused = self._run_again(commit)
+        names = shop.desk.ask(lambda core: watched(shop, core, self._epic, commit, self._base))
+        refused = self._run_again(commit, names)
         if refused is None:
             self._no_end()
             return
-        outcome = "failed" if refused else self._wait(commit, only_there=not self._passed_here(commit))
+        ran, outcome, name = list[str](), "nothing_ran", shop.service.repository
+        for name in names:
+            outcome = "failed" if refused else self._wait(name, commit, only_there=not self._passed_here(commit))
+            if outcome not in ("passed", "nothing_ran"):
+                break
+            if outcome == "passed":
+                ran.append(name)
         if outcome == "stopped":
             self._no_end()
         elif outcome == "none_required":  # main has stopped requiring them since it was pushed
             self._runs_here(commit)
         elif outcome == "failed":
-            log = self._log(commit, refused)
+            log = self._log(name, commit, refused if len(names) == 1 else f"The CI of {name}:\n\n{refused}")
             if log is None:
                 self._no_end()
                 return
@@ -158,20 +166,21 @@ class EpicThere(_WaitsThere):
             self._moves_on(why, lambda core: core.hand_in(ended))
             self._say("the project's CI failed, so a CI agent looks at it")
         else:
-            self._passes(commit, began, ran=outcome == "passed")
+            self._passes(commit, began, names, ran)
 
-    def _passes(self, commit: str, began: datetime, *, ran: bool) -> None:
-        """`ran`: in the project's CI too."""
+    def _passes(self, commit: str, began: datetime, names: Sequence[str], ran: Sequence[str]) -> None:
+        """`names`: the repositories whose CI has to pass. `ran`: those of them where it did."""
         shop, only_there = self._shop, self._shop.settings.gates[VERIFY].where == "project"
         passed_here = self._passed_here(commit)
         if not ran:
-            shop.tell(self._work.ticket, f"no-ci-{commit}", NOTHING_RAN)
+            if names:
+                shop.tell(self._work.ticket, f"no-ci-{commit}", NOTHING_RAN)
             if not passed_here:
                 raise GateBroke("no check ran for this commit, and nobody has seen the suite pass on this machine")
         elif not (passed_here or only_there):
             raise GateBroke("nobody has seen the suite pass on this commit")
-        else:
-            self._has_passed_there(commit)
+        for name in ran:
+            self._has_passed_there(name, commit)
         there = CiResult(
             id=f"work-{self._work.id}-ci",
             **self._who,
@@ -179,7 +188,7 @@ class EpicThere(_WaitsThere):
             sha=commit,
             base=self._base,
             where="machine" if passed_here else "project",
-            small_fixes=unlisted_fixes(shop, self._epic, commit, self._base),
+            **unlisted_fixes(shop, self._epic, commit, self._base),
         )
         ended = self._ended(commit, True, began) if ran else None
 
@@ -192,20 +201,20 @@ class EpicThere(_WaitsThere):
         self._say("the project's CI passes" if ran else "no check ran in the project's CI, and the suite passes here")
 
     def _passed_here(self, commit: str) -> bool:
-        tree = self._shop.worktrees.central.tree(commit)
+        tree = self._shop.worktrees.content(commit)
         return self._shop.desk.ask(lambda core: has_passed(self._shop, core, tree))
 
     def _runs_here(self, commit: str) -> None:
         """Then nothing would guarantee that the suite ran at all."""
         self._moves_on("the whole suite runs on this machine", lambda _: self._shop.service.only_here.add(commit))
 
-    def _run_again(self, commit: str) -> str | None:
+    def _run_again(self, commit: str, names: Sequence[str]) -> str | None:
         """What the CI agent wanted, if it couldn't be done at once. Empty when nothing is in the way of waiting, else
         why it's refused. None: it was stopped."""
         shop = self._shop
         wishes = [one for one in shop.desk.ask(lambda core: core.sending("again")) if one.ticket == self._epic]
         for wish in wishes:
-            refused = self._until_it_runs(commit) if wish.payload["commit"] == commit else ""
+            refused = self._until_it_runs(commit, names) if wish.payload["commit"] == commit else ""
             if refused is None:
                 return None
             shop.desk.ask(lambda core, wish=wish: core.sent(wish.id))
@@ -213,12 +222,12 @@ class EpicThere(_WaitsThere):
                 return f"The failed jobs can't run again: {refused}\n\n"
         return ""
 
-    def _until_it_runs(self, commit: str) -> str | None:
-        requests, wait = self._shop.service.requests, self._shop.service.pauses.first
+    def _until_it_runs(self, commit: str, names: Sequence[str]) -> str | None:
+        wait = self._shop.service.pauses.first
 
         def ask() -> str:
             try:
-                requests.run_again(commit)
+                run_again(self._shop, commit, names)
             except NotYet:
                 raise
             except Refused as refused:
@@ -262,16 +271,17 @@ class TaskThere(_WaitsThere):
         if needs is None or base is None:
             self._stopped()
             return
-        none_required = (
-            f"{shop.settings.main_branch} requires no checks, so nothing guarantees that it runs in the project's CI"
-        )
+        main = shop.settings.repository.branch
+        none_required = f"{main} requires no checks, so nothing guarantees that it runs in the project's CI"
         if not needs.checks:
             self._runs_here(sha, none_required)
             return
         id = f"task-{task}-visit-{shop.desk.ask(lambda core: core.visit(task))}-draft"
         commit, conflicts = self._with_main(id, sha, base)
         if commit is None:
-            self._runs_here(sha, f"the task has a conflict with {shop.settings.main_branch} in {', '.join(conflicts)}")
+            self._runs_here(
+                sha, f"the task has a conflict with {shop.settings.repository.branch} in {', '.join(conflicts)}"
+            )
             return
         title = f"Not for merging: {there.title}"
         try:
@@ -287,7 +297,7 @@ class TaskThere(_WaitsThere):
             return
         shop.desk.ask(lambda core: core.sent(id))
         shop.reached("draft is open")
-        outcome = self._wait(commit, merges=False, only_there=True)
+        outcome = self._wait(shop.service.repository, commit, merges=False, only_there=True)
         if outcome == "stopped":
             self._stopped()
         elif outcome == "none_required":
@@ -298,12 +308,13 @@ class TaskThere(_WaitsThere):
             self._ends(sha, commit, began, ok=outcome == "passed")
 
     def _ends(self, sha: str, commit: str, began: datetime, *, ok: bool) -> None:
-        log = "" if ok else self._log(commit)
+        where = self._shop.service.repository
+        log = "" if ok else self._log(where, commit)
         if log is None:
             self._stopped()
             return
         if ok:
-            self._has_passed_there(commit)
+            self._has_passed_there(where, commit)
         ended = self._ended(commit, ok, began, log)
         who: dict[str, Any] = {"id": f"work-{self._work.id}-ci", **self._who, "where": "project"}
         given = CiResult(**who, ok=ok, sha=sha, output=log or None, seconds=ended.seconds)
@@ -317,19 +328,22 @@ class TaskThere(_WaitsThere):
 
     def _with_main(self, id: str, sha: str, base: str) -> tuple[str | None, tuple[str, ...]]:
         """The commit for the draft, which is the same one after a crash, or the files with conflicts."""
-        shop, central, task = self._shop, self._shop.worktrees.central, self._work.ticket
+        shop, worktrees, task = self._shop, self._shop.worktrees, self._work.ticket
+        central = worktrees.each[shop.service.repository].central  # the draft is only there
         saved = shop.desk.ask(lambda core: core.saved(id))
         if saved is not None:
             return saved["commit"], ()
-        commit = sha
-        if not central.contains(sha, base):
-            tree, conflicts = central.merge_trees(sha, base)
-            if conflicts:
-                return None, tuple(map(shown, conflicts))
-            commit = central.commit_tree(tree, (sha, base), message_for("Bring in main for CI", task))
         place = shop.desk.ask(lambda core: core.place(task))
         assert place is not None
-        central.keep(place.epic, commit)
+        ours, theirs = (worktrees.commit_in(one, shop.service.repository) for one in (sha, base))
+        commit = sha
+        if not central.contains(ours, theirs):
+            tree, conflicts = central.merge_trees(ours, theirs)
+            if conflicts:
+                return None, tuple(map(central.shown, conflicts))
+            new = central.save(tree, (ours, theirs), "Bring in main for CI", Made(task))
+            commit = worktrees.together(place.epic, sha, {shop.service.repository: new})
+        worktrees.keep(place.epic, commit)
         shop.desk.ask(lambda core: core.send(id, "draft", task, commit=commit))
         return commit, ()
 

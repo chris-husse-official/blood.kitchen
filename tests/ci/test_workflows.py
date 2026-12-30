@@ -12,7 +12,7 @@ from checks import stamp
 from ci.setup import REQUIRED_CHECKS
 from migrations.prove import WORK
 
-GATES = {"check": 15, "verify": 60, "migrations": 30}  # the minutes after which each is ended, everywhere
+GATES = {"check": 30, "verify": 120, "migrations": 30}  # the minutes after which each is ended, everywhere
 FOLDER = stamp.ROOT / ".github"
 
 

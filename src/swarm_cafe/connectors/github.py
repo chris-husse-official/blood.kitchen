@@ -17,6 +17,7 @@ from typing import Literal
 from swarm_cafe.connectors.github_api import Api, Check, Denied, Method, Person, Pull, Review, Said
 from swarm_cafe.connectors.heard import Heard, Request, Source
 from swarm_cafe.connectors.merge_requests import (
+    NONE_COMES,
     Approvals,
     Blocked,
     ChangesRequested,
@@ -93,12 +94,11 @@ class GitHub:
         self._thread.start()
 
     def stop(self) -> None:
-        """Also closes the file."""
+        """Whoever opened the file closes it."""
         self._stopping.set()
         self._awake.set()
         if self._thread is not None:
             self._thread.join()
-        self._heard.close()
 
     def _keep_looking(self) -> None:
         failed = 0
@@ -136,10 +136,11 @@ class GitHub:
     # ---- what the swarm does ----------------------------------------------------------------------------------------
 
     def open(
-        self, id: str, epic: int, title: str, text: str, commit: str, base: str, *, waits_for_approval: bool = False
-    ) -> str:
+        self, id: str, epic: int, title: str, text: str, commit: str, base: str, *, waits_for_approval: bool = False,
+        anew: bool = False,
+    ) -> str:  # fmt: skip
         """The branch says already which pull request it is, so the ID isn't needed here."""
-        number = self._open(epic, f"{self._prefix}epic-{epic}", title, text, commit, draft=False)
+        number = self._open(epic, f"{self._prefix}epic-{epic}", title, text, commit, draft=False, anew=anew)
         if waits_for_approval:
             self._heard.waits_for_approval(epic)
             self._ask_soon(epic)
@@ -250,6 +251,9 @@ class GitHub:
         self._note_merge(epic, pull)  # before `merged`, which can't know who it was
         return MergedAs(pull.merged_as) if there is not None and pull.commit == there.commit else None
 
+    def approved(self, epic: int) -> Approvals | None:
+        return self._heard.approved(epic)
+
     def reply(self, id: str, epic: int, to: int, text: str) -> None:
         self._write(id, epic, text, to)
 
@@ -301,7 +305,7 @@ class GitHub:
     def log(self, commit: str) -> str:
         failed = self.checks(commit).failed
         parts: list[str] = []
-        for check in self._api.checks(commit):
+        for check in self._checks(commit):
             if check.state != "failed" or check.name not in failed:
                 continue
             says = check.says
@@ -314,7 +318,7 @@ class GitHub:
         return "\n\n".join(parts)
 
     def run_again(self, commit: str) -> None:
-        failed = [check for check in self._api.checks(commit) if check.state == "failed"]
+        failed = [check for check in self._checks(commit) if check.state == "failed"]
         again = self._api.run_again(commit, failed)
         if again is None:
             if any(check.job is not None for check in failed):
@@ -328,17 +332,24 @@ class GitHub:
         self._heard.will_run_again(commit, again, self._clock())
         self._awake.set()
 
+    def _checks(self, commit: str) -> list[Check]:
+        """Those that count."""
+        before = self._heard.before(commit)
+        return [check for check in self._api.checks(commit) if check.id not in before]
+
     def needs(self) -> Needs:
         return self._api.needs(self._main)
 
     # ---- opening ----------------------------------------------------------------------------------------------------
 
-    def _open(self, ticket: int, branch: str, title: str, text: str, commit: str, *, draft: bool) -> str:
+    def _open(
+        self, ticket: int, branch: str, title: str, text: str, commit: str, *, draft: bool, anew: bool = False
+    ) -> str:
         there = self._heard.request(ticket)
         number = there.number if there and there.number else self._api.find(branch)
         pull = self._api.pull(number) if number is not None else None
         if pull is not None and pull.merged_as is not None:
-            if there is not None and _is_that_of(there, pull):
+            if there is not None and _is_that_of(there, pull) and not (anew and pull.commit != commit):
                 self._heard.numbered(ticket, pull.number)  # it may have been closed, and then nobody looks at it
                 self._awake.set()
                 return str(pull.number)  # `listen` says that it's merged
@@ -375,6 +386,7 @@ class GitHub:
         there = now or put_back
         if there is None or there in ours:
             self._heard.is_there(ticket, there)  # before `will_push` forgets a push whose answer was lost
+        known = self._heard.checks(commit) is not None
         self._heard.will_push(ticket, draft, branch, commit, self._clock())
         if pull is not None:
             self._heard.numbered(ticket, pull.number)
@@ -382,6 +394,8 @@ class GitHub:
             self._heard.refused(ticket)
             self._awake.set()  # it's told soon
             raise SomebodyPushed(f"{branch} in {self._repository} has commits of somebody else")
+        if now != commit and known:
+            self._runs_anew(commit)
         try:
             if pull is not None and not pull.open:
                 if put_back is not None:
@@ -399,6 +413,16 @@ class GitHub:
             raise
         self._heard.pushed(ticket)
         return pull
+
+    def _runs_anew(self, commit: str) -> None:
+        """With every push, GitHub runs the CI again, also on a commit that it knows. The new runs are only there a
+        moment later, and until then nobody may take the old ones for them."""
+        try:
+            before = {check.id for check in self._api.checks(commit)}
+        except Refused:  # that push never arrived
+            return
+        if before:
+            self._heard.will_push_again(commit, before, self._clock())
 
     # ---- closed or merged -------------------------------------------------------------------------------------------
 
@@ -643,15 +667,19 @@ class GitHub:
             self._decided[request.ticket] = about
 
     def _check(self, commit: str, required: Needs) -> None:
+        again, before = self._heard.started_again(commit), self._heard.before(commit)
         goes_on = self._api.goes_on(commit)  # before, so that the checks of a run that has ended are complete
-        there = self._api.checks(commit)
-        again = self._heard.started_again(commit)
+        everything, now = self._api.checks(commit), self._clock()
+        there = [one for one in everything if one.id not in before]
+        known = self._heard.checks(commit)
+        if before and not there and not goes_on and known is not None and now - known.since >= NONE_COMES:
+            self._heard.count_again(commit)  # its CI doesn't run twice on a commit, and it's the same one
+            there, before = everything, set[str]()
         seen = [(one.id, "running" if one.id in again else one.state) for one in there]
         state, failed = judged(there, required.checks, again)
         if state == "none" and (goes_on or again) or state == "passed" and goes_on and not required.checks:
             state = "running"
-        now = self._clock()
-        self._heard.checked(Checks(commit, state, failed, now, now, required.checks), seen, again)
+        self._heard.checked(Checks(commit, state, failed, now, now, required.checks), seen, again, before)
 
 
 def pause(failed: int) -> float:

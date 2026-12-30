@@ -1,16 +1,21 @@
 # Data
 
-*Draft. What swarm.cafe saves. All of it is in one SQLite database, except the full records of runs. Only the core writes
-to it (see [Overview](overview.md)).*
+*Draft. What swarm.cafe saves. Each project has one SQLite database with all of it, except the full records of runs. Only
+the core writes to it (see [Overview](overview.md)), with one exception: what is known about a commit is saved by the thread of
+the epic that makes it, since it has to be there before the branch moves, and it moves no ticket. What belongs to no project is
+in a small database of the swarm.*
 
 ## 1. Tickets
 
-Epics, stories and tasks are the same kind of record.
+Epics, stories and tasks are the same kind of record. Each project counts its own, so two projects can both have a ticket 12.
 
 - Every ticket has a level, a parent, a title, a text, a state and comments.
 - A blocked ticket also has the state it came from, and the question it waits for.
 - An epic has a place in the order, and may have a source, such as `SHOP-412`.
 - A task has a plan, the tasks it builds on, the rules of the story it covers, and whether it requires CI.
+- Each version of a task's plan says in which repository it works and what is done in it: work, or for a task of the epic's
+  release a merge, a wait or a change. A wait has no repository, but may have the command that ends it. A task from before
+  there were several repositories says nothing, and works in the project's first one.
 - A finding that became a task is linked to it.
 
 ## 2. Versions
@@ -39,22 +44,26 @@ Epics, stories and tasks are the same kind of record.
 | CI | the commit, passed or failed, whether the whole suite ran on the machine or only in the project's CI, the output, and how long it took |
 | `main` brought in | the version of `main`, whether it fitted, the commit the epic is afterwards, and what check said when it failed |
 | review | the commit, the reviewer's role, approved or not, and the changed tests |
-| finding | what is wrong, where, what would fix it, and what became of it: fixed by a task, solved by the product manager, or accepted by you. For a conflict with `main` also its files, which of them are protected, and the commit that solves those |
+| finding | what is wrong, where, what would fix it, and what became of it: fixed by a task, solved by the product manager, or accepted by you, and the repository when somebody said it. For a conflict with `main` also its files, which of them are protected, and the commit that solves those |
 | question | who asks, who is asked, the text, the answer, and each time it was passed on: by whom, to whom and why |
 | protected files changed | the files, the commit, the product manager's work it belongs to, and what check said when it failed |
 | note | who found something out about the ticket, and what. It moves nothing. The swarm leaves one about what it left out of somebody's commits |
 | approval | who gave it, where, and for which commit |
 | approvals needed | that the service requires approvals on the epic's merge request, although the project asks for none there, and what the project asked for: none, or yours |
-| change asked for on the merge request | who asks, whether in a comment or in a review that requests changes, the text, the number of its news, and what became of it: no change, withdrawn, or a finding. The text of a review can be empty. For a comment also whether it asks something, once a model has said so |
-| somebody else changed the merge request of an epic, or the draft of a task | the ticket, who, whether they pushed commits, closed it or deleted its branch, the commit and the titles of all commits, and the last question in which you were asked about it |
+| change asked for on the merge request | who asks, whether in a comment or in a review that requests changes, the text, the number of its news, and what became of it: no change, withdrawn, a finding, declined by you, or part of the stories. The text of a review can be empty. Once a model has said so, also how much it changes (small, unclear or large), and for a comment whether it asks something. When it isn't small, also the last question in which you were asked about it, and when you decided. With several repositories also the one whose merge request it's on |
+| somebody else changed the merge request of an epic, or the draft of a task | the ticket, who, whether they pushed commits, closed it, deleted its branch or merged one of several repositories too early, the repository, the commit and the titles of all commits, and the last question in which you were asked about it |
 | merged by somebody else | who, the commit it became in `main`, and whether it had passed CI |
 | merge | the commit, what it was merged into, whether `main` had moved in that very moment, and for a task the commit it became on the epic's branch |
+| repository merged | the epic, the repository, the commit it became in `main`, whether somebody else merged it, and whether `main` had moved in that very moment |
+| waited | that what a release task waited for has happened |
+| ready from the import | that an epic is Ready without your yes to its text, because it fixes what failed at an import or adopts a repository, and whether all other epics wait for it |
+| fact about a commit | the repository, the commit, its ticket and work, who made it, whether it was saved when its work was stopped, and what CI fixed with it |
 
 - **The commit of an epic** is the last one of these: `main` was brought in, the product manager changed protected files, a
   task was merged, or CI handed in its result. CI names the commit it tested, with the `main` it brought in and what it
   fixed. A review of any other commit is refused.
-- **The project's folder:** the files with uncommitted changes are saved each time they are others than before, and so is
-  what else is in the way, such as an unfinished merge. They belong to no ticket.
+- **The project's folder:** the table `project_folder` is from when a project could be a folder on your machine. What it has
+  stays, and nothing is added.
 - **The content** is Git's ID of the whole tree. Two commits with the same files have the same one.
 - A coder's commit and the check that passed on it are handed in together. A hand-in that check refused is saved as a
   failed check with its content and without a commit. A check that passed always has a commit.
@@ -64,6 +73,7 @@ Epics, stories and tasks are the same kind of record.
   There is one exception: a late CI run that passed with small fixes still cancels the epic's approval, and its commit is
   the epic's. Its fixes are on the branch, and nobody has approved them.
 - Work that was interrupted leaves no result.
+- **A repository that is merged** stays saved as merged. When the epic changes it again, it's merged again and gets another row.
 - **An epic that somebody else merged** is done as it was. For that step, the database doesn't ask for the reviews, CI,
   the approval, your yes and the swarm's own merge, but only when it's saved that somebody merged it. Everything below
   the epic still has to be closed. In the same way it takes a merge on another `main` only when the merge says that
@@ -93,7 +103,8 @@ Epics, stories and tasks are the same kind of record.
 - For which messages it's settled who wakes up without a tag, by a call or because nobody could.
 - What each call was about and each session got to read, and the threads that an open session holds.
 - What an employee has handled, and in which run. A message is new until then.
-- Something you say can settle what a ticket waits for: your agreement, your approval or your answer. That is saved
+- Something you say can settle what a ticket waits for: your agreement, your approval or your answer, also when
+  a release task waits for something outside of the swarm. That is saved
   together with the message, and a model decides what it means.
 - From which message an epic comes. So a yes in that thread is found to be for that epic.
 - A message never changes once it's saved, and neither do its tags and reactions. If it's changed or deleted in an external
@@ -110,7 +121,10 @@ Epics, stories and tasks are the same kind of record.
   led to. News that was refused counts as read too, so it's never handed in again.
 - A merge that a service was asked for stays open with its work until it's known what became of it. The next start asks
   that first.
-- That you were told about an outage of GitHub or a refused sign-in, so that you're told once, and once when it's over.
+- That you were told about an outage of GitHub or a refused sign-in is in the swarm's database, with the message in `#help`.
+  So you're told once for all projects that use it, and once when it's over.
+- Which account of a provider can't be used, why, since when and until when is in the swarm's database too, with a hash of
+  its sign-in, which tells whether there is another one by now.
 
 ## 8. Runs
 
@@ -127,20 +141,62 @@ Epics, stories and tasks are the same kind of record.
   In both cases, the end of the log names the files.
 - An agent's run is saved when it starts and once more when it ends, together with what its work ends with. A gate's run
   is saved when it ends. After that, neither changes.
-- When a failed ticket may be tried again, and which providers can't be used, why and until when. Also when the last
-  problem of a provider began.
+- When a failed ticket may be tried again.
+- Which runs are halted, with the folder that keeps the session, until it goes on in another run or is given up.
 - What happened during a run is a file of its own next to the database, because it can get large.
 - Runs and their files are kept until you remove them.
 
 ## 9. Settings and sign-ins
 
-- Everything of a namespace is in the folder `~/.swarmcafe/<namespace>`, outside the project's repository.
-- Settings are a file there you can read and edit, `config.yaml`. The website changes the same file.
-- A new namespace gets the file with all defaults. What you leave out of it has its default too.
-- A list of your own replaces the default one. Nothing of the default list is added to it.
-- `merge` says how an epic gets into `main`: `rebase`, the default, or `commit`, which adds a merge commit
-  ([repository](repository.md), section 8).
-- It's read once, at the start. Everything wrong in it is reported together, each with its place and what is allowed.
+- Everything of a namespace is in the folder `~/.swarmcafe/<namespace>`, outside your repositories:
+  - `settings/shared.yaml`: the settings that all projects share, such as the limits and the slots of the gates.
+  - `settings/<project>/project.yaml`: the settings of one project, such as its repositories, its employees and its models.
+    With several repositories, each can say with `needs` which others are merged before it. The import finds that out, and
+    you can change it.
+  - `settings/<project>/gates/`: `gates.yaml` with the tools and the time limits, and the scripts `check` and `verify`.
+  - `settings/<project>/requirements.md`: what has to be observed when something is merged or released.
+  - `imports/<project>/`: the code of a project while it's imported. It's removed when that is done. What the import found
+    is in there too until all of it is saved, so a crash meanwhile changes nothing about how the import ends.
+  - `projects/<project>/`: the project's database, its clone, its worktrees and the output of its runs.
+  - `shared.db`: the swarm's own database, with the state of each project and the chat of `#help`.
+  - `help/`: the records of the assistant's sessions, and what you wrote in `#help` until the swarm has taken it in.
+- They are files that you can read and edit. The website changes the same ones.
+- The folder `settings` is a Git repository. The swarm commits every change there, also what you change by hand: at the next
+  start, or before an epic changes a gate. So the version before is always in the history, also when yours is wrong.
+- Once `backup` in `shared.yaml` names a remote, each commit is pushed there. A push that fails stops nothing: you're told once
+  in `#help`, and it's tried again with the next commit and at the next start. When the remote has other commits, nothing is
+  overwritten, and you're told how to bring both together.
+- **An archived project** keeps its settings, its database, its repositories and the records of its runs, so everything of it
+  can still be read. A merge that is running is finished, and everything else is halted, as when an account is used up. Its
+  containers, images and package folders go. Its database still gets the tables of each new version. When the swarm ended
+  in the middle of that merge, the next start finishes it first.
+- **Taking it back** asks its remotes again whether they can be used. Until they've said so it stays archived, and when they
+  can't be used, `#help` says why and what to do. That it's wanted back is saved, so the next start asks them again if the
+  swarm ends meanwhile. Then its image is built again, and its halted agents go on.
+- **Deleting an archived project** removes `projects/<project>/` and `settings/<project>/`, and the notes that it was the last to
+  have a slot of a gate. That it's being deleted is saved first, so the next start finishes what was broken off. The remotes
+  aren't touched, so a merge that had begun isn't gone on with either. The history of `settings` keeps the older versions of
+  its files, also in the backup, and `#help` says so. What Git ignores there never gets into it.
+- **What you ask for with `swarmcafe projects`** is checked at once, so a wrong address or name is refused before anything
+  happens. Then it's a file in `orders/`, which the swarm takes in like what you write in the chat. Without a swarm that runs,
+  the next start does it. The check counts what you've asked for before and isn't done yet, so the last thing that you say
+  about a project counts, or is refused with the reason. When it can't be done any more by then, `#help` says why. A file
+  that is still there after a crash isn't done twice.
+- What you leave out of a file has its default. A list of your own replaces the default one. Nothing of the default list is
+  added to it.
+- A repository of a project has a name, an address, the branch that epics go to, and `merge`. That says how an epic gets
+  there: `rebase`, the default, or `commit`, which adds a merge commit ([repository](repository.md), section 8).
+- A project with several repositories runs its whole suite on this machine, with a script in `gates/`. Only one with a single
+  repository can leave that to the project's own CI.
+- They are read once, at the start. Everything wrong in them is reported together, each with its file, its place and what is
+  allowed. A password in an address is never shown.
+- With a wrong `shared.yaml`, `serve` refuses to start. When only the settings of a project are wrong, that one doesn't run,
+  `#help` says why, and all others do. A swarm also starts without a project, and without a sign-in for a provider.
+- What keeps a project out and isn't in its settings can pass while the swarm runs, such as a missing branch, a rule on GitHub, a
+  program that isn't installed, or an image that can't be built. So the project is tried again, at most 5 minutes apart. You're only
+  told again when something else is wrong.
+- A container and an image have the namespace and the project in their names, so two projects never share one.
+- The slots of the gates and their locks belong to all namespaces on the machine.
 - Sign-ins are kept apart from the settings, in `sign-ins.json`, which only you can read.
 - `swarmcafe login claude` runs `claude setup-token` in a pseudo-terminal, which opens your browser. It takes the token
   out of what the program draws, tries it with a short request and saves it. The token is never shown.
@@ -148,14 +204,20 @@ Epics, stories and tasks are the same kind of record.
   So the sign-in that Claude Code has on this machine stays as it is.
 - When no browser opens, `login` shows the link and takes the code that the page gives you. After 10 minutes it gives up.
 - Without a terminal, `login` reads a token from standard input.
-- `swarmcafe login github` signs in for the project's repository, so its address has to be in the settings first. It asks
-  you at a terminal which way you want, and doesn't take a token.
+- `swarmcafe login github` asks you at a terminal which way you want, and doesn't take a token. No project has to be there
+  yet. A repository, such as in `swarmcafe login github owner/name`, says whose repositories the sign-in is for. Without one
+  it's the first of your projects on GitHub, and when there is none, an app asks for it.
   - **As an app.** A page on `127.0.0.1` has you sign in to GitHub first, and then make an app with exactly the rights that
-    the swarm needs. The app belongs to the owner of the repository. Its key is saved as soon as GitHub gives it, since
-    that happens only once. When the app isn't installed for the repository yet, `login` and `check` give the link, and the
-    next `login` takes the same app. Over SSH, `login` also shows the command that makes the page reachable.
+    the swarm needs. The app belongs to the owner of the repository, so there is one for each owner. Its key is saved as
+    soon as GitHub gives it, since that happens only once. When the app isn't installed for the repository yet, `login` and
+    `check` give the link, and the next `login` takes the same app. Over SSH, `login` also shows the command that makes the
+    page reachable.
   - **With your own account.** The token comes from `gh` each time and is never saved. If `gh` isn't signed in, `login`
-    starts its sign-in.
+    starts its sign-in. It covers every repository that you can reach.
+  - What you signed in with last counts, also where the other way is saved too. The apps stay saved. One from before there
+    could be several is still used for its owner.
+- Every `login` works while the swarm runs, and counts at once. `swarmcafe logout` removes a sign-in: whoever works with it
+  finishes, and nobody starts with it.
 - `check` tries the sign-in for GitHub. When GitHub can't be reached, it says so, and that is no problem of the settings.
 
 ## 10. What the database refuses
@@ -164,11 +226,16 @@ The database is the last protection: even a mistake in the core can't save somet
 
 - Every assumption of the [ticket workflow](../implementation/workflow.md) that the database can check is a constraint in
   the schema, with the assumption's name. When it refuses something, it says that name.
+- No repository of an epic is saved as merged by the swarm while a review, an approval or the whole suite is missing, or while
+  the epic doesn't have its turn. What somebody else merged is only written down.
+- Once one of an epic's repositories is merged, no step leads it out of Release but the end, a cancel, or a block that comes back
+  there. It's only done when every repository that it changes is merged as the epic changed it last, except when somebody else
+  merged it as a whole, or the last one before all was ready.
 
 | What it protects | How |
 |---|---|
 | allowed values, and what belongs together in one row, such as a blocked ticket and the state it came from | `CHECK` |
-| only one of something, such as one task in an epic's worktree, or one epic in Release | unique index with a condition |
+| only one of something, such as one task in an epic's worktree, or one epic that has the turn in CI and Release | unique index with a condition |
 | nothing points to something that doesn't exist | foreign key |
 | every value has its type | `STRICT` tables |
 | what never changes: history, messages, old versions, finished tickets | trigger |
@@ -182,6 +249,9 @@ The database is the last protection: even a mistake in the core can't save somet
   after a restart, because only changed code can help. Other tickets go on.
 
 ## 11. Changing the schema
+
+There are two schemas, each with its own versions, snapshots and migrations: `store/schema.sql` for a project, and
+`projects/shared.sql` for what belongs to no project. The same command, proofs and checks cover both.
 
 - Every change to the schema is a migration, and none may lose anything that is saved. There is no way to declare a loss or
   to have one approved.
@@ -221,7 +291,7 @@ The database is the last protection: even a mistake in the core can't save somet
 - CI proves and tries the migrations again when a pull request touches one, and all of them after each merge
   ([Testing](testing.md#8-heavy-parts-and-dvclock)). `verify` doesn't.
 
-**`just migration` makes the migration** after `schema.sql` was changed:
+**`just migration` makes the migration** after `schema.sql` or `shared.sql` was changed. For each of the two:
 
 1. It compares the schema with the last snapshot, and drafts the list of operations.
 2. It names what it can't know, such as the value that old rows get in a new required column. You add that to the list and run
@@ -236,21 +306,37 @@ The database is the last protection: even a mistake in the core can't save somet
 
 **At the start of the swarm:**
 
-1. `serve` takes the lock, and keeps it until it ends. So nobody else changes the database meanwhile.
-2. A database that can't be migrated is refused. Then the settings, Docker and the sign-ins are checked. Nothing is migrated
-   while something is wrong with them.
+1. `serve` takes the lock of `shared.db`, and keeps it until it ends. So the swarm runs only once. Then it migrates `shared.db`,
+   whose copies are in the folder `copies` of the namespace.
+2. After that all projects get ready at once, and each starts as soon as it is. Each has its own lock, and everything from
+   here on only concerns this one. When its database can't be migrated, it doesn't start. Then its settings, its remote and
+   its image are checked. Nothing is migrated while something is wrong with them.
 3. An older database is copied, with everything that SQLite still keeps in `swarm.db-wal`. The copy is in the folder `copies` of
-   the namespace, named after the time in UTC and the old version, such as `2026-01-05-093000-version-1.db`. It gets that name
+   the project, named after the time in UTC and the old version, such as `2026-01-05-093000-version-1.db`. It gets that name
    only when it's complete and on the disk. Without a copy, nothing is migrated.
 4. All missing migrations run in one transaction. The search index is filled again from the messages and tickets when its
    definition has changed. Before anything is saved, all references are checked, and the schema is compared with the last
    snapshot. When something fails or the process is killed, the database stays as it was.
 5. `serve` says from which version to which it was migrated, and where the copy is.
 
-- Every copy is kept until you remove it or the namespace, and none ever replaces another. Only a start that failed is no reason
+- Every copy is kept until you remove it or the project, and none ever replaces another. Only a start that failed is no reason
   for a second one: the next start uses the same copy as long as the database hasn't changed.
-- `tickets` and `chat` never migrate. With an older database they say to run `serve` first. One that is reading while the
+- `tickets`, `chat` and `projects` never migrate. With an older database they say to run `serve` first. One that is reading while the
   database is migrated sees the old state to its end.
-- A database from a newer version of swarm.cafe is refused, and so is one with a version that was withdrawn. For the latter you're
+- A database from a newer version of swarm.cafe is refused, and so is one with a version that was withdrawn. Only its project
+  stays out then. When it's `shared.db`, `serve` refuses to start. For a withdrawn version you're
   told which copy to put back. `swarm.db-wal` and `swarm.db-shm` have to be removed then, or SQLite would mix them with the
   copy.
+
+**A namespace from before there could be several projects** is taken over by the next `serve`:
+
+1. The database is copied. Then everything of the project moves to `projects/<name>/`, the database last. The name comes from
+   the address of its repository. The records of old runs are also found at their old place, through a link.
+2. `config.yaml` is split into the files of section 9, and kept beside them as `config.yaml.old`. The project keeps its check
+   and its whole suite in its repository, and the scripts in `gates/` call them.
+3. What the messages of an open epic's commits say about them is read into the database, once.
+4. A project in a folder can only be read until you name its remote. That has to contain the folder's `main`. The folder itself
+   is never touched again.
+
+Every step can be done again, and `config.yaml` moves last. So a start that was killed goes on with the next one. The other
+commands say to run `serve` first.

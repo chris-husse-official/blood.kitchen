@@ -18,7 +18,7 @@ from migrations.operations import draft, plan, write
 from migrations.prove import hashed, prove
 from migrations.sql import script
 from migrations.tools import FILES, FOLDER, ToolsFailed, ready
-from swarm_cafe.store.versions import CHAIN, Chain, joined, tokens
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN, Chain, joined, tokens
 from tests.migrations.conftest import SMALL
 
 LABEL = "CREATE TABLE label (id INTEGER PRIMARY KEY, name TEXT) STRICT;\n"
@@ -271,7 +271,7 @@ def test_the_command_looks_at_our_versions_and_the_example(
 
     monkeypatch.setattr(checking, "problems", finds)
     assert main() == 1
-    assert seen == [CHAIN, EXAMPLE]
+    assert seen == [CHAIN, SHARED_CHAIN, EXAMPLE]
     assert "something is wrong" in capsys.readouterr().out
     monkeypatch.setattr(checking, "problems", lambda *_: [])
     assert main() == 0

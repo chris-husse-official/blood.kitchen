@@ -14,11 +14,10 @@ from swarm_cafe.connectors.github import judged
 from swarm_cafe.connectors.github_api import Check
 from swarm_cafe.connectors.merge_requests import Checks
 from swarm_cafe.core.shown import PROJECT_CI
-from swarm_cafe.repo.folder import NoFolder
 from swarm_cafe.repo.git import Git
 from swarm_cafe.runner.desk import Shop
 from swarm_cafe.runner.project_ci import wait_for_ci
-from swarm_cafe.runner.service import Service
+from swarm_cafe.runner.service import Service, There
 from swarm_cafe.workflow.types import CI_AGENT
 from tests.repo.conftest import Project
 from tests.runner.conftest import Opens
@@ -484,7 +483,7 @@ def test_the_terminal_says_it_once_also_when_the_work_starts_again():
             pass
 
     says, nobody = list[str](), cast(Any, None)
-    service = Service(NoFolder(), nobody, lambda: None)
+    service = Service([There("shop", "GitHub", nobody)], {}, lambda: None, nobody, nobody)
     shop = Shop(
         cast(Any, Desk()), nobody, nobody, nobody, nobody, nobody, nobody, nobody, service,
         lambda: START, says.append, lambda point: None,
@@ -563,7 +562,7 @@ def test_main_moves_while_it_waits(there: SwarmUnderTest, github: FakeGitHub):
     assert failures(there) == [] and there.gates(epic, "verify") == [1, 1]
 
 
-def test_a_folder_waits_for_no_ci(opens: Opens, monkeypatch: pytest.MonkeyPatch):
+def test_another_remote_waits_for_no_ci(opens: Opens, monkeypatch: pytest.MonkeyPatch):
     def never(*_: object, **__: object) -> str:
         raise AssertionError("there is no CI to wait for")
 
@@ -595,11 +594,12 @@ def test_check_fails_with_the_main_that_ci_brings_in(there: SwarmUnderTest, gith
 @pytest.mark.rule("R8.5-2")
 def test_only_your_settings_say_where_the_suite_runs(there: SwarmUnderTest, github: FakeGitHub):
     """An agent can change every file of the project, and none of it is read as settings."""
-    before, wants = there.home.config.read_text(), "gates: {verify: {command: sh verify.sh, where: project}}"
-    epic = there.epic(f"mkdir .swarm; echo '{wants}' | tee {there.home.config.name} > .swarm/config.yaml\n{HAND_IN}")
+    file = there.home.settings / "project.yaml"
+    before, wants = file.read_text(), "where: project"
+    epic = there.epic(f"mkdir .swarm; echo '{wants}' | tee {file.name} > .swarm/project.yaml\n{HAND_IN}")
     until_done(there, epic)
     assert there.gates(epic, "verify") == [1] and results(there, epic) == [(1, "machine")]
-    assert there.home.config.read_text() == before
+    assert file.read_text() == before
 
 
 @pytest.mark.parametrize("point", ["the project's CI has ended", "epic is open"])

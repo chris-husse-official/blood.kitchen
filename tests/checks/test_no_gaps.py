@@ -251,8 +251,8 @@ def test_a_second_visit_of_blocked(running: Running, level: Level):
 def test_work_of_the_first_visit_that_counts_again_is_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     load = stored.load
 
-    def all_visits(con: Any, ticket: int) -> Any:
-        facts = load(con, ticket)
+    def all_visits(con: Any, ticket: int, *more: Any) -> Any:
+        facts = load(con, ticket, *more)
         every = stored._results(con, "WHERE r.ticket = ? AND r.visit > ? ORDER BY r.id", (ticket, 0))
         return replace(facts, results=every)
 
@@ -347,7 +347,7 @@ def repeated(folder: Path, script: Script, core: type[Repeating] = Repeating) ->
         play(plain, script)
         expected = saved(plain._store)
     with open_core(folder / "swarm.db", script) as plain:
-        repeating = core(plain._store, plain._clock, plain._machines)
+        repeating = core(plain._store, plain._clock, plain._machines, script.team, script.repositories)
         repeating.kinds = set()
         play(repeating, script)
         assert saved(plain._store) == expected
@@ -355,17 +355,18 @@ def repeated(folder: Path, script: Script, core: type[Repeating] = Repeating) ->
 
 
 def runs(running: Running) -> None:
-    """What only comes in when real agents and gates run: one that is stopped by a limit, and one that checks.
+    """What only comes in when real agents and gates run: one that is stopped, one that is halted by a limit
+    and given up, and one that checks.
 
     And what moves nothing: a note, what was seen in the project's folder, a change of
-    protected files, and what doesn't fit of what somebody pushed.
+    protected files, what doesn't fit of what somebody pushed, how much a comment asks to change, and your no to that.
     """
     world, task = a_ticket(T, S.IN_PROGRESS)
     epic = world.epic("ready")
     world.story(epic, "ready")
     running.save(world)
     model: dict[str, Any] = {"provider": "claude", "model": "opus", "effort": None}
-    for number, reason in enumerate(("usage_limit", None)):
+    for number, reason in enumerate(("stopped", "halted", None)):
         work = running.hand(i.TakeWork, task, role=CODER, employee="Ada")
         run = running.hand(i.RunStarted, task, work=work, file=f"{number}.ndjson", **model)
         if reason is None:
@@ -373,16 +374,27 @@ def runs(running: Running) -> None:
             running.hand(i.GateEnded, task, run=run, gate="check", command="just check", tree="t1", ok=True, **ran)
             running.hand(i.Interrupted, task, role=CODER, work=work, reason="stopped")
             running.hand(i.RunEnded, task, run=run, how="interrupted")
+        elif reason == "halted":
+            running.hand(i.RunEnded, task, run=run, how="interrupted", halted="halted/1")
+            running.hand(i.GivenUp, run=run)
+            running.hand(i.Interrupted, task, role=CODER, work=work, reason="crashed")
         else:
             then = i.Interrupted(id="", ticket=task, role=CODER, reason=reason)
             running.hand(i.RunEnded, task, run=run, how="interrupted", then=then)
-            running.hand(i.ProviderReady, provider="claude")
     running.hand(i.Note, task, role=CODER, employee="Ada", text="The table has no index")
-    running.hand(i.FolderSeen, files=("notes.txt",))
     work = running.hand(i.TakeWork, epic, role=PRODUCT_MANAGER, employee="Pia")
     running.hand(i.ProtectedChanged, epic, work=work, sha="e1", files=("docs/design/cart.md",))
     problem = i.Problem("Ben's change to cart.py doesn't fit", "cart.py", "Build it in")
-    running.hand(i.DoesNotFit, running.facts(task).epic.id, problem=problem)
+    building = running.facts(task).epic.id
+    running.hand(i.DoesNotFit, building, problem=problem)
+    comment = running.hand(i.MrComment, building, author="Eve", text="Use another database")
+    running.hand(i.Sorted, building, comment=comment, size="large")
+    running.change("UPDATE change_request SET answered = id")  # you've agreed to it
+    running.hand(i.Ask, building, role=PRODUCT_MANAGER, asked=OWNER, text="It would have another database")
+    running.run()
+    running.hand(i.Reply, building, role=OWNER, text="No")
+    running.run()
+    running.hand(i.TurnDown, building, change=comment, text="No")
 
 
 def repeated_runs(folder: Path) -> set[type]:
@@ -415,6 +427,8 @@ def test_every_kind_of_work_is_interrupted_and_repeated(in_memory: Path):
         "a review that doesn't say what should change is withdrawn",
         "commits of somebody else become part of the epic",
         "somebody else merges the epic",
+        "something has to happen between two merges",
+        "an epic from an import",
     ]
     scripts = [
         MAIN,

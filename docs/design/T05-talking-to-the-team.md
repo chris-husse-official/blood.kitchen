@@ -12,6 +12,7 @@
 
 | Where you write | Who answers |
 |---|---|
+| `#help` | the assistant |
 | `#product`, an epic or a story | the product manager |
 | a task that no coder is working on | the dev lead |
 | a task a coder is working on | that coder |

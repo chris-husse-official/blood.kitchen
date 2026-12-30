@@ -44,12 +44,13 @@ class Main:
     def move(self, to: str) -> None:
         self._run("update-ref", MAIN, to)
 
-    def land(self, commit: str, base: str) -> bool:
-        """What moves main in a project's folder: only from `base`, and again it changes nothing."""
-        if self.at != base:
-            return commit in self.versions
-        self.move(commit)
-        return True
+    def land(self, commit: str, base: str) -> Blocked | None:
+        """What a remote does: main only moves from `base`, and again it changes nothing."""
+        if self.at == base:
+            self.move(commit)
+        elif commit not in self.versions:
+            return Blocked(f"main isn't at {base} any more")
+        return None
 
     def tree(self, commit: str) -> str:
         return self._run("rev-parse", "--verify", f"{commit}^{{tree}}")

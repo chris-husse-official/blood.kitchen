@@ -24,7 +24,7 @@ def plays(tmp_path: Path) -> Generator[Plays]:
             path = tmp_path / f"swarm-{next(numbers)}.db"
             played = run(opened.enter_context(open_core(path, script)), script)
             if several:
-                replay.save(replay.record_several(played.store, name))
+                replay.save(replay.record_several(played.store, name, script.repositories))
                 epics = [epic for (epic,) in played.all("SELECT id FROM ticket WHERE level = 'epic' ORDER BY id")]
                 for history, epic, there in zip(histories[1:], script.epics, epics, strict=True):
                     replay.save(replay.record(played.store, history, epic.shape, there))

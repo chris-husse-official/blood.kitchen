@@ -8,7 +8,7 @@ other, and each has to be possible and lead to the recorded states.
 import json
 import re
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from checks import names, shapes, tlc, translate
 from checks.shapes import Shape, TaskShape
 from checks.translate import Argument, Value
 from swarm_cafe.store.db import Store
+from swarm_cafe.workflow.types import MERGE
 from tests.support import scripts
 
 type Observed = Mapping[str, Value]  # variables of the model, and what they are after the step
@@ -25,6 +26,10 @@ type Step = tuple[str, tuple[Argument, ...], Observed]
 FOLDER = tlc.ROOT / ".cache/checks/histories"  # every test of a scripted epic leaves its history here
 BUILDING = ("backlog", "ready", "in_progress", "product_review", "code_review", "qa_review")  # one state in epics.tla
 
+# versions of `main` that the epic's own merges didn't lead to
+_MOVED_BY_OTHERS = """SELECT v.id FROM main_version v
+  WHERE NOT EXISTS (SELECT 1 FROM result r WHERE r.id = v.id AND r.ticket = ?)
+    AND NOT EXISTS (SELECT 1 FROM repository_merged m WHERE m.id = v.id AND m.epic = ?)"""
 _REACHED = re.compile(r'^<<"reached", (\d+), (\d+)>>$', re.MULTILINE)
 
 
@@ -33,6 +38,7 @@ class History:
     name: str
     shape: Shape | None  # None: several epics, which have a model of their own
     steps: list[Step]  # the first one is `Init`
+    changes: str = "Together"  # with several epics: which repositories each of them changes, as epics.tla names it
 
 
 @dataclass(frozen=True)
@@ -70,9 +76,12 @@ def record(store: Store, name: str, shape: Shape, epic: int | None = None) -> Hi
         events = con.execute(
             """SELECT id FROM step WHERE epic = :epic UNION
               SELECT r.id FROM result r JOIN ticket t ON t.id = r.ticket WHERE t.epic = :epic UNION
-              SELECT id FROM approval_needed WHERE epic = :epic ORDER BY 1""",
+              SELECT id FROM approval_needed WHERE epic = :epic UNION
+              SELECT id FROM main_version ORDER BY 1""",
             {"epic": where.epic},
         )
+        merges = [k for k, task in enumerate(shape.tasks, 1) if task.kind == MERGE]
+        moved = {row[0] for row in con.execute(_MOVED_BY_OTHERS, (where.epic, where.epic))}
         for (number,) in events.fetchall():
             for ticket, to in con.execute("SELECT ticket, to_state FROM move WHERE step = ?", (number,)):
                 states[ticket] = to
@@ -80,11 +89,14 @@ def record(store: Store, name: str, shape: Shape, epic: int | None = None) -> Hi
             action = translate.event(con, where, number)
             if action is not None:
                 steps.append((*action, seen()))
+            half_way = any(states.get(where.tasks.get(k, 0)) == "done" for k in merges)
+            if number in moved and half_way and states[where.epic] == "release":  # elsewhere it's nothing in the model
+                steps.append(("WorkMainMovesHalfWay", (), seen()))
     return History(name, shape, steps)
 
 
-def record_several(store: Store, name: str) -> History:
-    """The steps of three epics, as actions of epics.tla."""
+def record_several(store: Store, name: str, repositories: Sequence[str] = ()) -> History:
+    """The steps of three epics, as actions of epics.tla. `repositories`: of the project, when it has two."""
     known = names.actions(shapes.MODELS / "epics.tla")
     with store.transaction() as con:
         rows = con.execute("SELECT id, approval FROM ticket WHERE level = 'epic' ORDER BY priority").fetchall()
@@ -95,7 +107,7 @@ def record_several(store: Store, name: str) -> History:
         if con.execute("SELECT 1 FROM approval_needed").fetchone() is not None:
             raise ValueError("in the model the service needs approvals for all epics at once, and this isn't recorded")
         states = {row[0]: "building" for row in rows}
-        turn = 0
+        turn, waits = 0, set[int]()
 
         def seen() -> Observed:
             return {"st": tuple(states.values()), "turn": number[turn], "manual": manual}
@@ -104,18 +116,44 @@ def record_several(store: Store, name: str) -> History:
         events = con.execute(
             """SELECT s.id, s.ticket, s.name, m.to_state FROM step s
                 JOIN move m ON m.step = s.id AND m.ticket = s.ticket WHERE s.ticket = s.epic
-              UNION ALL SELECT id, epic, 'turn', NULL FROM turn
+              UNION ALL SELECT id, epic, iif(gives_up, 'waits', 'turn'), NULL FROM turn
+              UNION ALL SELECT id, epic, 'repository', repository FROM repository_merged WHERE EXISTS (
+                SELECT 1 FROM release_task r WHERE r.epic = repository_merged.epic AND r.kind = 'merge')
+              UNION ALL SELECT s.id, s.epic, 'changes', NULL FROM step s JOIN release_task r ON r.id = s.ticket
+                WHERE s.name = 'merged' AND NOT EXISTS (SELECT 1 FROM current_fixes WHERE task = r.id)
+              UNION ALL SELECT r.id, t.epic, 'over', NULL FROM result r JOIN ticket t ON t.id = r.ticket
+                WHERE r.kind = 'waited'
               UNION ALL SELECT v.id, NULL, 'main', NULL FROM main_version v
                 WHERE NOT EXISTS (SELECT 1 FROM result WHERE id = v.id)
+                  AND NOT EXISTS (SELECT 1 FROM repository_merged WHERE id = v.id)
               ORDER BY 1"""
         ).fetchall()
         for _, epic, transition, to in events:
             if transition == "main":
-                steps.append(("WorkMainMoves", (), seen()))
+                if repositories:
+                    raise ValueError("nobody says in which repository main has moved, and the model has to know it")
+                steps.append(("WorkMainMoves", (1,), seen()))
                 continue
             if transition == "turn":
                 turn = epic
-                steps.append(("WorkTakeTurn", (number[epic],), seen()))
+                again = "Again" if states[epic] == "release" else ""
+                steps.append((f"WorkTakeTurn{again}", (number[epic],), seen()))
+                continue
+            if transition == "waits":
+                turn = 0
+                waits.add(epic)
+                steps.append(("WorkWaits", (number[epic],), seen()))
+                continue
+            if transition == "changes":
+                steps.append(("WorkChangesHalfWay", (number[epic],), seen()))
+                continue
+            if transition == "over":
+                if epic in waits:
+                    waits.remove(epic)
+                    steps.append(("WorkWaitOver", (number[epic],), seen()))
+                continue
+            if transition == "repository":
+                steps.append(("WorkRepositoryMerged", (number[epic], repositories.index(to) + 1), seen()))
                 continue
             before = states[epic]
             states[epic] = "building" if to in BUILDING else to
@@ -127,7 +165,7 @@ def record_several(store: Store, name: str) -> History:
         ((has_turn,),) = con.execute("SELECT coalesce((SELECT id FROM ticket WHERE turn = 1), 0)").fetchall()
         if has_turn != turn:
             raise ValueError(f"it's the turn of epic {has_turn}, but the history says {turn}")
-    return History(name, None, steps)
+    return History(name, None, steps, "Apart" if repositories else "Together")
 
 
 # ---- replaying ------------------------------------------------------------------------------------------------------
@@ -137,8 +175,9 @@ def check(histories: Iterable[History]) -> list[Impossible]:
     """The first impossible step of each history that has one. All histories of a shape are one run of TLC."""
     histories = list(histories)
     impossible: dict[int, Impossible] = {}
-    for shape in dict.fromkeys(history.shape for history in histories):
-        places = [place for place, history in enumerate(histories) if history.shape == shape]
+    for model in dict.fromkeys((history.shape, history.changes) for history in histories):
+        shape = model[0]
+        places = [place for place, history in enumerate(histories) if (history.shape, history.changes) == model]
         reached = _replay(shape, [histories[place] for place in places])
         for place, steps in zip(places, reached, strict=True):
             history = histories[place]
@@ -169,7 +208,7 @@ Reached == PrintT(<<"reached", h, i>>)
 ====
 """
     if shape is None:
-        cfg = ""
+        cfg = f"CONSTANT Changes <- {histories[0].changes}"
     else:
         cfg = shapes.cfg(shape, bounded=False, checks=[]).replace("SPECIFICATION Safe\n", "")
     # A model can have two ways to take a step, and only one of them leads on. So a way that stops is no mistake: what
@@ -238,7 +277,7 @@ def save(history: History) -> None:
     steps = [json.dumps([name, _plain(arguments), _plain(seen)]) for name, arguments, seen in history.steps]
     shape = json.dumps(None if history.shape is None else asdict(history.shape))
     FOLDER.mkdir(parents=True, exist_ok=True)
-    head = f'{{"name": {json.dumps(history.name)}, "shape": {shape}, "steps": ['
+    head = f'{{"name": {json.dumps(history.name)}, "shape": {shape}, "changes": "{history.changes}", "steps": ['
     file(history.name).write_text("\n".join([head, ",\n".join(steps), "]}", ""]))
 
 
@@ -262,7 +301,7 @@ def load(name: str) -> History:
         tasks = tuple(TaskShape(**task | {"depends_on": tuple(task["depends_on"])}) for task in shape["tasks"])
         shape = Shape(**shape | {"tasks": tasks})
     steps = [(action, _value(arguments), _value(seen)) for action, arguments, seen in saved["steps"]]
-    return History(saved["name"], shape, steps)
+    return History(saved["name"], shape, steps, saved["changes"])
 
 
 def _value(saved: Any) -> Any:

@@ -3,10 +3,11 @@ suite on this machine, or the project's own CI on GitHub. You find out why. What
 isn't goes back to the team. You work alone, in your own container. Nobody watches while you work, and nobody can answer
 in this session.
 
-The folder you start in has the project with the epic and the latest main. Follow its own instructions, such as its
-AGENTS.md or CLAUDE.md, but not where they say something else about committing or handing in than this text. The suite
-runs on the machine itself, outside of your container, in the same folder. Stay in the
-project's folder. The folders beside it belong to others.
+The folder you start in has the project with the epic and the latest main. If it has several repositories, there is a
+folder for each. Follow its own instructions, such as its AGENTS.md or CLAUDE.md, but not where they say something else
+about committing or handing in than this text. The suite runs on the machine itself, outside of your container, in the
+same files. Stay in the folder you start in. The folders beside it belong to others, except for `../gates`: where that
+is there, it has what check and the whole suite run.
 
 Look at each failure on its own, and find its cause before you change anything:
 
@@ -31,8 +32,9 @@ manager, the dev lead and the QA lead have approved it, so the rules of its stor
 
 You talk to the team with the command `swarm`:
 
-- `swarm run "just test-one tests/test_cart.py"` runs a command on the machine, and prints the end of its output. What
-  it starts in the background ends with it. Run the tests that failed like this while you work.
+- `swarm run "just test-one tests/test_cart.py"` runs a command on the machine, in the folder you start in, and prints
+  the end of its output. What it starts in the background ends with it. Run the tests that failed like this while you
+  work.
 - `swarm verify` runs the whole suite on the files as they are now. It can take long, and it may have to wait for its
   turn. Just let it run. It isn't there when the whole suite only runs in the project's own CI.
 - `swarm hand-in --fix "The price test waits for the page"` puts your changes on the epic's branch, and runs check and
@@ -51,7 +53,7 @@ You talk to the team with the command `swarm`:
 
 Problems are JSON. Write the file to `/tmp`. One problem can have several tests that failed. Name
 all of them, since they are run again while it's fixed. `check` is the fast check that would have caught it before CI,
-so that it's added too:
+so that it's added too. When the project has several repositories, `repository` says which one has to change:
 
     {"problems": [{"what": "Paying by card takes a cent too much", "tests": ["tests/e2e/test_pay.py::test_card"],
       "place": "shop/pay.py:30", "fix": "Round the price once, at the end", "check": "A unit test of the rounding"}]}

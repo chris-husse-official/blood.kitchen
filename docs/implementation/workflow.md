@@ -9,15 +9,19 @@ All three machines have these. The diagrams leave them out.
 
 | Transition | From | To | Type | Applies when |
 |---|---|---|---|---|
-| `cancel` | every state but Done and Cancelled | cancelled | code | the ticket, the one above it, or a task it builds on was cancelled, or all stories of an epic you agreed to were, and neither it nor anything below it is in Release |
-| `ask` | every working state but Release | blocked | code | the state's work left a question that has to be answered first |
+| `cancel` | every state but Done and Cancelled | cancelled | code | the ticket, the one above it, or a task it builds on was cancelled, or all stories of an epic you agreed to were, and neither it nor anything below it is in Release. An epic that has merged a part already can be cancelled there, while no merge is running |
+| `ask` | every working state but a task's Release | blocked | code | the state's work left a question that has to be answered first |
 | `clash` | every working state but Release | blocked | code | several transitions apply, and no priority decides between them |
 | `answered` | blocked | the state the ticket came from | llm | the ticket was blocked by `ask`, `clash` or `qa-findings-to-lead`, and the reply settles it |
 
 - A working state is any state but Blocked, Done and Cancelled.
 - A stuck ticket leaves a question for the dev lead. An epic leaves one for you after 3 failed tries to start it in Ready,
-  and after 3 rounds of follow-ups. A clash asks the dev lead.
+  and after 3 rounds of follow-ups. So does one that has merged a part already, after 3 failed tries to merge the next.
+  A clash asks the dev lead.
 - In Release, every transition has a priority, so nothing can clash there, and nothing interrupts a merge.
+- An epic asks in Release when a merge is refused for a reason that neither the team nor CI can change. Before its first
+  merge it counts as being in CI from then on, so after the answer it goes through CI again. After its first merge it
+  goes on in Release.
 - Priority: `cancel` before `ask` before everything else. Only what somebody else did to a merge request comes even before
   that, see "Epic: what somebody else does to its merge request" and "Task: what somebody else does to its merge request".
 - While it's still open whether an LLM transition applies, no transition with a lower priority is taken.
@@ -36,8 +40,9 @@ All three machines have these. The diagrams leave them out.
 - Cancelled tickets no longer count: a story can be built and an epic reviewed without them.
 - Once you've agreed to an epic, it's cancelled when its last story is. Before that nothing changes, and the product
   manager writes a new story.
-- An epic that waits in Release for its merge, and was cancelled, goes back to CI first and is cancelled there. Once its
-  merge has begun, that is finished first.
+- An epic that waits in Release for its first merge, and was cancelled, goes back to CI first and is cancelled there. Once
+  a merge has begun, that is finished first.
+- What an epic has merged already stays in `main` when it's cancelled. You're told so before it's cancelled.
 
 ### How `answered` decides
 
@@ -70,22 +75,27 @@ The model only knows states, not commits, plans or agents. These are kept by the
 - Only one agent works on a ticket's step at a time. `OneAgentAtATime` (code)
 - Only the coder working on a task changes its branch. In Code Review, QA Review, CI and Release nobody does.
   `BranchIsFixedAfterBuilding` (code)
-- A task's plan only changes while the task is blocked in In Progress, after a question to the dev lead. `PlanIsFixed`
-  (code)
+- A task's plan only changes while the task is blocked in In Progress, after a question to the dev lead. That of a `change`
+  in a release also needs your word, each time, and stays in its repository. `PlanIsFixed` (code)
 - Every rule of a story belongs to at least one of its tasks before the first one starts. `PlanCoversTheStory` (code)
 - Tasks never build on each other in a circle. `PlanHasNoCycle` (code)
+- A task works in exactly one repository, and one that only waits in none. Epics and stories name no repository.
+  `TaskWorksInOneRepository` (code)
 - When a story is built, every rule of it names at least one test. `EveryRuleHasATest` (code)
 - A review lists every existing test that was changed or removed. `ChangedTestsAreShown` (code)
 - A story is built in exactly the version you agreed to. `YouAgreedToThisVersion` (code)
-- Exactly the commit that passed CI is merged by the swarm. `MergedIsWhatPassed` (code)
+- Exactly the commit that passed CI is merged by the swarm. An epic of several repositories is only done when each has in
+  `main` what the epic changed in it last. `MergedIsWhatPassed` (code)
 - There are never more agents running than the limits allow. `WorkFitsTheMachine` (code)
 - Every ticket nobody is working on says what it waits for, and since when. `EveryWaitHasAReason` (code)
 - A review is complete before the ticket moves on. `FindingsAreComplete` (code)
 - Everything the next agent needs is on the ticket or in the branch. `NothingIsOnlyInASession` (code)
 
-The protected files only change in three places. Two are where stories change: before the epic starts and in the product
-manager's review. No task is open then (`EpicNotStarted`, `NothingOpenInReview`). The third is In Progress, when they are in
-conflict with the latest `main`: only the product manager solves that, before anybody plans or builds a follow-up for it.
+The protected files only change in four places. Three are where stories change: before the epic starts, in the product
+manager's review, and in In Progress after you've agreed to a large change that somebody wants on the merge request. No
+task is open then but what waits for the release (`EpicNotStarted`, `NothingOpenInReview`). The fourth is In Progress too,
+when they are in conflict with the latest `main`: only the product manager solves that, before anybody plans or builds a
+follow-up for it.
 
 What each role relies on most:
 
@@ -95,16 +105,16 @@ What each role relies on most:
 | dev lead | `StoryChangesOnlyInReview`, `StoryBuildsInItsEpic`, `BranchIsFixedAfterBuilding`, `NothingOpenInReview` |
 | QA lead | `TaskReviewedInOrder`, `BranchIsFixedAfterBuilding`, `EveryRuleHasATest`, `ChangedTestsAreShown`, `NothingOpenInReview` |
 | product manager | `YouAgreedToThisVersion`, `EpicNotStarted`, `StoriesBuiltForReview`, `NothingOpenInReview` |
-| CI agent | `OneEpicAtATime`, `MergedOnLatestMain`, `MergedIsWhatPassed`, `EpicReviewedInOrder`, `EpicReleaseIsUndisturbed`, `TaskReleaseIsUndisturbed` |
+| CI agent | `OneEpicAtATime`, `MergedOnLatestMain`, `NothingMergedBeforeReady`, `MergedIsWhatPassed`, `EpicReviewedInOrder`, `EpicReleaseIsUndisturbed`, `TaskReleaseIsUndisturbed` |
 | engineering manager | `EpicNeverStuck`, `WaitingHoldsUpNobody`, `WorkFitsTheMachine`, `EveryWaitHasAReason` |
-| you | `YouAgreedToThisVersion`, `ManualNeedsApproval`, `StoriesSettledAfterReview`, `FinalStaysFinal` |
+| you | `YouAgreedToThisVersion`, `NothingMergedBeforeReady`, `ManualNeedsApproval`, `StoriesSettledAfterReview`, `FinalStaysFinal` |
 
 ## Epic
 
 ```mermaid
 stateDiagram-v2
     [*] --> backlog
-    backlog --> ready : agreed, proposal-approved
+    backlog --> ready : agreed, proposal-approved, ready-at-once
     ready --> in_progress : started
     in_progress --> product_review : built
     product_review --> code_review : product-approved
@@ -119,8 +129,10 @@ stateDiagram-v2
     release --> ci : main-moved
     release --> done : merged
     release --> blocked : needs-approval
+    release --> release : ci-passed-half-way, ci-failed-half-way, mr-findings-half-way, mr-changes-requested-half-way, mr-approved-half-way
     blocked --> ci : approved, mr-approved, review-withdrawn
     blocked --> in_progress : changes-wanted, mr-findings-while-waiting, mr-changes-requested-while-waiting, findings-accepted, import-wanted
+    blocked --> release : approved-half-way, mr-approved-half-way, changes-wanted-half-way, import-wanted-half-way
     done --> [*]
 ```
 
@@ -131,10 +143,10 @@ it all the same, these transitions apply. The diagram leaves them out.
 
 | Transition | From | To | Type | Applies when |
 |---|---|---|---|---|
-| `merged-by-hand` | every state but Done and Cancelled | done | code | somebody else merged its merge request, and no task of the epic is in Release |
-| `interfered` | every state from In Progress to Release, and Blocked after that | blocked | code | somebody else pushed commits to its branch, closed its merge request or deleted its branch, you haven't been asked about it yet, and no merge of the epic has begun |
-| `drop-wanted` | blocked | the state the ticket came from | llm | it was blocked by commits, and you don't want them |
-| `reopen-wanted` | blocked | the state the ticket came from | llm | its merge request was closed or its branch deleted, and you want to go on |
+| `merged-by-hand` | every state but Done and Cancelled | done | code | somebody else merged the last of its merge requests, nothing is left to do in another repository, and no task of the epic is in Release |
+| `interfered` | every state from In Progress to Release, and Blocked after that | blocked | code | somebody else pushed commits to its branch, closed its merge request or deleted its branch, or merged one of several repositories before the epic was ready, or in CI and Release somebody wants more than a small change on the merge request. You haven't been asked about it yet, no merge of the epic has begun, what was merged just now is written down, and not everything is merged |
+| `drop-wanted` | blocked | the state the ticket came from | llm | it was blocked by commits or by a change that somebody wants, and you don't want it |
+| `reopen-wanted` | blocked | the state the ticket came from | llm | its merge request was closed, its branch deleted or a part of it merged, and you want to go on |
 
 - Priority: `merged-by-hand` before `interfered` before everything else, since nothing else is true any more after them.
 - `merged-by-hand` can't be undone, so the epic is done, perhaps without CI, an approval or finished follow-ups.
@@ -142,8 +154,17 @@ it all the same, these transitions apply. The diagram leaves them out.
   starts meanwhile.
 - After `interfered`, you're asked what should happen. Nothing is merged or overwritten until you've said it. If
   something newer comes in before or after your answer, you're asked again, about all of it.
+- When both happened, you're asked first about what somebody did, and then about the changes that somebody wants.
 - An epic that was in Release, or waited for its approval, counts as being in CI from then on, and its CI run no longer
   counts. So `drop-wanted` and `reopen-wanted` lead it through CI again. An approval that it has stays.
+- An epic that has merged a part already stays in Release, and its CI run no longer counts. So what isn't merged yet is
+  tested again there.
+- When an epic changes several repositories, somebody else can merge one of them. If everything was ready for that merge,
+  it counts as merged, and the release goes on. Otherwise `interfered` applies, and you're told that this part is in
+  `main` without everything that it needed.
+- A repository isn't the last one while a planned or requested `change` is open in it or in another one, or while somebody
+  wants something in another one that no task has come of yet: a comment, a review, or commits that you haven't decided on.
+  Then `interfered` applies, so nothing of that is lost.
 - `drop-wanted` and `reopen-wanted` start the state again with a new visit. What was handed in during the old one no longer
   counts, and neither do the findings of a review from it, just as after `clash`.
 
@@ -159,14 +180,19 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `agreed` | ready | llm | the epic doesn't come from an improvement you approved, you agreed to it and its stories, and at least one of them isn't cancelled |
+| `agreed` | ready | llm | the epic doesn't come from an improvement you approved, isn't Ready at once, you agreed to it and its stories, and at least one of them isn't cancelled |
 | `proposal-approved` | ready | code | it comes from an improvement you approved, and the product manager has written it, with at least one story that isn't cancelled |
+| `ready-at-once` | ready | code | it fixes tests that failed already when the project was imported, or adopts a repository, and it's written, with at least one story that isn't cancelled |
+
+Importing the project, or having a repository adopted, was your yes to what `ready-at-once` leads on. It's saved together
+with the epic.
 
 ### Epic: ready
 
-The epic waits until the swarm says there's room, which it doesn't while the project's folder has uncommitted changes. Plain
-code then makes the epic's branch from the latest `main`, or brings it up to date with that. Afterwards the product manager
-checks that the epic and its stories still make sense, and changes the protected files.
+The epic waits until the swarm says there's room. While an epic that fixes the tests of an import isn't merged or
+cancelled, no other one starts. Plain code then makes the epic's branch from the latest `main`, or brings
+it up to date with that. Afterwards the product manager checks that the epic and its stories still make sense, and changes
+the protected files.
 
 Leaves behind: the result of that check, and the epic's branch.
 
@@ -176,7 +202,7 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `started` | in_progress | code | the swarm says there is room, and the product manager checked it against `main` without a problem |
+| `started` | in_progress | code | the swarm says there is room, the product manager checked it against `main` without a problem, and no other epic fixes the tests of an import. Of several that do, the first one starts |
 
 ### Epic: in_progress
 
@@ -187,12 +213,20 @@ When protected files are in conflict, the product manager solves those first. If
 with that, and a check that fails on it becomes a follow-up too. Otherwise the dev lead plans the rest as a follow-up, which
 starts from the product manager's solution.
 
+After you've agreed to a large change that somebody wants on the merge request, the product manager changes the stories
+first. It shows you the new text, and only writes it once you've agreed to that too, together with your words. What is
+new becomes a story of its own, and the dev lead plans it like all others. When the epic itself or a story that is built
+says something else now, that is a finding, which the dev lead plans as a follow-up. If you say no to the new text, that
+is a no to the change: whoever wants it gets your words as the answer, and the epic goes on with the other changes, or
+as it was.
+
 Leaves behind: finished stories and follow-ups, and the epic's branch with the latest `main`.
 
 Always true here:
 
 - No approval from an earlier round counts any more, neither a review nor yours. `OldApprovalsAreGone`
-- No story changes. `StoryChangesOnlyInReview`
+- No story changes, except for a large change on the merge request that you've agreed to. Then the epic, stories that are
+  built and new ones do. `StoryChangesOnlyInReview`
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
@@ -209,7 +243,8 @@ Leaves behind: a review, and changed stories.
 
 Always true here:
 
-- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- No task of the epic is open but its release tasks, and nobody works on those, so its code only changes through this
+  state's own work. `NothingOpenInReview`
 - Every story is built: in Product Review, done or cancelled. `StoriesBuiltForReview`
 
 | Transition | To | Type | Applies when |
@@ -219,13 +254,15 @@ Always true here:
 
 ### Epic: code_review
 
-The dev lead reviews the epic as one change. After follow-ups, only what changed.
+The dev lead reviews the epic as one change. After follow-ups, only what changed. Before the review ends, the dev lead
+plans what has to happen between the merges, if anything does (see "Release tasks").
 
-Leaves behind: a review.
+Leaves behind: a review, and the release tasks.
 
 Always true here:
 
-- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- No task of the epic is open but its release tasks, and nobody works on those, so its code only changes through this
+  state's own work. `NothingOpenInReview`
 - All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
 - The product manager has approved the epic. `EpicReviewedInOrder`
 
@@ -242,7 +279,8 @@ Leaves behind: a review.
 
 Always true here:
 
-- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- No task of the epic is open but its release tasks, and nobody works on those, so its code only changes through this
+  state's own work. `NothingOpenInReview`
 - All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
 - The product manager and the dev lead have approved the epic. `EpicReviewedInOrder`
 
@@ -264,7 +302,8 @@ Leaves behind: the suite's result for the commit, the minor fixes, and any real 
 
 Always true here:
 
-- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- No task of the epic is open but its release tasks, and nobody works on those, so its code only changes through this
+  state's own work. `NothingOpenInReview`
 - All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
 - All three reviewers have approved the epic. `EpicReviewedInOrder`
 
@@ -282,35 +321,84 @@ so that nothing is merged while a change is asked for.
 No model has to decide whether a review that requests changes asks for one. If it says nothing, the reviewer is asked what
 should change. Meanwhile the epic gives up its turn, so it holds up no other one.
 
+A model says how much is wanted. It decides that for each review, and with `mr-findings` for each open comment. It sees
+all open comments then, since they can contradict each other. One that wants no change is settled with that, whatever
+the others want. What was found small before stays so: it becomes a finding without being asked about again. The rest
+are one of these:
+
+- **Small:** it's clear what is meant, and little work. It becomes a finding, as `mr-findings` and `mr-changes-requested`
+  say.
+- **Unclear:** it can be meant in two ways, or contradicts something. With `interfered`, you're asked what to do. If you
+  want it, it becomes a finding with your words.
+- **Large:** it needs much rework, or changes the direction. You're asked too. If you want it, the stories change first, in
+  In Progress.
+
+What the model says about one of them counts as unclear when nobody can read it, and so does a review when the model has
+failed 3 times. When its whole answer about the comments can't be read, that says nothing about any of them. The model is
+asked up to 3 times then, and after that you're told. No merge begins before each review is sorted, also in Release.
+Whoever wants the change hears on the merge request that it's being looked at, and later what you decided, or that the epic
+ended before that. Half way, a large change becomes a `change` like all others, and the stories stay as they are.
+
 A change asked for on the merge request belongs to the epic, not to a visit. It stays open until an answer says that it
-isn't one, or until it has become a finding. In Release it doesn't interrupt the merge. If the merge doesn't go through,
-it's taken up in CI or while the epic waits for its approval. The same goes for a review that requests changes, which
-also stays open until it's withdrawn. Once its author has said what should change, in another review or in a comment, a
-review without a text is settled with that.
+isn't one, or until it has become a finding. In Release it doesn't interrupt a merge that has begun. The first merge
+doesn't wait for a comment, nor for a review that was found small. If the merge doesn't go through, it's taken up in CI
+or while the epic waits for its approval. The same goes for a review that requests changes, which also stays open until
+it's withdrawn. Once its author has said what should change, in another review or in a comment, a review without a text
+is settled with that.
 
 ### Epic: release
 
-Plain code merges the merge request into `main`. If the project requires an approval, it waits for that first. While the
-project's folder has uncommitted changes, the epic waits here and says which files they are.
+Plain code merges the merge request into `main`. If the project requires an approval, it waits for that first.
 
-Leaves behind: the merge, or the reason it was blocked.
+An epic that changes several repositories has a merge request in each, and merges them one after the other, with a
+release task for each. From the first of these merges on, the epic is half way. It then stays in Release until all are
+merged.
+
+Leaves behind: the merges, or the reason why one was blocked.
 
 Always true here:
 
-- No task of the epic is open, so its code only changes through this state's own work. `NothingOpenInReview`
+- No task of the epic is open but its release tasks. `NothingOpenInReview`
 - All stories are done or cancelled, and every finding is settled. `StoriesSettledAfterReview`
-- All three reviewers have approved the epic, and CI has passed. `EpicReviewedInOrder`
-- Only the merge, `main` having moved, the question for your approval, or what somebody else did to the merge request
-  takes the epic out of here. `EpicReleaseIsUndisturbed`
+- All three reviewers have approved the epic, and CI has passed. Half way, CI may have to pass again.
+  `EpicReviewedInOrder`
+- Only the merge, `main` having moved, a question, the one for your approval, or what somebody else did to the merge
+  request takes the epic out of here. Once it's half way, `main` no longer does, but it can be cancelled.
+  `EpicReleaseIsUndisturbed`
+- Every repository is merged only while all reviews and approvals are there, and the whole suite has passed with all
+  repositories together. `NothingMergedBeforeReady`
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `main-moved` | ci | code | `main` moved, the merge is blocked, 3 tries to merge failed, or the epic was cancelled and no merge has begun |
-| `merged` | done | code | the epic is merged into `main` |
-| `needs-approval` | blocked | code | the project requires an approval, yours or one on the merge request, and the epic hasn't got one yet that still counts |
+| `main-moved` | ci | code | nothing of the epic is merged yet, and `main` moved, the merge is blocked, 3 tries to merge failed, or the epic was cancelled and no merge has begun. With several repositories also when a review requests changes without saying which. There, a merge that has begun is finished first |
+| `merged` | done | code | the epic is merged into the `main` of every repository that it changes, and no release task is open |
+| `needs-approval` | blocked | code | the project requires an approval, yours or one on the merge request, and the epic hasn't got one yet that still counts. Half way only for yours, and once the rest has passed CI and no change can be built |
+| `ci-passed-half-way` | release | code | the epic is half way, no merge has begun, no change can be built, and since the last one the whole suite passed on what isn't merged yet, on top of the latest `main` |
+| `ci-failed-half-way` | release | code | the epic is half way, no merge has begun, and the CI agent found a real problem, or bringing in `main` has conflicts |
+| `mr-findings-half-way` | release | llm | the epic is half way, and somebody asks for a change on a merge request |
+| `mr-changes-requested-half-way` | release | code | the epic is half way, and a review on a merge request requests changes, and says which |
+| `mr-approved-half-way` | release | code | the epic is half way, waits for approval on the merge request, and all that are needed are there |
 
-Priority: `merged` before `main-moved` before `needs-approval`, so you only approve what has passed CI on the latest
-`main`.
+Priority: `merged` before `mr-changes-requested-half-way` before `mr-findings-half-way` before `ci-failed-half-way` before
+`mr-approved-half-way` before `ci-passed-half-way` before `main-moved` before `needs-approval`, so you only approve what
+has passed CI on the latest `main`.
+
+Half way, nothing that is merged is taken back, and nothing sends the epic back:
+
+- A conflict with `main`, a real problem in CI, a requested change and imported commits each become a `change` at once,
+  a release task in the repository they're about. No other merge begins while it's open, or while it isn't decided yet
+  what a comment or a review wants.
+- After it, the whole suite has to pass again, and an approval has to be given again. A run of the suite that began before
+  it doesn't count.
+- The CI agent fixes small things only in repositories that aren't merged yet. What is wrong in a merged one is a real
+  problem, since only a `change` is merged again.
+- A merge that has begun is finished first, whatever comes in meanwhile, and what is in `main` is always saved. If another
+  `main` moved during it, the rest is tested again.
+- When `main` moves, only what isn't merged yet is brought up to date and tested again. What the epic itself has merged
+  counts as expected.
+- While the epic waits for an approval on the merge request, or for what a review wants changed, it stays in Release
+  without its turn.
+- When it can't go on, it's Blocked, and you're told what is merged and what isn't.
 
 If the service requires approvals on the merge request although the project requires none, or yours, the epic waits for
 those on the merge request, and only for them. So it never needs two kinds. That also goes for an epic that is there
@@ -322,10 +410,52 @@ already when the requirement is added:
 - If its merge has begun, that is finished first. Only when it doesn't go through does the epic need the approval.
 
 `main` can move in the very moment of a merge, if the service doesn't prevent it. The epic is merged then, and you're
-told that `main` isn't exactly what was tested.
+told that `main` isn't exactly what was tested. When it still has other repositories to merge, those are tested again
+first.
 
 An approval given on the merge request before the epic asks for it counts too. `mr-approved` then follows right after
 `needs-approval`, and CI passes at once when nothing has changed.
+
+#### Release tasks
+
+They belong to the epic, build on each other, and are done while it's in Release:
+
+| Kind | Who | Done when |
+|---|---|---|
+| `merge` | the swarm | the `main` of its repository has it |
+| `wait` | the swarm | the command from the plan succeeds, or you say that it's there |
+| `change` | a coder | it passed code review, QA review and check, and is merged into the epic's branch |
+
+- The dev lead plans them in Code Review, so the QA lead reviews the plan too. A new plan takes the place of the old one.
+  Each repository that the epic changes has exactly one `merge` in it.
+- When the dev lead plans none and the epic changes several repositories, the swarm adds a `merge` for each when CI has
+  passed. Each comes after those that its repository needs, as `needs` in the project's settings says, and otherwise they
+  have the order of the settings. An epic that changes only one repository needs none: it's merged as a whole.
+- When the epic goes back before its first merge and changes one more repository, the swarm plans its own merges anew. A plan
+  of the dev lead stays. The merge that it lacks is added in the right place, and those that come after it wait for it.
+- When a repository changes half way that has no open merge, the same goes for everything that isn't merged yet.
+- The CI of each repository that needs no other one of the epic has to pass before the first merge. With a plan of the dev
+  lead, these are the ones whose `merge` comes after no other. Where nobody has said what the repositories need, it's only
+  the first one.
+- What the epic changed in `gates` is merged right after its first repository, also when that change came after the plan.
+  Until then, no other repository is merged.
+- When somebody else merges a repository of an epic that is ready, it counts as merged, whatever the order and the turn.
+  The epic is ready when nothing is missing that a merge needs, and no planned change of that repository is open.
+- The first merge is written down before `ask`, `interfered` or `needs-approval` applies, so they already find the epic half
+  way.
+- A `change` only happens after a merge. What can be built before belongs into the stories. After it, the whole suite
+  has to pass before the next merge.
+- What a `change` does was reviewed with the epic. If it needs more, you're asked: the dev lead can't change its plan, but
+  passes the question on to you, and says what it would plan. Once you've answered, or given the question back, the dev lead
+  can change the plan when it's asked. The next change of the plan needs your word again.
+- A `change` stays in its repository, since the merge planned after it is the one of that repository. No other task takes its
+  place.
+- No follow-up builds on a release task, since that only happens after it.
+- A `wait` in the middle of a release makes the epic give up its turn, and so does a `change` that waits for your answer. See
+  "Several epics".
+- When a `wait` begins, you're told once, on the task, what it waits for and that your answer there ends it. What you say
+  while its epic is Blocked or back in CI isn't lost: it's decided once the epic is in Release again.
+- A `wait` can also be the last one, after all merges. The epic is done after it, and needs no approval any more.
 
 ### Epic: blocked
 
@@ -335,14 +465,18 @@ Leaves behind: the reply.
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `approved` | ci | llm | the epic waits for your approval, and you gave it |
-| `mr-approved` | ci | code | the epic waits for approval on the merge request, and all that are needed are there |
-| `changes-wanted` | in_progress | llm | the epic waits for your approval, and you want something changed first |
-| `mr-findings-while-waiting` | in_progress | llm | the epic waits for an approval or for what should change, and somebody asks for a change on the merge request |
-| `mr-changes-requested-while-waiting` | in_progress | code | the epic waits for an approval or for what should change, and a review on the merge request requests changes and says which |
+| `approved` | ci | llm | the epic waits for your approval, isn't half way, and you gave it |
+| `mr-approved` | ci | code | the epic waits for approval on the merge request, isn't half way, and all that are needed are there |
+| `changes-wanted` | in_progress | llm | the epic waits for your approval, isn't half way, and you want something changed first |
+| `mr-findings-while-waiting` | in_progress | llm | the epic waits for an approval or for what should change, isn't half way, and somebody asks for a change on the merge request |
+| `mr-changes-requested-while-waiting` | in_progress | code | the epic waits for an approval or for what should change, isn't half way, and a review on the merge request requests changes and says which |
 | `review-withdrawn` | ci | code | the epic waits for what should change, and no review without a text requests changes any more |
 | `findings-accepted` | in_progress | llm | it was blocked after 3 rounds of follow-ups, and you accept the open findings. They can come from a review, from CI or from `main`, but none may stand for work that was lost with a cancelled task |
-| `import-wanted` | in_progress | llm | it was blocked by commits, and you want them in the epic |
+| `import-wanted` | in_progress | llm | it was blocked by commits or by a change that somebody wants, isn't half way, and you want it in the epic |
+| `approved-half-way` | release | llm | the epic is half way and waits for your approval, and you gave it |
+| `mr-approved-half-way` | release | code | the epic is half way and waited for your approval, approvals are required on the merge request since then, and all that are needed are there |
+| `changes-wanted-half-way` | release | llm | the epic is half way and waits for your approval, and you want something changed first |
+| `import-wanted-half-way` | release | llm | the epic is half way, was blocked by commits or by a change that somebody wants, and you want it in the epic |
 
 An approval no longer counts once the epic went back to In Progress, or when the CI agent had to fix something after it.
 Yours also doesn't once the service requires approvals on the merge request.
@@ -356,6 +490,11 @@ changes are asked for, the findings from all are kept.
 Priority: `answered` before `findings-accepted`, so a finding you want fixed isn't dropped.
 
 Priority: `import-wanted` before `drop-wanted`, so nobody's work is lost by mistake.
+
+Priority: `import-wanted-half-way` before `drop-wanted`, for the same reason.
+
+Priority: `changes-wanted-half-way` before `approved-half-way` and `mr-approved-half-way`, so nothing you still want
+changed is merged.
 
 ### Epic: done
 
@@ -384,21 +523,21 @@ Nothing more happens. The epic stays readable.
 - **Example, applies:** "Yes, build it like that."
 - **Example, doesn't apply:** "Looks good, but drop the second story."
 
-#### Epic: `approved`
+#### Epic: `approved` and `approved-half-way`
 
 - **Applies when** you clearly approved merging this epic.
 - **Doesn't apply when** you asked a question or set a condition that isn't met yet.
 - **Example, applies:** "Ok, merge it."
 - **Example, doesn't apply:** "What happens to the old settings?"
 
-#### Epic: `changes-wanted`
+#### Epic: `changes-wanted` and `changes-wanted-half-way`
 
 - **Applies when** you want something changed before the epic is merged.
 - **Doesn't apply when** you approved it and want something else as a new epic.
 - **Example, applies:** "Not yet, the button has to go first."
 - **Example, doesn't apply:** "Merge it. Next I'd like a dark theme."
 
-#### Epic: `mr-findings` and `mr-findings-while-waiting`
+#### Epic: `mr-findings`, `mr-findings-while-waiting` and `mr-findings-half-way`
 
 - **Applies when** somebody asks for a change on the merge request, in a review or in a comment.
 - **Doesn't apply when** the comment only asks something, or praises the work, or the change it asks for is already in.
@@ -413,23 +552,26 @@ Nothing more happens. The epic stays readable.
 - **Example, applies:** "Leave those, they don't matter."
 - **Example, doesn't apply:** "Leave the first one, but fix the second."
 
-#### Epic: `import-wanted`
+#### Epic: `import-wanted` and `import-wanted-half-way`
 
-- **Applies when** you want the commits that somebody else pushed to become part of the work.
+- **Applies when** you want the commits that somebody else pushed, or the change that somebody asks for, to become part of
+  the work.
 - **Doesn't apply when** you want them gone, ask something about them, or haven't decided yet.
 - **Example, applies:** "Keep them, that fix is right."
 - **Example, doesn't apply:** "What did Ben change there?"
 
 #### Epic: `drop-wanted`
 
-- **Applies when** you clearly don't want the commits that somebody else pushed, so that the work goes on without them.
+- **Applies when** you clearly don't want the commits that somebody else pushed, or the change that somebody asks for, so
+  that the work goes on without it.
 - **Doesn't apply when** you want to keep any of them, ask something about them, or want to cancel the epic.
 - **Example, applies:** "Throw them away and go on."
 - **Example, doesn't apply:** "Keep the first one, the rest can go."
 
 #### Epic: `reopen-wanted`
 
-- **Applies when** you want the work to go on although somebody else closed its merge request or deleted its branch.
+- **Applies when** you want the work to go on although somebody else closed its merge request, deleted its branch or
+  merged a part of it.
 - **Doesn't apply when** you ask something about it, haven't decided yet, or want to cancel the epic.
 - **Example, applies:** "That was a mistake, open it again."
 - **Example, doesn't apply:** "Then we don't need this epic any more."
@@ -443,15 +585,25 @@ Any number of epics can be In Progress or in review. Only one at a time goes thr
 - An epic that waits for an approval, for what a review wants changed or for your answer about what somebody else did
   gives up its turn. After that it goes through CI again, which passes at once if neither the epic nor `main` has
   changed.
+- An epic in Release gives up its turn while all that it could go on with is a `wait`, or a `change` that is Blocked until you
+  answer. A `change` that is Blocked until an employee answers keeps the turn. Half way, the epic also gives it up while it
+  waits for its colleagues, unless a `change` can be built meanwhile. Once it can go on, it takes the next turn that is
+  free, before every epic that is still in CI.
+- An epic in CI doesn't get the turn while it changes a repository that a half-way one still has to merge.
 - So while it's an epic's turn, `main` only moves when somebody outside the swarm changes it.
 
 Always true, checked by a [model of three epics](epics.tla):
 
-- Only the epic whose turn it is can be in Release. `OneEpicAtATime`
-- An epic is merged into the version of `main` it passed CI on, unless `main` moved in the very moment of the merge or
-  somebody else merged it. `MergedOnLatestMain`
+- Only the epic whose turn it is can be in Release, besides those that wait in the middle of their release.
+  `OneEpicAtATime`
+- Each repository of an epic is merged into the version of its `main` that the epic passed CI on, unless that `main` moved
+  in the very moment of the merge or somebody else merged it. What the epic itself merged before counts as expected.
+  `MergedOnLatestMain`
+- No repository is merged while a review, an approval or the whole suite is missing, unless somebody else merges it.
+  `NothingMergedBeforeReady`
 - Every epic that isn't cancelled gets through, also while another one waits for an approval, for what a review wants
-  changed, or for your answer about what somebody else did. `WaitingHoldsUpNobody`
+  changed, for your answer about what somebody else did, or for something in the middle of its release. Only one that
+  changes a repository which a half-way epic still has to merge waits for that. `WaitingHoldsUpNobody`
 
 ## Story
 
@@ -552,6 +704,7 @@ Nothing more happens. The story stays readable.
 stateDiagram-v2
     [*] --> ready
     ready --> in_progress : take
+    ready --> done : repository-merged, wait-over, said-over
     in_progress --> code_review : built
     code_review --> qa_review : code-approved
     code_review --> in_progress : code-findings
@@ -586,15 +739,20 @@ swarm is supposed to change that one either. The diagram leaves these transition
 
 ### Task: ready
 
-The task waits for a coder.
+The task waits for a coder. A release task waits for its epic's release. No coder ever takes a `merge` or a `wait`.
 
 Always true here:
 
-- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story and its epic are In Progress, unless it's a release task. `TaskBuildsInItsStory`
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `take` | in_progress | code | a coder is free, every task it builds on is merged, and no other task has the epic's worktree |
+| `take` | in_progress | code | a coder is free, every task it builds on is done, and no other task has the epic's worktree. It's no `merge` and no `wait`, and a `change` only once its epic is half way |
+| `repository-merged` | done | code | it's a `merge` whose repository is in `main`, its epic is in Release with everything that a merge needs, every task it builds on is done, and no change that something led to half way is open. When somebody else merged it with everything ready, it doesn't wait for the tasks it builds on. While a change of that repository is open, it always waits |
+| `wait-over` | done | code | it's a `wait`, its epic is in Release, every task it builds on is done, and its command has succeeded |
+| `said-over` | done | llm | it's a `wait`, its epic is in Release, every task it builds on is done, and you said that it's there. It doesn't matter whether it has a command |
+
+Priority: `wait-over` before `said-over`, since nothing you say changes that it's there.
 
 ### Task: in_progress
 
@@ -605,7 +763,8 @@ Leaves behind: a commit with the check it passed, a failed check, or a question.
 
 Always true here:
 
-- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story and its epic are In Progress. The epic of a release task is half way in Release instead.
+  `TaskBuildsInItsStory`
 - Its story doesn't change. `StoryChangesOnlyInReview`
 - Every task it builds on is merged. `DependencyIsMerged`
 - No earlier review of the task counts any more. `TaskReviewedInOrder`
@@ -622,7 +781,8 @@ Leaves behind: a review.
 
 Always true here:
 
-- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story and its epic are In Progress. The epic of a release task is half way in Release instead.
+  `TaskBuildsInItsStory`
 - Its story doesn't change. `StoryChangesOnlyInReview`
 - Every task it builds on is merged. `DependencyIsMerged`
 
@@ -639,7 +799,8 @@ Leaves behind: a review.
 
 Always true here:
 
-- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story and its epic are In Progress. The epic of a release task is half way in Release instead.
+  `TaskBuildsInItsStory`
 - Its story doesn't change. `StoryChangesOnlyInReview`
 - Every task it builds on is merged. `DependencyIsMerged`
 - The dev lead has approved this version. `TaskReviewedInOrder`
@@ -663,7 +824,8 @@ Leaves behind: the suite's result for the commit.
 
 Always true here:
 
-- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story and its epic are In Progress. The epic of a release task is half way in Release instead.
+  `TaskBuildsInItsStory`
 - Its story doesn't change. `StoryChangesOnlyInReview`
 - Every task it builds on is merged. `DependencyIsMerged`
 - The dev lead and the QA lead have approved this version. `TaskReviewedInOrder`
@@ -681,7 +843,8 @@ Leaves behind: the merge, a conflict, or a failed check.
 
 Always true here:
 
-- Its story and its epic are In Progress. `TaskBuildsInItsStory`
+- Its story and its epic are In Progress. The epic of a release task is half way in Release instead.
+  `TaskBuildsInItsStory`
 - Its story doesn't change. `StoryChangesOnlyInReview`
 - Every task it builds on is merged. `DependencyIsMerged`
 - The dev lead and the QA lead have approved this version. If the task requires CI, that has passed too. `TaskReviewedInOrder`
@@ -689,10 +852,12 @@ Always true here:
 
 | Transition | To | Type | Applies when |
 |---|---|---|---|
-| `merged` | done | code | the task is merged into the epic's branch |
+| `merged` | done | code | the task is merged into the epic's branch. A `change` waits until a merge of its epic that has begun is finished |
 | `merge-failed` | in_progress | code | there was a conflict, check failed on the merged code, or the merge failed 3 times |
 
 Priority: `merged` before `merge-failed`.
+
+After the merge of a `change`, the epic's CI run and its approval no longer count.
 
 ### Task: blocked
 
@@ -714,7 +879,8 @@ Nothing more happens.
 
 Always true here:
 
-- It was approved by the dev lead and the QA lead, and by CI if it requires it. `TaskReviewedInOrder`
+- It was approved by the dev lead and the QA lead, and by CI if it requires it. A `merge` and a `wait` have no review of
+  their own. `TaskReviewedInOrder`
 
 ### Task: cancelled
 
@@ -722,23 +888,33 @@ Nothing more happens. The task stays readable.
 
 ### Task: how the LLM transitions decide
 
+#### Task: `said-over`
+
+- **Applies when** you said that what the task waits for is there, or that the epic goes on without it.
+- **Doesn't apply when** you only expect it soon, ask something about it, or say that it isn't there yet.
+- **Example, applies:** "It's published, you can go on."
+- **Example, doesn't apply:** "They publish it tomorrow."
+
 #### Task: `import-wanted`
 
-- **Applies when** you want the commits that somebody else pushed to become part of the work.
+- **Applies when** you want the commits that somebody else pushed, or the change that somebody asks for, to become part of
+  the work.
 - **Doesn't apply when** you want them gone, ask something about them, or haven't decided yet.
 - **Example, applies:** "Keep them, that fix is right."
 - **Example, doesn't apply:** "What did Ben change there?"
 
 #### Task: `drop-wanted`
 
-- **Applies when** you clearly don't want the commits that somebody else pushed, so that the work goes on without them.
+- **Applies when** you clearly don't want the commits that somebody else pushed, or the change that somebody asks for, so
+  that the work goes on without it.
 - **Doesn't apply when** you want to keep any of them, ask something about them, or want to cancel the epic.
 - **Example, applies:** "Throw them away and go on."
 - **Example, doesn't apply:** "Keep the first one, the rest can go."
 
 #### Task: `reopen-wanted`
 
-- **Applies when** you want the work to go on although somebody else closed its merge request or deleted its branch.
+- **Applies when** you want the work to go on although somebody else closed its merge request, deleted its branch or
+  merged a part of it.
 - **Doesn't apply when** you ask something about it, haven't decided yet, or want to cancel the epic.
 - **Example, applies:** "That was a mistake, open it again."
 - **Example, doesn't apply:** "Then we don't need this epic any more."

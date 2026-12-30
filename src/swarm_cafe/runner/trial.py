@@ -3,9 +3,9 @@
 import secrets
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from threading import Event
 
-from swarm_cafe.home import Home
 from swarm_cafe.providers import Provider, Trouble
 from swarm_cafe.runner.ask_model import ask_model
 from swarm_cafe.runner.containers import Containers, package_folders
@@ -15,14 +15,14 @@ REQUEST = "Reply with OK"
 
 
 def trial(
-    provider: Provider, secret: str, home: Home, tools: Tools, containers: Containers, clock: Callable[[], datetime]
+    provider: Provider, secret: str, folder: Path, tools: Tools, containers: Containers, clock: Callable[[], datetime]
 ) -> Trouble | None:
-    """None: it works. Raises `ContainersFailed`. What is said about it is kept beside the files of the runs."""
+    """None: it works. Raises `ContainersFailed` and `BuildFailed`. What is said about it is kept in `folder`."""
     name = f"auth-{secrets.token_hex(4)}"
-    packages, _ = package_folders(home.caches, tools)
-    container = containers.begin(name, home.agents / name, packages)
+    packages, _ = package_folders(folder / "cache", tools)
+    container = containers.begin(name, folder / name, packages, containers.build(tools))
     try:
-        there = (home, tools, container, home.runs / f"{name}.ndjson", clock, Event())
+        there = (folder / "cache", tools, container, folder / f"{name}.ndjson", clock, Event())
         said = ask_model(REQUEST, name, provider.cheapest, provider, secret, *there)
     finally:
         container.stop()

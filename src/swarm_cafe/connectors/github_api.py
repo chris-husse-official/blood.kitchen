@@ -182,7 +182,9 @@ class _Client:
         if error.status == 429 or error.status == 403 and spent:
             return Unreachable(f"GitHub's limit is reached: {said}")
         if error.status == 401:
-            return SignInRefused(f"GitHub doesn't accept the sign-in any more. Sign in again with `{self._sign_in}`")
+            return SignInRefused(
+                f"GitHub doesn't accept the sign-in any more. Sign in again with `{self._sign_in}`", self._sign_in
+            )
         return Denied(error.status, said)
 
 
@@ -209,7 +211,7 @@ class AppApi(_Client):
         try:
             auth.create_jwt()
         except Exception:  # of the libraries below, each has its own
-            raise SignInRefused(f"the key for GitHub is damaged. Sign in again with `{sign_in}`") from None
+            raise SignInRefused(f"the key for GitHub is damaged. Sign in again with `{sign_in}`", sign_in) from None
         super().__init__(auth, address, TIMEOUT, 0, sign_in)
 
     def owner(self) -> str:
@@ -224,7 +226,7 @@ class AppApi(_Client):
         except Denied as error:
             if error.status == 404 and error.said == "Integration not found":
                 raise SignInRefused(
-                    f"the app isn't on GitHub any more. Make a new one with `{self._sign_in}`"
+                    f"the app isn't on GitHub any more. Make a new one with `{self._sign_in}`", self._sign_in
                 ) from None
             if error.status in (404, 422):
                 return None

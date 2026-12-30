@@ -9,12 +9,13 @@ from swarm_cafe.core.inputs import Reply as Answered
 from swarm_cafe.core.shown import Shown
 from swarm_cafe.repo.worktrees import Checkout, Worktrees
 from swarm_cafe.runner import request
-from swarm_cafe.runner.agent import OVER, AgentRun, Command, Ending
+from swarm_cafe.runner.agent import AgentRun
 from swarm_cafe.runner.commands import ASKED, NAMES, Misused, Problems, as_number, split
 from swarm_cafe.runner.desk import Shop, output
 from swarm_cafe.runner.gates import BROKE, STOPPED, GateRun
 from swarm_cafe.runner.roles import forms
 from swarm_cafe.runner.roles.chat import ChatCommands
+from swarm_cafe.runner.talk import OVER, Command, Ending
 from swarm_cafe.runner.tool import Reply
 from swarm_cafe.workflow.types import PRODUCT_MANAGER, Level
 
@@ -47,6 +48,12 @@ class Does:
             "ask": self._ask,
             **ChatCommands(run, shop).commands,
         }
+
+    def pause(self) -> Mapping[str, Any]:
+        return {}
+
+    def go_on(self, kept: Mapping[str, Any], checkout: Checkout) -> None:
+        pass
 
     # ---- its commands -----------------------------------------------------------------------------------------------
 
@@ -171,6 +178,12 @@ class InTheEpic(Does):
     def over(self, ending: Ending) -> None:
         self.shop.worktrees.put_back(self.epic)
 
+    def pause(self) -> Mapping[str, Any]:
+        return {"commit": self.commit}
+
+    def go_on(self, kept: Mapping[str, Any], checkout: Checkout) -> None:
+        self.commit = kept["commit"]
+
 
 class Reviews(InTheEpic):
     """A task or an epic."""
@@ -184,8 +197,13 @@ class Reviews(InTheEpic):
         is_task = me.level == Level.TASK
         base = worktrees.base(self.epic, self.commit, task=is_task)
         before = me.reviewed.get(self.run.work.role)
-        since = None if before is None else worktrees.changed_since(self.epic, before, self.commit, task=is_task)
-        return request.review(self.run.employee, me, self.commit, base, before, since or [])
+        last = None
+        if before is not None:
+            changed = worktrees.changed_since(self.epic, before, self.commit, task=is_task)
+            since = worktrees.compare(before, self.commit)
+            last = request.Before(worktrees.called(before), changed, since)
+        commit, all_of_it = worktrees.called(self.commit), worktrees.compare(base, self.commit)
+        return request.review(self.run.employee, me, commit, all_of_it, last)
 
     def _review(self, words: list[str]) -> Reply:
         wrong = Problems(REVIEW)

@@ -11,7 +11,6 @@ from swarm_cafe.core.core import Core
 from swarm_cafe.core.told import Told
 from swarm_cafe.workflow.shared import TRIES
 from swarm_cafe.workflow.types import DEV_LEAD, ENGINEERING_MANAGER, PRODUCT_MANAGER, SWARM
-from tests.repo.conftest import Project, write
 from tests.runner.conftest import Opens
 from tests.support.swarms import HAND_IN, SwarmUnderTest, does, says
 
@@ -211,18 +210,20 @@ def test_a_thread_that_reached_the_limit(running_swarm: SwarmUnderTest):
 
 @pytest.mark.rule("R11.2-2")
 def test_a_usage_limit(running_swarm: SwarmUnderTest):
-    """No model can be asked now, and still the chat says how much waits and until when. Then the work goes on."""
+    """It's told in `#help` and not in the project's chat, with when it's over. Then the work goes on."""
     there = running_swarm
     at = (there.clock() + timedelta(hours=2)).replace(microsecond=0)
     here = at.astimezone()
     until = here.strftime("%H:%M" if here.date() == there.clock().astimezone().date() else "%Y-%m-%d %H:%M")
-    (task,) = there.tasks(there.epic(f"{used_up(at.isoformat())}\nnext run\n{ONE}"))
+    (task,) = there.tasks(there.epic(f"echo one > one\n{used_up(at.isoformat())}\n{HAND_IN}"))
     there.until(lambda: there.ends(task) == ["interrupted"])
-    text = once(there, "#general", MANAGER, "scripted: the usage limit is reached", "1 task waits", f"until {until}")
-    assert f"{text.partition('. ')[0]}" in there.says
-    there.you("#general", "Hello")  # now something else waits too, which is no news for the chat
     quiet(there)
-    assert len(told(there)) == 1 and there.said("#general")[-1] == ("human", "Hello")
+    (text,) = there.told()
+    assert "The account for scripted is used up" in text and f"when the limit resets, at {until}." in text
+    assert f"for you: {text}" in there.says
+    there.you("#general", "Hello")  # now something else waits too, which is no news
+    quiet(there)
+    assert there.told() == [text] and there.said("#general") == [("human", "Hello")]
     there.move_clock(121)
     there.until_done(task)
 
@@ -230,42 +231,27 @@ def test_a_usage_limit(running_swarm: SwarmUnderTest):
 def test_a_usage_limit_that_comes_again_is_told_again(running_swarm: SwarmUnderTest):
     there = running_swarm
     first, second = ((there.clock() + timedelta(hours=hours)).isoformat() for hours in (2, 9))
-    (task,) = there.tasks(there.epic(f"{used_up(first)}\nnext run\n{used_up(second)}\nnext run\n{ONE}"))
+    (task,) = there.tasks(there.epic(f"{used_up(first)}\n{used_up(second)}\n{ONE}"))
     there.until(lambda: there.ends(task) == ["interrupted"])
     quiet(there)
     there.move_clock(121)
     there.until(lambda: there.ends(task) == ["interrupted"] * 2)
     quiet(there)
-    assert [where for where, _, _ in told(there)] == ["#general"] * 2
+    assert len(there.told()) == 2 and told(there) == []
 
 
 def test_a_refused_sign_in(running_swarm: SwarmUnderTest):
-    """Each start tries it again, and it's still the same problem."""
+    """It's still the same problem after a restart, and nobody tries it again with the same sign-in."""
     there = running_swarm
     (task,) = there.tasks(there.epic(REFUSED))
     there.until(lambda: there.ends(task) == ["interrupted"])
-    once(there, "#general", MANAGER, "scripted: there is no sign-in", "1 task waits", "swarmcafe login scripted")
-    assert there.ends(task) == ["interrupted"] * 2
-
-
-@pytest.mark.rule("R11.3-3")
-def test_something_in_the_way_in_the_projects_folder(running_swarm: SwarmUnderTest, project: Project):
-    there = running_swarm
-    write(project.path, {"mine.txt": "mine\n"})
-    there.agreed()
-    once(there, "#general", MANAGER, "mine.txt", "no new epic starts", "Commit your changes")
-    write(project.path, {"more.txt": "mine\n"})  # you're working there, and it's still the same
-    there.move_clock(1)
     quiet(there)
-    assert there.core.in_the_way().files == ("mine.txt", "more.txt") and len(told(there)) == 1
-    for name in ("mine.txt", "more.txt"):
-        (project.path / name).unlink()
-    there.move_clock(1)
+    (text,) = there.told()
+    assert "The sign-in for scripted is refused" in text and "swarmcafe login scripted" in text
+    there.close()
+    there.restart()
     quiet(there)
-    write(project.path, {"mine.txt": "mine\n"})
-    there.move_clock(1)
-    quiet(there)
-    assert len(told(there)) == 2
+    assert there.told() == [text] and there.ends(task) == ["interrupted"] and told(there) == []
 
 
 def test_a_wake_up_call_that_fails(running_swarm: SwarmUnderTest):
@@ -282,7 +268,7 @@ def test_a_wake_up_call_that_fails(running_swarm: SwarmUnderTest):
 # ---- who says it ----------------------------------------------------------------------------------------------------
 
 
-def test_an_employee_with_that_role_says_it(opens: Opens, project: Project):
+def test_an_employee_with_that_role_says_it(opens: Opens):
     boss = {"name": "Max", "role": ENGINEERING_MANAGER, "provider": "scripted", "model": "one"}
     ada = {"name": "Ada", "role": "coder", "provider": "scripted", "model": "one"}
     leads = [
@@ -290,8 +276,10 @@ def test_an_employee_with_that_role_says_it(opens: Opens, project: Project):
         for role in (PRODUCT_MANAGER, DEV_LEAD, "qa_lead", "ci_agent")
     ]
     with opens(employees=[ada, boss, *leads]) as there:
-        write(project.path, {"mine.txt": "mine\n"})
-        there.agreed()
+        there.you("#general", f"Is it slow?\n\n{says('maybe')}")
+        for _ in range(TRIES):
+            quiet(there)
+            there.move_clock(6)
         quiet(there)
         assert [(where, author) for where, author, _ in told(there)] == [("#general", "Max")]
 

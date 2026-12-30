@@ -11,14 +11,19 @@
 
 - [R11.2-1] A run that fails for a passing reason, such as a lost connection or a busy provider, is tried again
   automatically.
-- [R11.2-2] When a provider's usage limit is reached, work waits and continues once the limit resets. The chat says
-  what's waiting and until when.
+- [R11.2-2] When the limit of a provider account is reached, all agents that work with it are halted, and nothing fails
+  because of it. The chat says what's waiting and until when, and asks you to load the account up or to connect a
+  different one. Work goes on by itself when the limit resets, or sooner once you've done that. Then everything
+  continues as if nothing had happened.
+  (owner 2026-12-27)
 - [R11.2-3] A run that takes too long is stopped and counts as failed. A single answer or a review may take 15 minutes.
   Building a task and CI may take longer, and so may planning and starting an epic: 30 minutes, which the settings can
   change.
 - [R11.2-4] Work that doesn't depend on a failing task carries on.
 - [R11.2-5] When the chat, the board or another connected service can't be reached, work carries on where it can, and
   everything is brought up to date afterwards.
+- [R11.2-6] When a provider has no connection, the chat tells you so.
+  (owner 2026-12-27)
 
 ### T11.3 When you hear about it
 

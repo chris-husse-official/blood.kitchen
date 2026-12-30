@@ -41,7 +41,7 @@ def test_two_epics_have_two_worktrees_and_a_free_one_is_reused(manager: Manager,
 
 def test_a_worktree_that_was_never_finished_is_made_again(manager: Manager, restarted: Callable[[], Manager]):
     path = manager.prepare(EPIC, 3).path
-    (manager.owners / f"{path.name}.epic").unlink()  # as after a crash right before it
+    (manager.owners / "1.epic").unlink()  # as after a crash right before it
     assert restarted().prepare(EPIC, 3).path == path
 
 
@@ -140,7 +140,7 @@ def test_work_is_only_saved_for_the_task_that_is_checked_out(manager: Manager):
     manager.prepare(EPIC, 4)
     with pytest.raises(NotCheckedOut, match="task 3 isn't checked out"):
         manager.commit(EPIC, 3, 99, "Ada", "late", manager.tree(EPIC))
-    write(manager.check_out(EPIC, commit), {"c.txt": "c\n"})  # check on merged code can write files too
+    write(manager.check_out(EPIC, commit).path, {"c.txt": "c\n"})  # check on merged code can write files too
     assert manager.save_unfinished(EPIC, 4, 40, "Ada", "it crashed") is None
 
 
@@ -244,8 +244,8 @@ def test_a_reading_worktree_that_cant_be_put_in_order_is_made_again(manager: Man
 def test_a_reading_worktree_that_was_never_finished_is_made_again(manager: Manager, restarted: Callable[[], Manager]):
     commit = manager.build(3, {"b.txt": "b\n"})
     there = manager.reading(commit)
-    (manager.owners / f"{there.path.name}.ready").unlink()  # as after a crash right before it
-    (manager.repo / "worktrees" / there.path.name / "HEAD").unlink()
+    (manager.owners / f"{there.folder.name}.shop.ready").unlink()  # as after a crash right before it
+    (manager.repo / "worktrees" / there.folder.name / "HEAD").unlink()
     again = restarted().reading(commit)
     assert again.path == there.path and read(again, "b.txt") == "b\n"
 
@@ -254,7 +254,7 @@ def test_a_reader_whose_files_cant_be_got_keeps_no_worktree(manager: Manager, tm
     commit = manager.build(3, {"b.txt": "b\n"})
     with pytest.raises((GitFailed, OSError)):
         manager.reading(commit, files_of=tmp_path / "nowhere")
-    assert manager.reading(commit).path.name == "read-1"
+    assert manager.reading(commit).folder.name == "read-1"
 
 
 def test_a_reading_worktree_with_the_files_of_somebody_who_is_working(manager: Manager):
@@ -268,7 +268,7 @@ def test_a_reading_worktree_with_the_files_of_somebody_who_is_working(manager: M
         return manager.central.git.run("status", "--porcelain", "-uall", worktree=path).decode()
 
     before = status(working)
-    copy = manager.reading(commit, files_of=working)
+    copy = manager.reading(commit, files_of=working.parent)
     assert (read(copy, "b.txt"), read(copy, "new/c.txt")) == ("half\n", "c\n")
     assert not (copy.path / "target").exists() and not (copy.path / "gone.txt").exists()
     assert status(copy.path) == before == " M b.txt\n D gone.txt\n?? new/c.txt\n"
@@ -284,7 +284,13 @@ def test_a_reading_worktree_with_the_files_of_somebody_who_is_working(manager: M
 
 
 def as_before(manager: Manager) -> None:
-    """The version before kept the files that say whose a worktree is beside the worktrees."""
+    """The version before had one worktree instead of a folder with several. It kept the files that say whose one is
+    beside the worktrees."""
+    for path in list(manager.folder.glob("*/shop")):
+        path.rename(manager.folder / "moved")
+        path.parent.rmdir()
+        (manager.folder / "moved").rename(path.parent)
+        (manager.owners / f"{path.parent.name}.shop.ready").unlink()
     for file in manager.owners.glob("*.epic"):
         file.rename(manager.folder / file.name)
     shutil.rmtree(manager.owners)
@@ -298,7 +304,7 @@ def test_an_epic_keeps_its_worktree_after_the_update(manager: Manager, restarted
     after = restarted()
     after.sync()
     assert not list(manager.folder.glob("*.epic"))
-    assert (manager.owners / f"{first.name}.epic").read_text() == str(EPIC)
+    assert (manager.owners / f"{first.parent.name}.epic").read_text() == str(EPIC)
     assert (first / "half.txt").read_text() == "half\n"
     assert after.save_unfinished(EPIC, 3, 30, "Ada", "it crashed") is not None
     again = after.prepare(EPIC, 3)
@@ -329,11 +335,36 @@ def test_an_update_that_was_killed_half_way_goes_on(
     assert (after.prepare(EPIC, 3).path, after.prepare(OTHER_EPIC, 4).path) == (first, other)
 
 
+@pytest.mark.rule("R11.1-1")
+def test_what_ci_built_is_still_there_after_the_update(
+    manager: Manager, restarted: Callable[[], Manager], tmp_path: Path
+):
+    """And the reading worktrees are made again. Each folder was a worktree itself."""
+    commit, ci = manager.build(3, {"b.txt": "b\n"}), tmp_path / "ci-worktree"
+    manager.give_back(manager.reading(commit))
+    write(manager.ci(ci, commit).path, {"target/x": "built"})
+    for folder, ready in (ci, tmp_path), (manager.folder / "read-1", manager.owners):
+        (folder / "shop").rename(tmp_path / "moved")
+        folder.rmdir()
+        (tmp_path / "moved").rename(folder)
+        (manager.owners / f"{folder.name}.shop.ready").unlink()
+        (ready / f"{folder.name}.ready").touch()
+    after = restarted()
+    after.sync()
+    assert not (manager.folder / "read-1").exists() and not (manager.owners / "read-1.ready").exists()
+    assert read(after.reading(commit), "b.txt") == "b\n"
+    for _ in range(2):
+        there = after.ci(ci, commit)
+        assert (read(there, "b.txt"), read(there, "target/x")) == ("b\n", "built")
+    assert not (tmp_path / "ci-worktree.ready").exists() and not (ci / "b.txt").exists()
+    assert "prunable" not in after.show("worktree", "list", "--porcelain")
+
+
 def test_an_agent_cant_say_whose_a_worktree_is(manager: Manager, restarted: Callable[[], Manager]):
     """With a file like those of the version before."""
     manager.sync()
     path = manager.prepare(EPIC, 3).path
-    write(manager.folder, {f"{path.name}.epic": str(OTHER_EPIC), "7.epic": "7"})
+    write(manager.folder, {f"{path.parent.name}.epic": str(OTHER_EPIC), "7.epic": "7"})
     after = restarted()
     after.sync()
     assert after.epics() == [EPIC] and after.prepare(EPIC, 3).path == path
@@ -357,7 +388,7 @@ def test_the_small_worktrees_of_before_are_removed(manager: Manager, tmp_path: P
 def yours(tmp_path: Path) -> Generator[Path]:
     """A folder of yours, which is as it was after the test."""
     folder = tmp_path / "yours"
-    write(folder, {"a.txt": "yours\n", "b/c.txt": "yours too\n", "target/x": "yours\n"})
+    write(folder, {"a.txt": "yours\n", "b/c.txt": "yours too\n", "target/x": "yours\n", "shop/a.txt": "yours\n"})
     nest(folder / "b")
 
     def files() -> dict[str, bytes]:
@@ -376,24 +407,26 @@ def lead_away(path: Path, yours: Path) -> None:
     path.symlink_to(yours)
 
 
+@pytest.mark.parametrize("what", ["worktree", "folder"])
 @pytest.mark.parametrize("does", ["prepare", "put_back", "tree", "check_out", "copy", "save_unfinished"])
-def test_nothing_is_touched_when_a_worktree_is_a_link(manager: Manager, yours: Path, does: str):
+def test_nothing_is_touched_when_a_worktree_is_a_link(manager: Manager, yours: Path, does: str, what: str):
     commit = manager.build(3, {"b.txt": "b\n"})
     path = manager.prepare(EPIC, 3).path
     if does == "put_back":
         manager.review(EPIC, commit)
-    lead_away(path, yours)
+    led = path if what == "worktree" else path.parent
+    lead_away(led, yours)
     acts: dict[str, Callable[[], object]] = {
         "prepare": lambda: manager.prepare(EPIC, 3),
         "put_back": lambda: manager.put_back(EPIC),
         "tree": lambda: manager.tree(EPIC),
         "check_out": lambda: manager.check_out(EPIC, commit),
-        "copy": lambda: manager.copy(path),
+        "copy": lambda: manager.copy(path.parent),
         "save_unfinished": lambda: manager.save_unfinished(EPIC, 3, 30, "Ada", "it crashed"),
     }
     with pytest.raises(LedAway, match=LED_AWAY):
         acts[does]()
-    assert path.is_symlink()
+    assert led.is_symlink()
 
 
 def test_a_reader_gets_another_worktree_after_one_became_a_link(manager: Manager, yours: Path):
@@ -405,6 +438,18 @@ def test_a_reader_gets_another_worktree_after_one_became_a_link(manager: Manager
         manager.reading(commit)
     again = manager.reading(commit)
     assert again.path != there.path and read(again, "b.txt") == "b\n"
+
+
+def test_nothing_is_removed_where_a_folder_for_reading_leads(
+    manager: Manager, restarted: Callable[[], Manager], yours: Path
+):
+    """Also when its worktree has to be made again. There is a folder with the same name."""
+    commit = manager.build(3, {"b.txt": "b\n"})
+    there = manager.reading(commit)
+    lead_away(there.folder, yours)
+    (manager.owners / "read-1.shop.ready").unlink()
+    with pytest.raises(LedAway, match=LED_AWAY):
+        restarted().reading(commit)
 
 
 def test_a_worktree_that_became_a_link_holds_up_no_other_epic(manager: Manager, yours: Path):
@@ -643,7 +688,7 @@ def test_a_review_after_one_commit_shows_only_what_changed(manager: Manager, pro
     base = manager.follow.main()
     there = manager.follow.bring_in(EPIC, base)
     assert there.commit is not None
-    one = manager.follow.as_one(EPIC, there.commit, base, "An epic", ["Task 3", "Task 4"])
+    one = manager.follow.as_one(EPIC, there.commit, base, "An epic", [("Task 3", None), ("Task 4", None)])
     assert manager.advance(EPIC, there.onto, one, replayed=True)
     manager.build(5, {"4.txt": "better\n", "5.txt": "x\n"})
     assert manager.changed_since(EPIC, reviewed, manager.finish(5), task=False) == ["4.txt", "5.txt"]
@@ -652,7 +697,7 @@ def test_a_review_after_one_commit_shows_only_what_changed(manager: Manager, pro
 def test_a_copy_has_the_commit_and_the_files_of_whoever_is_working(manager: Manager):
     there = manager.prepare(EPIC, 3)
     write(there.path, {"a.txt": "changed\n", "new.txt": "new\n", "target/x": "built"})
-    copy = manager.copy(there.path)
+    copy = manager.copy(there.folder)
     assert read(copy, "a.txt") == "changed\n" and read(copy, "new.txt") == "new\n"
     assert not (copy.path / "target").exists()  # nothing that Git ignores
     write(copy.path, {"a.txt": "mine\n"})

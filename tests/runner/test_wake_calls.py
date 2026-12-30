@@ -82,7 +82,7 @@ def test_after_three_wrong_answers_you_are_told(running_swarm: SwarmUnderTest):
     quiet(there)
     assert calls(there) == ["failed"] * 3 and woken(there) == []
     (said,) = [line for line in there.says if line.startswith("for you: ")]
-    assert "maybe" in said and "Is it slow?" in said and "swarmcafe chat write" in said
+    assert "maybe" in said and "Is it slow?" in said and "swarmcafe chat --project shop write" in said
     there.you("#general", "Hello?\nwakes: pam")
     quiet(there)
     assert calls(there) == ["failed"] * 3 + ["handed_in"]
@@ -106,14 +106,13 @@ def test_a_usage_limit_is_no_try(running_swarm: SwarmUnderTest):
     there.you("#general", "Is it slow?\nwakes: quinn\n\n" + says(f"fail {json.dumps(LIMIT)}", "{}"))
     quiet(there)
     assert calls(there) == ["interrupted"]
-    (line,) = [line for line in there.says if line.startswith("scripted: the usage limit")]
-    assert "1 wake-up call waits until" in line
+    assert len(there.told()) == 1 and "is used up" in there.told()[0]
     there.move_clock(14)
     quiet(there)
     assert calls(there) == ["interrupted"]
-    there.move_clock(2)
-    quiet(there)
-    assert calls(there) == ["interrupted", "handed_in"] and woken(there) == [("Is it slow?", "Quinn")]
+    there.move_clock(2)  # a small request says that it can be used again
+    there.until(lambda: calls(there) == ["interrupted", "handed_in"])
+    assert woken(there) == [("Is it slow?", "Quinn")]
 
 
 def test_no_call_when_nobody_could_wake_up(running_swarm: SwarmUnderTest):

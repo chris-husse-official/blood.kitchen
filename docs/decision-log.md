@@ -1,104 +1,264 @@
 # Design decision log
 
 *Scratch space: decisions recorded and not yet carried through, trimmed once applied on main. Written only through
-`just decisions`. Next: 41*
+`just decisions`. Next: 73*
 
-### 29 Epics get into `main` by a rebase, without a merge commit
+### 41 Each project has a team of its own
 
-**Context.** Asked how an epic gets into `main` on GitHub: by a merge commit that the swarm makes and pushes itself, or by GitHub's merge button. Neither: it should be simple, happen on the remote repository, and need nothing done locally with `main`.
-**Decision.** The epic's branch is pushed, the merge request is created, and CI has to complete. If CI fails, the CI agent investigates and can send the epic back to the coder. If it passes, the epic is merged into `main` on the remote repository by a rebase, without a merge commit. Merge commits are a setting for those who want them.
+**Context.** The rules give a swarm one team, one chat and one project. With several projects, the question was what each has of its own: one team set up once for all projects, a team per project, or one chat for everything.
+**Decision.** Each project has a team of its own, with its own employees, models and channels, `#general` and `#instructions` included. Its messages, tickets, their order, its board and its project settings are its own too. The limits, the slots for test suites, the provider accounts and `#help` are shared by all projects.
 **Automated.** false
-**Affected.** R7.4-1
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R2.1-9, R2.2-2, R3.1-1, R3.1-2, R3.4-1, R3.6-1, R3.7-1, R4.3-1, R4.9-1, R8.1-1, R8.1-4, R8.3-1, R12.2-3, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 30 The whole suite passes on your machine before the push, and then in the project's CI too
+### 42 An assistant answers in #help and adds projects for you
 
-**Context.** Asked where the whole suite runs for a project on GitHub. R8.5-1 makes it one or the other: your machine, which is the default, or the project's own CI.
-**Decision.** Check and verify must pass on your machine before the push, and are then expected to pass in the project's CI as well. A setting can turn off verify on your machine to reduce the load, especially with a busy swarm. Verify then runs only in the project's CI, where a push to the merge request triggers it. That is opt-in.
+**Context.** `#help` is shared by all projects and is there without any. Since each project has a team of its own, no employee was left to answer there. The choice was between an employee that can also act, one that only explains, and fixed messages.
+**Decision.** A new employee outside the projects, the assistant, answers in `#help`. It explains swarm.cafe, says how your projects and provider accounts are doing, and adds a project when you ask for it. It never takes a password or token in the chat, but tells you where to sign in. While no provider is connected, `#help` says so with a fixed message, and how to connect one.
 **Automated.** false
-**Affected.** T8.5, R8.5-1, R7.3-1
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R2.1-10, R3.1-4, R5.1-5, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 31 Only comments of people who may write to the repository count on a merge request
+### 43 A project is imported without changing it, or adopted
 
-**Context.** R7.4-7 says "when somebody asks for changes on the merge request". In a public repository, anybody can comment there, so a stranger could hold up an epic, use up your plan or slip instructions to the agents.
-**Decision.** On a merge request, only the comments and reviews of people who may write to the repository count. The swarm doesn't act on those of anybody else, or of other bots, and doesn't answer them.
+**Context.** Asked how far the import of a project goes without the owner, with every option merging `check` and `verify` into the project's repository. That isn't possible for all projects, and was a big downside of OMCv1 and OMCv2: in a company you work on projects of other teams, and can't commit files of your private coding harness into their repository.
+**Decision.** There is "import" and "adopt". Importing a project makes no changes for the swarm in its repository: `check`, `verify` and everything else the swarm needs for it live outside of it. Adopting a project changes its repository and extends it to support the swarm. The more advanced features of the swarm are only there for projects that are adopted, or created from scratch with the swarm.
 **Automated.** false
-**Affected.** R7.4-7
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R8.4-1, R9.2-1, R9.3-1, R9.3-2, R9.3-3, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 32 The dev lead answers questions on a merge request
+### 44 Every project is imported first, and adopted later as a normal epic
 
-**Context.** A colleague can ask something on a merge request without asking for a change. No rule says who answers, and today nobody does.
-**Decision.** The dev lead always answers a question on a merge request, right under the comment. A question alone doesn't hold up the merge: whoever wants the epic to wait has to request changes.
+**Context.** `decision 43` tells import and adopt apart. The question was how they relate: always importing first, choosing one of the two when a project is added, or building only the import for now.
+**Decision.** Every project you add is imported first, which never touches its repository. Adopting it is a step you can take later. Then `check`, `verify` and everything else for the swarm move into its repository as a normal epic, with reviews, CI and a merge.
 **Automated.** false
-**Affected.** R5.1-5, R7.4-7
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R9.3-1, R9.3-2, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 33 Approvals on the merge request: as many as GitHub requires
+### 45 The projects' settings are kept in a repository of the swarm
 
-**Context.** R7.4-4 says that a project can require your colleagues' approval on the merge request, but not how many. Asked whether the swarm waits for at least one, or for exactly what the repository's settings on GitHub require.
-**Decision.** When a project requires approvals on the merge request, the swarm waits for as many as are needed there, which the settings of the repository on GitHub say.
+**Context.** What an imported project needs for the swarm lives outside of its repository (`decision 43`), so it needs a place, and a backup.
+**Decision.** The swarm manages one settings repository for all projects. It holds each project's settings and the support files that aren't in the project's own repository. Every change is committed there, and pushed by itself once you've named a private remote for it. Sign-ins are never in it.
 **Automated.** false
-**Affected.** R7.4-4
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R9.4-1, R9.4-2, R9.4-3, R10.12-1, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 34 With verify on your machine turned off, a Require CI task runs in the project's CI too
+### 46 Only small comments on a merge request are addressed without you
 
-**Context.** Decision 27 lets a project turn off verify on your machine. A Require CI task is part of an unfinished epic and has no merge request, so it was open where its CI runs then.
-**Decision.** When verify on your machine is turned off, a Require CI task runs in the project's CI through a draft merge request, which is marked as not for merging. Once CI is done, the draft is closed and the task's branch is deleted there.
+**Context.** Asked how finished work leaves an imported project, with a branch handed over to the owner as the proposal. That was turned down: the process stays the same for every project. But comments on a merge request are dangerous. The rules send an epic back to In Progress whenever somebody asks for changes, whatever the change is.
+**Decision.** In every project, imported or adopted, the swarm opens the merge request, watches its CI, listens for comments, answers them and updates the merge request where needed. Only small things are addressed automatically. When the swarm is unsure about a comment, it asks you in the chat how to proceed. A comment that would need major rework or change the direction needs your approval, and may have to go through a new design. Once all approvals are there, given the way the connected service offers it, the swarm merges the merge request automatically.
 **Automated.** false
-**Affected.** R6.5-2
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R4.10-3, R7.4-1, R7.4-4, R7.4-7, R7.4-9, R7.4-10
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 35 An epic is always one commit in `main`
+### 47 Fixing tests that already fail is the first epic of an imported project
 
-**Context.** Since decision 26, epics get into `main` by a rebase. GitHub refuses to rebase a branch into which `main` was merged after a conflict, which R7.4-2 asks for. Asked whether such an epic becomes a single commit, while the others keep one commit for each task.
-**Decision.** An epic is always one commit in `main`, whether it had a conflict or not. So it can always be rebased, also after a conflict with `main` was solved in it.
+**Context.** Asked what happens when a project's tests already fail at its import, with the proposal that the import asks the owner whether to leave them out, fix them or run something else.
+**Decision.** When tests of a project already fail at its import, fixing them is the project's first epic.
 **Automated.** false
-**Affected.** R7.4-2, R7.4-3
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R4.2-2, R9.3-4
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 36 Somebody else's commits on a swarm branch block the epic, and you decide
+### 48 A used-up account halts its agents, and they continue as if nothing had happened
 
-**Context.** Asked what happens when a colleague pushes to an epic's branch. Nobody is supposed to interfere manually in a swarm branch, mostly because such work stays outside of the specification and the tests.
-**Decision.** When somebody else changes a branch of the swarm, the epic is blocked and you're pinged in the chat. You then have the option that the swarm imports that work. The epic goes through the entire review chain again in that case.
+**Context.** Asked whether work goes on by itself when a usage limit resets before the owner has answered. Reaching a limit is a common occurrence, and it must not make everything fail.
+**Decision.** When the limit of a provider account is reached, all agents that work with it are halted, and nothing fails because of it. The chat pings you to refresh the account. Work goes on by itself when the limit resets, or sooner once you've refreshed the account. Then everything continues as if nothing had happened.
 **Automated.** false
-**Affected.** R9.1-7
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R11.2-2
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 37 A repository that does not require up-to-date branches is accepted
+### 49 Projects take turns when they wait for the same thing
 
-**Context.** When a repository on GitHub doesn't require branches to be up to date before merging, `main` can still move in the moment between the swarm's comparison and GitHub's merge. Asked whether the swarm accepts such a repository. The two answers of `/answer-doubt` differ. The run's answer: accept it, recommend the setting, compare before and after each merge and tell the owner of a difference. The independent agent disagreed: `swarmcafe check` refuses the repository and says how to turn the setting on, since R7.4-2 has no exception.
-**Decision.** A repository on GitHub that doesn't require branches to be up to date is accepted, and `swarmcafe check` recommends that setting. The swarm compares `main` right before each merge, and the epic goes back to CI if it has moved. If `main` moves in the very moment of the merge, the epic is merged all the same, and you're told that `main` isn't exactly what was tested.
+**Context.** Each project has its own order of epics, but the maximum number of coders and the slots for test suites are shared. The rules say only that the next epic is the first one in priority order, not which project goes first when several have work.
+**Decision.** When several projects have work, they take turns, round robin, for free coders and for the slots of test suites. When only one has work, it gets everything. Within a project, its own order holds.
+**Automated.** false
+**Affected.** R8.3-2
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 50 A project can be archived, and an archived one permanently deleted
+
+**Context.** The rules only know the removal of a whole namespace. Asked whether a project can be removed, and what is kept.
+**Decision.** You can archive a project. It moves to the archived projects, which are hidden by default and reached through the settings, where you can unarchive it. There you can also permanently delete it. That deletes the local repository and branches that the swarm keeps for it, with all its data.
+**Automated.** false
+**Affected.** R9.5-1, R9.5-2, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 51 One website for all your projects, and it opens without any
+
+**Context.** The rules give a swarm one project, and `serve` refuses to start without one. A setup flow was proposed for that, which treated setting up a project as something you do once. It isn't, and you don't need a project to open the website.
+**Decision.** The website opens without a project. The sidebar has "Projects" with a (+), as in Slack: it lists your projects, and you add new ones there. The channel #help is shared by all projects, and without a project it's the only place where you can chat.
+**Automated.** false
+**Affected.** R1.2-5, R3.1-4, R10.1-7, R10.3-1
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 52 A project is a Git repository on a remote, never a folder on your machine
+
+**Context.** Until now a project is a folder with a Git repository on your machine, and an address is refused. The swarm manages the code itself and keeps it hidden, and you aren't supposed to interfere with it.
+**Decision.** To add a project, you give its Git repository and select the branch. You can't add a local folder. That the remote works is properly proven when you add it. The swarm's own copy of the code is hidden from you.
+**Automated.** false
+**Affected.** R9.1-8, R9.3-5, T9.1, T7.4
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 53 Provider accounts are managed in Settings, and the chat tells you when one is missing or used up
+
+**Context.** Signing in to Claude was proposed as a part of a setup. But a missing connection or a used-up subscription can come up at any time, and with any provider.
+**Decision.** When a provider has no connection or its subscription ran out, the chat tells you so. When it ran out while in use, the chat asks you to load it up or to connect a different account. Settings has a page for provider connections, where you add providers and manage the ones you have.
+**Automated.** false
+**Affected.** R1.2-5, R10.12-3, R11.2-2, R11.2-6
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 54 `serve` refuses to start without Docker
+
+**Context.** The question was what `serve` does when something it needs is missing. The website opens without a project, but not without Docker.
+**Decision.** Docker is required to start the swarm. Without it, `swarmcafe serve` refuses.
+**Automated.** false
+**Affected.** R1.2-6
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 55 An epic can work in several repositories, the settings repository included
+
+**Context.** `check` and `verify` of an imported project live in the settings repository, where its team could not change them. But an epic often needs that, such as for a new kind of test. Asked who changes them after the import. Not every project is a mono-repo either.
+**Decision.** An epic gets a worktree of the settings repository too, and changes `check` and `verify` there as a part of the epic. Work in several repositories has to be supported anyway, because not every project has only one.
+**Automated.** false
+**Affected.** R4.1-5, R9.4-4
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 56 What goes into a project's repository is in your name
+
+**Context.** Asked who the commits in an imported project are from. Until now each is from an employee, with an address of swarm.cafe, which colleagues would see and some servers refuse.
+**Decision.** What the swarm does in the actual repository of a project and its connected service is in your name.
+**Automated.** false
+**Affected.** R9.1-1
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 57 A project can have several repositories from the start
+
+**Context.** The design built only the ground for projects with several repositories and left them to a later step. Then projects would not be set up properly.
+**Decision.** A project can have several repositories. That is supported from the step that brings several projects, not later.
+**Automated.** false
+**Affected.** R4.10-3, R7.3-1, R7.4-2, R9.1-1, R9.3-1, R9.3-5, R9.4-1, R9.5-2, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 58 An epic is merged only when all of it is reviewed and ready, then in the order that its repositories need
+
+**Context.** Asked how an epic is merged that changed several repositories. Sometimes you have to wait for the official external merge of one repository before the commit for the next one can even be fully prepared. Epics with stages were proposed for that, and then tasks that are merged into `main` ahead of the epic. Both were turned down.
+**Decision.** Nothing of an epic is merged before all of it went through the full review and everything is ready. Then its repositories are merged in the order of their dependencies, and as the specific requirements of the company and the infrastructure demand. What has to happen in between, such as waiting for the external merge of one repository before the commit for the next can be completed, is expressed by the epic's tasks. An epic has no stages.
+**Automated.** false
+**Affected.** R4.1-2, R4.4-2, R4.4-5, R7.4-11, R7.4-12
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 59 A project's requirements for merging and releasing are found by the import
+
+**Context.** The order in which the repositories of an epic are merged depends on requirements of the company and the infrastructure (`decision 58`), so the dev lead has to know them. A text in the settings, completed by the owner, was proposed.
+**Decision.** The specific requirements of a project, such as those of the company and the infrastructure for merging and releasing, are usually discovered automatically or learned during the import.
+**Automated.** false
+**Affected.** R9.3-6, R7.4-11
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 60 A project's employees don't see #help
+
+**Context.** `#help` is shared by all projects, and the assistant says there how each of them is doing. R3.6-1 lets the employees search every message in every channel. Asked whether that includes `#help`. This was ruled by the agreement of `/answer-doubt`'s two answers, not by the owner.
+**Decision.** A project's employees see and search only the channels of their own project. Only you and the assistant read `#help`. You can search everything.
+**Automated.** true
+**Affected.** R3.1-4, R3.2-2, R3.2-3
+**Source.** [Q1](reviews/2026-12-27-step-6b-projects-1.md#Q1%20Whether%20a%20project's%20employees%20see%20#help)
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 61 An epic that waits in the middle of its release lets others through
+
+**Context.** R7.4-6 lets one epic at a time go through CI and Release, and names only an approval as a wait that lets the next one through. An epic with several repositories can also wait for something outside, between two merges (`decision 58`). This was ruled by the agreement of `/answer-doubt`'s two answers, not by the owner.
+**Decision.** While an epic waits in the middle of its release for something outside of the swarm, other epics of the project go through CI and Release, in priority order. Only those that change a repository which the waiting epic still has to merge wait for it.
+**Automated.** true
+**Affected.** R7.4-6
+**Source.** [Q2](reviews/2026-12-27-step-6b-projects-1.md#Q2%20Other%20epics%20while%20one%20waits%20in%20the%20middle%20of%20its%20release)
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 62 The epic that adopts a repository is Ready at once
+
+**Context.** An epic is Ready once you have agreed to it with the product manager (R4.2-3). The approved design has adopting a project start with your word alone, also when you say it to the assistant.
+**Decision.** You adopt a project by saying so. That becomes an epic, which is Ready at once.
+**Automated.** false
+**Affected.** R4.2-2, R4.2-3, R8.4-1, R9.2-1, R9.3-2, R9.3-3, design/README.md
+**Status.** recorded 2026-12-27 · applied 2026-12-28
+
+### 63 A half-merged epic stays in Release when `main` moves
+
+**Context.** R7.4-2 sends an epic back to CI when `main` has moved. An epic with several repositories can have merged one of them already. Asked whether it stays in Release then. The two answers of `/answer-doubt` differ. The run's answer: it stays in Release, since it can't be undone any more and the card shows what has really happened. The independent agent disagreed: it goes back to CI as R7.4-2 says for every epic, only with what isn't merged yet, and the card says which repositories are merged.
+**Decision.** When `main` of a repository has moved and the epic has already merged another one, the epic stays in Release. Only what isn't merged yet is brought up to date and tested again there. Before its first merge, an epic goes back to CI.
 **Automated.** false
 **Affected.** R7.4-2
-**Source.** [Q1](reviews/2026-12-27-step-6-github-1.md#Q1%20Repositories%20that%20don't%20require%20branches%20to%20be%20up%20to%20date)
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Source.** [Q3](reviews/2026-12-27-step-6b-projects-1.md#Q3%20%60main%60%20moves%20while%20an%20epic%20is%20half%20merged)
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 38 You can also have somebody else's commits dropped from a swarm branch
+### 64 A merge that is refused for good blocks the epic
 
-**Context.** Decision 33 says that you can have the swarm import somebody else's commits, but not what happens if you don't want them. This was ruled by the agreement of `/answer-doubt`'s two answers, not by the owner.
-**Decision.** When an epic is blocked because somebody else changed its branch, you choose between importing that work and dropping it. With drop, the swarm puts its own last commit back on the branch and the epic goes on in CI. Nothing is dropped before you say so, and only the commits you were told about.
+**Context.** R7.4-2 sends an epic back to CI when its merge is blocked. When the remote refuses it for a reason that another run can't change, such as a protected branch or missing access, that would go round without end. This was ruled by the agreement of `/answer-doubt`'s two answers, not by the owner.
+**Decision.** When a merge is refused for a reason that neither the team nor another CI run can change, such as a protected branch or missing access, the epic is Blocked and you're asked. After your answer, the merge is tried again.
 **Automated.** true
-**Affected.** R9.1-7
-**Source.** [Q2](reviews/2026-12-27-step-6-github-1.md#Q2%20Dropping%20somebody%20else's%20commits%20from%20a%20swarm%20branch)
-**Status.** recorded 2026-12-27 · applied 2026-12-27
+**Affected.** R7.4-2, R7.4-13
+**Source.** [Q4](reviews/2026-12-27-step-6b-projects-1.md#Q4%20A%20merge%20that%20the%20remote%20refuses%20for%20good)
+**Status.** recorded 2026-12-27 · applied 2026-12-28
 
-### 39 Two versions of a file that the suite writes are no conflict
+### 65 A task works in one repository, and epics and stories name none
 
-**Context.** A file that the whole suite writes and that the project's settings name, such as `dvc.lock`, is changed both in an epic and in a newer `main`. Asked whether that is a conflict that sends the epic back to implementation (R7.4-3). The run's answer: no conflict, the version of `main` is taken and the suite writes the file anew; only for the named files, never for protected ones, and only where the suite runs on your machine. The independent agent of `/answer-doubt` gave no answer in two tries, because the title of a commit had already told it the run's answer. That counts as disagreed.
-**Decision.** When `main` has a newer version of a file that the project's settings name as written by the suite, that is no conflict. The swarm takes the version of `main`, the suite runs again and writes the file anew, and the epic goes on in CI with the approval it has. This is only possible where the suite runs on your machine, and any other conflict still sends the epic back to implementation.
-**Automated.** overruled by 40
-**Affected.** R7.4-3
-**Source.** [Q3](reviews/2026-12-27-step-6-github-1.md#Q3%20Two%20versions%20of%20a%20file%20that%20the%20suite%20writes)
-**Status.** recorded 2026-12-28 · applied 2026-12-28
-
-### 40 There are no special files: a conflict is a conflict
-
-**Context.** Decision 39 made an exception for files that the whole suite writes itself, such as `dvc.lock`, which the project's settings had to name: two versions of one were no conflict. The owner overruled it: nobody puts files into the settings, and the owner does not even know which files the project has. There is no difference to any other conflict, and there are no special files: a file is in Git or it is not. This replaces decision 39.
-**Decision.** There are no special files. If a file is in Git and both an epic and a newer `main` have changed it, that is a conflict like any other, and it has to be resolved. The settings name no files that the suite writes.
+**Context.** Asked what happens to a half-merged epic when the rest of it needs more work, it was proposed that its card says which repositories are merged. The record also let one task change several repositories.
+**Decision.** The epic is a product ticket, like its stories, and neither cares which repository something is in. Tasks are the level where you see the repository, and each focuses on one. An epic that needs several repositories has several tasks for them, which move individually.
 **Automated.** false
-**Affected.** R7.4-3
-**Source.** [Q3](reviews/2026-12-27-step-6-github-1.md#Q3%20Two%20versions%20of%20a%20file%20that%20the%20suite%20writes)
+**Affected.** R4.1-6
 **Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 66 You sign in to GitHub with an app or with your own account
+
+**Context.** Replaces `decision 56` for the sign-in: it was read as if everything in the connected service always has to be in your name, and removing the sign-in with an app was proposed. The owner had only said that companies may require it.
+**Decision.** Both ways to sign in to GitHub stay, with an app and with your own account. A company may require that the swarm works in your name, and that's what your own account is for.
+**Automated.** false
+**Affected.** R9.1-9
+**Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 67 A repository's own CI has to pass before that repository is merged, not before the first merge
+
+**Context.** `decision 58` merges nothing before everything is ready. But the CI of `web` can't pass before `api` is merged when it needs the new `api`, so an epic that waited for every CI first could never be merged.
+**Decision.** An epic is ready to be merged when all its reviews and approvals are there and the whole suite passed with all its repositories together. The CI of a repository has to pass before that repository is merged. Those it depends on are merged first and don't wait for it.
+**Automated.** false
+**Affected.** R7.4-1, R7.4-11
+**Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 68 After its first merge, an epic stays in Release whatever comes up
+
+**Context.** `decision 63` only covers a `main` that has moved. A conflict, requested changes, commits of somebody else or a real problem in CI send an epic back to an earlier step, also when a part of it is merged already. Asked about all of these, the owner said that this is the business of the tasks, which move individually, and not of the epic.
+**Decision.** Once a part of an epic is merged, it stays in Release. A conflict, a requested change, imported commits of somebody else or a real problem in CI become further tasks of the repository concerned. Each goes through the reviews, check and the whole suite before that repository is merged.
+**Automated.** false
+**Affected.** R7.4-3, R7.4-7, R7.4-14, R9.1-7
+**Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 69 The epic that fixes failing tests is Ready at once and comes before all others
+
+**Context.** `decision 47` makes fixing the tests the first epic of an imported project, but an epic is only Ready once you have agreed to it. From the approved design.
+**Decision.** The epic that fixes the tests which already fail in an imported project is Ready without your yes. No other epic of the project starts until it's merged or cancelled.
+**Automated.** false
+**Affected.** R4.2-3, R9.3-4
+**Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 70 A large change that is asked for on the merge request changes the stories first, with your yes
+
+**Context.** Stories change only before their epic starts, or when the product manager reviews the finished epic. But the owner said that a comment which changes the direction needs their approval and may have to go through a new design (`decision 46`).
+**Decision.** When you agree to a large change that somebody asked for on the merge request, the product manager changes the stories with you first. Then the dev lead plans the tasks from them.
+**Automated.** false
+**Affected.** R4.2-7, R7.4-9
+**Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 71 Only a project with one repository can turn off verify on your machine
+
+**Context.** A project with its own CI can turn off verify on your machine. But with several repositories, the whole suite has to pass with all of them together (`decision 67`), and no repository's own CI has them all. Settled by `decision 67`.
+**Decision.** Verify on your machine can only be turned off for a project with one repository. With several, it always runs there.
+**Automated.** true
+**Affected.** R8.5-1, R8.5-3
+**Status.** recorded 2026-12-28 · applied 2026-12-28
+
+### 72 The older rules follow what several repositories, importing and adopting changed
+
+**Context.** Settled from the docs, by the review of the finished branch: five rules still say what held before the decisions of this step. R4.4-1 sends every task through Code Review, QA Review and Release, but the tasks for between the merges of an epic (R4.4-2, R7.4-12) include merges and waits, which nobody writes code for. R4.2-8 has every epic come from a thread in `#product`, but R4.2-2 names epics that come from an import, an adoption or an improvement. R4.1-6 says that epics are about the product whatever repository something is in, but the epic of R9.3-2 is about one repository. R2.1-10 lists what the assistant does without the adoption that R9.3-2 lets you ask it for. R9.2-3 has the protected files change with a story only in the review of the finished epic, but stories also change after a large change that you agreed to (R4.2-7, R7.4-9).
+**Decision.** A merge or a wait between an epic's merges goes from Ready For Implementation to Done, without Code Review and QA Review. Only an epic that you agree on with the product manager is created from a thread in `#product`. The epic that adopts a repository names it. The assistant also starts the adoption of a repository when you ask for it. When a story changes after a large change that you agreed to, the product manager changes the protected files with it, as in the review of the finished epic.
+**Automated.** true
+**Affected.** R4.4-1, R4.2-8, R4.1-6, R2.1-10, R9.2-3
+**Status.** recorded 2026-12-30 · applied 2026-12-30

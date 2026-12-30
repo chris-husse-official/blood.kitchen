@@ -6,11 +6,11 @@ aren't read, searched or cited, unless you're deliberately looking into the past
 
 ## Vision
 
-swarm.cafe gives you a small team of AI employees that you talk to in a chat, and whose work you see on a board:
-swarm.cafe's own, or the ones you already use. You say what you want, and the team plans it, builds it, reviews it,
-tests it and merges it. The work passes between roles, as in a real team, and every card shows what has really happened.
-You never have to look at the code, manage the repository or watch over capacity. When there's nothing to do, no agent
-works and nothing is spent.
+swarm.cafe gives each of your projects a small team of AI employees that you talk to in a chat, and whose work you see
+on a board: swarm.cafe's own, or the ones you already use. You say what you want, and the team plans it, builds it,
+reviews it, tests it and merges it. The work passes between roles, as in a real team, and every card shows what has
+really happened. You never have to look at the code, manage the repository or watch over capacity. When there's nothing
+to do, no agent works and nothing is spent.
 
 swarm.cafe is built with swarm.cafe.
 
@@ -36,7 +36,7 @@ Your part is to create tickets, answer the product manager, and approve or deny 
 | [T06 From task to merge](T06-from-task-to-merge.md) | Building, reviewing and merging a task. |
 | [T07 The whole epic](T07-the-whole-epic.md) | The epic's review, CI and release. |
 | [T08 Isolation and limits](T08-isolation-and-limits.md) | What swarms and agents are kept away from. |
-| [T09 The repository](T09-the-repository.md) | How the swarm manages the project's code. |
+| [T09 The repository](T09-the-repository.md) | How the swarm manages a project's code, how a project is imported, adopted, archived and deleted, and where the settings are kept. |
 | [T10 The website](T10-the-website.md) | Everything the swarm knows: chat, board, activity, workflow, runs, speed and settings. |
 | [T11 Interruptions and failures](T11-interruptions-and-failures.md) | What happens when something stops or fails. |
 | [T12 Keeping work flowing](T12-keeping-work-flowing.md) | The engineering manager, time limits and improvements. |
@@ -46,12 +46,16 @@ Your part is to create tickets, answer the product manager, and approve or deny 
 | Word | Meaning |
 |---|---|
 | you, the owner | The person the swarm works for. In the chat you're `human`. |
-| employee | An AI member of the team. |
+| employee | An AI member of a team, or the assistant. |
+| assistant | The employee outside of the projects who helps you with swarm.cafe itself. |
 | role | What an employee is responsible for, such as product manager or coder. |
-| swarm | A team with its chat, tickets and project. |
+| swarm | Your projects with their teams, and what all of them share. |
 | namespace | The name that keeps one swarm apart from the others. |
-| project | The repository the swarm works on. |
-| board | Where the swarm's tickets are: its own board, or a connected task tool. |
+| project | One or several repositories the swarm works on, with a team, a chat, a board and settings of their own. |
+| imported project | A project as it is after you add it, with nothing for the swarm in its repositories. |
+| adopted repository | A project's repository that supports the swarm, also when it was created with the swarm. |
+| settings repository | Where the swarm keeps the settings of your projects (T9.4). |
+| board | Where a project's tickets are: its own board, or a connected task tool. |
 | run | An agent doing one step of the work or giving one answer. |
 | finding | One problem found in a review: what, where, and what would fix it. |
 | round | One pass of review, and the fixes that follow it. |

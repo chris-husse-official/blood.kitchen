@@ -67,6 +67,18 @@ def bring_up_to_date(
     return Migrated(before, after, copy)
 
 
+def copied(path: Path, copies: Path, now: datetime, chain: Chain = CHAIN) -> Path:
+    """The copy of a database before anything is done with it. One that is the same as the latest copy has that.
+
+    Raises `NoCopy`, and what `version_of` raises."""
+    with closing(sqlite3.connect(path, isolation_level=None)) as con:
+        version = version_of(con, chain)
+        try:
+            return _copied(con, copies, now, version)
+        except (OSError, sqlite3.OperationalError) as error:
+            raise NoCopy(f"{path} couldn't be copied to {copies}: {error}. Nothing in it has changed") from error
+
+
 def latest_copy(copies: Path, versions: Collection[int]) -> Path | None:
     """The one that was made last of a database with one of these versions."""
     there: list[tuple[str, int, Path]] = []

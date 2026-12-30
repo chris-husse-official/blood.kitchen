@@ -49,8 +49,8 @@ def main(words: list[str]) -> None:
             pass
         case _:
             sys.exit(f"error: these arguments aren't known here: {words}")
-    folder = Path(os.environ["HOME"], ".acpx")
-    folder.mkdir(exist_ok=True)
+    folder = Path(os.environ["HOME"], ".acpx", "sessions")
+    folder.mkdir(parents=True, exist_ok=True)
     match asked:
         case ["sessions", "new", "--name", name]:
             new = _begun(command).ask("session/new", cwd=os.getcwd(), mcpServers=[])

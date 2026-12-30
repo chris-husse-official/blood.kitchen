@@ -15,7 +15,7 @@ from tests.support.swarms import HAND_IN, SwarmUnderTest, plan
 
 ENGLISH = "Use British English"
 # plain code, and the short requests to a model
-NOT_AGENTS = {"main", "suite", "project_ci", "draft", "release", "decision", "wake"}
+NOT_AGENTS = {"main", "suite", "project_ci", "draft", "release", "merge", "decision", "wake"}
 
 
 def quiet(there: SwarmUnderTest) -> None:
@@ -47,7 +47,7 @@ def test_everybody_who_works_on_an_epic_gets_them(running_swarm: SwarmUnderTest)
         assert has_it(told), told
         asked = re.search(r"^## Your request\n\n(\w+)", told, re.MULTILINE)
         done.add(kinds[asked[1] if asked else ""])
-    assert done | {"conflict", "session"} | NOT_AGENTS == set(get_args(Kind.__value__))
+    assert done | {"conflict", "session", "stories"} | NOT_AGENTS == set(get_args(Kind.__value__))
 
 
 @pytest.mark.rule("R3.4-1")

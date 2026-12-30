@@ -13,6 +13,11 @@ WORKFLOW = (shapes.MODELS / "workflow.tla").read_text()
 ASSUMPTIONS = names.assumptions(shapes.MODELS / "workflow.tla") | names.assumptions(shapes.MODELS / "epics.tla")
 
 
+# what a limit can refuse in Release, before and after the first merge
+IN_RELEASE = {name for name in names.actions(shapes.MODELS / "workflow.tla") if name.endswith("HalfWay")}
+IN_RELEASE |= {"EpicMainMoved", "EpicInterfered", "EpicAsk", "EpicClash", "EpicChangesWanted"}
+
+
 def assert_holds(result: tlc.TlcResult) -> None:
     assert (result.ok, result.violated, result.deadlock) == (True, None, False), result.output
 
@@ -32,6 +37,7 @@ def test_a_shape_is_written_as_the_model_reads_it():
         "ShapeDeps == {<<2, 1>>}",
         "ShapeRequiresCI == {3}",
         "ShapeOwner0 == <<1, 1, 2, 0, 0>>",
+        'ShapeKind == <<"work", "work", "work", "work", "work">>',
     ):
         assert line in text.splitlines()
 
@@ -44,29 +50,37 @@ def test_a_shape_that_cannot_be_planned_is_refused():
 
 
 @pytest.mark.tlc
-@pytest.mark.parametrize("shape", [shapes.SMALL, shapes.LARGER, shapes.TODAY], ids=["small", "larger", "today"])
+@pytest.mark.parametrize(
+    "shape", [shapes.SMALL, shapes.LARGER, shapes.TODAY, shapes.RELEASE], ids=["small", "larger", "today", "release"]
+)
 def test_the_ticket_workflow_keeps_every_assumption(shape: shapes.Shape):
     assert_holds(shapes.search(shape, bounded=False, checks=shapes.checks_of("workflow.cfg")))
 
 
 @pytest.mark.tlc
 @pytest.mark.finishes
-def test_every_epic_finishes():
-    shape = replace(shapes.TODAY, max_findings=1)
+@pytest.mark.parametrize("shape", [replace(shapes.TODAY, max_findings=1), shapes.RELEASE], ids=["today", "release"])
+def test_every_epic_finishes(shape: shapes.Shape):
     assert_holds(shapes.search(shape, bounded=True, checks=shapes.checks_of("workflow-finishes.cfg")))
 
 
 @pytest.mark.tlc
 @pytest.mark.finishes
-def test_several_epics_keep_every_assumption():
-    assert_holds(tlc.run(shapes.MODELS / "epics.tla", (shapes.MODELS / "epics.cfg").read_text()))
+@pytest.mark.parametrize("changes", ["Apart", "Together"])
+def test_several_epics_keep_every_assumption(changes: str):
+    """When they change different repositories, and when all of them have only the same one."""
+    cfg = (shapes.MODELS / "epics.cfg").read_text()
+    assert cfg.count("Changes <- Apart") == 1
+    assert_holds(tlc.run(shapes.MODELS / "epics.tla", cfg.replace("<- Apart", f"<- {changes}")))
 
 
 @pytest.mark.tlc
 def test_every_action_is_taken_and_has_its_own_name(tmp_path: Path):
-    dump = tmp_path / "small.dot"
-    assert_holds(shapes.search(shapes.SMALL, bounded=False, checks=[], dump=dump))
-    taken = set(re.findall(r'^-?\d+ -> -?\d+ \[label="(\w+)"', dump.read_text(), re.M))
+    taken = set[str]()
+    for name, shape in (("small", shapes.SMALL), ("release", shapes.RELEASE)):
+        dump = tmp_path / f"{name}.dot"
+        assert_holds(shapes.search(shape, bounded=False, checks=[], dump=dump))
+        taken |= set(re.findall(r'^-?\d+ -> -?\d+ \[label="(\w+)"', dump.read_text(), re.M))
     assert taken - {"Next"} == names.actions(shapes.MODELS / "workflow.tla")
 
 
@@ -77,15 +91,22 @@ def test_every_action_is_taken_and_has_its_own_name(tmp_path: Path):
         (shapes.SMALL, False, names.actions(shapes.MODELS / "workflow.tla")),
         (shapes.SMALL, True, names.actions(shapes.MODELS / "workflow.tla")),
         (shapes.LARGER, False, {"StoryCancel", "TaskCancel", "WorkProductFinds"}),  # what other stories can add
+        (shapes.RELEASE, False, IN_RELEASE),
+        (shapes.RELEASE, True, IN_RELEASE),
     ],
-    ids=["small", "small-bounded", "larger"],
+    ids=["small", "small-bounded", "larger", "release", "release-bounded"],
 )
 def test_limited_is_what_only_a_limit_refuses(tmp_path: Path, shape: shapes.Shape, bounded: bool, actions: set[str]):
     """What only a copy of the model without limits can do has to be in `Limited`, and nothing else."""
     free = WORKFLOW.replace("MODULE workflow", "MODULE unlimited")
-    for limit in ("Room(kept, new, used)", "MaySetBack"):
+    without = {
+        "Room(kept, new, used)": "TRUE",
+        "MaySetBack": "TRUE",
+        "NextFree": r"CHOOSE k \in FollowUps : k \in Free \/ Free = {}",  # there is always one
+    }
+    for limit, value in without.items():
         free, changed = re.subn(
-            rf"^{re.escape(limit)} == .*$", lambda _, limit=limit: f"{limit} == TRUE", free, flags=re.M
+            rf"^{re.escape(limit)} == .*$", lambda _, line=f"{limit} == {value}": line, free, flags=re.M
         )
         assert changed == 1
     arguments = {

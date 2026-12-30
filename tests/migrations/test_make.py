@@ -14,7 +14,7 @@ from migrations import make as making
 from migrations.make import SEEDS, make
 from migrations.prove import NotProved
 from migrations.tools import ROOT
-from swarm_cafe.store.versions import Chain, shape_of
+from swarm_cafe.store.versions import CHAIN, SHARED_CHAIN, Chain, shape_of
 from tests.migrations.conftest import SMALL
 
 ROLE = "  role TEXT NOT NULL,\n"
@@ -260,6 +260,27 @@ def test_main_is_looked_at_where_the_branch_left_it(tmp_path: Path, monkeypatch:
     in_main = making._main_has(Chain(tmp_path / "versions", tmp_path / "schema.sql"))
     assert in_main is not None
     assert [number for number in range(1, 6) if in_main(number)] == [1, 2]
+
+
+def test_a_first_version_that_isnt_in_main_is_only_a_snapshot(coder: Coder):
+    """No swarm has a database with it."""
+    coder.in_main = set()
+    coder.changes(SIZED)
+    assert coder.runs() == 0 and coder.text("0001.sql") == SIZED and coder.files() == set()
+    assert "Version 1 is saved" in coder.said and coder.recorded == []
+    assert coder.runs() == 0 and "hasn't changed" in coder.said
+
+
+def test_the_command_makes_versions_of_both_schemas(monkeypatch: pytest.MonkeyPatch):
+    made: list[Chain] = []
+
+    def makes(chain: Chain, **_: object) -> int:
+        made.append(chain)
+        return int(chain == CHAIN)
+
+    monkeypatch.setattr(making, "make", makes)
+    assert making.main([]) == 1
+    assert made == [CHAIN, SHARED_CHAIN]
 
 
 def test_without_main_it_says_what_to_do(
