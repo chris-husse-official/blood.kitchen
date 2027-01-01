@@ -1,0 +1,127 @@
+/// How Docker is asked, with a stand-in for its program. What it makes of that is in containers_real.blood.
+namespace tests.docker_commands
+
+const DOCKER: str = "#!/bin/sh
+here=$${0%/*}
+for one in \"$$@\"; do printf '%s\\0' \"$$one\" >> \"$$here/asked\"; done
+printf '\\n\\0' >> \"$$here/asked\"
+if [ -e \"$$here/broken\" ]; then
+    echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2
+    exit 1
+fi
+case \"$$1 $$2 $$3\" in
+    version*) echo 29.9.2 ;;
+    build*) echo '#1 the setup' ;;
+    'image inspect'*) echo '{\"/data\": {}}' ;;
+    'image ls --format='*) echo one:latest ;;
+    ps*|'network ls'*) echo one ;;
+    'container inspect'*) echo true ;;
+    *) case \" $$* \" in *' sh -c '*) echo \"it says $$SECRET\"; exit 3 ;; esac ;;
+esac
+"
+
+/// A folder with it, and the variables with which it's found.
+priv fn programs(root: str) -> Vec<(str, str)> needs { sys.Linux, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "programs")
+    sys.make_folders(folder)?
+    sys.write_new(std.path.join(folder, "docker"), std.bytes.of_str(DOCKER), 0o755)?
+    run.machine.with(sys.all_variables(), [("PATH", "$folder:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")])
+}
+
+/// The number that an image has is another one, since other programs are in it.
+priv fn unnumbered(word: str) -> str {
+    let from = (try word.find("swarm-cafe:")).ok() ?? return word.clone()
+    "${word[0..from]}swarm-cafe:<its number>${word[from + 27..word.len()]}"
+}
+
+/// What it was asked, as the recordings have it. Asked for the end of a job twice in a row, it counts once.
+priv fn asked(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let user = sys.user_numbers()?
+    let all: Vec<str> = []
+    let words: Vec<str> = []
+    for word in sys.text_of(sys.read(std.path.join(root, "programs/asked"))?).split("\0") {
+        if word != "\n" {
+            words.push(unnumbered(word).replace(root, "<folder 2>").replace("--user=${user.0}:${user.1}", "--user=1000:1000"))
+            continue
+        }
+        if words[0] == "build" { words[words.len() - 1] = "<folder 1>" }
+        let line = std.text.join(words, " | ")
+        if !line.contains("${run.INSIDE} | end") || all.is_empty() || all[all.len() - 1] != line { all.push(line) }
+        words = []
+    }
+    all
+}
+
+/// The same of the first version. Its programs in the container were others.
+priv fn recorded(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all: Vec<str> = []
+    for line in tests.outside.file("tests/said/runner/docker_commands/$name.jsonl")?.lines() {
+        let said = std.json.Value.parse(line)?
+        let .Some(what) = said.get_view("what") else { continue }
+        let .Some(list) = what.get_view("arguments") else { continue }
+        let words: Vec<str> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(one) { words.push(unnumbered(one.as_str() ?? "")) } }
+        let its = std.text.join(words, " | ")
+        all.push(its.replace("/usr/bin/python3 | -I | /opt/swarm/inside/end.py", "${run.INSIDE} | end").replace("/usr/bin/python3 | -I | /opt/swarm/inside/live.py", "${run.INSIDE} | live"))
+    }
+    all
+}
+
+@tag("slow")
+test "from an image to the end of its containers" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            let project = std.path.join(root, "a, project")
+            sys.make_folders(project)?
+            provide { run.docker.Real(programs(root)?) } {
+                let whose = run.Whose { swarm: "default", project: .Some("shop") }
+                assert run.Docker.problems().is_empty()
+                let image = run.Docker.build(whose, projects.settings.Tools { base: "debian", setup: ["RUN true"], caches: [("CARGO_HOME", "cargo")] })?
+                assert image.volumes == ["/data"]
+                let mounts: Vec<run.Mount> = [run.Mount { source: project.clone(), writable: true }, run.Mount { source: project.clone(), target: .Some("/fixed") }]
+                let container = run.Docker.begin(whose, "coder-1", std.path.join(root, "agent"), mounts, image)?
+                let job = run.Job {
+                    name: "run-5", command: ["sh", "-c", "echo"], folder: project.clone(), variables: [("PLAIN", "a value")]
+                    secrets: [("SECRET", "not in a command line")], says: .File(std.path.join(root, "said"))
+                }
+                assert tests.real.ended(container, job)? == tests.real.Ended { code: 3, lines: ["it says not in a command line"] }
+                assert run.Docker.is_there(container)
+                run.Docker.clear(container)?
+                run.Docker.stop(container)
+                assert run.Docker.clean(whose)? == ["one", "one"] && run.Docker.remove_images(whose)? == ["one:latest"]
+                assert asked(root)? == recorded("from_an_image_to_the_end_of_its_containers")?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a container for all projects" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            provide { run.docker.Real(programs(root)?) } {
+                let whose = run.Whose { swarm: "default" }
+                let image = run.Docker.build(whose, projects.settings.Tools { base: "debian", setup: [], caches: [] })?
+                run.Docker.stop(run.Docker.begin(whose, "thinker", std.path.join(root, "agent"), [], image)?)
+                assert asked(root)? == recorded("a_container_for_all_projects")?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "docker is not running" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            let variables = programs(root)?
+            sys.write(std.path.join(root, "programs/broken"), [])?
+            provide { run.docker.Real(variables) } {
+                let whose = run.Whose { swarm: "default", project: .Some("shop") }
+                let wrong = run.Docker.problems()
+                assert wrong.len() == 1 && wrong[0].contains("it isn't running. Start Docker")
+                assert (try run.Docker.clean(whose)) is .Err(_)
+                assert asked(root)? == recorded("docker_is_not_running")?
+            }
+        }?
+    }
+}

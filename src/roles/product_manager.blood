@@ -1,0 +1,398 @@
+/// The product manager starts epics, reviews them when they're built, and alone changes protected files.
+namespace roles.product_manager
+
+const WRITE: str = "Use `swarm epic <file> --agreed \"<the owner's words>\"`, only after a clear yes to exactly what is in it."
+const EPIC: str = "Use `swarm epic <file>`. `--for <message>` says which message a new one comes from."
+const ORDER: str = "Use `swarm order <epic> <epic>…`, the first one first. They swap their places."
+const CANCEL: str = "Use `swarm cancel <number> \"<why>\"`, for an epic or a story. `--owner-knows`: the owner knows what stays."
+const START: str = "`swarm start` takes nothing else. When something has to be settled first, use `swarm ask`."
+const PROTECT: str = "Use `swarm protect --message \"<what you changed>\"`."
+const AGREED: str = "Use `swarm agreed <epic> \"<the owner's words>\"`, only when that was a clear yes."
+const AGREED_HERE: str = "Use `swarm agreed \"<the owner's words>\"`, only when that was a clear yes."
+const ADOPT: str = "Use `swarm adopt <repository>`. The name can be left out when the project has only one."
+const PLANNED: str = "A coder will have to put that right"
+const WITH_A_FINDING: str = "A coder puts that right only when your review has a finding for it, so hand one in"
+const TURN_DOWN: str = "Use `swarm turn-down <number of the change> \"<the owner's words>\"`, only after a clear no to it."
+
+// ---- what it can do with epics in every request ---------------------------------------------------------------------
+
+/// `wishes`: one new message of each place that it's about, where a new epic can come from. `writes`: the epic is being
+/// built, and gets what the owner agreed to. That ends the work.
+pub fn epic(shop: run.Shop, wishes: Vec<i64>, writes: bool, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let wrong = run.commands.Problems.of(EPIC)
+    let given = run.commands.split(mut wrong, words, if writes { ["--for", "--agreed"] } else { ["--for"] }, [])
+    let wished_in: Option<i64> = .None
+    if given.last("--for") is .Some(value) {
+        wished_in = run.commands.as_number(value)
+        if wished_in.is_none() { wrong.is_misused("${sys.quoted(value)} isn't the number of a message") }
+    }
+    wrong.done()?
+    let there = roles.forms.epic(run.Run.file(roles.shared.only_file(given.alone, EPIC)?)?)?
+    if there.ticket.is_none() && wished_in.is_none() && !wishes.is_empty() {
+        if wishes.len() > 1 { wrong.is_misused("this session is about several threads or tickets, so say which message it comes from") }
+        wrong.done()?
+        wished_in = .Some(wishes[0])
+    }
+    let words_of_owner = roles.shared.together(given.values("--agreed")[..])
+    let agreed: Option<str> = if words_of_owner.is_empty() { .None } else { .Some(words_of_owner) }
+    // which approval it needs is decided now, and later settings don't change it
+    let its = core.WriteEpic { id: run.Run.id("epic"), approval: shop.settings.approval, wished_in, agreed: agreed.clone(), ..there.clone() }
+    let ending = if agreed.is_some() { roles.shared.handed_in("the product manager changed the stories as the owner agreed") } else { run.moved_on() }
+    let done = roles.shared.hands_on(.WriteEpic(its), ending)?
+    let .Some(event) = done.event else { return run.channel.over() }
+    if agreed.is_some() {
+        sys.Points.reached("epic written")
+        return roles.shared.finished("Epic ${there.ticket ?? 0} is changed.")
+    }
+    if !done.goes_on { return run.channel.over() }
+    sys.Points.reached("epic written")
+    let created = shop.desk.ask({ mut o => o.core.created(event)? })?
+    let .Some(number) = there.ticket else {
+        return roles.shared.ok("It's epic ${created[0]}, with ${stories(created.slice(1, created.len()))}. The owner is asked to agree to it.")
+    }
+    let new = if created.is_empty() { "" } else { " It has ${stories(created)} now." }
+    roles.shared.ok("Epic $number is changed.$new What changed needs the owner's yes.")
+}
+
+priv fn stories(numbers: Vec<i64>) -> str {
+    if numbers.len() == 1 { "the story ${numbers[0]}" } else { "the stories ${run.commands.listed(["$one" for one in numbers])}" }
+}
+
+pub fn order(words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let wrong = run.commands.Problems.of(ORDER)
+    let epics: Vec<i64> = []
+    for word in words {
+        if run.commands.as_number(word) is .Some(number) { epics.push(number) } else { wrong.is_misused("${sys.quoted(word)} isn't the number of an epic") }
+    }
+    if words.len() < 2 { wrong.is_misused("an order needs two epics or more") }
+    let given = core.Reorder { id: run.Run.id("order"), epics }
+    wrong.add_all(run.Run.refusals(.Reorder(given.clone()))?)
+    wrong.done()?
+    if roles.shared.hands_on(.Reorder(given))?.event.is_none() { return run.channel.over() }
+    roles.shared.ok("They come in this order now: ${std.text.join(words, ", ")}.")
+}
+
+pub fn cancel(words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let wrong = run.commands.Problems.of(CANCEL)
+    let given = run.commands.split(mut wrong, words, [], ["--owner-knows"])
+    let first = if given.alone.is_empty() { "" } else { given.alone[0].clone() }
+    let .Some(number) = run.commands.as_number(first) else { fail run.Misused { usage: CANCEL } }
+    let why = roles.shared.together(given.alone[1..given.alone.len()])
+    if why.is_empty() { wrong.is_misused("the reason is missing") }
+    let its = core.Cancel {
+        id: run.Run.id("cancel")
+        ticket: number
+        role: core.PRODUCT_MANAGER
+        text: .Some(why.clone())
+        knows_what_stays: given.has("--owner-knows")
+    }
+    wrong.add_all(run.Run.refusals(.Cancel(its.clone()))?)
+    wrong.done()?
+    let done = roles.shared.hands_on(.Cancel(its), roles.shared.handed_in("the product manager cancelled $number: $why"))?
+    if done.event.is_none() { return run.channel.over() }
+    let said = "Ticket $number is cancelled, once a merge in it that has begun is finished."
+    if done.goes_on { roles.shared.ok(said) } else { roles.shared.finished(said) }
+}
+
+// ---- protected files, and what the owner said about the epic, while its commit is checked out -----------------------
+
+/// What isn't committed would be gone without a word, so it's a problem.
+pub fn left(shop: run.Shop, job: roles.Job, commit: str) -> Vec<str> needs { repo.Here } fails { repo.Failed } {
+    let files = shop.w().protected(commit, shop.w().tree(job.ticket.epic)?, shop.settings.protected)?
+    if files.is_empty() { return [] }
+    ["you changed ${std.text.join(files, ", ")}. Commit that with `swarm protect` first, or put it back as it was"]
+}
+
+pub fn agreed(job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let text = roles.shared.together(words[..])
+    if text.is_empty() { fail run.Misused { usage: AGREED_HERE } }
+    let done = roles.shared.hands_on(.Agree(core.Agree { id: run.Run.id("agreed"), ticket: job.ticket.epic, text }))?
+    if done.event.is_none() || !done.goes_on { return run.channel.over() }
+    roles.shared.ok("It's noted that the owner agreed to the epic and its stories as they are now.")
+}
+
+priv fn message(mut wrong: run.commands.Problems, words: Vec<str>) -> str {
+    let given = run.commands.split(mut wrong, words, ["--message"], [])
+    wrong.unknown(given.alone)
+    roles.shared.the_message(mut wrong, given)
+}
+
+/// Moves `commit`, which is checked out, to the new one.
+pub fn protect(shop: run.Shop, job: roles.Job, mut commit: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (w, epic, work, onto) = (shop.w(), job.ticket.epic, job.work.clone(), commit.clone())
+    let wrong = run.commands.Problems.of(PROTECT)
+    let text = message(mut wrong, words)
+    let tree = w.tree(epic)?
+    wrong.add_all(w.refusals_of_protected(onto, tree, shop.settings.protected)?)
+    wrong.done()?
+    let (failed, said_of_it) = match checked(shop, tree, if job.does == .ReviewsEpic { WITH_A_FINDING } else { PLANNED })? {
+        .NoResult(reply) => return reply.clone()
+        .Said { failed, about } => (failed.clone(), about.clone())
+    }
+    let done = run.undecided() {
+        let sha = w.commit_protected(epic, work.id, work.employee, text, tree)?
+        // Without this line, nobody would know after a crash what the commit on the branch is
+        let said: Vec<(str, std.json.Value)> = [
+            ("onto", run.json.text(onto))
+            ("sha", run.json.text(sha))
+            ("files", run.json.texts(w.changed(onto, sha)?))
+            ("check_failed", run.json.maybe(failed))
+        ]
+        run.Run.note("protect", said)?
+        let .Some(given) = protected_changed(w, epic, work, run.json.object(said))? else { fail moved() }
+        w.move_to(epic, sha)?
+        commit = sha
+        sys.Points.reached("protected committed")
+        roles.shared.hands_on(.ProtectedChanged(given))?.goes_on
+    }?
+    if done ?? false { roles.shared.ok("It's committed.$said_of_it") } else { run.channel.over() }
+}
+
+priv fn moved() -> repo.Failed { .Git { why: "the epic's branch has moved meanwhile" } }
+
+enum Checked {
+    /// What check says when it fails, which doesn't refuse anything here, and what the agent is told about it.
+    Said { failed: Option<str>, about: str }
+    /// None that counts.
+    NoResult(run.channel.Reply)
+}
+
+/// `who_fixes`: how it goes on when check fails with what was changed.
+priv fn checked(shop: run.Shop, tree: str, who_fixes: str) -> Checked needs { roles.Here } fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+    let (done, now) = run.Run.gate(run.CHECK, tree)?
+    if done is .Some(result) {
+        if result.has_no_result() { return .NoResult(roles.shared.no_result(result, "Check")) }
+        if !result.ok {
+            let failed = run.output(result)
+            return .Said { failed: .Some(failed.clone()), about: " But check fails with it. $who_fixes:\n\n$failed${roles.shared.also_changed(shop, tree, now)?}" }
+        }
+    }
+    if now != tree { return .NoResult(roles.shared.files_changed(shop, "Nothing is handed in yet", tree, now, "use `swarm protect` again")?) }
+    .Said { failed: .None, about: "" }
+}
+
+// ---- the kinds of work ----------------------------------------------------------------------------------------------
+
+/// An epic that has room. It starts, or the owner is asked.
+pub fn start(shop: run.Shop, job: roles.Job, commit: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (epic, work) = (job.ticket.epic, job.work.clone())
+    let wrong = run.commands.Problems.of(START)
+    wrong.unknown(words)
+    wrong.add_all(left(shop, job, commit)?)
+    if shop.desk.ask({ mut o => o.core.not_agreed(epic)? })? is .Some(missing) { wrong.add(missing) }
+    let given = core.CheckedAgainstMain { id: "work-${work.id}-start", ticket: job.ticket.id, employee: .Some(work.employee.clone()), work: .Some(work.id) }
+    wrong.add_all(run.Run.refusals(.CheckedAgainstMain(given.clone()))?)
+    wrong.done()?
+    roles.shared.hands_in(.CheckedAgainstMain(given), roles.shared.handed_in("the product manager started it"), "It's started")?
+}
+
+/// A conflict with main in protected files. Nobody else may change those. `commit`: the epic without main.
+pub fn solve(shop: run.Shop, job: roles.Job, commit: str, there: core.Conflict, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (w, epic, work) = (shop.w(), job.ticket.epic, job.work.clone())
+    let wrong = run.commands.Problems.of(PROTECT)
+    let text = message(mut wrong, words)
+    let tree = w.tree(epic)?
+    wrong.add_all(shop.epics.refusals(epic, there.base, tree, there.protected)?)
+    wrong.done()?
+    let main_is_in = shop.desk.ask({ mut o => o.core.main_can_come_in(epic, there)? })?
+    let its = if main_is_in { checked(shop, tree, PLANNED)? } else { Checked.Said { failed: .None, about: "" } } // else the other files still have marks
+    let (failed, said_of_it) = match its {
+        .NoResult(reply) => return reply.clone()
+        .Said { failed, about } => (failed.clone(), about.clone())
+    }
+    let done = run.undecided() {
+        let sha = shop.epics.solved(epic, there.finding, there.base, work.id, work.employee, text, tree)?
+        let said: Vec<(str, std.json.Value)> = [
+            ("onto", run.json.text(commit))
+            ("sha", run.json.text(sha))
+            ("finding", std.json.Value.from_i64(there.finding))
+            ("main_is_in", run.json.flag(main_is_in))
+            ("check_failed", run.json.maybe(failed))
+        ]
+        run.Run.note("solved", said)?
+        let .Some(given) = conflict_solved(w, epic, work, run.json.object(said))? else { fail moved() }
+        sys.Points.reached("conflict solved")
+        let ending = roles.shared.handed_in("the product manager solved the conflict in the protected files")
+        roles.shared.hands_in(.ConflictSolved(given), ending, without_stops("It's solved.$said_of_it"))?
+    }?
+    done ?? run.channel.over()
+}
+
+priv fn without_stops(text: str) -> str {
+    let to = text.len()
+    while to > 0 && text.byte(to - 1) == '.' { to -= 1 }
+    text[0..to].clone()
+}
+
+/// The owner agreed to a large change that somebody wants on the merge request. The stories say it first.
+pub fn write(shop: run.Shop, job: roles.Job, commit: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let wrong = run.commands.Problems.of(WRITE)
+    wrong.add_all(left(shop, job, commit)?)
+    wrong.done()?
+    epic(shop, [], true, words)?
+}
+
+pub fn turn_down(shop: run.Shop, job: roles.Job, commit: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let number = if words.is_empty() { Option<i64>.None } else { run.commands.as_number(words[0]) }
+    let text = if words.is_empty() { "" } else { roles.shared.together(words[1..words.len()]) }
+    let .Some(change) = number else { fail run.Misused { usage: TURN_DOWN } }
+    if text.is_empty() { fail run.Misused { usage: TURN_DOWN } }
+    let wrong = run.commands.Problems.of(TURN_DOWN)
+    wrong.add_all(left(shop, job, commit)?)
+    wrong.done()?
+    let given = core.TurnDown { id: run.Run.id("turn-down"), ticket: job.ticket.epic, change, text }
+    let done = roles.shared.hands_on(.TurnDown(given), roles.shared.handed_in("the product manager turned down what the owner doesn't want after all"))?
+    if done.event.is_none() { return run.channel.over() }
+    let said = "Change $change is turned down, and whoever asked for it hears why."
+    if done.goes_on { roles.shared.ok("$said Go on with the others.") } else { roles.shared.finished(said) }
+}
+
+// ---- in the chat ----------------------------------------------------------------------------------------------------
+
+/// Nobody knows here which epic is meant, so it comes first.
+pub fn agreed_to(words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let first = if words.is_empty() { "" } else { words[0].strip_prefix("#") ?? words[0].clone() }
+    let .Some(epic) = run.commands.as_number(first) else { fail run.Misused { usage: AGREED } }
+    let text = roles.shared.together(words[1..words.len()])
+    if text.is_empty() { fail run.Misused { usage: AGREED } }
+    let given = core.Agree { id: run.Run.id("agreed"), ticket: epic, text }
+    if roles.shared.hands_on(.Agree(given))?.event.is_none() { return run.channel.over() }
+    roles.shared.ok("It's noted that the owner agreed to epic $epic as it is now.")
+}
+
+/// The owner wants it, so nobody has to agree to the epic.
+pub fn adopt(shop: run.Shop, wishes: Vec<i64>, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    if words.len() > 1 { fail run.Misused { usage: ADOPT } }
+    let given: Option<str> = if words.is_empty() { .None } else { .Some(words[0].clone()) }
+    let wished_in: Option<i64> = if wishes.len() == 1 { .Some(wishes[0]) } else { .None }
+    let done = run.undecided() {
+        shop.desk.ask({ mut o => projects.adopting.adopt(mut o.core, shop.w(), shop.home.name, given, shop.settings.approval, wished_in)? })?
+    } catch {
+        projects.Refusal { why } => return roles.shared.no("Nothing is written. $why.")
+        core.NotAllowed { problems } => fail run.Refused { problems }
+        _ => ?
+    }
+    let .Some(epic) = done else { return run.channel.over() }
+    roles.shared.ok("It's epic $epic. It's Ready already, since the owner asked for it, and goes on by itself.")
+}
+
+// ---- what the core gets, also after a crash -------------------------------------------------------------------------
+
+/// Moves the epic's branch there, unless it is already. `said`: the line `protect` in the file of its run. None: somebody
+/// else has moved it.
+pub fn protected_changed(w: repo.Worktrees, epic: i64, work: core.Work, said: std.json.Value) -> Option<core.ProtectedChanged> needs { repo.Here } fails { repo.Failed } {
+    let sha = roles.json.text_at(said, "sha")
+    if !w.advance(epic, roles.json.text_at(said, "onto"), sha, false)? { return .None }
+    .Some(core.ProtectedChanged {
+        id: "work-${work.id}-protect-$sha"
+        ticket: epic
+        work: work.id
+        sha
+        files: roles.json.texts_at(said, "files")
+        check_failed: roles.json.maybe_at(said, "check_failed")
+    })
+}
+
+/// The same for the line `solved`. The branch only moves when main is in with it.
+pub fn conflict_solved(w: repo.Worktrees, epic: i64, work: core.Work, said: std.json.Value) -> Option<core.ConflictSolved> needs { repo.Here } fails { repo.Failed } {
+    let (sha, main_is_in) = (roles.json.text_at(said, "sha"), roles.json.flag_at(said, "main_is_in"))
+    if main_is_in && !w.advance(epic, roles.json.text_at(said, "onto"), sha, false)? { return .None }
+    .Some(core.ConflictSolved {
+        id: "work-${work.id}-solved"
+        ticket: epic
+        employee: .Some(work.employee.clone())
+        work: .Some(work.id)
+        finding: if said.get_view("finding") is .Some(its) { its.as_i64() ?? 0 } else { 0 }
+        solution: sha
+        main_is_in
+        check_failed: roles.json.maybe_at(said, "check_failed")
+    })
+}
+
+/// What a killed run had committed last. The core may know it already, and then nothing changes.
+pub fn found_again(w: repo.Worktrees, epic: i64, work: core.Work, file: str) -> Option<core.Input> needs { repo.Here } fails { repo.Failed, std.sys.IoError } {
+    if run.record.last(file, "solved")? is .Some(said) {
+        return if conflict_solved(w, epic, work, said)? is .Some(its) { .Some(.ConflictSolved(its)) } else { .None }
+    }
+    if run.record.last(file, "protect")? is .Some(said) {
+        return if protected_changed(w, epic, work, said)? is .Some(its) { .Some(.ProtectedChanged(its)) } else { .None }
+    }
+    .None
+}

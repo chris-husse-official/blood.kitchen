@@ -1,0 +1,286 @@
+/// What you're told: each thing is one message in the chat, where it belongs, and it wakes nobody up.
+namespace tests.told_there
+
+const HAND_IN: str = tests.under.HAND_IN
+const ONE: str = "echo one > one\n$HAND_IN"
+const MANAGER: str = "engineering manager" // nobody in these teams is one, so it's only a name
+const REFUSED: str = "fail {\"code\": -32000, \"message\": \"Authentication required\"}"
+const ABOUT: str = "(SELECT id FROM chat_message WHERE told IS NOT NULL)"
+
+priv fn used_up(at: str) -> str { "fail {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"resetsAt\": \"$at\"}}" }
+
+/// `where|who|what`. A place is as for `you`, but a new thread is only its channel.
+priv fn told(u: tests.under.Under) -> Vec<str> needs { tests.under.Needed } {
+    u.all("SELECT CASE WHEN thread IS NULL OR thread = id THEN '#' || coalesce(ticket, channel) ELSE thread END, author, text FROM chat_message WHERE told IS NOT NULL ORDER BY id")
+}
+
+priv fn wakes_nobody(u: tests.under.Under) -> bool needs { tests.under.Needed } {
+    let called = "SELECT 1 FROM chat_shown JOIN run ON id = run WHERE chat = 'call' AND message IN $ABOUT"
+    [called, "SELECT 1 FROM chat_tag WHERE message IN $ABOUT", "SELECT 1 FROM chat_wake WHERE message IN $ABOUT"].all({ sql => u.all(sql).is_empty() })
+}
+
+/// The only thing that you were told, also after a restart. Gives back its text.
+priv fn once(u: tests.under.Under, place: str, author: str, words: Vec<str>) -> str needs { tests.under.Needed } {
+    u.until_quiet()
+    let first = told(u)
+    let begins = "$place|$author|"
+    if first.len() != 1 || !first[0].starts_with(begins) || words.any({ one => !first[0].contains(one) }) { u.t.has_failed("you were told: $first") }
+    u.moves_clock(2)
+    u.until_quiet()
+    u.starts_again()
+    u.until_quiet()
+    assert told(u) == first && wakes_nobody(u)
+    first[0][begins.len()..first[0].len()].clone()
+}
+
+/// What `serve` prints of it. It's in one line there, too.
+priv fn printed(u: tests.under.Under, text: str) -> bool needs { tests.under.Needed } { std.text.join(u.t.said(), "\n").contains("for you: $text") }
+
+// ---- by the product manager -----------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R7.4-5] a merged epic is told in the thread that it comes from" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#product", "I'd like a cart")
+            u.until_quiet()
+            let thread = u.thread()
+            u.you(thread, "Yes")
+            let epic = u.epics()[0]
+            u.until_done([epic])
+            assert printed(u, once(u, thread, "Pam", ["epic $epic, I'd like a cart, is merged", "write"]))
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R7.4-5] a merged epic that comes from nowhere is told on the epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic([ONE])
+            u.until_done([epic])
+            let _ = once(u, "#$epic", "Pam", ["epic $epic, An epic, is merged into main"])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.3-2] the next wish goes to general without a channel for products" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "channels: {dev: [Ada]}\n" })?
+        u.runs() {
+            let epic = u.epic([ONE])
+            u.until_done([epic])
+            assert !once(u, "#$epic", "Pam", ["is merged into main", "write \"#general\" \"<what you want>\""]).contains("#product")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an epic that waits for your approval" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "approval: owner\n" })?
+        u.runs() {
+            let epic = u.epic([ONE])
+            u.until() { u.state(epic) == "blocked" }
+            assert printed(u, once(u, "#$epic", "Pam", ["epic $epic", "waits for your approval", "write \"#$epic\""]))
+            u.you("#$epic", "Yes\n\n${tests.detours.says(["{\"changes-wanted\": false}"])}")
+            u.until_done([epic])
+            u.until_quiet()
+            assert told(u).len() == 2 // and that it's merged
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.3-1] only what the team can't solve is told" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // while somebody else can still solve it, you hear nothing
+            let task = u.task_of([("coder", "swarm ask dev_lead 'Which table?'"), ("dev_lead", "true")]) // which ends without an answer
+            for tries in 1u64..4u64 {
+                assert told(u).is_empty()
+                u.until() { u.ends(task, "dev_lead").filter({ one => one == "failed" }).len() == tries }
+                u.moves_clock(6)
+            }
+            assert printed(u, once(u, "#$task", "Pam", ["task $task, Task 0,", "Which table?", "couldn't answer", "write"]))
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what an employee asks you is only its own message" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("swarm ask owner 'Which table?'\nnext run\n$ONE")
+            u.until() { u.state(task) == "blocked" }
+            u.until_quiet()
+            assert told(u).is_empty() && u.said_at("#$task") == ["Ada|@human Which table?"]
+            assert u.said("for you: ").filter({ line => line.contains("Which table?") }).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an employee that failed to answer" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#dev", "@ada how is it going?\n\n${tests.detours.does("true")}")
+            u.tries_again()
+            let thread = u.thread()
+            let what = "Ada couldn't answer in thread $thread of #dev"
+            assert printed(u, once(u, thread, "Pam", [what, "without an answer", "how is it going?", "\"@ada "]))
+            assert u.sessions("Ada").len() == 4 // the restart tried it again, and it's still the same problem
+            u.you(thread, "@ada and now?\n\n${tests.detours.does("true")}")
+            u.tries_again()
+            u.until_quiet()
+            let all = told(u) // what you wrote since is another one
+            assert all.len() == 2 && all[1].starts_with("$thread|") && all[1].contains("and now?")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.3-2] a model that can't decide what you said" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", "Yes\n\n${tests.detours.says(["maybe"])}")
+            u.tries_again()
+            assert printed(u, once(u, "#$epic", "Pam", ["epic $epic, An epic, waits", "couldn't decide", "maybe", "\"#$epic\""]))
+            assert u.ends(epic, "swarm").len() == 4
+
+            // ---- by the engineering manager -------------------------------------------------------------------------------------
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.4-2] a thread that reached the limit" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // what you're told doesn't count towards it. When you write there, it begins again
+            let thread = u.posts("Ada", "Still slow", core.Place { channel: .Some("general") })
+            let place = core.Place { channel: .Some("general"), thread: .Some(thread) }
+            let _ = u.asks_for(.Tells(core.Told { key: "something", text: "Something else", place: .Some(place.clone()) }))
+            for _ in 0..chat.THREAD_MESSAGES - 2 { let _ = u.posts("Ada", "Still slow", place) }
+            u.until_quiet()
+            assert told(u).len() == 1
+            let _ = u.posts("Ada", "Still slow", place)
+            u.until_quiet()
+            let all = told(u)
+            assert all.len() == 2 && all[1].starts_with("$thread|$MANAGER|")
+            for part in ["nobody wakes up any more", "The work on tickets goes on", "write $thread"] { assert all[1].contains(part) }
+            assert printed(u, all[1].split("|")[2])
+            u.starts_again()
+            u.until_quiet()
+            assert told(u).len() == 2 && wakes_nobody(u)
+            u.you("$thread", "Go on")
+            u.until_quiet()
+            for _ in 0..chat.THREAD_MESSAGES { let _ = u.posts("Ada", "Still slow", place) }
+            u.until_quiet()
+            assert [one.split("|")[0].clone() for one in told(u)] == ["$thread", "$thread", "$thread"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a usage limit that comes again is told again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let now = std.sys.Clock.wall().ns / 1000000000
+            let at = [std.time.format_rfc3339(std.time.Timestamp { ns: (now + hours * 3600) * 1000000000 }) for hours in [2i64, 9]]
+            let task = u.task("${used_up(at[0])}\n${used_up(at[1])}\n$ONE")
+            u.until() { u.ends(task) == ["interrupted"] }
+            u.until_quiet()
+            u.moves_clock(121)
+            u.until() { u.ends(task) == ["interrupted", "interrupted"] }
+            u.until_quiet()
+            assert u.t.told().len() == 2 && told(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a refused sign-in is told once, and nobody tries it again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task(REFUSED)
+            u.until() { u.ends(task) == ["interrupted"] }
+            u.until_quiet()
+            let text = u.t.told()
+            assert text.len() == 1 && text[0].contains("The sign-in for scripted is refused") && text[0].contains("swarmcafe login scripted")
+            u.starts_again()
+            u.until_quiet()
+            assert u.t.told() == text && u.ends(task) == ["interrupted"] && told(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a wake-up call that fails" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Is it slow?\n\n${tests.detours.says(["maybe"])}")
+            u.tries_again()
+            assert printed(u, once(u, "#general", MANAGER, ["who has to wake up", "Is it slow?", "start the swarm again"]))
+            assert u.all("SELECT 1 FROM run WHERE chat = 'call' AND how = 'failed'").len() == 4
+
+            // ---- who says it ----------------------------------------------------------------------------------------------------
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an employee with that role says it" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Max scripted engineering_manager"] })?
+        u.runs() {
+            u.you("#general", "Is it slow?\n\n${tests.detours.says(["maybe"])}")
+            u.tries_again()
+            u.until_quiet()
+            let all = told(u)
+            assert all.len() == 1 && all[0].starts_with("#general|Max|")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a kill between telling and saying tells it once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic([ONE])
+            u.is_killed_at("told")
+            u.opens()
+            u.until_quiet()
+            let all = told(u)
+            assert all.len() == 1 && all[0].starts_with("#$epic|")
+            assert u.said("for you: epic $epic, ").len() == 1
+        }
+        u.close()
+    }? } }
+}

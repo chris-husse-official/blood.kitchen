@@ -1,0 +1,931 @@
+/// Merge requests on GitHub.
+///
+/// A thread asks GitHub what is new, while a pull request is open (`keep_looking`). It saves that in a file (`hub.heard`),
+/// and `listen` and `checks` only read there. Everything else asks GitHub right away, in the thread of whoever calls it.
+///
+/// After a crash, every write looks first at what is there: the pull request of the branch, a comment with our ID in it,
+/// the merge. So nothing happens twice.
+namespace hub.github
+
+/// The source of its news.
+pub const SOURCE: str = "github"
+pub const PAUSE: i64 = 30 // seconds between two looks
+pub const LONGEST_PAUSE: i64 = 300 // while GitHub is away
+const QUOTED: u64 = 5 // lines of a comment, at most
+const LOG_LINES: u64 = 200 // of each failed job
+const DRAFT: str = "The swarm only opens this for the project's CI, and closes it afterwards."
+const MARK: str = "<!-- swarm-cafe: "
+
+/// All that this needs.
+pub bundle There = { lite.web.Web, hub.api.SignIn, std.sys.Clock, lite.Sqlite, sys.Points }
+
+/// How a commit gets into main.
+@derive(Copy, Eq, Show)
+pub enum How { Rebase, Commit }
+
+pub struct Repository {
+    /// In the project.
+    pub name: str
+    /// On GitHub, such as `acme/shop`.
+    pub there: str
+    pub main: str = "main"
+    pub how: How = .Rebase
+    /// Of its branches.
+    pub prefix: str = "swarm/"
+}
+
+/// Why nothing is heard just now.
+@derive(Eq, Show)
+pub struct Trouble {
+    pub error: hub.Failed
+    /// The swarm's own file can't be used, so it isn't about GitHub.
+    pub ours: bool
+    /// An outage and any other error each begin anew after the other.
+    pub since: std.time.Timestamp
+}
+
+/// About one repository.
+struct Known {
+    opening: Vec<i64> = [] // tickets whose request is being opened, so it can be closed for a moment
+    rules: Option<str> = .None // what `required` is about
+    required: Option<hub.Needs> = .None
+    decided: Map<i64, str> = Map.new() // what GitHub's last decision about the approvals was about
+    awake: bool = false
+    trouble: Option<Trouble> = .None
+    failed: u64 = 0 // looks in a row, while GitHub is away
+}
+
+struct State { known: Map<str, Known>, stopping: bool }
+
+/// What all threads of the swarm know together. The file is something else: each thread opens it for itself.
+pub struct GitHub { pub api: hub.api.Api, priv repositories: Vec<Repository>, priv state: std.sync.Mutex<State> }
+
+pub fn GitHub.new(where: hub.api.Where, repositories: Vec<Repository>) -> GitHub {
+    GitHub { api: hub.api.Api.new(where), repositories: repositories.clone(), state: std.sync.Mutex.new(State { known: Map.new(), stopping: false }) }
+}
+
+/// As after a new start of the swarm, but for its file. For tests.
+pub fn GitHub.begin_again(g: GitHub) {
+    g.api.begin_again()
+    g.state.with { mut s => s.known = Map.new() }
+}
+
+pub fn GitHub.close(move g: GitHub) {
+    let GitHub { api, state, .. } = move g
+    api.close()
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn GitHub.find(g: GitHub, name: str) -> Option<Repository> {
+    for one in g.repositories { if one.name == name { return .Some(one.clone()) } }
+    .None
+}
+
+priv fn GitHub.at(g: GitHub, name: str) -> Repository fails { hub.Failed } {
+    let .Some(r) = g.find(name) else { fail hub.refused("$name isn't on GitHub") }
+    r
+}
+
+/// What is known about this repository, to read it or to change it.
+priv fn State.its<T>(mut s: State, name: str, work: (mut Known) -> T) -> T {
+    let its = s.known.take_or(name, Known {})
+    let out = work(mut its)
+    s.known.insert(name.clone(), move its)
+    out
+}
+
+pub fn GitHub.trouble(g: GitHub, name: str) -> Option<Trouble> { g.state.with { mut s => s.its(name) { mut k => k.trouble.clone() } } }
+
+/// The next look is soon.
+pub fn GitHub.wake(g: GitHub, name: str) { g.state.with { mut s => s.its(name) { mut k => k.awake = true } } }
+
+pub layer hub.MergeRequests.GitHub(g: view GitHub, h: view hub.heard.Heard): hub.MergeRequests needs { There, hub.Remote } {
+    /// The branch says already which pull request it is, so the ID isn't needed here.
+    fn open(repository: str, _: str, epic: i64, given: hub.Opening) -> str fails { hub.Failed, lite.Refused } { opened(g, h, repository, epic, given)? }
+    fn sources() -> Vec<str> { [SOURCE] }
+    fn listen(_: str, after: i64) -> Vec<hub.News> fails { lite.Refused } { h.listen(after)? }
+    fn reply(repository: str, id: str, epic: i64, to: i64, text: str) -> () fails { hub.Failed, lite.Refused } { write(g, h, g.at(repository)?, id, epic, text, to)? }
+    fn merge(repository: str, id: str, epic: i64, commit: str, base: str) -> hub.Merge fails { hub.Failed, lite.Refused } { merge(g, h, repository, id, epic, commit, base)? }
+    fn merged(repository: str, id: str, epic: i64, commit: str) -> () fails { lite.Refused } { h.merged(repository, epic, commit, .None, .Some(id.clone()), .None, false)? }
+    fn landed(repository: str, epic: i64) -> Option<str> fails { hub.Failed, lite.Refused } { landed(g, h, repository, epic)? }
+    fn approved(repository: str, epic: i64) -> Option<hub.Approvals> fails { lite.Refused } { h.approved(repository, epic)? }
+    fn close(repository: str, epic: i64) -> () fails { hub.Failed, lite.Refused } { let _ = close(g, h, g.at(repository)?, epic)? }
+    fn renew_approvals(repository: str, epic: i64, why: str) -> () fails { hub.Failed, lite.Refused } { renew_approvals(g, h, g.at(repository)?, epic, why)? }
+    fn checks(repository: str, commit: str) -> hub.Checks fails { lite.Refused } { checks(h, repository, commit)? }
+    fn log(repository: str, commit: str) -> str fails { hub.Failed, lite.Refused } { log(g, h, g.at(repository)?, commit)? }
+    fn run_again(repository: str, commit: str) -> () fails { hub.Failed, lite.Refused } { run_again(g, h, g.at(repository)?, commit)? }
+    fn draft(repository: str, _: str, task: i64, title: str, commit: str) -> str fails { hub.Failed, lite.Refused } { drafted(g, h, repository, task, title, commit)? }
+    fn end_draft(repository: str, task: i64) -> () fails { hub.Failed, lite.Refused } {
+        end_draft(g, h, g.at(repository)?, task)?
+        h.has_ended(repository, task)?
+    }
+    fn drafts(repository: str) -> Vec<i64> fails { lite.Refused } { h.drafts(repository)? }
+    fn pushed(repository: str, ticket: i64) -> Option<str> fails { lite.Refused } { if h.request(repository, ticket)? is .Some(it) { it.pushed.clone() } else { .None } }
+    fn accept(repository: str, ticket: i64, theirs: str) -> () fails { lite.Refused } { h.is_there(repository, ticket, .Some(theirs.clone()))? }
+    fn put_back(repository: str, ticket: i64, theirs: str, ours: Option<str>) -> bool fails { hub.Failed, lite.Refused } { put_back(g, h, g.at(repository)?, ticket, theirs, ours)? }
+    fn needs(repository: str) -> hub.Needs fails { hub.Failed } { needs(g, g.at(repository)?)? }
+    fn link(repository: str, epic: i64) -> Option<str> fails { lite.Refused } { link(g, h, repository, epic)? }
+    fn branch(repository: str, ticket: i64) -> Option<hub.Branch> fails { lite.Refused } {
+        if h.request(repository, ticket)? is .Some(it) { .Some(hub.Branch { name: it.branch.clone(), ours: it.ours() }) } else { .None }
+    }
+}
+
+// ---- the thread -----------------------------------------------------------------------------------------------------
+
+const SLICE: i64 = 200 // ms after which it's seen that somebody has woken the thread
+
+/// Until `stop`. Nothing ends it before, since nobody would hear anything any more.
+pub fn keep_looking(g: GitHub, h: hub.heard.Heard, name: str) needs { There } {
+    while !g.is_stopping() {
+        g.state.with { mut s => s.its(name) { mut k => k.awake = false } }
+        let usual = turn(g, h, name) * 1000
+        let left = g.api.where.pause ?? usual
+        while left > 0 && !g.is_stopping() && !g.is_awake(name) {
+            std.time.sleep(std.time.millis(std.num.min(left, SLICE)))
+            left -= SLICE
+        }
+    }
+}
+
+priv fn GitHub.is_awake(g: GitHub, name: str) -> bool { g.state.with { mut s => s.its(name) { mut k => k.awake } } }
+
+priv fn GitHub.is_stopping(g: GitHub) -> bool { g.state.with { mut s => s.stopping } }
+
+/// Every thread ends soon, and a look stops before the next request.
+pub fn GitHub.stop(g: GitHub) { g.state.with { mut s => s.stopping = true } }
+
+/// One look, and what became of it. Gives back the seconds until the next one.
+pub fn turn(g: GitHub, h: hub.heard.Heard, name: str) -> i64 needs { There } {
+    let looked = try look_or_say(g, h, name)
+    let now = std.sys.Clock.wall()
+    g.state.with { mut s => s.its(name) { mut k =>
+        match looked {
+            .Ok(_) => {
+                k.trouble = .None
+                k.failed = 0
+            }
+            .Err(e) => {
+                let away = e.error is .Unreachable { .. }
+                let since = if k.trouble is .Some(before) && (before.error is .Unreachable { .. }) == away { before.since } else { now }
+                k.trouble = .Some(Trouble { error: e.error.clone(), ours: e.ours, since })
+                k.failed = if away { k.failed + 1 } else { 0 }
+            }
+        }
+        pause(k.failed)
+    } }
+}
+
+struct Wrong { error: hub.Failed, ours: bool }
+
+priv fn look_or_say(g: GitHub, h: hub.heard.Heard, name: str) needs { There } fails { Wrong } {
+    look(g, h, name) catch {
+        lite.Refused { why, .. } => fail Wrong { error: hub.refused(why), ours: true }
+        hub.Failed.Unreachable { why } => fail Wrong { error: .Unreachable { why: why.clone() }, ours: false }
+        hub.Failed.SignInRefused { why, fix, how } => fail Wrong { error: .SignInRefused { why: why.clone(), fix: fix.clone(), how }, ours: false }
+        hub.Failed.Refused { why, status, said } => fail Wrong { error: .Refused { why: why.clone(), status, said: said.clone() }, ours: false }
+        hub.Failed.NotYet { why } | hub.Failed.SomebodyPushed { why } | hub.Failed.NeverOpened { why } => fail Wrong { error: hub.refused(why), ours: false }
+    }
+}
+
+/// Seconds until the next look, after so many that failed.
+pub fn pause(failed: u64) -> i64 {
+    let out = PAUSE
+    for _ in 1..std.num.min(std.num.max(failed, 1), 10) { out = std.num.min(out * 2, LONGEST_PAUSE) }
+    out
+}
+
+/// Asks once what is new. While nothing is open or about to be, it asks nothing.
+pub fn look(g: GitHub, h: hub.heard.Heard, name: str) needs { There } fails { hub.Failed, lite.Refused } {
+    let there = h.watched(name)?
+    if there.is_empty() { return }
+    let r = g.at(name)?
+    let required = what_is_required(g, r)?
+    let refused: Option<hub.Failed> = .None
+    for request in there {
+        if g.is_stopping() { return }
+        look_at(g, h, r, request, required) catch {
+            // it's about this one, and the others still count
+            hub.Failed.Refused { why, status, said } => refused = .Some(hub.Failed.Refused { why: why.clone(), status, said: said.clone() })
+            _ => ?
+        }
+    }
+    if refused is .Some(e) { fail e.clone() }
+}
+
+priv fn what_is_required(g: GitHub, r: Repository) -> hub.Needs needs { There } fails { hub.Failed } {
+    let rules = g.api.rules(r.there, r.main)?
+    let known = g.state.with { mut s => s.its(r.name) { mut k => if k.rules == .Some(rules.clone()) { k.required.clone() } else { Option.None } } }
+    if known is .Some(it) { return it.clone() }
+    let now = needs(g, r)?
+    g.state.with { mut s => s.its(r.name) { mut k =>
+        k.required = .Some(now.clone())
+        k.rules = .Some(rules.clone())
+    } }
+    now
+}
+
+priv fn needs(g: GitHub, r: Repository) -> hub.Needs needs { There } fails { hub.Failed } { g.api.needs(r.there, r.main)? }
+
+priv fn look_at(g: GitHub, h: hub.heard.Heard, r: Repository, request: hub.heard.Request, required: hub.Needs) needs { There } fails { hub.Failed, lite.Refused } {
+    let opening = g.state.with { mut s => s.its(r.name) { mut k => k.opening.contains(request.ticket) } }
+    let .Some(number) = request.number else {
+        if !opening { h.interfered(r.name, request, what_happened(g, r, request, .None)?)? }
+        return
+    }
+    let pull = g.api.pull(r.there, number)?
+    let reviews: Vec<hub.api.Review> = []
+    if !request.draft {
+        reviews = g.api.reviews(r.there, number)?
+        hear(g, h, r, request.ticket, number, reviews)?
+    }
+    if pull.merged_as.is_some() {
+        note_merge(g, h, r, request.ticket, pull)?
+        return
+    }
+    if !opening { h.interfered(r.name, request, what_happened(g, r, request, .Some(pull.clone()))?)? }
+    if !request.draft && pull.open { approvals(g, h, r, request, pull, reviews, required)? }
+    if pull.commit == request.commit { check(g, h, r, request.commit, required)? } // else GitHub may not have it yet
+}
+
+// ---- what people say ------------------------------------------------------------------------------------------------
+
+/// Whose words count: those of people who may write to the repository.
+priv fn counts(g: GitHub, r: Repository, author: hub.api.Person, mut known: Map<str, bool>) -> bool needs { There } fails { hub.Failed } {
+    if author.bot { return false }
+    if known.get_cloned(author.login) is .Some(it) { return it }
+    let may = g.api.may_write(r.there, author.login)?
+    known.insert(author.login.clone(), may)
+    may
+}
+
+enum New { Review(hub.api.Review), Line(hub.api.Said), Comment(hub.api.Said) }
+
+/// The words of those who may not write to the repository are never saved, nor those of bots.
+///
+/// What was heard once stays as it was, also when it's changed or deleted there.
+priv fn hear(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, number: i64, reviews: Vec<hub.api.Review>) needs { There } fails { hub.Failed, lite.Refused } {
+    let dealt = h.dealt(r.name, ticket)?
+    let on_lines = g.api.on_lines(r.there, number)?
+    let comments = g.api.comments(r.there, number)?
+    let asking = [one.id for one in reviews if one.state == "CHANGES_REQUESTED"]
+    let known = [one.id for one in reviews]
+    let new: Vec<(str, New)> = []
+    for one in reviews { if !dealt.contains(hub.heard.dealt_name(.Review, one.id)) { new.push((one.at.clone(), .Review(one.clone()))) } }
+    for one in on_lines {
+        if dealt.contains(hub.heard.dealt_name(.Line, one.id)) { continue }
+        if one.review is .Some(review) {
+            if asking.contains(review) { continue }
+            if !known.contains(review) { continue } // it has come just now, and is read next time
+        }
+        new.push((one.at.clone(), .Line(one.clone())))
+    }
+    for one in comments { if !dealt.contains(hub.heard.dealt_name(.Comment, one.id)) { new.push((one.at.clone(), .Comment(one.clone()))) } }
+    new.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let writers: Map<str, bool> = Map.new()
+    for one in new {
+        match one.1 {
+            .Review(review) => hear_review(g, h, r, ticket, review, on_lines, mut writers)?
+            .Line(said) => hear_comment(g, h, r, ticket, .Line, said, mut writers)?
+            .Comment(said) => hear_comment(g, h, r, ticket, .Comment, said, mut writers)?
+        }
+    }
+    withdrawn(h, r, ticket, reviews)?
+}
+
+priv fn hear_review(
+    g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, review: hub.api.Review, on_lines: Vec<hub.api.Said>, mut writers: Map<str, bool>
+) needs { There } fails { hub.Failed, lite.Refused } {
+    let what: Option<hub.What> = .None
+    let lines: Vec<i64> = []
+    if review.state == "CHANGES_REQUESTED" {
+        let parts = on_lines.filter { one => one.review == .Some(review.id) }
+        for one in parts { lines.push(one.id) }
+        if counts(g, r, review.author, mut writers)? {
+            let said: Vec<str> = []
+            if review.text != "" { said.push(review.text.clone()) }
+            for one in parts { said.push("${one.lines}: ${one.text}") }
+            what = .Some(.ChangesRequested { author: review.author.login.clone(), text: std.text.join(said, "\n\n") })
+        }
+    } else if review.text.trim() != "" && counts(g, r, review.author, mut writers)? {
+        // also a dismissed one, whose lines are comments too
+        what = .Some(.Comment(.{ author: review.author.login.clone(), text: review.text.clone() }))
+    }
+    h.deal(r.name, ticket, .Review, review.id, what, lines)?
+}
+
+priv fn hear_comment(
+    g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, source: hub.heard.Source, one: hub.api.Said, mut writers: Map<str, bool>
+) needs { There } fails { hub.Failed, lite.Refused } {
+    let ours = if id_in(one.text) is .Some(id) { h.is_written(r.name, id, one.id)? } else { false }
+    let what: Option<hub.What> = .None
+    if !ours && counts(g, r, one.author, mut writers)? {
+        what = .Some(.Comment(.{ author: one.author.login.clone(), text: one.text.clone(), lines: one.lines.clone() }))
+    }
+    h.deal(r.name, ticket, source, one.id, what, [])?
+}
+
+/// The last one of each person that approves or requests changes, and still counts.
+priv fn latest(reviews: Vec<hub.api.Review>) -> Map<str, hub.api.Review> {
+    let out: Map<str, hub.api.Review> = Map.new()
+    for one in reviews { if one.state == "APPROVED" || one.state == "CHANGES_REQUESTED" { out.insert(one.author.login.clone(), one.clone()) } }
+    out
+}
+
+priv fn withdrawn(h: hub.heard.Heard, r: Repository, ticket: i64, reviews: Vec<hub.api.Review>) needs { There } fails { lite.Refused } {
+    let told = h.asking_for_changes(r.name, ticket)?
+    let last = latest(reviews)
+    let gone: Map<str, Vec<i64>> = Map.new()
+    for one in reviews {
+        let login = one.author.login.clone()
+        let still = if last.get_view(login) is .Some(its) { its.state == "CHANGES_REQUESTED" } else { false }
+        if told.contains(one.id) && !still { gone.push_entry(login, one.id) }
+    }
+    for one in gone.entries() { h.withdrawn(r.name, ticket, one.0, one.1)? }
+}
+
+/// The ID of ours at the end of a comment.
+priv fn id_in(text: str) -> Option<str> {
+    let end = text.trim_end()
+    let from = end.rfind(MARK) catch { NotFound { .. } => return .None }
+    if !end.ends_with(" -->") || end.len() < from + MARK.len() + 5 { return .None }
+    let id = end[from + MARK.len()..end.len() - 4].clone()
+    if id == "" || id.contains(" ") || id.contains("\n") { .None } else { .Some(id) }
+}
+
+priv fn without_mark(text: str) -> str {
+    if id_in(text).is_none() { return text.clone() }
+    text[0..text.rfind(MARK) ?? text.len()].clone()
+}
+
+priv fn quoted(text: str) -> str {
+    let all = without_mark(text).trim().replace("\r\n", "\n").split("\n")
+    if all.len() == 1 && all[0] == "" { return "" }
+    if all.len() > QUOTED {
+        all.truncate(QUOTED)
+        all.push("…")
+    }
+    let out = ""
+    for line in all { out.push("> $line\n") }
+    "$out\n"
+}
+
+/// Once, found again by the ID in its text, which nobody sees there. `to`: the news that it answers, or 0.
+priv fn write(g: GitHub, h: hub.heard.Heard, r: Repository, id: str, epic: i64, text: str, to: i64) needs { There } fails { hub.Failed, lite.Refused } {
+    let number = number_of(h, r, epic)?
+    if !h.will_write(r.name, id, epic)? { return }
+    let on_lines = g.api.on_lines(r.there, number)?
+    for one in g.api.comments(r.there, number)? {
+        if is_ours(g, r, one, id)? {
+            h.wrote(r.name, id, .Comment, one.id)?
+            return
+        }
+    }
+    for one in on_lines {
+        if is_ours(g, r, one, id)? {
+            h.wrote(r.name, id, .Line, one.id)?
+            return
+        }
+    }
+    let marked = "$text\n\n$MARK$id -->"
+    let said = ""
+    if to != 0 && h.origin(to)? is .Some(origin) {
+        if origin.source == .Line {
+            for one in on_lines {
+                if one.id != origin.id { continue }
+                let comment = g.api.answer(r.there, number, one.answers ?? one.id, marked) catch {
+                    hub.Failed.Refused { .. } => break // it was deleted just now
+                    _ => ?
+                }
+                h.wrote(r.name, id, .Line, comment)?
+                return
+            }
+        }
+        said = match origin.what {
+            .Comment(it) => it.text.clone()
+            .ChangesRequested { text: its, .. } => its.clone()
+            _ => ""
+        }
+    }
+    h.wrote(r.name, id, .Comment, g.api.comment(r.there, number, "${quoted(said)}$marked")?)?
+}
+
+/// A stranger can write our ID too, so it only counts from somebody who may write.
+priv fn is_ours(g: GitHub, r: Repository, one: hub.api.Said, id: str) -> bool needs { There } fails { hub.Failed } {
+    id_in(one.text) == .Some(id.clone()) && (one.author.bot || g.api.may_write(r.there, one.author.login)?)
+}
+
+// ---- what somebody else did -----------------------------------------------------------------------------------------
+
+/// To the branch and to the pull request, if there is one already.
+priv fn what_happened(g: GitHub, r: Repository, request: hub.heard.Request, pull: Option<hub.api.Pull>) -> Vec<hub.Interfered> needs { There } fails { hub.Failed } {
+    let ours = request.ours()
+    if pull is .Some(it) && it.open && ours.contains(it.commit) { return [] }
+    let there = g.api.branch(r.there, request.branch)? // a pull request can be behind its branch for a moment
+    let found: Vec<hub.Interfered> = []
+    if there is .Some(at) && !ours.contains(at) { found.push(pushed(g, r, request, at)?) }
+    if pull is .Some(it) && !it.open { found.push(closed(g, r, request, it.number, there.is_none())?) }
+    found
+}
+
+priv fn closed(g: GitHub, r: Repository, request: hub.heard.Request, number: i64, gone: bool) -> hub.Interfered needs { There } fails { hub.Failed } {
+    for what in [hub.Interference.Closed, hub.Interference.BranchDeleted] {
+        if request.told.contains(hub.heard.name_of(what)) { return hub.Interfered { what, by: "" } } // which is nothing new
+    }
+    let by: Option<str> = if gone { g.api.who_did(r.there, number, "head_ref_deleted")? } else { .None }
+    if by.is_none() { by = g.api.who_did(r.there, number, "closed")? }
+    hub.Interfered { what: if gone { .BranchDeleted } else { .Closed }, by: by ?? "somebody" }
+}
+
+priv fn pushed(g: GitHub, r: Repository, request: hub.heard.Request, theirs: str) -> hub.Interfered needs { There } fails { hub.Failed } {
+    let added: Vec<(str, str)> = []
+    for ours in [request.pushed.clone() ?? request.commit.clone(), r.main.clone()] { // the first can be one that never arrived
+        added = g.api.added(r.there, ours, theirs) catch {
+            hub.Failed.Refused { .. } => continue // it says nothing about how the two differ
+            _ => ?
+        }
+        break
+    }
+    let by: Option<str> = g.api.who_pushed(r.there, request.branch, theirs) catch {
+        hub.Failed.Refused { .. } => .None
+        _ => ?
+    }
+    let who = by ?? (if added.is_empty() { "somebody" } else { added[added.len() - 1].0.clone() })
+    hub.Interfered { what: .Commits, by: who, commit: .Some(theirs.clone()), commits: [one.1.clone() for one in added] }
+}
+
+// ---- approvals ------------------------------------------------------------------------------------------------------
+
+priv fn approvals(
+    g: GitHub, h: hub.heard.Heard, r: Repository, request: hub.heard.Request, pull: hub.api.Pull, reviews: Vec<hub.api.Review>, required: hub.Needs
+) needs { There } fails { hub.Failed, lite.Refused } {
+    if pull.commit != request.commit { return }
+    let states = std.text.join(["${one.id} ${one.state}" for one in reviews], ",")
+    // `required` leaves out some rules, such as that code owners have to approve
+    let rules = g.state.with { mut s => s.its(r.name) { mut k => k.rules.clone() } }
+    let about = "${request.commit} ${request.only_after} $states ${required.approvals} ${rules ?? ""}"
+    let decided = g.state.with { mut s => s.its(r.name) { mut k =>
+        let same = k.decided.get_cloned(request.ticket) == .Some(about.clone())
+        if !same { let _ = k.decided.remove(request.ticket) } // else it would count again once all is as it was then
+        same
+    } }
+    if decided { return }
+    let (decision, commit) = g.api.decision(r.there, pull.number)?
+    if commit != request.commit { return } // it has changed just now, so the next look asks again
+    let ok = decision.is_none() || decision == .Some("APPROVED")
+    let last = latest(reviews).values()
+    if ok && decision.is_some() && request.only_after > 0 {
+        let count: i64 = 0
+        for one in last {
+            if one.state != "APPROVED" || one.id <= request.only_after || one.author.bot { continue }
+            if g.api.may_write(r.there, one.author.login)? { count += 1 }
+        }
+        ok = count >= std.num.max(1, required.approvals)
+    }
+    let approving = last.filter({ one => one.state == "APPROVED" }).len().to_i64()
+    // it can be behind the reviews for a moment, and then the next look asks again
+    let behind = decision.is_some() && decision != .Some("APPROVED") && approving >= std.num.max(1, required.approvals)
+    if h.approvals(r.name, request, hub.Approvals { commit, ok, needed: decision.is_some() })? && !behind {
+        g.state.with { mut s => s.its(r.name) { mut k => k.decided.insert(request.ticket, about.clone()) } }
+    }
+}
+
+priv fn renew_approvals(g: GitHub, h: hub.heard.Heard, r: Repository, epic: i64, why: str) needs { There } fails { hub.Failed, lite.Refused } {
+    let number = number_of(h, r, epic)?
+    let reviews = g.api.reviews(r.there, number)?
+    let approved = [one.id for one in reviews if one.state == "APPROVED"]
+    let people = [one.author.login.clone() for one in latest(reviews).values() if !one.author.bot]
+    if h.request(r.name, epic)? is .Some(there) { for one in there.ask_again { if !people.contains(one) { people.push(one.clone()) } } } // from before a crash
+    people.sort()
+    h.ask_again(r.name, epic, people)?
+    let refused: Vec<i64> = []
+    for review in approved {
+        g.api.dismiss(r.there, number, review, why) catch {
+            hub.Failed.Refused { .. } => refused.push(review)
+            _ => ?
+        }
+    }
+    if !refused.is_empty() { // or somebody has withdrawn it just before
+        let still = [one.id for one in g.api.reviews(r.there, number)? if one.state == "APPROVED"]
+        refused.retain { one => still.contains(one) }
+    }
+    if !refused.is_empty() {
+        if g.api.pull(r.there, number)?.merged_as.is_some() {
+            h.ask_again(r.name, epic, [])?
+            g.wake(r.name) // so that it's told
+            return
+        }
+        let last: i64 = 0
+        for one in approved { last = std.num.max(last, one) }
+        h.only_later_approvals(r.name, epic, last)?
+        let says = "$why\n\nThe swarm can't withdraw the approvals here, so only later ones count. Please approve again."
+        write(g, h, r, "approvals-until-$last", epic, says, 0)?
+    }
+    for login in people {
+        let done = try g.api.ask_for_review(r.there, number, login)
+        // refused: such as somebody who may not write any more. Others can approve too
+        if done is .Err(e) && !(e is .Refused { .. }) { fail e.clone() }
+    }
+    h.ask_again(r.name, epic, [])?
+    ask_soon(g, r, epic)
+}
+
+/// All of it, also what looks as if nothing was new.
+priv fn ask_soon(g: GitHub, r: Repository, ticket: i64) {
+    g.state.with { mut s => s.its(r.name) { mut k =>
+        let _ = k.decided.remove(ticket)
+        k.rules = .None
+        k.awake = true
+    } }
+}
+
+priv fn number_of(h: hub.heard.Heard, r: Repository, epic: i64) -> i64 needs { lite.Sqlite } fails { hub.Failed, lite.Refused } {
+    if h.request(r.name, epic)? is .Some(there) && there.number is .Some(number) { return number }
+    fail hub.never_opened(epic)
+}
+
+priv fn link(g: GitHub, h: hub.heard.Heard, name: str, epic: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(r) = g.find(name) else { return .None }
+    if h.request(name, epic)? is .Some(there) && there.number is .Some(number) { .Some("${r.there}#$number") } else { .None }
+}
+
+// ---- opening --------------------------------------------------------------------------------------------------------
+
+priv fn opened(g: GitHub, h: hub.heard.Heard, name: str, epic: i64, given: hub.Opening) -> str needs { There, hub.Remote } fails { hub.Failed, lite.Refused } {
+    let r = g.at(name)?
+    let number = open(g, h, r, epic, "${r.prefix}epic-$epic", given, false)?
+    if given.waits_for_approval {
+        h.waits_for_approval(name, epic)?
+        ask_soon(g, r, epic)
+    }
+    number
+}
+
+priv fn drafted(g: GitHub, h: hub.heard.Heard, name: str, task: i64, title: str, commit: str) -> str needs { There, hub.Remote } fails { hub.Failed, lite.Refused } {
+    let r = g.at(name)?
+    open(g, h, r, task, "${r.prefix}ci-$task", hub.Opening { title: title.clone(), text: DRAFT, commit: commit.clone(), base: "" }, true)?
+}
+
+priv fn pull_or_none(g: GitHub, r: Repository, number: Option<i64>) -> Option<hub.api.Pull> needs { There } fails { hub.Failed } {
+    if number is .Some(it) { .Some(g.api.pull(r.there, it)?) } else { .None }
+}
+
+/// While its number isn't known, the last one of its branch can also be that of an epic from before.
+priv fn is_that_of(request: hub.heard.Request, merged: hub.api.Pull) -> bool { request.number.is_some() || request.ours().contains(merged.commit) }
+
+priv fn begins(g: GitHub, r: Repository, ticket: i64) { g.state.with { mut s => s.its(r.name) { mut k => k.opening.push(ticket) } } }
+
+priv fn ends(g: GitHub, r: Repository, ticket: i64) { g.state.with { mut s => s.its(r.name) { mut k => k.opening.retain { one => one != ticket } } } }
+
+priv fn open(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, branch: str, given: hub.Opening, draft: bool) -> str needs { There, hub.Remote } fails { hub.Failed, lite.Refused } {
+    let there = h.request(r.name, ticket)?
+    let number: Option<i64> = if there is .Some(it) { it.number } else { .None }
+    if number.is_none() { number = g.api.find(r.there, branch)? }
+    let pull = pull_or_none(g, r, number)?
+    if pull is .Some(it) && it.merged_as.is_some() {
+        if there is .Some(ours) && is_that_of(ours, it) && !(given.anew && it.commit != given.commit) {
+            h.numbered(r.name, ticket, it.number)? // it may have been closed, and then nobody looks at it
+            g.wake(r.name)
+            return "${it.number}" // `listen` says that it's merged
+        }
+        pull = .None // that of an epic from before, whose branch had the same name
+    }
+    begins(g, r, ticket)
+    {
+        defer ends(g, r, ticket)
+        pull = put(g, h, r, ticket, branch, given.commit, pull, draft)?
+        if pull.is_none() { pull = created(g, h, r, ticket, branch, given, draft)? }
+        if pull is .Some(it) && (it.title != given.title || it.text != given.text) {
+            let _ = g.api.edit(r.there, it.number, [("title", .Text(given.title.clone())), ("body", .Text(given.text.clone()))])?
+        }
+    }
+    h.waits_for_checks(r.name, given.commit, std.sys.Clock.wall())? // only now can GitHub start any
+    ask_soon(g, r, ticket)
+    "${number_of(h, r, ticket)?}"
+}
+
+/// None: it's new, so nothing about it has to be changed.
+priv fn created(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, branch: str, given: hub.Opening, draft: bool) -> Option<hub.api.Pull> needs { There } fails { hub.Failed, lite.Refused } {
+    let made = try g.api.create(r.there, r.main, branch, given, draft)
+    match made {
+        .Ok(number) => {
+            h.numbered(r.name, ticket, number)?
+            .None
+        }
+        .Err(e) => {
+            if !(e is .Refused { .. }) { fail e.clone() }
+            // somebody else can have opened one for the branch, and GitHub allows no second one
+            let .Some(theirs) = pull_or_none(g, r, g.api.find(r.there, branch)?)? else { fail e.clone() }
+            if !theirs.open { fail e.clone() }
+            h.numbered(r.name, ticket, theirs.number)?
+            .Some(theirs)
+        }
+    }
+}
+
+/// The commit is on the branch, and its pull request is open again. None: it needs a new one.
+priv fn put(
+    g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, branch: str, commit: str, pull: Option<hub.api.Pull>, draft: bool
+) -> Option<hub.api.Pull> needs { There, hub.Remote } fails { hub.Failed, lite.Refused } {
+    let ours: Vec<str> = if h.request(r.name, ticket)? is .Some(before) { before.ours() } else { [] }
+    ours.push(commit.clone())
+    let now = g.api.branch(r.there, branch)?
+    // GitHub only opens it again with the branch as it was
+    let put_back: Option<str> = if pull is .Some(it) && !it.open && now.is_none() && ours.contains(it.commit) { .Some(it.commit.clone()) } else { .None }
+    let there = if now.is_some() { now.clone() } else { put_back.clone() }
+    if there is .Some(at) { if ours.contains(at) { h.is_there(r.name, ticket, there)? } } else { h.is_there(r.name, ticket, .None)? } // before `will_push` forgets a push whose answer was lost
+    let known = h.checks(r.name, commit)?.is_some()
+    h.will_push(r.name, ticket, draft, branch, commit, std.sys.Clock.wall())?
+    if pull is .Some(it) { h.numbered(r.name, ticket, it.number)? }
+    if now is .Some(at) && !ours.contains(at) {
+        h.refused(r.name, ticket)?
+        g.wake(r.name) // it's told soon
+        fail .SomebodyPushed { why: "$branch in ${r.there} has commits of somebody else" }
+    }
+    if now != .Some(commit.clone()) && known { runs_anew(g, h, r, commit)? }
+    let left = put_there(g, r, branch, commit, pull, now, put_back) catch {
+        hub.Failed.SomebodyPushed { why } => {
+            h.refused(r.name, ticket)?
+            g.wake(r.name)
+            fail .SomebodyPushed { why: why.clone() }
+        }
+        _ => ?
+    }
+    h.pushed(r.name, ticket)?
+    left
+}
+
+priv fn put_there(g: GitHub, r: Repository, branch: str, commit: str, pull: Option<hub.api.Pull>, now: Option<str>, put_back: Option<str>) -> Option<hub.api.Pull> needs { There, hub.Remote } fails { hub.Failed } {
+    let (left, at) = (pull.clone(), now.clone())
+    if pull is .Some(it) && !it.open {
+        if put_back is .Some(old) {
+            hub.Remote.push(r.name, old, branch, .None)?
+            at = put_back.clone()
+        }
+        let done = try g.api.edit(r.there, it.number, [("state", .Text("open"))])
+        if done is .Err(e) { if e is .Refused { .. } { left = .None } else { fail e.clone() } }
+    }
+    if at != .Some(commit.clone()) { hub.Remote.push(r.name, commit, branch, at)? }
+    left
+}
+
+/// With every push, GitHub runs the CI again, also on a commit that it knows. The new runs are only there a moment later,
+/// and until then nobody may take the old ones for them.
+priv fn runs_anew(g: GitHub, h: hub.heard.Heard, r: Repository, commit: str) needs { There } fails { hub.Failed, lite.Refused } {
+    let before = g.api.checks(r.there, commit) catch {
+        hub.Failed.Refused { .. } => return // that push never arrived
+        _ => ?
+    }
+    if !before.is_empty() { h.will_push_again(r.name, commit, [one.id.clone() for one in before], std.sys.Clock.wall())? }
+}
+
+priv fn put_back(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, theirs: str, ours: Option<str>) -> bool needs { There, hub.Remote } fails { hub.Failed, lite.Refused } {
+    // else nobody could have heard of their commit
+    let .Some(there) = h.request(r.name, ticket)? else { fail hub.never_opened(ticket) }
+    let pull = pull_or_none(g, r, there.number)?
+    let now = g.api.branch(r.there, there.branch)?
+    if now is .Some(at) && at != theirs && now != ours {
+        left_alone(g, h, r, ticket, ours)?
+        return false
+    }
+    h.is_there(r.name, ticket, if now.is_none() { Option.Some(theirs.clone()) } else { now.clone() })?
+    let .Some(mine) = ours else { return true }
+    if now.is_none() || pull is .Some(it) && it.merged_as.is_some() { return true }
+    begins(g, r, ticket)
+    let done = put_or_not(g, h, r, there, mine, pull)?
+    if !done {
+        left_alone(g, h, r, ticket, ours)?
+        return false
+    }
+    ask_soon(g, r, ticket)
+    true
+}
+
+/// False: somebody has pushed again.
+priv fn put_or_not(g: GitHub, h: hub.heard.Heard, r: Repository, there: hub.heard.Request, ours: str, pull: Option<hub.api.Pull>) -> bool needs { There, hub.Remote } fails { hub.Failed, lite.Refused } {
+    defer ends(g, r, there.ticket)
+    let _ = put(g, h, r, there.ticket, there.branch, ours, pull, there.draft) catch {
+        hub.Failed.SomebodyPushed { .. } => return false
+        _ => ?
+    }
+    true
+}
+
+/// Newer commits are there. They are compared with `ours` again, also when an earlier try had begun.
+priv fn left_alone(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, ours: Option<str>) needs { There } fails { lite.Refused } {
+    h.is_there(r.name, ticket, ours)?
+    h.refused(r.name, ticket)?
+    g.wake(r.name) // it's told soon
+}
+
+// ---- closed or merged -----------------------------------------------------------------------------------------------
+
+/// Gives back what its pull request is then.
+priv fn close(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64) -> Option<hub.api.Pull> needs { There } fails { hub.Failed, lite.Refused } {
+    let .Some(there) = h.request(r.name, ticket)? else { return .None }
+    h.ended(r.name, ticket)? // before, so nobody takes it for somebody else's doing
+    let number = there.number
+    if number.is_none() { number = g.api.find(r.there, there.branch)? } // it was killed before it knew the number
+    let .Some(its) = number else { return .None }
+    let pull = g.api.pull(r.there, its)?
+    if pull.open {
+        let done = try g.api.edit(r.there, its, [("state", .Text("closed"))]) // it can be merged by now
+        match done {
+            .Ok(now) => pull = now.clone()
+            .Err(e) => {
+                if !(e is .Refused { .. }) { fail e.clone() }
+                pull = g.api.pull(r.there, its)?
+                if pull.open { fail e.clone() }
+            }
+        }
+    }
+    if pull.merged_as.is_some() && is_that_of(there, pull) { note_merge(g, h, r, ticket, pull)? } // nobody looks at it any more
+    .Some(pull)
+}
+
+/// Somebody else's commits are never removed. The branch stays then, and `listen` tells about them.
+priv fn end_draft(g: GitHub, h: hub.heard.Heard, r: Repository, task: i64) needs { There } fails { hub.Failed, lite.Refused } {
+    let pull = close(g, h, r, task)?
+    let .Some(there) = h.request(r.name, task)? else { return }
+    let .Some(at) = g.api.branch(r.there, there.branch)? else { return }
+    if there.ours().contains(at) {
+        let removed = try g.api.remove_branch(r.there, there.branch, at)
+        let .Err(e) = removed else { return }
+        if !(e is .Refused { .. }) { fail e.clone() }
+        // also when somebody has pushed just now
+        if g.api.branch(r.there, there.branch)? is .Some(now) && there.ours().contains(now) { fail e.clone() }
+    }
+    h.interfered(r.name, there, what_happened(g, r, there, pull)?)? // nobody looks at it any more
+}
+
+/// It's the swarm's when it had begun to merge this commit, and the account that pushed the commit merged it.
+priv fn note_merge(g: GitHub, h: hub.heard.Heard, r: Repository, ticket: i64, pull: hub.api.Pull) needs { There } fails { hub.Failed, lite.Refused } {
+    let .Some(there) = h.request(r.name, ticket)? else { return }
+    let us: Option<str> = g.api.who_pushed(r.there, there.branch, pull.commit) catch {
+        hub.Failed.Refused { .. } => .None
+        _ => ?
+    }
+    let ours = us.is_none() || pull.merged_by == us || pull.merged_by == .Some("somebody") // GitHub doesn't always know either
+    h.merged(r.name, ticket, pull.merged_as ?? "", pull.merged_by, .None, .Some(pull.commit.clone()), ours)?
+}
+
+priv fn merge(g: GitHub, h: hub.heard.Heard, name: str, id: str, epic: i64, commit: str, base: str) -> hub.Merge needs { There } fails { hub.Failed, lite.Refused } {
+    let r = g.at(name)?
+    if h.landed(name, id)? is .Some(done) { return .As(done.clone()) }
+    let number = number_of(h, r, epic)?
+    let now = g.api.branch(r.there, r.main)? // before the request, since a merge whose answer was lost can land just now
+    let there = g.api.pull(r.there, number)?
+    if there.merged_as.is_some() { return is_merged(g, h, r, id, epic, commit, there)? }
+    if now != .Some(base.clone()) {
+        h.not_merged(name, id)?
+        return .Blocked { why: "${r.main} isn't at $base any more", by_service: false }
+    }
+    let how = method(g, r)?
+    let message: Option<str> = if how == .Squash { .Some(g.api.message(r.there, commit)?) } else { .None } // GitHub would write one of its own
+    h.will_merge(name, id, epic, commit)?
+    sys.Points.reached("asked github to merge")
+    let tried = try g.api.merge(r.there, number, commit, how, message)
+    if tried is .Ok(_) { sys.Points.reached("github has merged") }
+    if tried is .Err(e) && !(e is .Refused { .. }) { fail e.clone() }
+    let after = g.api.pull(r.there, number)? // whatever GitHub answers, somebody else can have merged it just before
+    if after.merged_as.is_some() { return is_merged(g, h, r, id, epic, commit, after)? }
+    match tried {
+        .Err(e) => {
+            h.not_merged(name, id)?
+            .Blocked { why: e.why(), by_service: true }
+        }
+        .Ok(main) => {
+            h.merged(name, epic, main, .None, .Some(id.clone()), .Some(commit.clone()), false)?
+            .As(main.clone())
+        }
+    }
+}
+
+/// What `merge` says when it's merged already, whoever did it.
+priv fn is_merged(g: GitHub, h: hub.heard.Heard, r: Repository, id: str, epic: i64, commit: str, pull: hub.api.Pull) -> hub.Merge needs { There } fails { hub.Failed, lite.Refused } {
+    if pull.commit != commit {
+        h.not_merged(r.name, id)?
+        g.wake(r.name) // so that it's told
+        return .Blocked { why: "${pull.merged_by ?? "somebody"} has merged it with other commits", by_service: false }
+    }
+    let main = pull.merged_as ?? ""
+    note_merge(g, h, r, epic, pull)?
+    h.merged(r.name, epic, main, .None, .Some(id.clone()), .None, false)?
+    .As(main.clone())
+}
+
+priv fn landed(g: GitHub, h: hub.heard.Heard, name: str, epic: i64) -> Option<str> needs { There } fails { hub.Failed, lite.Refused } {
+    let r = g.at(name)?
+    let .Some(there) = h.request(name, epic)? else { return .None }
+    let .Some(pull) = pull_or_none(g, r, there.number)? else { return .None }
+    if pull.merged_as.is_none() { return .None }
+    note_merge(g, h, r, epic, pull)? // before `merged`, which can't know who it was
+    if pull.commit == there.commit { pull.merged_as.clone() } else { .None }
+}
+
+priv fn method(g: GitHub, r: Repository) -> hub.Method needs { There } fails { hub.Failed } {
+    if r.how == .Commit { return .Merge }
+    let allowed = needs(g, r)?.methods
+    // an epic is one commit, so both give the same
+    if !allowed.contains(.Rebase) && allowed.contains(.Squash) { .Squash } else { .Rebase }
+}
+
+// ---- the project's CI -----------------------------------------------------------------------------------------------
+
+/// The swarm waits for nothing on a commit that it has never pushed.
+priv fn checks(h: hub.heard.Heard, name: str, commit: str) -> hub.Checks needs { There } fails { lite.Refused } {
+    if h.checks(name, commit)? is .Some(known) { known.clone() } else { hub.Checks { commit: commit.clone(), state: .None, since: std.sys.Clock.wall() } }
+}
+
+/// Those that count.
+priv fn checks_there(g: GitHub, h: hub.heard.Heard, r: Repository, commit: str) -> Vec<hub.api.Check> needs { There } fails { hub.Failed, lite.Refused } {
+    let before = h.before(r.name, commit)?
+    g.api.checks(r.there, commit)?.filter { one => !before.contains(one.id) }
+}
+
+priv fn log(g: GitHub, h: hub.heard.Heard, r: Repository, commit: str) -> str needs { There } fails { hub.Failed, lite.Refused } {
+    let failed = checks(h, r.name, commit)?.failed
+    let parts: Vec<str> = []
+    for check in checks_there(g, h, r, commit)? {
+        if check.state != .Failed || !failed.contains(check.name) { continue }
+        let says = check.says.clone()
+        if check.job is .Some(job) {
+            let log = try g.api.log(r.there, job)
+            match log {
+                .Ok(text) => says = end_of(text)
+                // GitHub removes old ones, for example
+                .Err(e) => if e is .Refused { said, .. } { says = "($said)\n${check.says}" } else { fail e.clone() }
+            }
+        }
+        parts.push("${check.name}:\n${if says == "" { "(it says nothing)" } else { says }}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// GitHub puts a time before every line of a log.
+priv fn without_time(line: str) -> str {
+    let it = line.strip_prefix("\u{feff}") ?? line.clone()
+    if it.len() < 21 || it.byte(4) != '-' || it.byte(7) != '-' || it.byte(10) != 'T' { return line.clone() }
+    let to = it.find("Z ") catch { NotFound { .. } => return line.clone() }
+    for i in 0..to {
+        let b = it.byte(i)
+        if !(b >= '0' && b <= '9') && b != '-' && b != ':' && b != '.' && b != 'T' { return line.clone() }
+    }
+    it[to + 2..it.len()].clone()
+}
+
+priv fn end_of(log: str) -> str {
+    let lines = log.replace("\r\n", "\n").split("\n")
+    if !lines.is_empty() && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    let from = if lines.len() > LOG_LINES { lines.len() - LOG_LINES } else { 0 }
+    let out: Vec<str> = if from > 0 { ["($from lines came before)"] } else { [] }
+    for i in from..lines.len() { out.push(without_time(lines[i])) }
+    std.text.join(out, "\n")
+}
+
+priv fn run_again(g: GitHub, h: hub.heard.Heard, r: Repository, commit: str) needs { There } fails { hub.Failed, lite.Refused } {
+    let failed = checks_there(g, h, r, commit)?.filter { one => one.state == .Failed }
+    let .Some(again) = g.api.run_again(r.there, commit, failed)? else {
+        if failed.any({ one => one.job.is_some() }) { fail .NotYet { why: "GitHub only runs a failed job again once the others of its run have ended" } }
+        if !failed.is_empty() { fail hub.refused("GitHub has no failed job of this commit that can run again") }
+        // they ran again already, and the answer was lost. What was heard before that says nothing about them
+        h.has_run_again(r.name, commit, std.sys.Clock.wall())?
+        g.wake(r.name)
+        return
+    }
+    h.will_run_again(r.name, commit, again, std.sys.Clock.wall())?
+    g.wake(r.name)
+}
+
+priv fn check(g: GitHub, h: hub.heard.Heard, r: Repository, commit: str, required: hub.Needs) needs { There } fails { hub.Failed, lite.Refused } {
+    let (again, before) = (h.started_again(r.name, commit)?, h.before(r.name, commit)?)
+    let goes_on = g.api.goes_on(r.there, commit)? // before, so that the checks of a run that has ended are complete
+    let everything = g.api.checks(r.there, commit)?
+    let now = std.sys.Clock.wall()
+    let there = everything.filter { one => !before.contains(one.id) }
+    if !before.is_empty() && there.is_empty() && !goes_on && h.checks(r.name, commit)? is .Some(known) && now.ns - known.since.ns >= hub.NONE_COMES * 1000000000 {
+        h.count_again(r.name, commit)? // its CI doesn't run twice on a commit, and it's the same one
+        there = everything.clone()
+        before = []
+    }
+    let seen: Vec<(str, str)> = []
+    for one in there {
+        let state = match one.state { .Running => "running", .Passed => "passed", .Failed => "failed" }
+        seen.push((one.id.clone(), if again.contains(one.id) { "running" } else { state }))
+    }
+    let (state, failed) = judged(there, required.checks, again)
+    if state == .None && (goes_on || !again.is_empty()) || state == .Passed && goes_on && required.checks.is_empty() { state = .Running }
+    let what = hub.Checks { commit: commit.clone(), state, failed, since: now, looked: .Some(now), required: .Some(required.checks.clone()) }
+    h.checked(r.name, what, seen, again, before)?
+}
+
+/// `again`: failed checks that were started again, and whose new result isn't there yet.
+priv fn judged(checks: Vec<hub.api.Check>, required: Vec<str>, again: Vec<str>) -> (hub.CheckState, Vec<str>) {
+    if checks.is_empty() { return (.None, []) }
+    let count = checks.filter { one => required.is_empty() || required.contains(one.name) }
+    if count.any({ one => one.state == .Running || again.contains(one.id) }) { return (.Running, []) }
+    let failed: Vec<str> = []
+    for one in count { if one.state == .Failed && !failed.contains(one.name) { failed.push(one.name.clone()) } }
+    if !failed.is_empty() { return (.Failed, failed) }
+    let whole = required.all { name => count.any { one => one.name == name } }
+    (if whole { .Passed } else { .Running }, [])
+}

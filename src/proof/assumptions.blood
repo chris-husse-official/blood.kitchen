@@ -1,0 +1,187 @@
+/// What has to hold in every state and in every step, as docs/implementation/workflow.md and the machine files say it.
+namespace proof
+
+/// A broken workflow has to be caught by its own assumption, so the others don't count there.
+priv fn holds(m: Model, mut broken: Vec<verify.FailureId>, what: Broken, is: bool) {
+    if !is && (m.broken ?? what) == what { broken.push(verify.FailureId.invariant(what.name(), .Custom("assumption"))) }
+}
+
+priv fn in_review(e: flow.State) -> bool { e is .CodeReview | .QaReview | .Ci | .Release | .Done }
+
+/// All that a state itself has to keep.
+priv fn check_state(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+    check_epic(m, s, mut broken)
+    check_stories(m, s, mut broken)
+    check_tasks(m, s, mut broken)
+}
+
+priv fn check_epic(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+    let (e, epic) = (s.epic.counts_as(), s.epic)
+    let half = m.is_half_way(s)
+    let not_started = e is .Backlog | .Ready
+    let by_hand = e == .Done && epic.by_hand
+    let (no_task, unstarted, built, settled, open, its_own) = (true, true, true, true, false, false)
+    for i in 1..=m.shape.stories {
+        let at = s.stories[i].counts_as()
+        if !(at is .Backlog | .Ready | .Cancelled) { unstarted = false }
+        if at != .ProductReview && !at.is_final() { built = false }
+        if !s.stories[i].at.is_final() { settled = false }
+    }
+    for k in 1..=m.shape.tasks() {
+        if s.tasks[k].at.is_some() { no_task = false }
+        if s.tasks[k].is_open() {
+            open = true
+            if s.tasks[k].kind == .Work { its_own = true }
+        }
+    }
+    holds(m, mut broken, .EpicNotStarted, !not_started || (no_task && unstarted))
+    holds(m, mut broken, .OldApprovalsAreGone, e != .InProgress || (epic.passed == 0u8 && !epic.approved))
+    // but what is only done in its release
+    holds(m, mut broken, .NothingOpenInReview, !((in_review(e) || e == .ProductReview) && its_own) && !(e == .Done && open))
+    holds(m, mut broken, .StoriesBuiltForReview, e != .ProductReview || built)
+    // what somebody else merged is done as it was, only that nothing is open any more but findings
+    holds(m, mut broken, .StoriesSettledAfterReview, !in_review(e) || (settled && (by_hand || s.findings == 0u8)))
+    let in_order = match e {
+        .CodeReview => epic.passed == PM
+        .QaReview => epic.passed == PM | DEV
+        .Ci => epic.passed == REVIEWED
+        .Release | .Done => by_hand || epic.passed == REVIEWED | CI || (half && epic.passed == REVIEWED)
+        _ => true
+    }
+    holds(m, mut broken, .EpicReviewedInOrder, in_order)
+    holds(m, mut broken, .ManualNeedsApproval, epic.at != .Done || epic.approval == .Nobody || by_hand || epic.approved)
+}
+
+priv fn check_stories(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+    let (not_started, in_epic, closed) = (true, true, true)
+    for i in 1..=m.shape.stories {
+        let at = s.stories[i].counts_as()
+        if at == .InProgress && s.epic.counts_as() != .InProgress { in_epic = false }
+        for k in 1..=m.shape.tasks() {
+            let t = s.tasks[k]
+            if t.owner.to_u64() != i || t.at.is_none() { continue }
+            if at is .Backlog | .Ready { not_started = false }
+            if at is .ProductReview | .Done && t.is_open() { closed = false }
+        }
+    }
+    holds(m, mut broken, .StoryNotStarted, not_started)
+    holds(m, mut broken, .StoryBuildsInItsEpic, in_epic)
+    holds(m, mut broken, .StoryBuiltIsClosed, closed)
+}
+
+priv fn check_tasks(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+    let e = s.epic.counts_as()
+    let half = m.is_half_way(s)
+    let knows = (s.epic.at == .Blocked) == s.epic.from.is_some()
+    let closed = true
+    for i in 1..=m.shape.stories {
+        if (s.stories[i].at == .Blocked) != s.stories[i].from.is_some() { knows = false }
+        if s.epic.at == .Cancelled && !s.stories[i].at.is_final() { closed = false }
+    }
+    let (in_story, merged, in_order, busy) = (true, true, true, 0u8)
+    for k in 1..=m.shape.tasks() {
+        let t = s.tasks[k]
+        if t.is_at(.Blocked) != t.from.is_some() { knows = false }
+        let .Some(now) = t.at else { continue }
+        let at = t.from ?? now
+        let kind = t.kind
+        let home = t.owner.to_u64()
+        if t.is_open() {
+            if s.epic.at == .Cancelled || (home != 0 && s.stories[home].at == .Cancelled) { closed = false }
+            if kind != .Work { // worked on in Release, and only once a part of the epic is merged
+                if at.is_coding() && !(e == .Release && half) { in_story = false }
+            } else if e != .InProgress || (home != 0 && s.stories[home].counts_as() != .InProgress) { in_story = false }
+        }
+        if at.is_coding() && !m.is_free(s, k) { merged = false }
+        if now.is_coding() { busy += 1u8 }
+        let all = DEV | QA | if m.requires_ci(k) { CI } else { 0u8 }
+        let is_right = match at {
+            .InProgress | .CodeReview => t.passed == 0u8
+            .QaReview => t.passed == DEV
+            .Ci => t.passed == DEV | QA
+            .Release | .Done => t.passed == all || kind is .Merge | .Wait
+            _ => true
+        }
+        if !is_right { in_order = false }
+    }
+    holds(m, mut broken, .BlockedKnowsTheWayBack, knows)
+    holds(m, mut broken, .CancelledIsClosed, closed)
+    holds(m, mut broken, .TaskBuildsInItsStory, in_story)
+    holds(m, mut broken, .DependencyIsMerged, merged)
+    holds(m, mut broken, .TaskReviewedInOrder, in_order)
+    holds(m, mut broken, .OneTaskPerWorktree, busy <= 1u8)
+}
+
+/// Whether the epic is over. When it lost all its stories in Backlog, somebody has to write a new one first.
+fn Model.has_ended(m: Model, s: State) -> bool { s.epic.at.is_final() || m.needs_a_story(s) }
+
+/// Whether this step brings the epic closer to its end: no question, no new finding, no setback, and nobody who cancels it.
+fn Model.is_forward(m: Model, a: Act) -> bool {
+    match a.doing {
+        .Moves(number) => m.lines.line(number).way == .Forward || m.is_the_end(a)
+        .ReviewOk | .Plan | .PlanFollowUp => true
+        .WishWritten | .WishDropped => true // either way, what you've agreed to is no longer open
+        .ReviewLetsGo => true
+        _ => false
+    }
+}
+
+/// An epic is cancelled with its last story, or done with what somebody else merged, without that anything else happens.
+fn Model.is_the_end(m: Model, a: Act) -> bool {
+    if a.ticket != EPIC || a.open.input != .Nothing { return false }
+    if a.doing is .Moves(number) { m.lines.line(number).name is "cancel" | "merged-by-hand" } else { false }
+}
+
+/// The assumption that this step breaks.
+priv fn broken_by(m: Model, s: State, a: Act, n: State) -> Option<Broken> {
+    let is_final = s.epic.at.is_final() && n.epic.at != s.epic.at
+    for i in 1..=m.shape.stories { if s.stories[i].at.is_final() && n.stories[i].at != s.stories[i].at { is_final = true } }
+    for k in 1..=m.shape.tasks() { if s.tasks[k].is_final() && n.tasks[k].at != s.tasks[k].at { is_final = true } }
+    if is_final { return .Some(.FinalStaysFinal) }
+
+    let name = if a.doing is .Moves(number) { m.lines.line(number).name.clone() } else { "" }
+    for k in 1..=m.shape.tasks() {
+        let (before, after) = (s.tasks[k], n.tasks[k])
+        if !before.is_at(.Release) || after.is_at(.Release) { continue }
+        let is_over = (name == "merged" && after.is_at(.Done)) || (name == "merge-failed" && after.is_at(.InProgress))
+        if a.ticket != TASK + k.to_u32() || !is_over { return .Some(.TaskReleaseIsUndisturbed) }
+    }
+    if s.epic.at == .Release && n.epic.at != .Release {
+        if a.ticket != EPIC || !m.may_leave_release(s, name, n.epic) { return .Some(.EpicReleaseIsUndisturbed) }
+    }
+    if a.doing is .ReviewFinds(places) && places != OF_EPIC {
+        let is_open = false
+        for k in 1..=m.shape.tasks() { if s.tasks[k].is_open() && s.tasks[k].kind == .Work { is_open = true } }
+        if s.epic.counts_as() != .ProductReview || is_open { return .Some(.StoryChangesOnlyInReview) }
+    }
+    .None
+}
+
+/// Whether this transition may take the epic out of Release, and leads where it has to. `e`: the epic after it.
+fn Model.may_leave_release(m: Model, s: State, name: str, e: Epic) -> bool {
+    let half = m.is_half_way(s)
+    match name {
+        "merged" => e.at == .Done && !e.by_hand
+        "merged-by-hand" => e.at == .Done && e.by_hand
+        "interfered" | "ask" => e.at == .Blocked
+        // half way it asks only you, and only once nothing else is missing
+        "needs-approval" => {
+            let is_missing = s.epic.approval != .Nobody && !s.epic.approved
+            e.at == .Blocked && is_missing && (!half || (s.epic.approval == .Owner && m.waits_for_approval(s)))
+        }
+        // once a part of it is merged, `main` doesn't lead back from here, but somebody can cancel the rest
+        "main-moved" => e.at == .Ci && !half
+        "cancel" => e.at == .Cancelled && half
+        _ => false
+    }
+}
+
+/// What the steps out of this state have to keep.
+priv fn check_steps(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+    let goes_on = m.has_ended(s)
+    each_step(m, s) { a, n =>
+        if m.is_forward(a) { goes_on = true }
+        if broken_by(m, s, a, n) is .Some(what) { holds(m, mut broken, what, false) }
+    }
+    holds(m, mut broken, .EpicNeverStuck, goes_on)
+}

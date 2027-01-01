@@ -1,0 +1,347 @@
+/// What somebody else does to the branches and pull requests of a whole swarm, and what you decide about it, to the end. Each
+/// step alone is in src/tests/interference.blood.
+namespace tests.whole_on_github
+
+const KEEP: str = "Keep them"
+const DROP: str = "Throw them away\n\n```script model\n{\"import-wanted\": false}\n```"
+const REOPEN: str = "That was a mistake, open it again"
+const RULES: str = "docs/design/rules.md"
+const ALL_THREE: [str; 3] = ["product_manager", "dev_lead", "qa_lead"]
+
+/// The suite only runs in the project's CI, so a task is there as a draft.
+priv fn with_drafts() -> tests.swarms.How needs { tests.hub_fake.Held } { tests.swarms.How { lines: "where: project\n", ..there() } }
+
+/// An epic whose check runs there. What is pushed after that passes at once.
+priv fn in_ci(u: tests.under.Under) -> i64 needs { Needed } {
+    tests.hub_fake.tell() { mut f => f.passes = .None }
+    let epic = u.epic([ONE])
+    u.until() { u.state(epic) == "ci" && !requests(epic).is_empty() }
+    tests.hub_fake.tell() { mut f => f.passes = .Some("verify") }
+    epic
+}
+
+priv fn passes(commit: str) needs { Needed } { tests.hub_fake.tell() { mut f => let _ = f.check("verify", commit, "success", "", true) } }
+
+/// What you were asked on the ticket, as it's written there.
+priv fn asked(u: tests.under.Under, ticket: i64) -> Vec<str> needs { Needed } { u.said_at("#$ticket").filter { one => one.contains("Should") } }
+
+priv fn until_asked(u: tests.under.Under, ticket: i64) needs { Needed } { u.until() { u.state(ticket) == "blocked" && asked(u, ticket).len() == 1 } }
+
+priv fn is_reviewed(u: tests.under.Under, ticket: i64) -> Vec<str> needs { Needed } { u.all("SELECT role FROM result WHERE ticket = $ticket AND kind = 'review' ORDER BY id") }
+
+priv fn in_main(u: tests.under.Under) -> Vec<str> needs { Needed } { u.t.project.git(["ls-tree", "-r", "--name-only", "main"]).lines() }
+
+/// Nothing is left to be done about somebody's commits, and nothing failed.
+priv fn nothing_waits(u: tests.under.Under) needs { Needed } {
+    assert u.all("SELECT id FROM outbox WHERE kind = 'theirs' AND sent_at IS NULL").is_empty() && failures(u).is_empty()
+}
+
+priv fn asks_for_changes(epic: i64, text: str) needs { Needed } {
+    let number = requests(epic)[0].number
+    tests.hub_fake.tell() { mut f => let _ = f.review("bob", number, "CHANGES_REQUESTED", text, []) }
+}
+
+/// The swarm's own commit was back on the branch when they were dropped: this file has what it was then.
+priv fn notes_what_is_back(u: tests.under.Under, branch: str) needs { Needed } { u.t.at("commits are dropped", "git rev-parse refs/heads/$branch > ../back") }
+
+priv fn back(u: tests.under.Under) -> str needs { Needed } { std.text.trim(sys.read_text("${u.t.root}/back") ?? "").clone() }
+
+// ---- commits --------------------------------------------------------------------------------------------------------
+
+/// The epic has the commits, and goes through all three reviews and CI again.
+@tag("slow")
+test "import, to the end" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            let _ = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n")
+            until_asked(u, epic)
+            let before = u.one("SELECT max(id) FROM event")
+            u.you("#$epic", KEEP)
+            until_done(u, [epic])
+            let twice: Vec<str> = [ALL_THREE[i % 3].clone() for i in 0..6]
+            assert is_reviewed(u, epic) == twice
+            assert u.all("SELECT id FROM result WHERE ticket = $epic AND kind = 'ci' AND ok = 1 AND id > $before").len() == 1
+            assert in_main(u).contains("one") && in_main(u).contains("bobs.txt")
+            is_merged_once(u, epic)
+            nothing_waits(u)
+        }
+        u.close()
+    }? } }
+}
+
+/// The product manager gets those changes in its review, and you're told the files.
+@tag("slow")
+test "[R9.2-2] import leaves protected files out, to the end" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            let _ = pushes(u, "swarm/epic-$epic", RULES, "# As Bob wants it\n")
+            let _ = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n")
+            until_asked(u, epic)
+            u.you("#$epic", KEEP)
+            until_done(u, [epic])
+            assert in_main(u).contains("bobs.txt") && !in_main(u).contains(RULES)
+            let shown = u.requests(epic, "product_manager")[0]
+            assert shown.contains(RULES) && shown.contains("+# As Bob wants it")
+            let told = u.said_at("#$epic").filter { one => one.contains("left out") }
+            assert told.len() == 1 && told[0].contains(RULES) && !told[0].contains("bobs.txt") && told[0].contains("product manager")
+            nothing_waits(u)
+        }
+        u.close()
+    }? } }
+}
+
+/// Bob's change is on a line that has changed since. Somebody builds it in.
+@tag("slow")
+test "import of what doesn't fit, to the end" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            let follow_up = u.tasks(epic)[0] + 1 // nothing else gets a number meanwhile
+            u.script("coder", follow_up, "echo three > one\nas usual")
+            asks_for_changes(epic, "Three is right")
+            u.until() { u.tasks(epic).contains(follow_up) && u.state(follow_up) == "done" }
+            let _ = pushes(u, "swarm/epic-$epic", "one", "bob\n")
+            let _ = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n")
+            until_asked(u, epic)
+            u.you("#$epic", KEEP)
+            until_done(u, [epic])
+            let finding = u.one("SELECT what FROM finding WHERE ticket = $epic ORDER BY id DESC LIMIT 1")
+            assert in_main(u).contains("bobs.txt") && finding.contains("bob") && finding.contains("one") && u.tasks(epic).len() == 3
+            nothing_waits(u)
+        }
+        u.close()
+    }? } }
+}
+
+/// It goes on there.
+@tag("slow")
+test "drop in In Progress" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            let ours = requests(epic)[0].head
+            asks_for_changes(epic, "Say more")
+            u.until() { u.state(epic) == "in_progress" }
+            let _ = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n")
+            until_asked(u, epic)
+            notes_what_is_back(u, "swarm/epic-$epic")
+            u.you("#$epic", DROP)
+            until_done(u, [epic])
+            assert back(u) == ours && !in_main(u).contains("bobs.txt") && u.moves(epic).contains("drop-wanted")
+            nothing_waits(u)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed while it drops, right after it has pushed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            let ours = requests(epic)[0].head
+            let _ = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n")
+            until_asked(u, epic)
+            passes(ours)
+            u.you("#$epic", DROP)
+            u.is_killed_at("pushed")
+            assert at_github(u, "swarm/epic-$epic") == ours
+            u.opens()
+            until_done(u, [epic])
+            assert !in_main(u).contains("bobs.txt") && asked(u, epic).len() == 1
+            nothing_waits(u)
+        }
+        u.close()
+    }? } }
+}
+
+// ---- merged ---------------------------------------------------------------------------------------------------------
+
+/// The epic is done, and what was still open in it is cancelled.
+priv fn is_done_by_hand(u: tests.under.Under, epic: i64, had: str) needs { Needed } {
+    until_done(u, [epic])
+    let said = std.text.join(u.said_at("#$epic"), "\n")
+    assert said.contains("bob merged it, and not the swarm. It $had passed CI.") && u.moves(epic).contains("merged-by-hand")
+    assert u.all(OPEN).is_empty() && failures(u).is_empty()
+}
+
+@tag("slow")
+test "merged by hand while it waits for your approval" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, approved())?
+        u.runs() {
+            let epic = u.epic([ONE])
+            until_blocked(u, epic)
+            merges_by_hand(u, epic)
+            is_done_by_hand(u, epic, "had")
+        }
+        u.close()
+    }? } }
+}
+
+/// The swarm is just about to merge it.
+@tag("slow")
+test "merged by hand in Release" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.stays_at("merge begins")
+            let epic = u.epic([ONE])
+            u.until_it_stays()
+            merges_by_hand(u, epic)
+            assert u.state(epic) == "release"
+            u.until_some("SELECT 1 FROM merged_by_hand")
+            u.goes_on()
+            is_done_by_hand(u, epic, "had")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "merged by hand in In Progress" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            u.script("dev_lead", epic, "sleep 600") // nobody plans it meanwhile
+            asks_for_changes(epic, "Say more")
+            u.until() { u.state(epic) == "in_progress" }
+            merges_by_hand(u, epic)
+            is_done_by_hand(u, epic, "hadn't")
+        }
+        u.close()
+    }? } }
+}
+
+/// That is finished first. What comes after it is cancelled.
+@tag("slow")
+test "[R4.8-1] merged by hand while a task's merge runs" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = in_ci(u)
+            u.stays_at("merge computed")
+            asks_for_changes(epic, "Say more")
+            u.until_it_stays()
+            let second = u.tasks(epic)[1]
+            assert u.tasks(epic).len() == 2 && u.state(second) == "release"
+            merges_by_hand(u, epic)
+            u.until_some("SELECT 1 FROM merged_by_hand")
+            for _ in 0..20 { let _ = u.looks() }
+            assert u.state(epic) == "in_progress"
+            u.goes_on()
+            until_done(u, [epic])
+            assert u.state(second) == "done" && failures(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+// ---- the draft of a task --------------------------------------------------------------------------------------------
+
+priv fn draft(task: i64) -> Vec<tests.hub_fake.Request> needs { Needed } { tests.hub_fake.tell() { mut f => f.requests.filter({ one => one.branch == "swarm/ci-$task" }) } }
+
+/// An epic whose task is in CI, with its draft and the check that runs there.
+priv fn as_draft(u: tests.under.Under) -> (i64, i64) needs { Needed } {
+    tests.hub_fake.tell() { mut f => f.passes = .None }
+    let epic = u.epic(["$ONE --require-ci"])
+    let task = u.tasks(epic)[0]
+    u.until() { u.state(task) == "ci" && !draft(task).is_empty() }
+    tests.hub_fake.tell() { mut f => f.passes = .Some("verify") }
+    (epic, task)
+}
+
+/// What is imported becomes part of the task, which is reviewed again. Nothing of theirs is touched before you answer.
+priv fn goes_with_its_draft(u: tests.under.Under, answer: str) needs { Needed } {
+    let (epic, task) = as_draft(u)
+    let its = draft(task)[0].clone()
+    let theirs = its.head.clone()
+    if answer == REOPEN { tests.hub_fake.tell() { mut f => f.close("bob", its.number) } } else {
+        let _ = pushes(u, its.branch, RULES, "# As Bob wants it\n")
+        theirs = pushes(u, its.branch, "bobs.txt", "bob\n")
+    }
+    until_asked(u, task)
+    passes(its.head)
+    let before = tests.hub_fake.tell() { mut f => f.heard.len() }
+    u.until() { tests.hub_fake.tell({ mut f => f.heard.len() }) > before + 10 }
+    assert u.state(task) == "blocked" && u.state(epic) == "in_progress" && asked(u, task)[0].contains("the task") && at_github(u, its.branch) == theirs
+    notes_what_is_back(u, its.branch)
+    u.script("coder", task, "cat bobs.txt\n$HAND_IN")
+    u.you("#$task", answer)
+    u.until() { u.state(task) == "done" && !draft(task)[0].open && at_github(u, its.branch) == "" }
+    until_done(u, [epic])
+    assert in_main(u).contains("bobs.txt") == (answer == KEEP) && !in_main(u).contains(RULES)
+    assert back(u) == if answer == DROP { its.head.clone() } else { "" }
+    let reviews: Vec<str> = if answer == KEEP { ["dev_lead", "qa_lead", "dev_lead", "qa_lead"] } else { ["dev_lead", "qa_lead"] }
+    assert is_reviewed(u, task) == reviews
+    nothing_waits(u)
+    if answer != KEEP { return }
+    let request = u.requests(task)[0]
+    assert request.contains("bob") && request.contains("One thing")
+    assert std.text.join(u.requests(epic, "product_manager"), "\n").contains("+# As Bob wants it")
+    assert std.text.join(u.said_at("#$task"), "\n").contains(RULES)
+}
+
+@tag("slow")
+test "import to the draft of a task, to the end" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, with_drafts())?
+        u.runs() {
+            goes_with_its_draft(u, KEEP)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "drop what is on the draft of a task, to the end" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, with_drafts())?
+        u.runs() {
+            goes_with_its_draft(u, DROP)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "reopen the draft of a task, to the end" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, with_drafts())?
+        u.runs() {
+            goes_with_its_draft(u, REOPEN)
+        }
+        u.close()
+    }? } }
+}
+
+/// You're told, and they stay there.
+@tag("slow")
+test "commits on a draft that isn't needed any more" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, with_drafts())?
+        u.runs() {
+            let (epic, task) = as_draft(u)
+            let its = draft(task)[0].clone()
+            u.stays_at("the project's CI has ended")
+            passes(its.head)
+            u.until_it_stays()
+            let theirs = pushes(u, its.branch, "bobs.txt", "bob\n")
+            u.goes_on()
+            until_done(u, [epic])
+            u.until() { std.text.join(u.said_at("#$task"), "\n").contains("bob") }
+            let said = std.text.join(u.said_at("#$task"), "\n")
+            assert said.contains("One thing") && said.contains(its.branch) && at_github(u, its.branch) == theirs
+            assert !in_main(u).contains("bobs.txt") && failures(u).is_empty()
+        }
+        u.close()
+    }? } }
+}

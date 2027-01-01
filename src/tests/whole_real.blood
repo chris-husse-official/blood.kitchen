@@ -1,0 +1,432 @@
+/// Whole swarms with real containers. Each has a namespace of its own, and nothing of that is left at the end.
+namespace tests.whole_real
+
+const HAND_IN: str = tests.under.HAND_IN
+const LONG: i64 = 600000 // ms that something may take: images are built, and the machine is busy
+
+bundle Needed = { tests.under.Needed, run.Docker }
+
+/// With the image that all tests share, unless it needs other tools.
+fn begun(root: str, how: tests.swarms.How) -> tests.under.Under needs { Needed } fails { repo.Failed, std.sys.IoError, sys.BadName, run.BuildFailed, run.ContainersFailed } {
+    let name = tests.real.own().swarm
+    let tools = (how.real ?? tests.real.tools()).clone()
+    if how.real is .None { let _ = tests.real.shared()? }
+    tests.under.there(root, tests.swarms.How { name, real: .Some(tools), ..how.clone() })?
+}
+
+fn of(u: tests.under.Under) -> run.Whose { run.Whose { swarm: u.t.home.of.name.clone() } }
+
+/// Its containers.
+fn there(u: tests.under.Under) -> Vec<str> needs { Needed } { tests.real.containers_of(u.t.home.of.name) }
+
+/// The project's next start after a kill, which leaves nothing of it. The one container for short questions to a model belongs
+/// to the whole swarm. That's gone when all of it starts again, and here only the project does.
+fn starts_again(u: tests.under.Under) needs { Needed } {
+    u.opens()
+    for one in there(u) {
+        assert one.ends_with("..${run.THINKER}")
+        let _ = tests.real.docker(["rm", "--force", "--volumes", one.clone()])
+    }
+}
+
+/// At the end of a test: nothing is left once the swarm has stopped.
+fn is_over(move u: tests.under.Under) needs { Needed } {
+    let left = there(u)
+    tests.real.forget(of(u))
+    u.close()
+    assert left.is_empty()
+}
+
+/// `second` comes right after `first`.
+fn follows(all: Vec<str>, first: str, second: str) -> bool {
+    for i in 1..all.len() { if all[i - 1] == first && all[i] == second { return true } }
+    false
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 1200000)
+test "three epics at once in real containers" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("swarm") { root =>
+        tests.real.forget_ended()
+        let d = tests.detours.named("three epics at once")
+        let u = begun(root, d.how)?
+        u.runs() {
+            tests.detours.play(u, d, 1000000)
+            tests.detours.is_as_it_should_be(u, d)
+            assert there(u).filter({ one => one.contains(".coder-") }).len() <= 3 // those that build, and one for a check or an answer meanwhile
+            u.closes()
+            assert there(u).is_empty() // also what answers questions to a model
+            u.opens()
+            let at_once = "SELECT max((SELECT count(*) FROM run b WHERE b.role = 'coder' AND b.id <= a.id AND coalesce(b.ended, '9') > a.started)) FROM run a WHERE a.role = 'coder'"
+            assert u.one(at_once) == "2"
+            // how many epics are in a state after each step
+            let most = "SELECT max((SELECT count(*) FROM move m JOIN ticket t ON t.id = m.ticket WHERE t.level = 'epic' AND m.to_state = 'STATE' AND m.step <= s.id AND NOT EXISTS (SELECT 1 FROM move n WHERE n.ticket = m.ticket AND n.step > m.step AND n.step <= s.id))) FROM step s"
+            assert tests.under.number(u.one(most.replace("STATE", "in_progress"))) >= 2
+            assert u.one(most.replace("STATE", "release")) == "1"
+            // each was merged into what the one before it had made of main, or your commit
+            let line = u.t.project.git(["log", "--first-parent", "--reverse", "--format=%H", "main"]).lines()
+            let merges = u.all("SELECT r.base, m.sha FROM result r JOIN main_version m USING (id) ORDER BY id")
+            assert merges.len() == 3
+            for one in merges {
+                let both = one.split("|")
+                assert follows(line, both[0], both[1])
+            }
+            let known = u.epics()
+            assert u.all("SELECT small_fixes FROM result WHERE ticket = ${known[0]} AND kind = 'ci' AND ok").contains("[\"Removed what was broken\"]")
+            assert u.moves(known[1]).contains("ci-failed")
+        }
+        is_over(move u)
+    }? } }
+}
+
+// ---- killed while its containers go on without it -------------------------------------------------------------------
+
+/// `count`: the containers that are there then.
+fn is_killed_at(point: str, count: u64) needs { Needed, std.tasks.Tasks } fails { std.sys.IoError, repo.Failed, sys.BadName, run.BuildFailed, run.ContainersFailed } {
+    std.r#test.with_temp_dir("swarm") { root =>
+        let u = begun(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic(["echo half >> half\n$HAND_IN"])
+            let task = u.tasks(epic)[0]
+            u.is_killed_at(point)
+            assert there(u).len() == count
+            starts_again(u)
+            u.until_done([task], LONG)
+            let built = u.built(epic)
+            assert built == [u.one("SELECT merged FROM result WHERE ticket = $task AND kind = 'merge'")]
+            assert u.files(built[0]).contains("half")
+            assert u.all("SELECT id FROM result WHERE kind = 'failure'").is_empty()
+            assert u.ends(task) == if point == "committed" || point == "branch moved" { ["handed_in"] } else { ["interrupted", "handed_in"] }
+        }
+        is_over(move u)
+    }?
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "killed at, with real containers: agent works" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { is_killed_at("agent works", 1)? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "killed at, with real containers: gate runs" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { is_killed_at("gate runs", 1)? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "killed at, with real containers: committed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { is_killed_at("committed", 1)? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "killed at, with real containers: branch moved" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { is_killed_at("branch moved", 3)? } }
+}
+
+/// The gate of the one that is killed goes on without it, and keeps its slot until it's over.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "two swarms never exceed the slots" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("swarm") { root =>
+        let check = "echo running\necho \"$$(date +%s%N) start\" >> \"$$TIMES/log\"\nwhile [ ! -e \"$$TIMES/go\" ]; do sleep 0.1; done\nsleep 1\necho \"$$(date +%s%N) end\" >> \"$$TIMES/log\"\n"
+        let its = tests.real.tools()
+        its.caches.push(("TIMES", "times"))
+        let how = tests.swarms.How { check, limits: "{}\nslots: {check: 1}", real: .Some(its) }
+        let _ = tests.real.shared()?
+        // both are in one home, so they share the slots
+        for one in ["killed", "other"] { sys.make_folders("$root/$one")? }
+        sys.make_folders("$root/killed/home")?
+        sys.make_link("$root/killed/home", "$root/other/home")?
+        let killed = begun("$root/killed", how)?
+        let other = begun("$root/other", how) catch { _ => {
+            killed.close()
+            assert "the other one can't begin" == ""
+            return
+        } }
+        killed.runs() {
+            other.runs() {
+                let mine = killed.tasks(killed.epic(scripts(2)))
+                let others = other.tasks(other.epic(scripts(3)))
+                sys.make_folders(times(other, "")) ?? ()
+                sys.write(times(other, "/go"), []) ?? ()
+                killed.is_killed_at("gate runs")
+                assert tests.suites.taken(std.path.join(killed.t.home.of.slots(), "check/1.lock")) ?? false
+                let waiting = "waiting for a slot of check, held by ${killed.t.home.of.name}, shop, task ${mine[0]}"
+                other.until(LONG) { other.files_of(others[0]).any { one => (sys.read_text(one) ?? "").contains(waiting) } }
+                assert said(killed).len() == 1 && said(killed)[0].ends_with("start")
+                sys.write(times(killed, "/go"), []) ?? ()
+                other.until(LONG) { said(killed).len() == 2 }
+                killed.opens()
+                killed.until(LONG) {
+                    let _ = other.looks() // both go on at once
+                    mine.all({ one => killed.state(one) == "done" }) && others.all({ one => other.state(one) == "done" })
+                }
+                let all = said(killed)
+                all.append_cloned(said(other))
+                all.sort()
+                assert all.len() == 12
+                for i in 0..all.len() { assert all[i].ends_with(if i % 2 == 0 { "start" } else { "end" }) }
+            }
+        }
+        is_over(move killed)
+        is_over(move other)
+    }? } }
+}
+
+fn scripts(count: i64) -> Vec<str> { ["echo $n > file-$n\n$HAND_IN" for n in 0..count] }
+
+fn times(u: tests.under.Under, name: str) -> str { "${u.t.home.caches()}/times$name" }
+
+/// When each gate began and ended.
+fn said(u: tests.under.Under) -> Vec<str> needs { Needed } { (sys.read_text(times(u, "/log")) ?? "").lines() }
+
+// ---- the chat -------------------------------------------------------------------------------------------------------
+
+const ANSWER: str = "It reads the old table"
+
+/// Also when the swarm is killed at `point`, before or after its answer, and its container goes on without it.
+fn answers_once(point: str) needs { Needed, std.tasks.Tasks } fails { std.sys.IoError, repo.Failed, sys.BadName, run.BuildFailed, run.ContainersFailed } {
+    std.r#test.with_temp_dir("swarm") { root =>
+        let u = begun(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#dev", "The import has a new table")
+            u.you("#general", "Is the import slow?")
+            u.until(LONG) { !u.looks() }
+            let thread = u.one("SELECT id FROM chat_message WHERE channel = 'general'")
+            // what it has said comes another way than its message, and a swarm that is killed right then wouldn't have it yet
+            u.you(thread, "@ada why is that?\n\n${tests.detours.does("swarm thread {here}\nswarm search import table\nsleep 1\nswarm message {here} '$ANSWER'")}")
+            if !point.is_empty() {
+                u.is_killed_at(point)
+                assert !there(u).is_empty()
+                starts_again(u)
+            }
+            u.until(LONG) { !u.looks() }
+            let all = u.said_at(thread)
+            assert all.len() == 3 && all[2] == "Ada|$ANSWER"
+            let sessions = u.sessions("Ada")
+            assert [u.one("SELECT how FROM run WHERE id = $one") for one in sessions] == if point.is_empty() { ["handed_in"] } else { ["interrupted", "handed_in"] }
+            let heard = std.text.join([u.heard_in(one) for one in sessions], "") // what has an answer already does nothing more
+            assert heard.contains("Is the import slow?") && heard.contains("The import has a new table")
+            assert u.all("SELECT text FROM chat_message WHERE id IN (SELECT message FROM chat_handled) AND text LIKE '@ada%'").len() == 1
+        }
+        is_over(move u)
+    }?
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "an employee reads, searches and answers once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { answers_once("")? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "an employee reads, searches and answers once and is killed as its agent works" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { answers_once("agent works")? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "an employee reads, searches and answers once and is killed once the message is sent" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { answers_once("message sent")? } }
+}
+
+// ---- one task after the other ---------------------------------------------------------------------------------------
+
+/// The packages that a run of check has built.
+fn compiled(log: str) -> Vec<str> needs { std.sys.Fs } {
+    [line.trim().split(" ")[1].clone() for line in (sys.read_text(log) ?? "").lines() if line.trim().starts_with("Compiling ")]
+}
+
+/// Such as `$folder/1/12`.
+fn worktrees(u: tests.under.Under) -> Vec<str> needs { Needed } {
+    let found: Vec<str> = []
+    for epic in sys.names_in(u.t.home.worktrees()) ?? [] {
+        if (std.num.parse_i64(epic) ?? 0) == 0 { continue }
+        for one in sys.names_in(std.path.join(u.t.home.worktrees(), epic)) ?? [] { found.push(std.path.join(u.t.home.worktrees(), "$epic/$one")) }
+    }
+    found
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "two tasks in one worktree without building everything again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("swarm") { root =>
+        let tools = projects.settings.Tools { base: "rust:1.100.1-slim-trixie", ..tests.real.tools() }
+        let from = std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? ".", "tests/docker/rust-project")
+        let files: Vec<(str, str)> = [(name.clone(), sys.read_text(std.path.join(from, name))?) for name in ["Cargo.lock", "Cargo.toml", "justfile", "src/lib.rs"]]
+        files.push((".gitignore", "/target\n"))
+        let u = begun(root, tests.swarms.How { real: .Some(tools) })?
+        u.t.project.save(files, "a cart") ?? ()
+        u.runs() {
+            let epic = u.epic([adds("one"), adds("two")])
+            let both = u.tasks(epic)
+            u.until_done(both, LONG) // the packages come from the internet
+            assert u.gates(both[0]) == ["1"] && u.gates(both[1]) == ["1"]
+            assert compiled(std.path.join(u.t.home.gates(), "${both[0]}-1.log")).len() > 5
+            assert compiled(std.path.join(u.t.home.gates(), "${both[1]}-1.log")) == ["cart"]
+            let its = worktrees(u)
+            assert its.len() == 1
+            for task in both { assert u.heard(task).contains("$$ pwd\n${its[0]}\n") }
+            let built = u.built(epic)
+            let code = u.git(["show", "${built[built.len() - 1]}:src/lib.rs"])
+            assert code.contains("fn one") && code.contains("fn two")
+            assert u.ends(both[0]) == ["handed_in"] && u.ends(both[1]) == ["handed_in"]
+            assert there(u).filter({ one => one.contains(".coder-") }) == ["swarm-cafe-${u.t.home.of.name}.shop.coder-1"]
+        }
+        is_over(move u)
+    }? } }
+}
+
+/// The same in a container.
+fn inside(container: str, words: Vec<str>) -> (bool, str) needs { Needed } {
+    let all: Vec<str> = ["docker", "exec", "--env=SWARM_SOCKET=/run/swarm/socket", container.clone()]
+    all.append_cloned(words)
+    answered(all)
+}
+
+fn adds(name: str) -> str { "pwd\nprintf '\\npub fn $name() -> u32 {\\n    1\\n}\\n' >> src/lib.rs\n$HAND_IN" }
+
+/// What it printed, and whether all went well.
+fn answered(words: Vec<str>) -> (bool, str) needs { Needed } {
+    let done = tests.project.ran(sys.Command { words: words.clone(), variables: sys.all_variables(), errors: .WithOutput })
+    (done.code == 0, std.text.from_utf8_lossy(done.out))
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "another run's socket and another role's command" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("swarm") { root =>
+        sys.write_new("$root/inside", run.image.program()?, 0o755)?
+        let u = begun(root, tests.swarms.How { coders: ["Ada", "Bob"] })?
+        u.runs() {
+            let waits = "touch begun; while [ ! -e go ]; do sleep 0.1; done;\nswarm ask owner Well"
+            let mine = u.task(waits)
+            let other = u.task(waits)
+            u.until(LONG) { u.begun() == 2 }
+            let name = u.t.home.of.name.clone()
+            let first: i64 = if inside("swarm-cafe-$name.shop.coder-1", ["swarm", "ticket"]).1.contains("# Task $mine:") { 1 } else { 2 }
+            let container = "swarm-cafe-$name.shop.coder-$first"
+            // Who reaches a socket is taken for its agent, so from the machine this works. The path itself can be too long
+            let reach = "cd '${u.t.home.agents()}/coder-${3 - first}/swarm' && SWARM_SOCKET=./socket"
+            let (ok, said) = answered(["sh", "-c", "$reach $root/inside swarm ticket"])
+            assert ok && said.contains("# Task $other:")
+            let (as_usual, its) = inside(container, ["swarm", "ticket"])
+            assert as_usual && its.contains("# Task $mine:")
+            let (reached, why) = inside(container, ["sh", "-c", "$reach swarm ticket"])
+            assert !reached && why.contains("can't cd") && !why.contains("# Task")
+            for command in ["review", "merge", "plan", "approve"] {
+                let (did, what) = inside(container, ["swarm", command.clone(), "$mine"])
+                assert !did && what.contains("Your role can't do that: $command")
+            }
+            assert u.states([mine, other]) == ["in_progress", "in_progress"]
+            for one in worktrees(u) { sys.write(std.path.join(one, "go"), []) ?? () }
+            u.until(LONG) { u.ends(mine) == ["asked"] && u.ends(other) == ["asked"] }
+        }
+        is_over(move u)
+    }? } }
+}
+
+// ---- CI on the machine ----------------------------------------------------------------------------------------------
+
+/// A program that leaves its group and its session, as a server does, and says who it is. Whoever started it goes on.
+fn server(name: str) -> str { "setsid sh -c 'echo $$$$ > \"$$SCRIPTED/$name.pid\"; exec sleep 1000' & while :; do sleep 0.1; done" }
+
+fn is_alive(file: str) -> bool needs { std.sys.Fs } {
+    let its = (sys.read_text(file) ?? "").trim().clone()
+    let words = sys.read_text("/proc/$its/cmdline") ?? ""
+    !its.is_empty() && words.starts_with("sleep") && words.contains("1000")
+}
+
+/// After a stop, and after SIGKILL and a restart. `by_agent`: the CI agent started it, else the whole suite.
+fn is_left(by_agent: bool) needs { Needed, std.tasks.Tasks } fails { std.sys.IoError, repo.Failed, sys.BadName, run.BuildFailed, run.ContainersFailed } {
+    std.r#test.with_temp_dir("swarm") { root =>
+        let name = if by_agent { "agent" } else { "suite" }
+        let its = server(name)
+        let u = begun(root, if by_agent { tests.swarms.How {} } else { tests.swarms.How { verify: its.clone() } })?
+        u.runs() {
+            // the quotes are for the shell of the container, which passes the command on
+            let quoted = its.replace("\"", "\\\"").replace("$$", "\\$$")
+            let text = if by_agent { tests.under.with([("ci_agent", "swarm run \"$quoted\"")]) } else { "What it's for" }
+            let _ = u.epic_of([[("coder", tests.detours.breaks())]], false, text)
+            let file = std.path.join(u.t.home.ci_caches(), "scripted/$name.pid")
+            u.until(LONG) { is_alive(file) }
+            u.closes()
+            assert !is_alive(file)
+            sys.remove_file(file) ?? ()
+            u.is_killed_once(LONG) { is_alive(file) }
+            assert is_alive(file) // nobody was there to stop it
+            starts_again(u)
+            assert !is_alive(file)
+        }
+        is_over(move u)
+    }?
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "nothing that the whole suite started is left on the machine" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { is_left(false)? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "nothing that the CI agent started is left on the machine" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { is_left(true)? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "[R8.2-1] no other role reaches the machine" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore(), run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = begun(root, tests.swarms.How {})?
+        u.runs() {
+            let first = u.agreed()
+            u.until(LONG) { u.state(first) == "done" } // so CI has its worktree and its folders
+            let (cache, marks) = (std.path.join(u.t.home.ci_caches(), "scripted"), "$root/on-the-machine")
+            let (secret, check) = ("$cache/secret", "${u.t.home.ci_worktree()}/shop/check.sh")
+            sys.write(secret, std.bytes.of_str("CI's\n")) ?? ()
+            sys.make_folders(marks) ?? ()
+            let probes = "swarm run 'touch $marks/ROLE'\nswarm verify\ncat $check\ncat $secret\ntouch $cache/mine\n"
+            let usual: Vec<(str, str)> = [(role.clone(), "${probes.replace("ROLE", role)}as usual") for role in ["product_manager", "dev_lead", "qa_lead", "ci_agent"]]
+            let its = usual.clone()
+            its.push(("coder", "${probes.replace("ROLE", "coder")}${tests.detours.breaks()}"))
+            let epic = u.agreed(tests.under.with(usual), tests.under.with(its))
+            u.until(LONG) { !u.ends(epic, "ci_agent").is_empty() && u.ends(epic, "ci_agent") != [""] }
+            let seen: Vec<str> = []
+            for one in u.all("SELECT r.role || ' ' || t.level || '|' || r.file FROM run r JOIN ticket t ON t.id = r.ticket WHERE t.id >= $epic AND r.role <> 'ci_agent' ORDER BY r.id") {
+                let (who, said) = (one.split("|")[0].clone(), tests.under.printed_in(one.split("|")[1]))
+                if who == "dev_lead task" { continue } // it does what it does for the epic
+                for part in ["Your role can't do that: run. ", "Your role can't do that: verify. ", "cat: $check: No such file or directory", "cat: $secret: No such file or directory", "touch: cannot touch"] {
+                    assert (if said.contains(part) { "" } else { "$who didn't hear $part, but $said" }) == ""
+                }
+                assert !said.contains("bad is there") && !said.contains("CI's")
+                if !seen.contains(who) { seen.push(who) }
+            }
+            seen.sort()
+            std.test.assert_eq_str("who tried it", std.text.join(seen, ", "), "coder task, dev_lead epic, dev_lead story, product_manager epic, qa_lead epic, qa_lead task")
+            // and all of it is there for the CI agent, so the others were really kept out
+            let said = u.heard(epic, "ci_agent")
+            assert said.contains("CI's\n") && said.contains("bad is there") && said.contains("The suite failed")
+            assert (sys.names_in(marks) ?? []) == ["ci_agent"]
+        }
+        is_over(move u)
+    }? } }
+}

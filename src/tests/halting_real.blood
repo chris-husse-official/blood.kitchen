@@ -1,0 +1,83 @@
+/// A session that was halted goes on in another real container, through the real ACPX.
+namespace tests.halting_real
+
+const USED_UP: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+
+/// A line of the script: all gates are recipes of the project.
+const JUST: str = "printf 'check:\\n\\techo fine\\n' > justfile"
+
+priv fn real() -> tests.roles.ForDocker needs { std.sys.Process, std.sys.Random } {
+    tests.roles.ForDocker { swarm: tests.real.own().swarm, tools: projects.settings.Tools { caches: [("SCRIPTED", "scripted")], ..tests.real.tools() } }
+}
+
+/// Such as `session/load`, for each message of the last run.
+priv fn methods(t: tests.running.There) -> Vec<str> needs { std.sys.Fs } {
+    [run.record.word(std.json.Value.parse(line) ?? std.json.Value.Null, "method") for line in (sys.read_text(t.file()) ?? "").lines()]
+}
+
+/// The containers of the crew end, as when the swarm stops.
+priv fn stops(t: tests.running.There) needs { run.Docker, std.tasks.Tasks } { std.sync.Shared.with(t.b.shop) { shop => shop.crew.stop() } }
+
+/// R11.2-2.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a scripted session continues in another container" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual, run.docker.Real(sys.all_variables()) } {
+        tests.real.forget_ended()
+        let its = real()
+        let whose = run.Whose { swarm: its.swarm.clone(), project: .Some("shop") }
+        defer tests.real.forget(whose)
+        let _ = tests.real.shared()?
+        tests.running.there(.Some(its)) { mut t =>
+            let lines = "$JUST\necho one >> one\ntouch \"$$HOME/of-the-first\"\n$USED_UP\nls \"$$HOME\"\necho two >> one\n${tests.running.HAND_IN}"
+            t.runs("coder", 3, lines, tests.running.nothing)?
+            assert t.end() == "interrupted: its account is used up"
+            let names = tests.real.containers_of(whose.swarm)
+            assert names.len() == 1 && names[0].contains(".coder-")
+            let first = tests.real.docker(["inspect", "--format={{.Id}}", names[0].clone()]).1
+            assert sys.names_in(std.path.join(t.kept(), "home"))? == [".acpx", ".claude"]
+            stops(t)
+            assert tests.real.containers_of(whose.swarm).is_empty()
+            let kept = t.kept()
+            t.secret = "of-another-account"
+            // its container is gone, so the crew takes another one
+            t.goes_on("coder", 3, tests.running.nothing)?
+            assert t.end() == "handed_in: handed in" && t.ends(3) == ["interrupted", "handed_in"] && !sys.exists(kept)
+            let now = tests.real.containers_of(whose.swarm)
+            assert now.len() == 1 && tests.real.docker(["inspect", "--format={{.Id}}", now[0].clone()]).1 != first
+            assert t.b.m.show(["show", "${t.b.all("SELECT sha FROM result WHERE kind = 'commit'")[0]}:one"]) == "one\ntwo"
+            assert methods(t).contains("session/load") && !methods(t).contains("session/new")
+            assert t.requests()[0].starts_with(run.halting.PAUSED) && !t.heard().contains("of-the-first") // its home was emptied
+            assert t.b.all("SELECT count(*) FROM result WHERE kind = 'failure'") == ["0"]
+            stops(t)
+        }?
+    } }
+}
+
+/// ACPX begins a new one by itself then, which knows nothing. So nobody works in that.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a session that the agent lost starts over in a real container" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual, run.docker.Real(sys.all_variables()) } {
+        tests.real.forget_ended()
+        let its = real()
+        let whose = run.Whose { swarm: its.swarm.clone(), project: .Some("shop") }
+        defer tests.real.forget(whose)
+        let _ = tests.real.shared()?
+        tests.running.there(.Some(its)) { mut t =>
+            t.runs("coder", 3, "$JUST\necho one >> one\n$USED_UP\nsleep 600", tests.running.nothing)?
+            let folder = std.path.join(t.kept(), "home/.claude/projects")
+            for file in sys.names_in(folder)? { sys.remove_file("$folder/$file")? }
+            t.secret = "of-another-account"
+            t.goes_on("coder", 3, tests.running.nothing)?
+            assert t.end().starts_with("interrupted: its session couldn't be continued, so the work starts over")
+            t.runs("coder", 3, "$JUST\necho two >> one\n${tests.running.HAND_IN}", tests.running.nothing)?
+            assert t.ends(3) == ["interrupted", "interrupted", "handed_in"]
+            assert t.b.all("SELECT count(*) FROM result WHERE kind = 'failure'") == ["0"]
+            assert t.b.m.show(["show", "${t.b.all("SELECT sha FROM result WHERE kind = 'commit'")[0]}:one"]) == "one\ntwo"
+            stops(t)
+        }?
+    } }
+}

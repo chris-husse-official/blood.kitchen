@@ -1,0 +1,244 @@
+/// A project with a few commits, and a worktree manager for it.
+namespace tests.project
+
+pub const EPIC: i64 = 1
+pub const OTHER_EPIC: i64 = 2
+
+pub bundle Needed = { repo.Here, std.sys.Env, lite.Sqlite }
+
+/// An ordinary repository, as its owner uses it, and the remote too. What is pushed there is in its files at once, and what
+/// is committed in it is there at once.
+pub struct Project { pub path: str }
+
+/// What Git needs to make it at once, which is quicker than many calls.
+const MADE: str = """
+    blob
+    mark :1
+    data 14
+    one
+    two
+    three
+
+    blob
+    mark :2
+    data 7
+    a rule
+
+    blob
+    mark :3
+    data 8
+    target/
+
+    blob
+    mark :4
+    data 5
+    code
+
+    commit refs/heads/main
+    mark :5
+    committer Owner <owner@example.com> 1767225600 +0000
+    data 5
+    first
+    M 100644 :1 a.txt
+    M 100644 :2 docs/design/T1.md
+    M 100644 :3 .gitignore
+
+    commit refs/heads/main
+    mark :6
+    committer Owner <owner@example.com> 1767225601 +0000
+    data 6
+    second
+    from :5
+    M 100644 :4 src/main.txt
+
+    reset refs/heads/somebodys
+    from :6
+
+    reset refs/tags/v1
+    from :6
+
+    """
+
+pub fn Project.new(path: str) -> Project needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    sys.make_folders(path)?
+    let p = Project { path: path.clone() }
+    let _ = p.git(["init", "--quiet", "--initial-branch=main"])
+    let _ = p.git(["config", "receive.denyCurrentBranch", "updateInstead"])
+    let made = sys.Command { words: ["git", "fast-import", "--quiet"], variables: plain(), folder: path.clone(), input: .Bytes(std.bytes.of_str(MADE)) }
+    assert ran(made).code == 0
+    let _ = p.git(["reset", "--quiet", "--hard"])
+    p
+}
+
+/// An empty one, which only a remote has.
+pub fn Project.git(p: Project, words: Vec<str>) -> str needs { Needed } { git_in(p.path, words) }
+
+pub fn Project.save(p: Project, files: Vec<(str, str)>, message: str) needs { Needed } fails { std.sys.IoError } {
+    write(p.path, files)?
+    let _ = p.git(["add", "--all"])
+    let _ = p.git(["commit", "--quiet", "-m", message.clone()])
+}
+
+/// Whoever uses Git on this machine, but without its settings.
+priv fn plain() -> Vec<(str, str)> needs { std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    for one in std.sys.Env.vars() { if !one.0.starts_with("GIT_") { all.push((one.0.clone(), one.1.clone())) } }
+    all.push(("GIT_CONFIG_GLOBAL", "/dev/null"))
+    all.push(("GIT_CONFIG_NOSYSTEM", "1"))
+    all
+}
+
+pub fn ran(c: sys.Command) -> sys.Done needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    try { sys.run(c)? } catch {
+        sys.NotStarted { why, .. } => sys.Done { code: -1, out: [], errors: std.bytes.of_str(why) }
+        sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => sys.Done { code: -2, out: [], errors: [] }
+    }
+}
+
+/// What Git prints there, as its owner calls it. It has to work.
+pub fn git_in(folder: str, words: Vec<str>) -> str needs { Needed } {
+    let all: Vec<str> = ["git", "-c", "user.name=Owner", "-c", "user.email=owner@example.com"]
+    all.append_cloned(words)
+    let done = ran(sys.Command { words: all, variables: plain(), folder: folder.clone() })
+    assert "" == if done.code == 0 { "" } else { "git ${std.text.join(words, " ")}: ${done.said_wrong()}" }
+    sys.text_of(done.out).trim()
+}
+
+/// The folder of a swarm, with a manager that only knows what is on the disk there.
+pub struct Manager { pub folder: str, pub w: repo.Worktrees }
+
+pub fn Manager.new(folder: str, address: str) -> Manager needs { sys.Linux, std.sys.Env } { Manager.with(folder, address, repo.GitOptions {}) }
+
+pub fn Manager.with(folder: str, address: str, its: repo.GitOptions) -> Manager needs { sys.Linux, std.sys.Env } {
+    let sources: Vec<repo.Source> = [repo.Source { name: "shop", repo: "$folder/repo.git", address: address.clone(), branch: "main", access: its.access.clone() }]
+    let at = repo.WorktreesAt { folder: "$folder/worktrees", owners: "$folder/worktree-owners", versions: "$folder/versions.git", prefix: "swarm/" }
+    Manager { folder: folder.clone(), w: repo.Worktrees.new(sources, at, its) }
+}
+
+/// The one of the next start.
+pub fn Manager.restarted(m: Manager) -> Manager needs { sys.Linux, std.sys.Env } { Manager.new(m.folder, m.w.central().project) }
+
+pub fn Manager.follow(m: Manager) -> repo.Epics { repo.Epics.new(m.w) }
+
+pub fn Manager.at(m: Manager, name: str) -> str { std.path.join(m.folder, name) }
+
+/// The epic begins with its first task, if it hasn't before.
+pub fn Manager.prepare(m: Manager, epic: i64, task: i64) -> repo.Checkout needs { Needed } fails { repo.Failed } { m.prepared(epic, task, repo.Extra {})? }
+
+pub fn Manager.prepared(m: Manager, epic: i64, task: i64, extra: repo.Extra) -> repo.Checkout needs { Needed } fails { repo.Failed } {
+    if m.w.central().commit(m.w.central().epic(epic))?.is_none() { let _ = m.follow().begin(epic)? }
+    m.w.prepare(epic, task, "", true, extra)?
+}
+
+pub fn Manager.build(m: Manager, task: i64, files: Vec<(str, str)>) -> str needs { Needed } fails { repo.Failed, std.sys.IoError } { m.builds(EPIC, task, task * 10, files)? }
+
+pub fn Manager.builds(m: Manager, epic: i64, task: i64, work: i64, files: Vec<(str, str)>) -> str needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    write(m.prepare(epic, task)?.path, files)?
+    m.hand_in(epic, task, work)?
+}
+
+pub fn Manager.hand_in(m: Manager, epic: i64, task: i64, work: i64) -> str needs { Needed } fails { repo.Failed } {
+    let tree = m.w.tree(epic)?
+    let wrong = m.w.refusals(epic, task, tree, [], repo.Extra {})?
+    assert wrong.is_empty()
+    m.w.commit(epic, task, work, "Ada", "Build $task", tree)?
+}
+
+/// What a hand-in of the files as they are is told.
+pub fn Manager.refused(m: Manager, task: i64, protected: Vec<str>) -> Vec<str> needs { Needed } fails { repo.Failed } {
+    m.w.refusals(EPIC, task, m.w.tree(EPIC)?, protected, repo.Extra {})?
+}
+
+pub fn Manager.finish(m: Manager, task: i64) -> str needs { Needed } fails { repo.Failed } { m.finishes(EPIC, task)? }
+
+pub fn Manager.finishes(m: Manager, epic: i64, task: i64) -> str needs { Needed } fails { repo.Failed } {
+    let merge = m.w.merge(epic, task, "Task $task")?
+    let commit = merge.commit ?? ""
+    assert commit != ""
+    let _ = m.w.check_out(epic, commit)?
+    assert m.w.advance(epic, merge.onto, commit, false)?
+    m.w.drop_task(task)?
+    commit
+}
+
+/// What Git says about the central copy.
+pub fn Manager.show(m: Manager, words: Vec<str>) -> str needs { Needed } { git_in("${m.folder}/repo.git", words) }
+
+pub fn Manager.at_ref(m: Manager, ref: str) -> str needs { Needed } { m.show(["rev-parse", ref.clone()]) }
+
+/// What Git does by itself, only that it waits for weeks before it removes what no branch has.
+pub fn Manager.clean_up(m: Manager) needs { Needed } {
+    let _ = m.show(["-c", "gc.reflogExpire=now", "-c", "gc.reflogExpireUnreachable=now", "gc", "--quiet", "--prune=now"])
+}
+
+pub fn Manager.branches(m: Manager) -> Vec<str> needs { Needed } { lines(m.show(["for-each-ref", "--format=%(refname:short)", "refs/heads"])) }
+
+pub fn Manager.files(m: Manager, commit: str) -> Vec<str> needs { Needed } {
+    let found: Vec<str> = []
+    for name in m.show(["ls-tree", "-r", "-z", "--name-only", commit.clone()]).split("\0") { if !name.is_empty() { found.push(name.clone()) } }
+    found
+}
+
+pub fn lines(said: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in said.split("\n") { if !line.is_empty() { found.push(line.clone()) } }
+    found
+}
+
+/// Makes the folder a repository of its own, without any commit.
+pub fn nest(folder: str) needs { Needed } fails { std.sys.IoError } {
+    sys.make_folders(folder)?
+    let _ = git_in(folder, ["init", "--quiet"])
+}
+
+pub fn write(folder: str, files: Vec<(str, str)>) needs { std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    for one in files {
+        let path = std.path.join(folder, one.0)
+        sys.make_folders(sys.parts(path).0)?
+        sys.write(path, std.bytes.of_str(one.1))?
+    }
+}
+
+/// Empty: there is no such file.
+pub fn read(there: repo.Checkout, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { sys.maybe_text(std.path.join(there.path, name))? ?? "" }
+
+pub fn has(there: repo.Checkout, name: str) -> bool needs { sys.Linux } { sys.exists(std.path.join(there.path, name)) }
+
+/// With a project, and a manager for it.
+pub fn managed(work: (Project, Manager) -> () from {} fails E) needs { Needed, std.sys.Process, std.sys.Random } fails { repo.Failed, std.sys.IoError, E } {
+    std.r#test.with_temp_dir("repo") { folder =>
+        let project = Project.new("$folder/project")?
+        work(project, Manager.new("$folder/namespace", project.path))?
+    }?
+}
+
+/// Why this fails, or nothing.
+pub fn why<T>(done: Result<T, repo.Failed>) -> str { if done is .Err(failed) { failed.why() } else { "" } }
+
+/// Counts, for a layer that has to.
+pub fn counter() -> u64 { std.hot.box_new_shared<u64>(0) }
+
+/// How often it was asked before.
+pub fn count(counter: u64) -> u64 {
+    std.hot.with_box_mut<u64, u64>(counter, { (mut n: u64) -> u64 =>
+        n += 1
+        n - 1
+    })
+}
+
+/// Git says no at each command that has these words, once `after` of them have worked.
+pub layer Refuses(words: str, after: u64, seen: u64): repo.Commands needs { repo.Commands } {
+    fn ran(c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+        if std.text.join(c.words, " ").contains(" $words") && count(seen) >= after { fail sys.NotStarted { why: "it stops here" } }
+        repo.Commands.ran(c)?
+    }
+}
+
+/// For whoever looks for why a test fails: all that is started is in this file.
+pub layer Writes(file: str): sys.Processes needs { sys.Processes, std.sys.Fs } {
+    fn start(c: sys.Command) -> sys.Running fails { sys.NotStarted } {
+        let before = sys.maybe_text(file) ?? .None
+        let _ = try std.sys.write_text(file, "${before ?? ""}${std.text.join(c.words, " ")}\n")
+        sys.Processes.start(c)?
+    }
+}

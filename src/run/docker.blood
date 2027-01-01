@@ -1,0 +1,255 @@
+/// Containers with Docker, through its command-line program.
+///
+/// An agent has one container for its whole life, see `Docker.begin`. Its jobs are started in it with `docker exec`.
+namespace run.docker
+
+pub const LABEL: str = "cafe.swarm.namespace"
+pub const PROJECT: str = "cafe.swarm.project"
+const MARK: str = "SWARM_JOB" // the variable that all processes of a job have, for `inside end`
+const ANSWER_S: u64 = 60 // until Docker has to have done something small
+const SHOWN: u64 = 40 // lines of a failed build
+/// Of the folders `run.OWN`, in their order.
+const TARGETS: [str; 4] = [run.LIVES, run.image.HOME, "/tmp", "/var/tmp"]
+const SAFE: [str; 3] = ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--pull=never"]
+const CLEARS: u32 = 8 // turns, from this number on
+
+/// `variables`: all that the program `docker` gets, such as DOCKER_HOST.
+pub layer Real(variables: Vec<(str, str)>): run.Docker needs { sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn problems() -> Vec<str> {
+        let _ = docker(variables, ["version", "--format={{.Server.Version}}"]) catch { run.ContainersFailed { why } => return ["Docker: $why"] }
+        []
+    }
+
+    fn build(whose: run.Whose, tools: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } {
+        let name = run.image.name(whose, tools)
+        if docker(variables, ["image", "ls", "--quiet", name.clone()])?.is_empty() { builds(variables, name, whose, tools)? }
+        run.Image { volumes: volumes(variables, name)?, name, tools: tools.clone() }
+    }
+
+    fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
+        let there = run.Container { name: "swarm-cafe-${whose.swarm}.${whose.project.clone() ?? ""}.$name", image: image.clone(), folder: folder.clone() }
+        begins(variables, mut there, whose, mounts) catch {
+            run.ContainersFailed { why } => {
+                stops(variables, there)
+                fail run.ContainersFailed { why }
+            }
+        }
+        there
+    }
+
+    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } {
+        let its = variables.filter { one => !(job.secrets.any { other => other.0 == one.0 }) }
+        its.append_cloned(job.secrets)
+        run.started(exec(container, job), its, "", .In(container.clone()), job) catch {
+            sys.NotStarted { why, is_missing, .. } => fail run.ContainersFailed { why: if is_missing { MISSING } else { why } }
+            std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" }
+        }
+    }
+
+    fn end(container: run.Container, job: str) -> () {
+        // the container is gone, and the job with it. Whatever else it was, `clear` finds it
+        let _ = docker(variables, ["exec", container.name.clone(), run.INSIDE.clone(), "end", job.clone()]) ?? ""
+    }
+
+    fn clear(container: run.Container) -> () fails { run.ContainersFailed } {
+        // else one would end the program that clears for the other
+        let turn = sys.Turn.of_all(CLEARS + (std.crypto.sha256(std.bytes.of_str(container.name))[0] % 8).to_u32())
+        turn.take()
+        defer turn.give()
+        let _ = docker(variables, ["exec", container.name.clone(), run.INSIDE.clone(), "end"])?
+        run.empty_own(container.folder, container.kept)?
+    }
+
+    fn is_there(container: run.Container) -> bool {
+        (docker(variables, ["container", "inspect", "--format={{.State.Running}}", container.name.clone()]) ?? "") == "true"
+    }
+
+    fn stop(container: run.Container) -> () { stops(variables, container) }
+
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } {
+        let removed = removes(variables, ["ps", "--all", "--format={{.Names}}"], ["rm", "--force", "--volumes"], whose)?
+        removed.append_cloned(removes(variables, ["network", "ls", "--format={{.Name}}"], ["network", "rm"], whose)?)
+        removed
+    }
+
+    fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } {
+        removes(variables, ["image", "ls", "--format={{.Repository}}:{{.Tag}}"], ["image", "rm", "--force"], whose)?
+    }
+}
+
+const MISSING: str = "the program `docker` isn't there. Install Docker"
+
+priv fn labels(whose: run.Whose) -> Vec<str> {
+    let all: Vec<str> = ["$LABEL=${whose.swarm}"]
+    if whose.project is .Some(one) { all.push("$PROJECT=$one") }
+    all
+}
+
+/// Those with the labels of whose they are, and which they were.
+priv fn removes(variables: Vec<(str, str)>, listing: Vec<str>, removal: Vec<str>, whose: run.Whose) -> Vec<str> needs {
+    sys.Processes
+    sys.Linux
+    std.sys.Clock
+} fails { run.ContainersFailed } {
+    let words = listing.clone()
+    for label in labels(whose) { words.push("--filter=label=$label") }
+    let names = [one.clone() for one in docker(variables, words)?.lines()]
+    if names.is_empty() { return names }
+    let words = removal.clone()
+    words.append_cloned(names)
+    let _ = docker(variables, words)?
+    names
+}
+
+priv fn builds(variables: Vec<(str, str)>, name: str, whose: run.Whose, tools: projects.settings.Tools) needs {
+    sys.Processes
+    sys.Linux
+    std.sys.Fs
+    std.sys.Process
+    std.sys.Clock
+} fails { run.BuildFailed, run.ContainersFailed } {
+    let done = try {
+        sys.in_temporary(sys.temporary(variables)) { folder =>
+            run.image.write(folder, tools)?
+            let words: Vec<str> = ["docker", "build", "--progress=plain", "--tag=$name"]
+            for label in labels(whose) { words.push("--label=$label") }
+            words.push(folder.clone())
+            sys.run(sys.Command { words, variables: variables.clone(), errors: .WithOutput })?
+        }?
+    } catch {
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "the image can't be prepared: $path: $kind" }
+        sys.NotStarted { why, is_missing, .. } => fail run.ContainersFailed { why: if is_missing { MISSING } else { why } }
+        sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => fail run.ContainersFailed { why: "the image was stopped" }
+    }
+    if done.code == 0 { return }
+    let _ = docker(variables, ["version", "--format={{.Server.Version}}"])? // else it's not about the tools
+    let lines = done.said().lines()
+    let from = if lines.len() > SHOWN { lines.len() - SHOWN } else { 0 }
+    fail run.BuildFailed { said: std.text.join([one.clone() for one in lines[from..lines.len()]], "\n") }
+}
+
+/// Such as those of an image for a database. Docker would keep what is written there.
+priv fn volumes(variables: Vec<(str, str)>, image: str) -> Vec<str> needs { sys.Processes, sys.Linux, std.sys.Clock } fails { run.ContainersFailed } {
+    let said = docker(variables, ["image", "inspect", "--format={{json .Config.Volumes}}", image.clone()])?
+    let found: Vec<str> = []
+    if (try std.json.Value.parse(said)).ok() is .Some(it) && it is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let place = std.path.normalize(keys.get(i))
+            if !found.contains(place) { found.push(place) }
+        }
+    }
+    found.sort()
+    found
+}
+
+priv fn begins(variables: Vec<(str, str)>, mut there: run.Container, whose: run.Whose, mounts: Vec<run.Mount>) needs {
+    sys.Processes
+    sys.Linux
+    sys.Points
+    std.sys.Fs
+    std.sys.Clock
+} fails { run.ContainersFailed } {
+    let own: Vec<run.Mount> = []
+    let names: Vec<str> = []
+    for i in 0..TARGETS.len() {
+        names.push(run.OWN[i].clone())
+        own.push(run.Mount { source: std.path.join(there.folder, run.OWN[i]), writable: true, target: .Some(TARGETS[i].clone()) })
+    }
+    for i in 0..there.image.volumes.len() {
+        let place = there.image.volumes[i]
+        if (own.any { one => one.place() == place }) || (mounts.any { one => one.place() == place }) { continue }
+        names.push("volume-$i")
+        own.push(run.Mount { source: std.path.join(there.folder, "volume-$i"), writable: true, target: .Some(place.clone()) })
+    }
+    there.kept = run.create_own(there.folder, inside_of(own, mounts), names) catch {
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "the folders of a container couldn't be made: $path: $kind" }
+    }
+    let user = sys.user_numbers() catch { std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" } }
+    let words: Vec<str> = ["run", "--detach", "--name=${there.name}"]
+    for label in labels(whose) { words.push("--label=$label") }
+    // else it has that of its image, and the project whose image it is would end it
+    if whose.project.is_none() { words.push("--label=$PROJECT=") }
+    for one in SAFE { words.push(one.clone()) }
+    words.append_cloned(["--read-only", "--log-driver=none", "--user=${user.0}:${user.1}", "--env=HOME=${run.image.HOME}"])
+    for one in own { words.push("--mount=${mounted(one)}") }
+    for one in mounts { words.push("--mount=${mounted(one)}") }
+    words.append_cloned([there.image.name.clone(), run.INSIDE.clone(), "live"])
+    let _ = docker(variables, words)?
+}
+
+/// Those that are inside one of its own folders, with their places on the machine.
+///
+/// Such as the worktrees of a swarm whose folder is somewhere in /tmp.
+pub fn inside_of(own: Vec<run.Mount>, mounts: Vec<run.Mount>) -> Vec<run.Mount> {
+    let found: Vec<run.Mount> = []
+    let all = own.clone()
+    all.append_cloned(mounts)
+    for mount in all {
+        let target = mount.place()
+        let around: Option<run.Mount> = .None // the deepest one, as the others are hidden there
+        for one in own {
+            let its = one.place()
+            if target == its || !run.is_in(target, its) { continue }
+            if around is .Some(best) && best.place().len() >= its.len() { continue }
+            around = .Some(one.clone())
+        }
+        let .Some(one) = around else { continue }
+        let below = target[one.place().len() + 1..target.len()].clone()
+        found.push(run.Mount { source: mount.source.clone(), writable: mount.writable, target: .Some(std.path.join(one.source, below)) })
+    }
+    found
+}
+
+/// The words that run a job in its container.
+pub fn exec(container: run.Container, job: run.Job) -> Vec<str> {
+    let words: Vec<str> = ["docker", "exec"]
+    if job.says is .Channel { words.push("--interactive") }
+    words.push("--workdir=${job.folder}")
+    for one in job.variables { words.push("--env=${one.0}=${one.1}") }
+    for one in job.secrets { words.push("--env=${one.0}") } // only the name, as everyone can see a command line
+    words.push("--env=$MARK=${job.name}")
+    words.push(container.name.clone())
+    words.append_cloned(job.command)
+    words
+}
+
+/// What can't be removed now is removed at the next start.
+priv fn stops(variables: Vec<(str, str)>, container: run.Container) needs { sys.Processes, sys.Linux, sys.Points, std.sys.Clock } {
+    let _ = docker(variables, ["rm", "--force", "--volumes", container.name.clone()]) ?? ""
+    sys.remove(container.folder) ?? ()
+}
+
+/// Docker reads this as a line of CSV, so a path can have a comma in it.
+pub fn mounted(mount: run.Mount) -> str {
+    let parts: Vec<str> = ["type=bind", "source=${mount.source}", "target=${mount.place()}"]
+    if !mount.writable { parts.push("readonly") }
+    std.text.join([in_csv(one) for one in parts], ",")
+}
+
+priv fn in_csv(part: str) -> str {
+    if !(part.contains(",") || part.contains("\"") || part.contains("\n") || part.contains("\r")) { return part.clone() }
+    "\"${part.replace("\"", "\"\"")}\""
+}
+
+/// What it printed.
+priv fn docker(variables: Vec<(str, str)>, words: Vec<str>) -> str needs { sys.Processes, sys.Linux, std.sys.Clock } fails { run.ContainersFailed } {
+    let all: Vec<str> = ["docker"]
+    all.append_cloned(words)
+    let done = sys.run(sys.Command { words: all, variables: variables.clone(), limit: .Some(ANSWER_S * 1000) }) catch {
+        sys.NotStarted { why, is_missing, .. } => fail run.ContainersFailed { why: if is_missing { MISSING } else { why } }
+        sys.TookTooLong { .. } => fail run.ContainersFailed { why: "it didn't answer for $ANSWER_S seconds. Restart Docker" }
+        sys.Silent { .. } | sys.Stopped { .. } => fail run.ContainersFailed { why: "it was stopped" }
+    }
+    if done.code == 0 { return done.said().trim().clone() }
+    let said = done.said_wrong().trim().clone()
+    let why = if said.contains("permission denied") && said.contains("docker.sock") {
+        "you aren't allowed to use it. Add your user to the group `docker`, and sign in again"
+    } else if said.contains("Cannot connect to the Docker daemon") || said.contains("failed to connect to the docker API") {
+        "it isn't running. Start Docker. It said: $said"
+    } else if said.is_empty() {
+        "`docker ${words[0]}` ended with exit code ${done.code}"
+    } else {
+        said
+    }
+    fail run.ContainersFailed { why }
+}

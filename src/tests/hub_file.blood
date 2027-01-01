@@ -1,0 +1,219 @@
+/// The file of a connector, and what happens to one from before a project could have several repositories.
+namespace tests.hub_file
+
+// what these files were before
+const GITHUB: str = """
+    -- the pull request of an epic, or of a task as a draft
+    CREATE TABLE IF NOT EXISTS request (
+      ticket INTEGER PRIMARY KEY,
+      draft INTEGER NOT NULL CHECK (draft IN (0, 1)),
+      number INTEGER UNIQUE,                 -- GitHub's; null until it's known
+      branch TEXT NOT NULL,
+      "commit" TEXT NOT NULL,                -- what the swarm wants on the branch
+      pushed TEXT,                           -- what it has put there last
+      pushing TEXT,                          -- what it's putting there now, or was when it was killed
+      state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+      version INTEGER NOT NULL DEFAULT 1,    -- a higher one after everything that the swarm does to it
+      told TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(told)),  -- how it isn't as the swarm left it, as told last
+      approvals TEXT CHECK (json_valid(approvals)),   -- as told last
+      waits INTEGER NOT NULL DEFAULT 0 CHECK (waits IN (0, 1)),  -- for an approval, or to hear that none is needed
+      only_after INTEGER NOT NULL DEFAULT 0, -- approvals up to this review don't count
+      ask_again TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(ask_again)),  -- people who still have to be asked
+      has_ended INTEGER NOT NULL DEFAULT 0 CHECK (has_ended IN (0, 1))  -- a draft that has left nothing there
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS news (
+      number INTEGER PRIMARY KEY AUTOINCREMENT,
+      ticket INTEGER NOT NULL REFERENCES request (ticket),
+      kind TEXT NOT NULL,
+      what TEXT NOT NULL CHECK (json_valid(what))
+    ) STRICT;
+    -- GitHub's IDs of all that was looked at. What doesn't count is here too, without a word of it
+    CREATE TABLE IF NOT EXISTS dealt (
+      source TEXT NOT NULL CHECK (source IN ('comment', 'line', 'review')),
+      id INTEGER NOT NULL,
+      ticket INTEGER NOT NULL REFERENCES request (ticket),
+      news INTEGER REFERENCES news (number),
+      asks_for_changes INTEGER NOT NULL DEFAULT 0 CHECK (asks_for_changes IN (0, 1)),  -- and isn't withdrawn
+      PRIMARY KEY (source, id)
+    ) STRICT;
+    -- what the swarm says there itself
+    CREATE TABLE IF NOT EXISTS written (
+      id TEXT PRIMARY KEY,
+      ticket INTEGER NOT NULL REFERENCES request (ticket),
+      comment INTEGER                        -- null until GitHub has it
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS merge (
+      id TEXT PRIMARY KEY,
+      ticket INTEGER NOT NULL REFERENCES request (ticket),
+      "commit" TEXT,                         -- what the swarm has asked to merge; null when it has only found the merge
+      landed TEXT                            -- what main became; null while nobody knows
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS checks (
+      "commit" TEXT PRIMARY KEY,
+      state TEXT NOT NULL,
+      failed TEXT NOT NULL CHECK (json_valid(failed)),
+      since TEXT NOT NULL,
+      seen TEXT NOT NULL CHECK (json_valid(seen)),      -- each check with its state, to notice a change
+      started_again TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(started_again)),  -- failed ones that run again
+      looked TEXT,                           -- when GitHub said so last
+      required TEXT CHECK (json_valid(required))        -- the checks that main required then
+    ) STRICT;
+    """
+const STAND_IN: str = """
+    CREATE TABLE IF NOT EXISTS request (
+      number INTEGER PRIMARY KEY,
+      epic INTEGER NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      text TEXT NOT NULL,
+      "commit" TEXT NOT NULL,
+      base TEXT NOT NULL,
+      merged TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS news (
+      number INTEGER PRIMARY KEY AUTOINCREMENT,
+      epic INTEGER NOT NULL REFERENCES request (epic),
+      kind TEXT NOT NULL CHECK (kind IN ('comment', 'approvals', 'merged')),
+      what TEXT NOT NULL CHECK (json_valid(what))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS reply (
+      id TEXT PRIMARY KEY,
+      epic INTEGER NOT NULL REFERENCES request (epic),
+      news INTEGER NOT NULL REFERENCES news (number),
+      text TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS merge (
+      id TEXT PRIMARY KEY,
+      epic INTEGER NOT NULL REFERENCES request (epic),
+      "commit" TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS closed (
+      epic INTEGER PRIMARY KEY REFERENCES request (epic)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS draft (
+      number INTEGER PRIMARY KEY,
+      task INTEGER NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      "commit" TEXT NOT NULL,
+      closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1))
+    ) STRICT;
+    """
+
+const HEARD: str = """
+    INSERT INTO request (ticket, draft, number, branch, "commit", pushed, state)
+      VALUES (1, 0, 7, 'swarm/epic-1', 'c1', 'c1', 'open'), (2, 1, NULL, 'swarm/task-2', 'c2', NULL, 'closed');
+    INSERT INTO news VALUES (3, 1, 'comment', '{"author": "bob", "text": "Why?"}');
+    INSERT INTO dealt VALUES ('comment', 11, 1, 3, 0), ('review', 12, 1, NULL, 1);
+    INSERT INTO written VALUES ('reply-1', 1, 13);
+    INSERT INTO merge VALUES ('epic-1-merge', 1, 'c1', 'm1');
+    INSERT INTO checks ("commit", state, failed, since, seen)
+      VALUES ('c1', 'none', '[]', '2026-12-27T12:00:00+00:00', '[]');
+    """
+const REQUESTS: str = """
+    INSERT INTO request VALUES (4, 1, 'An epic', 'Its text', 'c1', 'b1', NULL), (5, 2, 'Two', '', 'c2', 'b1', 'c2');
+    INSERT INTO news VALUES (3, 1, 'comment', '{"author": "bob", "text": "Why?"}');
+    INSERT INTO reply VALUES ('reply-1', 1, 3, 'Because.');
+    INSERT INTO merge VALUES ('epic-2-merge', 2, 'c2');
+    INSERT INTO closed VALUES (1);
+    INSERT INTO draft VALUES (1, 9, 'A task', 'c3', 0);
+    """
+
+/// Makes it, and gives back what is in it.
+priv fn older(path: str, tables: str) -> Vec<str> needs { lite.Sqlite, std.r#test.Asserts } fails { lite.Refused } {
+    let db = lite.open(path)?
+    defer db.close()
+    db.script(tables)?
+    what_is_in(db)?
+}
+
+priv fn there(path: str) -> Vec<str> needs { lite.Sqlite, std.r#test.Asserts } fails { lite.Refused } {
+    let db = lite.open(path)?
+    defer db.close()
+    what_is_in(db)?
+}
+
+/// Each row, without the repository, which has to be `shop` everywhere, and without the one column that is new: no check is
+/// from before another push.
+priv fn what_is_in(db: lite.Db) -> Vec<str> needs { lite.Sqlite, std.r#test.Asserts } fails { lite.Refused } {
+    let all: Vec<str> = []
+    for table in db.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_s%' ORDER BY name", [])? {
+        let name = table.text(0)
+        let columns = [row.text(0) for row in db.rows("SELECT name FROM pragma_table_info(?)", [.Text(name.clone())])?]
+        if columns.contains("repository") {
+            assert [row.text(0) for row in db.rows("SELECT DISTINCT repository FROM \"$name\"", [])?] == ["shop"]
+        }
+        if columns.contains("before") { assert db.rows("SELECT 1 FROM \"$name\" WHERE before <> '[]'", [])?.is_empty() }
+        let known = ["quote(\"$column\")" for column in columns if column != "repository" && column != "before"]
+        for row in db.rows("SELECT ${std.text.join(known, " || ', ' || ")} FROM \"$name\" ORDER BY 1", [])? { all.push("$name: ${row.text(0)}") }
+    }
+    assert db.rows("PRAGMA foreign_key_check", [])?.is_empty()
+    all
+}
+
+test "an older file of github keeps everything" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("file") { folder =>
+            let path = std.path.join(folder, "github.db")
+            let before = older(path, "$GITHUB$HEARD")?
+            assert before.len() == 8
+            for _ in 0..2 { // opening it again changes nothing
+                let h = hub.heard.open(path, "shop")?
+                defer h.close()
+                let heard = h.listen(0)?
+                assert heard == [hub.News { number: 3, epic: 1, what: tests.hub_suite.said("bob", "Why?"), repository: "shop" }]
+                assert h.landed("shop", "epic-1-merge")? == .Some("m1")
+                assert h.landed("api", "epic-1-merge")?.is_none() // nothing of it is another repository's
+                assert there(path)? == before
+            }
+        }?
+    }
+}
+
+/// What the stand-in answers from it.
+fn asked(db: lite.Db) -> str needs { lite.Sqlite } {
+    provide { tests.hub_git.Git.Memory } { provide { hub.Remote.Here, hub.MergeRequests.StandIn(db) } {
+        try {
+            let drafts = std.text.join(["$one" for one in hub.MergeRequests.drafts("shop")?], ", ")
+            "drafts $drafts, and epic 2 is in main as ${hub.MergeRequests.landed("shop", 2)? ?? "nothing"}"
+        } catch {
+            lite.Refused { why, .. } => why.clone()
+            e => e.why()
+        }
+    } }
+}
+
+test "an older file of the stand-in keeps everything" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("file") { folder =>
+            let path = std.path.join(folder, "merge-requests.db")
+            let before = older(path, "$STAND_IN$REQUESTS")?
+            assert before.len() == 7
+            for _ in 0..2 {
+                let db = hub.stand_in.open(path, "shop")?
+                defer db.close()
+                assert hub.stand_in.news(db, 0)? == [hub.News { number: 3, epic: 1, what: tests.hub_suite.said("bob", "Why?"), repository: "shop" }]
+                assert [one.closed for one in hub.stand_in.opened(db, "shop")?] == [true, false] && there(path)? == before
+                assert asked(db) == "drafts 9, and epic 2 is in main as c2"
+            }
+            let db = hub.stand_in.open(path, "shop")?
+            defer db.close()
+            hub.stand_in.comment(db, "shop", 1, "bob", "And now?")?
+            assert [one.number for one in hub.stand_in.news(db, 0)?] == [3, 4] // no number is used twice
+        }?
+    }
+}
+
+test "a file that can't be brought up to date stays as it is" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("file") { folder =>
+            let path = std.path.join(folder, "github.db")
+            let before = older(path, "$GITHUB$HEARD")?
+            let tables = hub.heard.TABLES.replace("'comment', 'line', 'review'", "'line'")
+            let said = try {
+                let db = hub.file.open(path, tables, "shop")?
+                db.close()
+                "it was"
+            } catch { lite.Refused { why, .. } => why.clone(), std.sys.IoError { path: where, .. } => where.clone() }
+            assert said.contains("CHECK constraint failed") && there(path)? == before
+        }?
+    }
+}

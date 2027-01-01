@@ -1,0 +1,52 @@
+/// `swarmcafe internal`, as `migrations/` uses it.
+namespace tests.internal
+
+priv fn runs(words: str) -> store.internal.Ended needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } {
+    store.internal.run([word.clone() for word in words.split(" ")])
+}
+
+test "it prints the schemas and their versions" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert runs("schema").out == tests.outside.file("src/store/sql/schema.sql")?
+        assert runs("schema shared").out == tests.outside.file("src/store/shared/shared.sql")?
+        assert runs("chain").out.starts_with("[{\"number\":1,\"from\":0},{\"number\":2,\"from\":1}")
+        assert runs("chain shared").out.starts_with("[{\"number\":1,\"from\":0}")
+    }
+}
+
+test "words that it doesn't know are refused with those that it does" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for words in ["", "shared", "schema twice", "migrate one"] {
+            let ended = runs(words)
+            assert ended.code == 2 && ended.out.is_empty() && ended.err.starts_with("usage: swarmcafe internal schema")
+        }
+    }
+}
+
+test "it brings a database to the last version and says where the copy is" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("internal") { folder =>
+            let (path, copies) = (std.path.join(folder, "swarm.db"), std.path.join(folder, "copies"))
+            assert runs("migrate $path $copies") == store.internal.Ended { code: 1, out: "", err: "there is no $path\n" }
+            let first = store.project()
+            first.versions.truncate(1)
+            first.schema = first.versions[0].snapshot.clone()
+            store.Store.open_as(path, store.Lock.take(path, "")?, first)?.close()
+
+            let lock = store.Lock.take(path, "the swarm")?
+            assert runs("migrate $path $copies").err.contains("already open in another process (the swarm)")
+            lock.release()
+
+            let done = runs("migrate $path $copies")
+            assert done.code == 0 && done.err.is_empty()
+            let .Some(copy) = store.migrate.latest_copy(copies, [1])? else { assert "a copy" == ""; return }
+            assert done.out == "$path was brought from version 1 to ${store.project().last()}. The copy from before is $copy\n"
+            assert runs("migrate $path $copies").out == "$path has the last version already\n"
+            assert tests.store.why_not(path)? == ""
+
+            tests.store.changed(path, "PRAGMA user_version = 999")?
+            let newer = runs("migrate $path $copies")
+            assert newer.code == 1 && newer.err.contains("made by a newer version")
+        }?
+    }
+}

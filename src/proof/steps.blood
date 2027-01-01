@@ -1,0 +1,612 @@
+/// Every step out of a state, taken by the product's own code: what comes in is handed in as the product does it, the
+/// machine of the ticket chooses its transition, and `board.step` takes it. Nothing here says what a step changes.
+///
+/// What the search adds are its limits: how much is found, how often something goes back, and how many tasks there are.
+namespace proof
+
+/// Calls `take` with every step that changes something, and the state after it.
+fn each_step(m: Model, s: State, take: (Act, State) -> () from { take }) {
+    m.lines.look_at(m, s)
+    for i in 0..m.lines.steps.len() {
+        let .Some(one) = m.lines.steps[i].get() else { return }
+        take(one.0, one.1)
+    }
+}
+
+/// The state after this step. None: it isn't possible here.
+pub fn next(m: Model, s: State, a: Act) -> Option<State> {
+    m.lines.look_at(m, s)
+    for i in 0..m.lines.steps.len() {
+        let one = m.lines.steps[i].get()?
+        if one.0 == a { return .Some(one.1) }
+    }
+    .None
+}
+
+pub fn offered(m: Model, s: State) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    each_step(m, s) { a, _n => acts.push(a) }
+    acts
+}
+
+priv fn Lines.look_at(lines: Lines, m: Model, s: State) {
+    if lines.asked.get() == .Some(s) { return }
+    lines.count.set(0)
+    find_steps(m, s)
+    lines.steps[lines.count.get()].set(.None)
+    lines.asked.set(.Some(s))
+}
+
+// ---- what comes in --------------------------------------------------------------------------------------------------
+
+/// The rows of an epic while something comes in.
+struct Coming { rows: board.Rows, now: i64 }
+
+/// Hands this in as the product does.
+fn Coming.hands(mut c: Coming, m: Model, given: core.Input) fails { core.NotAllowed } {
+    let .Some(f) = board.facts.of(c.rows, given.ticket() ?? 0, m.repositories.names) else { fail core.not_allowed("there is no such ticket") }
+    m.lies(mut f, .Nothing)
+    c.hands_in(m, f, given)?
+}
+
+/// `f`: what the machine of the ticket looks at before it. It has an event of its own, and one more for a check that comes
+/// with a commit.
+fn Coming.hands_in(mut c: Coming, m: Model, f: flow.Facts, given: core.Input) fails { core.NotAllowed } {
+    c.now += 2
+    let w = c.writes()
+    core.handin.over(mut w, f, given, m.repositories) catch {
+        board.Refused { why, .. } => {
+            assert why == "" // the storage refuses what the product decided
+            return
+        }
+        _ => ?
+    }
+    c.rows = move w.rows
+}
+
+/// What a model says about what came in last. It's asked about exactly these transitions.
+fn Coming.answers(mut c: Coming, m: Model, ticket: i64, answers: Map<str, bool>) {
+    let said = [(name.clone(), answers.get_cloned(name) ?? false) for name in answers.keys_view()]
+    c.model_says(m, core.LlmAnswer { id: "", ticket, question: 0, answers: said })
+}
+
+/// What a model says about every comment and review that nobody has sorted yet: each wants a change of this size.
+priv fn Coming.sorts(mut c: Coming, m: Model, epic: i64, size: flow.Size) {
+    let .Some(f) = board.facts.of(c.rows, epic, m.repositories.names) else { return }
+    let sizes: Vec<(i64, Option<flow.Size>)> = [(one.id, .Some(size)) for one in f.requests if !f.small.contains(one.id)]
+    c.model_says(m, core.LlmAnswer { id: "", ticket: epic, question: 0, answers: [(name.clone(), true) for name in board.facts.ON_MERGE_REQUEST], sizes })
+}
+
+/// Hands in the answer as the product does. The question was asked in this moment.
+priv fn Coming.model_says(mut c: Coming, m: Model, move given: core.LlmAnswer) {
+    let .Some(f) = board.facts.of(c.rows, given.ticket, m.repositories.names) else { return }
+    c.now += 2
+    given.question = c.now
+    let asked = core.handin.Asked { visit: f.ticket.visit, about: f.about, names: [one.0.clone() for one in given.answers] }
+    let w = c.writes()
+    core.handin.answered(mut w, f, given, .Some(asked)) catch {
+        board.Refused { why, .. } => { assert why == "" }
+        core.NotAllowed { problems } => { assert problems.is_empty() }
+    }
+    c.rows = move w.rows
+}
+
+/// Takes the rows, for whoever gives them back when it's done.
+priv fn Coming.writes(mut c: Coming) -> board.step.Writer {
+    board.step.Writer { id: c.now, rows: std.mem.replace(mut c.rows, board.Rows { epic: 0 }), changes: [], is_saved: false }
+}
+
+/// The latest `main` is another one now.
+fn Coming.main_moves(mut c: Coming) {
+    c.now += 2
+    c.rows.mains.push(board.Main { id: c.now, sha: "moved-${c.now}" })
+}
+
+/// The commit that there is to review, to test or to merge.
+priv fn Coming.commit_of(c: Coming, ticket: flow.Ticket) -> str {
+    if ticket.level == .Epic { return c.rows.epic_commit() ?? "c1" }
+    let last = "c1"
+    for one in c.rows.results { if one.ticket == ticket.id && one.kind == "check" && one.ok == .Some(true) { last = one.sha.clone() ?? "" } }
+    last
+}
+
+/// The `main` that the epic has passed CI on.
+priv fn Coming.main_of_ci(c: Coming, epic: i64) -> str {
+    for one in c.rows.passed {
+        if one.ticket != epic || one.who != "ci" { continue }
+        for its in c.rows.results { if its.id == one.result { return its.base.clone() ?? "" } }
+    }
+    MAIN.clone()
+}
+
+/// The latest `main`.
+priv fn Coming.main(c: Coming) -> str { if c.rows.mains.is_empty() { MAIN.clone() } else { c.rows.mains[c.rows.mains.len() - 1].sha.clone() } }
+
+priv fn any_problem() -> core.Problem { core.Problem { what: "wrong", place: "here", fix: "so" } }
+
+/// Who works on a ticket of this level in this state.
+priv fn worker(level: flow.Level, at: flow.State) -> str {
+    match (level, at) {
+        (_, .Ci) | (.Epic, .Release) => "ci_agent"
+        (_, .Release) => "swarm"
+        (_, .CodeReview) => "dev_lead"
+        (_, .QaReview) => "qa_lead"
+        (.Epic, .InProgress) | (.Story, .InProgress) => "dev_lead"
+        (.Task, _) => "coder"
+        _ => "product_manager"
+    }
+}
+
+/// Hands in what this stands for. It's refused where the product refuses it.
+fn Coming.comes(mut c: Coming, m: Model, s: State, f: flow.Facts, open: Open) fails { core.NotAllowed } {
+    let id = f.ticket.id
+    let (level, at) = (f.ticket.level, f.ticket.state)
+    let name = m.named(open.repository)
+    let role = worker(level, at)
+    match open.input {
+        .Nothing | .Improvement => {}
+        .Cancel => c.hands_in(m, f, .Cancel(core.Cancel { id: "", ticket: id, knows_what_stays: true }))?
+        .ByHand => c.hands_in(m, f, .MrMergedByHand(core.MrMergedByHand { id: "", ticket: id, by: "Ben", commit: "b9", passed_ci: false }))?
+        .PartByHand => c.hands(m, .RepositoryMerged(core.RepositoryMerged {
+            id: "", ticket: EPIC.to_i64(), repository: name ?? "", sha: "b9", by_hand: true, by: .Some("Ben")
+        }))?
+        .Question => c.hands_in(m, f, .Ask(core.Ask { id: "", ticket: id, role, asked: "owner", text: "How?" }))?
+        .Tries => for _ in 0..3 { c.hands(m, .FailedTry(core.FailedTry { id: "", ticket: id, role: role.clone(), text: "No connection" }))? }
+        .Commits | .Closed => {
+            let (what, commit): (core.Interfered, Option<str>) = if open.input == .Commits { (.Commits, .Some("b1")) } else { (.Closed, .None) }
+            c.hands_in(m, f, .MrInterfered(core.MrInterfered { id: "", ticket: id, what, by: "Ben", commit, repository: name }))?
+        }
+        .Wish | .Comment => {
+            c.hands_in(m, f, .MrComment(core.MrComment { id: "", ticket: id, author: "Eve", text: "a change", repository: name }))?
+            let size: flow.Size = if open.input == .Wish { .Large } else { .Small }
+            c.sorts(m, id, size)
+        }
+        .Request => c.hands_in(m, f, .MrChangesRequested(core.MrChangesRequested {
+            id: "", ticket: id, author: "Eve", text: "a change", size: .Some(.Small), repository: name
+        }))?
+        .Unexplained => c.hands_in(m, f, .MrChangesRequested(core.MrChangesRequested { id: "", ticket: id, author: "Eve", text: "" }))?
+        .Withdrawn => c.hands_in(m, f, .MrReviewWithdrawn(core.MrReviewWithdrawn { id: "", ticket: id, author: "Eve" }))?
+        .Approvals => c.hands_in(m, f, .MrApprovals(core.MrApprovals { id: "", ticket: id, sha: c.commit_of(f.ticket), needed: false }))?
+        .Agreed => {
+            c.hands_in(m, f, .Agree(core.Agree { id: "", ticket: id, text: "Yes" }))?
+            let yes: Map<str, bool> = Map.new()
+            yes.insert("agreed", true)
+            c.answers(m, id, yes)
+        }
+        .Import => c.hands_in(m, f, .ReadyFromImport(core.ReadyFromImport { id: "", ticket: id }))?
+        .Room => {
+            c.hands_in(m, f, .RoomForEpic(core.RoomForEpic { id: "", ticket: id }))?
+            c.hands(m, .CheckedAgainstMain(core.CheckedAgainstMain { id: "", ticket: id }))?
+        }
+        .MainIn => c.hands_in(m, f, .MainBroughtIn(core.MainBroughtIn { id: "", ticket: id, ok: true, base: c.main(), sha: .Some("in-${c.now}") }))?
+        .Good | .Fixed | .Bad | .BadPlan => c.work_ends(m, s, f, open)?
+        .MainMoved => c.main_moves()
+        .Coder => c.hands_in(m, f, .TakeWork(core.TakeWork { id: "", ticket: id, role: "coder", employee: "Ada" }))?
+        .Over => c.hands_in(m, f, .WaitOver(core.WaitOver { id: "", ticket: id }))?
+        .SaidOver => {
+            c.hands_in(m, f, .WaitOver(core.WaitOver { id: "", ticket: id, role: "owner", text: "It's there" }))?
+            let yes: Map<str, bool> = Map.new()
+            yes.insert("said-over", true)
+            c.answers(m, id, yes)
+        }
+        .Answer | .Accept | .Approve | .Change | .Keep | .Drop | .Reopen => {
+            if open.cause == .Approval { c.hands_in(m, f, .Approval(core.Approval { id: "", ticket: id, text: "Like this" }))? } else {
+                c.hands_in(m, f, .Reply(core.Reply { id: "", ticket: id, role: "owner", text: "Like this" }))?
+            }
+            c.answers(m, id, said(open))
+        }
+    }
+}
+
+/// Whoever works on the ticket hands in the result, good or bad.
+priv fn Coming.work_ends(mut c: Coming, m: Model, s: State, f: flow.Facts, open: Open) fails { core.NotAllowed } {
+    let (id, level, at) = (f.ticket.id, f.ticket.level, f.ticket.state)
+    let good = open.input is .Good | .Fixed
+    let found: Vec<core.Problem> = if good { [] } else {
+        [core.Problem { needs_plan: open.input == .BadPlan, repository: m.named(open.repository), ..any_problem() }]
+    }
+    let role = worker(level, at)
+    if c.rows.kind_of(id) == .Merge { // the swarm merges its repository into main
+        let .Some(place) = c.rows.place_of(id) else { return }
+        let repository = place.repository.clone() ?? ""
+        c.hands(m, .RepositoryMerged(core.RepositoryMerged { id: "", ticket: EPIC.to_i64(), repository, sha: "merged-${c.now}" }))?
+        return
+    }
+    match at {
+        .InProgress => {
+            let covers = c.rows.current(c.rows.covers, id)
+            c.hands_in(m, f, .Commit(core.Commit {
+                id: "", ticket: id, sha: "built-${c.now}", branch: "b", tests: [(rule, ["a test"]) for rule in covers], check: .Some(core.Checked { tree: "t" })
+            }))?
+        }
+        .CodeReview | .QaReview => c.hands_in(m, f, .Review(core.Review { id: "", ticket: id, role, sha: c.commit_of(f.ticket), findings: found }))?
+        .Release if level == .Task || !m.is_half_way(s) => {
+            let (sha, base, merged): (Option<str>, Option<str>, Option<str>) = if good { (.Some(c.commit_of(f.ticket)), .Some(c.main_of_ci(id)), .Some("merged-${c.now}")) } else {
+                (.None, .None, .None)
+            }
+            if level == .Epic { merged = .None }
+            c.hands_in(m, f, .MergeResult(core.MergeResult { id: "", ticket: id, role, ok: good, sha, base, merged }))?
+        }
+        _ => {
+            if level == .Task { found = [] }
+            // what it fixes itself is a new commit, which nobody has approved
+            let is_fixed = open.input == .Fixed
+            let fixed_in: Vec<str> = []
+            for i in 1..=m.shape.repositories { if is_fixed && !(s.landed[i] is .AsItIs | .ByHand) { fixed_in = [m.repositories.names[i - 1].clone()] } }
+            c.hands_in(m, f, .CiResult(core.CiResult {
+                id: "", ticket: id, role, ok: good, sha: if is_fixed { "fixed-${c.now}" } else { c.commit_of(f.ticket) }, base: .Some(c.main())
+                findings: found, small_fixes: if is_fixed { ["a name"] } else { [] }, fixed_in
+            }))?
+        }
+    }
+}
+
+// ---- work without a transition --------------------------------------------------------------------------------------
+
+/// Everything that can be handed in here without that its ticket moves. The product decides whether it can be.
+fn works_of(m: Model, s: State) -> Vec<Act> {
+    let all: Vec<Act> = []
+    let e = s.epic
+    if (e.at == .ProductReview || (e.at == .InProgress && m.is_broken(.StoryChangesOnlyInReview))) && e.said.is_none() {
+        all.push(Act { ticket: EPIC, doing: .ReviewOk })
+        for places in 1..2u64 << m.shape.stories.to_u8() { all.push(Act { ticket: EPIC, doing: .ReviewFinds(places.to_u8()) }) }
+    }
+    if e.at == .InProgress && m.seems_built(s) {
+        if s.findings == 0u8 { all.push(Act { ticket: EPIC, doing: .MainConflict }) }
+        if s.findings == OF_EPIC { all.push(Act { ticket: EPIC, doing: .ConflictSolved }) }
+    }
+    if e.at == .Release && m.is_half_way(s) { all.push(Act { ticket: EPIC, doing: if e.is_held { .ReviewLetsGo } else { .ReviewHolds } }) }
+    if e.at == .InProgress && e.writes { for doing in [Doing.WishWritten, Doing.WishDropped] { all.push(Act { ticket: EPIC, doing }) } }
+    if e.at == .InProgress && has(s.findings, 0) { m.follow_ups(EPIC, mut all) }
+    if e.at == .Release && m.is_half_way(s) && e.passed & CI != 0u8 { all.push(Act { ticket: EPIC, doing: .MainMoves }) }
+    if !e.at.is_final() && e.approval != .MergeRequest { all.push(Act { ticket: EPIC, doing: .ApprovalsNeeded }) }
+    if e.at == .CodeReview && m.is_release_open(s) { all.push(Act { ticket: EPIC, doing: .PlanRelease }) }
+    for i in 1..=m.shape.stories {
+        let id = STORY + i.to_u32()
+        let is_wrong = (m.is_broken(.StoryNotStarted) && s.stories[i].at == .Ready) || (m.is_broken(.TaskBuildsInItsStory) && has(s.findings, i))
+        if s.stories[i].at != .InProgress && !is_wrong { continue }
+        if !m.places_of(s, i.to_u8()).is_empty() { all.push(Act { ticket: id, doing: .Plan }) }
+        if e.at == .InProgress && has(s.findings, i) { m.follow_ups(id, mut all) }
+    }
+    all
+}
+
+/// In every repository that it could be for.
+priv fn Model.follow_ups(m: Model, ticket: u32, mut all: Vec<Act>) {
+    if m.shape.repositories == 0 { all.push(Act { ticket, doing: .PlanFollowUp }) }
+    for i in 1..=m.shape.repositories { all.push(Act { ticket, doing: .PlanFollowUp, open: Open { repository: i.to_u8() } }) }
+}
+
+/// Whether the dev lead hasn't planned the release yet. The search leaves out that it can be planned again.
+priv fn Model.is_release_open(m: Model, s: State) -> bool {
+    let any = false
+    for k in 1..=m.shape.planned {
+        if m.shape.each[k].kind == .Work { continue }
+        if s.tasks[k].at.is_some() { return false }
+        any = true
+    }
+    any
+}
+
+/// The tasks that belong to this story by the plan, and aren't planned yet.
+priv fn Model.places_of(m: Model, s: State, story: u8) -> Vec<u64> {
+    [k for k in 1..=m.shape.planned if m.shape.each[k].kind == .Work && m.shape.each[k].story == story && s.tasks[k].at.is_none()]
+}
+
+/// These tasks as a plan has them, each with what it builds on: a place in the same plan, or a ticket that is there.
+priv fn planned_tasks(m: Model, s: State, places: Vec<u64>) -> Vec<core.TaskPlan> {
+    let tasks: Vec<core.TaskPlan> = []
+    for k in places {
+        let its = s.tasks[k]
+        let one = core.TaskPlan {
+            title: "Task $k", text: "What it does", covers: if its.owner == 0u8 { [] } else { [1] }, requires_ci: m.requires_ci(k), kind: its.kind
+            repository: m.named(its.repository) ?? ""
+        }
+        for on in 1..=m.shape.planned {
+            if its.builds_on & task(on) == 0u8 { continue }
+            let beside: i64 = -1
+            for i in 0..places.len() { if places[i] == on { beside = i.to_i64() } }
+            if beside >= 0 { one.after.push(beside) } else { one.builds_on.push(TASK.to_i64() + on.to_i64()) }
+        }
+        tasks.push(move one)
+    }
+    tasks
+}
+
+/// Hands in this work. The places of the tasks that it plans.
+fn Coming.works(mut c: Coming, m: Model, s: State, a: Act) -> Vec<u64> fails { core.NotAllowed } {
+    let id = a.ticket.to_i64()
+    match a.doing {
+        .Moves(_) | .Standstill => {}
+        .ReviewOk | .ReviewFinds(_) => {
+            let places = if a.doing is .ReviewFinds(found) { found } else { 0u8 }
+            let findings: Vec<core.Problem> = []
+            for i in 0..=m.shape.stories { if has(places, i) { findings.push(core.Problem { ticket: .Some(id + i.to_i64()), ..any_problem() }) } }
+            c.hands(m, .Review(core.Review { id: "", ticket: id, role: "product_manager", sha: c.rows.epic_commit() ?? "c1", findings }))?
+        }
+        .MainConflict => c.hands(m, .MainBroughtIn(core.MainBroughtIn { id: "", ticket: id, ok: false, base: c.main(), conflicts: ["a file"] }))?
+        .ConflictSolved => {
+            let finding: i64 = 0
+            for one in c.rows.findings { if one.ticket == id && one.is_unsolved() { finding = one.id } }
+            c.hands(m, .ConflictSolved(core.ConflictSolved { id: "", ticket: id, finding, solution: "solved-${c.now}", main_is_in: true }))?
+        }
+        .WishWritten => {
+            let .Some(f) = board.facts.of(c.rows, id, m.repositories.names) else { return [] }
+            c.now += 2
+            c.rows.results.push(board.Result { visit: f.ticket.visit, ..handed(c.now, id, "reply", .Some("owner")) })
+            let .Some(seen) = board.facts.of(c.rows, id, m.repositories.names) else { return [] }
+            c.now += 2
+            let w = c.writes()
+            let now = [core.StoryText { title: "What it says", text: "until now", ticket: .Some(t.id) } for t in seen.tickets if t.level != .Task]
+            let given = core.WriteEpic { id: "", ticket: .Some(id), title: "What it says", text: "from now on", agreed: .Some("Yes") }
+            core.texts.rewritten(mut w, seen, given, [], now) catch {
+                board.Refused { why, .. } => { assert why == "" }
+                _ => ?
+            }
+            c.rows = move w.rows
+        }
+        .WishDropped => {
+            let (change, visit): (i64, i64) = (0, 0)
+            for one in c.rows.requests { if one.answered.is_some() && one.state == "open" { change = one.id } }
+            if c.rows.ticket(id) is .Some(its) { visit = its.visit }
+            c.now += 2
+            c.rows.results.push(board.Result { visit, ..handed(c.now, id, "reply", .Some("owner")) })
+            c.hands(m, .TurnDown(core.TurnDown { id: "", ticket: id, change, text: "No" }))?
+        }
+        .ReviewHolds => c.hands(m, .MrChangesRequested(core.MrChangesRequested { id: "", ticket: id, author: "Eve", text: "" }))?
+        .ReviewLetsGo => c.hands(m, .MrReviewWithdrawn(core.MrReviewWithdrawn { id: "", ticket: id, author: "Eve" }))?
+        .MainMoves => c.main_moves()
+        .ApprovalsNeeded => c.hands(m, .MrApprovals(core.MrApprovals { id: "", ticket: id, sha: c.rows.epic_commit() ?? "c1", ok: false }))?
+        .Plan => {
+            let places = m.places_of(s, (a.ticket - STORY).to_u8())
+            c.hands(m, .Plan(core.Plan { id: "", ticket: id, tasks: planned_tasks(m, s, places) }))?
+            return places
+        }
+        .PlanRelease => {
+            let places = [k for k in 1..=m.shape.planned if m.shape.each[k].kind != .Work]
+            c.hands(m, .Plan(core.Plan { id: "", ticket: id, tasks: planned_tasks(m, s, places) }))?
+            return places
+        }
+        .PlanFollowUp => {
+            let fixes = [one.id for one in c.rows.findings if one.ticket == id && c.rows.is_open(one)]
+            let task = core.TaskPlan {
+                title: "Fix it", text: "What it does", covers: if a.ticket == EPIC { [] } else { [1] }, fixes, repository: m.named(a.open.repository) ?? ""
+            }
+            c.hands(m, .Plan(core.Plan { id: "", ticket: id, tasks: [task] }))?
+        }
+    }
+    []
+}
+
+/// The dev lead cancels a task: what's done covers it already, or another one replaces it.
+fn Coming.replaces(mut c: Coming, m: Model, s: State, a: Act) fails { core.NotAllowed } {
+    let id = a.ticket.to_i64()
+    let its = s.tasks[(a.ticket - TASK).to_u64()]
+    let fixes = c.rows.current(c.rows.fixes, id)
+    if a.instead != 0u8 {
+        let task = core.TaskPlan {
+            title: "Instead", text: "What it does", covers: if its.owner == 0u8 { [] } else { [1] }, fixes, repository: m.named(its.repository) ?? ""
+        }
+        return c.hands(m, .ReplaceTask(core.ReplaceTask { id: "", ticket: id, text: "It's another one", tasks: [task] }))?
+    }
+    let done: i64 = 0
+    for t in c.rows.tickets { if t.level == .Task && t.state == .Done && (its.owner == 0u8 || t.parent == .Some(EPIC.to_i64() + its.owner.to_i64())) { done = t.id } }
+    c.hands(m, .ReplaceTask(core.ReplaceTask { id: "", ticket: id, text: "It's done", settled: [(one, done) for one in fixes] }))?
+}
+
+// ---- all steps ------------------------------------------------------------------------------------------------------
+
+/// Everything that can happen here, tried with the product's code.
+priv fn find_steps(m: Model, s: State) {
+    if s.epic.at.is_final() { return }
+    let ids = ids_of(m, s)
+    let usual = written(m, s, Variant {})
+    for ticket in open_tickets(m, s) {
+        let opens = possible(m, s, ticket)
+        let taken: Vec<(u8, Open)> = []
+        let i = 0u64
+        while i < opens.len() {
+            // all that have the same rows, one after the other
+            let v = variant(ticket, opens[i])
+            let end = i
+            while end < opens.len() && variant(ticket, opens[end]) == v { end += 1 }
+            let some = [opens[at] for at in i..end if !is_known(taken, opens[at])]
+            i = end
+            if some.is_empty() { continue }
+            if v == (Variant {}) { tries(m, s, usual, ticket, some, ids, mut taken) } else {
+                tries(m, s, written(m, s, v), ticket, some, ids, mut taken)
+            }
+        }
+    }
+    for a in works_of(m, s) {
+        let rows = if a.doing == .ConflictSolved { written(m, s, Variant { protected: true }) } else { usual.clone() }
+        let .Some(there) = worked(m, s, Coming { rows: move rows, now: LAST }, a) else { continue }
+        add_step(m, s, a, there.0, ids, there.1)
+    }
+}
+
+/// What is there after this work was handed in, and the places of the tasks that it planned.
+fn worked(m: Model, s: State, move c: Coming, a: Act) -> Option<(board.Rows, Vec<u64>)> {
+    let places = c.works(m, s, a) catch { core.NotAllowed { .. } => return .None }
+    .Some((move c.rows, places))
+}
+
+/// Those that aren't over.
+fn open_tickets(m: Model, s: State) -> Vec<u32> {
+    let tickets: Vec<u32> = [EPIC]
+    let is_wrong = m.is_broken(.FinalStaysFinal)
+    for i in 1..=m.shape.stories { if !s.stories[i].at.is_final() || is_wrong { tickets.push(STORY + i.to_u32()) } }
+    for k in 1..=m.shape.tasks() { if s.tasks[k].is_open() { tickets.push(TASK + k.to_u32()) } }
+    tickets
+}
+
+/// Several inputs lead to the same transition, whatever the ticket was blocked with.
+priv fn family(input: Input) -> u8 {
+    match input {
+        .Cancel => 1u8
+        .ByHand => 2u8
+        .PartByHand => 3u8
+        .Commits | .Closed | .Wish => 4u8
+        .Question | .Tries => 5u8
+        _ => 0u8
+    }
+}
+
+/// Whether one that was tried already leads to the transition that this one could lead to. `through` tries them all.
+priv fn is_known(taken: Vec<(u8, Open)>, open: Open) -> bool {
+    let its = family(open.input)
+    its != 0u8 && taken.any({ one => family(one.1.input) == its && one.1.repository == open.repository })
+}
+
+/// Hands in each of these. The first one that leads to a transition counts, which is the one with the least.
+priv fn tries(
+    m: Model
+    s: State
+    rows: board.Rows
+    ticket: u32
+    opens: Vec<Open>
+    ids: Ids
+    mut taken: Vec<(u8, Open)>
+) {
+    let .Some(f) = board.facts.of(rows, ticket.to_i64(), m.repositories.names) else { return }
+    for open in opens {
+        if is_known(taken, open) { continue }
+        if open.input == .Cancel && ticket > TASK {
+            for a in ways_to_cancel(m, s, ticket, open) {
+                if replaced(m, s, Coming { rows: rows.clone(), now: LAST }, a) is .Some(there) { add_step(m, s, a, there, ids, []) }
+            }
+            continue
+        }
+        let .Some(it) = moved(m, s, rows, LAST, f, open) else { continue }
+        let is_new = true
+        for one in taken {
+            // then the stories change first, and a review of the same person that says nothing is settled with it
+            let is_wish = (open.input == .Keep || (open.input == .Drop && s.epic.is_held)) && (one.1.cause == .Wished) != (open.cause == .Wished)
+            if !is_wish && one.0 == it.0 && (one.1.input == .Fixed) == (open.input == .Fixed) && one.1.repository == open.repository { is_new = false }
+        }
+        if !is_new { continue }
+        taken.push((it.0, open))
+        add_step(m, s, Act { ticket, doing: .Moves(it.0), open }, it.1, ids, [])
+    }
+}
+
+/// The name of the transition. None: there is none.
+priv fn chosen(c: flow.Choice) -> Option<str> {
+    match c.taken {
+        .Move(one) => .Some(one.name.clone())
+        .Stays(_) => .None
+        .Waits(names) => {
+            assert names.is_empty() // the model answers whatever a model is asked
+            .None
+        }
+        .Impossible(why) => {
+            assert why == ""
+            .None
+        }
+    }
+}
+
+/// The transition that follows from what comes in after the event `last`, and the rows after it. `before`: what the machine
+/// of the ticket looks at until then. None: there is none.
+fn moved(m: Model, s: State, rows: board.Rows, last: i64, before: flow.Facts, open: Open) -> Option<(u8, board.Rows)> {
+    if m.broken.is_none() { return moved_by(m, s, rows, last, before, open) }
+    let f = before.clone()
+    m.lies(mut f, open.input)
+    moved_by(m, s, rows, last, f, open)
+}
+
+priv fn moved_by(m: Model, s: State, rows: board.Rows, last: i64, f: flow.Facts, open: Open) -> Option<(u8, board.Rows)> {
+    let ticket = f.ticket.id.to_u32()
+    if open.input is .Nothing | .Improvement { // then nothing has to be copied to know it
+        let choice = flow.ask.choose(f)
+        let name = chosen(choice)?
+        return .Some((m.lines.number(ticket, name), stepped(m, Coming { rows: rows.clone(), now: last }, f, choice)?))
+    }
+    let c = Coming { rows: rows.clone(), now: last }
+    c.comes(m, s, f, open) catch { core.NotAllowed { .. } => return .None }
+    let now = board.facts.of(c.rows, ticket.to_i64(), m.repositories.names)?
+    m.lies(mut now, open.input)
+    let choice = flow.ask.choose(now)
+    let name = chosen(choice)?
+    .Some((m.lines.number(ticket, name), stepped(m, move c, now, choice)?))
+}
+
+/// Takes this step as the product does.
+priv fn stepped(m: Model, move c: Coming, f: flow.Facts, choice: flow.Choice) -> Option<board.Rows> {
+    let Coming { rows, now } = move c
+    let w = board.step.Writer { id: now + 2, rows: move rows, changes: [], is_saved: false }
+    w.steps(f, choice, m.repositories) { _w => .Ok(()) } catch {
+        board.Refused { why, .. } => {
+            assert why == "" // the storage refuses the product's own step
+            return .None
+        }
+        board.step.NothingChosen => return .None
+    }
+    .Some(move w.rows)
+}
+
+/// How the dev lead can cancel this task: what's done covers it already, or another one replaces it.
+fn ways_to_cancel(m: Model, s: State, ticket: u32, open: Open) -> Vec<Act> {
+    let act = Act { ticket, doing: .Moves(m.lines.number(ticket, "cancel")), open }
+    let ways: Vec<Act> = if m.is_covered(s, s.tasks[(ticket - TASK).to_u64()].owner.to_u64()) { [act] } else { [] }
+    if m.spare(s) != 0u8 { ways.push(Act { instead: m.next_free(s).to_u8(), ..act }) }
+    ways
+}
+
+/// What is there after the dev lead has cancelled this task.
+fn replaced(m: Model, s: State, move c: Coming, a: Act) -> Option<board.Rows> {
+    c.replaces(m, s, a) catch { core.NotAllowed { .. } => return .None }
+    .Some(move c.rows)
+}
+
+/// Unless a limit forbids it, or nothing has changed.
+priv fn add_step(m: Model, s: State, a: Act, rows: board.Rows, ids: Ids, planned: Vec<u64>) {
+    let .Some(n) = after(m, s, a, rows, ids, planned) else { return }
+    let count = m.lines.count.get()
+    assert count + 1 < m.lines.steps.len()
+    m.lines.steps[count].set(.Some((a, n)))
+    m.lines.count.set(count + 1)
+}
+
+/// The state that these rows are after this step. None: a limit forbids it, or nothing has changed.
+fn after(m: Model, s: State, a: Act, rows: board.Rows, ids: Ids, planned: Vec<u64>) -> Option<State> {
+    let there = ids.with_new(rows, m, planned)?
+    let n = state_of(rows, m, s, there)
+    m.goes_wrong(s, a, mut n)
+    if !limited(m, s, a, mut n) || n == s { .None } else { .Some(n) }
+}
+
+/// What the search counts, which is no rule of the workflow. False: it's too much.
+priv fn limited(m: Model, s: State, a: Act, mut n: State) -> bool {
+    // what isn't planned yet won't build on what will never be merged
+    let gone = 0u8
+    for k in 1..=m.shape.tasks() {
+        let its = n.tasks[k]
+        let owner = its.owner.to_u64()
+        let is_lost = its.at.is_none() && owner != 0 && n.stories[owner].at == .Cancelled
+        if its.is_at(.Cancelled) || is_lost || (n.epic.at.is_final() && !its.is_at(.Done)) { gone = gone | task(k) }
+    }
+    for k in 1..=m.shape.tasks() { if n.tasks[k].at.is_none() { n.tasks[k].builds_on = without(n.tasks[k].builds_on, gone) } }
+
+    let new = without(n.findings, s.findings)
+    let (before, after) = (m.changes(s), m.changes(n))
+    if after > before { // half way, it's found and planned at once
+        if !m.has_room(s, s.findings, OF_EPIC, 0u8) { return false }
+        n.found += 1u8
+    }
+    let used = if a.instead == 0u8 { 0u8 } else { 1u8 }
+    if (new != 0u8 || used != 0u8) && !m.has_room(s, without(n.findings, new), new, used) { return false }
+    n.found += size(new)
+    let is_fixed = a.open.input == .Fixed
+    if is_fixed && (!s.epic.approved || n.epic.approved) { return false } // else it's the same as a good one
+    let is_setback = is_fixed || a.doing is .MainMoves | .ReviewHolds || (a.doing is .Moves(line) && m.lines.line(line).way == .Setback)
+    if m.is_broken(.EpicFinishes) && a.doing is .Moves(line) && m.lines.line(line).name == "merge-failed" { return true }
+    !is_setback || m.sets_back(mut n)
+}
+
+/// How many changes were added half way.
+priv fn Model.changes(m: Model, s: State) -> u64 {
+    let count = 0u64
+    for k in m.shape.planned + 1..=m.shape.tasks() { if s.tasks[k].kind == .Change { count += 1 } }
+    count
+}

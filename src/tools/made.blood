@@ -1,0 +1,93 @@
+/// What is built into the program besides the SQL: the texts for agents and models, the documentation, and the program
+/// inside the containers. Made at each start of the tools and never committed, like src/store/made.blood.
+namespace tools.made
+
+/// What agents and models are told.
+pub fn told(p: tools.Places) -> str { p.at("src/roles/texts") }
+
+/// The texts, the pages of the documentation, of which an agent of `#help` gets a copy, and what a model decides.
+pub fn texts(p: tools.Places) -> str needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let out = "/// Made from the texts and the documentation by tools.sh, at each start, and never committed.\n"
+    out.push("namespace roles.made\n\npub fn text(name: str) -> str {\n    match name {\n")
+    for name in tools.names_in(told(p))? {
+        if !name.ends_with(".md") { continue }
+        out.push("        ${quoted(name[0..name.len() - 3])} => ${quoted(tools.text_in(std.path.join(told(p), name))?)}\n")
+    }
+    out.push("        _ => \"\"\n    }\n}\n\n/// Their paths in the repository, and what they say.\npub fn pages() -> Vec<(str, str)> {\n    [\n")
+    for folder in ["docs/design", "docs/architecture"] {
+        for name in tools.stamp.files(p.root, ["$folder/**/*.md"])? {
+            out.push("        (${quoted(name)}, ${quoted(tools.text_in(p.at(name))?)})\n")
+        }
+    }
+    out.push("    ]\n}\n\n/// The transitions that a model decides.\n")
+    out.push("pub fn definition(name: str) -> Option<roles.decide.Definition> {\n    match name {\n")
+    // one that several levels have is said once, as the last of them says it
+    let decided: Map<str, std.json.Value> = Map.new()
+    let names: Vec<str> = []
+    for level in ["epic", "story", "task"] {
+        let its = tools.json.field(tools.json.parse(tools.text_in(p.at("src/flow/made/workflow.json"))?)?, level)
+        for one in tools.json.list(its, "transitions") {
+            if tools.json.maybe(one, "applies_when").is_none() { continue }
+            let name = tools.json.text(one, "name")
+            if !names.contains(name) { names.push(name.clone()) }
+            decided.insert(name, one.clone())
+        }
+    }
+    for name in names {
+        let one = decided.get_cloned(name) ?? .Null
+        let examples = tools.json.field(one, "examples")
+        out.push("        ${quoted(name)} => .Some(roles.decide.Definition {\n")
+        out.push("            applies: ${quoted(tools.json.text(one, "applies_when"))}\n")
+        out.push("            doesnt: ${quoted(tools.json.text(one, "doesnt_apply_when"))}\n")
+        out.push("            example_applies: ${quoted(tools.json.text(examples, "applies"))}\n")
+        out.push("            example_not: ${quoted(tools.json.text(examples, "doesnt_apply"))}\n        })\n")
+    }
+    out.push("        _ => .None\n    }\n}\n")
+    out
+}
+
+priv fn quoted(text: str) -> str { tools.tables.quoted(text) }
+
+/// Writes both, unless they're there like that already.
+pub fn write(p: tools.Places) needs { tools.Machine } fails { tools.Failed } {
+    let _ = tools.write_changed(p.at("src/roles/made.blood"), texts(p)?)?
+    let (program, from) = alone(p, "inside", ["--release", "--opt", "s"])?
+    let file = p.at("src/run/made.blood")
+    let mark = "/// Made by tools.sh from $from\n"
+    if tools.is_file(file) && tools.text_in(file)?.starts_with(mark) { return }
+    let bytes = sys.read(program) catch { e => fail tools.failed(e) }
+    let text = std.enc.base64_str(bytes, .Standard)
+    let _ = tools.write_changed(file, "${mark}namespace run.made\n\npub fn inside() -> str {\n    \"$text\"\n}\n")?
+}
+
+/// The stand-ins for the programs of others, for the tests.
+pub fn scripted(p: tools.Places) -> str needs { tools.Machine } fails { tools.Failed } { alone(p, "scripted", ["--dev"])?.0 }
+
+/// A small program that is made of this package and `sys`, and what it was made from. It's built again only when these
+/// change, in a workspace of its own, so that it's there whatever is wrong with the other packages.
+priv fn alone(p: tools.Places, package: str, how: Vec<str>) -> (str, str) needs { tools.Machine } fails { tools.Failed } {
+    let folder = std.path.join(p.cache(), package)
+    let lock = tools.blood.taken("$folder.lock")?
+    defer lock.release()
+    let words: Vec<str> = ["build", "$package.main"]
+    words.append_cloned(how)
+    words.append_cloned(["--slot", package.clone()])
+    let toolchain = tools.blood.toolchain(tools.text_in(p.at("src/workspace.blood"))?)
+    let recipe = "${std.text.join(words, " ")}\n$toolchain\n${p.blood}\n${p.musl}\n"
+    let hashes = tools.stamp.Hashes.of(p.sources())
+    for name in tools.stamp.files(p.sources(), ["$package/**/*", "sys/**/*"])? { recipe.push("$name ${hashes.file(name)?}\n") }
+    let digest = tools.stamp.hash(std.bytes.of_str(recipe))
+    let (program, mark) = (std.path.join(folder, "program"), std.path.join(folder, "from"))
+    if tools.is_file(program) && tools.is_file(mark) && tools.text_in(mark)? == digest { return (program, digest) }
+    for name in [package.clone(), "sys"] {
+        tools.remove(std.path.join(folder, name))?
+        tools.copy_folder(std.path.join(p.sources(), name), std.path.join(folder, name))?
+    }
+    tools.write(std.path.join(folder, "workspace.blood"), "Workspace { members: [\"$package\", \"sys\"], $toolchain }\n")?
+    let new = std.path.join(folder, "new") // a test may be running the old one
+    words.append_cloned(["-o", new.clone()])
+    let _ = tools.answer(tools.blood.command(p, words, folder, .None)?)?
+    sys.move_to(new, program) catch { e => fail tools.failed(e) }
+    tools.write(mark, digest)?
+    (program, digest)
+}

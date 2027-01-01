@@ -1,0 +1,187 @@
+/// The order of the merges that follows from what the repositories of a project need of each other.
+namespace tests.order
+
+/// `web: api docs, api:` says what two of them need.
+fn needs(text: str) -> Map<str, Vec<str>> {
+    let all: Map<str, Vec<str>> = Map.new()
+    for one in text.split(",") {
+        let parts = one.trim().split(":")
+        if parts.len() == 2 { all.insert(parts[0].clone(), words(parts[1])) }
+    }
+    all
+}
+
+fn words(text: str) -> Vec<str> { [word.clone() for word in text.split(" ") if !word.is_empty()] }
+
+test "each comes after what it needs" {
+    // and otherwise as they were given. Even a circle, which no settings have, has an end
+    let wanted = [
+        ("web api", "web: api", "api web")
+        ("api web", "web: api", "api web")
+        ("web api", "", "web api")
+        ("web api", "web:, api:", "web api")
+        ("app web api", "app: web, web: api, api:", "api web app")
+        ("docs app web api", "app: web, web: api", "docs api web app")
+        ("web docs api", "web: api", "docs api web")
+        ("web api", "web: api, api: web", "web api")
+        ("web api", "web: web", "web api")
+    ]
+    for one in wanted {
+        let r = flow.order.Repositories { names: words(one.0), needs: needs(one.1) }
+        assert std.text.join(r.in_order(), " ") == one.2
+    }
+}
+
+fn sorted(move names: Vec<str>) -> Vec<str> {
+    names.sort()
+    names
+}
+
+/// Whether everything in the first one is in the second one, or in the third.
+fn is_within(all: Set<str>, others: Set<str>, more: str) -> bool {
+    for one in all.items_view() { if !others.contains(one) && one != more { return false } }
+    true
+}
+
+test "what a plan lacks comes after what it needs and before what needs it" {
+    // with any needs that have no circle, and any plan that keeps to them
+    for seed in 0..200 { any_plan(seed) }
+}
+
+fn any_plan(seed: u64) needs { std.test.Asserts } {
+    let chance = std.rand.seeded(seed)
+    let names = words("a b c d e f")
+    chance.shuffle(mut names)
+    let needs: Map<str, Vec<str>> = Map.new()
+    for at in 0..names.len() {
+        let its: Vec<str> = []
+        for on in names[0..at] { if chance.unit() < 0.3 { its.push(on.clone()) } }
+        needs.insert(names[at].clone(), move its)
+    }
+    let order = flow.order.Repositories { names: sorted(names.clone()), needs: needs.clone() }.in_order()
+    let half_way = chance.unit() < 0.5
+    let in_plan: Vec<str> = []
+    for name in names { if chance.unit() < 0.5 { in_plan.push(name.clone()) } }
+    let planned: Map<str, Set<str>> = Map.new()
+    for name in in_plan {
+        let its: Set<str> = Set.new()
+        for one in flow.order.all_needed(needs, name).items_view() { if in_plan.contains(one) { its.insert(one.clone()) } }
+        planned.insert(name.clone(), move its)
+    }
+    let gates = chance.unit() < 0.5
+    if gates {
+        let first = if half_way { 0 } else { 1 }
+        let with_gates: Vec<str> = []
+        for i in 0..order.len() {
+            if i == first { with_gates.push("gates") }
+            with_gates.push(order[i].clone())
+        }
+        order = move with_gates
+    }
+
+    let added = flow.order.added_merges(order, planned, needs, half_way)
+    assert sorted(added.keys_view().to_vec()) == sorted([name.clone() for name in order if !in_plan.contains(name)])
+    let before = planned.clone()
+    for name in added.keys_view() {
+        let its = added.get_cloned(name) ?? Set.new()
+        for other in (added.get_cloned(name) ?? Set.new()).items_view() {
+            assert before.contains(other) // it's there already
+            for one in (before.get_cloned(other) ?? Set.new()).items_view() { its.insert(one.clone()) }
+        }
+        assert is_within(flow.order.all_needed(needs, name), its, "gates")
+        for other in its.items_view() { assert !flow.order.all_needed(needs, other).contains(name) }
+        before.insert(name.clone(), move its)
+    }
+    if gates {
+        let first = added.get_cloned("gates") ?? Set.new()
+        assert first.len() <= if half_way { 0 } else { 1 }
+        for name in added.keys_view() {
+            if name != "gates" && !first.contains(name) { assert (before.get_cloned(name) ?? Set.new()).contains("gates") }
+        }
+    }
+}
+
+/// `gates: a, b: a gates`, in the order in which they are added.
+fn in_text(all: Map<str, Set<str>>) -> str {
+    let found: Vec<str> = []
+    for name in all.keys_view() {
+        let others = sorted([one.clone() for one in (all.get_cloned(name) ?? Set.new()).items_view()])
+        found.push("$name: ${std.text.join(others, " ")}".trim())
+    }
+    std.text.join(found, ", ")
+}
+
+test "what a plan lacks comes after all that is there, and gates after the first one" {
+    // what they need, the plan with all that comes before each, the order without a plan, half way, and what is added
+    let wanted = [
+        ("", "a:", "a b", true, "b: a")
+        ("", "a:", "a b c", true, "b: a, c: b")
+        ("", "a:", "a gates b", false, "gates: a, b: a gates")
+        ("", "a:, b:", "a gates b", false, "gates: a")
+        ("", "a:, b: a", "gates a b", true, "gates:")
+        ("", "b:", "a gates b", false, "a:, gates: a")
+        ("", "b:, a: b", "a gates b", false, "gates: b")
+        ("", "b:, gates: b", "gates a b", true, "a: gates")
+        ("b: a", "b:, gates: b", "gates a b", true, "a:")
+        // a plan that doesn't keep to what they need, and orders that don't
+        ("b: a, c: b", "a: c, c:", "a b c", false, "b: a")
+        ("b: a", "", "b a", false, "b:, a:")
+        ("b: a", "b:", "b gates a", false, "a:, gates: a")
+    ]
+    for one in wanted {
+        let planned: Map<str, Set<str>> = Map.new()
+        let plan = needs(one.1)
+        for name in plan.keys_view() {
+            let its: Set<str> = Set.new()
+            for other in plan.get_cloned(name) ?? [] { its.insert(other.clone()) }
+            planned.insert(name.clone(), move its)
+        }
+        assert in_text(flow.order.added_merges(words(one.2), planned, needs(one.0), one.3)) == one.4
+    }
+}
+
+test "what can not be needed" {
+    let wanted = [
+        ("web: api, api:", "", "")
+        ("web: apii", "web", "there is no other repository 'apii', only api, app")
+        ("web: web", "web", "there is no other repository 'web', only api, app")
+        ("web: api, api: web", "web", "web needs api, api needs web. That is a circle")
+        ("app: web, web: api, api: app", "app", "app needs web, web needs api, api needs app. That is a circle")
+    ]
+    for one in wanted {
+        let found = flow.order.wrong_needs(words("web api app"), needs(one.0))
+        if one.1.is_empty() {
+            assert found.is_empty()
+        } else {
+            assert found.len() == 1 && found[0].0 == one.1 && found[0].1.starts_with(one.2)
+        }
+    }
+}
+
+test "what leads into a circle is not named" {
+    let found = flow.order.wrong_needs(words("a b c"), needs("a: b, b: c, c: b"))
+    assert found.len() == 1 && found[0].0 == "b"
+    assert found[0].1 == "b needs c, c needs b. That is a circle, so none of them could be merged first"
+}
+
+test "a circle is named without what leads nowhere" {
+    let wanted = [
+        // `c` needs `b` too, which is there already, and only one of two ways is taken
+        ("a: b, b: c, c: b d, d: a", "a needs b, b needs c, c needs d, d needs a")
+        ("a: b, b: c d, c: a, d: a", "a needs b, b needs c, c needs a")
+        ("a: b, b: e c, e:, c: a", "a needs b, b needs c, c needs a")
+    ]
+    for one in wanted {
+        let found = flow.order.wrong_needs(words("a b c d e"), needs(one.0))
+        assert found.len() == 1 && found[0].0 == "a" && found[0].1.starts_with("${one.1}. That is a circle")
+    }
+}
+
+test "the only repository needs no other one" {
+    assert flow.order.wrong_needs(["web"], needs("web: web"))[0].1 == "there is no other repository 'web', it's the only one"
+}
+
+test "in words" {
+    assert flow.order.in_words(needs("web: api app, api:"), words("web api app"))
+        == "- `web`: needs `api`, `app`\n- `api`: needs no other one\n- `app`: nobody has said yet what it needs"
+}

@@ -1,0 +1,379 @@
+/// A swarm that is killed after everything that it saves and at every point that it reaches, but only once for the same thing
+/// with all tickets in the same states. Each of its lives is a program of its own (src/tests/stand).
+///
+/// A way can be split into parts, whose swarms run side by side. Each goes the whole way, but dies only on its own part. There
+/// one kill comes after the other as when nothing is split, so what only happens after a kill is there too.
+namespace tests.life
+
+/// Whoever has it isn't killed. So nothing that happens outside the swarm is left half done.
+pub fn alone(root: str) -> Option<sys.Lock> needs { std.sys.Fs } { sys.Lock.take("$root/alone", true) ?? .None }
+
+pub fn not_alone(move mine: Option<sys.Lock>) needs { std.sys.Fs } { match move mine { .Some(one) => one.release(), .None => {} } }
+
+/// Each git command and each removed file is a point too. The tests of those packages stop at them, and here they would be
+/// hundreds for every ticket.
+const TOO_FINE: [str; 3] = ["git ", "removed ", "file "]
+
+/// What it has died of is in the file `died-of`. Without that it never dies.
+pub fn comes_to(root: str, what: str) needs { std.sys.Fs, std.sys.Process, sys.Linux, lite.Sqlite } {
+    if !sys.exists("$root/died-of") || TOO_FINE.any({ one => what.starts_with(one) }) { return }
+    let now = states(root)
+    dies_of(root, "${without_ids(what)} | $now", now)
+}
+
+/// Whoever comes to the point in the file `waits-at` waits there until that file is gone, and `waits-there` says so.
+pub fn waits(root: str, what: str) needs { std.sys.Fs, sys.Linux } {
+    let file = "$root/waits-at"
+    if (sys.read_text(file) ?? "") != what { return }
+    sys.write("$root/waits-there", []) ?? ()
+    while sys.exists(file) { run.rests(20) }
+}
+
+/// `again`: the commit before had the same name. That's noted where it dies, else nothing would ever kill it at the second one.
+priv fn dies_of(root: str, what: str, now: str, again: bool = false) needs { std.sys.Fs, std.sys.Process, sys.Linux } {
+    let mine = alone(root)
+    let died = (sys.read_text("$root/died-of") ?? "").lines()
+    if died.any({ one => one == what }) {
+        if again && is_its_part(root, now, died.len()) { run.append("$root/alike", "$what\n") ?? () }
+    } else if is_its_part(root, now, died.len()) {
+        run.append("$root/died-of", "$what\n") ?? ()
+        let _ = sys.Linux.signal_one(std.sys.Process.pid().to_i32(), sys.KILL)
+        run.rests(5000)
+    }
+    not_alone(move mine)
+}
+
+priv fn database(root: str) -> str { "$root/home/default/projects/shop/swarm.db" }
+
+priv fn states(root: str) -> str needs { lite.Sqlite } { std.text.join(tests.swarms.rows(database(root), "SELECT id || ':' || state FROM ticket ORDER BY id"), " ") }
+
+// ---- the parts of its way ------------------------------------------------------------------------------------------
+
+/// Where it begins to die, and where the next part does: the states of all tickets there, as `states` has them. Empty: at the
+/// very beginning, or at the end.
+pub struct Part { pub from: str = "", pub to: str = "" }
+
+/// So many more kills after the end of a part, where the next one has begun. So whatever begins on a part and goes on beside
+/// the tickets, such as a talk in the chat, is killed there up to its end. And so many kills one behind the other are always
+/// in one part.
+const BEYOND: u64 = 20
+
+/// From now on it dies on this part of its way.
+pub fn dies_in(root: str, its: Part) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sys.write("$root/died-of", [])?
+    if !its.from.is_empty() { sys.write("$root/begins-at", std.bytes.of_str(its.from))? }
+    if !its.to.is_empty() { sys.write("$root/ends-at", std.bytes.of_str(its.to))? }
+}
+
+/// Where it should have come and never was, or empty.
+pub fn missed(root: str) -> str needs { std.sys.Fs } { sys.read_text("$root/begins-at") ?? sys.read_text("$root/ends-at") ?? "" }
+
+/// Whether it's on its part, now that the tickets are in these states. `died`: how often it did already.
+priv fn is_its_part(root: str, now: str, died: u64) -> bool needs { std.sys.Fs, sys.Linux } {
+    let (begins, ends, over) = ("$root/begins-at", "$root/ends-at", "$root/over-after")
+    if sys.exists(begins) {
+        if (sys.read_text(begins) ?? "") != now { return false }
+        sys.remove_file(begins) ?? ()
+    }
+    if sys.exists(ends) && (sys.read_text(ends) ?? "") == now {
+        sys.write(over, std.bytes.of_str("${died + BEYOND}")) ?? ()
+        sys.remove_file(ends) ?? ()
+    }
+    if !sys.exists(over) { return true }
+    died < tests.under.number(sys.read_text(over) ?? "").to_u64()
+}
+
+// ---- the name of a commit ------------------------------------------------------------------------------------------
+
+/// What tells one row from another, and is the same whenever it happens again: tickets keep their numbers in a detour,
+/// but all that comes from a try has others in the next one, and so do times and commits.
+fn telling() -> Vec<str> {
+    "ticket epic level state name from_state to_state role kind who ok how settled author used_as chat employee why gate reason provider by_role to_role".split(" ")
+}
+
+struct Table {
+    name: str
+    columns: Vec<str>
+    /// By the values of its key. NULL has no text.
+    rows: Map<str, Vec<Option<str>>>
+    order: Vec<str>
+}
+
+/// All that a database has saved.
+pub struct Saved { tables: Vec<Table> }
+
+pub fn saved_in(db: lite.Db) -> Saved needs { lite.Sqlite } fails { lite.Refused } { read(db, all_of(db)?)? }
+
+/// A table, and how all of it is read. `has_key`: else a row is known by its number.
+struct Kind { name: str, columns: Vec<str>, sql: str, has_key: bool }
+
+fn all_of(db: lite.Db) -> Vec<Kind> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT t.name, (SELECT group_concat(name, ' ') FROM pragma_table_xinfo(t.name) WHERE hidden <> 1),
+          coalesce((SELECT group_concat('quote("' || name || '")', ' || ' || quote(',') || ' || ') FROM pragma_table_info(t.name) WHERE pk > 0), 'rowid')
+        FROM pragma_table_list t WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT LIKE 'sqlite%' ORDER BY 1
+        """
+    [Kind { name: one.text(0), columns: one.text(1).split(" "), sql: "SELECT ${one.text(2)}, * FROM \"${one.text(0)}\"", has_key: one.text(2) != "rowid" } for one in db.rows(query, [])?]
+}
+
+fn read(db: lite.Db, kinds: Vec<Kind>) -> Saved needs { lite.Sqlite } fails { lite.Refused } {
+    let out = Saved { tables: [] }
+    for one in kinds {
+        let table = Table { name: one.name.clone(), columns: one.columns.clone(), rows: Map.new(), order: [] }
+        for row in db.rows(one.sql, [])? {
+            let key = if one.has_key { row.text(0) } else { "${row.int(0)}" }
+            table.order.push(key.clone())
+            table.rows.insert(key, [text_of(row.values[i]) for i in 1..row.values.len()])
+        }
+        out.tables.push(table)
+    }
+    out
+}
+
+priv fn text_of(value: lite.Val) -> Option<str> { if value is .Null { .None } else { .Some(tests.play.word(value)) } }
+
+/// Each row that was added, changed or removed in between, by what tells it from others. The same with other IDs says the
+/// same.
+pub fn changes(before: Saved, after: Saved) -> Vec<str> {
+    let out: Vec<str> = []
+    for table in after.tables {
+        let was = before.tables.find_index { old => old.name == table.name }
+        let found: Vec<str> = []
+        for key in table.order {
+            let .Some(its) = table.rows.get_view(key) else { continue }
+            if was is .Some(at) { if before.tables[at].rows.get_view(key) is .Some(old) {
+                if old == its { continue }
+                let news = ["${table.columns[i]}${if its[i].is_none() { " gone" } else { "" }}" for i in 0..its.len() if old[i] != its[i]]
+                found.push("update ${table.name} ${std.text.join(news, " ")}${told(after, table, its)}")
+                continue
+            } }
+            found.push("insert ${table.name}${told(after, table, its)}")
+        }
+        if was is .Some(at) { for key in before.tables[at].order {
+            if table.rows.contains(key) { continue }
+            if before.tables[at].rows.get_view(key) is .Some(old) { found.push("delete ${table.name}${told(before, table, old)}") }
+        } }
+        for one in found { if !out.contains(one) { out.push(one.clone()) } }
+    }
+    out
+}
+
+/// `all`: what was saved when the row was there.
+fn told(all: Saved, table: Table, row: Vec<Option<str>>) -> str {
+    let out = ""
+    for i in 0..row.len() {
+        let .Some(value) = row[i] else { continue }
+        let column = table.columns[i]
+        if telling().contains(column) || column == "asked" && table.name == "result" { out.push(" $column=$value") }
+        if table.name == "event" && column == "input" { out.push(" ${without_ids(value)}") }
+        if table.name == "outbox" && column == "payload" { out.push(" ticket=${ticket_of(value)}") }
+        // when two want to write where there is something new, each is shown that, and nothing else is saved in between
+        if table.name == "chat_shown" && column == "run" { out.push(" to=${employee_of(all, value)}") }
+    }
+    out
+}
+
+/// Whose run it is.
+fn employee_of(all: Saved, run: str) -> str {
+    for table in all.tables {
+        if table.name != "run" { continue }
+        let .Some(its) = table.rows.get_view(run) else { continue }
+        for i in 0..its.len() {
+            let .Some(value) = its[i] else { continue }
+            if table.columns[i] == "employee" { return value.clone() }
+        }
+    }
+    ""
+}
+
+/// The ticket that a payload is about.
+fn ticket_of(payload: str) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(payload))
+    let ticket = c.opt_i64("ticket") ?? .None
+    if ticket is .Some(id) { "$id" } else { "" }
+}
+
+/// With `#` for each UUID, commit or number in it that stands alone.
+pub fn without_ids(text: str) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_in_word(text.byte(i)) {
+            out.push(text[i..i + 1].clone())
+            i += 1
+            continue
+        }
+        let end = end_of_uuid(text, i) ?? end_of_word(text, i)
+        out.push(if end - i == 36 && text[i..end].contains("-") || is_id(text[i..end].clone()) { "#" } else { text[i..end].clone() })
+        i = end
+    }
+    std.text.join(out, "")
+}
+
+fn is_in_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 128 }
+
+fn end_of_word(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && is_in_word(text.byte(end)) { end += 1 }
+    end
+}
+
+/// Five words of 8, 4, 4, 4 and 12 signs.
+fn end_of_uuid(text: str, from: u64) -> Option<u64> {
+    let at = from
+    for length in [8u64, 4, 4, 4, 12] {
+        if at != from {
+            if at >= text.len() || text.byte(at) != '-' { return .None }
+            at += 1
+        }
+        let end = end_of_word(text, at)
+        if end - at != length || !is_hex(text[at..end].clone()) { return .None }
+        at = end
+    }
+    .Some(at)
+}
+
+fn is_hex(word: str) -> bool {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    !word.is_empty()
+}
+
+/// A number, or at least eight digits and letters as they are in a commit.
+fn is_id(word: str) -> bool {
+    let digits = std.text.skip_bytes(word, 0) { c => c >= '0' && c <= '9' }
+    digits == word.len() || word.len() >= 8 && is_hex(word)
+}
+
+// ---- its lives -----------------------------------------------------------------------------------------------------
+
+/// The project's database, which stays open: to open it takes longer than to read all of it.
+struct Look { db: lite.Db, kinds: Vec<Kind>, version: i64 }
+
+/// None while there is no database yet.
+fn look(root: str) -> Vec<Look> needs { lite.Sqlite } {
+    let db = lite.open_to_read(database(root)) ?? return []
+    [Look { db, kinds: [], version: -1 }]
+}
+
+fn Look.now(mut l: Look) -> Saved needs { lite.Sqlite } {
+    try {
+        let version = l.db.rows("PRAGMA schema_version", [])?[0].int(0)
+        if version != l.version {
+            l.kinds = all_of(l.db)?
+            l.version = version
+        }
+        read(l.db, l.kinds)?
+    } catch { lite.Refused { .. } => Saved { tables: [] } }
+}
+
+/// As `states`.
+fn Look.states(l: Look) -> str needs { lite.Sqlite } {
+    let rows = l.db.rows("SELECT id || ':' || state FROM ticket ORDER BY id", []) ?? return ""
+    std.text.join([row.text(0) for row in rows], " ")
+}
+
+/// Until `over`. Whoever saves something in the project's database sets `saved`, and waits for `goes_on`
+/// (src/tests/stand/saves.c). Two in a row with the same name are in the file `alike`.
+pub fn watches(root: str, saved: sys.Stop, goes_on: sys.Stop, over: sys.Stop) needs { std.sys.Fs, std.sys.Process, sys.Linux, lite.Sqlite } {
+    let its = look(root)
+    let before = if its.is_empty() { Saved { tables: [] } } else { its[0].now() }
+    let last = ""
+    while !over.is_set() {
+        if !saved.waits(100) { continue }
+        let _ = saved.unset()
+        if sys.exists("$root/died-of") {
+            if its.is_empty() { its = look(root) }
+            if !its.is_empty() {
+                let after = its[0].now()
+                let what = changes(before, after)
+                if !what.is_empty() {
+                    let now = its[0].states()
+                    let name = "saved ${std.text.join(what, "; ").replace("\n", " ")} | $now"
+                    let again = name == last
+                    last = name.clone()
+                    dies_of(root, name, now, again)
+                }
+                before = after
+            }
+        }
+        goes_on.set()
+    }
+    for one in move its { one.db.close() }
+}
+
+// ---- the names themselves ------------------------------------------------------------------------------------------
+
+test "each commit has a name of its own" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.play.at("release"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let db = r.c.store.db
+        let before = saved_in(db)?
+        for id in ["open-000face0-0000-0000-0000-000000000001", "open-000face0-0000-0000-0000-000000000002"] { // the same with other IDs has the same name
+            for (does, name) in [
+                ("send", "insert event; insert outbox kind=open ticket=$epic")
+                ("sent", "update outbox sent_at kind=open ticket=$epic")
+                ("again", "update outbox payload sent_at gone kind=open ticket=$epic")
+            ] {
+                match does {
+                    "send" => { let _ = r.c.send(id, "open", epic, [("commit", lite.text("a"))])? }
+                    "sent" => r.c.sent(id)?
+                    _ => { let _ = r.c.send_again(id, "open", epic, [("commit", lite.text("b"))])? }
+                }
+                let after = saved_in(db)?
+                std.test.assert_eq_str(does, std.text.join(changes(before, after), "; "), name)
+                before = after
+            }
+        }
+        let _ = r.c.saved("open")?
+        assert changes(before, saved_in(db)?).is_empty()
+        db.script("DELETE FROM outbox WHERE id LIKE '%1'")?
+        assert changes(before, saved_in(db)?) == ["delete outbox kind=open ticket=$epic"]
+    }
+}
+
+test "the parts of a way leave no kill out, and none of those right behind each other" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("life") { root =>
+            // one state is there twice, as when main has moved
+            let way: Vec<str> = []
+            for (state, times) in [("a", 30u64), ("b", 40), ("c", 2), ("d", 35), ("c", 3), ("e", 50), ("f", 1)] { for _ in 0..times { way.push(state.clone()) } }
+            let begins: Vec<str> = ["", "b", "c", "d", "f", ""]
+            let killed: Vec<Vec<u64>> = []
+            for part in 0..begins.len() - 1 {
+                let its = "$root/$part"
+                sys.make_folders(its)?
+                dies_in(its, Part { from: begins[part].clone(), to: begins[part + 1].clone() })?
+                let at: Vec<u64> = []
+                for i in 0..way.len() { if is_its_part(its, way[i], at.len()) { at.push(i) } }
+                assert missed(its) == ""
+                killed.push(at)
+            }
+            assert [(one[0], one[one.len() - 1]) for one in killed] == [(0, 49), (30, 89), (70, 91), (72, 160), (160, 160)]
+            for one in killed { assert one.len() == one[one.len() - 1] - one[0] + 1 }
+            for i in 0..way.len() - BEYOND { assert killed.any { one => one.contains(i) && one.contains(i + BEYOND) } }
+            // at the beginning there is no ticket, so no state either
+            sys.make_folders("$root/whole")?
+            dies_in("$root/whole", Part {})?
+            for i in 0..way.len() { assert is_its_part("$root/whole", if i < 2 { "" } else { way[i] }, i) }
+            dies_in(root, Part { from: "g" })?
+            assert !is_its_part(root, "a", 0) && missed(root) == "g"
+        }?
+    }
+}
+
+test "only whole ids are left out of a name" {
+    for (id, name) in [
+        ("take-000face0-0000-4a1b-0000-000000000000", "take-#")
+        ("session-deadbeef-started", "session-#-started")
+        ("work-12-protect-ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12", "work-#-protect-#")
+        ("a-bad-face-1-added", "a-bad-face-#-added")
+        ("take-000face0-0000-0000-0000-0000000000001", "take-#-#-#-#-#")
+        ("run_12 é1", "run_12 é1")
+    ] { std.test.assert_eq_str(id, without_ids(id), name) }
+}

@@ -1,0 +1,261 @@
+/// Stuck work: somebody is asked after exactly so many tries, and an answer starts the count again.
+namespace tests.stuck
+
+const PM: str = tests.play.PM
+const DEV: str = tests.play.DEV
+const QA: str = tests.play.QA
+const CI: str = tests.play.CI
+const OWNER: str = tests.play.OWNER
+const SWARM: str = tests.play.SWARM
+const SHA: str = tests.play.SHA
+const MAIN: str = tests.play.MAIN
+
+fn at(state: str) -> tests.constraints.Ticket { tests.play.at(state) }
+
+fn a_task(state: str) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } { tests.play.with(tests.play.a_task(at(state)))? }
+
+/// An epic that has nothing below it. It has the number 1.
+fn an_epic(state: str) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } {
+    let w = tests.constraints.World.new()
+    let _ = w.epic(at(state))
+    tests.play.with(w)?
+}
+
+/// Who is asked, and what: `dev_lead: 3 tries failed`. Empty: nobody.
+fn asked(r: tests.play.Running, ticket: i64) -> str needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    if r.facts(ticket)?.question is .Some(there) { "${there.asked ?? ""}: ${there.text ?? ""}" } else { "" }
+}
+
+/// What goes wrong again and again.
+enum Again { Tries(str), Checks, Reviews, FollowUps }
+
+/// The coder hands in, and check says this.
+fn builds(mut r: tests.play.Running, task: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let rules = r.facts(task)?.ticket.covers.clone()
+    let _ = r.hand { move id => .Commit(core.Commit { id, ticket: task, sha: SHA.clone(), branch: "b", tests: [(rule, ["t"]) for rule in rules] }) }?
+    let _ = r.checks(task, SHA, true)?
+    let _ = r.run()?
+}
+
+fn follow_up(id: str, parent: i64, found: Vec<i64>) -> core.Input {
+    .Plan(core.Plan { id: id.clone(), ticket: parent, tasks: [core.TaskPlan { title: "Fix it", text: "", fixes: found.clone() }] })
+}
+
+/// One round: follow-ups for the open findings, from the plan to the merge, and `main` again.
+fn follows_up(mut r: tests.play.Running, epic: i64, parent: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let found = [one.id for one in r.facts(epic)?.findings]
+    let task = r.c.created(r.hand { move id => follow_up(id, parent, found) }?)?[0]
+    let _ = r.takes(task, "coder", "Ada")?
+    let _ = r.run()?
+    builds(mut r, task)?
+    for role in [DEV, QA] {
+        let _ = r.reviews(task, role, [])?
+        let _ = r.run()?
+    }
+    let _ = r.merges(task)?
+    let _ = r.run()?
+    brings_main_in(mut r, epic)?
+    let _ = r.run()?
+    assert r.state(epic)? == "product_review"
+}
+
+fn brings_main_in(mut r: tests.play.Running, epic: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    let _ = r.hand { move id => .MainBroughtIn(core.MainBroughtIn { id, ticket: epic, ok: true, base: MAIN.clone(), sha: .Some(SHA.clone()) }) }?
+}
+
+fn once_more(mut r: tests.play.Running, ticket: i64, what: Again, number: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    match what {
+        .Tries(role) => { let _ = r.fails(ticket, role)? }
+        .Checks => { let _ = r.checks(ticket, SHA, false)? }
+        .Reviews => {
+            builds(mut r, ticket)?
+            if number % 2 == 0 { // findings of both reviewers count
+                let _ = r.reviews(ticket, DEV, [])?
+                let _ = r.run()?
+                let _ = r.reviews(ticket, QA, [tests.play.wrong()])?
+            } else { let _ = r.reviews(ticket, DEV, [tests.play.wrong()])? }
+        }
+        .FollowUps => {
+            follows_up(mut r, ticket, ticket)?
+            let _ = r.reviews(ticket, PM, [tests.play.wrong()])?
+        }
+    }
+}
+
+/// It leads to the question after exactly so many times, also when the core restarts in between.
+fn asks_after(mut r: tests.play.Running, ticket: i64, times: i64, what: Again, who: str, why: str) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.test.Asserts
+} fails { lite.Refused, store.facts.NoTicket } {
+    for number in 1..times + 1 {
+        std.test.assert_eq_str("asked after ${number - 1}", asked(r, ticket)?, "")
+        once_more(mut r, ticket, what, number)?
+        r.restart()?
+        let _ = r.run()?
+    }
+    let there = asked(r, ticket)?
+    if !there.starts_with("$who: ") || !there.contains(why) { std.test.assert_eq_str("who is asked", there, "$who: $why") }
+    assert r.state(ticket)? == "blocked"
+}
+
+fn answers(mut r: tests.play.Running, ticket: i64, role: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.replies(ticket, role, "Go on like this")?
+    let _ = r.run()?
+    assert r.state(ticket)? != "blocked"
+}
+
+test "[R6.6-1] the question comes after three failed tries" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (state, role) in [("in_progress", "coder"), ("code_review", DEV), ("qa_review", QA)] {
+            let r = a_task(state)?
+            defer r.close()
+            asks_after(mut r, 3, 3, .Tries(role.clone()), DEV, "3 tries failed")?
+            answers(mut r, 3, DEV)?
+            assert r.state(3)? == state
+            asks_after(mut r, 3, 3, .Tries(role.clone()), DEV, "3 tries failed")?
+        }
+    }
+}
+
+test "three failed tries also count for a story and an epic" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(at("product_review"))
+        let planning = w.story(w.epic(at("")), at(""))
+        let r = tests.play.with(w)?
+        defer r.close()
+        asks_after(mut r, epic, 3, .Tries(PM.clone()), DEV, "3 tries")?
+        asks_after(mut r, planning, 3, .Tries(DEV.clone()), DEV, "3 tries")?
+    }
+}
+
+test "an epic that cannot be started is a question for you" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = an_epic("ready")?
+        defer r.close()
+        asks_after(mut r, 1, 3, .Tries(PM.clone()), OWNER, "3 tries to start it failed")?
+        answers(mut r, 1, OWNER)?
+        assert r.state(1)? == "ready"
+        asks_after(mut r, 1, 3, .Tries(PM.clone()), OWNER, "3 tries to start it failed")?
+    }
+}
+
+test "[R6.6-1] the question comes after ten failed checks in a row" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let _ = r.commits(3, SHA)?
+        asks_after(mut r, 3, 10, .Checks, DEV, "10 times in a row")?
+        answers(mut r, 3, DEV)?
+        asks_after(mut r, 3, 10, .Checks, DEV, "10 times in a row")?
+    }
+}
+
+test "a check that passes starts the count again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let _ = r.commits(3, SHA)?
+        for _ in 0..9 { let _ = r.checks(3, SHA, false)? }
+        let _ = r.checks(3, SHA, true)?
+        assert r.run()? == ["3 built"]
+        let _ = r.reviews(3, DEV, [tests.play.wrong()])?
+        let _ = r.run()?
+        let _ = r.commits(3, SHA)?
+        asks_after(mut r, 3, 10, .Checks, DEV, "10 times in a row")?
+    }
+}
+
+test "[R6.6-1] the question comes after ten rounds of review" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        asks_after(mut r, 3, 10, .Reviews, DEV, "10 rounds of review")?
+        // it went back with its findings first, and is asked in In Progress
+        assert r.one("SELECT came_from FROM ticket WHERE id = 3")? == "in_progress"
+        assert r.all("SELECT name FROM step ORDER BY id DESC LIMIT 2")? == ["ask", "qa-findings"]
+        answers(mut r, 3, DEV)?
+        asks_after(mut r, 3, 10, .Reviews, DEV, "10 rounds of review")?
+    }
+}
+
+test "three failed tries to merge lead to in progress and the question is asked there" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("release")?
+        defer r.close()
+        for _ in 0..2 {
+            let _ = r.fails(3, SWARM)?
+            assert r.run()?.is_empty()
+        }
+        let _ = r.fails(3, SWARM)?
+        assert r.run()? == ["3 merge-failed", "3 ask"]
+        assert r.one("SELECT came_from FROM ticket WHERE id = 3")? == "in_progress"
+        assert asked(r, 3)?.contains("merge failed 3 times")
+        answers(mut r, 3, DEV)?
+        assert r.run()?.is_empty() // it isn't asked again
+    }
+}
+
+test "a conflict after failed tries is no reason to ask" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("release")?
+        defer r.close()
+        let _ = r.fails(3, SWARM)?
+        let _ = r.hand { move id => .MergeResult(core.MergeResult { id, ticket: 3, role: SWARM.clone(), ok: false, text: .Some("A conflict") }) }?
+        assert r.run()? == ["3 merge-failed"]
+    }
+}
+
+test "[R7.5-1] the question comes after three rounds of follow ups" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = an_epic("product_review")?
+        defer r.close()
+        let _ = r.reviews(1, PM, [tests.play.wrong()])?
+        let _ = r.run()?
+        asks_after(mut r, 1, 3, .FollowUps, OWNER, "3 rounds of follow-ups")?
+        assert r.one("SELECT came_from FROM ticket WHERE id = 1")? == "in_progress"
+        answers(mut r, 1, OWNER)?
+        assert !r.facts(1)?.findings.is_empty() // you want them fixed
+        asks_after(mut r, 1, 3, .FollowUps, OWNER, "3 rounds of follow-ups")?
+        r.says.insert("answered", false)
+        let _ = r.replies(1, OWNER, "Leave them, they don't matter")?
+        assert r.run()? == ["1 findings-accepted"]
+        assert r.facts(1)?.findings.is_empty()
+        brings_main_in(mut r, 1)?
+        assert r.run()? == ["1 built"] // and every review runs again
+    }
+}
+
+test "planning lost work again is no round of follow ups" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(at(""))
+        let dropped = w.story(epic, at(""))
+        let story = w.story(epic, at(""))
+        let _ = w.task(story, at("done"))
+        let base = w.task(dropped, at(""))
+        let _ = w.task(story, tests.constraints.Ticket { builds_on: [base] })
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.cancels(dropped)?
+        let _ = r.run()?
+        assert [one.ticket for one in r.facts(epic)?.findings] == [story]
+        follows_up(mut r, epic, story)?
+        let _ = r.reviews(epic, PM, [tests.play.wrong()])?
+        let _ = r.run()?
+        asks_after(mut r, epic, 3, .FollowUps, OWNER, "3 rounds of follow-ups")?
+    }
+}
+
+test "a merge that fails three times sends an epic back to ci" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = an_epic("release")?
+        defer r.close()
+        for _ in 0..3 { let _ = r.fails(1, CI)? }
+        assert r.run()? == ["1 main-moved"]
+        let _ = r.passes(1)?
+        assert r.run()? == ["1 ci-passed"]
+    }
+}

@@ -1,0 +1,95 @@
+/// Two projects that work in one swarm: what they share, and that none stops the other.
+namespace tests.together
+
+/// Slow while the file `slow` is there.
+const SLOW: str = "test ! -e slow || { touch \"$$SCRIPTED/held\"; while [ ! -e \"$$SCRIPTED/go\" ]; do sleep 0.02; done; }\n"
+
+/// What the record of a run says that it waited for.
+priv fn waited(g: Together, name: str, task: i64) -> Vec<str> needs { Needed } {
+    let said: Vec<str> = []
+    for file in g.one(name).all("SELECT file FROM run WHERE ticket = $task AND role = 'coder' ORDER BY id") {
+        for line in (sys.read_text(file) ?? "").lines() {
+            if !line.starts_with("{\"swarm\": \"waiting\"") { continue }
+            let its = std.json.Value.parse(line) ?? std.json.Value.Null
+            if its.get_view("text") is .Some(text) { said.push(text.as_str() ?? "") }
+        }
+    }
+    said
+}
+
+/// You read in the record and in the log who has it.
+@tag("slow")
+test "[R8.1-4, R8.3-1] who has the slot is no news about another project" {
+    provide { Ground } { std.r#test.with_temp_dir("several") { root =>
+        let g = there(root, ["shop", "velvet"])?
+        for name in ["shop", "velvet"] { g.one(name).project.save([("check.sh", SLOW)], "a slow check")? }
+        g.runs() {
+            g.until("both are ready") { g.states() == ["shop ready", "velvet ready"] }
+            let first = g.epic("velvet", "Slow", "touch slow\n$HAND_IN")
+            g.until_held("velvet")
+            let its = task_of(g, "velvet", first)
+            let epic = g.epic("shop", "One", "echo 1 > one\nswarm check\n$HAND_IN")
+            g.until("its coder works") { !g.one("shop").all("SELECT id FROM run WHERE role = 'coder'").is_empty() }
+            let task = task_of(g, "shop", epic)
+            g.until("it waits") { !waited(g, "shop", task).is_empty() }
+            g.lets_go("velvet")
+            g.until_done("shop", epic)
+            assert waited(g, "shop", task)[0] == "waiting for a slot of check, held by default, velvet, task $its"
+            let shop = g.one("shop")
+            assert (sys.read_text(std.path.join(shop.home.gates(), "$task-1.log")) ?? "").contains("held by default, velvet")
+            let file = shop.one("SELECT file FROM run WHERE ticket = $task AND role = 'coder'")
+            let heard = tests.under.printed_in(file)
+            assert heard.contains("waiting for a slot of check, held by another project\n")
+            assert !"$heard${std.text.join(tests.under.asked_in(file), "\n")}".contains("velvet")
+        }
+    }? }
+}
+
+/// Everything that it saves from now on goes wrong, or nothing any more.
+priv fn breaks(g: Together, name: str, is_so: bool) needs { Needed } {
+    let db = lite.open(g.one(name).home.database()) catch { lite.Refused { .. } => return g.has_failed("its database isn't there") }
+    defer db.close()
+    db.script(if is_so { "CREATE TRIGGER breaks BEFORE INSERT ON event BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END" } else { "DROP TRIGGER breaks" }) ?? ()
+}
+
+@tag("slow")
+test "an error in one doesn't stop the other" {
+    provide { Ground } { std.r#test.with_temp_dir("several") { root =>
+        let g = there(root, ["api", "shop"])?
+        let epic = 1i64
+        g.runs(true) {
+            g.until("both are ready") { g.states() == ["api ready", "shop ready"] }
+            assert g.epic("shop", "Held", "echo 1 > one\n${tests.under.HOLD}\n$HAND_IN") == epic
+            g.until_held("shop")
+            breaks(g, "shop", true)
+            g.one("shop").you("#general", "Hello")
+            g.until_is("shop", "wrong")
+            g.builds("api", "One", "echo 1 > one\n$HAND_IN")
+            assert g.states() == ["api ready", "shop wrong"]
+            assert containers_of(g, "shop") == []
+            assert g.told().len() == 1 && g.told()[0].starts_with("The project shop doesn't run:") && g.told()[0].contains("disk I/O error")
+        }
+        breaks(g, "shop", false)
+        sys.remove_file("$root/said")? // now nothing may go wrong
+        g.runs() {
+            g.until("both are ready") { g.states() == ["api ready", "shop ready"] }
+            assert g.told().len() == 1
+            g.lets_go("shop")
+            g.until_done("shop", epic)
+        }
+    }? }
+}
+
+@tag("slow")
+test "an imported project without verify says what is missing" {
+    provide { Ground } { std.r#test.with_temp_dir("several") { root =>
+        let g = there(root, ["api"])?
+        let shop = repository(root, "shop", [])?
+        assert shop.path == "$root/shop"
+        tests.swarms.configured(g.t.home.of, "shop", ["ssh://git@example.com$root/shop"], tests.swarms.How { gates: [("check", "cd shop\nsh check.sh\n")] })?
+        g.runs() {
+            g.until("both are looked at") { g.states() == ["api ready", "shop wrong"] }
+            assert g.why("api") == "" && g.why("shop").contains("verify: there is no command")
+        }
+    }? }
+}

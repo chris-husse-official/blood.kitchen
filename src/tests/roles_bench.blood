@@ -1,0 +1,444 @@
+/// The parts of the roles on a real core and real repositories, with a stand-in for the run around them. What an agent does
+/// is a script: a line for each command, or for a file that it changes.
+namespace tests.roles
+
+pub bundle Needed = { tests.project.Needed, std.sys.Random }
+
+/// Where the stand-in is: the folder of the files that are handed in, how its inputs are called, and its work.
+pub struct At { pub files: str, pub key: str, pub work: Option<core.Work>, pub number: i64 }
+
+/// The run around a part. Check fails when there is a file `bad`, also in docs/design, and the whole suite also with `broken`.
+/// Both can be told to leave a file behind.
+pub layer run.Run.Bench(move shop: std.sync.Shared<run.Shop>, move at: At): run.Run needs { repo.Here, lite.Sqlite } {
+    let count: std.sync.Mutex<i64> = none_yet()
+    defer over_now(move count, move shop)
+    fn id(what: str) -> str {
+        let n = count.with { mut c =>
+            c += 1
+            c
+        }
+        "${at.key}-$what-$n"
+    }
+    fn file(name: str) -> str fails { run.Refused } { handed_file(at, name)? }
+    fn is_over() -> bool { false }
+    fn over() -> sys.Stop { sys.Stop.new() }
+    fn hold() -> bool { true }
+    fn let_go() -> () {}
+    fn leave_the_rest(why: str) -> run.channel.Reply { run.channel.Reply { ok: true, text: why.clone(), ends: true } }
+    fn hand_in(given: core.Input, ending: run.Ending, said: str) -> run.channel.Reply fails { core.NotAllowed } {
+        if !is_mine_in(shop, at) { return run.channel.over() }
+        let _ = handed(shop, at, given)?
+        run.channel.Reply { ok: true, text: "$said. You're finished, so stop now.", ends: true }
+    }
+    fn hand_on(given: core.Input, ending: run.Ending) -> run.HandedOn fails { core.NotAllowed } { handed(shop, at, given)? }
+    fn write(given: chat.Given) -> Option<i64> fails { core.NotAllowed, chat.Newer } {
+        let (number, newer) = written(shop, given)?
+        if !newer.is_empty() { fail chat.Newer { messages: newer } }
+        number
+    }
+    fn read(place: core.Place) -> Vec<chat.Message> { reads(shop, at, place) }
+    fn refusals(given: core.Input) -> Vec<str> { why_not(shop, given) }
+    fn gate(name: str, tree: str) -> (Option<run.GateRun>, str) fails { repo.Failed } { checked(shop, at, name, tree)? }
+    fn note(what: str, values: Vec<(str, std.json.Value)>) -> () fails { std.sys.IoError } {
+        let file = "${at.files}/record"
+        let all: Vec<(str, std.json.Value)> = [("swarm", run.json.text(what))]
+        all.append_cloned(values)
+        sys.write(file, std.bytes.of_str("${sys.maybe_text(file)? ?? ""}${run.json.object(all).encode()}\n"))?
+    }
+}
+
+priv fn none_yet() -> std.sync.Mutex<i64> { std.sync.Mutex.new(0) }
+
+priv fn over_now(move count: std.sync.Mutex<i64>, move shop: std.sync.Shared<run.Shop>) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let _ = std.sync.Mutex.into_inner(move count)
+    run.let_go(move shop)
+}
+
+priv fn handed_file(at: At, name: str) -> str needs { std.sys.Fs } fails { run.Refused } {
+    (sys.maybe_text("${at.files}/$name") ?? .None) ?? fail run.refused("there is no file $name")
+}
+
+priv fn as_problem(e: lite.Refused) -> core.NotAllowed { core.not_allowed("the database refused it: ${e.why}") }
+
+priv fn is_mine(o: run.Office, at: At) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(work) = at.work else { return true }
+    o.core.open_work()?.any { one => one.id == work.id }
+}
+
+priv fn is_mine_in(all: std.sync.Shared<run.Shop>, at: At) -> bool needs { lite.Sqlite, sys.Linux } {
+    std.sync.Shared.with(all) { shop => shop.desk.ask({ mut o => is_mine(o, at)? }) ?? false }
+}
+
+priv fn handed(all: std.sync.Shared<run.Shop>, at: At, given: core.Input) -> run.HandedOn needs { repo.Here, lite.Sqlite } fails { core.NotAllowed } {
+    std.sync.Shared.with(all) { shop => try handed_here(shop, at, given) }?
+}
+
+priv fn handed_here(shop: run.Shop, at: At, given: core.Input) -> run.HandedOn needs { repo.Here, lite.Sqlite } fails { core.NotAllowed } {
+    shop.desk.ask({ mut o =>
+        let event = o.hand_in(given)?
+        let _ = o.core.run_until_quiet()?
+        run.HandedOn { event: .Some(event), goes_on: is_mine(o, at)? }
+    }) catch {
+        lite.Refused { code, why, name } => fail as_problem(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => fail core.not_allowed("there is no ticket $ticket")
+        _ => ?
+    }
+}
+
+priv fn written(all: std.sync.Shared<run.Shop>, given: chat.Given) -> (Option<i64>, Vec<chat.Message>) needs { repo.Here, lite.Sqlite } fails { core.NotAllowed } {
+    std.sync.Shared.with(all) { shop => try written_here(shop, given) }?
+}
+
+priv fn written_here(shop: run.Shop, given: chat.Given) -> (Option<i64>, Vec<chat.Message>) needs { repo.Here, lite.Sqlite } fails { core.NotAllowed } {
+    let none: Vec<chat.Message> = []
+    shop.desk.ask({ mut o => (Option.Some(o.chat.hand_in(mut o.core, given)?), none.clone()) }) catch {
+        chat.Newer { messages } => (.None, messages)
+        lite.Refused { code, why, name } => fail as_problem(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => fail core.not_allowed("there is no ticket $ticket")
+        _ => ?
+    }
+}
+
+priv fn reads(all: std.sync.Shared<run.Shop>, at: At, place: core.Place) -> Vec<chat.Message> needs { lite.Sqlite, sys.Linux } {
+    std.sync.Shared.with(all) { shop =>
+        let done: Option<Vec<chat.Message>> = try shop.desk.ask({ mut o => if at.work.is_some() { chat.reading.messages(o.core.store.db, place)? } else { o.chat.read(o.core, at.number, place)? } })
+        done ?? []
+    }
+}
+
+priv fn why_not(all: std.sync.Shared<run.Shop>, given: core.Input) -> Vec<str> needs { lite.Sqlite, sys.Linux, std.sys.Clock } {
+    std.sync.Shared.with(all) { shop => shop.desk.ask({ mut o => o.core.refusals(given)? }) ?? ["the database refused it"] }
+}
+
+priv fn checked(all: std.sync.Shared<run.Shop>, at: At, name: str, tree: str) -> (Option<run.GateRun>, str) needs { repo.Here, lite.Sqlite } fails { repo.Failed } {
+    std.sync.Shared.with(all) { shop => try checked_here(shop, at, name, tree) }?
+}
+
+priv fn checked_here(shop: run.Shop, at: At, name: str, tree: str) -> (Option<run.GateRun>, str) needs { repo.Here, lite.Sqlite } fails { repo.Failed } {
+    let found: Vec<str> = []
+    for one in ["bad", "docs/design/bad", "broken"] {
+        if (one != "broken" || name == run.VERIFY) && shop.w().central().text(tree, one)?.is_some() { found.push(one.replace("docs/design/", "")) }
+    }
+    let is_bad = !found.is_empty()
+    let passed = "${at.files}/passed-$name-$tree"
+    if sys.exists(passed) { return (.None, tree.clone()) }
+    if !is_bad { let _ = try sys.write(passed, []) }
+    // its number is that of the run and of the content, so that each has its own
+    let file = "${at.files}/${at.number}-$name-${tree[0..8]}.log"
+    let said: Vec<str> = if is_bad { ["${found[0]} is there"] } else { ["fine"] }
+    let left = "${at.files}/leaves"
+    let after = tree.clone()
+    if sys.exists(left) {
+        let places = [one.clone() for one in ((sys.maybe_text(left) ?? .None) ?? "").lines()] // the files, and the folder of the worktree
+        let _ = try sys.write("${places[0]}/left-over", [])
+        after = shop.w().tree_of(places[1])?
+    }
+    if name == run.VERIFY && (is_bad || after == tree) { ended_there(shop, tree, !is_bad, file, .Some(at.number)) }
+    (.Some(run.GateRun { ok: !is_bad, waited: 0.0, seconds: 0.5, file, lines: 1, tail: said }), after)
+}
+
+/// The core knows how the suite of the epic went, as `run.Shop.gate` tells it.
+priv fn ended_there(shop: run.Shop, tree: str, ok: bool, file: str, number: Option<i64>) needs { lite.Sqlite, sys.Linux, std.sys.Clock } {
+    let its = core.GateEnded { id: "gate-$file", ticket: 1, gate: run.VERIFY.clone(), command: "just verify", tree: tree.clone(), ok, waited: 0.0, seconds: 0.5, file: file.clone(), run: number }
+    let done: Option<i64> = try shop.desk.ask({ mut o => o.hand_in(.GateEnded(its.clone()))? })
+    assert done.is_some()
+}
+
+// ---- the project ----------------------------------------------------------------------------------------------------
+
+const PEOPLE: str = """
+    employees:
+      - {name: Pam, role: product_manager, provider: scripted, model: script}
+      - {name: Dev, role: dev_lead, provider: scripted, model: script}
+      - {name: Ada, role: coder, provider: scripted, model: script}
+      - {name: Quinn, role: qa_lead, provider: scripted, model: script}
+      - {name: Cy, role: ci_agent, provider: scripted, model: script}
+    channels: {product: [Pam], dev: [Dev, Ada, Quinn]}
+    protected: ["docs/design/**"]
+    """
+
+/// An epic with the number 1 and its story 2. The epic's branch is there.
+pub linear struct Bench { pub project: tests.project.Project, pub m: tests.project.Manager, pub shop: std.sync.Shared<run.Shop>, pub files: str, runs: i64 }
+
+/// What is needed for real containers: a namespace of its own, and the tools of the image.
+pub struct ForDocker { pub swarm: str, pub tools: projects.settings.Tools }
+
+pub fn Bench.new(folder: str, w: tests.constraints.World, real: Option<ForDocker> = .None) -> Bench needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+} {
+    let files = "$folder/given"
+    sys.make_folders(files)?
+    let project = tests.project.Project.new("$folder/project")?
+    let home = sys.ProjectHome { of: sys.Home { root: "$folder/home", name: if real is .Some(its) { its.swarm.clone() } else { "default" } }, name: "shop", imports: false }
+    // containers see the worktrees where the home has them
+    let m = tests.project.Manager.new(if real.is_some() { home.folder() } else { "$folder/namespace" }, project.path)
+    let epics = m.follow()
+    let _ = epics.begin(1)?
+    let settings = tests.settings.made(PEOPLE) catch { projects.settings.Wrong { problems } => {
+        std.test.assert_eq_str("the settings", std.text.join(problems, "\n"), "")
+        fail projects.settings.Wrong { problems }
+    } }
+    if real is .Some(its) { settings.tools = its.tools.clone() }
+    let tests.play.Running { c, .. } = tests.play.with(w)?
+    let desk = asked_by(move c, settings.team)?
+    let there: Vec<run.There> = [run.There { name: "shop", at: "example.com" }]
+    let shop = run.Shop {
+        desk
+        settings: settings.clone()
+        home: home.clone()
+        epics
+        service: run.Service.new(there, run.Pauses {})
+        crew: run.Crew.new(home, settings)
+        gates: run.Gates { machine: run.machine.Machine { folder: "$folder/jobs", base: tests.suites.path() }, program: [], slots: projects.settings.ONE_EACH }
+    }
+    Bench { project, m, shop: std.sync.Shared.new(move shop), files, runs: 0 }
+}
+
+pub fn asked_by(move c: core.Core, team: chat.Team) -> run.Desk needs { sys.Linux, lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let talk = chat.Chat.new(c, team) catch { e => {
+        c.close()
+        fail e
+    } }
+    run.Desk.new(move c, talk)
+}
+
+pub fn Bench.close(move b: Bench) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let Bench { shop, .. } = move b
+    run.let_go(move shop)
+}
+
+/// Something that comes in from elsewhere, and all that moves because of it.
+pub fn Bench.hands(b: Bench, given: core.Input) -> i64 needs { Needed } fails { core.NotAllowed } {
+    handed(b.shop, At { files: "", key: "", work: .None, number: 0 }, given)?.event ?? 0
+}
+
+/// What a model has to decide applies, all of it.
+pub fn Bench.decides(mut b: Bench) needs { Needed } fails { core.NotAllowed } {
+    while true {
+        let asked: Vec<core.LlmQuestion> = std.sync.Shared.with(b.shop) { shop => shop.desk.ask({ mut o => o.core.questions()? }) ?? [] }
+        if asked.is_empty() { return }
+        b.runs += 1
+        let answers = [(name.clone(), true) for name in asked[0].transitions]
+        let _ = b.hands(.LlmAnswer(core.LlmAnswer { id: "decided-${b.runs}", ticket: asked[0].ticket, question: asked[0].id, answers }))?
+    }
+}
+
+/// A line for each row: `a|b`.
+pub fn Bench.all(b: Bench, sql: str) -> Vec<str> needs { Needed } { std.sync.Shared.with(b.shop) { shop => shop.desk.ask({ mut o => rows_in(o, sql)? }) ?? ["it can't be read"] } }
+
+priv fn rows_in(o: run.Office, sql: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    [std.text.join([tests.play.word(one) for one in row.values], "|") for row in o.core.store.db.rows(sql, [])?]
+}
+
+pub fn Bench.state(b: Bench, ticket: i64) -> str needs { Needed } { b.all("SELECT state FROM ticket WHERE id = $ticket")[0].clone() }
+
+pub fn Bench.shown(b: Bench, ticket: i64) -> Option<core.Shown> needs { Needed } {
+    std.sync.Shared.with(b.shop) { shop => shop.desk.ask({ mut o => o.core.shown(ticket)? }) ?? .None }
+}
+
+pub fn Bench.home(b: Bench) -> sys.ProjectHome { std.sync.Shared.with(b.shop) { shop => shop.home.clone() } }
+
+pub fn Bench.settings(b: Bench) -> projects.settings.Settings { std.sync.Shared.with(b.shop) { shop => shop.settings.clone() } }
+
+/// The commit of the epic's branch.
+pub fn Bench.tip(b: Bench) -> str needs { Needed } fails { repo.Failed } { b.m.w.tip(1)? }
+
+// ---- what an agent does ---------------------------------------------------------------------------------------------
+
+/// The words of a line, as a shell reads them.
+pub fn in_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let (word, quote, is_word) = ("", 0u8, false)
+    let part: u64 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        let ends = if quote != 0 { c == quote } else { c == ' ' || c == '\'' || c == '"' }
+        if !ends { continue }
+        word = "$word${line[part..i]}"
+        if i > part { is_word = true }
+        part = i + 1
+        if quote != 0 { quote = 0 } else if c == ' ' {
+            if is_word { words.push(word.clone()) }
+            word = ""
+            is_word = false
+        } else {
+            quote = c
+            is_word = true
+        }
+    }
+    word = "$word${line[part..line.len()]}"
+    if is_word || part < line.len() { words.push(word) }
+    words
+}
+
+/// Lines of `put <file> <text>`, `rm <file>`, `give <name> <text>` for a file that it hands in, or a command of `swarm`.
+/// Gives back its request and what each of its commands was told.
+pub fn Bench.works(mut b: Bench, role: str, ticket: i64, script: str) -> Vec<str> needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+    core.NotAllowed
+} {
+    let .Some(shown) = b.shown(ticket) else { return ["there is no ticket $ticket"] }
+    let .Some(kind) = roles.kind_of(role, shown.level, shown.state) else { return ["$role has nothing to do in ${shown.state.word()}"] }
+    b.does(role, ticket, kind, script)?
+}
+
+pub fn Bench.does(mut b: Bench, role: str, ticket: i64, kind: roles.Kind, script: str) -> Vec<str> needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+    core.NotAllowed
+} {
+    b.runs += 1
+    let settings = b.settings()
+    let .Some(employee) = settings.employees.find({ one => one.role == role }) else { return ["there is no $role"] }
+    let _ = b.hands(.TakeWork(core.TakeWork { id: "take-${b.runs}", ticket, role: role.clone(), employee: employee.name.clone() })) catch { core.NotAllowed { problems } => {
+        std.test.assert_eq_str("$role takes $ticket", std.text.join(problems, "\n"), "")
+        0i64
+    } }
+    let work = std.sync.Shared.with(b.shop) { shop => shop.desk.ask({ mut o => o.core.work(ticket)? }) ?? .None } ?? core.Work { id: 0, ticket: 0, role: "", employee: "" }
+    assert work.role == role
+    let started = core.RunStarted { id: "run-${b.runs}", ticket, work: .Some(work.id), provider: "scripted", model: "script", file: "${b.files}/record" }
+    let number = b.hands(.RunStarted(started))?
+    let .Some(there) = b.shown(ticket) else { return [] }
+    let .Some(does) = roles.does(kind, role) else { return ["no agent does that"] }
+    let job = roles.Job { does, work: work.clone(), ticket: there, employee, number }
+    let at = At { files: b.files.clone(), key: "work-${work.id}", work: .Some(work.clone()), number }
+    let own = roles.settings_of(b.home(), settings)
+    let said = provide { run.Run.Bench(std.sync.Shared.share(b.shop), at), run.Part.OnTicket(std.sync.Shared.share(b.shop), own, job) } { played(b.files, role, script)? }
+    b.decides()?
+    said
+}
+
+pub fn played(files: str, role: str, script: str) -> Vec<str> needs { run.Part, sys.Linux, std.sys.Fs } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+    core.NotAllowed
+} {
+    let checkout = run.Part.workplace()?
+    let place = checkout.path.clone()
+    let said: Vec<str> = [run.Part.request()?]
+    let ending = run.failed("it stopped")
+    for line in script.lines() {
+        let words = in_words(line)
+        if words.is_empty() { continue }
+        let rest = words.slice(1, words.len())
+        match words[0] {
+            "put" => {
+                let path = std.path.join(place, words[1])
+                sys.make_folders(sys.parts(path).0)?
+                sys.write(path, std.bytes.of_str("${std.text.join(words.slice(2, words.len()), " ")}\n"))?
+            }
+            "rm" => sys.remove_file(std.path.join(place, words[1]))?
+            "give" => sys.write("$files/${words[1]}", std.bytes.of_str(words[2]))?
+            "see" => said.push(sys.maybe_text(std.path.join(place, words[1]))? ?? "it isn't there")
+            "leaves" => sys.write("$files/leaves", std.bytes.of_str("$place\n${checkout.folder}"))?
+            verb => {
+                if run.commands.refusal(role, verb, run.Part.commands()) is .Some(no) {
+                    said.push(no)
+                    continue
+                }
+                let reply = run.Part.command(verb, rest) catch {
+                    run.Refused { problems, usage } => {
+                        said.push(run.Refused { problems, usage }.said())
+                        continue
+                    }
+                    run.Misused { usage } => {
+                        said.push(usage)
+                        continue
+                    }
+                    _ => ?
+                }
+                said.push(reply.text.clone())
+                if reply.ends {
+                    ending = run.Ending { how: if verb == "ask" { .Asked } else if reply.ok { .HandedIn } else { .Interrupted }, why: "it is over" }
+                    break
+                }
+            }
+        }
+    }
+    run.Part.over(ending)?
+    said
+}
+
+// ---- the chat -------------------------------------------------------------------------------------------------------
+
+/// What somebody writes. `where_`: `#dev`, `#12` or the number of a message.
+pub fn Bench.says(mut b: Bench, name: str, where_: str, text: str) -> i64 needs { Needed } fails { core.NotAllowed } {
+    b.runs += 1
+    let id = "said-${b.runs}"
+    let number = run.commands.as_number(where_.replace("#", ""))
+    let place = if number is .Some(n) { if where_.starts_with("#") { core.Place.on(n) } else { b.place_of(n) } } else { core.Place { channel: .Some(where_.replace("#", "")) } }
+    written(b.shop, .Post(chat.Post { id, author: name.clone(), place, text: text.clone() }))?.0 ?? 0
+}
+
+fn Bench.place_of(b: Bench, message: i64) -> core.Place needs { Needed } {
+    let found: Option<core.Place> = std.sync.Shared.with(b.shop) { shop => shop.desk.ask({ mut o => chat.reading.place_of(o.core.store.db, message)? }) ?? .None }
+    found ?? core.Place {}
+}
+
+/// What it does on tickets meanwhile.
+pub layer roles.Beside.Fixed(move all: Vec<roles.AtWork>, ended: bool): roles.Beside {
+    fn works() -> Vec<roles.AtWork> { all.clone() }
+    fn has_ended(_: i64) -> bool { ended }
+}
+
+/// A session of this employee, which is woken up by a message there. In the script, `{here}` is that message. A line `says
+/// <name> <where> <text>` is what somebody else writes meanwhile.
+pub fn Bench.wakes(mut b: Bench, name: str, where_: str, script: str, works: Vec<roles.AtWork> = [], ended: bool = false) -> Vec<str> needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+    core.NotAllowed
+} {
+    let tag = std.text.lower(name)
+    let here = b.says(core.HUMAN, where_, "@$tag please")?
+    let settings = b.settings()
+    let .Some(employee) = settings.employees.find({ one => one.name == name }) else { return ["there is no $name"] }
+    b.runs += 1
+    let (id, facts) = ("session-${b.runs}", core.RunFacts { provider: "scripted", model: "script", file: "${b.files}/record" })
+    let (number, message) = std.sync.Shared.with(b.shop) { shop => try begun(shop, id, facts, name, here) }?
+    let at = At { files: b.files.clone(), key: "chat-$number", work: .None, number }
+    let own = roles.settings_of(b.home(), settings)
+    let session = roles.InSession { number, employee: employee.clone(), messages: [message] }
+    provide { roles.Beside.Fixed(works.clone(), ended) } {
+        provide { run.Run.Bench(std.sync.Shared.share(b.shop), at), run.Part.InChat(std.sync.Shared.share(b.shop), own, session) } {
+            played(b.files, employee.role, script.replace("{here}", "$here"))?
+        }
+    }
+}
+
+priv fn begun(shop: run.Shop, id: str, facts: core.RunFacts, name: str, here: i64) -> (i64, chat.Message) needs { repo.Here, lite.Sqlite } fails { lite.Refused } {
+    shop.desk.ask({ mut o =>
+        let message = chat.reading.one_of(o.core.store.db, here)?
+        let number = o.chat.start_session(mut o.core, id, facts, name, [here], .None)?
+        (number, message ?? fail core.not_allowed("there is no message $here"))
+    }) catch {
+        core.NotAllowed { problems } => fail lite.Refused { code: 0, why: std.text.join(problems, ", "), name: "" }
+        _ => ?
+    }
+}
+
+/// With a project whose tickets are these.
+pub fn benched(w: tests.constraints.World, work: (mut Bench) -> () from {} fails E) needs { Needed, std.sys.Process, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    E
+} {
+    std.r#test.with_temp_dir("roles") { folder =>
+        let b = Bench.new(folder, w)?
+        defer b.close()
+        work(mut b)?
+    }?
+}

@@ -1,0 +1,508 @@
+/// YAML 1.1 as PyYAML's safe loader reads it, which is what the settings were written for: `on` and `yes` are true, 010
+/// is 8, and what is wrong is said with the same line.
+namespace projects.yaml
+
+/// The text isn't valid. `line`: None when nobody can say where.
+@derive(Eq, Show)
+pub struct Wrong { pub line: Option<u64>, pub why: str }
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    /// Its digits, of one that fits into no `Int`.
+    Big(str)
+    Float(f64)
+    Text(str)
+    /// As ISO 8601 writes it, and a time as well when it has one.
+    Date(str)
+    Bytes(Vec<u8>)
+    List(Vec<Value>)
+    /// Each name with its value, in their order. No name is there twice.
+    Group(Vec<(Value, Value)>)
+    /// `!!set`.
+    Names(Vec<Value>)
+    /// One of an `!!omap` or `!!pairs`.
+    Pair(Vec<Value>)
+}
+
+const MOST: u64 = 10_000_000 // of all that comes out of a text, since a few lines can name each other billions of times
+const LONGEST: u64 = 4300 // digits of a number
+
+/// Something in it can't be a value, such as the 31st of June, and nobody can say where.
+priv fn unreadable() -> Wrong { Wrong { line: .None, why: "it has a character or a value that can't be read" } }
+
+pub fn read(text: str) -> Value fails { Wrong } {
+    for c in text.chars() { if !is_allowed(c) { fail unreadable() } }
+    let (nodes, root) = nodes_of(text)?
+    let .Some(first) = root else { return .Null }
+    let m = Maker { nodes, scalars: Map.new(), seen: Set.new(), open: Set.new(), queue: [] }
+    m.look(first)?
+    let at: u64 = 0
+    while at < m.queue.len() {
+        m.look_into(m.queue[at])?
+        at += 1
+    }
+    m.value(first)?
+}
+
+priv fn is_allowed(c: u32) -> bool {
+    c == 9 || c == 10 || c == 13 || c >= 0x20 && c <= 0x7E || c == 0x85 || c >= 0xA0 && c != 0xFFFE && c != 0xFFFF
+}
+
+/// The value with this name in a group.
+pub fn Value.get(v: Value, name: str) -> Option<view Value> {
+    let .Group(all) = v else { return .None }
+    for i in 0..all.len() { if all[i].0 is .Text(its) { if its == name { return .Some(all[i].1) } } }
+    .None
+}
+
+pub fn Value.as_text(v: Value) -> Option<str> { if v is .Text(text) { .Some(text.clone()) } else { .None } }
+
+/// Another one that is the same.
+pub fn Value.twin(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Big(digits) => .Big(digits.clone())
+        .Float(f) => .Float(f)
+        .Text(text) => .Text(text.clone())
+        .Date(text) => .Date(text.clone())
+        .Bytes(all) => .Bytes(all.clone())
+        .List(all) => .List([one.twin() for one in all])
+        .Group(all) => .Group([(one.0.twin(), one.1.twin()) for one in all])
+        .Names(all) => .Names([one.twin() for one in all])
+        .Pair(all) => .Pair([one.twin() for one in all])
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// A list of texts.
+pub fn texts(all: Vec<str>) -> Value { .List([Value.Text(one.clone()) for one in all]) }
+
+/// A group whose names are texts.
+pub fn group(move all: Vec<(str, Value)>) -> Value {
+    let out: Vec<(Value, Value)> = []
+    for one in move all {
+        let (name, value) = move one
+        out.push((.Text(move name), move value))
+    }
+    .Group(move out)
+}
+
+impl std.Eq for Value { fn eq(a: Value, b: Value) -> bool { shown(a) == shown(b) } }
+
+// ---- from the tree to the values ------------------------------------------------------------------------------------
+
+/// PyYAML makes a group or list first and fills it later, one after the other. So all of them wait in a queue, and of
+/// several mistakes the same one is found first.
+priv struct Maker {
+    nodes: Vec<Node>
+    scalars: Map<u64, Value>
+    seen: Set<u64>
+    /// Those that `value` is in now.
+    open: Set<u64>
+    queue: Vec<u64>
+    size: u64 = 0
+}
+
+priv fn Maker.look(mut m: Maker, id: u64) fails { Wrong } {
+    if !m.seen.insert(id) { return }
+    let node = m.nodes[id].clone()
+    let name = if node.tag.starts_with(CORE) { node.tag[CORE.len()..].clone() } else { "" }
+    if name is "omap" | "pairs" | "set" | "seq" | "map" {
+        m.queue.push(id)
+        return
+    }
+    if !(name is "null" | "bool" | "int" | "float" | "binary" | "timestamp" | "str") {
+        fail wrong(node.line, "could not determine a constructor for the tag ${shown_text(node.tag)}")
+    }
+    let text = m.text_of(id)?
+    let value: Option<Value> = match name {
+        "null" => .Some(.Null)
+        "bool" => {
+            if bool_of(std.text.ascii_lower_str(text)) is .Some(its) { .Some(.Bool(its)) } else { .None }
+        }
+        "int" => int_of(text, node.line)?
+        "float" => float_of(text)
+        "binary" => .Some(.Bytes(bytes_of(text, node.line)?))
+        "timestamp" => date_of(text)
+        _ => .Some(.Text(text))
+    }
+    let .Some(its) = value else { fail unreadable() }
+    m.scalars.insert(id, its)
+}
+
+/// A group with the name `=` stands for that value.
+priv fn Maker.text_of(m: Maker, id: u64) -> str fails { Wrong } {
+    let at = id
+    for _ in 0..DEEPEST {
+        let node = m.nodes[at]
+        if node.form == .Scalar { return node.text.clone() }
+        let inner: Option<u64> = .None
+        if node.form == .Group {
+            for i in 0..node.items.len() / 2 {
+                if inner.is_none() && m.nodes[node.items[2 * i]].tag == "${CORE}value" { inner = .Some(node.items[2 * i + 1]) }
+            }
+        }
+        let .Some(its) = inner else { fail wrong(node.line, "expected a scalar node, but found ${form_name(node.form)}") }
+        at = its
+    }
+    fail unreadable()
+}
+
+/// Looks at all that is in a group or list.
+priv fn Maker.look_into(mut m: Maker, id: u64) fails { Wrong } {
+    let tag = m.nodes[id].tag.clone()
+    let (form, line) = (m.nodes[id].form, m.nodes[id].line)
+    if tag == "${CORE}omap" || tag == "${CORE}pairs" {
+        if form != .List { fail wrong(line, "expected a sequence, but found ${form_name(form)}") }
+        for one in m.nodes[id].items.clone() {
+            let its = m.nodes[one].clone()
+            if its.form != .Group { fail wrong(its.line, "expected a mapping of length 1, but found ${form_name(its.form)}") }
+            if its.items.len() != 2 { fail wrong(its.line, "expected a single mapping item, but found ${its.items.len() / 2} items") }
+            m.look(its.items[0])?
+            m.look(its.items[1])?
+        }
+        return
+    }
+    let expected: Form = if tag == "${CORE}seq" { .List } else { .Group }
+    if form == .Group && expected == .Group { m.merge(id)? }
+    if form != expected { fail wrong(line, "expected a ${form_name(expected)} node, but found ${form_name(form)}") }
+    let items = m.nodes[id].items.clone()
+    for i in 0..items.len() {
+        m.look(items[i])?
+        if form == .Group && i % 2 == 0 && !m.scalars.contains(items[i]) {
+            fail wrong(m.nodes[items[i]].line, "found unhashable key")
+        }
+    }
+}
+
+/// Puts what `<<` names before the names of the group itself, so that those win.
+priv fn Maker.merge(mut m: Maker, id: u64) fails { Wrong } {
+    if m.nodes[id].merged { return }
+    let items = m.nodes[id].items.clone()
+    let (own, from): (Vec<u64>, Option<u64>) = ([], .None)
+    for i in 0..items.len() / 2 {
+        let (name, value) = (items[2 * i], items[2 * i + 1])
+        if m.nodes[name].tag == "${CORE}value" { m.nodes[name].tag = "${CORE}str" }
+        if m.nodes[name].tag == "${CORE}merge" { from = .Some(value) } else {
+            own.push(name)
+            own.push(value)
+        }
+    }
+    if from is .Some(there) {
+        m.nodes[id].items = own.clone()
+        let others: Vec<u64> = match m.nodes[there].form {
+            .Group => [there]
+            .List => [m.nodes[there].items[m.nodes[there].items.len() - 1 - i] for i in 0..m.nodes[there].items.len()]
+            .Scalar => {
+                fail wrong(m.nodes[there].line, "expected a mapping or list of mappings for merging, but found scalar")
+            }
+        }
+        let (all, known): (Vec<u64>, Set<u64>) = ([], Set.new())
+        for one in others {
+            if m.nodes[one].form != .Group {
+                fail wrong(m.nodes[one].line, "expected a mapping for merging, but found ${form_name(m.nodes[one].form)}")
+            }
+            m.merge(one)?
+            let its = m.nodes[one].items.clone()
+            for i in 0..its.len() / 2 {
+                if known.insert(its[2 * i]) {
+                    all.push(its[2 * i])
+                    all.push(its[2 * i + 1])
+                }
+            }
+        }
+        all.append_move(own)
+        m.nodes[id].items = move all
+    }
+    m.nodes[id].merged = true
+}
+
+/// Only after `look` found nothing wrong.
+priv fn Maker.value(mut m: Maker, id: u64) -> Value fails { Wrong } {
+    m.size += 1 + m.nodes[id].text.len()
+    if m.size > MOST || m.open.len() > DEEPEST { fail unreadable() }
+    if m.scalars.get_cloned(id) is .Some(its) { return its }
+    if !m.open.insert(id) { fail unreadable() } // it's in itself
+    let (tag, items) = (m.nodes[id].tag.clone(), m.nodes[id].items.clone())
+    let made: Value = if tag == "${CORE}omap" || tag == "${CORE}pairs" {
+        let all: Vec<Value> = []
+        for one in items {
+            let its = m.nodes[one].items.clone()
+            all.push(.Pair([m.value(its[0])?, m.value(its[1])?]))
+        }
+        .List(move all)
+    } else if tag == "${CORE}seq" {
+        let all: Vec<Value> = []
+        for one in items { all.push(m.value(one)?) }
+        .List(move all)
+    } else {
+        // of a name that is there twice, the last value counts
+        let (names, last): (Vec<(Value, str)>, Map<str, u64>) = ([], Map.new())
+        for i in 0..items.len() / 2 {
+            let name = m.value(items[2 * i])?
+            let same = same_name(name)
+            if !last.contains(same) { names.push((move name, same.clone())) }
+            last.insert(move same, items[2 * i + 1])
+        }
+        let all: Vec<(Value, Value)> = []
+        for one in move names {
+            let (name, same) = move one
+            all.push((move name, m.value(last.get_cloned(same) ?? id)?))
+        }
+        if tag == "${CORE}set" { .Names([one.0.clone() for one in all]) } else { .Group(move all) }
+    }
+    m.open.remove(id)
+    made
+}
+
+/// 1, 1.0 and `true` are one name in the settings.
+priv fn same_name(name: Value) -> str {
+    match name {
+        .Bool(is) => if is { "1" } else { "0" }
+        .Float(f) => {
+            let text = shown(name)
+            if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+        }
+        _ => shown(name)
+    }
+}
+
+// ---- numbers, bytes and dates ---------------------------------------------------------------------------------------
+
+/// None: it's none.
+priv fn int_of(text: str, line: u64) -> Option<Value> fails { Wrong } {
+    let plain = text.replace("_", "")
+    let start = past_sign(plain)
+    let digits = plain[start..].clone()
+    if digits.is_empty() { return .None }
+    let is_minus = plain.byte(0) == '-'
+    let (base, from): (u64, u64) = if digits.starts_with("0b") { (2, 2) } else if digits.starts_with("0x") { (16, 2) } else if digits.byte(0) == '0' && digits != "0" { (8, if digits.starts_with("0o") { 2 } else { 0 }) } else { (10, 0) }
+    if base == 10 { digits = digits.trim() }
+    let made = Number { parts: [0] }
+    if base == 10 && digits.contains(":") {
+        let parts = digits.split(":")
+        if parts.len() > 1000 { fail wrong(line, "exceeded maximum (1000) places") }
+        for part in parts {
+            let its = std.text.parse_u64(part) ?? std.u64.MAX
+            if its > 1000000000000000000 { return .None }
+            made.times_plus(60, its)
+        }
+    } else {
+        if digits.len() == from || base == 10 && digits.len() > LONGEST { return .None }
+        for i in from..digits.len() {
+            let c = digits.byte(i).to_u32()
+            if !is_hex(c) || hex_value(c).to_u64() >= base { return .None }
+            made.times_plus(base, hex_value(c).to_u64())
+        }
+    }
+    let shown = "${if is_minus && !made.is_zero() { "-" } else { "" }}${made.digits()}"
+    let small = std.text.parse_i64(shown) catch { std.Malformed | std.Overflow => { return .Some(.Big(shown)) } }
+    .Some(.Int(small))
+}
+
+/// One of any length, in parts of nine digits, the last ones first.
+priv struct Number { parts: Vec<u64> }
+
+priv fn Number.times_plus(mut n: Number, times: u64, plus: u64) {
+    let left = plus
+    for i in 0..n.parts.len() {
+        let now = n.parts[i] * times + left
+        n.parts[i] = now % 1000000000
+        left = now / 1000000000
+    }
+    while left > 0 {
+        n.parts.push(left % 1000000000)
+        left = left / 1000000000
+    }
+}
+
+priv fn Number.is_zero(n: Number) -> bool {
+    for part in n.parts { if part != 0 { return false } }
+    true
+}
+
+priv fn Number.digits(n: Number) -> str {
+    let out = ""
+    for i in 0..n.parts.len() {
+        let part = n.parts[n.parts.len() - 1 - i]
+        if out.is_empty() { if part > 0 { out.push("$part") } } else { out.push(padded(part, 9)) }
+    }
+    if out.is_empty() { "0" } else { out }
+}
+
+/// With zeros before it.
+priv fn padded(n: u64, width: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n, width, std.text.Char('0'))
+    out
+}
+
+priv fn float_of(text: str) -> Option<Value> {
+    let plain = std.text.ascii_lower_str(text.replace("_", ""))
+    if plain == ".nan" { return .Some(.Float(0.0 / 0.0)) }
+    let start = past_sign(plain)
+    if start == plain.len() { return .None }
+    let digits = plain[start..].clone()
+    let sign: f64 = if plain.byte(0) == '-' { -1.0 } else { 1.0 }
+    if digits == ".inf" { return .Some(.Float(sign / 0.0)) }
+    digits = digits.trim()
+    let (sum, base): (f64, f64) = (0.0, 1.0)
+    let parts = digits.split(":")
+    for i in 0..parts.len() {
+        let part = parts[parts.len() - 1 - i]
+        if part.is_empty() || past(part, 0, "0123456789.e+-") != part.len() { return .None }
+        let its = std.num.parse_f64(tidy(part)) catch { std.Malformed => { return .None } }
+        sum += its * base
+        base = base * 60.0
+    }
+    .Some(.Float(sign * sum))
+}
+
+/// With digits on both sides of the dot, as Blood reads it.
+priv fn tidy(number: str) -> str {
+    let at = number.find(".") ?? number.len()
+    if at == number.len() { return number.clone() }
+    let (before, after) = (number[0..at].clone(), number[at + 1..].clone())
+    let zero = if after.is_empty() || !std.text.is_ascii_digit(after.byte(0)) { "0" } else { "" }
+    "${if before.is_empty() { "0" } else { before }}.$zero$after"
+}
+
+/// What isn't base64 is nothing at all.
+priv fn bytes_of(text: str, line: u64) -> Vec<u8> fails { Wrong } {
+    let (out, bits, count, ends): (Vec<u8>, u32, u64, u64) = ([], 0, 0, 0)
+    for c in text.chars() {
+        if c >= 128 { fail wrong(line, "failed to convert base64 data into ascii") }
+        if c == '=' {
+            ends += 1
+            continue
+        }
+        let its: u32 = if c >= 'A' && c <= 'Z' { c - 65 } else if c >= 'a' && c <= 'z' { c - 71 } else if is_digit(c) { c + 4 } else if c == '+' { 62 } else if c == '/' { 63 } else { 64 }
+        if its == 64 { continue }
+        ends = 0
+        bits = (bits * 64 + its) % 16777216
+        count += 1
+        match count % 4 {
+            2 => out.push((bits / 16 % 256).to_u8())
+            3 => out.push((bits / 4 % 256).to_u8())
+            0 => out.push((bits % 256).to_u8())
+            _ => {}
+        }
+    }
+    if count % 4 == 1 {
+        let why = "number of data characters ($count) cannot be 1 more than a multiple of 4"
+        fail wrong(line, "failed to decode base64 data: Invalid base64-encoded string: $why")
+    }
+    if count % 4 > 1 && count % 4 + ends < 4 { fail wrong(line, "failed to decode base64 data: Incorrect padding") }
+    out
+}
+
+/// The parts of a date as they are written, and of the time when it has one. `zone`: in minutes.
+priv struct Moment {
+    year: u64
+    month: u64
+    day: u64
+    time: Option<(u64, u64, u64)> = .None
+    micros: u64 = 0
+    zone: Option<i64> = .None
+    /// It's written as a word without a tag may be.
+    is_whole: bool = true
+}
+
+/// A number with so many digits at a place, which goes on behind it.
+priv fn digits_at(text: str, mut at: u64, least: u64, most: u64) -> Option<u64> {
+    let end = std.num.min(past(text, at, DIGITS), at + most)
+    if end < at + least { return .None }
+    let its = std.text.parse_u64(text[at..end].clone()) ?? 0
+    at = end
+    .Some(its)
+}
+
+priv fn has(text: str, mut at: u64, sign: u8) -> bool {
+    if at >= text.len() || text.byte(at) != sign { return false }
+    at += 1
+    true
+}
+
+/// None: it isn't written like one.
+priv fn moment_of(text: str) -> Option<Moment> {
+    let at: u64 = 0
+    let year = digits_at(text, mut at, 4, 4)?
+    if !has(text, mut at, '-') { return .None }
+    let month_at = at
+    let month = digits_at(text, mut at, 1, 2)?
+    if !has(text, mut at, '-') { return .None }
+    let day = digits_at(text, mut at, 1, 2)?
+    let its = Moment { year, month, day }
+    if at == text.len() {
+        its.is_whole = at - month_at == 5
+        return .Some(its)
+    }
+    if text.byte(at) == 'T' || text.byte(at) == 't' { at += 1 } else {
+        let end = past(text, at, " \t")
+        if end == at { return .None }
+        at = end
+    }
+    let hour = digits_at(text, mut at, 1, 2)?
+    if !has(text, mut at, ':') { return .None }
+    let minute = digits_at(text, mut at, 2, 2)?
+    if !has(text, mut at, ':') { return .None }
+    let second = digits_at(text, mut at, 2, 2)?
+    its.time = .Some((hour, minute, second))
+    if has(text, mut at, '.') {
+        let end = past(text, at, DIGITS)
+        let part = "${text[at..end]}000000"
+        its.micros = std.text.parse_u64(part[0..6].clone()) ?? 0
+        at = end
+    }
+    at = past(text, at, " \t")
+    if at == text.len() { return if text.byte(at - 1) == ' ' || text.byte(at - 1) == '\t' { .None } else { .Some(its) } }
+    if has(text, mut at, 'Z') { its.zone = .Some(0) } else {
+        let is_minus = text.byte(at) == '-'
+        if !is_minus && text.byte(at) != '+' { return .None }
+        at += 1
+        let minutes = digits_at(text, mut at, 1, 2)? * 60
+        if has(text, mut at, ':') { minutes += digits_at(text, mut at, 2, 2)? }
+        its.zone = .Some(if is_minus { -minutes.to_i64() } else { minutes.to_i64() })
+    }
+    if at == text.len() { .Some(its) } else { .None }
+}
+
+/// None: there is no such day or time.
+priv fn date_of(text: str) -> Option<Value> {
+    let its = moment_of(text)?
+    if its.year == 0 || its.day == 0 { return .None }
+    let .Some(month) = std.time.Month.check(its.month.to_u8()) else { return .None }
+    if its.day > std.time.days_in_month(its.year.to_i32(), month).to_u64() { return .None }
+    let out = ""
+    out.push(padded(its.year, 4))
+    for part in [its.month, its.day] {
+        out.push("-")
+        out.push(padded(part, 2))
+    }
+    let .Some((hour, minute, second)) = its.time else { return .Some(.Date(out)) }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let sign = "T"
+    for part in [hour, minute, second] {
+        out.push(sign)
+        out.push(padded(part, 2))
+        sign = ":"
+    }
+    if its.micros > 0 {
+        out.push(".")
+        out.push(padded(its.micros, 6))
+    }
+    if its.zone is .Some(zone) {
+        let size = (if zone < 0 { -zone } else { zone }).to_u64()
+        if size >= 24 * 60 { return .None }
+        out.push(if zone < 0 { "-" } else { "+" })
+        out.push(padded(size / 60, 2))
+        out.push(":")
+        out.push(padded(size % 60, 2))
+    }
+    .Some(.Date(out))
+}

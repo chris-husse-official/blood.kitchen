@@ -1,0 +1,193 @@
+/// The two agents that work on no ticket: the assistant in `#help`, and the one that imports a project.
+namespace tests.alone
+
+const ASKED: str = "Add it"
+
+/// What it says about projects, and what it was asked for.
+priv layer roles.assistant.Knows.Here(asked: view std.sync.Mutex<Vec<str>>): roles.assistant.Knows {
+    fn projects() -> str { "- shop: ready" }
+    fn accounts() -> str { "- scripted: connected" }
+    fn add(all: Vec<projects.adding.Asked>, name: Option<str>, to: Option<str>) -> run.channel.Reply {
+        let said = std.text.join(["${one.address} ${one.branch ?? "-"}" for one in all], ", ")
+        asked.with { mut a => a.push("$said as ${name ?? "-"} to ${to ?? "-"}") }
+        roles.shared.ok("It's added.")
+    }
+    fn adopt(project: str, repository: Option<str>) -> run.channel.Reply { roles.shared.ok("$project ${repository ?? "-"}") }
+}
+
+/// What it's told.
+priv fn told(mut a: roles.assistant.Assists, desk: run.Desk, line: str) -> str needs { roles.assistant.Knows, sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    let words = tests.roles.in_words(line)
+    if run.commands.refusal(chat.ASSISTANT, words[0], roles.assistant.commands()) is .Some(no) { return no }
+    let reply = a.command(desk, words[0], words.slice(1, words.len())) catch {
+        run.Refused { problems, usage } => return run.Refused { problems, usage }.said()
+        run.Misused { usage } => return usage
+        _ => ?
+    }
+    reply.text.clone()
+}
+
+priv fn says(desk: run.Desk, id: str, text: str, thread: Option<i64>) -> i64 needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket, chat.Newer } {
+    let post = chat.Post { id: id.clone(), author: core.HUMAN.clone(), place: core.Place { channel: .Some(chat.HELP.clone()), thread }, text: text.clone() }
+    desk.ask({ mut o => o.chat.hand_in(mut o.core, .Post(post.clone()))? })?
+}
+
+test "the assistant answers in the chat, and knows the documentation" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let tests.play.Running { c, .. } = tests.play.empty()?
+        let desk = tests.roles.asked_by(move c, chat.Team.in_help())?
+        defer desk.close().close()
+        let first = says(desk, "one", ASKED, .None)?
+        let messages = desk.ask({ mut o => chat.reading.messages(o.core.store.db, core.Place { channel: .Some(chat.HELP.clone()), thread: .Some(first) })? })?
+        let facts = core.RunFacts { provider: "scripted", model: "one", file: "/none" }
+        let number = desk.ask({ mut o => o.chat.start_session(mut o.core, "session", facts, chat.ASSISTANT, [first], .None)? })?
+        let a = roles.assistant.Assists.new(messages, number, "/there")
+        let asked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer { let _ = std.sync.Mutex.into_inner(move asked) }
+        assert a.request(desk)?.ends_with("\n\n## The documentation\n\nIt's in `/there/docs/design` and `/there/docs/architecture`. You can only read it.\n\n## What is new\n\n### Thread $first\n\nMessage $first from the owner (new; you have to answer it):\n\n    Add it\n")
+        let reminded = a.stopped(desk)?
+        assert reminded is .Reminded(said) && said == "You stopped, but the owner still waits for an answer. Give it now with `swarm reply $first \"<your answer>\"`."
+        let again = a.stopped(desk)?
+        assert again is .Ends(ending) && ending.why == "it stopped without an answer to message $first, also after a reminder"
+        provide { roles.assistant.Knows.Here(asked) } {
+            assert told(mut a, desk, "projects")? == "- shop: ready" && told(mut a, desk, "accounts")? == "- scripted: connected"
+            assert told(mut a, desk, "add x --branch dev y --name=best")? == "It's added." && told(mut a, desk, "add y --to shop")? == "It's added."
+            assert asked.with({ mut all => all.clone() }) == ["x dev, y - as best to -", "y - as - to shop"]
+            let wrong = told(mut a, desk, "add --branch dev --name x --to y --quick --to")?
+            for one in ["--branch has nothing before it", "'--quick' isn't known here", "--to has nothing after it", "the address is missing", "--name is only for a new project"] {
+                assert wrong.contains("- $one")
+            }
+            assert told(mut a, desk, "adopt shop")? == "shop -" && told(mut a, desk, "adopt")?.starts_with("Use `swarm adopt")
+            assert told(mut a, desk, "docs EPIC merged")?.starts_with("docs/design/") && told(mut a, desk, "docs")?.starts_with("Use `swarm docs")
+            assert told(mut a, desk, "docs velvet-is-nowhere")? == "Nothing in the documentation has all these words. Try fewer or other ones."
+            for one in ["archive shop", "delete shop shop", "hand-in", "epic", "message 1 Hi", "search velvet"] { assert told(mut a, desk, one)?.contains("reply, projects, accounts, add, adopt and docs") }
+            assert told(mut a, desk, "reply 99 Hi")?.starts_with("There is no message 99. Use `swarm reply") && told(mut a, desk, "reply $first")?.starts_with("Use `swarm reply")
+            let _ = says(desk, "two", "And quickly", .Some(first))?
+            let newer = told(mut a, desk, "reply $first Done")?
+            assert newer.starts_with("Nothing is sent yet. This was written meanwhile:\n\n") && newer.contains("    And quickly") && newer.ends_with("send it again. Otherwise change it.")
+            assert told(mut a, desk, "reply $first Done")? == "It's sent."
+        }
+        let done = a.stopped(desk)?
+        assert done is .Ends(ending) && ending.how == .HandedIn
+    }
+}
+
+// ---- the import of a project ----------------------------------------------------------------------------------------
+
+/// `gates`: what a try of them comes to: `ok`, `check`, `verify`, or `changes` for one that changed files.
+priv layer roles.importer.Tries.Here(last: view std.sync.Mutex<str>): roles.importer.Tries {
+    fn read(raw: roles.importer.Raw) -> roles.importer.Imported fails { run.Refused } {
+        if raw.check.is_empty() { fail run.refused("check: is empty") }
+        let tools = projects.settings.Tools { base: "debian", setup: [], caches: [] }
+        roles.importer.Imported { check: raw.check.clone(), verify: raw.verify.clone(), tools, requirements: raw.requirements.clone() }
+    }
+    fn tried(given: roles.importer.Imported) -> roles.importer.Tried {
+        last.with { mut l => l = given.check.clone() }
+        roles.importer.Tried { ok: given.check == "ok", said: "It was ${given.check}.", failed: given.check == "check" || given.check == "verify", changed: given.check == "changes" }
+    }
+    fn whole_suite() -> Option<roles.importer.Tried> {
+        if last.with({ mut l => l.clone() }) != "check" { return .None }
+        last.with { mut l => l = "verify" }
+        .Some(roles.importer.Tried { ok: false, said: "Verify failed.", failed: true })
+    }
+    fn look_through(texts: Vec<str>) -> () fails { run.Refused } { if texts.any({ one => one.contains("secret") }) { fail run.refused("there is a password or a token in it") } }
+}
+
+/// The file is what it's called.
+priv layer roles.Files.Named: roles.Files {
+    fn file(name: str) -> str fails { run.Refused } {
+        if name.starts_with("{") { return name.clone() }
+        "{\"check\": \"$name\", \"verify\": \"x\", \"requirements\": \"none\"}"
+    }
+}
+
+/// What each command of a session is told.
+priv fn imports(lines: Vec<str>) -> (Vec<str>, roles.importer.Imports) {
+    let last: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    let i = roles.importer.Imports.new(roles.importer.About { project: "shop", repositories: [("shop", false)], folder: "/there" })
+    let said: Vec<str> = []
+    provide { roles.importer.Tries.Here(last), roles.Files.Named } {
+        for line in lines {
+            let words = tests.roles.in_words(line)
+            let reply = i.command(words[0], words.slice(1, words.len())) catch {
+                run.Refused { problems, usage } => run.channel.Reply { ok: false, text: run.Refused { problems, usage }.said() }
+                run.Misused { usage } => run.channel.Reply { ok: false, text: usage }
+            }
+            assert reply.ends == i.is_done()
+            said.push(reply.text.clone())
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move last)
+    (said, i)
+}
+
+const TESTS: str = "failing '{\"tests\": [\"test_velvet\"]}'"
+
+test "ready after both pass" {
+    let (said, i) = imports(["try", "try ok"])
+    assert said == ["Use `swarm try <file>`.", "It was ok.\n\nThe project is imported. You're finished, so stop now."]
+    assert i.ready.is_some() && i.failing.is_empty() && i.stopped() is .Ends(run.Ending { how: .HandedIn, .. })
+}
+
+test "five corrections and no more" {
+    let (said, i) = imports(["try ''", "try verify", "try verify", "try verify", "try verify", "try verify", "try verify", "try ok", "give-up", "give-up 'I tried make'"])
+    assert said[0].contains("- check: is empty") && said[1] == "It was verify.\n\nYou can correct it 5 more times." && said[5].ends_with("You can correct it once more.")
+    assert said[6].contains("Now no corrections are left. If tests fail") && said[7].starts_with("Nothing is tried, since no corrections are left.")
+    assert said[8].starts_with("Use `swarm give-up") && i.gave_up == .Some("I tried make") && i.ready.is_none()
+}
+
+test "failing tests have to fail first" {
+    let (said, i) = imports([TESTS, "try changes", TESTS, "try check", TESTS, TESTS])
+    assert said[0].contains("nothing has failed yet") && said[2].contains("work on a copy, and try it again")
+    assert said[4] == "Check failed, so verify wasn't tried yet. Now it was.\n\nVerify failed.\n\nHand in all tests that fail in one of the two with `swarm failing`."
+    assert said[5].starts_with("Fixing them becomes the project's first epic.") && i.failing == ["test_velvet"] && i.ready.is_some()
+}
+
+test "nothing is missing before the whole suite has failed" {
+    let (said, i) = imports(["needs", "needs jq", "try check", "needs 'jq, from there'", "needs 'a secret'", "needs 'jq, from there'"])
+    assert said[0].starts_with("Use `swarm needs") && said[1].contains("verify hasn't failed") && said[3].contains("say so again with `swarm needs`")
+    assert said[4].contains("there is a password or a token in it") && i.needs == .Some("jq, from there")
+}
+
+test "an agent that only stops" {
+    let (_, i) = imports([])
+    assert i.stopped() is .Reminded(said) && said.starts_with("You stopped, but the import isn't done.")
+    assert i.stopped() is .Ends(ending) && ending.why == "it stopped without handing anything in, also after a reminder"
+}
+
+/// What agents were asked in this recording. The rest of their files is about others.
+priv fn recorded(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let found: Vec<str> = []
+    for line in tests.outside.file("tests/said/projects/importing/$name.jsonl")?.lines() {
+        if !line.contains("You import a project into") { continue }
+        let all = std.json.Value.parse(line)?
+        if all.get_view("what") is .Some(what) && what.get_view("params") is .Some(given) && given.get_view("prompt") is .Some(parts) && parts.at_view(0) is .Some(one) && one.get_view("text") is .Some(text) {
+            found.push(text.as_str() ?? "")
+        }
+    }
+    found
+}
+
+test "it's asked as before" {
+    provide { std.sys.Host } {
+        let folder = "<folder 2>/home/default/imports/shop/worktrees/read-1"
+        let about = roles.importer.About { project: "shop", repositories: [("shop", false)], folder }
+        let gates = Option.Some("<folder 2>/home/default/imports/shop/known/gates")
+        let known = "Every merge needs a ticket number. Found in CONTRIBUTING.md\n"
+        let first = "The project shop couldn't be imported. No password.\n\nAnswer here, in this thread, and the import begins again with your answer."
+        let talked = roles.importer.About { talked: [("assistant", first), ("human", "Use the velvet one")], ..about.clone() }
+        let after = recorded("your_answer_starts_it_again")?
+        std.test.assert_eq_str("the first", roles.importer.Imports.new(about).request(), after[0])
+        std.test.assert_eq_str("the second", roles.importer.Imports.new(talked).request(), after[1])
+        let needs: Map<str, Vec<str>> = Map.new()
+        needs.insert("shop", ["api"])
+        needs.insert("api", [])
+        let several = roles.importer.About { repositories: [("shop", false), ("api", false), ("prices", false)], needs, requirements: known.clone(), gates: gates.clone(), ..about.clone() }
+        std.test.assert_eq_str("several", roles.importer.Imports.new(several).request(), recorded("what_the_repositories_need_of_each_other")?[1])
+        let required = "Before a merge, main of git:<folder 1>/shop/.git requires 2 approvals and the check lint."
+        let there = roles.importer.About { repositories: [("shop", false), ("api", false), ("web", false)], required, requirements: known, gates, ..about.clone() }
+        std.test.assert_eq_str("required", roles.importer.Imports.new(there).request(), recorded("the_agent_is_told_what_github_requires")?[1])
+        let last = roles.importer.Last { file: "/last.json", changed: ["check"] }
+        assert roles.importer.Imports.new(roles.importer.About { last: .Some(last), ..about }).request().contains("## What was found before\n\n`/last.json` was handed in before, but the settings were changed while that was tried, so it wasn't saved. These files of its gates were changed:\n\n- `check`\n\nStart from that file")
+    }
+}

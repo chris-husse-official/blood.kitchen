@@ -1,0 +1,535 @@
+/// Projects that keep files in Git LFS, on a service and behind SSH.
+namespace tests.project
+
+const POINTER: str = "version https://git-lfs.github.com/spec/v1"
+const GIVEN: str = "# all pictures\n*.png filter=lfs diff=lfs merge=lfs -text\n"
+
+priv fn has_file(repository: str, content: str) -> bool needs { sys.Linux } { sys.exists(file_of(repository, oid_of(std.bytes.of_str(content)))) }
+
+/// The project has one picture, and its owner has set up Git LFS. The service has all of it.
+pub fn with_pictures(project: Project, folder: str) -> Service needs { Needed, std.sys.Net } fails { std.sys.IoError } {
+    let _ = project.git(["lfs", "install", "--local", "--skip-repo"])
+    project.save([(".gitattributes", GIVEN), ("web/one.png", "a picture\n")], "A picture")?
+    assert project.git(["show", "main:web/one.png"]).starts_with(POINTER)
+    let _ = project.git(["clone", "--quiet", "--bare", project.path.clone(), "$folder/there/shop.git"])
+    files_go(project, "$folder/there/shop.git")
+    Service.open("$folder/there", "a-token")?
+}
+
+/// What Git LFS keeps for the project is there too.
+priv fn files_go(project: Project, there: str) needs { Needed } {
+    let done = ran(sys.Command { words: ["cp", "-r", "${project.path}/.git/lfs", there.clone()], variables: plain() })
+    assert done.code == 0
+}
+
+priv fn on_service(server: Server, folder: str) -> Manager needs { sys.Linux, std.sys.Env } {
+    Manager.with("$folder/on-service", "git@github.com:acme/shop.git", repo.GitOptions { access: .Some(server.access()) })
+}
+
+/// Its program for Git LFS sends everybody to the other server.
+pub fn behind_ssh(server: Server, folder: str) -> Manager needs { Needed } fails { std.sys.IoError } {
+    ssh("$folder/ssh", "")?
+    let sign_in = std.enc.base64_str(std.bytes.of_str("x:a-token"), .Standard)
+    let answer = "{\"href\": \"${server.url}/shop.git/info/lfs\", \"header\": {\"Authorization\": \"Basic $sign_in\"}, \"expires_in\": 600}"
+    program("$folder/ssh/on-the-server/git-lfs-authenticate", "#!/bin/sh\ncase \"$$1 $$2\" in *\"/shop.git upload\"|*\"/shop.git download\") echo '$answer';; *) exit 3;; esac\n")?
+    Manager.new("$folder/behind-ssh", "ssh://git@example.com:2222${server.folder}/shop.git")
+}
+
+/// Where the swarm's branch is on the service.
+priv fn on_branch(server: Server) -> str needs { Needed } { server.git(["for-each-ref", "--format=%(objectname)", "refs/heads/swarm/epic-1"]) }
+
+/// Only Git is there, and the way to a server.
+priv fn without_lfs(folder: str) -> std.sys.EnvPatch needs { std.sys.Env, sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.make_folders("$folder/programs")?
+    for name in ["git", "sh", "ssh"] {
+        if sys.which(name, std.sys.Env.vars()) is .Some(path) { sys.make_link(path, "$folder/programs/$name")? }
+    }
+    changed([("PATH", "$folder/programs")])
+}
+
+@tag("slow")
+test "which projects use Git LFS" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let central = m.w.central()
+            let used: Vec<bool> = []
+            m.w.sync()?
+            used.push(repo.uses_lfs(central, central.main)?)
+            project.save([(".gitattributes", "# *.png filter=lfs\n*.png -text\n"), ("a.md", "* filter=lfs\n")], "Not yet")?
+            m.w.sync()?
+            used.push(repo.uses_lfs(central, central.main)?)
+            let _ = project.git(["lfs", "install", "--local", "--skip-repo"])
+            project.save([("deep/down/.gitattributes", "*.png filter=lfs\n")], "Now")?
+            m.w.sync()?
+            used.push(repo.uses_lfs(central, central.main)?)
+            assert used == [false, false, true]
+        }?
+    }
+}
+
+@tag("slow")
+test "a worktree has the real files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    for m in [on_service(server, folder), behind_ssh(server, folder)?] {
+                        m.w.sync()?
+                        let main = m.w.central().commit(m.w.central().main)? ?? ""
+                        let works = m.prepare(EPIC, 3)?
+                        assert read(works, "web/one.png")? == "a picture\n" && read(m.w.reading(main, .None)?, "web/one.png")? == "a picture\n"
+                        assert read(m.w.ci(m.at("ci"), main)?, "web/one.png")? == "a picture\n"
+                        write(works.path, [("web/two.png", "another\n")])?
+                        let commit = m.hand_in(EPIC, 3, 30)?
+                        sys.remove_file("${works.path}/web/two.png")?
+                        assert read(m.w.with_merge(EPIC, m.w.central().tree(commit)?, commit)?, "web/two.png")? == "another\n"
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a new file is committed through Git LFS" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    for m in [on_service(server, folder), behind_ssh(server, folder)?] {
+                        let commit = m.build(3, [("web/two.png", "another\n"), ("a.txt", "text\n")])?
+                        assert m.show(["show", "$commit:web/two.png"]).starts_with(POINTER) && m.show(["show", "$commit:a.txt"]) == "text"
+                        assert !m.show(["config", "--local", "--list"]).contains("lfs.url")
+                        assert read(m.w.reading(commit, .None)?, "web/two.png")? == "another\n"
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a file that isn't there is no worktree" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    // nobody gets a pointer instead of the picture, and main stays where it was
+                    let both = [on_service(server, folder), behind_ssh(server, folder)?]
+                    for m in both { m.w.sync()? }
+                    let before = both[0].at_ref("origin/main")
+                    pictures.save([("web/one.png", "a newer one\n")], "Newer")?
+                    let _ = pictures.git(["push", "--quiet", "--no-verify", "${server.folder}/shop.git", "main"])
+                    for m in both { assert why(try m.w.sync()).contains("git lfs failed") && m.at_ref("origin/main") == before }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "two versions of a picture are a conflict" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    for m in [on_service(server, folder), behind_ssh(server, folder)?] {
+                        let path = m.prepare(EPIC, 3)?.path
+                        let _ = m.build(4, [("web/one.png", "theirs\n")])?
+                        let _ = m.prepare(EPIC, 3)?
+                        write(path, [("web/one.png", "ours\n")])?
+                        let _ = m.hand_in(EPIC, 3, 30)?
+                        let _ = m.finish(4)?
+                        let there = m.prepare(EPIC, 3)?
+                        assert there.conflicts == ["web/one.png"] && read(there, "web/one.png")? == "ours\n"
+                        write(there.path, [("web/one.png", "both\n")])?
+                        assert m.show(["show", "${m.hand_in(EPIC, 3, 31)?}:web/one.png"]).starts_with(POINTER)
+                    }
+                }
+            }
+        }?
+    }
+}
+
+// ---- behind SSH -----------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "main gets the files too" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = behind_ssh(server, folder)?
+                    let _ = m.build(3, [("web/two.png", "another\n")])?
+                    let central = m.w.central()
+                    let old = central.commit(central.main)? ?? ""
+                    let new = m.finish(3)?
+                    assert central.land(new, old)?.is_none() && central.there("main")? == .Some(new.clone()) && has_file("${server.folder}/shop.git", "another\n")
+                    let asked = lines(sys.read_text("$folder/ssh/ssh-log")?)
+                    assert asked.len() > 2
+                    for words in asked { assert words.contains("BatchMode=yes") && words.contains("ConnectTimeout=") } // nothing can wait for somebody to type
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a server without Git LFS" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    // it's asked for its program, and then over the web, where nobody is
+                    ssh("$folder/ssh", "")?
+                    let m = Manager.new("$folder/behind-ssh", "git@127.0.0.1:${server.folder}/shop.git")
+                    assert why(try m.w.sync()) != "" && sys.read_text("$folder/ssh/ssh-log")?.contains("git-lfs-authenticate")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a machine that isn't let in" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = behind_ssh(server, folder)?
+                    let refuses = "echo 'git@example.com: Permission denied (publickey).' >&2; exit 1"
+                    ssh("$folder/ssh", refuses)?
+                    let refused = try m.w.sync()
+                    assert refused is .Err(.SignInRefused { why, .. }) && why.contains("example.com doesn't let this machine in") && why.contains("git ls-remote ssh://")
+                    ssh("$folder/ssh", "echo 'ssh: connect to host example.com port 2222: No route to host' >&2; exit 1")?
+                    let away = try m.w.sync()
+                    assert away is .Err(.Unreachable { why }) && why.contains("example.com can't be reached")
+                }
+            }
+        }?
+    }
+}
+
+// ---- a service ------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the objects are there before the branch" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    let ours = repo.Remote.new(m.w.central())
+                    let commit = m.build(3, [("web/two.png", "another\n")])?
+                    server.told.does({ (mut a: Answers) -> () => a.files_fail = .Some(422) })
+                    assert why(try ours.push(commit, "swarm/epic-1", .None)).contains("git lfs failed")
+                    assert on_branch(server) == "" && !has_file("${server.folder}/shop.git", "another\n")
+                    server.told.does({ (mut a: Answers) -> () => a.files_fail = .None })
+                    for _ in 0..2 { assert ours.push(commit, "swarm/epic-1", .None)? }
+                    assert on_branch(server) == commit && has_file("${server.folder}/shop.git", "another\n")
+                    for one in server.told.now().given { assert one == "a-token" }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "what a colleague pushed comes with its files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    m.w.sync()?
+                    let _ = pictures.git(["switch", "--quiet", "--create", "swarm/epic-1"])
+                    pictures.save([("web/two.png", "by hand\n")], "By hand")?
+                    let _ = pictures.git(["push", "--quiet", "--no-verify", "${server.folder}/shop.git", "swarm/epic-1"])
+                    files_go(pictures, "${server.folder}/shop.git")
+                    let theirs = pictures.git(["rev-parse", "HEAD"])
+                    repo.Remote.new(m.w.central()).fetch(theirs)?
+                    assert read(m.w.reading(theirs, .None)?, "web/two.png")? == "by hand\n"
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an outage of its server is no answer" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    let commit = m.build(3, [("web/two.png", "another\n")])?
+                    let ways: Vec<(u16, str)> = [(0, ""), (429, ""), (500, ""), (502, ""), (403, "{\"message\": \"API rate limit exceeded for installation ID 1.\"}")]
+                    sys.remove_folder(m.at("repo.git/lfs/objects"))?
+                    for one in ways {
+                        server.told.does({ (mut a: Answers) -> () =>
+                            a.files_fail = .Some(one.0)
+                            a.says = one.1.clone()
+                        })
+                        assert kind(try m.w.sync()) == "away"
+                    }
+                    server.told.does({ (mut a: Answers) -> () =>
+                        a.files_fail = .None
+                        a.says = ""
+                    })
+                    m.w.sync()?
+                    let again = m.build(4, [("web/three.png", "one more\n")])?
+                    let ours = repo.Remote.new(m.w.central())
+                    for one in ways {
+                        server.told.does({ (mut a: Answers) -> () =>
+                            a.files_fail = .Some(one.0)
+                            a.says = one.1.clone()
+                        })
+                        assert kind(try ours.push(again, "swarm/epic-1", .None)) == "away"
+                    }
+                    assert commit != again
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a refusal of its server is an answer" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    server.told.does({ (mut a: Answers) -> () => a.files_fail = .Some(403) })
+                    assert (try m.w.sync()) is .Err(.Git { why }) && why.contains("Authorization error")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a sign-in that its server refuses" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    server.told.does({ (mut a: Answers) -> () => a.files_fail = .Some(401) })
+                    assert kind(try m.w.sync()) == "sign in"
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a token that ended before its files came" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token", "one-that-ended", "a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    m.w.sync()?
+                    assert server.told.now().given.contains("one-that-ended") && has_file(m.at("repo.git"), "a picture\n")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "no other server is asked for files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    // a project can name one, and so can an agent
+                    let other = Service.open("$folder/elsewhere", "a-token")?
+                    defer other.close()
+                    scope {
+                        let too = fork { other.answers() }
+                        defer too.cancel()
+                        let there = "${other.server.url}/shop.git/info/lfs"
+                        let config = "[lfs]\n\turl = $there\n\tpushurl = $there\n[remote \"origin\"]\n\tlfsurl = $there\n"
+                        pictures.save([(".lfsconfig", config.clone())], "Another server")?
+                        let _ = pictures.git(["push", "--quiet", "--no-verify", "${server.folder}/shop.git", "main"])
+                        m.w.sync()?
+                        let commit = m.build(3, [("web/two.png", "another\n"), (".lfsconfig", "$config[http]\n\tproxy = ${other.server.url}\n")])?
+                        assert repo.Remote.new(m.w.central()).push(commit, "swarm/epic-1", .None)? && has_file("${server.folder}/shop.git", "another\n")
+                        sys.remove_folder(m.at("repo.git/lfs/objects"))?
+                        // Git LFS would get what is missing during a checkout, but it has no token then
+                        assert why(try m.w.reading(commit, .None)) != "" && other.server.told.now().asked.is_empty()
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an address that lets anybody in isn't repeated" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let m = on_service(server, folder)
+                    // the service signs the address of each file
+                    let commit = m.build(3, [("web/two.png", "another\n")])?
+                    server.told.does({ (mut a: Answers) -> () => a.stores_fail = .Some(500) })
+                    let failed = try repo.Remote.new(m.w.central()).push(commit, "swarm/epic-1", .None)
+                    assert failed is .Err(.Unreachable { why }) && why.contains("/info/lfs/objects/") && !why.contains("a-secret")
+                }
+            }
+        }?
+    }
+}
+
+// ---- without it on the machine --------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a project without Git LFS doesn't need it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, here =>
+            provide { std.sys.Env.Overlay(without_lfs(here.folder)?) } {
+                let m = here.restarted()
+                assert m.w.lfs_problems()?.is_empty()
+                let _ = m.build(3, [("one.png", "a picture\n")])?
+                let old = project.git(["rev-parse", "main"])
+                let new = m.finish(3)?
+                assert m.w.central().land(new, old)?.is_none() && project.git(["rev-parse", "main"]) == new && m.w.lfs_problems()?.is_empty()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a project with Git LFS says how to install it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { pictures, here =>
+            let folder = here.folder
+            let service = with_pictures(pictures, folder)?
+            defer service.close()
+            let server = service.server
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")), Hands(texts(["a-token"]), texts([])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    for m in [on_service(server, folder), behind_ssh(server, folder)?] { assert m.w.lfs_problems()?.is_empty() }
+                    provide { std.sys.Env.Overlay(without_lfs(folder)?) } {
+                        for m in [on_service(server, folder), behind_ssh(server, folder)?] {
+                            let before = m.w.lfs_problems()?
+                            assert before.len() == 1 && before[0].contains("keeps files in Git LFS") && before[0].contains("apt install git-lfs") && !sys.exists(m.at("repo.git"))
+                            assert (try m.w.sync()) is .Err(.Git { why }) && why.contains("apt install git-lfs")
+                        }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a task that begins with Git LFS says how to install it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, here =>
+            let there = here.prepare(EPIC, 3)?
+            provide { std.sys.Env.Overlay(without_lfs(here.folder)?) } {
+                write(there.path, [(".gitattributes", GIVEN), ("one.png", "a picture\n")])?
+                let said = why(try here.restarted().w.tree(EPIC))
+                assert said.contains("keeps files in Git LFS") && said.contains("apt install git-lfs")
+            }
+        }?
+    }
+}

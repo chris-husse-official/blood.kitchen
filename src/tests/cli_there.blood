@@ -1,0 +1,205 @@
+/// You at the command line: the commands of `swarmcafe` as somebody types them, in this process, with stand-ins for Docker,
+/// remotes and GitHub.
+namespace tests.cli
+
+@derive(Eq, Show)
+pub struct Ended { pub code: u8, pub out: str, pub err: str }
+
+/// What is there for all commands. A real clock is beside it.
+bundle There = {
+    sys.Machine, repo.Usual, lite.Sqlite, tests.outer_stage.Stage.Here, tests.hub_token.Signs, hub.token.Shared.Fake
+    projects.adding.Reach.Has
+}
+
+/// What the commands need here.
+bundle Needed = {
+    projects.adding.Online, projects.adding.Reach, std.sys.Random, hub.token.Gh, lite.sign.Openssl, tests.hub_git.Git, tests.hub_fake.Held
+    tests.hub_desk.Held, std.r#test.Asserts, std.sys.Stdio
+}
+
+const API: str = "ssh://git@example.com/api.git"
+const SHOP: str = "ssh://git@example.com/shop.git"
+
+/// Every remote has the branches main and trunk, but `away` can't be reached and to `theirs` nobody may push.
+layer projects.adding.Reach.Has: projects.adding.Reach {
+    fn branches(address: str) -> Vec<(str, str)> fails { repo.Failed } {
+        if address.contains("away") { fail .Unreachable { why: "it doesn't answer" } }
+        [("main", repo.NOTHING), ("trunk", repo.NOTHING), (projects.adding.HEAD, "main")]
+    }
+    fn may_push(address: str) -> Option<str> fails { repo.Failed } { if address.contains("theirs") { .Some("the service isn't enabled") } else { .None } }
+    fn needs(_address: str, _branch: str) -> Option<hub.Needs> fails { repo.Failed } { .None }
+}
+
+/// `docker`: where the containers are, which are processes of this machine. Empty: there are none.
+/// `answers`: what is typed after a line with this text. `Ctrl-C` is what it says.
+pub struct You { pub root: str, pub s: app.Setting, pub answers: Vec<(str, str)> = [], pub docker: str = "" }
+
+pub fn you(folder: str) -> You needs { std.sys.Env } {
+    let root = std.path.join(folder, "home")
+    You { root: root.clone(), s: app.Setting { root, providers: tests.settings.both(), variables: [("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")] } }
+}
+
+pub fn You.home(y: You) -> sys.Home { sys.Home { root: y.root.clone(), name: "default" } }
+
+pub fn You.shop(y: You) -> sys.ProjectHome { y.home().project("shop") }
+
+/// Nothing at a terminal and nothing on standard input.
+pub fn You.types(y: You, words: Vec<str>) -> Ended needs { Needed } { y.gives(words, .Some("")) }
+
+/// It has to work. What it prints.
+pub fn You.does(y: You, words: Vec<str>) -> str needs { Needed } {
+    let e = y.types(words)
+    std.test.assert_eq_str("${std.text.join(words, " ")}: ${e.code}", e.err, "")
+    assert e.code == 0
+    e.out
+}
+
+/// Why it doesn't.
+pub fn You.refused(y: You, words: Vec<str>) -> str needs { Needed } {
+    let e = y.types(words)
+    std.test.assert_eq_str("${std.text.join(words, " ")}: ${e.code}", e.out, "")
+    assert e.code == 1
+    e.err
+}
+
+/// `given`: what is on standard input. None: you sit at a terminal.
+pub fn You.gives(y: You, words: Vec<str>, given: Option<str>) -> Ended needs { Needed } {
+    if y.docker == "" { provide { Machine(y.root) } { y.gives_there(words, given) } } else { provide { tests.local.Local(y.docker, y.s.variables.clone()) } { y.gives_there(words, given) } }
+}
+
+/// The same with the Docker that is there.
+fn You.gives_there(y: You, words: Vec<str>, given: Option<str>) -> Ended needs { Needed, run.Docker } {
+    provide { std.sys.Stdio.Capture } {
+        if given is .Some(text) { std.sys.Stdio.Capture.feed_text(text) } else { std.sys.Stdio.Capture.set_tty(true) }
+        let code = match app.read(words, y.root) {
+            .Err(code) => code
+            .Ok(both) => {
+                let (typed, home) = both.clone()
+                provide { hub.token.SignIns.OfHome(home), run.Voice.Printed, app.Serves.Nobody, app.GitHub.Kept(y.root) } {
+                    let c = app.Command { home: home.clone(), s: y.s.clone() }
+                    provide { hub.token.Shared.Fake, AtTheTerminal(y.answers.clone()) } {
+                        provide { repo.Tokens.OfGitHub } { c.run(typed) }
+                    }
+                }
+            }
+        }
+        Ended { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+    }
+}
+
+layer app.Serves.Nobody: app.Serves { fn serve(_home: sys.Home) -> u8 fails { projects.Refusal, run.ContainersFailed } { 0 } }
+
+/// What Docker does. A file `wrong` beside the root says what is wrong with it, and `unbuildable` why there is no image.
+layer Machine(root: str): run.Docker needs { std.sys.Fs } {
+    fn problems() -> Vec<str> { if beside(root, "wrong") is .Some(why) { ["Docker: $why"] } else { [] } }
+    fn build(_whose: run.Whose, tools: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } {
+        if beside(root, "unbuildable") is .Some(said) { fail run.BuildFailed { said } }
+        run.Image { name: "image", tools: tools.clone() }
+    }
+    fn begin(_whose: run.Whose, _name: str, _folder: str, _mounts: Vec<run.Mount>, _image: run.Image) -> run.Container fails { run.ContainersFailed } { fail unplayed() }
+    fn start(_container: run.Container, _job: run.Job) -> run.Running fails { run.ContainersFailed } { fail unplayed() }
+    fn end(_container: run.Container, _job: str) -> () {}
+    fn clear(_container: run.Container) -> () fails { run.ContainersFailed } {}
+    fn is_there(_container: run.Container) -> bool { false }
+    fn stop(_container: run.Container) -> () {}
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } {
+        if beside(root, "wrong") is .Some(why) { fail run.ContainersFailed { why } }
+        ["a container of ${whose.swarm}"]
+    }
+    fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { ["the image of ${whose.swarm}"] }
+}
+
+priv fn unplayed() -> run.ContainersFailed { run.ContainersFailed { why: "no container is played here" } }
+
+priv fn beside(root: str, name: str) -> Option<str> needs { std.sys.Fs } { sys.maybe_text("$root-$name") ?? .None }
+
+/// Keeps for which repository somebody signs in. Nobody agrees to that of `nobody`.
+layer app.GitHub.Kept(root: str): app.GitHub needs { std.sys.Fs } {
+    fn sign_in(_home: sys.Home, there: Option<str>) -> () fails { hub.login.NoLogin } {
+        if there == .Some("nobody/shop") { fail hub.login.NoLogin { why: "nobody agreed" } }
+        run.append(std.path.join(root, "github"), "${there ?? "none"}\n") ?? ()
+    }
+}
+
+/// What you have typed and nobody has read yet.
+struct Typing { line: str = "", stop: Option<sys.Stop> = .None }
+
+/// You see a line, and type an answer or press Ctrl-C.
+layer AtTheTerminal(answers: Vec<(str, str)>): projects.claude_login.Person, app.Interrupts needs { std.sys.Stdio, sys.Linux } {
+    let typing: std.sync.Mutex<Typing> = std.sync.Mutex.new(Typing {})
+    fn sets(stop: sys.Stop) -> () { typing.with { mut t => t.stop = .Some(stop) } }
+    fn show(line: str) -> () {
+        std.sys.Stdio.write_out("${app.one_line(line)}\n") ?? ()
+        for (part, answer) in answers {
+            if !line.contains(part) { continue }
+            let stop = typing.with { mut t =>
+                if answer != "Ctrl-C" { t.line.push(answer) }
+                t.stop
+            }
+            if answer == "Ctrl-C" && stop is .Some(its) { its.set() }
+        }
+    }
+    fn typed() -> str {
+        typing.with { mut t =>
+            let line = t.line.clone()
+            t.line = ""
+            line
+        }
+    }
+}
+
+// ---- what is there --------------------------------------------------------------------------------------------------
+
+const TEAM: str = """
+    employees:
+      - {name: Ada, role: coder, provider: scripted, model: script}
+      - {name: Dev, role: dev_lead, provider: scripted, model: script}
+      - {name: Quinn, role: qa_lead, provider: scripted, model: script}
+      - {name: Pam, role: product_manager, provider: scripted, model: script}
+      - {name: CI agent, role: ci_agent, provider: scripted, model: script}
+    """
+
+pub fn address(name: str) -> str { "ssh://git@example.com/$name.git" }
+
+/// A project with a whole team. `more`: other lines of its settings.
+pub fn You.has(y: You, name: str, at: str, more: str) needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let its = projects.settings.Repository { name: name.clone(), address: at.clone(), branch: "main", merge: .Rebase }
+    let author = projects.settings.Person { name: "Owner", address: "owner@example.com" }
+    let text = "${projects.settings.project_text([its], .Some(author))}\n$TEAM\n$more"
+    if !sys.exists(y.home().shared()) { let _ = y.home().create("limits: {thread_messages: 3}\n")? }
+    projects.settings.write_project(y.home().project(name), text, .None, [("check", "true\n"), ("verify", "true\n")])?
+}
+
+/// What the swarm of `shop` has saved is this.
+fn You.saves(y: You, t: tests.chat.Talk) needs { sys.Linux, std.sys.Fs, lite.Sqlite } fails { lite.Refused, std.sys.IoError } {
+    sys.make_folders(y.shop().folder())?
+    let file = y.shop().database()
+    for end in ["", "-wal", "-shm"] { if sys.exists("$file$end") { sys.remove_file("$file$end")? } }
+    t.c.store.db.script("VACUUM INTO '$file'")?
+}
+
+/// Changes what the swarm has saved about all projects.
+pub fn You.shared(y: You, work: lite.Db -> () from {} fails E) needs { projects.stores.Files } fails { projects.Refusal, store.InUse, std.sys.IoError, lite.Refused, E } {
+    let shared = projects.stores.shared(y.home(), store.Lock.take(y.home().shared_database(), "")?, { _ => () })?
+    defer shared.close()
+    shared.transaction() { db => work(db)? }?
+}
+
+/// What you've asked of the swarm.
+pub fn You.asked(y: You) -> Vec<str> needs { std.sys.Fs } fails { projects.letters.NoLetter, std.sys.IoError } {
+    [one.order.said() for one in projects.orders.waiting(y.home())?]
+}
+
+/// Something is wrong with Docker, or with the image.
+fn You.docker(y: You, what: str, why: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${y.root}-$what", why)? }
+
+/// The swarm has done what waits, and this project is in this state.
+fn You.comes_to(y: You, name: str, state: str) needs { projects.stores.Files, sys.Points } fails { projects.letters.NoLetter, projects.Refusal, store.InUse, std.sys.IoError, lite.Refused } {
+    for one in projects.orders.waiting(y.home())? { sys.remove_file(one.file)? }
+    y.shared() { db => store.swarm.comes_to(db, name, state, if state == "wrong" { .Some("settings: 7 is no branch") } else { .None }, projects.now())? }?
+}
+
+/// All of these are in it.
+fn has_all(text: str, parts: Vec<str>) needs { std.r#test.Asserts } {
+    for part in parts { if !text.contains(part) { std.test.assert_eq_str("a part of it", text, part) } }
+}

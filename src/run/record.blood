@@ -1,0 +1,203 @@
+/// The file of a run: every line of the agent as it came, and between them what the swarm did, each a line of JSON.
+///
+/// Only the swarm's own lines have the key `swarm`. What the next run has to know about this one is read from here.
+namespace run.record
+
+pub const HIDDEN: str = "•••"
+/// Bytes at the end of a file in which its last part is looked for.
+const TAIL: u64 = 1 << 20
+
+/// Several threads can write into it, since each line is added at once.
+pub struct Record { pub path: str, priv secrets: Vec<str> }
+
+/// Also as it looks inside a text in JSON.
+pub fn forms(secret: str) -> Vec<str> {
+    if secret.is_empty() { return [] }
+    let all: Vec<str> = [secret.clone()]
+    let quoted = std.json.encode(secret)
+    let others: Vec<str> = [quoted[1..quoted.len() - 1].clone(), as_ascii(quoted)]
+    for form in others { if !all.contains(form) { all.push(form.clone()) } }
+    all
+}
+
+/// Without its quotes, and with everything beyond ASCII written out.
+priv fn as_ascii(quoted: str) -> str {
+    let out = ""
+    for c in quoted[1..quoted.len() - 1].chars() {
+        if c < 0x80 { out.push(std.text.from_scalar(c)) }
+        else if c < 0x10000 { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }
+        else {
+            let rest = c - 0x10000
+            out.push("\\u${std.text.fmt_hex_u64((0xD800 + (rest >> 10)).to_u64(), 4)}\\u${std.text.fmt_hex_u64((0xDC00 + (rest & 0x3FF)).to_u64(), 4)}")
+        }
+    }
+    out
+}
+
+/// `secret`: the sign-in, which is never in the file.
+pub fn Record.open(path: str, secret: str) -> Record needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.make_folders(sys.parts(path).0)?
+    let r = Record { path: path.clone(), secrets: forms(secret) }
+    // whoever wrote before may have been killed in the middle of a line
+    let size = if sys.exists(path) { std.sys.Fs.stat(path)?.len } else { 0 }
+    r.adds(if size > 0 { "\n" } else { "" }, false)?
+    r
+}
+
+priv fn Record.adds(r: Record, text: str, safe: bool) needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(r.path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    // which doesn't know what file it is
+    std.sys.Fs.write_all(file, text) catch { std.sys.IoError { kind, .. } => fail std.sys.IoError { path: r.path.clone(), kind } }
+    if safe { let _ = sys.Linux.sync(file.borrow().raw_fd()) catch { std.os.Errno { code } => fail std.sys.io_of(code, r.path) } }
+}
+
+/// Without the sign-in.
+pub fn Record.clean(r: Record, text: str) -> str {
+    let out = text.clone()
+    for one in r.secrets { if out.contains(one) { out = out.replace(one, HIDDEN) } }
+    out
+}
+
+/// What the agent said. Gives it back as it was, or nothing when it's no message.
+pub fn Record.heard(r: Record, line: str) -> Option<std.json.Value> needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let read = (try std.json.Value.parse(line)).ok()
+    let message: Option<std.json.Value> = if read is .Some(it) && it.is_object() && it.len() > 0 { .Some(it.clone()) } else { .None }
+    // JSON may have a line break between its parts, and what follows it would read as a line of its own
+    let is_whole = message is .Some(it) && it.get_view("swarm").is_none() && !line.contains("\n") && !line.contains("\r")
+    r.adds("${r.clean(if is_whole { line.clone() } else { "{\"output\": ${std.json.encode(line)}}" })}\n", false)?
+    message
+}
+
+/// What the swarm did. It's on the disk afterwards.
+pub fn Record.say(r: Record, what: str, at: std.time.Timestamp, values: Vec<(str, std.json.Value)>) needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let line = "{\"swarm\": ${std.json.encode(what)}, \"at\": \"${store.times.text(at)}\""
+    for one in values { line.push(", ${std.json.encode(one.0)}: ${one.1.encode()}") }
+    line.push("}")
+    r.adds("${r.clean(line)}\n", true)?
+}
+
+// ---- what is in one -------------------------------------------------------------------------------------------------
+
+/// The last line of this kind that the swarm wrote.
+pub fn last(path: str, what: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Option<std.json.Value> = .None
+    let .Some(text) = sys.maybe_text(path)? else { return .None }
+    for line in text.lines() {
+        if !line.contains("\"swarm\"") { continue }
+        let said = std.json.Value.parse(line) ?? continue // it was killed while it wrote this
+        if word(said, "swarm") == what { found = .Some(said) }
+    }
+    found
+}
+
+/// What the session has cost until now, in US dollars, if a message of the agent says it.
+pub fn cost_of(message: std.json.Value) -> Option<f64> {
+    let .Some(cost) = at(message, ["params", "update", "cost"]) else { return .None }
+    if word(cost, "currency") != "USD" { return .None }
+    let .Some(amount) = cost.get_view("amount") else { return .None }
+    amount.as_f64()
+}
+
+/// What a session has cost, from its file.
+pub fn cost(path: str) -> Option<f64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Option<f64> = .None
+    for line in sys.read_text(path)?.lines() {
+        if !line.contains("\"cost\"") { continue }
+        if cost_of(std.json.Value.parse(line) ?? continue) is .Some(amount) && amount != 0.0 { found = .Some(amount) }
+    }
+    found
+}
+
+/// What the agent said and did last, in at most so many characters. The run can still be going on.
+pub fn end(path: str, most: u64) -> str needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    if !sys.exists(path) { return "" }
+    let parts: Vec<str> = []
+    let speaking = false
+    for line in tail_of(path)?.split("\n") {
+        // the first one can be cut, and the last one is perhaps still being written
+        let read = std.json.Value.parse(line) ?? continue
+        let (is_said, said) = happened(read)
+        if said.is_empty() { continue }
+        let count = parts.len()
+        if is_said && speaking {
+            parts[count - 1].push(said)
+        } else if is_said || count == 0 || parts[count - 1] != said { // a command is there again with each news about it
+            parts.push(said)
+        }
+        speaking = is_said
+    }
+    let text = std.text.join([without_breaks(part) for part in parts], "\n")
+    let size = 0u64
+    for _ in text.chars() { size += 1 }
+    if size <= most { return text }
+    let out = "…"
+    let number = 0u64
+    for c in text.chars() {
+        if number >= size - most { out.push(std.text.from_scalar(c)) }
+        number += 1
+    }
+    out
+}
+
+priv fn tail_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.stat_fd(file)?.len
+    let at = if size > TAIL { size - TAIL } else { 0 }
+    let out = std.bytes.Bytes.new()
+    while at < size {
+        let got = std.sys.Fs.read_at(file, at, size - at, mut out)?
+        if got == 0 { break }
+        at += got
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn without_breaks(text: str) -> str {
+    let from = 0u64
+    let to = text.len()
+    while from < to && text.byte(from) == '\n' { from += 1 }
+    while to > from && text.byte(to - 1) == '\n' { to -= 1 }
+    text[from..to].clone()
+}
+
+/// Whether it was said and not done, and that in words. Nothing of what is only between the swarm and the agent.
+priv fn happened(line: std.json.Value) -> (bool, str) {
+    if line.get_view("swarm") is .Some(what) {
+        let .Some(ok) = line.get_view("ok") else { return (false, "") }
+        return (false, "(${what.as_str() ?? ""} ${if (ok.as_bool() ?? false) { "passed" } else { "failed" }})")
+    }
+    let .Some(update) = at(line, ["params", "update"]) else { return (false, "") }
+    match word(update, "sessionUpdate") {
+        "agent_message_chunk" => (true, if at(update, ["content"]) is .Some(content) { word(content, "text") } else { "" })
+        "tool_call" | "tool_call_update" => {
+            let title = std.text.join(chat.text.words(word(update, "title")), " ")
+            (false, if title.is_empty() { "" } else { "($title)" })
+        }
+        _ => (false, "")
+    }
+}
+
+/// What the agent says in this message, or an empty text.
+pub fn said(message: std.json.Value) -> str {
+    if word(message, "method") != "session/update" { return "" }
+    let (is_said, text) = happened(message)
+    if is_said { text } else { "" }
+}
+
+/// A text with this name, or an empty one.
+pub fn word(group: std.json.Value, name: str) -> str {
+    let .Some(found) = group.get_view(name) else { return "" }
+    (found.as_str() ?? "").clone()
+}
+
+priv fn at(group: std.json.Value, names: Vec<str>) -> Option<std.json.Value> {
+    let here = group.clone()
+    for name in names {
+        let .Some(next) = here.get_view(name) else { return .None }
+        let there: std.json.Value = next.to_owned()
+        here = there
+    }
+    .Some(here)
+}

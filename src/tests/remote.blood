@@ -1,0 +1,539 @@
+/// What the swarm does with its branches on a service, over HTTP and with a token as on GitHub.
+namespace tests.project
+
+const BRANCH: str = "swarm/epic-1"
+
+/// A swarm's copy of a project on a service, over HTTP and with a token as on GitHub.
+priv struct There { central: repo.Central, server: Server, ours: repo.Remote }
+
+priv fn opened(project: Project, folder: str) -> Service needs { Needed, std.sys.Net } fails { std.sys.IoError } {
+    let _ = project.git(["clone", "--quiet", "--bare", project.path.clone(), "$folder/there/shop.git"])
+    Service.open("$folder/there", "a-token")?
+}
+
+priv fn There.new(server: Server, folder: str) -> There needs { Needed } {
+    let central = repo.Central.new("$folder/repo.git", "git@github.com:acme/shop.git", "main", "swarm/", repo.GitOptions { access: .Some(server.access()) }, sys.Turn.new(), repo.Memory.new())
+    There { ours: repo.Remote.new(central), central, server: Server { folder: server.folder.clone(), url: server.url.clone(), told: server.told } }
+}
+
+priv fn There.commit(t: There, text: str) -> str needs { Needed } fails { repo.Failed } { commit_in(t.central.git, text)? }
+
+priv fn commit_in(git: repo.Git, text: str) -> str needs { Needed } fails { repo.Failed } {
+    let content = std.bytes.of_str(text)
+    let blob = sys.text_of(git.with(["hash-object", "-w", "--stdin"], input: content.clone())?).trim()
+    let tree = sys.text_of(git.with(["mktree"], input: std.bytes.of_str("100644 blob $blob\tone\n"))?).trim()
+    sys.text_of(git.with(["commit-tree", tree], input: content)?).trim()
+}
+
+/// Where the branch is there. Empty: nowhere.
+priv fn There.at(t: There) -> str needs { Needed } { t.server.git(["for-each-ref", "--format=%(objectname)", "refs/heads/$BRANCH"]) }
+
+/// The service's own.
+priv fn There.git(t: There) -> repo.Git needs { std.sys.Env } { repo.Git.new("${t.server.folder}/shop.git", repo.GitOptions {}) }
+
+priv fn There.somebody_pushes(t: There) -> str needs { Needed } fails { repo.Failed } {
+    let theirs = commit_in(t.git(), "theirs")?
+    let _ = t.git().run(["update-ref", "refs/heads/$BRANCH", theirs.clone()])?
+    theirs
+}
+
+/// Everything that reaches the service, and what comes of it: the kind of the failure, or nothing.
+priv fn There.each(t: There, commit: str) -> Vec<str> needs { Needed } {
+    [
+        kind(try t.central.sync())
+        kind(try t.ours.push(commit, BRANCH, .None))
+        kind(try t.ours.delete(BRANCH, commit))
+        kind(try t.ours.fetch("1111111111111111111111111111111111111111"))
+        kind(try t.ours.at(BRANCH))
+    ]
+}
+
+priv fn kind<T>(done: Result<T, repo.Failed>) -> str {
+    match done {
+        .Ok(_) => ""
+        .Err(.Unreachable { .. }) => "away"
+        .Err(.SignInRefused { why, .. }) => if why.contains("`swarmcafe login github`") { "sign in" } else { why.clone() }
+        .Err(.Git { why }) => if why.contains("403") { "403" } else { why.clone() }
+        .Err(other) => other.why()
+    }
+}
+
+/// The commit of an epic, and the one it was tested on.
+priv fn lands(central: repo.Central) -> (str, str) needs { Needed } fails { repo.Failed } {
+    let tested = central.commit(central.main)? ?? ""
+    (central.commit_tree(central.tree(tested)?, [tested.clone()], "an epic\n", "swarm", .None)?, tested)
+}
+
+@tag("slow")
+test "the address of the settings isn't what git uses" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    assert there.central.commit(there.central.main)? == .Some(project.git(["rev-parse", "main"]))
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a file of a commit is read once and that of a branch each time" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let central = there.central
+                    let first = there.commit("first")?
+                    let second = there.commit("second")?
+                    let _ = central.git.run(["update-ref", "refs/heads/somebody", first.clone()])?
+                    assert central.text("somebody", "one")? == .Some("first") && central.text(first, "one")? == .Some("first") && central.text(first, "two")?.is_none()
+                    let _ = central.git.run(["update-ref", "refs/heads/somebody", second])?
+                    assert central.text("somebody", "one")? == .Some("second")
+                    provide { Refuses("", 0, counter()) } { assert central.text(first, "one")? == .Some("first") && central.text(first, "two")?.is_none() }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a file is found once its commit is fetched" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let theirs = there.somebody_pushes()?
+                    assert there.central.text(theirs, "one")?.is_none()
+                    let _ = there.central.git.run(["fetch", "--quiet", "${there.server.folder}/shop.git", theirs.clone()])?
+                    assert there.central.text(theirs, "one")? == .Some("theirs")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "push a new branch" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    assert there.ours.push(ours, BRANCH, .None)? && there.at() == ours && there.ours.at(BRANCH)? == .Some(ours.clone())
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "push over our own commit, also again after its answer was lost" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let first = there.commit("first")?
+                    let second = there.commit("second")?
+                    for _ in 0..2 { assert there.ours.push(first, BRANCH, .None)? }
+                    for _ in 0..2 { assert there.ours.push(second, BRANCH, .Some(first.clone()))? }
+                    assert there.at() == second
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "push over somebody else's commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let first = there.commit("first")?
+                    let second = there.commit("second")?
+                    assert there.ours.push(first, BRANCH, .None)?
+                    let theirs = there.somebody_pushes()?
+                    assert !there.ours.push(second, BRANCH, .Some(first.clone()))? && !there.ours.push(second, BRANCH, .None)?
+                    assert there.at() == theirs
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "delete twice" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    assert there.ours.push(ours, BRANCH, .None)?
+                    assert there.ours.delete(BRANCH, ours)? && there.at() == ""
+                    assert there.ours.delete(BRANCH, ours)?
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "delete leaves somebody else's commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    assert there.ours.push(ours, BRANCH, .None)?
+                    let theirs = there.somebody_pushes()?
+                    assert !there.ours.delete(BRANCH, ours)? && there.at() == theirs
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "fetch a commit that no branch has" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let theirs = commit_in(there.git(), "theirs")?
+                    assert there.central.commit(theirs)?.is_none()
+                    for _ in 0..2 { there.ours.fetch(theirs)? }
+                    assert there.central.commit(theirs)? == .Some(theirs.clone())
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an outage is no answer" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    for number in [0u16, 502, 429] {
+                        there.server.told.does({ (mut a: Answers) -> () => a.fails = .Some(number) })
+                        assert there.each(ours) == ["away", "away", "away", "away", "away"]
+                    }
+                    let nobody = "http://127.0.0.1:1"
+                    let away = There.new(Server { url: nobody, folder: there.server.folder.clone(), told: there.server.told }, m.folder)
+                    assert away.each(ours) == ["away", "away", "away", "away", "away"]
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an outage in the middle of a push" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    there.server.told.does({ (mut a: Answers) -> () => a.uploads_fail = .Some(503) })
+                    assert kind(try there.ours.push(there.commit("ours")?, BRANCH, .None)) == "away" && there.at() == ""
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a sign-in that doesn't work any more says what to do" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    there.server.told.does({ (mut a: Answers) -> () => a.token = "another" })
+                    assert there.each(ours) == ["sign in", "sign in", "sign in", "sign in", "sign in"]
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a refusal is an answer" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            let heard = texts([])
+            provide { Hands(texts(["a-token"]), texts([])), Hears(heard) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    there.server.told.does({ (mut a: Answers) -> () => a.fails = .Some(403) })
+                    assert there.each(ours) == ["403", "403", "403", "403", "403"]
+                    for one in texts_in(heard) { assert one == "answers" } // so an outage before it is over
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a 403 that says a limit is reached is an outage" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            let heard = texts([])
+            provide { Hands(texts(["a-token"]), texts([])), Hears(heard) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let ours = there.commit("ours")?
+                    for says in ["You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", "API rate limit exceeded for installation ID 1.", "You have triggered an abuse detection mechanism."] {
+                        there.server.told.does({ (mut a: Answers) -> () =>
+                            a.fails = .Some(403)
+                            a.says = says.clone()
+                        })
+                        let before = texts_in(heard).len()
+                        assert there.each(ours) == ["away", "away", "away", "away", "away"]
+                        let all = texts_in(heard)
+                        assert all.len() == before + 5
+                        for i in before..all.len() { assert all[i] == "away" }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a failure here says nothing about the service" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            let heard = texts([])
+            provide { Hands(texts(["a-token"]), texts([])), Hears(heard) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    let before = texts_in(heard).len()
+                    assert why(try there.central.reach(["fetch", "--no-such-option"])) != "" && texts_in(heard).len() == before
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a push that the service doesn't take" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            provide { Hands(texts(["a-token"]), texts([])) } {
+                let service = opened(project, m.folder)?
+                defer service.close()
+                let there = There.new(service.server, m.folder)
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    there.central.sync()?
+                    program("${there.server.folder}/shop.git/hooks/pre-receive", "#!/bin/sh\necho 'GH013: Repository rule violations found' >&2\nexit 1\n")?
+                    assert why(try there.ours.push(there.commit("ours")?, BRANCH, .None)).contains("GH013") && there.at() == ""
+                }
+            }
+        }?
+    }
+}
+
+// ---- main on a remote that nothing more is known of -----------------------------------------------------------------
+
+@tag("slow")
+test "main gets what was tested" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let plain = m.w.central()
+            plain.sync()?
+            let both = lands(plain)?
+            let commit = both.0
+            let tested = both.1
+            for _ in 0..2 { assert plain.land(commit, tested)?.is_none() && project.git(["rev-parse", "main"]) == commit } // after a lost answer it's done again
+            project.save([("yours", "yours\n")], "Yours")?
+            assert plain.land(commit, tested)?.is_none() // also when somebody came right after it
+            assert project.git(["log", "-1", "--format=%s", "main"]) == "Yours"
+        }?
+    }
+}
+
+@tag("slow")
+test "main that has moved stays" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let plain = m.w.central()
+            plain.sync()?
+            let both = lands(plain)?
+            let commit = both.0
+            let tested = both.1
+            project.save([("yours", "yours\n")], "Yours")?
+            let yours = project.git(["rev-parse", "main"])
+            assert plain.land(commit, tested)? == .Some(repo.Blocked { why: "main isn't at $tested any more" })
+            assert project.git(["rev-parse", "main"]) == yours
+        }?
+    }
+}
+
+@tag("slow")
+test "a remote that refuses main says why" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let plain = m.w.central()
+            plain.sync()?
+            let both = lands(plain)?
+            let commit = both.0
+            let tested = both.1
+            program("${project.path}/.git/hooks/pre-receive", "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n")?
+            let done = plain.land(commit, tested)?
+            assert done is .Some(blocked) && blocked.refused && blocked.why.contains("main is protected") && !blocked.why.contains("\n")
+            assert project.git(["rev-parse", "main"]) == tested
+        }?
+    }
+}
+
+/// Git ends as it did when a server hung up on it 600 times. The last word of the command says which way.
+layer HungUp: repo.Commands {
+    fn ran(c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+        let (code, said) = match c.words[c.words.len() - 1] {
+            "signal" => (-sys.PIPE, "")
+            "read" => (128i32, "fatal: read error: Connection reset by peer\n")
+            "write" => (128i32, "fatal: packet write failed: Broken pipe\n")
+            "nothing" => (128i32, "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n")
+            _ => (-sys.KILL, "")
+        }
+        sys.Done { code, out: [], errors: std.bytes.of_str(said) }
+    }
+}
+
+test "however Git ends when a remote hangs up, it's away" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.NoTokens, repo.NoneHears, repo.InDatabase, HungUp } {
+        let gone = repo.Central.new("/nowhere/repo.git", "git://127.0.0.1:1/shop", "main", "swarm/", repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+        for how in ["signal", "read", "write", "nothing"] {
+            assert (try gone.reach(["fetch", how.clone()])) is .Err(.Unreachable { why }) && why.contains("127.0.0.1 can't be reached")
+        }
+        // what somebody here ended says nothing about the remote, and a command that asks none doesn't either
+        assert (try gone.reach(["fetch", "killed"])) is .Err(.Git { .. })
+        assert (try gone.git.run(["log", "signal"])) is .Err(.Git { why }) && why.contains("exit code -13")
+    }
+}
+
+/// Whoever comes there is let in, and the connection ends without a word.
+priv fn hangs_up(raw: i32) needs { std.sys.Net } {
+    let listener = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move listener) }
+    while !std.tasks.scope_cancelled() {
+        let asks = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        std.sys.Net.close_quiet(move asks)
+    }
+}
+
+@tag("slow")
+test "a remote that hangs up without a word is away" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { project, m =>
+            m.w.central().sync()?
+            let both = lands(m.w.central())?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            errdefer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let raw = std.os.into_raw(move listener)
+            defer std.sys.Net.close_quiet(std.os.from_raw(raw))
+            scope {
+                let hangs = fork { hangs_up(raw) }
+                defer hangs.cancel()
+                let gone = repo.Central.new(m.at("repo.git"), "git://127.0.0.1:$port/shop", "main", "swarm/", repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+                let done = try gone.land(both.0, both.1)
+                assert done is .Err(.Unreachable { why }) && why.contains("127.0.0.1 can't be reached")
+            }
+            assert project.git(["rev-parse", "main"]) == both.1
+        }?
+    }
+}

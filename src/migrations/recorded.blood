@@ -1,0 +1,326 @@
+/// Databases that are recorded in the middle of a scripted epic, a folder of them for each version of the schema.
+/// `just migration` makes that of a new version, and only the code of that time can make those of an old one again. The
+/// tests migrate them, and then the epic goes on.
+///
+/// The script never changes, because the databases of old versions have the ids of its turns.
+namespace migrations
+
+const END: str = ".db.gz"
+const LARGEST: u64 = 200_000 // bytes of one file
+const LONGEST: u64 = 2000 // turns, more than the script needs
+
+/// When each one is recorded: as soon as this finds something.
+const MOMENTS: Vec<(str, str)> = [
+    ("question-asked", "SELECT 1 FROM llm_question WHERE id NOT IN (SELECT question FROM llm_answer)")
+    ("question-answered", "SELECT 1 FROM llm_answer a WHERE NOT EXISTS (SELECT 1 FROM step WHERE id > a.id)")
+    ("epic-planned", "SELECT 1 FROM ticket WHERE level = 'task' GROUP BY epic HAVING count(DISTINCT parent) = 2")
+    ("task-built", "SELECT 1 FROM move WHERE name = 'built' AND to_state = 'code_review'")
+    ("review-findings", "SELECT 1 FROM result WHERE kind = 'review' AND ok = 0")
+    ("task-blocked", "SELECT 1 FROM ticket WHERE level = 'task' AND state = 'blocked'")
+    ("ci-runs", "SELECT 1 FROM ticket WHERE level = 'epic' AND state = 'ci'")
+    ("all-done", "SELECT 1 FROM ticket WHERE level = 'epic' AND state = 'done'")
+]
+
+@derive(Eq, Show)
+pub struct NotRecorded { pub why: str }
+
+/// A clock that goes on by a second whenever somebody asks for the time.
+pub layer Seconds(seconds: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { seconds.load(.SeqCst) * 1000000000 }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: (1767225601 + seconds.fetch_add(1, .SeqCst).to_i64()) * 1000000000 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Plays the epic once, on a database with these tables, and replaces the folder when all moments are recorded.
+pub fn record(folder: str, chain: store.Chain) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, sys.Linux } fails { NotRecorded, std.sys.IoError } {
+    let base = sys.parts(folder).0
+    sys.make_folders(base)?
+    sys.in_temporary(base) { made =>
+        let new = std.path.join(made, "new")
+        sys.make_folders(new)?
+        let left = MOMENTS.clone()
+        let wrong = ""
+        provide { Seconds(std.sync.Atomic.new(0)) } {
+            let p = Played.open(std.path.join(made, "swarm.db"), chain)?
+            defer p.close()
+            p.play({ db => look(db, new, mut left, mut wrong) })?
+        }
+        if wrong != "" { fail NotRecorded { why: wrong } }
+        if !left.is_empty() { fail NotRecorded { why: "the recorded epic never came to ${std.text.join([one.0.clone() for one in left], ", ")}" } }
+        provide { sys.NoPoints } {
+            if sys.exists(folder) { sys.remove_folder(folder)? }
+            sys.move_to(new, folder)?
+        }
+    }?
+}
+
+priv fn look(db: lite.Db, folder: str, mut left: Vec<(str, str)>, mut wrong: str) needs { lite.Sqlite, std.sys.Fs, sys.Linux } {
+    let later: Vec<(str, str)> = []
+    for one in left {
+        let is_there = !(db.rows(one.1, []) ?? []).is_empty()
+        if !is_there {
+            later.push(one.clone())
+            continue
+        }
+        save(db, std.path.join(folder, "${one.0}$END")) catch { NotRecorded { why } => wrong = why }
+    }
+    left = later
+}
+
+priv fn save(db: lite.Db, file: str) needs { lite.Sqlite, std.sys.Fs, sys.Linux } fails { NotRecorded } {
+    let copy = "$file.copy"
+    try {
+        db.copy_to(copy)?
+        let bytes = std.compress.gzip.compress_level(sys.read(copy)?, 9)
+        sys.remove_file(copy)?
+        if bytes.len() >= LARGEST { fail NotRecorded { why: "$file has ${bytes.len()} bytes, and less than $LARGEST are allowed" } }
+        sys.write(file, bytes)?
+    } catch {
+        lite.Refused { why, .. } => fail NotRecorded { why: "$file can't be saved: $why" }
+        std.sys.IoError { kind, .. } => fail NotRecorded { why: "$file can't be saved: $kind" }
+        NotRecorded { why } => fail NotRecorded { why }
+    }
+}
+
+// ---- the team -------------------------------------------------------------------------------------------------------
+
+/// The scripted team. It decides only from what is saved, never from what it remembers, so in a recorded database another
+/// one goes on where it stopped. What it hands in has an id that says for which moment it is, and the ids tell which lines
+/// of the script were used already.
+pub linear struct Played { pub c: core.Core, chat: chat.Chat }
+
+/// What somebody says in place of what they usually hand in.
+enum Line {
+    /// In the channel `product`, in the thread of the last message or not.
+    Says(str, str, bool)
+    /// On this ticket.
+    SaysOn(str, str, str)
+    /// To the last message.
+    Reacts(str, str)
+    /// A review with a finding on this ticket, or on the one that is reviewed. Only whoever has to act does that.
+    Finds(Option<str>)
+    Asks
+}
+
+/// What happens in a moment, one after the other, and then the work succeeds.
+priv fn lines_of(moment: str) -> Vec<Line> {
+    match moment {
+        "epic/backlog/1" => [
+            .Says("human", "The cart forgets what's in it — can we fix that? 🛒", false)
+            .Says("product manager", "Yes, I've written an epic. @dev-lead, is a day enough?", true)
+            .Reacts("human", "👍")
+        ]
+        "task 1/in_progress/1" => [.SaysOn("Ada", "@dev-lead It isn't in the plan, but there's an old index.", "task 1")]
+        "task 1/code_review/1" => [.Finds(.None)]
+        "task 2/in_progress/1" => [.Asks]
+        "task 2/blocked/1" => [.Reacts("dev lead", "👀")]
+        "epic/product_review/1" => [.Finds(.Some("story 1"))]
+        "epic/ci/1" => [.SaysOn("human", "How long does that take?", "epic")]
+        _ => []
+    }
+}
+
+struct Here { name: str, moment: str, ticket: flow.Ticket, role: Option<str> }
+
+pub fn Played.open(path: str, chain: store.Chain) -> Played needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { NotRecorded } {
+    try {
+        let its = store.Store.open_as(path, store.Lock.take(path, "")?, chain)?
+        let allowed = try its.allow(flow.made.moves.all())
+        let c = core.Core.new(move its, flow.order.Repositories { names: [], needs: Map.new() })?
+        errdefer c.close()
+        if allowed is .Err(refused) { fail refused.clone() }
+        let team = chat.Team.of(
+            [("product manager", "product_manager"), ("dev lead", "dev_lead"), ("Ada", "coder"), ("QA lead", "qa_lead")]
+            [("product", ["product manager"]), ("dev", ["dev lead", "Ada", "QA lead"])]
+            50
+        )
+        let there = chat.Chat.new(c, team)?
+        Played { c, chat: there }
+    } catch {
+        lite.Refused { why, name, .. } => fail NotRecorded { why: "the database refuses it: $why $name" }
+        _ => fail NotRecorded { why: "$path can't be opened" }
+    }
+}
+
+pub fn Played.close(move p: Played) needs { lite.Sqlite, std.sys.Fs } {
+    let Played { c, .. } = move p
+    c.close()
+}
+
+/// Hands in one turn after the other, until nothing waits for anybody. `look` sees the database after each of them.
+pub fn Played.play(mut p: Played, look: lite.Db -> () from { look }) needs { lite.Sqlite, std.sys.Clock } fails { NotRecorded } {
+    try {
+        let _ = p.chat.hand_in_work(mut p.c, .WriteEpic(core.WriteEpic {
+            id: "write epic", title: "epic", text: "What it's for"
+            stories: [core.StoryText { title: "Story $n", text: "What it does", rules: [(1, "It works")] } for n in [1i64, 2]]
+        }))?
+        look(p.c.store.db)
+        for _ in 0..LONGEST {
+            let _ = p.c.run_until_quiet()?
+            look(p.c.store.db)
+            while true {
+                let questions = p.c.questions()?
+                if questions.is_empty() { break }
+                let asked = questions[0].clone()
+                let answers = [(name.clone(), name == "agreed" || name == "answered") for name in asked.transitions] // all that the script says yes to
+                let _ = p.chat.hand_in_work(mut p.c, .LlmAnswer(core.LlmAnswer { id: "answer ${asked.id}", ticket: asked.ticket, question: asked.id, answers }))?
+                look(p.c.store.db)
+                let _ = p.c.run_until_quiet()?
+                look(p.c.store.db)
+            }
+            if !p.turn()? { return p.is_over()? }
+            look(p.c.store.db)
+        }
+        fail NotRecorded { why: "the epic still isn't finished after $LONGEST turns" }
+    } catch {
+        lite.Refused { why, name, .. } => fail NotRecorded { why: "the database refuses it: $why $name" }
+        core.NotAllowed { problems } => fail NotRecorded { why: "it isn't taken: ${std.text.join(problems, ", ")}" }
+        NotRecorded { why } => fail NotRecorded { why }
+        _ => fail NotRecorded { why: "a turn of the script isn't possible" }
+    }
+}
+
+/// What has to be true at the end.
+priv fn Played.is_over(p: Played) needs { lite.Sqlite } fails { lite.Refused, NotRecorded, store.facts.NoTicket } {
+    for row in p.c.store.db.rows("SELECT transition, assumption FROM refusal", [])? { fail NotRecorded { why: "the database refused ${row.text(0)}: ${row.text(1)}" } }
+    let open = p.c.store.db.rows("SELECT count(*) FROM ticket WHERE state NOT IN ('done', 'cancelled')", [])?[0].int(0)
+    if open > 0 || !p.c.waiting()?.is_empty() { fail NotRecorded { why: "nobody has anything to do, and $open tickets are open" } }
+}
+
+/// Hands in what comes next. False: nobody has anything to do.
+priv fn Played.turn(mut p: Played) -> bool needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed, chat.Newer, store.facts.NoTicket } {
+    let all = p.everywhere()?
+    for here in all {
+        let lines = lines_of(here.moment)
+        let there = p.turns(here.moment, "script")?
+        if there >= lines.len() || lines[there] is .Finds(_) && here.role.is_none() { continue }
+        p.says(here, lines[there], "${here.moment}/script/${there + 1}/last")?
+        return true
+    }
+    for here in all {
+        let .Some(role) = here.role else { continue }
+        let turn = "${here.moment}/usual/${p.turns(here.moment, "usual")? + 1}"
+        let _ = p.chat.hand_in_work(mut p.c, p.usually(here.ticket, role, turn, "$turn/last", [])?)?
+        return true
+    }
+    false
+}
+
+/// How many turns of this moment were handed in.
+priv fn Played.turns(p: Played, moment: str, kind: str) -> u64 needs { lite.Sqlite } fails { lite.Refused } {
+    p.c.store.db.rows("SELECT count(*) FROM event WHERE input GLOB ?", [.Text("$moment/$kind/*/last")])?[0].int(0).to_u64()
+}
+
+/// All open tickets. The epic where nothing happened for the longest time comes first.
+priv fn Played.everywhere(p: Played) -> Vec<Here> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let roles: Map<i64, str> = Map.new()
+    for one in p.c.waiting()? { if one.role is .Some(role) { roles.insert(one.ticket, role.clone()) } }
+    for one in p.c.open_work()? { roles.insert(one.ticket, one.role.clone()) }
+    let out: Vec<Here> = []
+    for row in p.c.store.db.rows("SELECT id FROM ticket WHERE state NOT IN ('done', 'cancelled') ORDER BY id", [])? {
+        let ticket = store.facts.load(p.c.store.db, row.int(0), [])?.ticket.clone()
+        let state = ticket.state.word()
+        let visit = p.c.store.db.rows("SELECT count(*) FROM move WHERE ticket = ? AND to_state = ?", [.Int(ticket.id), .Text(state.clone())])?[0].int(0)
+        let name = p.name(ticket)?
+        out.push(Here { moment: "$name/$state/$visit", name, role: roles.lookup(ticket.id), ticket })
+    }
+    out
+}
+
+/// `epic`, `story 2` or `task 1`, by the order they were created in.
+priv fn Played.name(p: Played, t: flow.Ticket) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    if t.level == .Epic { return "epic" }
+    let level = t.level.word()
+    "$level ${p.c.store.db.rows("SELECT count(*) FROM ticket WHERE level = ? AND id <= ?", [.Text(level.clone()), .Int(t.id)])?[0].int(0)}"
+}
+
+/// The ticket with this name.
+priv fn Played.named(p: Played, name: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    let level = name.split(" ")[0].clone()
+    let number = if level == name { 1 } else { std.text.parse_i64(name[level.len() + 1..].clone()) ?? 1 }
+    p.c.store.db.rows("SELECT id FROM ticket WHERE level = ? ORDER BY id LIMIT 1 OFFSET ?", [.Text(level), .Int(number - 1)])?[0].int(0)
+}
+
+priv fn Played.says(mut p: Played, here: Here, line: Line, id: str) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed, chat.Newer, store.facts.NoTicket } {
+    let last = p.c.store.db.rows("SELECT max(id) FROM chat_message", [])?[0].maybe_int(0)
+    let ticket = here.ticket.id
+    let given: chat.Given = match line {
+        .Says(author, text, answers) => {
+            let place = core.Place { channel: .Some("product"), thread: if answers { last } else { .None } }
+            .Post(chat.Post { id: id.clone(), author: author.clone(), place, text: text.clone() })
+        }
+        .SaysOn(author, text, on) => .Post(chat.Post { id: id.clone(), author: author.clone(), place: core.Place.on(p.named(on)?), text: text.clone() })
+        .Reacts(author, emoji) => .React(chat.React { id: id.clone(), author: author.clone(), message: last ?? 0, emoji: emoji.clone() })
+        .Finds(on) => {
+            let where_: Option<i64> = if on is .Some(name) { .Some(p.named(name)?) } else { .None }
+            let findings: Vec<core.Problem> = [core.Problem { what: "It's wrong", place: "here", fix: "Do it right", ticket: where_ }]
+            let _ = p.chat.hand_in_work(mut p.c, p.usually(here.ticket, here.role ?? "", "", id, findings)?)?
+            return
+        }
+        .Asks => {
+            let _ = p.chat.hand_in_work(mut p.c, .Ask(core.Ask { id: id.clone(), ticket, role: "coder", employee: .Some("Ada"), asked: "dev_lead", text: "Which table?" }))?
+            return
+        }
+    }
+    let _ = p.chat.hand_in(mut p.c, given)?
+}
+
+/// What whoever has to act hands in when all goes well.
+priv fn Played.usually(p: Played, t: flow.Ticket, role: str, turn: str, id: str, findings: Vec<core.Problem>) -> core.Input needs { lite.Sqlite } fails {
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (ticket, id, role, is_epic) = (t.id, id.clone(), role.clone(), t.level == .Epic)
+    let (sha, base) = p.commit(t)?
+    let main: str = p.c.main()? ?? "m1"
+    match t.state {
+        .Backlog => .Agree(core.Agree { id, ticket, text: "Yes, build it like that." })
+        .Ready => if !is_epic { .TakeWork(core.TakeWork { id, ticket, role: "coder", employee: "Ada" }) }
+            else if role == "swarm" { .RoomForEpic(core.RoomForEpic { id, ticket }) }
+            else { .CheckedAgainstMain(core.CheckedAgainstMain { id, ticket }) }
+        .InProgress => {
+            if t.level == .Task {
+                if role == "swarm" { return .CheckResult(core.CheckResult { id, ticket, role, ok: true, sha: .Some(sha) }) }
+                let tests: Vec<(i64, Vec<str>)> = [(rule, ["test_rule_$rule"]) for rule in t.covers]
+                return .Commit(core.Commit { id, ticket, sha: turn.clone(), branch: "task-$ticket", tests })
+            }
+            if is_epic && role == "swarm" { .MainBroughtIn(core.MainBroughtIn { id, ticket, ok: true, base: main, sha: .Some(turn.clone()) }) }
+            else { .Plan(core.Plan { id, ticket, tasks: p.plan(t)? }) }
+        }
+        .Ci => .CiResult(core.CiResult { id, ticket, ok: true, sha, base: if is_epic { .Some(main) } else { .None } })
+        .Release => if is_epic { .MergeResult(core.MergeResult { id, ticket, role, ok: true, sha: .Some(sha), base: .Some(base), main: .Some("main after $turn") }) }
+            else { .MergeResult(core.MergeResult { id, ticket, role: "swarm", ok: true, merged: .Some("m-$sha"), sha: .Some(sha) }) }
+        .Blocked => .Reply(core.Reply { id, ticket, role, text: "Use the existing table, no new one." })
+        _ => .Review(core.Review { id, ticket, role, sha, findings: findings.clone() })
+    }
+}
+
+/// Two tasks for the first story, one after the other, one for the second that builds on the first and requires CI, and
+/// one for everything that was found.
+priv fn Played.plan(p: Played, t: flow.Ticket) -> Vec<core.TaskPlan> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = store.facts.load(p.c.store.db, t.id, [])?
+    let has_tasks = f.tickets.any({ one => one.parent == .Some(t.id) && one.level == .Task })
+    if t.level == .Epic || has_tasks {
+        let fixes = [one.id for one in f.findings if one.ticket == t.id]
+        return [core.TaskPlan { title: "Follow-up", text: "What was found", covers: if t.level == .Epic { [] } else { core.uncovered(f, t.id) }, fixes }]
+    }
+    let task = core.TaskPlan { title: "Task 1", text: "What to build", covers: [1] }
+    if p.name(t)? == "story 1" { return [task.clone(), core.TaskPlan { title: "Task 2", after: [0], ..task }] }
+    [core.TaskPlan { title: "Task 3", builds_on: [p.named("task 1")?], requires_ci: true, ..task }]
+}
+
+/// What is reviewed, tested and merged now, and the version of main that it passed on.
+priv fn Played.commit(p: Played, t: flow.Ticket) -> (str, str) needs { lite.Sqlite } fails { lite.Refused } {
+    let db = p.c.store.db
+    if t.state == .Release {
+        let rows = db.rows("SELECT sha, base FROM mergeable WHERE ticket = ?", [.Int(t.id)])?
+        if !rows.is_empty() { return (rows[0].text(0), rows[0].text(1)) }
+    }
+    if t.level == .Epic { return (p.c.epic_commit(t.id)? ?? "the start of epic ${t.id}", "") }
+    let kind = if t.state == .InProgress { "commit" } else { "check" }
+    let rows = db.rows("SELECT sha FROM result WHERE ticket = ? AND kind = ? AND ok IS NOT 0 AND late = 0 ORDER BY id DESC LIMIT 1", [.Int(t.id), .Text(kind)])?
+    (if rows.is_empty() { "" } else { rows[0].text(0) }, "")
+}

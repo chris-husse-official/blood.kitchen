@@ -1,0 +1,216 @@
+/// `swarmcafe`: signing in, what is ready, serving, the projects, the chat and the tickets until there is a website, and
+/// removing a namespace.
+namespace app
+
+/// The exit code of a program that Ctrl-C ended.
+pub const STOPPED: u8 = 130
+
+/// `root`: the folder of all namespaces. `variables`: all that this program has. `only_coders`: nobody else is asked for, and
+/// no command for the whole suite.
+pub struct Setting {
+    pub root: str
+    pub providers: Vec<projects.providers.Provider>
+    pub variables: Vec<(str, str)>
+    pub network: projects.adding.Network = projects.adding.Network {}
+    pub chain: store.Chain = store.project()
+    pub only_coders: bool = false
+    pub times: projects.claude_login.Times = projects.claude_login.Times {}
+}
+
+/// The swarm itself, which runs until Ctrl-C.
+pub service Serves { fn serve(home: sys.Home) -> u8 fails { projects.Refusal, run.ContainersFailed } }
+
+/// Signs in to GitHub at the terminal. `there`: a repository, and whoever it belongs to is the one that an app is for.
+pub service GitHub { fn sign_in(home: sys.Home, there: Option<str>) -> () fails { hub.login.NoLogin } }
+
+/// From now on, the first Ctrl-C sets this, and the next one ends the program. Before, the first one ends it.
+pub service Interrupts { fn sets(stop: sys.Stop) -> () }
+
+pub layer Interrupts.Real: Interrupts needs { sys.Linux } { fn sets(stop: sys.Stop) -> () { stop.is_set_by_ctrl_c() } }
+
+/// What the commands use.
+pub bundle Uses = {
+    outer.Here, projects.adding.Reach, projects.claude_login.Person, std.sys.Random, std.sys.Stdio, Serves, GitHub, Interrupts
+}
+
+/// Where what you type is about: its namespace, and what the commands of all of them need.
+pub struct Command { pub home: sys.Home, pub s: Setting }
+
+priv fn no(why: str) -> projects.Refusal { projects.Refusal { why: why.clone() } }
+
+/// One line for you.
+pub fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${one_line(text)}\n")? }
+
+/// The same, for whoever goes on when nobody reads it any more.
+pub layer run.Voice.Printed: run.Voice needs { std.sys.Stdio } { fn say(line: str) -> () { std.sys.Stdio.write_out("${one_line(line)}\n") ?? () } }
+
+pub fn one_line(text: str) -> str { std.text.join(board.step.lines(text), " ") }
+
+/// What was typed and what it's about, or the exit code when that is all: for help, and for what no command is.
+pub fn read(arguments: Vec<str>, root: str) -> Result<(app.program.Typed, sys.Home), u8> needs { std.sys.Stdio, std.sys.Env, sys.Linux } {
+    let typed = app.program.typed(arguments, app.program.width()) catch {
+        app.words.Help { text } => return .Err(if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 })
+        projects.Refusal { why } => return .Err(wrong(why))
+    }
+    let home = sys.Home.new(root, typed.namespace()) catch { sys.BadName { why } => return .Err(wrong(why)) }
+    .Ok((typed, home))
+}
+
+/// The exit code.
+priv fn wrong(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+/// The exit code.
+pub fn Command.run(c: Command, typed: app.program.Typed) -> u8 needs { Uses } {
+    try { c.does(typed)? } catch {
+        projects.Refusal { why } => wrong(why)
+        sys.Damaged { why } => wrong(why)
+        run.ContainersFailed { why } => wrong("Docker: $why")
+        lite.Refused { why, .. } => wrong("what is saved can't be read: $why")
+        store.facts.NoTicket { .. } => wrong("what is saved can't be read: a ticket is missing in it")
+        std.sys.IoError { path, kind } => wrong("$path: $kind")
+        sys.Stopped { .. } => STOPPED
+    }
+}
+
+/// All that can go wrong, but for `Stopped` with what to do about it.
+priv fn Command.does(c: Command, typed: app.program.Typed) -> u8 needs { Uses } fails {
+    projects.Refusal, sys.Damaged, sys.Stopped, run.ContainersFailed, lite.Refused, store.facts.NoTicket, std.sys.IoError
+} {
+    let given = typed.given
+    match typed.command() {
+        "login" => c.login(given.one("provider") ?? "", given.one("repository"))?
+        "logout" => c.logout(given.one("provider") ?? "", given.one("repository"))?
+        "check" => return c.check()?
+        "serve" => return Serves.serve(c.home)?
+        "chat" => c.chat(typed.words, given.one("replaces"), given.one("project"))?
+        "tickets" => c.tickets(given.one("number"), given.one("project"))?
+        "projects" => c.projects(given)?
+        _ => c.remove()?
+    }
+    0
+}
+
+// ---- check ----------------------------------------------------------------------------------------------------------
+
+/// Without a project or an account the swarm can start, so that is no failure.
+pub fn Command.check(c: Command) -> u8 needs { outer.Here, std.sys.Stdio } fails { projects.Refusal, std.sys.IoError } {
+    c.create()?
+    let looks = outer.looking.Looks { home: c.home.clone(), providers: c.s.providers.clone(), network: c.s.network.clone(), only_coders: c.s.only_coders }
+    let closed = c.closed_projects()
+    let there = [one.clone() for one in c.home.projects()? if !closed.contains(one.name)]
+    let ready = true
+    for look in looks.shared() { ready = shows(look)? && ready }
+    for project in there {
+        if there.len() > 1 { say("The project ${project.name}:")? }
+        looks.project(project) { look => ready = shows(look)? && ready }?
+    }
+    if !closed.is_empty() { say("Archived or being deleted, so not looked at: ${std.text.join(closed, ", ")}")? }
+    else if there.is_empty() { say(c.no_project())? }
+    if ready { 0 } else { 1 }
+}
+
+/// Those that are archived or being deleted. They need nothing to be ready. Without a database that this version can read,
+/// nobody knows of any.
+priv fn Command.closed_projects(c: Command) -> Vec<str> needs { projects.stores.Files } {
+    let known = c.yours().saved() catch { projects.Refusal { .. } => return [] }
+    let names = [one.name.clone() for one in known if one.state == "archived" || one.state == "deleting"]
+    names.sort()
+    names
+}
+
+/// Whether it's ready.
+priv fn shows(look: outer.looking.Look) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for problem in look.problems { std.sys.Stdio.write_out("$problem\n")? }
+    if look.problems.is_empty() { say("${look.about}: ready${if look.ready == "" { "" } else { ", ${look.ready}" }}")? }
+    for hint in look.hints { say(hint)? }
+    look.problems.is_empty() || look.can_wait
+}
+
+// ---- remove ---------------------------------------------------------------------------------------------------------
+
+priv fn Command.remove(c: Command) needs { Uses } fails { projects.Refusal, run.ContainersFailed, std.sys.IoError } {
+    let home = c.home
+    c.has_to_exist()?
+    let databases: Vec<str> = [home.shared_database()]
+    for project in home.projects()? { databases.push(project.database()) }
+    if projects.takeover.is_from_before(home) { databases.push(std.path.join(home.folder(), "swarm.db")) }
+    let gone = c.with_locks(databases) {
+        let whose = run.Whose { swarm: home.name.clone() }
+        let containers = run.Docker.clean(whose)?
+        let jobs = run.machine.Machine { folder: home.folder(), base: [] }.clean()
+        let images = run.Docker.remove_images(whose)?
+        home.remove()?
+        [("containers and networks", containers), ("processes", jobs), ("images", images)]
+    }?
+    say("Removed the namespace ${home.name}:")?
+    for one in gone { if !one.1.is_empty() { say("  ${one.0}: ${std.text.join(one.1, ", ")}")? } }
+    let what = "its settings, sign-ins, tickets, the copies of its database from before updates, records of all runs, package folders"
+    say("  ${home.folder()}: $what, and its copy of the project with all branches and worktrees")?
+}
+
+/// Nobody else can open one of them meanwhile.
+priv fn Command.with_locks<T>(c: Command, databases: Vec<str>, work: () -> T from {} fails E) -> T needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails {
+    projects.Refusal, std.sys.IoError, E
+} {
+    if databases.is_empty() { return work()? }
+    let lock = store.Lock.take(databases[0], holder_of("remove", std.sys.Process.pid())) catch {
+        store.InUse { holder, .. } => fail c.in_use_by(holder)
+        _ => ?
+    }
+    defer lock.release()
+    c.with_locks(databases[1..].to_vec(), work)?
+}
+
+pub fn Command.in_use_by(c: Command, holder: str) -> projects.Refusal {
+    let who = if holder.is_empty() { "another process" } else { holder.clone() }
+    no("the namespace ${c.home.name} is in use by $who. Stop that with Ctrl-C first")
+}
+
+// ---- what several of them need --------------------------------------------------------------------------------------
+
+pub fn Command.yours(c: Command) -> projects.commands.Yours { projects.commands.Yours { home: c.home.clone(), providers: c.s.providers.clone() } }
+
+pub fn Command.create(c: Command) needs { outer.Here, std.sys.Stdio } fails { projects.Refusal, std.sys.IoError } {
+    c.has_to_be_taken_over()?
+    if c.home.create(projects.settings.SHARED)? { say("The namespace ${c.home.name} is new. Its settings are in ${c.home.settings()}")? }
+}
+
+pub fn Command.has_to_exist(c: Command) needs { sys.Linux, std.sys.Fs } fails { projects.Refusal, std.sys.IoError } {
+    let home = c.home
+    if sys.leads_to(home.folder()) != .Nothing { return }
+    let there: Vec<str> = []
+    for name in sys.names_in(home.root)? {
+        let path = std.path.join(home.root, name)
+        if sys.leads_to(path) == .Folder && path != home.slots() && path != home.holders() { there.push(name.clone()) }
+    }
+    there.sort()
+    let others = if there.is_empty() { "There are none at all" } else { "There is ${std.text.join(there, ", ")}" }
+    fail no("there is no namespace ${home.name}. $others")
+}
+
+/// Else nothing can be read in it, and nothing new may get there.
+pub fn Command.has_to_be_taken_over(c: Command) needs { sys.Linux } fails { projects.Refusal } {
+    if !projects.takeover.is_from_before(c.home) { return }
+    let how = "Run `swarmcafe serve${c.home.option()}` first, which brings it up to date"
+    fail no("the namespace ${c.home.name} is from before there could be several projects. $how")
+}
+
+/// Without a name, the only one there is.
+pub fn Command.its(c: Command, name: Option<str>) -> sys.ProjectHome needs { sys.Linux, std.sys.Fs } fails { projects.Refusal, std.sys.IoError } {
+    let there = c.home.projects()?
+    if there.is_empty() { fail no(c.no_project()) }
+    let names = [one.name.clone() for one in there]
+    let .Some(wanted) = name else {
+        if there.len() == 1 { return there[0].clone() }
+        fail no("there are several projects, ${projects.listed(names)}. Say which one with `--project <name>`")
+    }
+    for one in there { if one.name == wanted { return one.clone() } }
+    fail no("there is no project $wanted, only ${projects.listed(names)}")
+}
+
+pub fn Command.no_project(c: Command) -> str {
+    "project: there is none. Add one with `swarmcafe projects add <address>#<branch>${c.home.option()}`"
+}

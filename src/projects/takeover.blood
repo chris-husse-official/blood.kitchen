@@ -1,0 +1,251 @@
+/// Takes over a namespace from before several projects: everything in it was about one, with its settings in one file.
+///
+/// It's done under the lock of the namespace. Every step can be done again, and `config.yaml` goes last. So the next start
+/// goes on with one that was killed.
+namespace projects.takeover
+
+const CONFIG: str = "config.yaml"
+pub const OLD: str = "config.yaml.old"
+/// The last one goes first.
+const DATABASES: [str; 3] = ["merge-requests.db", "github.db", "swarm.db"]
+const FOLDERS: [str; 13] = [
+    "copies", "runs", "gates", "agents", "sockets", "chat", "repo.git", "worktrees", "worktree-owners", "cache", "ci-worktree"
+    "ci-worktree.ready", "ci-cache"
+]
+const UPDATE: str = "folder-update.json"
+const NAMED: [str; 2] = ["runs", "gates"] // what is saved about each run has the whole path of its file
+const IN_FOLDER: str = "refs/swarm/in-folder" // the main of a folder that was a project, until its remote has that too
+const COMING: str = "refs/coming/named"
+/// What the settings of a project have as they were.
+const PROJECT: [str; 8] = ["branch_prefix", "protected", "approval", "transitions", "default_provider", "providers", "employees", "channels"]
+
+pub fn is_from_before(home: sys.Home) -> bool needs { sys.Linux } { sys.leads_to(config_of(home)) != .Nothing }
+
+priv fn config_of(home: sys.Home) -> str { std.path.join(home.folder(), CONFIG) }
+
+/// The caller has the lock of the shared database. `holder`: what an older swarm is told that starts meanwhile. What is said
+/// afterwards, or nothing when there was no project.
+pub fn take_over(home: sys.Home, holder: str, chain: store.Chain) -> Option<str> needs { projects.Here } fails { projects.Refusal } {
+    try { taken_over(home, holder, chain)? } catch {
+        std.sys.IoError { path, kind } => fail projects.Refusal { why: "$path: $kind. Correct that, and start it again" }
+        projects.Refusal { why } => fail projects.Refusal { why }
+        f => fail projects.Refusal { why: f.why() }
+    }
+}
+
+priv fn taken_over(home: sys.Home, holder: str, chain: store.Chain) -> Option<str> needs { projects.Here } fails {
+    projects.Refusal
+    std.sys.IoError
+    repo.Failed
+} {
+    if !is_from_before(home) { return .None }
+    let given = config(config_of(home))?
+    let .Some(address) = address_of(home, given)? else { // it was never used
+        write_shared(home, given)?
+        sys.move_to(config_of(home), std.path.join(home.settings(), OLD))?
+        return .None
+    }
+    let project = home.project(projects.adding.name_of(address, []))
+    let database = std.path.join(home.folder(), "swarm.db")
+    // an older version can still run
+    let lock = store.Lock.take(database, holder) catch {
+        store.InUse { why, .. } => fail projects.Refusal { why: "$why Stop that with Ctrl-C first" }
+        _ => ?
+    }
+    moved_into(home, project, chain) catch { e => { lock.release(); fail e } }
+    lock.release()
+    if projects.address.is_folder(address) {
+        remember_the_folder(project, address, text_or(given, "main_branch", "main"), text_or(given, "branch_prefix", "swarm/"))?
+    }
+    sys.Points.reached("folder known")
+    write_shared(home, given)?
+    sys.Points.reached("shared settings written")
+    write_project(project, given, address)?
+    sys.Points.reached("project written")
+    if sys.exists("$database.lock") { sys.remove_file("$database.lock")? }
+    sys.move_to(config_of(home), std.path.join(project.settings(), OLD))?
+    let place = "in ${project.settings()} and everything else in ${project.folder()}"
+    .Some("There can be several projects now. What was here is the project ${project.name}, with its settings $place")
+}
+
+// ---- the files ------------------------------------------------------------------------------------------------------
+
+/// The database is copied first, and moved last.
+priv fn moved_into(home: sys.Home, project: sys.ProjectHome, chain: store.Chain) needs { projects.Here } fails {
+    projects.Refusal
+    std.sys.IoError
+} {
+    let (before, there) = (home.folder(), project.folder())
+    sys.make_folders(there)?
+    let database = std.path.join(before, "swarm.db")
+    if sys.exists(database) {
+        let copies = if sys.exists(project.copies()) { project.copies() } else { std.path.join(before, "copies") }
+        let _ = projects.stores.Database { path: database, copies, home: home.clone(), chain: chain.clone() }.copied()?
+        sys.Points.reached("copied")
+    }
+    let all = FOLDERS.to_vec()
+    all.push(UPDATE.clone())
+    for name in all {
+        let (old, new) = (std.path.join(before, name), std.path.join(there, name))
+        if sys.exists(old) && sys.kind(old) != .Link && !sys.exists(new) {
+            sys.move_to(old, new)?
+            sys.Points.reached("$name moved")
+        }
+    }
+    for name in NAMED {
+        let link = std.path.join(before, name)
+        if sys.kind(link) != .Link { sys.make_link("projects/${project.name}/$name", link)? }
+    }
+    sys.Points.reached("links made")
+    for name in DATABASES {
+        let old = std.path.join(before, name)
+        if !sys.exists(old) { continue }
+        in_one_file(old)?
+        sys.move_to(old, std.path.join(there, name))?
+        sys.Points.reached("$name moved")
+    }
+}
+
+/// So nothing of it stays behind in the files that SQLite keeps beside it.
+priv fn in_one_file(database: str) needs { lite.Sqlite } fails { projects.Refusal } {
+    let mode = try {
+        let db = lite.open(database)?
+        defer db.close()
+        let _ = db.rows("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+        db.rows("PRAGMA journal_mode = DELETE", [])?[0].text(0)
+    } catch {
+        lite.Refused { why, .. } => fail projects.Refusal { why: "$database can't be moved: $why. End what uses it, and start it again" }
+    }
+    if mode != "delete" { fail projects.Refusal { why: "$database is still used by another program. End that, and start it again" } }
+}
+
+// ---- the settings ---------------------------------------------------------------------------------------------------
+
+/// What is wrong in it is told with the new files. The parser's own message would show a line of it.
+priv fn config(file: str) -> projects.yaml.Value needs { std.sys.Fs } fails { projects.Refusal, std.sys.IoError } {
+    let given: Option<projects.yaml.Value> = try { .Some(projects.yaml.read(sys.read(file)?.to_str()?)?) } catch {
+        projects.yaml.Wrong { .. } | std.Malformed { .. } => .None
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    match move given {
+        .Some(.Null) => projects.yaml.group([])
+        .Some(.Group(all)) => projects.yaml.Value.Group([(one.0.twin(), one.1.twin()) for one in all])
+        _ => fail projects.Refusal { why: "$file isn't a group of settings in YAML. Correct that, and start it again" }
+    }
+}
+
+/// Of its repository, or the path of its folder. None: it had no project.
+priv fn address_of(home: sys.Home, given: projects.yaml.Value) -> Option<str> needs { sys.Linux, std.sys.Env } fails { projects.Refusal } {
+    let file = config_of(home)
+    let is_none = if given.get("project") is .Some(it) { it.is_null() } else { true }
+    if is_none && !sys.exists(std.path.join(home.folder(), "swarm.db")) { return .None }
+    let address = text_or(given, "project", "")
+    if address.trim() == "" { fail projects.Refusal { why: "project: $file doesn't name the project of this namespace any more. Put it back" } }
+    if projects.address.unsafe_one(address) is .Some(wrong) { fail projects.Refusal { why: "project: ${wrong.said()}. Correct it in $file" } }
+    let is_yours = projects.address.is_folder(address) && (address == "~" || address.starts_with("~/"))
+    .Some(if is_yours { "${std.sys.Env.var("HOME") ?? "~"}${address[1..address.len()]}" } else { address })
+}
+
+priv fn write_shared(home: sys.Home, given: projects.yaml.Value) needs { projects.Here } fails { std.sys.IoError } {
+    let slots: Vec<(str, projects.yaml.Value)> = []
+    for name in projects.settings.SCRIPTS { if of_gate(given, name, "slots") is .Some(it) { slots.push((name.clone(), it.twin())) } }
+    let shared = only(given, ["limits"])
+    if !slots.is_empty() { shared.push(("slots", projects.yaml.group(move slots))) }
+    sys.write_whole(home.shared(), std.bytes.of_str(projects.yaml.written(projects.yaml.group(move shared))), 0o644)?
+}
+
+/// Its repository keeps its check and its whole suite itself, so the scripts only call them.
+priv fn write_project(project: sys.ProjectHome, given: projects.yaml.Value, address: str) needs { projects.Here } fails { std.sys.IoError } {
+    let repository: Vec<(str, projects.yaml.Value)> = [("name", .Text(project.name.clone())), ("address", .Text(address.clone()))]
+    repository.push(("branch", if given.get("main_branch") is .Some(it) { it.twin() } else { projects.yaml.Value.Text("main") }))
+    repository.append_move(only(given, ["merge"]))
+    let text: Vec<(str, projects.yaml.Value)> = [("repositories", .List([projects.yaml.group(move repository)]))]
+    if of_gate(given, "verify", "where") is .Some(place) { text.push(("where", place.twin())) }
+    text.append_move(only(given, PROJECT.to_vec()))
+
+    let of_gates: Vec<(str, projects.yaml.Value)> = []
+    for name in projects.settings.SCRIPTS {
+        if of_gate(given, name, "silence_minutes") is .Some(it) { of_gates.push((name.clone(), projects.yaml.group([("silence_minutes", it.twin())]))) }
+    }
+    of_gates.append_move(only(given, ["tools"]))
+
+    let scripts: Vec<(str, str)> = []
+    for name in projects.settings.SCRIPTS {
+        let usual: Option<str> = if name == "check" { .Some("just check") } else { .None }
+        let command = if of_gate(given, name, "command") is .Some(it) { it.as_text() } else { usual }
+        if command is .Some(it) { scripts.push((name.clone(), "cd ${project.name} || exit 1\n$it")) }
+    }
+    projects.settings.write_project(project, projects.yaml.written(projects.yaml.group(move text)), .Some(projects.yaml.written(projects.yaml.group(move of_gates))), scripts)?
+}
+
+/// What the settings of before have for this gate.
+priv fn of_gate(given: projects.yaml.Value, gate: str, name: str) -> Option<view projects.yaml.Value> {
+    let .Some(gates) = given.get("gates") else { return .None }
+    let .Some(its) = gates.get(gate) else { return .None }
+    its.get(name)
+}
+
+priv fn only(given: projects.yaml.Value, names: Vec<str>) -> Vec<(str, projects.yaml.Value)> {
+    let found: Vec<(str, projects.yaml.Value)> = []
+    for name in names { if given.get(name) is .Some(it) { found.push((name.clone(), it.twin())) } }
+    found
+}
+
+priv fn text_or(given: projects.yaml.Value, name: str, usual: str) -> str {
+    let there: Option<str> = if given.get(name) is .Some(it) { it.as_text() } else { .None }
+    there ?? usual.clone()
+}
+
+// ---- a project in a folder ------------------------------------------------------------------------------------------
+
+/// Its main is fetched once more. The folder itself stays as it is, from now on for good.
+priv fn remember_the_folder(project: sys.ProjectHome, folder: str, main: str, prefix: str) needs { projects.Here } fails { repo.Failed } {
+    let central = repo.Central.new(project.repo(), folder, main, prefix, repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+    central.make_ready()?
+    central.sync() catch { f => if !(f.is_of_git() || f is .Unreachable { .. }) { fail f } } // it's gone, so what was fetched last counts
+    if central.commit(central.main)? is .Some(there) { central.sets(IN_FOLDER, there)? }
+}
+
+/// What the remote that you named doesn't have of the folder. None: it has everything, and is never asked again.
+pub fn lacks(central: repo.Central) -> Option<str> needs { repo.Here } fails { repo.Failed } {
+    let .Some(there) = central.commit(IN_FOLDER)? else { return .None }
+    let main = central.main_branch.clone()
+    let _ = central.reach(["fetch", "--quiet", "--no-tags", "--", central.project.clone(), "+refs/heads/$main:$COMING"])?
+    if !central.contains(COMING, there)? {
+        return .Some("$main of ${central.project} doesn't have what $main has in the folder. Push $there there first")
+    }
+    central.drop(COMING)?
+    central.drop(IN_FOLDER)?
+    .None
+}
+
+// ---- the commits ----------------------------------------------------------------------------------------------------
+
+/// What the lines in the messages say about the commits of open epics gets into the database, once.
+pub fn read_the_lines(project: sys.ProjectHome, there: store.Store, central: repo.Central) needs { repo.Here, lite.Sqlite } fails {
+    repo.Failed
+    lite.Refused
+} {
+    if !sys.exists(std.path.join(project.settings(), OLD)) { return }
+    if !there.db.rows("SELECT 1 FROM commit_fact LIMIT 1", [])?.is_empty() { return }
+    let commits = central.of_branches()?
+    there.transaction() { db =>
+        let query = """
+            INSERT INTO commit_fact (repository, sha, ticket, work, employee, unfinished, fix)
+            SELECT ?1, ?2, t.id, ?4, ?5, ?6, ?7 FROM ticket t JOIN ticket e ON e.id = t.epic
+            WHERE t.id = ?3 AND e.state NOT IN ('done', 'cancelled') AND (?4 IS NULL OR EXISTS (SELECT 1 FROM work WHERE id = ?4))
+            """
+        for commit in commits {
+            let .Some(made) = commit.made.clone() else { continue }
+            db.change(query, [
+                .Text(central.name.clone())
+                .Text(commit.id.clone())
+                .Int(made.ticket)
+                if made.work is .Some(work) { .Int(work) } else { .Null }
+                if made.employee is .Some(name) { .Text(name.clone()) } else { .Null }
+                .Int(if made.unfinished { 1 } else { 0 })
+                if made.fixes.is_empty() { .Null } else { .Text(std.text.join(made.fixes, "\n")) }
+            ])?
+        }
+    }?
+}

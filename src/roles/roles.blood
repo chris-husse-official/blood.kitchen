@@ -1,0 +1,165 @@
+/// What each role does in a run, by the kind of its work: what it's asked, and its commands.
+namespace roles
+
+/// What everything here needs.
+pub bundle Here = { run.Run, repo.Here, lite.Sqlite }
+
+/// What somebody does for a ticket.
+pub struct Job {
+    pub does: Does
+    pub work: core.Work
+    pub ticket: core.Shown
+    pub employee: projects.settings.Employee
+    /// Of its run.
+    pub number: i64
+    /// How the last run for this ticket ended, if nothing was handed in.
+    pub before: Option<str> = .None
+}
+
+/// Where a dev lead adds to what the project requires.
+pub fn settings_of(home: sys.ProjectHome, settings: projects.settings.Settings) -> repo.SettingsRepository needs { repo.Here, std.sys.Env } {
+    let person = if settings.author is .Some(one) { Option.Some(repo.Person { name: one.name.clone(), address: one.address.clone() }) } else { repo.person_of_machine() }
+    repo.SettingsRepository.new(home.of.settings(), .None, .None, person)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Does {
+    /// The coder.
+    Builds
+    /// The dev lead.
+    Plans
+    ReviewsCode
+    Decides
+    /// The QA lead.
+    ReviewsTests
+    /// The product manager.
+    Starts
+    ReviewsEpic
+    AnswersAboutEpics
+    Solves
+    ChangesStories
+    /// The CI agent.
+    Fixes
+    /// All others who were asked something.
+    Answers
+}
+
+/// What a ticket waits for. Plain code does all that isn't in `does`.
+@derive(Copy, Eq, Show)
+pub enum Kind { Task, Review, Plan, Start, Conflict, Stories, Question, Ci, Main, Suite, ProjectCi, Draft, Release, Merge, Decision, Wake, Session }
+
+/// As it's saved with what is halted.
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Task => "task"
+        .Review => "review"
+        .Plan => "plan"
+        .Start => "start"
+        .Conflict => "conflict"
+        .Stories => "stories"
+        .Question => "question"
+        .Ci => "ci"
+        .Main => "main"
+        .Suite => "suite"
+        .ProjectCi => "project_ci"
+        .Draft => "draft"
+        .Release => "release"
+        .Merge => "merge"
+        .Decision => "decision"
+        .Wake => "wake"
+        .Session => "session"
+    }
+}
+
+/// What `Kind.word` says.
+pub fn kind_named(word: str) -> Option<Kind> {
+    let all: [Kind; 17] = [.Task, .Review, .Plan, .Start, .Conflict, .Stories, .Question, .Ci, .Main, .Suite, .ProjectCi, .Draft, .Release, .Merge, .Decision, .Wake, .Session]
+    for one in all { if one.word() == word { return .Some(one) } }
+    .None
+}
+
+/// A reading one, or none.
+pub fn Kind.is_without_worktree(k: Kind) -> bool { k is .Plan | .Question | .Release | .Merge | .ProjectCi | .Draft }
+
+/// They take turns in CI's worktree.
+pub fn Kind.is_in_ci(k: Kind) -> bool { k is .Suite | .Ci }
+
+/// What this role does for a ticket that waits for it there. None: nothing that is started for it yet.
+pub fn kind_of(role: str, level: flow.Level, state: flow.State) -> Option<Kind> {
+    if role == core.SWARM && level == .Epic && state == .InProgress { return .Some(.Main) }
+    if role == core.OWNER || role == core.SWARM { return .None }
+    match state {
+        .Blocked => .Some(.Question)
+        .CodeReview => if role == core.DEV_LEAD { .Some(.Review) } else { .None }
+        .QaReview => if role == core.QA_LEAD { .Some(.Review) } else { .None }
+        .ProductReview => if role == core.PRODUCT_MANAGER { .Some(.Review) } else { .None }
+        // plain code does these first, and the loop knows how far it is. A CI agent only starts once something has failed
+        .Ci => if role == core.CI_AGENT && level != .Story { .Some(.Suite) } else { .None }
+        .Release => if role == core.CI_AGENT && level == .Epic { .Some(.Release) } else { .None }
+        .Ready => if role == core.CODER && level == .Task { .Some(.Task) } else if role == core.PRODUCT_MANAGER && level == .Epic { .Some(.Start) } else { .None }
+        .InProgress => {
+            if role == core.CODER && level == .Task { return .Some(.Task) }
+            if role == core.DEV_LEAD && level != .Task { return .Some(.Plan) }
+            // or the stories, as the loop knows
+            if role == core.PRODUCT_MANAGER && level == .Epic { .Some(.Conflict) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// None: that is for plain code.
+pub fn does(kind: Kind, role: str) -> Option<Does> {
+    match kind {
+        .Task => .Some(.Builds)
+        .Review => if role == core.PRODUCT_MANAGER { .Some(.ReviewsEpic) } else if role == core.DEV_LEAD { .Some(.ReviewsCode) } else { .Some(.ReviewsTests) }
+        .Plan => .Some(.Plans)
+        .Start => .Some(.Starts)
+        .Conflict => .Some(.Solves)
+        .Stories => .Some(.ChangesStories)
+        .Question => if role == core.PRODUCT_MANAGER { .Some(.AnswersAboutEpics) } else if role == core.DEV_LEAD { .Some(.Decides) } else { .Some(.Answers) }
+        .Ci => .Some(.Fixes)
+        _ => .None
+    }
+}
+
+/// Its commands, in the order in which a refusal names them.
+pub fn commands(does: Does, level: flow.Level) -> Vec<str> {
+    let chat: Vec<str> = ["message", "thread", "search", "react"]
+    let all: Vec<str> = ["ticket", "note", "ask"]
+    all.append_cloned(chat)
+    match does {
+        .Builds => both(all, ["check", "hand-in"])
+        .Plans => both(both(["plan"], all), ["require"])
+        .ReviewsCode => both(both(if level == .Epic { ["plan", "review"] } else { ["review"] }, all), ["require"])
+        .ReviewsTests => both(both(["review"], all), ["check"])
+        .ReviewsEpic => both(both(["review"], all), ["protect", "agreed", "epic", "order", "cancel"])
+        .Starts => both(["start", "protect", "agreed", "epic", "order", "cancel"], all)
+        .Solves => both(["protect", "epic", "order", "cancel"], all)
+        .ChangesStories => both(all, ["epic", "order", "cancel", "turn-down", "protect"])
+        .Answers => both(["answer", "pass", "ticket", "note"], chat)
+        .AnswersAboutEpics => both(both(["answer", "pass", "ticket", "note"], chat), ["epic", "order", "cancel"])
+        .Decides => {
+            let its = both(both(["answer", "pass", "ticket", "note"], chat), ["require"])
+            if level == .Task { its.push("replace") }
+            its
+        }
+        .Fixes => both(["verify", "run", "hand-in", "again", "problems"], all)
+    }
+}
+
+priv fn both(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let all = first.clone()
+    all.append_cloned(second)
+    all
+}
+
+/// Minutes.
+pub fn limit(does: Does, level: flow.Level, limits: projects.settings.Limits) -> i64 {
+    match does {
+        .Builds => limits.coder
+        .Plans | .Starts | .ChangesStories => limits.plan
+        .Fixes => limits.ci
+        .Decides => if level == .Task { limits.plan } else { limits.answer }
+        _ => limits.answer
+    }
+}

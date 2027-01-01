@@ -1,0 +1,328 @@
+/// Sessions of employees: what one is about, what it holds, and what counts as handled.
+namespace tests.chat
+
+fn Talk.wait_of(mut t: Talk, employee: str) -> chat.SessionWait needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} { t.waits(employee)? ?? fail core.not_allowed("$employee has no reason to wake up") }
+
+test "sessions: a session gets all that is new" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.says(LEAD, "#dev", "The cache is in")?
+        let _ = t.says(CODER, "#dev", "I'm on it")? // its own
+        let _ = t.you("#product", "A wish")? // which it doesn't follow
+        let _ = t.you("#general", "Hello")?
+        let asked = t.you("ticket", "@coder, how is it going?")?
+        assert t.new_for(CODER)? == ["The cache is in", "Hello", "@coder, how is it going?"]
+        assert t.wait_of(CODER)?.must == [asked]
+        let run = t.session(CODER)?
+        t.ends(run, .HandedIn)?
+        assert t.awake()? == [PM]
+        let _ = t.you("ticket", "@coder, and now?")?
+        assert t.new_for(CODER)? == ["@coder, and now?"]
+    }
+}
+
+test "sessions: two sessions of one employee are in different threads" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let first = t.you("#dev", "@coder, how is it going?")?
+        let _ = t.session(CODER)?
+        let _ = t.you("$first", "@coder, hello?")?
+        assert t.awake()?.is_empty() // that comes after the session
+        let second = t.you("#dev", "@coder, something else")?
+        assert t.new_for(CODER)? == ["@coder, something else"]
+        let _ = t.session(CODER)?
+        let third = t.you("ticket", "@coder, and this")?
+        for message in [first, second] { assert t.why(.StartsSession(CODER.clone(), [third, message])) == "one-session-in-a-thread" }
+        let _ = t.session(CODER)?
+        let _ = t.you("$first", "@dev-lead, you too")?
+        let _ = t.session(LEAD)? // somebody else can be there meanwhile
+    }
+}
+
+test "sessions: what comes during a session starts the next one" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "@coder, how is it going?")?
+        let run = t.session(CODER)?
+        let _ = t.you("$thread", "@coder, and when is it done?")?
+        t.ends(run, .HandedIn)?
+        assert t.new_for(CODER)? == ["@coder, and when is it done?"]
+        assert t.all("SELECT employee, message, run FROM chat_handled")? == ["coder|$thread|$run"]
+        assert t.all("SELECT * FROM chat_holds")?.is_empty()
+    }
+}
+
+/// A call can choose somebody who has read the message meanwhile.
+test "sessions: what was shown in a session wakes nobody again" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.says(LEAD, "#dev", "The import still reads it")?
+        let call = t.call_starts()?
+        let _ = t.you("#dev", "@coder, look")?
+        let run = t.session(CODER)?
+        t.ends(run, .HandedIn)?
+        t.call_ends(call, .HandedIn, [(message, [CODER.clone()])])?
+        assert t.awake()?.is_empty()
+    }
+}
+
+test "sessions: newer messages are shown before an answer is saved" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "@coder, how is it going?")?
+        let run = t.session(CODER)?
+        let first = t.says(LEAD, "$thread", "It's nearly done")?
+        let second = t.you("$thread", "Good")?
+        let answer = "Nearly done"
+        let newest = try {
+            let _ = t.says_in(run, CODER, "$thread", answer)?
+            let none: Vec<i64> = []
+            none
+        } catch {
+            chat.Newer { messages } => numbers(messages)
+            _ => ?
+        }
+        assert newest == [first, second]
+        assert !texts(t.messages("$thread")?).contains(answer)
+        let _ = t.says_in(run, CODER, "$thread", answer)?
+        let _ = t.says_in(run, CODER, "$thread", "And tested")? // its own are no news
+        assert texts(t.messages("$thread")?) == ["@coder, how is it going?", "It's nearly done", "Good", answer, "And tested"]
+        t.ends(run, .HandedIn)?
+        let handled = t.all("SELECT message FROM chat_handled WHERE employee = 'coder' ORDER BY message")?
+        assert handled == ["$thread", "$first", "$second"]
+    }
+}
+
+test "sessions: a refused message shows nothing new" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "@coder, how is it going?")?
+        let run = t.session(CODER)?
+        let last = t.you("$thread", "Hello?")?
+        assert t.why(.Says(run, CODER.clone(), "$thread", "@bob, look")).contains("nobody has the tag")
+        assert t.why(.Says(run, CODER.clone(), "$thread", "Look")) == "there are messages that you haven't seen yet: $last"
+    }
+}
+
+/// What the employee has handled before isn't new, and a new thread has nothing new.
+test "sessions: a session reads a thread before it writes there" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let known = t.you("#dev", "@coder, how is it going?")?
+        let before = t.session(CODER)?
+        t.ends(before, .HandedIn)?
+        let other = t.you("#product", "A wish")?
+        let _ = t.you("$known", "@coder, go on")?
+        let run = t.session(CODER)?
+        let _ = t.says_in(run, CODER, "$known", "Yes")?
+        let _ = t.says_in(run, CODER, "#dev", "A new thread")?
+        let there = t.place("$other")?
+        assert numbers(t.ch.newer(t.c, run, there)?) == [other]
+        assert t.ch.newer(t.c, run, there)?.is_empty()
+        assert t.ch.newer(t.c, run, in_channel("dev"))?.is_empty()
+        let _ = t.says_in(run, CODER, "$other", "That's quick to build")?
+    }
+}
+
+test "sessions: a failed session is tried again" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#dev", "@coder, how is it going?")?
+        for minutes in [1i64, 5] {
+            let run = t.session(CODER)?
+            t.ends(run, .Failed)?
+            let there = t.wait_of(CODER)?
+            assert there.not_before == from_now(60 * minutes)
+            assert texts(there.messages) == ["@coder, how is it going?"]
+            passes(60 * minutes)
+        }
+        let run = t.session(CODER)?
+        t.ends(run, .Failed)?
+        passes(86400)
+        assert t.awake()?.is_empty()
+        let _ = t.you("#dev", "@coder, hello?")? // which takes along what was given up
+        let there = t.wait_of(CODER)?
+        assert there.not_before.is_none() && there.messages.len() == 2 && there.must.len() == 2
+    }
+}
+
+test "sessions: the next start tries a session again" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#dev", "@coder, how is it going?")?
+        for _ in 0..3 {
+            let run = t.session(CODER)?
+            t.ends(run, .Failed)?
+            passes(600)
+        }
+        assert t.awake()?.is_empty()
+        t.starts_again()?
+        assert t.awake()? == [CODER]
+    }
+}
+
+test "sessions: the failures of one employee don't hold up another" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#dev", "@coder and @dev-lead, look")?
+        let run = t.session(CODER)?
+        t.ends(run, .Failed)?
+        assert t.wait_of(LEAD)?.not_before.is_none()
+    }
+}
+
+test "sessions: an interrupted session is no try" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#dev", "@coder, how is it going?")?
+        for _ in 0..4 {
+            let _ = t.session(CODER)?
+            t.starts_again()?
+            let there = t.wait_of(CODER)?
+            assert there.not_before.is_none() && there.messages.len() == 1
+        }
+    }
+}
+
+test "sessions: a clock that was put back delays a session by its pause at most" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#dev", "@coder, how is it going?")?
+        let run = t.session(CODER)?
+        t.ends(run, .Failed)?
+        t.is_put_back()?
+        let until = from_now(60)
+        for _ in 0..3 {
+            assert t.wait_of(CODER)?.not_before == until
+            passes(10)
+        }
+    }
+}
+
+test "sessions: what a session is started with" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.you("#dev", "@coder, how is it going?")?
+        let wrong: Vec<(str, Vec<i64>, str)> = [
+            ("Bob", [message], "no employee Bob")
+            (CODER.clone(), [], "about messages")
+            (CODER.clone(), [message, 999], "no message 999")
+        ]
+        for one in wrong { assert t.why(.StartsSession(one.0.clone(), one.1.clone())).contains(one.2) }
+        let run = t.ch.start_session(mut t.c, "once", facts(), CODER, [message], .None)?
+        assert t.ch.start_session(mut t.c, "once", facts(), CODER, [message], .None)? == run
+        assert t.all("SELECT chat, role, employee, ticket FROM run WHERE ended IS NULL")? == ["session|coder|coder|"]
+    }
+}
+
+test "sessions: only its own session writes for an employee" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "@coder and @dev-lead, look")?
+        let run = t.session(CODER)?
+        for (author, number) in [(LEAD, run), (CODER, 999i64)] {
+            assert t.why(.Says(number, author.clone(), "$thread", "Hello")) == "$author has no run $number that is still going on"
+        }
+        t.ends(run, .HandedIn)?
+        assert t.why(.Says(run, CODER.clone(), "$thread", "Hello")).contains("still going on")
+        assert t.why(.Newer(run, "$thread")).contains("still going on")
+        assert t.why(.EndsSession(run, ending("again", run, .Failed))).contains("has ended already")
+        assert t.awake()? == [LEAD]
+    }
+}
+
+// ---- what still needs an answer, and what is done already -----------------------------------------------------------
+
+fn Talk.unanswered(t: Talk, run: i64) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } { numbers(t.ch.unanswered(t.c, run)?) }
+
+/// Whatever it was tagged in and has seen, wherever nobody of its sessions wrote afterwards.
+test "sessions: what a session still has to answer" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.says(LEAD, "#dev", "The cache is in")?
+        let first = t.you("#dev", "@coder, how is it going?")?
+        let second = t.you("ticket", "@coder, and here?")?
+        let run = t.session(CODER)?
+        assert t.unanswered(run)? == [first, second]
+        let _ = t.says(CODER, "$first", "I build")? // what it says while it works on something else is no answer
+        assert t.unanswered(run)? == [first, second]
+        let _ = t.says_in(run, CODER, "$first", "Well")?
+        assert t.unanswered(run)? == [second]
+        let again = t.you("$first", "@coder, really?")?
+        assert t.unanswered(run)? == [second] // which it doesn't know yet
+        let read = numbers(t.ch.read(t.c, run, t.place("$first")?)?)
+        assert read[read.len() - 1] == again
+        assert t.unanswered(run)? == [second, again]
+        t.ends(run, .Failed)?
+        passes(60)
+        let later = t.session(CODER)?
+        assert t.unanswered(later)? == [second, again]
+        let _ = t.says_in(later, CODER, "$second", "Here too")?
+        t.ends(later, .Interrupted)?
+        let last = t.session(CODER)?
+        assert t.unanswered(last)? == [again]
+    }
+}
+
+test "sessions: reading a thread of another session takes nothing from it" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let first = t.you("#dev", "@coder, how is it going?")?
+        let other = t.session(CODER)?
+        let _ = t.you("ticket", "@coder, and here?")?
+        let run = t.session(CODER)?
+        let newest = t.you("$first", "@coder, hello?")?
+        assert numbers(t.ch.read(t.c, run, t.place("$first")?)?) == [first, newest]
+        t.ends(run, .HandedIn)?
+        assert t.unanswered(other)? == [first]
+        t.ends(other, .HandedIn)?
+        assert t.new_for(CODER)? == ["@coder, hello?"]
+    }
+}
+
+test "sessions: what a session that broke off has done" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "@coder, how is it going?")?
+        let run = t.session(CODER)?
+        assert t.ch.begun(t.c, run)?.is_empty()
+        let given = post(CODER, t.place("$thread")?, "Well")
+        given.id = "chat-$run-message-1"
+        given.run = .Some(run)
+        let _ = t.hand(.Post(given))?
+        given = post(CODER, in_channel("general"), "Hello")
+        given.id = "chat-$run-message-2"
+        given.run = .Some(run)
+        let number = t.hand(.Post(given))?
+        t.ends(run, .Interrupted)?
+        let later = t.session(CODER)?
+        let done = t.ch.begun(t.c, later)?
+        assert done.len() == 2 && done[0].contains("in thread $thread of #dev: Well")
+        assert done[1] == "wrote message $number, in #general: Hello"
+        t.ends(later, .HandedIn)?
+        let _ = t.you("#general", "@coder, something else")?
+        let last = t.session(CODER)?
+        assert t.ch.begun(t.c, last)?.is_empty()
+    }
+}

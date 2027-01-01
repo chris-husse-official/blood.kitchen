@@ -1,0 +1,454 @@
+/// Where a project is: on GitHub, or on any other remote. The swarm works with both in the same way.
+///
+/// Either can be away for hours. That is noticed here, with everything that is asked. It says nothing about any epic.
+namespace run
+
+pub const GITHUB: str = "GitHub"
+
+/// In milliseconds. Tests have shorter ones.
+@derive(Copy)
+pub struct Pauses {
+    /// After the first failure. Each one is twice as long as the one before.
+    pub first: i64 = 5000
+    pub longest: i64 = 300000
+    /// As long as it can take until the news comes that somebody else has pushed.
+    pub news: i64 = 60000
+}
+
+/// One repository of the project.
+pub struct There {
+    pub name: str
+    /// How its service is called.
+    pub at: str
+    /// On GitHub, such as `acme/shop`. None: it's on a remote that nothing more is known of. Then its merge requests are
+    /// only here, and the swarm only changes main there.
+    pub on_github: Option<str> = .None
+}
+
+/// Why an epic isn't merged by its service, how often in a row, and when the next try can be.
+struct Refusal { why: str, times: i64, until: i64 }
+
+struct Waits {
+    only_here: Set<str> = Set.new()
+    said: Set<str> = Set.new()
+    put_off: Map<i64, (i64, i64)> = Map.new() // epics in CI: the last pause, and when it's over
+    refused: Map<i64, Refusal> = Map.new() // epics in Release
+}
+
+/// All repositories of a project, there where they are, and what waits for them. Several threads can use it.
+pub struct Service {
+    /// The first one is the project's first one, and the only one of most.
+    pub there: Vec<There>
+    pub pauses: Pauses
+    /// While main is compared with what the swarm knows, nothing is merged there, and the other way round.
+    pub moving_main: sys.Turn
+    priv waits: std.sync.Mutex<Waits>
+}
+
+pub fn Service.new(there: Vec<There>, pauses: Pauses) -> Service needs { sys.Linux } {
+    Service { there: there.clone(), pauses, moving_main: sys.Turn.new(), waits: std.sync.Mutex.new(Waits {}) }
+}
+
+pub fn Service.close(move s: Service) {
+    let Service { waits, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move waits)
+}
+
+/// Those of a project. `on_github`: the name there of each that is, by its name in the project. `gates`: the settings
+/// repository has something for it.
+pub fn there_of(settings: projects.settings.Settings, on_github: Vec<(str, str)>, gates: bool) -> Vec<There> {
+    let found: Vec<There> = []
+    for one in settings.repositories {
+        let its = on_github.find { other => other.0 == one.name }
+        found.push(There {
+            name: one.name.clone()
+            at: if its.is_some() { GITHUB.clone() } else { repo.host(one.address) }
+            on_github: if its is .Some(pair) { .Some(pair.1.clone()) } else { .None }
+        })
+    }
+    if gates { found.push(There { name: repo.GATES.clone(), at: "The settings repository" }) }
+    found
+}
+
+pub fn Service.of(s: Service, repository: str) -> There { s.there.find({ one => one.name == repository }).unwrap_or(There { name: repository.clone(), at: "" }) }
+
+/// The name of the project's first repository. What says nothing else is about that one, and drafts are only there.
+pub fn Service.repository(s: Service) -> str { s.there[0].name.clone() }
+
+pub fn Service.is_on_github(s: Service, repository: str) -> bool { s.of(repository).on_github.is_some() }
+
+pub fn Service.on_github(s: Service) -> Vec<str> { [one.name.clone() for one in s.there if one.on_github.is_some()] }
+
+/// For trying something again and again while its service can't be reached, or doesn't let the swarm in:
+///
+///     let p = s.patience(stop)
+///     while p.goes_on() { return .Some(call() catch { away => continue }) }
+pub struct Patience { stop: sys.Stop, wait: i64, longest: i64, tries: u64 }
+
+pub fn Service.patience(s: Service, stop: sys.Stop) -> Patience { Patience { stop, wait: s.pauses.first, longest: s.pauses.longest, tries: 0 } }
+
+/// Waits before every try but the first one. False: it was stopped.
+pub fn Patience.goes_on(mut p: Patience) -> bool needs { sys.Linux } {
+    if p.tries > 0 {
+        let _ = p.stop.waits(p.wait)
+        p.wait = std.num.min(p.wait * 2, p.longest)
+    }
+    p.tries += 1
+    !p.stop.is_set()
+}
+
+/// Its work in CI has ended, since the service can't be reached or doesn't let the swarm in. That's instead of
+/// `patiently`, because whoever waits there keeps CI's only worktree from all others. The pauses are the same.
+pub fn Service.put_off(s: Service, epic: i64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    s.waits.with { mut w =>
+        let wait = if w.put_off.get_view(epic) is .Some(before) { std.num.min(before.0 * 2, s.pauses.longest) } else { s.pauses.first }
+        w.put_off.insert(epic, (wait, now + wait * 1000000))
+    }
+}
+
+/// The service did what its work in CI needed, so the next pause is a short one again.
+pub fn Service.went_through(s: Service, epic: i64) { s.waits.with { mut w => let _ = w.put_off.remove(epic) } }
+
+/// When its work in CI can be tried again. None: at once.
+pub fn Service.not_before(s: Service, epic: i64) -> Option<std.time.Timestamp> {
+    s.waits.with { mut w => if w.put_off.get_view(epic) is .Some(one) { Option.Some(std.time.Timestamp { ns: one.1 }) } else { .None } }
+}
+
+/// The service doesn't merge it. Gives back how often in a row that was the reason. The epic is back in Release in no time
+/// when nothing has changed, so the pauses before the next try grow.
+pub fn Service.refused(s: Service, epic: i64, why: str) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    s.waits.with { mut w =>
+        let times = if w.refused.get_view(epic) is .Some(before) && before.why == why { before.times + 1 } else { 1 }
+        let wait = s.pauses.first
+        for _ in 1..times { wait = std.num.min(wait * 2, s.pauses.longest) }
+        w.refused.insert(epic, Refusal { why: why.clone(), times, until: now + std.num.min(wait, s.pauses.longest) * 1000000 })
+        times
+    }
+}
+
+/// When its merge can be tried again. None: at once.
+pub fn Service.merge_not_before(s: Service, epic: i64) -> Option<std.time.Timestamp> {
+    s.waits.with { mut w => if w.refused.get_view(epic) is .Some(one) { Option.Some(std.time.Timestamp { ns: one.until }) } else { .None } }
+}
+
+/// Whether nobody has said it yet. The same is tried again and again, and it's only said once.
+pub fn Service.is_new(s: Service, trouble: str) -> bool { s.waits.with { mut w => w.said.insert(trouble.clone()) } }
+
+pub fn Service.is_over(s: Service, trouble: str) { s.waits.with { mut w => let _ = w.said.remove(trouble) } }
+
+/// The suite of this commit runs on this machine, since the project's CI doesn't.
+pub fn Service.runs_only_here(s: Service, commit: str) { s.waits.with { mut w => let _ = w.only_here.insert(commit.clone()) } }
+
+pub fn Service.is_only_here(s: Service, commit: str) -> bool { s.waits.with { mut w => w.only_here.contains(commit) } }
+
+/// Nothing of a finished epic stays there. Again, it changes nothing. Gives back the repositories where its branch has
+/// commits of somebody else, so that it stays.
+pub fn Service.leave(s: Service, w: repo.Worktrees, epic: i64, merged: bool) -> Vec<str> needs { hub.MergeRequests, repo.Here } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+} {
+    let stays: Vec<str> = []
+    for one in s.there {
+        if one.on_github.is_none() { continue }
+        if !merged { hub.MergeRequests.close(one.name, epic)? }
+        let .Some(branch) = hub.MergeRequests.branch(one.name, epic)? else { continue } // it was never there
+        let remote = repo.Remote.new(w.one(one.name).central)
+        let .Some(at) = remote.at(branch.name)? else { continue }
+        if !branch.ours.contains(at) || !remote.delete(branch.name, at)? { stays.push(one.name.clone()) }
+    }
+    stays
+}
+
+// ---- whether it answers ---------------------------------------------------------------------------------------------
+
+/// What was noticed with everything that a project's services were asked, by any thread.
+pub shareable service Contact {
+    /// `way`: what can fail alone: `api` and `git`, with the name of each repository. `service`: what was asked, unless it's
+    /// the project's own.
+    fn noted(way: str, said: projects.outages.Said, service: Option<str>) -> ()
+    fn now() -> projects.outages.Contact
+}
+
+pub layer Contact.Kept: Contact needs { std.sys.Clock } {
+    let all: std.sync.Mutex<projects.outages.Contact> = no_contact()
+    defer no_contact_more(move all)
+    fn noted(way: str, said: projects.outages.Said, service: Option<str>) -> () { note(all, way, said, service) }
+    fn now() -> projects.outages.Contact { all.with { mut c => c.clone() } }
+}
+
+priv fn no_contact() -> std.sync.Mutex<projects.outages.Contact> { std.sync.Mutex.new(projects.outages.Contact {}) }
+
+priv fn no_contact_more(move all: std.sync.Mutex<projects.outages.Contact>) { let _ = std.sync.Mutex.into_inner(move all) }
+
+priv fn note(all: std.sync.Mutex<projects.outages.Contact>, way: str, said: projects.outages.Said, service: Option<str>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    all.with { mut c => c.noted(way, said, service, now) }
+}
+
+/// What Git heard. `ways`: for each address the name of its repository, and its service unless that's the project's own.
+pub layer repo.Heard.OfProject(ways: Vec<(str, str, Option<str>)>): repo.Heard needs { Contact } {
+    fn noted(address: str, wrong: Option<repo.Failed>) -> () { heard(ways, address, wrong) }
+}
+
+priv fn heard(ways: Vec<(str, str, Option<str>)>, address: str, wrong: Option<repo.Failed>) needs { Contact } {
+    let .Some(its) = ways.find({ one => one.0 == address }) else { return }
+    let said: projects.outages.Said = match wrong {
+        .Some(repo.Failed.Unreachable { why }) => .Away(why.clone())
+        .Some(repo.Failed.SignInRefused { why, damaged, .. }) => if damaged { .Damaged(why.clone()) } else { .SignIn(why.clone()) }
+        _ => .Yes
+    }
+    Contact.noted("git ${its.1}", said, its.2)
+}
+
+/// For `repo.Heard.OfProject`.
+pub fn Service.ways(s: Service, w: repo.Worktrees) -> Vec<(str, str, Option<str>)> {
+    [(one.central.project.clone(), one.name.clone(), s.elsewhere(one.name)) for one in w.each]
+}
+
+/// How its service is called, when that isn't the project's own.
+pub fn Service.elsewhere(s: Service, repository: str) -> Option<str> {
+    let at = s.of(repository).at
+    if at == s.there[0].at { .None } else { .Some(at) }
+}
+
+/// What GitHub is asked in a project, with the tokens that all share.
+pub layer hub.api.SignIn.OfProject(s: view Service): hub.api.SignIn needs { hub.token.Shared, Contact } {
+    fn token(there: str) -> str fails { hub.Failed } { hub.token.Shared.token(there)? }
+    fn forget(token: str) -> () { hub.token.Shared.forget(token) }
+    fn noted(there: str, wrong: Option<hub.Failed>) -> () { heard_api(s, there, wrong) }
+}
+
+priv fn heard_api(s: Service, there: str, wrong: Option<hub.Failed>) needs { Contact } {
+    let said: projects.outages.Said = match wrong {
+        .Some(hub.Failed.Unreachable { why }) => .Away(why.clone())
+        .Some(hub.Failed.SignInRefused { why, how, .. }) => if how == .AllDamaged { .Damaged(why.clone()) } else { .SignIn(why.clone()) }
+        _ => .Yes
+    }
+    Contact.noted("api $there", said, if s.there[0].on_github.is_some() { .None } else { .Some(GITHUB.clone()) })
+}
+
+// ---- the merge requests of all repositories -------------------------------------------------------------------------
+
+/// What a thread has open for them. A project without any on GitHub has nothing in `heard`, and one with all of them there
+/// nothing in `here`.
+pub linear struct Requests { pub heard: hub.heard.Heard, pub here: lite.Db }
+
+const NO_FILE: str = ":memory:"
+
+pub fn Service.open(s: Service, home: sys.ProjectHome) -> Requests needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused, std.sys.IoError } {
+    let first = s.repository()
+    let on_github = s.on_github().len()
+    let heard = hub.heard.open(if on_github > 0 { home.github() } else { NO_FILE }, first)?
+    errdefer heard.close()
+    Requests { heard, here: hub.stand_in.open(if on_github < s.there.len() { home.merge_requests() } else { NO_FILE }, first)? }
+}
+
+pub fn Requests.close(move r: Requests) needs { lite.Sqlite } {
+    let Requests { heard, here } = move r
+    heard.close()
+    here.close()
+}
+
+/// How GitHub merges, as the settings of a project say it.
+pub fn repositories_of(s: Service, settings: projects.settings.Settings) -> Vec<hub.github.Repository> {
+    let found: Vec<hub.github.Repository> = []
+    for one in settings.repositories {
+        let .Some(there) = s.of(one.name).on_github else { continue }
+        found.push(hub.github.Repository {
+            name: one.name.clone()
+            there: there.clone()
+            main: one.branch.clone()
+            how: if one.merge == .Commit { .Commit } else { .Rebase }
+            prefix: settings.branch_prefix.clone()
+        })
+    }
+    found
+}
+
+/// Of an epic, whose commits are versions of all repositories. What somebody else has pushed is no version, so that stays
+/// a commit. So does what main becomes, since it does so only there.
+pub layer hub.MergeRequests.OfProject(s: view Service, w: view repo.Worktrees, g: view hub.github.GitHub, r: view Requests): hub.MergeRequests needs { hub.github.There, hub.Remote, repo.Here } {
+    fn open(repository: str, id: str, epic: i64, given: hub.Opening) -> str fails { hub.Failed, lite.Refused } {
+        let its = hub.Opening { commit: pushed(w, repository, epic, given.commit)?, base: commit_in(w, given.base, repository)?, ..given.clone() }
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.open(repository, id, epic, its)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.open(repository, id, epic, its)? }
+        }
+    }
+    fn sources() -> Vec<str> {
+        let found: Vec<str> = []
+        if (s.there.any { one => one.on_github.is_some() }) { found.push(hub.github.SOURCE.clone()) }
+        if (s.there.any { one => one.on_github.is_none() }) { found.push(hub.stand_in.SOURCE.clone()) }
+        found
+    }
+    fn listen(source: str, after: i64) -> Vec<hub.News> fails { lite.Refused } {
+        let all = if source == hub.github.SOURCE { r.heard.listen(after)? } else { hub.stand_in.news(r.here, after)? }
+        // the repository of others isn't in the project any more
+        [understood(w, one) for one in all if s.there.any { its => its.name == one.repository }]
+    }
+    fn reply(repository: str, id: str, epic: i64, to: i64, text: str) -> () fails { hub.Failed, lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.reply(repository, id, epic, to, text)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.reply(repository, id, epic, to, text)? }
+        }
+    }
+    fn merge(repository: str, id: str, epic: i64, commit: str, base: str) -> hub.Merge fails { hub.Failed, lite.Refused } {
+        let (its, before) = (commit_in(w, commit, repository)?, commit_in(w, base, repository)?)
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.merge(repository, id, epic, its, before)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.merge(repository, id, epic, its, before)? }
+        }
+    }
+    fn merged(repository: str, id: str, epic: i64, commit: str) -> () fails { lite.Refused } {
+        let its = commit_in(w, commit, repository) catch { e => fail unreadable(e) }
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.merged(repository, id, epic, its)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.merged(repository, id, epic, its)? }
+        }
+    }
+    fn landed(repository: str, epic: i64) -> Option<str> fails { hub.Failed, lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.landed(repository, epic)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.landed(repository, epic)? }
+        }
+    }
+    fn approved(repository: str, epic: i64) -> Option<hub.Approvals> fails { lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.approved(repository, epic)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.approved(repository, epic)? }
+        }
+    }
+    fn close(repository: str, epic: i64) -> () fails { hub.Failed, lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.close(repository, epic)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.close(repository, epic)? }
+        }
+    }
+    fn renew_approvals(repository: str, epic: i64, why: str) -> () fails { hub.Failed, lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.renew_approvals(repository, epic, why)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.renew_approvals(repository, epic, why)? }
+        }
+    }
+    fn checks(repository: str, commit: str) -> hub.Checks fails { lite.Refused } {
+        let its = commit_in(w, commit, repository) catch { e => fail unreadable(e) }
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.checks(repository, its)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.checks(repository, its)? }
+        }
+    }
+    fn log(repository: str, commit: str) -> str fails { hub.Failed, lite.Refused } {
+        let its = commit_in(w, commit, repository)?
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.log(repository, its)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.log(repository, its)? }
+        }
+    }
+    fn run_again(repository: str, commit: str) -> () fails { hub.Failed, lite.Refused } {
+        let its = commit_in(w, commit, repository)?
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.run_again(repository, its)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.run_again(repository, its)? }
+        }
+    }
+    fn draft(repository: str, id: str, task: i64, title: str, commit: str) -> str fails { hub.Failed, lite.Refused } {
+        let its = commit_in(w, commit, repository)?
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.draft(repository, id, task, title, its)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.draft(repository, id, task, title, its)? }
+        }
+    }
+    fn end_draft(repository: str, task: i64) -> () fails { hub.Failed, lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.end_draft(repository, task)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.end_draft(repository, task)? }
+        }
+    }
+    fn drafts(repository: str) -> Vec<i64> fails { lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.drafts(repository)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.drafts(repository)? }
+        }
+    }
+    fn pushed(repository: str, ticket: i64) -> Option<str> fails { lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.pushed(repository, ticket)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.pushed(repository, ticket)? }
+        }
+    }
+    fn accept(repository: str, ticket: i64, theirs: str) -> () fails { lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.accept(repository, ticket, theirs)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.accept(repository, ticket, theirs)? }
+        }
+    }
+    fn put_back(repository: str, ticket: i64, theirs: str, ours: Option<str>) -> bool fails { hub.Failed, lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.put_back(repository, ticket, theirs, ours)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.put_back(repository, ticket, theirs, ours)? }
+        }
+    }
+    fn needs(repository: str) -> hub.Needs fails { hub.Failed } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.needs(repository)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.needs(repository)? }
+        }
+    }
+    fn link(repository: str, epic: i64) -> Option<str> fails { lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.link(repository, epic)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.link(repository, epic)? }
+        }
+    }
+    fn branch(repository: str, ticket: i64) -> Option<hub.Branch> fails { lite.Refused } {
+        if s.is_on_github(repository) { provide { hub.MergeRequests.GitHub(g, r.heard) } { hub.MergeRequests.branch(repository, ticket)? } } else {
+            provide { hub.MergeRequests.StandIn(r.here) } { hub.MergeRequests.branch(repository, ticket)? }
+        }
+    }
+}
+
+/// What a version has there.
+priv fn commit_in(w: repo.Worktrees, version: str, repository: str) -> str needs { repo.Here } fails { hub.Failed } {
+    if w.has_one() { return version.clone() }
+    w.commit_in(version, repository) catch { e => fail as_of_hub(e) }
+}
+
+/// The same, and it's known by its commit there from now on.
+priv fn pushed(w: repo.Worktrees, repository: str, epic: i64, version: str) -> str needs { repo.Here } fails { hub.Failed } {
+    let commit = commit_in(w, version, repository)?
+    if !w.has_one() { w.versions.keep_pushed(epic, commit, version) catch { e => fail as_of_hub(e) } }
+    commit
+}
+
+priv fn version(w: repo.Worktrees, epic: i64, commit: str) -> str needs { repo.Here } { (w.versions.of_pushed(epic, commit) ?? .None) ?? commit.clone() }
+
+priv fn understood(w: repo.Worktrees, news: hub.News) -> hub.News needs { repo.Here } {
+    if w.has_one() { return news.clone() }
+    let what: hub.What = match news.what {
+        .Approvals(its) => .Approvals(hub.Approvals { commit: version(w, news.epic, its.commit), ..its.clone() })
+        .Merged { commit, by, head: .Some(head) } => .Merged { commit: commit.clone(), by: by.clone(), head: .Some(version(w, news.epic, head)) }
+        other => other.clone()
+    }
+    hub.News { what, ..news.clone() }
+}
+
+/// What went wrong with Git, as whoever asks for a merge request hears it.
+pub fn as_of_hub(e: repo.Failed) -> hub.Failed {
+    match e {
+        .Unreachable { why } => .Unreachable { why: why.clone() }
+        .SignInRefused { why, fix, damaged } => .SignInRefused { why: why.clone(), fix: fix.clone(), how: if damaged { .AllDamaged } else { .Wrong } }
+        _ => hub.refused(e.why())
+    }
+}
+
+priv fn unreadable(e: hub.Failed) -> lite.Refused { lite.Refused { code: 0, why: e.why(), name: "" } }
+
+/// What merge requests need of Git.
+pub layer hub.Remote.OfProject(s: view Service, w: view repo.Worktrees): hub.Remote needs { repo.Here } {
+    fn land(repository: str, commit: str, base: str) -> Option<hub.NotMoved> fails { hub.Failed } {
+        let blocked = w.one(repository).central.land(commit, base) catch { e => fail as_of_hub(e) }
+        if blocked is .Some(it) { .Some(hub.NotMoved { why: it.why.clone(), by_service: it.refused }) } else { .None }
+    }
+    fn push(repository: str, commit: str, branch: str, expected: Option<str>) -> () fails { hub.Failed } {
+        let done = repo.Remote.new(w.one(repository).central).push(commit, branch, expected) catch { e => fail as_of_hub(e) }
+        if !done { fail .SomebodyPushed { why: "$branch in ${s.of(repository).on_github ?? repository} has commits of somebody else" } }
+        sys.Points.reached("pushed")
+    }
+}
+
+/// Why no news comes, when it isn't an outage.
+pub fn Service.trouble(s: Service, g: hub.github.GitHub) -> Option<str> {
+    for one in s.there {
+        let .Some(there) = g.trouble(one.name) else { continue }
+        match there.error {
+            .Unreachable { .. } | .SignInRefused { .. } => {}
+            .Refused { why, .. } | .NotYet { why } => return .Some(why.clone())
+            _ => return .Some("${core.BUG}: ${there.error.why()}")
+        }
+    }
+    .None
+}

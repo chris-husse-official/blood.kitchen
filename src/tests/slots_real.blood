@@ -1,0 +1,106 @@
+/// Gates and their slots with real Docker.
+namespace tests.slots_real
+
+const PLAYS: str = "SWARM_TEST_PLAYS" // the folder and the namespace, for the swarm that is killed
+
+priv fn suite(root: str, name: str, command: str) -> tests.suites.Suite needs { sys.Linux, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, projects.settings.Wrong, sys.BadName } {
+    let s = tests.suites.Suite.new(root, name, command, 1)?
+    s.settings.tools = tests.real.tools()
+    s
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a gate in a container" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("gates") { root =>
+            let whose = tests.real.own()
+            defer tests.real.forget(whose)
+            let _ = tests.real.shared()?
+            let s = suite(root, whose.swarm, "echo begun; pwd; exit 3")?
+            let crew = run.Crew.new(s.home, s.settings)
+            defer crew.close()
+            let result = s.alone(crew, "5-1")
+            assert !result.ok && result.why == "" && result.tail[0] == "begun" && result.tail[1] == s.folder()
+            assert !tests.suites.taken(tests.slots.lock(root))? && tests.real.containers_of(whose.swarm).is_empty()
+            assert sys.names_in(s.home.gates())? == ["5-1.log"]
+        }?
+    } } }
+}
+
+/// As the next start of the swarm does it, removing its container ends it.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a gate in a container that outlives its swarm keeps its slot" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        let lasts = "touch begun; while true; do echo goes on; sleep 0.1; done"
+        if std.sys.Env.var(PLAYS) is .Some(both) {
+            let (root, name) = (both.split("\t")[0].clone(), both.split("\t")[1].clone())
+            provide { run.Turnstile.Kept(projects.settings.ONE_EACH) } { tests.slots.plays(suite(root, name, lasts)?) }
+            return
+        }
+        std.r#test.with_temp_dir("gates") { root =>
+            let (gone, whose) = (tests.real.own(), tests.real.own())
+            defer {
+                tests.real.forget(gone)
+                tests.real.forget(whose)
+            }
+            let _ = tests.real.shared()?
+            let first = suite(root, gone.swarm, lasts)?
+            let second = suite(root, whose.swarm, "echo begun")?
+            let crew = run.Crew.new(second.home, second.settings)
+            defer crew.close()
+            tests.slots.killed(first, [(PLAYS.clone(), "$root\t${gone.swarm}")])?
+            assert tests.suites.taken(tests.slots.lock(root))? && tests.real.containers_of(gone.swarm) == ["swarm-cafe-${gone.swarm}.shop.check-6-1"]
+            let result = scope {
+                let waits = fork { second.alone(crew, "7-1") }
+                tests.suites.until({ => !second.lines("7-1").is_empty() })
+                run.rests(1500) // it tries once a second
+                assert second.lines("7-1") == ["waiting for a slot of check, held by ${gone.swarm}, shop, task 6"]
+                let _ = try run.Docker.clean(gone)
+                waits.join_ok()
+            }
+            assert result.ok && result.waited >= 1.5 && result.tail == ["begun"]
+        }?
+    } } }
+}
+
+/// Whether the gate of this run is in its container.
+fn is_there(whose: run.Whose, number: str) -> bool needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    tests.real.docker(["top", "swarm-cafe-${whose.swarm}.shop.check-$number", "-eo", "pid,args"]).1.contains("${run.INSIDE} gate")
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a run in a container lets an earlier one go first" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("gates") { root =>
+            let whose = tests.real.own()
+            defer tests.real.forget(whose)
+            let _ = tests.real.shared()?
+            let s = suite(root, whose.swarm, "echo begun")?
+            let crew = run.Crew.new(s.home, s.settings)
+            defer crew.close()
+            sys.make_folders(std.path.join(root, "slots/check"))?
+            let .Some(slot) = run.take_slot(std.path.join(root, "slots/check"), 1)? else {
+                assert false
+                return
+            }
+            let (first, second) = provide { run.Turnstile.Kept(projects.settings.ONE_EACH) } { scope {
+                let later = fork { s.runs(crew, "8-1", .New, true) }
+                tests.suites.until({ => !s.waits("8-1").is_empty() })
+                let earlier = fork { s.runs(crew, "9-1", .Ci, true) }
+                tests.suites.until({ => !s.waits("9-1").is_empty() })
+                run.rests(1500) // each has tried it once more
+                for one in ["8-1", "9-1"] { assert !is_there(whose, one) } // no gate is begun before it has its slot
+                slot.release()
+                (earlier.join_ok(), later.join_ok())
+            } }
+            assert first.ok && first.tail == ["begun"] && second.ok && second.tail == ["begun"] && second.waited > first.waited
+            assert sys.names_in(std.path.join(root, "slots/check"))? == ["1.lock"]
+        }?
+    } } }
+}

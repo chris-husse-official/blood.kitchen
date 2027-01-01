@@ -1,0 +1,300 @@
+/// What Git says about a remote, and the names of files and addresses.
+namespace repo
+
+priv const LFS_ANSWER: str = "batch response: "
+
+/// The numbers of what a web server answered, as Git tells them. About none at all, there are none.
+priv fn answers(said: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for before in ["HTTP ", "returned error: "] {
+        let all = std.bytes.of_str(said)
+        for at in 0..all.len() {
+            if said.matches_at(at, before) {
+                let from = at + before.len()
+                if from + 3 <= all.len() && digits(all.view_of()[0..from + 3], from) == from + 3 {
+                    found.push((all[from] - '0').to_u64() * 100 + (all[from + 1] - '0').to_u64() * 10 + (all[from + 2] - '0').to_u64())
+                }
+            }
+        }
+    }
+    // Git LFS has words for some, and says what the service said instead of a number when that is JSON
+    let in_words: Vec<(str, u64)> = [("too many authentication attempts", 401), (NO_MORE, 401), ("Authorization error", 403), ("not found: http", 404), ("Rate limit exceeded: http", 429), ("Server error: http", 500)]
+    for one in in_words { if said.contains(one.0) { found.push(one.1) } }
+    found
+}
+
+/// Of what Git said about a remote. None: it's a refusal, or something here is wrong.
+priv fn meaning(said: str, access: Option<Access>, address: str) -> Option<Failed> {
+    let answers = answers(said)
+    let service = if access is .Some(a) { a.service.clone() } else { host(address) }
+    if has_one(said, ["Permission denied (", "Host key verification failed", "Too many authentication failures"]) {
+        let how = "`git ls-remote $address` has to work in a terminal of this machine, without asking you for anything"
+        return .Some(Failed.SignInRefused { why: "$service doesn't let this machine in: ${in_one_line(said)}. $how", fix: .None })
+    }
+    if answers.contains(401) || said.contains("Authentication failed") || said.contains("terminal prompts disabled") {
+        let why = if access is .Some(a) {
+            "$service doesn't accept the sign-in any more. Sign in again with `${a.sign_in}`"
+        } else {
+            "$service wants a password, which can't be asked for. Give the address for SSH, which this machine's own key is used for"
+        }
+        return .Some(Failed.SignInRefused { why, fix: .None })
+    }
+    let away = answers.any { number => number == 429 || number >= 500 }
+    let refused = answers.contains(403) || answers.is_empty() && said.contains(LFS_ANSWER)
+    let ended = said.contains("Could not read from remote") && useful(said).is_empty() // the connection, and nobody said why
+    if away || ended || refused && is_limit(said) || answers.is_empty() && is_no_answer(said) {
+        return .Some(Failed.Unreachable { why: "$service can't be reached: $said" })
+    }
+    .None
+}
+
+priv fn has_one(text: str, words: Vec<str>) -> bool { words.any { one => text.contains(one) } }
+
+/// With a 403.
+priv fn is_limit(said: str) -> bool {
+    let low = said.lower()
+    low.contains("rate limit") || low.contains("too many requests") || low.contains("abuse detection")
+}
+
+priv fn is_no_answer(said: str) -> bool {
+    let low = said.lower()
+    let words: Vec<str> = [
+        "could not resolve", "no such host"
+        "failed connect", "failed to connect", "couldn't connect", "couldn't to connect", "could not connect", "could not to connect"
+        "connection refused", "connection reset", "connection closed", "connection was refused", "connection was reset", "connection was closed"
+        "timed out", "empty reply", "too slow", "recv failure", "send failure", "transfer closed", "early eof", "hung up", "disconnect", "packet write failed"
+        "gnutls", "network is unreachable", "no route to host", "rpc failed; curl"
+    ]
+    has_one(low, words) || has_word(low, "timeout", true) || has_word(low, "ssl", true) || has_word(low, "tls", true) || has_word(low, ": eof", false)
+}
+
+/// Whether it's there with no letter or digit after it, and also none `before` it.
+priv fn has_word(text: str, word: str, before: bool) -> bool {
+    let all = std.bytes.of_str(text)
+    for at in 0..all.len() {
+        if text.matches_at(at, word) {
+            let end = at + word.len()
+            if (!before || at == 0 || !is_in_word(all[at - 1])) && (end == all.len() || !is_in_word(all[end])) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_in_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80 }
+
+/// What Git said, without the words that are always there.
+pub fn in_one_line(said: str) -> str {
+    let all = useful(said)
+    if all.is_empty() { in_line(said) } else { std.text.join(all, "; ") }
+}
+
+/// Each run of spaces and ends of lines is one space.
+pub fn in_line(text: str) -> str {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_space(b) && !(b >= 0x1C && b <= 0x1F) { word.push(b) } else if !word.is_empty() { 
+            out.push(std.text.from_utf8_lossy(word))
+            word.clear()
+        }
+    }
+    if !word.is_empty() { out.push(std.text.from_utf8_lossy(word)) }
+    std.text.join(out, " ")
+}
+
+priv fn useful(said: str) -> Vec<str> {
+    let rest = said.clone()
+    if said.starts_with("git ") {
+        let failed = said.find(" failed: ") ?? 0
+        if failed > 4 && !said[4..failed].clone().contains(" ") { rest = said[failed + 9..said.len()].clone() }
+    }
+    let found: Vec<str> = []
+    for one in rest.replace("\r", "\n").split("\n") {
+        let line = one.trim()
+        if is_useless(line) { continue }
+        for word in ["fatal:", "error:", "remote:"] {
+            if line.starts_with(word) {
+                line = line[word.len()..line.len()].clone().trim_start()
+                break
+            }
+        }
+        if line.is_empty() { continue }
+        while line.ends_with(".") { line = line[0..line.len() - 1].clone() }
+        if !found.contains(line) { found.push(line) }
+    }
+    found
+}
+
+priv fn is_useless(line: str) -> bool {
+    let low = line.lower()
+    let rest = low.strip_prefix("fatal: ") ?? low.clone()
+    if rest.starts_with("could not read from remote repository") { return true }
+    if ["please make sure you have the correct access rights", "and the repository exists", "error: failed to push some refs", "hint:"].any({ one => low.starts_with(one) }) { return true }
+    low.starts_with("to ") && low.len() > 3 && !low[3..low.len()].clone().contains(" ")
+}
+
+/// The machine, without a name or a password in front of it.
+pub fn host(address: str) -> str {
+    let from = if (try address.find("://")) is .Ok(at) { at + 3 } else { 0u64 }
+    let there = first_of(address[from..address.len()].clone(), "/")
+    let named = if (try there.rfind("@")) is .Ok(at) { there[at + 1..there.len()].clone() } else { there }
+    let found = first_of(named, ":")
+    if found.is_empty() { address.clone() } else { found }
+}
+
+/// What is before this, or all when it isn't there.
+priv fn first_of(text: str, end: str) -> str { text[0..text.find(end) ?? text.len()].clone() }
+
+/// As Git sees it: `host:path` is one too, unless a slash comes before the colon.
+pub fn is_address(project: str) -> bool { project.contains("://") || first_of(project, "/").contains(":") }
+
+/// `owner/name`, when it's an address on GitHub, over HTTPS or SSH.
+pub fn github_repository(project: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(project)
+    let from = if low.starts_with("https://") {
+        let rest = low[8..low.len()].clone()
+        let www = if rest.starts_with("www.") { 4u64 } else { 0 }
+        if !rest[www..rest.len()].clone().starts_with("github.com/") { return .None }
+        8 + www + 11
+    } else if low.starts_with("ssh://") {
+        let at = 6 + name_before(low[6..low.len()].clone(), "@/")
+        if low[at..low.len()].clone().starts_with("ssh.") { at += 4 }
+        if !low[at..low.len()].clone().starts_with("github.com") { return .None }
+        at += 10
+        let all = std.bytes.of_str(low)
+        if at < all.len() && all[at] == ':' {
+            at = digits(all, at + 1)
+            if at == 0 { return .None }
+        }
+        if at >= all.len() || all[at] != '/' { return .None }
+        at + 1
+    } else {
+        let at = name_before(low, "@/:")
+        if !low[at..low.len()].clone().starts_with("github.com:") { return .None }
+        at += 11
+        if low[at..low.len()].clone().starts_with("/") { at + 1 } else { at }
+    }
+    let rest = project[from..project.len()].clone()
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if std.text.ascii_lower_str(rest).ends_with(".git") && !rest.ends_with("/.git") { rest = rest[0..rest.len() - 4].clone() }
+    let parts = [part.clone() for part in rest.split("/")]
+    if parts.len() != 2 || parts.any({ part => part.is_empty() || !is_plain(part) }) { return .None }
+    .Some(rest)
+}
+
+/// Where the rest begins, after a name and its `@`, or 0.
+priv fn name_before(text: str, ends: str) -> u64 {
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if b == '@' { return if at == 0 { 0 } else { at + 1 } }
+        if ends.contains(std.text.from_scalar(b.to_u32())) { return 0 }
+    }
+    0
+}
+
+priv fn is_plain(name: str) -> bool {
+    for b in std.bytes.of_str(name) { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-') { return false } }
+    true
+}
+
+/// How Git LFS names a server in its settings, also one that it reaches over SSH.
+priv fn web_form(address: str) -> str {
+    let machine = ""
+    let path = ""
+    if address.starts_with("ssh://") {
+        let rest = address[6..address.len()].clone()
+        let slash = rest.find("/") ?? return address.clone()
+        machine = rest[0..slash].clone()
+        path = rest[slash + 1..rest.len()].clone()
+        if (try machine.find("@")) is .Ok(at) { machine = machine[at + 1..machine.len()].clone() }
+        if (try machine.find(":")) is .Ok(at) {
+            let port = std.bytes.of_str(machine)
+            if digits(port, at + 1) != port.len() { return address.clone() }
+            machine = machine[0..at].clone()
+        }
+    } else {
+        let colon = address.find(":") ?? return address.clone()
+        machine = address[0..colon].clone()
+        path = address[colon + 1..address.len()].clone()
+        if machine.contains("/") || path.starts_with("//") { return address.clone() }
+        if (try machine.find("@")) is .Ok(at) { machine = machine[at + 1..machine.len()].clone() }
+    }
+    if machine.is_empty() || machine.contains("@") || path.contains("\n") { return address.clone() }
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    "https://$machine/$path"
+}
+
+// ---- names of files -------------------------------------------------------------------------------------------------
+
+/// Of what Git ends each name with a zero byte.
+pub fn names(out: [u8]) -> Vec<str> {
+    let found: Vec<str> = []
+    let from = 0u64
+    for at in 0..out.len() {
+        if out[at] == 0 {
+            if at > from { found.push(sys.text_of(out[from..at])) }
+            from = at + 1
+        }
+    }
+    if from < out.len() { found.push(sys.text_of(out[from..out.len()])) }
+    found
+}
+
+/// Whether one of the globs is for this file. One that names a folder means everything in it.
+pub fn matches(name: str, globs: Vec<str>) -> bool {
+    let path = [part.clone() for part in name.split("/") if !part.is_empty() && part != "."]
+    for glob in globs {
+        let wanted = [part.clone() for part in glob.split("/") if !part.is_empty() && part != "."]
+        if wanted.is_empty() { continue }
+        for end in 1..=path.len() { if parts_match(path.view_of()[0..end], wanted) { return true } }
+    }
+    false
+}
+
+priv fn parts_match(path: [str], globs: [str]) -> bool {
+    if globs.is_empty() { return path.is_empty() }
+    if globs[0] == "**" {
+        if globs.len() == 1 { return !path.is_empty() }
+        for from in 0..path.len() { if parts_match(path[from..path.len()], globs[1..globs.len()]) { return true } }
+        return false
+    }
+    !path.is_empty() && name_matches(chars(path[0]), chars(globs[0])) && parts_match(path[1..path.len()], globs[1..globs.len()])
+}
+
+priv fn chars(text: str) -> Vec<std.text.Char> {
+    let all: Vec<std.text.Char> = []
+    for c in text.chars() { all.push(c) }
+    all
+}
+
+/// `*`, `?`, `[a-z]` and `[!a-z]`, in the name of one file or folder.
+priv fn name_matches(name: [std.text.Char], glob: [std.text.Char]) -> bool {
+    if glob.is_empty() { return name.is_empty() }
+    if glob[0] == '*' {
+        for from in 0..=name.len() { if name_matches(name[from..name.len()], glob[1..glob.len()]) { return true } }
+        return false
+    }
+    if name.is_empty() { return false }
+    if glob[0] == '[' {
+        let end = 1u64
+        if end < glob.len() && glob[end] == '!' { end += 1 }
+        if end < glob.len() && glob[end] == ']' { end += 1 }
+        while end < glob.len() && glob[end] != ']' { end += 1 }
+        if end < glob.len() {
+            let not = glob[1] == '!'
+            let at = if not { 2u64 } else { 1 }
+            let is_in = false
+            while at < end {
+                if at + 2 < end && glob[at + 1] == '-' {
+                    if name[0] >= glob[at] && name[0] <= glob[at + 2] { is_in = true }
+                    at += 3
+                } else {
+                    if name[0] == glob[at] { is_in = true }
+                    at += 1
+                }
+            }
+            return is_in != not && name_matches(name[1..name.len()], glob[end + 1..glob.len()])
+        }
+    }
+    (glob[0] == '?' || glob[0] == name[0]) && name_matches(name[1..name.len()], glob[1..glob.len()])
+}

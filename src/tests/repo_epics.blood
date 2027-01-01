@@ -1,0 +1,544 @@
+/// How an epic follows main, from its beginning until it's merged or cancelled.
+namespace tests.project
+
+const PAGE: str = "docs/design/T1.md"
+const PAGES: str = "docs/design/**"
+const FINDING: i64 = 9
+
+/// You commit something on main.
+priv fn moved(project: Project, files: Vec<(str, str)>) -> str needs { Needed } fails { std.sys.IoError } {
+    project.save(files, "On main")?
+    project.git(["rev-parse", "main"])
+}
+
+/// The product manager changes the protected page before anything is built.
+priv fn protect(m: Manager, name: str, said: str) -> str needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let onto = m.follow().begin(EPIC)?
+    write(m.w.review(EPIC, onto)?.path, [(name.clone(), said.clone())])?
+    let commit = m.w.commit_protected(EPIC, 7, "Pam", "A rule", m.w.tree(EPIC)?)?
+    assert m.w.advance(EPIC, onto, commit, false)?
+    commit
+}
+
+/// The latest main, without a conflict.
+priv fn comes_in(m: Manager) -> repo.BroughtIn needs { Needed } fails { repo.Failed } {
+    let there = m.follow().bring_in(EPIC, m.follow().main()?, .None)?
+    assert there.commit.is_some() && there.conflicts.is_empty() && m.w.advance(EPIC, there.onto, there.commit ?? "", there.replayed)?
+    there
+}
+
+priv fn subjects(m: Manager) -> Vec<str> needs { Needed } { lines(m.show(["log", "--reverse", "--first-parent", "--format=%an %s", "origin/main..swarm/epic-1"])) }
+
+priv fn parents(m: Manager, commit: str) -> Vec<str> needs { Needed } { [one.clone() for one in m.show(["log", "-1", "--format=%P", commit.clone()]).split(" ")] }
+
+/// Main and the epic have both changed a line, and task 4 has put that right.
+priv fn solved_by_a_task(project: Project, m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = m.build(3, [("a.txt", "one\nthree's\nthree\n")])?
+    let _ = m.finish(3)?
+    let base = moved(project, [("a.txt", "one\nmain's\nthree\n"), ("main.txt", "1\n")])?
+    assert m.follow().bring_in(EPIC, m.follow().main()?, .None)?.conflicts == ["a.txt"]
+    let checkout = m.prepared(EPIC, 4, with_main(base))?
+    assert checkout.conflicts == ["a.txt"] && read(checkout, "main.txt")? == "1\n"
+    write(checkout.path, [("a.txt", "one\nboth\nthree\n")])?
+    let _ = m.hand_in(EPIC, 4, 40)?
+    let _ = m.finish(4)?
+}
+
+priv fn with_main(base: str) -> repo.Extra { repo.Extra { main: .Some(base.clone()) } }
+
+priv fn refused_with(m: Manager, extra: repo.Extra) -> Vec<str> needs { Needed } fails { repo.Failed } { m.w.refusals(EPIC, 4, m.w.tree(EPIC)?, [PAGES], extra)? }
+
+// ---- the beginning --------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "until something is built the epic moves with main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let first = protect(m, PAGE, "another rule\n")?
+            let main = moved(project, [("c.txt", "c\n")])?
+            let now = m.follow().begin(EPIC)?
+            assert now != first && m.show(["log", "-1", "--format=%P %an %s", now.clone()]) == "$main Pam A rule"
+            assert m.show(["show", "$now:$PAGE"]) == "another rule" && m.show(["log", "-1", "--format=%B", now.clone()]).contains("Swarm-Work: 7")
+            assert m.follow().begin(EPIC)? == now
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let built = m.finish(3)?
+            let _ = moved(project, [("d.txt", "d\n")])?
+            assert m.follow().begin(EPIC)? == built
+        }?
+    }
+}
+
+@tag("slow")
+test "what doesn't fit with a newer main stays as it was" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let first = protect(m, PAGE, "mine\n")?
+            assert m.follow().misfits(EPIC)?.is_none()
+            let main = moved(project, [(PAGE, "theirs\n")])?
+            assert m.follow().begin(EPIC)? == first
+            let misfits = m.follow().misfits(EPIC)?
+            assert misfits == .Some(repo.Misfits { main: main.clone(), files: [PAGE], shows: ["git show $main:<file>"] })
+            assert m.follow().bring_in(EPIC, m.follow().main()?, .None)?.conflicts == [PAGE]
+        }?
+    }
+}
+
+// ---- bringing in main -----------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "replaying keeps one commit for each task" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            for task in [3i64, 4] {
+                let _ = m.build(task, [("$task.txt", "x\n")])?
+                let _ = m.finish(task)?
+            }
+            let before = m.w.tip(EPIC)?
+            let main = moved(project, [("main.txt", "1\n")])?
+            let there = m.follow().bring_in(EPIC, m.follow().main()?, .None)?
+            let commit = there.commit ?? ""
+            assert there.replayed && commit != "" && m.w.tip(EPIC)? == before && there.onto == before
+            assert why(try m.w.advance(EPIC, before, commit, false)).contains("doesn't have everything")
+            assert m.w.advance(EPIC, before, commit, true)?
+            assert subjects(m) == ["Ada Task 3", "Ada Task 4"] && m.show(["merge-base", main.clone(), commit.clone()]) == main
+            assert there.tree == .Some(m.at_ref("$commit^{tree}"))
+            let all = m.files(commit)
+            assert all.contains("3.txt") && all.contains("4.txt") && all.contains("main.txt")
+            assert m.w.merged(EPIC, 3)?.is_some() && m.w.merged(EPIC, 4)? == .Some(commit.clone())
+            // again, as after a crash
+            let again = m.follow().bring_in(EPIC, main, .None)?
+            assert again.commit == .Some(commit.clone()) && again.onto == commit && !again.replayed
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict with main moves nothing and names the files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = m.build(3, [("a.txt", "three's\n"), ("b.txt", "b\n")])?
+            let before = m.finish(3)?
+            let _ = moved(project, [("a.txt", "main's\n")])?
+            let there = m.follow().bring_in(EPIC, m.follow().main()?, .None)?
+            assert there == repo.BroughtIn { commit: .None, tree: .None, onto: before.clone(), conflicts: ["a.txt"], replayed: false }
+            assert m.w.tip(EPIC)? == before
+        }?
+    }
+}
+
+@tag("slow")
+test "after a solved conflict main is merged" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            // main moves twice after it, and the conflict doesn't come back
+            solved_by_a_task(project, m)?
+            assert m.follow().bring_in(EPIC, m.follow().main()?, .None)?.commit == .Some(m.w.tip(EPIC)?) // main is in already
+            for number in [2u64, 3] {
+                let main = moved(project, [("main.txt", "$number\n")])?
+                let there = comes_in(m)?
+                assert !there.replayed && parents(m, there.commit ?? "") == [there.onto.clone(), main]
+                assert m.show(["show", "swarm/epic-1:a.txt"]) == "one\nboth\nthree" && m.show(["show", "swarm/epic-1:main.txt"]) == "$number"
+            }
+            let all = subjects(m)
+            assert all[0] == "Ada Task 3" && all[1] == "Ada Task 4"
+        }?
+    }
+}
+
+@tag("slow")
+test "the task that solves it makes main a part of the epic" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            solved_by_a_task(project, m)?
+            let main = project.git(["rev-parse", "main"])
+            assert parents(m, "swarm/epic-1")[1] == main
+            write(m.prepared(EPIC, 5, with_main(main))?.path, [("five.txt", "5\n")])? // another one for the same conflict
+            let _ = m.hand_in(EPIC, 5, 50)?
+            let _ = m.finish(5)?
+            assert parents(m, "swarm/epic-1").len() == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "protected files from main aren't the coder's" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            // neither those that only main changed, nor those where Git put both sides together
+            let page = "docs/design/T2.md"
+            let _ = moved(project, [(page.clone(), "0\n1\n2\n3\n4\n5\n6\n7\n8\n")])?
+            let _ = protect(m, page, "mine\n1\n2\n3\n4\n5\n6\n7\n8\n")?
+            let _ = m.build(3, [("a.txt", "one\nthree's\nthree\n")])?
+            let _ = m.finish(3)?
+            let base = moved(project, [("a.txt", "one\nmain's\nthree\n"), (page.clone(), "0\n1\n2\n3\n4\n5\n6\n7\nmain's\n"), (PAGE, "main's\n")])?
+            m.w.sync()?
+
+            let path = m.prepared(EPIC, 4, with_main(base))?.path
+            assert m.refused(4, [PAGES])? == ["a.txt still has conflict marks. Solve the conflict and remove them"]
+            write(path, [("a.txt", "one\nboth\nthree\n")])?
+            assert m.refused(4, [PAGES])?.is_empty()
+            write(path, [(PAGE, "a coder's\n")])?
+            let first = m.refused(4, [PAGES])?
+            assert first.len() == 1 && first[0].starts_with("$PAGE is protected")
+            write(path, [(PAGE, "main's\n")])?
+            let _ = m.w.save_unfinished(EPIC, 4, 40, "Ada", "it crashed")? // main is in the task's branch from then on
+            assert m.prepared(EPIC, 4, with_main(base))?.conflicts.is_empty() && m.refused(4, [PAGES])?.is_empty()
+            write(path, [(page.clone(), "a coder's\n")])?
+            let second = m.refused(4, [PAGES])?
+            assert second.len() == 1 && second[0].starts_with("$page is protected")
+        }?
+    }
+}
+
+@tag("slow")
+test "the solution of the product manager is there for the coder" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = protect(m, PAGE, "mine\n")?
+            let _ = m.build(3, [("a.txt", "one\nthree's\nthree\n")])?
+            let _ = m.finish(3)?
+            let base = moved(project, [(PAGE, "theirs\n"), ("a.txt", "one\nmain's\nthree\n")])?
+            m.w.sync()?
+            let checkout = m.follow().solve(EPIC, base)?
+            assert checkout.conflicts == ["a.txt", PAGE]
+            write(checkout.path, [(PAGE, "both\n")])?
+            let tree = m.w.tree(EPIC)?
+            assert m.follow().refusals(EPIC, base, tree, [PAGE])?.is_empty()
+            let solution = m.follow().solved(EPIC, FINDING, base, 8, "Pam", "Both", tree)?
+            m.w.put_back(EPIC)?
+
+            let there = repo.Extra { main: .Some(base.clone()), solution: .Some(solution.clone()), solved: [PAGE] }
+            let task = m.prepared(EPIC, 4, there)?
+            assert task.conflicts == ["a.txt"] && read(task, PAGE)? == "both\n"
+            write(task.path, [("a.txt", "one\nboth\nthree\n")])?
+            assert refused_with(m, there)?.is_empty()
+            for said in ["a coder's\n", "mine\n", "theirs\n"] { // the epic's and main's would drop the solution too
+                write(task.path, [(PAGE, said.clone())])?
+                let wrong = refused_with(m, there)?
+                assert wrong.len() == 1 && wrong[0].starts_with("$PAGE is protected") && wrong[0].contains(solution)
+            }
+            sys.remove_file("${task.path}/$PAGE")?
+            assert refused_with(m, there)?.len() == 1
+            write(task.path, [(PAGE, "both\n")])?
+            let _ = m.hand_in(EPIC, 4, 40)?
+            let merged = m.finish(4)?
+            assert m.show(["show", "$merged:$PAGE"]) == "both" && m.follow().bring_in(EPIC, base, .None)?.commit == .Some(merged)
+        }?
+    }
+}
+
+@tag("slow")
+test "a deleted protected file can be the solution" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = protect(m, PAGE, "mine\n")?
+            let _ = m.build(3, [("a.txt", "one\nthree's\nthree\n")])?
+            let _ = m.finish(3)?
+            sys.remove_file("${project.path}/$PAGE")?
+            let base = moved(project, [("a.txt", "one\nmain's\nthree\n")])?
+            m.w.sync()?
+            let checkout = m.follow().solve(EPIC, base)?
+            sys.remove_file("${checkout.path}/$PAGE")?
+            let solution = m.follow().solved(EPIC, FINDING, base, 8, "Pam", "It goes", m.w.tree(EPIC)?)?
+            let there = repo.Extra { main: .Some(base), solution: .Some(solution), solved: [PAGE] }
+            let task = m.prepared(EPIC, 4, there)?
+            assert task.conflicts == ["a.txt"] && !has(task, PAGE)
+            write(task.path, [("a.txt", "one\nboth\nthree\n")])?
+            assert refused_with(m, there)?.is_empty()
+            write(task.path, [(PAGE, "mine\n")])?
+            assert refused_with(m, there)?.len() == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "when only the replay has a conflict the task can be handed in unchanged" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            // the epic changed a line and changed it back, so Git can merge what it can't replay
+            let _ = m.build(3, [("a.txt", "one\nthree's\nthree\n")])?
+            let _ = m.finish(3)?
+            let _ = m.build(4, [("a.txt", "one\ntwo\nthree\n")])?
+            let _ = m.finish(4)?
+            let base = moved(project, [("a.txt", "one\nmain's\nthree\n")])?
+            assert m.follow().bring_in(EPIC, m.follow().main()?, .None)?.conflicts == ["a.txt"]
+            assert m.prepared(EPIC, 5, with_main(base))?.conflicts.is_empty()
+            let _ = m.hand_in(EPIC, 5, 50)?
+            let _ = m.finish(5)?
+            assert m.show(["show", "swarm/epic-1:a.txt"]) == "one\nmain's\nthree" && m.follow().bring_in(EPIC, base, .None)?.commit == .Some(m.w.tip(EPIC)?)
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict with main can be solved with either side" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = m.build(3, [("a.txt", "epic's\n")])?
+            let _ = m.finish(3)?
+            let base = moved(project, [("a.txt", "main's\n")])?
+            m.w.sync()?
+            for one in [(4i64, "epic's\n"), (5, "main's\n")] {
+                write(m.prepared(EPIC, one.0, with_main(base))?.path, [("a.txt", one.1.clone())])?
+                assert parents(m, m.hand_in(EPIC, one.0, one.0 * 10)?).len() == 2
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "the epic comes in too once the conflict with main is solved" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = m.build(3, [("a.txt", "epic's\n")])?
+            let _ = m.finish(3)?
+            let base = moved(project, [("a.txt", "main's\n")])?
+            m.w.sync()?
+            write(m.prepared(EPIC, 4, with_main(base))?.path, [("half.txt", "half\n")])?
+            let _ = m.w.save_unfinished(EPIC, 4, 40, "Ada", "it asked something")?
+            let _ = m.build(5, [("five.txt", "5\n")])?
+            let _ = m.finish(5)?
+            let checkout = m.prepared(EPIC, 4, with_main(base))?
+            assert checkout.conflicts == ["a.txt"] && read(checkout, "five.txt")? == "5\n"
+            write(checkout.path, [("a.txt", "both\n")])?
+            let _ = m.hand_in(EPIC, 4, 41)?
+            assert m.w.merge(EPIC, 4, "Task 4")?.conflicts.is_empty()
+        }?
+    }
+}
+
+// ---- what no branch has any more ------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the main of a conflict stays when you rewrite main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = m.build(3, [("a.txt", "epic's\n")])?
+            let _ = m.finish(3)?
+            let before = project.git(["rev-parse", "main"])
+            let base = moved(project, [("a.txt", "main's\n")])?
+            assert m.follow().bring_in(EPIC, m.follow().main()?, .None)?.conflicts == ["a.txt"]
+            let _ = project.git(["reset", "--quiet", "--hard", before.clone()])
+            assert m.follow().main()? == before
+            m.clean_up()
+            assert m.prepared(EPIC, 4, with_main(base))?.conflicts == ["a.txt"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a protected change stays until the branch has it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let onto = m.follow().begin(EPIC)?
+            write(m.w.review(EPIC, onto)?.path, [(PAGE, "mine\n")])?
+            let commit = m.w.commit_protected(EPIC, 7, "Pam", "A rule", m.w.tree(EPIC)?)?
+            m.clean_up()
+            assert m.w.advance(EPIC, onto, commit, false)?
+        }?
+    }
+}
+
+@tag("slow")
+test "a commit that is gone is in no branch" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let main = m.follow().main()?
+            assert m.w.central().has(main, main)? && !m.w.central().has(main, std.text.repeat("1", 40))?
+        }?
+    }
+}
+
+// ---- one commit -----------------------------------------------------------------------------------------------------
+
+/// An epic with two tasks, and the main that it's on.
+priv fn built(m: Manager) -> (str, str) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    for task in [3i64, 4] {
+        let _ = m.build(task, [("$task.txt", "x\n")])?
+        let _ = m.finish(task)?
+    }
+    (m.w.tip(EPIC)?, m.follow().main()?)
+}
+
+priv fn as_one(m: Manager, commit: str, base: str) -> str needs { Needed } fails { repo.Failed } {
+    m.follow().as_one(EPIC, commit, base, "Say hello", [repo.Built { title: "Task 3" }, repo.Built { title: "Task 4" }])?
+}
+
+priv fn becomes_one(m: Manager, commit: str, base: str) -> str needs { Needed } fails { repo.Failed } {
+    let one = as_one(m, commit, base)?
+    assert m.w.advance(EPIC, commit, one, true)?
+    one
+}
+
+/// The CI agent hands that in.
+priv fn fixed(m: Manager, onto: str, said: str, work: i64, fixes: Vec<str>) -> str needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let folder = m.at("worktrees/ci")
+    write(m.w.ci(folder, onto)?.path, [("a.txt", said.clone())])?
+    let commit = m.w.fix(EPIC, folder, onto, work, "Cy", fixes, m.w.tree_of(folder)?)? ?? ""
+    assert commit != ""
+    commit
+}
+
+@tag("slow")
+test "[R7.4-2] an epic becomes one commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let (tip, base) = built(m)?
+            let central = m.w.central()
+            let one = as_one(m, tip, base)?
+            assert m.w.tip(EPIC)? == tip // no branch is moved
+            let there = central.commits(base, one)?
+            assert there.len() == 1 && there[0].parents == [base.clone()] && there[0].ticket() == .Some(EPIC) && central.tree(one)? == central.tree(tip)?
+            assert central.message(one)?.starts_with("Say hello\n\n- Task 3\n- Task 4\n\n")
+            // what it was before is there until the epic is over
+            assert m.w.advance(EPIC, tip, one, true)?
+            m.clean_up()
+            assert central.commit(tip)? == .Some(tip.clone())
+            m.follow().end(EPIC, [])?
+            assert m.show(["for-each-ref", "refs/swarm"]) == ""
+        }?
+    }
+}
+
+@tag("slow")
+test "[R7.4-2] one commit after a solved conflict moves on with main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            solved_by_a_task(project, m)?
+            let _ = becomes_one(m, m.w.tip(EPIC)?, m.follow().main()?)?
+            let main = moved(project, [("main.txt", "2\n")])?
+            let there = comes_in(m)?
+            let commit = there.commit ?? ""
+            assert there.replayed && parents(m, commit) == [main] && m.show(["show", "$commit:a.txt"]) == "one\nboth\nthree"
+        }?
+    }
+}
+
+@tag("slow")
+test "the fixes of CI stay listed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let (tip, base) = built(m)?
+            let first = fixed(m, tip, "1\n", 70, ["One", "Two"])?
+            let second = fixed(m, first, "2\n", 71, ["One"])?
+            let central = m.w.central()
+            let one = becomes_one(m, second, base)?
+            assert central.fixes(base, second)? == ["One", "Two", "One"] && central.fixes(base, one)? == ["One", "Two", "One"]
+            let third = fixed(m, one, "3\n", 72, ["Three"])?
+            assert central.fixes(base, becomes_one(m, third, base)?)? == ["One", "Two", "One", "Three"]
+        }?
+    }
+}
+
+@tag("slow")
+test "titles can't pass for the swarm's lines" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let (tip, base) = built(m)?
+            let titles = [repo.Built { title: one.clone() } for one in ["Say \"hello\" and 'bye'", "x\n\nSwarm-Fix: nothing", "Swarm-Ticket: 98"]]
+            let one = m.follow().as_one(EPIC, tip, base, "x\n\nSwarm-Ticket: 99", titles)?
+            let there = m.w.central().commits(base, one)?
+            assert there.len() == 1 && there[0].ticket() == .Some(EPIC) && m.w.central().fixes(base, one)?.is_empty()
+            assert m.w.central().message(one)?.starts_with("x Swarm-Ticket: 99\n\n- Say \"hello\" and 'bye'\n- x Swarm-Fix: nothing\n- Swarm-Ticket: 98\n")
+        }?
+    }
+}
+
+@tag("slow")
+test "as one twice is the same commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let (tip, base) = built(m)?
+            let one = as_one(m, tip, base)?
+            assert as_one(m, one, base)? == one && one != tip
+        }?
+    }
+}
+
+@tag("slow")
+test "after a kill a fix stays as it was committed and in the one commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // the swarm knows where it had the branch before, and nothing of the fix
+            let (tip, base) = built(m)?
+            let before = becomes_one(m, tip, base)?
+            let fix = fixed(m, before, "fixed\n", 70, ["One"])?
+            m.w.put_branch_back(EPIC, before, .Some(70))?
+            assert m.w.tip(EPIC)? == fix
+            let one = becomes_one(m, fix, base)?
+            m.w.put_branch_back(EPIC, before, .Some(70))?
+            assert m.w.tip(EPIC)? == one
+            // neither what the agent put there itself, nor the fix of another work
+            let message = repo.message_for("Mine", store.Made { ticket: EPIC, fixes: ["One"] })
+            let mine = m.w.central().commit_tree(m.w.central().tree(before)?, [base.clone()], message, "swarm", .None)?
+            let cases: Vec<(Option<i64>, str)> = [(.Some(70), mine), (.Some(71), one.clone()), (.None, one.clone())]
+            for its in cases {
+                let _ = m.show(["update-ref", "refs/heads/swarm/epic-1", its.1.clone()])
+                m.w.put_branch_back(EPIC, before, its.0)?
+                assert m.w.tip(EPIC)? == before
+            }
+        }?
+    }
+}
+
+// ---- the end --------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R7.4-1] main becomes the commit that passed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let (tip, base) = built(m)?
+            let one = becomes_one(m, tip, base)?
+            assert m.follow().to_land(EPIC, one, base, "Say hello", .Rebase, "shop")? == one
+        }?
+    }
+}
+
+@tag("slow")
+test "[R7.4-1] the merge commit has exactly what passed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let commit = m.finish(3)?
+            let base = project.git(["rev-parse", "main"])
+            let merged = m.follow().to_land(EPIC, commit, base, "Say hello", .Commit, "shop")?
+            assert parents(m, merged) == [base, commit.clone()] && m.at_ref("$merged^{tree}") == m.at_ref("$commit^{tree}")
+            assert m.show(["log", "-1", "--format=%s", merged]) == "Say hello" && m.w.tip(EPIC)? == commit
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.1-3] only the swarm's branches go" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let before = project.git(["for-each-ref"])
+            let base = project.git(["rev-parse", "main"])
+            let others = m.builds(OTHER_EPIC, 8, 80, [("c.txt", "c\n")])?
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            m.w.keep_reviewed(3, "dev_lead", commit)?
+            m.w.keep_reviewed(EPIC, "qa_lead", commit)?
+            for one in [(FINDING, EPIC), (10i64, OTHER_EPIC)] {
+                let _ = m.follow().solved(one.1, one.0, base, 8, "Pam", "Both", m.w.tree(one.1)?)?
+                m.w.central().keep(one.1, base)?
+            }
+            assert m.follow().known()? == [EPIC, OTHER_EPIC]
+            for _ in 0..2 { m.follow().end(EPIC, [3])? } // the second time as after a crash
+            assert lines(m.show(["for-each-ref", "--format=%(refname)"])) == [
+                "refs/heads/swarm/epic-2", "refs/heads/swarm/task-8", "refs/remotes/origin/main", "refs/swarm/kept/2/$base", "refs/swarm/solved/10", "refs/tags/v1"
+            ]
+            assert m.w.epics()? == [OTHER_EPIC] && m.follow().known()? == [OTHER_EPIC] && m.at_ref("swarm/task-8") == others && project.git(["for-each-ref"]) == before
+        }?
+    }
+}
+
+@tag("slow")
+test "a repository inside doesn't stop the end" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            nest("${m.prepare(EPIC, 3)?.path}/copy")?
+            m.follow().end(EPIC, [3])?
+            assert m.branches().is_empty()
+        }?
+    }
+}

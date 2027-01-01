@@ -1,0 +1,295 @@
+/// What the generator refuses in a machine file, each shown with a small one that is wrong in one place.
+namespace tests.machines
+
+const SMALL: str = """
+# A task that waits, is built and is reviewed.
+machine: Task
+begins: Ready
+ends: [Done]
+
+states:
+  Ready:
+    says: it waits for a coder
+    explains: Nobody works on it yet.
+  InProgress:
+    says: a coder builds it
+    explains: It has the worktree.
+    always:
+      - OneAtATime: No other task has it.
+  QaReview:
+    says: the QA lead reads it
+    explains: The QA lead reads
+      what was built.
+  Done:
+    says: it's finished
+    explains: Nothing happens to it any more.
+
+facts:
+  taken: a coder has taken it
+  built: check passes
+  dropped: nobody wants it
+  reviewed: the QA lead has read it
+  clean: there are no findings
+  requires_ci: the task is tagged
+  needs_plan: a finding needs a new plan
+
+never:
+  - { when: clean and needs_plan, because: "without findings, none needs a plan" }
+
+transitions:
+  drop: nobody wants it
+  take: a coder is free
+  built: the coder is finished
+  approved: the QA lead has no findings
+  approved-with-ci: the same, and it's tagged
+  findings: the QA lead has findings
+
+effects:
+  Pass: the review counts
+  LoseApprovals: no approval counts any more
+
+groups:
+  - for: [Ready, QaReview]
+    why: Nothing else matters then.
+    lines:
+      - { name: drop, when: dropped, to: Done }
+      - { otherwise, next }
+  - for: [Ready]
+    lines:
+      - { name: take, when: taken, to: InProgress }
+      - { otherwise, stay }
+  - for: [InProgress]
+    lines:
+      - { name: built, when: built, to: QaReview }
+      - { when: not built, stay }
+  - for: [QaReview]
+    lines:
+      - { when: not reviewed, stay: "{reviewed}, so it waits" }
+      - { name: approved, when: reviewed and clean and not requires_ci, to: Done, do: [Pass] }
+      - { name: approved-with-ci, when: reviewed and clean and requires_ci, to: Done, do: [Pass], because: "{clean}, and tagged" }
+      - { name: findings, when: reviewed and not clean and not needs_plan, to: InProgress, do: [LoseApprovals] }
+      - { when: reviewed and not clean and needs_plan, stay }
+"""
+
+/// What is wrong with the small machine once this part of it is replaced.
+fn wrong(part: str, by: str) -> str {
+    assert SMALL.contains(part)
+    problems(SMALL.replace(part, by))
+}
+
+/// Each in its line.
+fn problems(text: str) -> str {
+    match try machines.read.machine(text) {
+        .Ok(m) => std.text.join(machines.cases.problems(m), "\n")
+        .Err(e) => e.why.clone()
+    }
+}
+
+const APPROVED: str = "      - { name: approved, when: reviewed and clean and not requires_ci, to: Done, do: [Pass] }\n"
+
+test "a machine that decides every case once is fine" {
+    assert problems(SMALL) == ""
+}
+
+test "a missing case is refused with its facts" {
+    let without = SMALL.replace(APPROVED, "").replace("  approved: the QA lead has no findings\n", "")
+    assert problems(without) == "QaReview: no line applies when reviewed, clean, not requires_ci"
+}
+
+test "two lines for one case are refused" {
+    assert wrong("when: reviewed and clean and requires_ci", "when: reviewed and clean")
+        == "QaReview: approved and approved-with-ci both apply when reviewed, clean, not requires_ci"
+}
+
+test "what never happens needs no line" {
+    let split = SMALL.replace("reviewed and clean and", "reviewed and clean and not needs_plan and")
+    assert problems(split) == ""
+    let without = split.replace("never:\n  - { when: clean and needs_plan, because: \"without findings, none needs a plan\" }\n", "")
+    assert problems(without) == "QaReview: no line applies when reviewed, clean, needs_plan"
+}
+
+test "a line for what never happens is refused" {
+    let first = "      - { when: not reviewed, stay"
+    assert wrong(first, "      - { when: clean and needs_plan, stay }\n$first")
+        == "QaReview: the line `clean and needs_plan` never applies"
+}
+
+test "what never happens has to be about one group" {
+    // `taken` is only looked at in Ready, and `clean` only in QaReview
+    assert wrong("when: clean and needs_plan,", "when: clean and taken,") == "line 33: no group looks at all of this together"
+}
+
+test "a name that nobody explains is refused" {
+    assert wrong("when: taken,", "when: takn,").contains("line 55: there is no fact `takn`")
+    assert wrong("do: [LoseApprovals]", "do: [LoseAll]").contains("line 66: there is no effect `LoseAll`")
+    assert wrong("name: take,", "name: taking,").contains("line 55: there is no transition `taking`")
+    assert wrong("built, to: QaReview", "built, to: Review").contains("line 59: there is no state `Review`")
+    assert wrong("for: [InProgress]", "for: [Building]").contains("line 57: there is no state `Building`")
+    assert wrong("\"{clean}, and tagged\"", "\"{cleen}, and tagged\"") == "line 65: there is no fact `cleen`"
+    assert wrong("begins: Ready", "begins: Raedy").contains("there is no state `Raedy`")
+}
+
+test "a name that is never used is refused" {
+    assert wrong("  taken: a", "  spare: nothing\n  taken: a") == "the fact `spare` is never used"
+    assert wrong("  Pass: the", "  Agree: it's agreed to\n  Pass: the") == "the effect `Agree` is never used"
+    assert wrong("  take: a", "  give: a coder gives it back\n  take: a") == "the transition `give` is never used"
+}
+
+test "a name that is there twice is refused" {
+    assert wrong("  taken: a", "  taken: somebody has it\n  taken: a") == "the fact `taken` is there twice"
+    assert wrong("name: approved-with-ci,", "name: approved,").contains("QaReview: `approved` is there twice")
+}
+
+test "a state has a way out, unless it's an end" {
+    assert wrong("for: [Ready, QaReview]", "for: [Ready, QaReview, Done]").contains("Done: it's an end, so nothing can lead out of it")
+    let line = "      - { name: built, when: built, to: QaReview }\n      - { when: not built, stay }\n"
+    assert wrong("  - for: [InProgress]\n    lines:\n$line", "").contains("InProgress: nothing says what happens in it")
+}
+
+test "a state that nothing leads to is refused" {
+    assert wrong("when: built, to: QaReview", "when: built, to: Done") == "QaReview: nothing leads to it"
+}
+
+test "a state that can't come to an end is refused" {
+    let text = wrong("{ name: take, when: taken, to: InProgress }", "{ name: take, when: taken, to: Ready }")
+    assert text.contains("InProgress: nothing leads to it")
+    let stuck = SMALL
+        .replace("{ name: built, when: built, to: QaReview }", "{ name: built, when: built, to: InProgress }")
+    assert problems(stuck).contains("InProgress: Done can't be reached from it")
+}
+
+test "a missing sentence is refused" {
+    assert wrong("    says: a coder builds it\n", "") == "the state `InProgress` has no `says`"
+    assert wrong("      - OneAtATime: No other task has it.", "      - OneAtATime:")
+        == "the state `InProgress` has an assumption without a name or a sentence"
+    assert wrong("    explains: It has the worktree.\n", "") == "the state `InProgress` has no `explains`"
+    assert wrong("  taken: a coder has taken it", "  taken:") == "the fact `taken` has no sentence"
+    assert wrong("  take: a coder is free", "  take:") == "the transition `take` has no sentence"
+    assert wrong("  Pass: the review counts", "  Pass:") == "the effect `Pass` has no sentence"
+    assert wrong("    why: Nothing else matters then.\n", "") == "line 48: it doesn't say why this comes before the rest"
+    assert wrong(", because: \"without findings, none needs a plan\"", "") == "line 33: it doesn't say why this never happens"
+}
+
+test "the last group of a state can't leave it to a next one" {
+    assert wrong("      - { otherwise, stay }", "      - { otherwise, next }") == "Ready: `next` in its last group, line 56"
+}
+
+test "a group after one that never says next is refused" {
+    assert wrong("      - { otherwise, next }", "      - { otherwise, stay }")
+        == "Ready: nothing comes to the group in line 53\nQaReview: nothing comes to the group in line 61"
+}
+
+test "a group for two states is checked in both" {
+    assert wrong("      - { otherwise, next }\n", "") == "Ready: no line applies when not dropped\nReady: nothing comes to the group in line 52\nQaReview: no line applies when not dropped\nQaReview: nothing comes to the group in line 60"
+}
+
+test "otherwise is only for a group with one transition" {
+    assert wrong("when: not reviewed, stay: \"{reviewed}, so it waits\"", "otherwise, stay")
+        .contains("line 63: `otherwise` only goes with one other line that says when")
+    assert wrong("{ when: not built, stay }", "{ otherwise, stay }") == ""
+    let twice = SMALL.replace("{ name: built, when: built, to: QaReview }", "{ otherwise, stay }")
+    assert problems(twice.replace("{ when: not built, stay }", "{ otherwise, stay }"))
+        .contains("line 59: `otherwise` only goes with one other line that says when")
+}
+
+test "a line beside otherwise that never applies is refused" {
+    let first = "      - { name: drop, when: dropped, to: Done }"
+    assert wrong(first, "      - { name: drop, when: clean and needs_plan, to: Done }").contains("Ready: the line `clean and needs_plan` never applies")
+    assert wrong(first, "      - { name: drop, when: dropped and not dropped, to: Done }")
+        .contains("Ready: the line `dropped and not dropped` never applies")
+}
+
+const MODEL: str = """
+  taken:
+    model: a coder said yes
+    applies when: they did
+    doesn't apply when: they didn't
+    example, applies: "Yes."
+    example, doesn't apply: "No."
+"""
+
+test "what a model decides belongs to the transition of its name" {
+    let text = SMALL.replace("  taken: a coder has taken it", MODEL)
+    assert problems(text) == "the transition `take` can't use `taken`, which a model decides for another one"
+    let named = text.replace("name: take,", "name: taken,").replace("  take: a", "  taken: a")
+    assert problems(named) == ""
+    assert problems(named.replace("    applies when: they did\n", "")) == "the fact `taken` has no `applies when`"
+}
+
+test "a line that hides what a model still has to decide is refused" {
+    let text = SMALL.replace("  taken: a coder has taken it", MODEL).replace("  take: a", "  taken: a")
+    let line = "{ name: take, when: taken, to: InProgress }"
+    let hides = text.replace(line, "{ name: taken, when: taken and built, to: InProgress }")
+    assert problems(hides) == "Ready: no model is asked about taken when not built, although only that is open"
+    // nobody has to be asked before that is true
+    assert problems(text.replace(line, "{ name: taken, when: built and taken, to: InProgress }")) == ""
+    // each answer has its own line
+    let both = "{ name: taken, when: taken and built, to: InProgress }\n      - { when: taken and not built, stay }"
+    assert problems(text.replace("$line\n      - { otherwise, stay }", "$both\n      - { when: not taken, stay }")) == ""
+}
+
+test "a line that nobody can read is refused with its number" {
+    assert wrong("{ name: take, when: taken, to: InProgress }", "{ name: take, when: taken or built, to: InProgress }")
+        == "line 55: `taken or built` isn't facts with `and` between them"
+    assert wrong("when: taken, to: InProgress }", "when: taken, two: InProgress }") == "line 55: `two` isn't known here"
+    assert wrong("when: taken, to: InProgress }", "when: taken }") == "line 55: it says neither `to`, `stay` nor `next`"
+    assert wrong("begins: Ready", "begin: Ready") == "line 3: `begin` isn't known here"
+    assert wrong("machine: Task", "machine: Chore") == "line 2: there is no level `Chore`"
+}
+
+test "two machines tell a model the same about one name" {
+    let text = SMALL.replace("  taken: a coder has taken it", MODEL)
+    let task = machines.read.machine(text)?
+    let epic = machines.read.machine(text.replace("machine: Task", "machine: Epic").replace("they did\n", "they all did\n"))?
+    assert machines.cases.differences(task, task).is_empty()
+    assert machines.cases.differences(epic, task) == ["Epic and Task say something different about `taken`"]
+}
+
+// ---- the ticket workflow --------------------------------------------------------------------------------------------
+
+const PAGE: str = """
+    # Tasks
+
+    By hand.
+
+    <!-- made: shared transitions -->
+    <!-- end -->
+    <!-- made: task diagram -->
+    an old one
+    <!-- end -->
+
+    Also by hand.
+
+    <!-- made: task ready -->
+    <!-- end -->
+    <!-- made: task in_progress -->
+    <!-- end -->
+    <!-- made: task qa_review -->
+    <!-- end -->
+    """
+
+/// The page with what the small machine says between its marks, or why it's refused.
+fn page(text: str) -> str {
+    let m = machines.read.machine(SMALL) catch { e => return e.why.clone() }
+    match try machines.write.page(text, [m]) { .Ok(it) => it, .Err(e) => e.why.clone() }
+}
+
+test "only what is between the marks of a page is made" {
+    let made = page(PAGE)
+    assert made.starts_with("# Tasks\n\nBy hand.\n\n<!-- made: shared transitions -->\n\n| Transition |")
+    assert made.contains("| `drop` | all | ready, qa_review | done | code | nobody wants it |\n\n<!-- end -->\n<!-- made: task diagram -->\n\n```mermaid\n")
+    assert made.contains("    in_progress --> qa_review : built\n") && !made.contains("an old one") && !made.contains(" : drop")
+    assert made.contains("<!-- end -->\n\nAlso by hand.\n\n<!-- made: task ready -->\n\n| Transition | To | Type | Applies when |\n|---|---|---|---|\n| `take` | in_progress | code | a coder is free |\n\n<!-- end -->\n")
+    assert page(made) == made
+}
+
+test "a page whose marks don't fit is refused" {
+    let ready = "<!-- made: task ready -->\n<!-- end -->\n"
+    assert PAGE.contains(ready)
+    assert page(PAGE.replace(ready, "")) == "nothing is marked as `task ready`"
+    assert page(PAGE.replace(ready, "$ready$ready")) == "`task ready` is marked twice"
+    assert page(PAGE.replace("task ready", "task raedy")) == "`task raedy` is marked, and the machine files make nothing like that"
+    assert page(PAGE.replace(ready, "<!-- made: task ready -->\n")) == "`task ready` has no end before `task in_progress`"
+    assert page("$PAGE\n<!-- end -->\n") == "a mark ends that never began"
+    assert page(PAGE[0..PAGE.len() - 12].clone()) == "`task qa_review` has no end"
+}

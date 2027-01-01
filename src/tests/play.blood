@@ -1,0 +1,274 @@
+/// A core on a database of a test, answers that a script gives, and a team that plays an epic from a wish to Done.
+namespace tests.play
+
+pub const PM: str = "product_manager"
+pub const DEV: str = "dev_lead"
+pub const QA: str = "qa_lead"
+pub const CI: str = "ci_agent"
+pub const CODER: str = "coder"
+pub const OWNER: str = "owner"
+pub const SWARM: str = "swarm"
+/// What is reviewed, tested and merged, and the version of main, where a test doesn't say another one.
+pub const SHA: str = "c1"
+pub const MAIN: str = "m1"
+
+pub struct Running {
+    pub c: core.Core
+    /// What the model says when it's asked for a transition. Yes, when it isn't here.
+    pub says: Map<str, bool>
+    /// The transitions that it was asked for, a line for each question.
+    pub asked: Vec<str>
+    /// The database may refuse something.
+    pub refuses: bool
+    names: Vec<str>
+    number: i64
+}
+
+/// With these tickets, in a project with one repository.
+pub fn with(w: tests.constraints.World) -> Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } { with_repositories(w, [])? }
+
+pub fn empty() -> Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } { with(tests.constraints.World.new())? }
+
+pub fn with_repositories(w: tests.constraints.World, names: Vec<str>) -> Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } {
+    let s = store.Store.empty()?
+    s.allow(flow.made.moves.all()) ?? ()
+    s.transaction() { db => db.script(w.sql())? } catch { lite.Refused { why, name, .. } => std.test.assert_eq_str("the world", "$name $why", "") }
+    Running { c: core.Core.new(s, repositories(names))?, says: Map.new(), asked: [], refuses: false, names: names.clone(), number: 0 }
+}
+
+priv fn repositories(names: Vec<str>) -> flow.order.Repositories { flow.order.Repositories { names: names.clone(), needs: Map.new() } }
+
+/// Nothing may have been refused by the database that a test doesn't know of.
+pub fn Running.close(move r: Running) needs { lite.Sqlite, std.sys.Fs } {
+    let refused = r.all("SELECT ticket, transition, assumption FROM refusal") ?? []
+    let fine = r.refuses || refused.is_empty()
+    r.c.close()
+    assert fine
+}
+
+/// A new core on the same data, as after a crash.
+pub fn Running.restart(mut r: Running) needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let old = std.mem.replace(mut r.c, core.Core.new(r.c.store.twin()?, repositories(r.names))?)
+    old.close()
+}
+
+// ---- what comes in --------------------------------------------------------------------------------------------------
+
+/// Hands something in, with an ID of its own. It has to be taken.
+pub fn Running.hand(mut r: Running, make: (move str) -> core.Input) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.number += 1
+    let given = make("input-${r.number}")
+    r.c.hand_in(given) catch {
+        core.NotAllowed { problems } => {
+            std.test.assert_eq_str("why ${given.name()} isn't taken", std.text.join(problems, "\n"), "")
+            0
+        }
+        _ => ?
+    }
+}
+
+/// Why it isn't taken. Nothing of it is saved.
+pub fn Running.problems(mut r: Running, make: (move str) -> core.Input) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    let before = tests.outside.rows_of(r.c.store.db)?
+    r.number += 1
+    let problems: Vec<str> = []
+    let _ = r.c.hand_in(make("input-${r.number}")) catch {
+        core.NotAllowed { problems: why } => {
+            problems = why
+            0i64
+        }
+        _ => ?
+    }
+    assert tests.outside.rows_of(r.c.store.db)? == before
+    problems
+}
+
+/// It isn't taken, and says this.
+pub fn Running.refused(mut r: Running, why: str, make: (move str) -> core.Input) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    let said = std.text.join(r.problems(make)?, "\n")
+    if !said.contains(why) { std.test.assert_eq_str("why it's refused", said, why) }
+}
+
+// ---- moving ---------------------------------------------------------------------------------------------------------
+
+/// All steps until it's quiet and no model has anything left to answer: `3 take`.
+pub fn Running.run(mut r: Running) -> Vec<str> needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let steps = r.quiet()?
+    while true {
+        let questions = r.c.questions()?
+        if questions.is_empty() { break }
+        r.answer(questions[0])?
+        steps.append_move(r.quiet()?)
+    }
+    steps
+}
+
+/// The same, and nobody answers what a model has to decide.
+pub fn Running.quiet(mut r: Running) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    ["${one.ticket} ${one.name}" for one in r.c.run_until_quiet()?]
+}
+
+/// Hands in what the script says to a question.
+pub fn Running.answer(mut r: Running, question: core.LlmQuestion) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.asked.push(std.text.join(question.transitions, " "))
+    let answers = [(name.clone(), r.says.get_cloned(name) ?? true) for name in question.transitions]
+    let _ = r.hand { move id => .LlmAnswer(core.LlmAnswer { id, ticket: question.ticket, question: question.id, answers: answers.clone() }) }?
+}
+
+// ---- what is saved --------------------------------------------------------------------------------------------------
+
+/// Each row as one text, with a space between its values.
+pub fn Running.all(r: Running, sql: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    [std.text.join([word(one) for one in row.values], " ") for row in r.c.store.db.rows(sql, [])?]
+}
+
+pub fn word(value: lite.Val) -> str {
+    match value {
+        .Null => "null"
+        .Int(n) => "$n"
+        .Real(n) => "$n"
+        .Text(text) => text.clone()
+        .Bytes(_) => "bytes"
+    }
+}
+
+/// The first value of the first row.
+pub fn Running.one(r: Running, sql: str) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let all = r.all(sql)?
+    if all.is_empty() { "nothing" } else { all[0].clone() }
+}
+
+pub fn Running.state(r: Running, ticket: i64) -> str needs { lite.Sqlite } fails { lite.Refused } { r.one("SELECT state FROM ticket WHERE id = $ticket")? }
+
+pub fn Running.facts(r: Running, ticket: i64) -> flow.Facts needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    store.facts.load(r.c.store.db, ticket, r.names)?
+}
+
+/// Why this transition does or doesn't apply now.
+pub fn Running.reason(r: Running, ticket: i64, name: str) -> str needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    for one in flow.ask.choose(r.facts(ticket)?).asked { if one.0 == name { return one.1.reason.clone() } }
+    "it isn't asked"
+}
+
+/// The whole state, to see that nothing has changed.
+pub fn Running.contents(r: Running) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } { tests.outside.rows_of(r.c.store.db)? }
+
+// ---- tickets --------------------------------------------------------------------------------------------------------
+
+/// A ticket in this state, or in its usual one.
+pub fn at(state: str) -> tests.constraints.Ticket { tests.constraints.Ticket { state: state.clone() } }
+
+/// Blocked, and it was in this state before.
+pub fn from(state: str) -> tests.constraints.Ticket { tests.constraints.Ticket { state: "blocked", came_from: .Some(state.clone()) } }
+
+/// A story and a task below an epic that is built. The task has the number 3.
+pub fn a_task(move its: tests.constraints.Ticket) -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    let story = w.story(w.epic(at("")), at(""))
+    let _ = w.task(story, its)
+    w
+}
+
+/// Something wrong in a review.
+pub fn wrong() -> core.Problem { core.Problem { what: "wrong", place: "here", fix: "so" } }
+
+/// The first story of an epic that is new.
+pub fn a_story() -> core.StoryText { core.StoryText { title: "A story", text: "What changes", rules: [(1, "Someone sees it")] } }
+
+/// An epic that somebody has approved already, in this state. `approval`: `owner` or `merge_request`.
+pub fn approved(state: str, approval: str) -> tests.constraints.Ticket {
+    let passed: Vec<str> = [PM.clone(), DEV.clone(), QA.clone()]
+    if state == "release" { passed.push("ci") }
+    passed.push("approval")
+    tests.constraints.Ticket { state: state.clone(), approval: approval.clone(), passed: .Some(passed) }
+}
+
+/// Epics in CI, each with a finished story. The first one, with the number 1, has the turn, and the next one is 4.
+pub fn in_ci(epics: i64) -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    for number in 0..epics {
+        let epic = w.epic(tests.constraints.Ticket { state: "ci", turn: .Some(number == 0) })
+        let _ = w.task(w.story(epic, at("done")), at("done"))
+    }
+    w
+}
+
+// ---- what is handed in most often -----------------------------------------------------------------------------------
+
+pub fn Running.takes(mut r: Running, ticket: i64, role: str, employee: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .TakeWork(core.TakeWork { id, ticket, role: role.clone(), employee: employee.clone() }) }?
+}
+
+/// With a test for its only rule.
+pub fn Running.commits(mut r: Running, ticket: i64, sha: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .Commit(core.Commit { id, ticket, sha: sha.clone(), branch: "b", tests: [(1, ["t"])] }) }?
+}
+
+pub fn Running.checks(mut r: Running, ticket: i64, sha: str, ok: bool) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .CheckResult(core.CheckResult { id, ticket, ok, sha: .Some(sha.clone()) }) }?
+}
+
+/// Of the usual version.
+pub fn Running.reviews(mut r: Running, ticket: i64, role: str, findings: Vec<core.Problem>) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+} { r.hand { move id => .Review(core.Review { id, ticket, role: role.clone(), sha: SHA.clone(), findings: findings.clone() }) }? }
+
+/// The whole suite of an epic passes.
+pub fn Running.passes(mut r: Running, epic: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .CiResult(core.CiResult { id, ticket: epic, ok: true, sha: SHA.clone(), base: .Some(MAIN.clone()) }) }?
+}
+
+/// Of a task into its epic.
+pub fn Running.merges(mut r: Running, task: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MergeResult(core.MergeResult { id, ticket: task, role: SWARM.clone(), ok: true, sha: .Some(SHA.clone()), merged: .Some("m1") }) }?
+}
+
+/// Of an epic into main.
+pub fn Running.merges_epic(mut r: Running, epic: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MergeResult(core.MergeResult { id, ticket: epic, ok: true, sha: .Some(SHA.clone()), base: .Some(MAIN.clone()) }) }?
+}
+
+/// The merge doesn't work.
+pub fn Running.breaks_off(mut r: Running, ticket: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MergeResult(core.MergeResult { id, ticket, ok: false, text: .Some("A required status is missing") }) }?
+}
+
+pub fn Running.asks(mut r: Running, ticket: i64, role: str, asked: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .Ask(core.Ask { id, ticket, role: role.clone(), asked: asked.clone(), text: "Which table?" }) }?
+}
+
+pub fn Running.replies(mut r: Running, ticket: i64, role: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .Reply(core.Reply { id, ticket, role: role.clone(), text: text.clone() }) }?
+}
+
+pub fn Running.fails(mut r: Running, ticket: i64, role: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .FailedTry(core.FailedTry { id, ticket, role: role.clone(), text: "Lost the connection" }) }?
+}
+
+pub fn Running.cancels(mut r: Running, ticket: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .Cancel(core.Cancel { id, ticket }) }?
+}
+
+/// Whether all approvals that the service needs are there.
+pub fn Running.approvals(mut r: Running, epic: i64, ok: bool) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MrApprovals(core.MrApprovals { id, ticket: epic, sha: SHA.clone(), ok }) }?
+}
+
+pub fn Running.comments(mut r: Running, epic: i64, author: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MrComment(core.MrComment { id, ticket: epic, author: author.clone(), text: text.clone() }) }?
+}
+
+/// Only a small change.
+pub fn Running.wants(mut r: Running, epic: i64, author: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MrChangesRequested(core.MrChangesRequested { id, ticket: epic, author: author.clone(), text: text.clone(), size: .Some(.Small) }) }?
+}
+
+/// Ben pushes these commits.
+pub fn Running.pushed(mut r: Running, epic: i64, commit: str, commits: Vec<str>) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .MrInterfered(core.MrInterfered { id, ticket: epic, what: .Commits, by: "Ben", commit: .Some(commit.clone()), commits: commits.clone() }) }?
+}
+
+/// Everything that you're told now.
+pub fn Running.told(r: Running) -> str needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    std.text.join([one.text.clone() for one in r.c.told("", core.Staff {}, [])?], "\n")
+}

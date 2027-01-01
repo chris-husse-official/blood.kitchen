@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test'
 
-/** Draws the stories (draw/stories.spec.ts). `python -m website pictures` starts it, with the pinned browser. */
+/** Draws the stories (draw/stories.spec.ts). `./tools.sh website pictures` starts it, with the pinned browser. */
 export default defineConfig({
   testDir: './draw',
   testMatch: '*.spec.ts',

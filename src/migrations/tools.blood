@@ -1,0 +1,199 @@
+/// CQL and E, which prove the migrations, which are in Git LFS.
+namespace migrations
+
+const JOBS: u64 = 4 // for building E
+const JAVA: i64 = 21 // the oldest that CQL is run with
+
+// to update CQL, delete its file, and `just check` downloads the newest version. Every saved proof names the version, so
+// each has to be made anew then
+const CQL_NEWEST: str = "https://api.github.com/repos/CategoricalData/CQL/releases/latest"
+
+const E_VERSION: str = "3.2.5" // CQL can't read the answers of 3.5, which start with % and no longer with #
+const E_URL: str = "https://wwwlehre.dhbw-stuttgart.de/~sschulz/WORK/E_DOWNLOAD/V_3.2/E.tgz"
+const E_SHA256: str = "074c8e5fc3062476341ce790fd15ad8004d322d6b6627844bd2768a8830bd4ae"
+
+const POINTER: str = "version https://git-lfs" // what a file starts with that Git LFS hasn't fetched
+
+const WAITS: Vec<u64> = [2, 10] // seconds before each further try, because a server can be away for a moment
+
+/// One of the tools is missing, and couldn't be fetched or built.
+@derive(Eq, Show)
+pub struct ToolsFailed { pub why: str }
+
+pub struct Tools {
+    pub java: str
+    pub cql: str
+    pub e: str
+    /// Seconds for one program.
+    pub limit: u64 = 120
+}
+
+/// Where E is once it's built, from the root of the repository. Its name has the checksum of what it was built from.
+pub fn e_path() -> str { "$WORK/eprover-$E_VERSION-${E_SHA256[0..12]}" }
+
+/// CQL and the source of E. One that isn't there is downloaded, to be committed.
+pub fn Places.files(p: Places) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web } fails { ToolsFailed } {
+    let (cql, e) = (p.cql()?, p.at("$FILES/E-$E_VERSION.tgz"))
+    for path in [cql.clone(), e.clone()] { if is_pointer(path) { fail ToolsFailed { why: "Git LFS hasn't fetched $path. Run: git lfs pull" } } }
+    fetch(E_URL, e, p.e_sha256)?
+    (cql, e)
+}
+
+/// All tools, with E built.
+pub fn Places.ready(p: Places) -> Tools needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, lite.web.Web } fails { ToolsFailed } {
+    let java = java()?
+    let (cql, e) = p.files()?
+    let built = p.at("$WORK/eprover-$E_VERSION-${p.e_sha256[0..12]}")
+    if !sys.exists(built) { build_e(e, built)? }
+    Tools { java, cql, e: built }
+}
+
+pub fn Places.cql_version(p: Places) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web } fails { ToolsFailed } {
+    let name = sys.parts(p.cql()?).1
+    name["cql-".len()..name.len() - ".jar".len()].clone()
+}
+
+priv fn Places.cql(p: Places) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web } fails { ToolsFailed } {
+    let found = [p.at("$FILES/$name") for name in sys.names_in(p.at(FILES)) ?? [] if name.starts_with("cql-") && name.ends_with(".jar")]
+    found.sort()
+    if found.len() > 1 { fail ToolsFailed { why: "Only one of these can be used, so delete the others: ${std.text.join(found, ", ")}" } }
+    if found.is_empty() { p.newest_cql()? } else { found[0].clone() }
+}
+
+priv fn Places.newest_cql(p: Places) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web } fails { ToolsFailed } {
+    let text = std.text.from_utf8_lossy(downloaded(CQL_NEWEST)?)
+    let found = newest_in(text) catch {
+        ToolsFailed { why } => fail ToolsFailed { why: "$CQL_NEWEST doesn't name CQL's newest version as expected: $why" }
+    }
+    let path = p.at("$FILES/cql-${found.version}.jar")
+    fetch(found.url, path, found.sha256)?
+    path
+}
+
+struct Release { version: str, url: str, sha256: str }
+
+priv fn newest_in(text: str) -> Release fails { ToolsFailed } {
+    let release = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail ToolsFailed { why: "it's no JSON" } }
+    let version = field(release, "tag_name")?
+    let is_fine = std.text.split(version, ".").all({ part => part != "" && is_whole_number(part) })
+    if !is_fine { fail ToolsFailed { why: "${projects.yaml.shown_text(version)} is no version" } } // it becomes part of the file's name
+    let jars: Vec<Release> = []
+    if release.get_view("assets") is .Some(assets) {
+        for i in 0..assets.len() {
+            let one = assets.at(i) catch { NotFound { .. } => break }
+            if field(one, "name")? != "cql.jar" { continue }
+            jars.push(Release { version: version.clone(), url: field(one, "browser_download_url")?, sha256: field(one, "digest")?.replace("sha256:", "") })
+        }
+    }
+    if jars.len() != 1 { fail ToolsFailed { why: "it has ${jars.len()} files with the name cql.jar" } }
+    jars[0].clone()
+}
+
+priv fn field(v: std.json.Value, name: str) -> str fails { ToolsFailed } {
+    if v.get_view(name) is .Some(its) { if its.as_str() is .Some(text) { return text } }
+    fail ToolsFailed { why: "it has no text `$name`" }
+}
+
+priv fn is_pointer(path: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1000) catch { std.sys.IoError { .. } => return false } // a real one is far longer
+    std.text.from_utf8_lossy(bytes.view_of()).starts_with(POINTER)
+}
+
+priv fn java() -> str needs { std.sys.Clock, std.sys.Env, sys.Linux, sys.Processes } fails { ToolsFailed } {
+    let needs_ = "CQL needs Java $JAVA or newer"
+    let variables = std.sys.Env.vars()
+    let .Some(java) = sys.which("java", variables) else { fail ToolsFailed { why: "$needs_, and there is no Java on this machine" } }
+    let said = heard([java.clone(), "-version"], "") catch { ToolsFailed { why } => fail ToolsFailed { why: "$needs_, and $java doesn't start: $why" } }
+    let version = std.text.split(said.1, "version \"")
+    let its = if version.len() > 1 { std.text.split(version[1], "\"")[0].clone() } else { "" }
+    let major = std.text.parse_i64(std.text.split(std.text.split(its, ".")[0], "-")[0]) ?? 0
+    if major == 0 { fail ToolsFailed { why: "$needs_, and $java doesn't say its version, but: ${end_of_text(said.1.trim().clone(), 500)}" } }
+    if major < JAVA { fail ToolsFailed { why: "$needs_, and $java is $its. Put a newer one first in PATH" } } // Java 8 and older say 1.8
+    java
+}
+
+/// Its code, and all that it prints.
+priv fn heard(words: Vec<str>, folder: str) -> (i32, str) needs { std.sys.Clock, std.sys.Env, sys.Linux, sys.Processes } fails { ToolsFailed } {
+    let done = sys.run(sys.Command { words: words.clone(), variables: std.sys.Env.vars(), folder: folder.clone(), errors: .WithOutput, alone: .No }) catch {
+        sys.NotStarted { why, .. } => fail ToolsFailed { why }
+        _ => fail ToolsFailed { why: "it was stopped" }
+    }
+    (done.code, done.said())
+}
+
+priv fn end_of_text(text: str, most: u64) -> str {
+    let count = text.char_count()
+    if count <= most { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    for c in text.chars() {
+        if at >= count - most { out.push(std.text.from_scalar(c)) }
+        at += 1
+    }
+    out
+}
+
+priv fn build_e(archive: str, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes } fails { ToolsFailed } {
+    let folder = sys.parts(path).0
+    try {
+        sys.make_folders(folder)?
+        sys.in_temporary(folder) { at =>
+            // tar takes nothing that leads out of the folder
+            let (code, said) = heard(["tar", "-xzf", archive.clone(), "-C", at.clone()], "")?
+            if code != 0 { fail ToolsFailed { why: "E couldn't be unpacked: ${said.trim()}" } }
+            for line in ["./configure", "make -j$JOBS"] {
+                let (code, said) = heard(std.text.split(line, " "), std.path.join(at, "E")) catch {
+                    ToolsFailed { why } => fail ToolsFailed { why: "E couldn't be built, which needs make and a C compiler: $why" }
+                }
+                if code != 0 { fail ToolsFailed { why: "E couldn't be built. `$line` says:\n${end_of_text(said, 2000)}" } }
+            }
+            std.sys.Fs.rename(std.path.join(at, "E/PROVER/eprover"), path)?
+        }?
+    } catch {
+        std.sys.IoError { kind, path: where_, .. } => fail ToolsFailed { why: "E couldn't be built: $where_: $kind" }
+        ToolsFailed { why } => fail ToolsFailed { why }
+    }
+}
+
+// ---- downloading ----------------------------------------------------------------------------------------------------
+
+/// Downloads the file when it isn't there yet. Its checksum is verified every time.
+pub fn fetch(url: str, path: str, sha256: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web } fails { ToolsFailed } {
+    try {
+        if sys.exists(path) { return verified(path, sys.read(path)?, sha256)? }
+        let bytes = downloaded(url)?
+        verified(path, bytes, sha256)?
+        sys.make_folders(sys.parts(path).0)?
+        provide { sys.NoPoints } { sys.write_whole(path, bytes, 0o644)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail ToolsFailed { why: "$path can't be read or written: $kind" }
+        ToolsFailed { why } => fail ToolsFailed { why }
+    }
+}
+
+priv fn verified(path: str, bytes: Vec<u8>, sha256: str) fails { ToolsFailed } {
+    let found = std.enc.hex_str(std.crypto.sha256(bytes))
+    if found != sha256 { fail ToolsFailed { why: "$path has the checksum $found, not $sha256. Nothing was started. Delete it if it's there" } }
+}
+
+pub fn downloaded(url: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Env, sys.Linux, lite.web.Web } fails { ToolsFailed } {
+    let authorities = sys.certificates() catch { sys.NoCertificates { why } => fail ToolsFailed { why: "$url couldn't be downloaded: $why" } }
+    let i: u64 = 0
+    while true {
+        let why = ""
+        let refused = false
+        let asked = lite.web.Request { url: url.clone(), headers: [("User-Agent", "migrations")], authorities: authorities.clone(), seconds: 600 }
+        match try lite.web.Web.ask(asked) {
+            .Ok(answer) => {
+                if answer.status >= 200 && answer.status < 300 { return answer.body }
+                why = "HTTP Error ${answer.status}"
+                refused = answer.status < 500 // it would say the same again
+            }
+            .Err(failed) => { why = failed.why }
+        }
+        if refused || i == WAITS.len() { fail ToolsFailed { why: "$url couldn't be downloaded: $why" } }
+        std.sys.Clock.sleep(std.time.seconds(WAITS[i].to_i64()))
+        i += 1
+    }
+    []
+}

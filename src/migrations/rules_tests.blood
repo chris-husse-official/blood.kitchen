@@ -1,0 +1,247 @@
+/// Whether old rows can break a new rule: every combination of the values that matter is tried.
+namespace migrations
+
+const STATES: str = "'backlog', 'ready', 'in_progress', 'product_review', 'code_review', 'qa_review', 'ci', 'release', 'blocked'"
+const OF_A_TASK: str = "'ready', 'in_progress', 'code_review', 'qa_review', 'ci', 'release', 'blocked', 'done', 'cancelled'"
+const LEVEL: str = "level IN ('epic', 'story', 'task')"
+const SETTLED: str = "settled IN ('accepted', 'dropped', 'covered')"
+const SOLVED: str = "settled IS NOT 'solved' OR solution IS NOT NULL"
+const ONLY_EPICS: str = "level = 'epic' OR source IS NULL AND from_improvement = 0 AND approval = 'none' AND turn = 0"
+const ONE_ORIGIN: str = "(work IS NOT NULL) + (question IS NOT NULL) + (chat IS NOT NULL)"
+const WORKING: str = "level = 'task' AND state IN ('in_progress', 'code_review', 'qa_review', 'ci', 'release'"
+
+const LEVELED: str = "level TEXT NOT NULL, state TEXT NOT NULL"
+const FINDING: str = "settled TEXT"
+const TICKET: str = "level TEXT NOT NULL, source TEXT, from_improvement INTEGER NOT NULL, approval TEXT NOT NULL, turn INTEGER"
+const RUN: str = "work INTEGER, question INTEGER, chat TEXT"
+const MANY: str = "files TEXT, epic INTEGER NOT NULL, id INTEGER NOT NULL, text TEXT, a INTEGER, b INTEGER, state TEXT, n INTEGER"
+const INDEXED: str = "epic INTEGER, turn INTEGER, state TEXT NOT NULL"
+
+priv fn by_level(epic: str, task: str) -> str {
+    let of_a_story = "'backlog', 'ready', 'in_progress', 'product_review', 'blocked', 'done', 'cancelled'"
+    "CASE level WHEN 'epic' THEN state IN ($epic) WHEN 'story' THEN state IN ($of_a_story) ELSE state IN ($task) END"
+}
+
+priv fn now_by_level() -> str { by_level(STATES, OF_A_TASK) }
+
+priv fn example_table(columns: str, rules: Vec<str>, index: str) -> Table needs { lite.Sqlite } fails { Refused, NotFound } {
+    let checks = std.text.join([", CHECK ($rule)" for rule in rules], "")
+    tables("CREATE TABLE example ($columns$checks) STRICT; $index")?.get("example")?.clone()
+}
+
+/// A table with these old rules. `new` are its new columns, and `now` says which old ones have another name.
+struct Old { columns: str, rules: Vec<str> = [], new: str = "", start: Vec<(str, Value)> = [], now: Vec<(str, str)> = [], index: str = "" }
+
+/// The change, and the old table.
+priv fn Old.change(o: Old) -> (Change, Table) needs { lite.Sqlite } fails { Refused, NotFound } {
+    let old = example_table(o.columns, o.rules, o.index)?
+    let values: Map<str, Source> = Map.new()
+    let renamed: Vec<str> = []
+    for one in old.columns {
+        let name = one.name.clone()
+        for its in o.now { if its.0 == one.name { name = its.1.clone() } }
+        values.insert(name.clone(), .Old(one.name.clone()))
+        renamed.push("$name ${one.type_}")
+    }
+    for one in o.start { values.insert(one.0.clone(), .Constant(one.1.clone())) }
+    if o.new != "" { renamed.push(o.new.clone()) }
+    (Change { new: example_table(std.text.join(renamed, ", "), [], "")?, old: .Some(old.clone()), columns: values }, old)
+}
+
+priv fn tried_on(rule: str, o: Old) -> Found needs { lite.Sqlite } fails { Refused, NotFound } {
+    let (change, old) = o.change()?
+    guaranteed(rule, change, old)
+}
+
+priv fn tried_index(columns: Vec<str>, where_: str, o: Old) -> Found needs { lite.Sqlite } fails { Refused, NotFound } {
+    let (change, old) = o.change()?
+    still_unique(Unique { name: "one", columns: columns.clone(), where_: if where_ == "" { .None } else { .Some(where_.clone()) } }, change, old)
+}
+
+priv fn holds(found: Found) -> bool { found is .Holds(_) }
+
+priv fn is_unknown(found: Found) -> bool { found is .Unknown(_) }
+
+/// The row that breaks it, or what else was found.
+priv fn breaks_with(found: Found) -> str {
+    match found {
+        .Broken(row) => std.text.join(["${one.0} ${bare(one.1)}" for one in row], ", ")
+        .Holds(count) => "it holds, $count"
+        .Unknown(why) => "unknown, $why"
+    }
+}
+
+test "what the old rules guarantee holds" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let leveled = Old { columns: LEVELED, rules: [LEVEL.clone(), now_by_level()] }
+        let cases: Vec<(str, Old)> = [
+            (SOLVED.clone(), Old { columns: FINDING, rules: [SETTLED.clone()], new: "solution TEXT", start: [("solution", .Null)] })
+            ("$ONLY_EPICS AND size IS NULL", Old { columns: TICKET, rules: [LEVEL.clone(), ONLY_EPICS.clone()], new: "size TEXT", start: [("size", .Null)] })
+            ("$ONE_ORIGIN + (fix IS NOT NULL) = 1", Old { columns: RUN, rules: ["$ONE_ORIGIN = 1"], new: "fix INTEGER", start: [("fix", .Null)] })
+            (by_level("$STATES, 'human_review'", "$OF_A_TASK, 'human_review'"), leveled.clone())
+            ("NOT ($WORKING, 'human_review')) OR ($WORKING))", leveled.clone())
+        ]
+        for one in cases {
+            let found = tried_on(one.0, one.1)?
+            assert if found is .Holds(count) { 0 < count && count < 10_000 } else { false }
+        }
+    }
+}
+
+test "what an old row can break has an example" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let leveled = Old { columns: LEVELED, rules: [LEVEL.clone(), now_by_level()] }
+        let cases: Vec<(str, Old, Vec<str>)> = [
+            (SOLVED.clone(), Old { columns: FINDING, rules: ["settled IN ('accepted', 'solved')"], new: "solution TEXT", start: [("solution", .Null)] }, ["settled solved", "solution NULL"])
+            ("$ONLY_EPICS AND size IS NULL", Old { columns: TICKET, rules: [LEVEL.clone(), ONLY_EPICS.clone()], new: "size TEXT", start: [("size", .Text("big"))] }, ["size big"])
+            (by_level(STATES, OF_A_TASK.replace("'ci', ", "")), leveled.clone(), ["level task", "state ci"])
+            ("NOT ($WORKING, 'blocked')) OR ($WORKING))", leveled.clone(), ["level task", "state blocked"])
+        ]
+        for one in cases {
+            let said = std.text.split(breaks_with(tried_on(one.0, one.1)?), ", ")
+            for part in one.2 { assert said.contains(part) }
+        }
+    }
+}
+
+test "a rule that compares anything else is unknown" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for rule in [
+            "json_type(files) = 'array'", "epic = id", "length(text) > 3", "a + b = 1", "'x' = state", "n < 5", "a", "a = b = 1", "state = 'a' || 'b'"
+            "a = 1 + 1", "-a = 1", "(a) = 1", "a IS TRUE", "a IN (1, b)", "a = -b", "a IS NOT DISTINCT FROM 1", "state = 'x' COLLATE NOCASE"
+            "CASE a WHEN b THEN 1 END", "abs(a = 1)", "missing = 1", "state = \"x\"", "a BETWEEN 1 AND 2", "a IS NULL = 1", "(a = 1"
+        ] { assert is_unknown(tried_on(rule, Old { columns: MANY })?) }
+    }
+}
+
+test "the same rule over renamed columns holds" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for rule in ["epic = {}", "json_type({}) = 'array'"] {
+            let old = Old { columns: MANY, rules: [rule.replace("{}", "files")], now: [("files", "paths")] }
+            assert tried_on(rule.replace("{}", "paths"), old)? == .Holds(0)
+            assert tried_on(rule.replace("{}", "\"paths\""), old)? == .Holds(0)
+        }
+    }
+}
+
+test "the same rule over a new column isnt the same" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let rule = "json_type(files) = 'array'"
+        assert is_unknown(tried_on(rule, Old { columns: MANY, rules: [rule.clone()], now: [("files", "paths")], new: "files TEXT", start: [("files", .Text("none"))] })?)
+    }
+}
+
+test "the same rule over swapped columns isnt the same" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = Old { columns: MANY, rules: ["a > b"], now: [("a", "b"), ("b", "a")] }
+        assert tried_on("b > a", old)? == .Holds(0)
+        assert is_unknown(tried_on("a > b", old)?)
+    }
+}
+
+test "a calculated column is the same when its formula is" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = example_table("state TEXT, came_from TEXT, counts_as TEXT AS (coalesce(came_from, state)) VIRTUAL", ["length(counts_as) > 1"], "")?
+        let new = example_table("status TEXT, came_from TEXT, counts TEXT AS (coalesce(came_from, status)) VIRTUAL", [], "")?
+        for one in [("state", "came_from"), ("came_from", "state")] {
+            let columns: Map<str, Source> = Map.new()
+            columns.insert("status", .Old(one.0.clone()))
+            columns.insert("came_from", .Old(one.1.clone()))
+            let found = guaranteed("length(counts) > 1", Change { new: new.clone(), old: .Some(old.clone()), columns }, old)
+            assert if one.0 == "state" { found == .Holds(0) } else { is_unknown(found) }
+        }
+    }
+}
+
+test "a required column is never null in a combination" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert tried_on("n IS NOT NULL", Old { columns: "n INTEGER NOT NULL" })? == .Holds(1)
+        assert breaks_with(tried_on("n IS NOT NULL", Old { columns: "n INTEGER" })?) == "n NULL"
+    }
+}
+
+test "a rule that is null is met" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert holds(tried_on("n = 1 OR n IN (2, NULL)", Old { columns: "n INTEGER", rules: ["n = 1 OR n = 2"] })?)
+        // and an old one guarantees nothing about a row without a value
+        assert breaks_with(tried_on("n IS 1", Old { columns: "n INTEGER", rules: ["n = 1"] })?) == "n NULL"
+    }
+}
+
+test "values are compared as the column does" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let cases: Vec<(str, str, str, str)> = [
+            ("n INTEGER NOT NULL", "n <> 5", "n <> '05'", ""), ("n INTEGER NOT NULL", "n <> 6", "n <> '5'", "n 5")
+            ("t TEXT COLLATE NOCASE", "t <> 'a'", "t <> 'A'", ""), ("t TEXT", "t <> 'a'", "t <> 'A'", "t A")
+            ("r REAL", "r <> 1.0", "r <> 1", ""), ("n INTEGER NOT NULL", "n <> 1", "n <> -1", "n -1")
+        ]
+        for one in cases {
+            let found = tried_on(one.2, Old { columns: one.0.clone(), rules: [one.1.clone()] })?
+            assert if one.3 == "" { holds(found) } else { breaks_with(found) == one.3 }
+        }
+        assert holds(tried_on("n <> 'x'", Old { columns: "n INTEGER NOT NULL" })?)
+    }
+}
+
+test "old rules about other columns count when they are connected" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let needed = "a INTEGER NOT NULL, b INTEGER NOT NULL, n INTEGER NOT NULL"
+        assert !holds(tried_on("a = 1", Old { columns: needed.clone(), rules: ["a = 1 OR b = 1", "b = 1 OR n = 1", "n = 2"] })?)
+        assert holds(tried_on("a = 1", Old { columns: needed.clone(), rules: ["a = 1 OR b = 1", "b <> 1 OR n = 1", "n = 2"] })?)
+    }
+}
+
+test "an old rule that cant be tried is no assumption" {
+    provide { std.sys.Host, lite.Sqlite } { assert breaks_with(tried_on("n <> 5", Old { columns: "n INTEGER NOT NULL", rules: ["n < 5"] })?) == "n 5" }
+}
+
+test "more than a million combinations are unknown" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let names = ["c$i" for i in 0..20]
+        let rule = std.text.join(["$name = 1" for name in names], " OR ")
+        assert breaks_with(tried_on(rule, Old { columns: std.text.join(["$name INTEGER" for name in names], ", ") })?).contains("combinations")
+    }
+}
+
+test "a unique index over more columns holds" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = Old { columns: INDEXED, index: "CREATE UNIQUE INDEX one ON example (epic)", now: [("epic", "of")] }
+        assert tried_index(["of", "turn"], "", old)? == .Holds(0)
+        assert tried_index(["of"], "state = 'open'", old)? == .Holds(0)
+        assert tried_index(["epic", "id"], "", Old { columns: "id INTEGER PRIMARY KEY, epic INTEGER" })? == .Holds(0)
+    }
+}
+
+test "a new unique index over old data is broken or unknown" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = Old { columns: INDEXED, index: "CREATE UNIQUE INDEX one ON example (epic, turn)" }
+        assert tried_index(["epic"], "", old)? is .Broken(_)
+        assert tried_index(["state", "turn"], "", old)? is .Broken(_)
+        assert is_unknown(tried_index(["epic", "state"], "length(state) = 1", old)?)
+    }
+}
+
+test "a unique index may cover no row that the old one left out" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = Old { columns: INDEXED, rules: ["state IN ('open', 'ci', 'done')"], index: "CREATE UNIQUE INDEX one ON example (epic) WHERE state IN ('open', 'ci')" }
+        assert holds(tried_index(["epic"], "state IN ('open', 'ci', 'new')", old)?)
+        assert holds(tried_index(["epic"], "state = 'ci'", old)?)
+        assert breaks_with(tried_index(["epic"], "state IN ('open', 'done')", old)?) == "state done"
+        assert tried_index(["epic"], "state IN('open','ci')", old)? == .Holds(0)
+        // a condition that is NULL leaves the row out
+        let turns = Old { columns: INDEXED, index: "CREATE UNIQUE INDEX one ON example (epic) WHERE turn = 1" }
+        assert breaks_with(tried_index(["epic"], "turn IS NULL OR turn = 1", turns)?) == "turn NULL"
+    }
+}
+
+test "a unique index over a new column needs null or an old one" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = Old {
+            columns: INDEXED, index: "CREATE UNIQUE INDEX one ON example (epic)", new: "key TEXT, kind TEXT", start: [("key", .Null), ("kind", .Text("old"))]
+        }
+        assert holds(tried_index(["key"], "", old)?)
+        assert tried_index(["kind"], "", old)? is .Broken(_)
+        assert holds(tried_index(["epic", "kind"], "", old)?)
+        assert holds(tried_index(["state"], "kind = 'new'", old)?)
+    }
+}

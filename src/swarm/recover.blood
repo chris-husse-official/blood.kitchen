@@ -1,0 +1,153 @@
+/// What a killed swarm left behind. It's ended before anything else is started.
+namespace swarm
+
+fn crashed() -> run.Ending { run.interrupted("the swarm ended unexpectedly", .Crashed) }
+
+/// `main` was fetched already.
+fn Now.recover(mut n: Now, s: run.Shop) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket, std.sys.IoError } {
+    for one in s.desk.ask({ mut o => o.chat.told(o.core, "")? })? { if one.said { let _ = n.told.insert(one.key.clone()) } }
+    let _ = run.Docker.clean(run.whose(s.home)) catch { run.ContainersFailed { why } => fail repo.Failed.Files { why } }
+    let _ = s.gates.machine.clean()
+    let agents = s.home.agents()
+    // else the next containers have other folders, or empty ones
+    if sys.exists(agents) { sys.remove_folder(agents) catch { std.sys.IoError { path, kind } => run.Voice.say("what is left in $agents couldn't be removed. $path: $kind") } }
+    for one in s.desk.ask({ mut o => o.core.open_runs()? })? { end_run_of_before(s, one)? }
+    let halted = s.desk.ask({ mut o => o.core.halted()? })?
+    keep_only(s, [one.folder.clone() for one in halted])?
+    let merges: Vec<core.Sending> = []
+    for one in s.desk.ask({ mut o => o.core.sending("merge")? })? {
+        // it was killed right after it was handed in
+        if s.desk.ask({ mut o => o.core.is_known("${one.id}-done")? })? { s.desk.ask({ mut o => o.core.sent(one.id)? })? } else { merges.push(one.clone()) }
+    }
+    let unknown: Vec<(core.Work, core.Sending)> = []
+    for work in s.desk.ask({ mut o => o.core.open_work()? })? { // it has no run
+        if halted.any({ one => one.work == .Some(work.id) }) { continue }
+        if merges.find({ one => one.ticket == work.ticket }) is .Some(merge) {
+            unknown.push((work.clone(), merge))
+        } else {
+            let _ = s.desk.ask({ mut o => o.hand_in(run.not_finished(work, .Crashed, crashed().why))? })?
+        }
+    }
+    gets_quiet(s)? // a merge can be handed in without its task being Done yet
+    for ticket in s.w().tasks()? {
+        let task = s.desk.ask({ mut o => o.core.task(ticket)? })?
+        if task is .Some(its) && its.state == .Done { s.w().drop_task(ticket)? } else { let _ = n.left.insert(ticket) }
+    }
+    for epic in s.epics.known()? { let _ = n.left.insert(epic) }
+    // the remote can have it already, from before the swarm ended. Until it says so, the work is open
+    for (work, merge) in unknown {
+        let .Some(there) = s.desk.ask({ mut o => o.core.place(work.ticket)? })? else { continue }
+        let wait = wait_for("ticket-${work.ticket}", work.ticket, .Some(there.epic), true)
+        let its = Active { wait: wait.clone(), stop: sys.Stop.new(), work: .Some(work.id), merges: true }
+        n.starts(its, .Does { work: work.clone(), what: .GoOnMerging(merge.clone()), order: core.plan.order(wait) }, .None)
+    }
+}
+
+/// What is there of halted sessions, without what a killed swarm has left.
+fn keep_only(s: run.Shop, halted: Vec<str>) needs { Does } fails { std.sys.IoError } {
+    let all = s.home.halted()
+    if !sys.exists(all) { return }
+    for name in sys.names_in(all)? {
+        let folder = std.path.join(all, name)
+        if !halted.contains(folder) { forgets(folder) } else if kept(folder) is .Some(there) && reads_in(there) is .Some(its) { s.w().keep_reading(its) }
+    }
+}
+
+fn forgets(folder: str) needs { run.halting.Files, run.Voice } {
+    run.halting.forget(folder) catch {
+        std.sys.IoError { path, kind } => run.Voice.say("what is left of a halted session couldn't be removed. The next start tries it again. $path: $kind")
+    }
+}
+
+/// What it had finished is handed in. Only what a coder had begun is kept.
+fn end_run_of_before(s: run.Shop, one: core.Run) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket, std.sys.IoError } {
+    let ending = crashed()
+    let over = run.agent.ended_without_work(one.id, .None, ending, .None)
+    match one.chat {
+        .Some(.Call) => {
+            write_the_end(one.file, ending)
+            return s.desk.ask({ mut o => o.chat.end_call(mut o.core, one.id, over, .None)? })?
+        }
+        .Some(.Session) => {
+            write_the_end(one.file, ending)
+            return s.desk.ask({ mut o => o.chat.end_session(mut o.core, one.id, over)? })?
+        }
+        .None => {}
+    }
+    let (.Some(id), .Some(ticket)) = (one.work, one.ticket) else {
+        write_the_end(one.file, ending)
+        let _ = s.desk.ask({ mut o => o.hand_in(.RunEnded(run.agent.ended_without_work(one.id, one.ticket, ending, .None)))? })?
+        return
+    }
+    let .Some(place) = s.desk.ask({ mut o => o.core.place(ticket)? })? else { return }
+    let work = core.Work { id, ticket, role: one.role.clone(), employee: one.employee.clone() }
+    let how = end_work(s, place, work, one.file)?
+    write_the_end(one.file, how)
+    let _ = s.desk.ask({ mut o => o.hand_in(.RunEnded(run.agent.ended(one.id, work, how, .None)))? })?
+}
+
+fn end_work(s: run.Shop, place: core.Standing, work: core.Work, file: str) -> run.Ending needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    std.sys.IoError
+} { if work.role == core.CODER && place.level == .Task { end_coder(s, place.epic, work, file)? } else { end_other(s, place.epic, work, file)? } }
+
+fn write_the_end(file: str, ending: run.Ending) needs { sys.Linux, std.sys.Fs, std.sys.Clock, run.Voice } {
+    try {
+        let there = run.record.Record.open(file, "")?
+        there.say("ended", std.sys.Clock.wall(), [("how", run.json.text(ending.how.word())), ("why", run.json.text(ending.why))])?
+    } catch { std.sys.IoError { path, kind } => run.Voice.say("$path: $kind") }
+}
+
+/// Also when it was only asked something: then there is nothing to save.
+fn end_coder(s: run.Shop, epic: i64, work: core.Work, file: str) -> run.Ending needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    std.sys.IoError
+} {
+    let (sha, said) = (s.w().committed(work.ticket, work.id)?, run.record.last(file, "hand-in")?)
+    if sha is .Some(commit) && said is .Some(its) {
+        let given = roles.coder.handed_in(work, commit, s.w().branch(work.ticket), its)
+        let _ = s.desk.ask({ mut o => o.hand_in(.Commit(given.clone()))? })?
+        return roles.shared.handed_in("handed in")
+    }
+    let _ = s.w().save_unfinished(epic, work.ticket, work.id, work.employee, crashed().why) catch {
+        repo.Failed.LedAway { why } => { // there is nothing of it to save, and the other epics go on
+            run.Voice.say("epic $epic: what was unfinished couldn't be saved. $why")
+            Option<str>.None
+        }
+        _ => ?
+    }
+    crashed()
+}
+
+fn end_other(s: run.Shop, epic: i64, work: core.Work, file: str) -> run.Ending needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    std.sys.IoError
+} {
+    let ending = crashed()
+    if work.role == core.PRODUCT_MANAGER && roles.product_manager.found_again(s.w(), epic, work, file)? is .Some(found) {
+        if hands(s, found)? is .Some(why) {
+            run.Voice.say("epic $epic: what was changed in protected files came too late. $why")
+        } else if found is .ConflictSolved(_) { ending = roles.shared.handed_in("the product manager solved the conflict in the protected files") }
+    }
+    if s.desk.ask({ mut o => o.core.shown(work.ticket)? })? is .Some(shown) { roles.shared.keep_reviewed(s.w(), shown, work.role)? }
+    if work.role != core.CI_AGENT {
+        s.w().put_back(epic) catch {
+            repo.Failed.LedAway { why } => run.Voice.say("epic $epic: its worktree couldn't be put in order. $why")
+            _ => ?
+        }
+        return ending
+    }
+    // what the swarm committed for it stays, and the next one begins there
+    let saved = s.desk.ask({ mut o => o.core.saved(run.open_id(epic, o.core.visit(epic)?))? })?
+    if saved is .Some(its) { s.w().put_branch_back(epic, its.text("commit"), .Some(work.id))? }
+    ending
+}

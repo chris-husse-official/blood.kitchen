@@ -1,0 +1,318 @@
+/// What a scripted agent does for its request, in lines for the shell.
+namespace scripted.work
+
+bundle Reads = { sys.Linux, std.sys.Fs, std.sys.Env }
+
+/// What this run does.
+pub fn turns(asked: str) -> Vec<Vec<str>> needs { Reads } {
+    if asked.starts_with("You are the assistant of swarm.cafe.") { return in_help(asked) }
+    if asked.starts_with("You import a project into swarm.cafe.") { return importing(asked) }
+    if asked.contains("\n## What is new\n") { return in_the_chat(asked) }
+    let who = scripted.agent.role_of(asked) ?? return [["echo 'the request has no role'; exit 1"]]
+    let role = std.text.lower(who.0).replace(" ", "_")
+    let ticket = ticket_of(asked) ?? return [["echo 'the request has no ticket'; exit 1"]]
+    let own = before(asked, "\n## It's part of story ") // the blocks there are for those who work on the story
+    let usual = says_yes(role, ticket, asked)
+    let lines = if scripted.agent.script_beside("script-$ticket-$role") is .Some(its) { its.clone() } else {
+        let its = scripted.agent.blocks(own, ["script $role"])
+        if its.is_empty() { return [usual] }
+        its[0].clone()
+    }
+    let todo: Vec<Vec<str>> = []
+    for turn in scripted.agent.in_turns(scripted.agent.this_run(lines, "$ticket-$role")) {
+        let its: Vec<str> = []
+        for line in turn { if line == "as usual" { its.append_cloned(usual) } else { its.push(line.clone()) } }
+        todo.push(its)
+    }
+    todo
+}
+
+priv fn before(all: str, mark: str) -> str {
+    let at = all.find(mark) ?? return all.clone()
+    all[0..at].clone()
+}
+
+priv fn after(all: str, mark: str) -> str {
+    let at = all.find(mark) ?? return ""
+    all[at + mark.len()..all.len()].clone()
+}
+
+/// Of the first heading of a ticket: `# Task 5: …`
+priv fn ticket_of(asked: str) -> Option<str> {
+    for line in asked.lines() {
+        for level in ["# Epic ", "# Story ", "# Task "] {
+            let rest = line.strip_prefix(level) ?? continue
+            let to = rest.skip_bytes(0, { c => std.text.is_ascii_digit(c) })
+            if to > 0 && rest[to..rest.len()].starts_with(": ") { return .Some(rest[0..to].clone()) }
+        }
+    }
+    .None
+}
+
+/// What an employee does about all that is new for it in the chat.
+priv fn in_the_chat(asked: str) -> Vec<Vec<str>> needs { Reads } {
+    let who = scripted.agent.role_of(asked) ?? return []
+    let manages = who.0 == "product manager"
+    let heads: Vec<str> = if manages { ["sh", "script product_manager"] } else { ["sh"] }
+    let tag = std.text.join(std.text.lower(who.1).split_whitespace(), "-")
+    let new = before(after(asked, "\n## What is new\n"), "\n## ")
+    let done = before(after(asked, "\n## What is done already\n"), "\n## ")
+    let todo: Vec<Vec<str>> = [[]]
+    let threads = "\n$new\n".split("\n### ")
+    for thread in threads.slice(1, threads.len()) {
+        let answer: Vec<str> = []
+        for (line, said) in scripted.agent.messages(thread) {
+            if !line.contains(" from ") || !line.contains(" (new") || !line.ends_with("):") { continue }
+            let number = scripted.agent.number_of(line)
+            let must = after(line, " (new").contains("you have to answer it")
+            let called = (scripted.agent.wakes(said) ?? []).contains(tag)
+            let script = scripted.agent.blocks_with_heads(said, heads)
+            if manages && thread.starts_with("Thread $number in #product") && must && script.is_empty() {
+                todo[todo.len() - 1].append_cloned(wish(said, number, done))
+            } else if !script.is_empty() && (must || called) {
+                let name = "chat-${scripted.agent.hash_of("$tag${said.trim()}")}"
+                let its = scripted.agent.in_turns(scripted.agent.this_run(script[0].1.replace("{here}", number), name))
+                for one in its[0] { if !is_sent(one, done) { todo[todo.len() - 1].push(one.clone()) } }
+                todo.append_cloned(its.slice(1, its.len()))
+                if script[0].0 != "sh" && !said.contains("```sh\n") && !script[0].1.contains("swarm message") { answer = fine(number) }
+            } else if must { answer = fine(number) } // what was written meanwhile changes nothing
+        }
+        todo[todo.len() - 1].append_cloned(answer)
+    }
+    if scripted.agent.script_beside("script-before-chat") is .Some(its) { todo[0].insert(0, its.trim().clone()) ?? () }
+    todo
+}
+
+/// What the assistant does about each message that it has to answer: its block, or a word.
+priv fn in_help(asked: str) -> Vec<Vec<str>> needs { Reads } {
+    let todo: Vec<Vec<str>> = [[]]
+    for (line, text) in scripted.agent.messages(after(asked, "\n## What is new\n")) {
+        if !line.contains(" from ") || !line.contains("you have to answer it") { continue }
+        let number = scripted.agent.number_of(line)
+        let said = text.trim()
+        let script = scripted.agent.blocks(said, ["sh"])
+        if script.is_empty() {
+            todo[todo.len() - 1].push("swarm reply $number Fine")
+            continue
+        }
+        let its = scripted.agent.in_turns(scripted.agent.this_run(script[0].replace("{here}", number), "help-${scripted.agent.hash_of(said)}"))
+        todo[todo.len() - 1].append_cloned(its[0])
+        todo.append_cloned(its.slice(1, its.len()))
+    }
+    todo
+}
+
+/// What the agent does that imports a project: what the file script-import-<project> says, or what fits these tests: each
+/// repository has a check.sh and a verify.sh.
+priv fn importing(asked: str) -> Vec<Vec<str>> needs { Reads } {
+    let project = ""
+    let (names, all): (Vec<str>, Vec<str>) = ([], [])
+    for line in asked.lines() {
+        if scripted.behind(line, "# The project ") is .Some(name) && project.is_empty() && !name.contains(" ") { project = name.clone() }
+        let name = std.text.split_once(line.strip_prefix("- `") ?? continue, "`, which ") ?? continue
+        if name.after.starts_with("isn't adopted") { names.push(name.before.clone()) }
+        if name.after.starts_with("is") && !name.after.starts_with("isn't") { all.push(name.before.clone()) }
+    }
+    if scripted.agent.script_beside("script-import-$project") is .Some(its) {
+        return scripted.agent.in_turns(scripted.agent.this_run(its, "import-$project"))
+    }
+    let needs_ = std.text.join(["${std.json.encode(name)}:[]" for name in all], ",")
+    let given = "{\"check\":${gate("check", names)},\"verify\":${gate("verify", names)},\"requirements\":\"Nothing is required.\",\"needs\":{$needs_}}"
+    [["printf %s ${in_quotes(given)} > \"$$HOME/import.json\"", "swarm try \"$$HOME/import.json\""]]
+}
+
+priv fn gate(which: str, names: Vec<str>) -> str {
+    std.json.encode(std.text.join(["(cd $name && if [ -e $which.sh ]; then sh $which.sh; fi) || exit 1" for name in names], "\n"))
+}
+
+/// What it does about the questions from the merge request that it's shown instead of sending its message.
+pub fn asked_meanwhile(shown: str) -> Vec<str> {
+    let todo: Vec<str> = []
+    let new = after(shown, "This was written meanwhile:\n")
+    for (line, said) in scripted.agent.messages(new) {
+        let number = scripted.agent.number_of(line)
+        let script = scripted.agent.blocks(said, ["sh"])
+        if script.is_empty() || !new.contains("Answer it with `swarm message $number ") { continue }
+        todo.append_cloned(scripted.agent.in_turns(script[0].replace("{here}", number))[0])
+    }
+    todo
+}
+
+priv fn fine(number: str) -> Vec<str> { ["swarm message $number Fine || swarm message $number Fine"] }
+
+/// Whether a session that broke off has sent this message.
+priv fn is_sent(line: str, done: str) -> bool {
+    if !line.starts_with("swarm message ") { return false }
+    let words = in_words(line)
+    done.lines().any { one => one.ends_with(": ${words[words.len() - 1]}") }
+}
+
+/// It becomes an epic, and its thread says so. What a session that broke off did isn't done again.
+priv fn wish(message: str, number: str, done: str) -> Vec<str> {
+    let said = if message.ends_with("\n") { message[0..message.len() - 1].clone() } else { message.clone() } // the line's own end
+    let title = said.trim().lines()[0].clone()
+    let story = "{\"title\":\"All of it\",\"text\":${std.json.encode(blocks_of("story", said, ["epic"]))},\"rules\":{\"1\":\"It works\"}}"
+    let text = std.json.encode(blocks_of("epic", said, ["story", "task"]))
+    let epic = in_quotes("{\"title\":${std.json.encode(title)},\"text\":$text,\"stories\":[$story]}")
+    let file = "\"$$HOME/epic-$number.json\""
+    let todo: Vec<str> = []
+    if !is_written(title, done) { todo.append_cloned(["printf %s $epic > $file", "swarm epic $file --for $number"]) }
+    let say = "swarm message $number \"It's epic, as you wanted. Do you agree to it?\""
+    if !done.contains(" in thread $number of #") { todo.push("$say || $say") }
+    todo
+}
+
+/// `- It wrote epic 3: Its title`
+priv fn is_written(title: str, done: str) -> bool {
+    for line in done.lines() {
+        let rest = line.strip_prefix("- It wrote epic ") ?? continue
+        let to = rest.skip_bytes(0, { c => std.text.is_ascii_digit(c) })
+        if to > 0 && rest[to..rest.len()] == ": $title" { return true }
+    }
+    false
+}
+
+/// The text for a ticket on this level, where its own blocks are like all others. `without`: the levels whose blocks are left
+/// out.
+priv fn blocks_of(level: str, text: str, without: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    let leaves = false
+    for line in text.split("\n") {
+        if leaves {
+            if line.starts_with("```") { leaves = false }
+            continue
+        }
+        if without.any({ one => line.starts_with("```script $one ") }) {
+            leaves = true
+            continue
+        }
+        kept.push(if scripted.behind(line, "```script $level ") is .Some(rest) { "```script $rest" } else { line.clone() })
+    }
+    std.text.join(kept, "\n")
+}
+
+/// What stands after this at the beginning of a line, as numbers up to `: `.
+priv fn numbers(all: str, begins: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in all.lines() {
+        let rest = line.strip_prefix(begins) ?? continue
+        let to = rest.skip_bytes(0, { c => std.text.is_ascii_digit(c) })
+        if to > 0 && rest[to..rest.len()].starts_with(": ") { found.push(rest[0..to].clone()) }
+    }
+    found
+}
+
+/// The name in quotes after this, at the beginning of a line.
+priv fn named(line: str, begins: str) -> Option<str> {
+    let rest = line.strip_prefix(begins) ?? return .None
+    let to = rest.find("`") ?? return .None
+    .Some(rest[0..to].clone())
+}
+
+priv fn says_yes(role: str, ticket: str, asked: str) -> Vec<str> {
+    let wanted = after(asked, "\n## Your request\n\n")
+    let to = wanted.skip_bytes(0, { c => std.text.is_ascii_alpha(c) })
+    let rules = numbers(asked, "- Rule ")
+    match if to == 0 { "Build" } else { wanted[0..to].clone() } {
+        "Build" => {
+            let file = "built-$ticket"
+            for line in asked.lines() { if named(line, "It's for the repository `") is .Some(where_) { file = "$where_/built-$ticket" } }
+            let tests = std.text.join([" --test $rule=test_$rule" for rule in rules], "")
+            ["echo built >> $file", "swarm hand-in --message 'Build it'$tests"]
+        }
+        "Start" => ["swarm start"]
+        "Review" => ["swarm review --text Fine"]
+        "Answer" => ["swarm answer 'Like this'"]
+        "Plan" => plans(ticket, asked, rules)
+        "Change" => changes(ticket, asked)
+        "Test" => ["rm -f broken", "swarm hand-in --fix 'Removed what was broken'"]
+        "Solve" => { // both sides stay
+            let files: Vec<str> = []
+            for line in asked.lines() {
+                if scripted.behind(line, "- ") is .Some(rest) && (try rest.strip_suffix(" (yours)")).ok() is .Some(name) { files.push(in_quotes(name)) }
+            }
+            let marks = "/^<<<<<<< /d; /^=======$$/d; /^>>>>>>> /d"
+            ["sed -i '$marks' ${std.text.join(files, " ")}", "swarm protect --message 'Both sides'"]
+        }
+        other => ["echo 'nobody knows how to say yes to $other as $role'; exit 1"]
+    }
+}
+
+priv fn plans(ticket: str, asked: str, rules: Vec<str>) -> Vec<str> {
+    // the epic has what its reviewers do in the epic
+    let in_epic = asked.lines().any { line => line.starts_with("# Epic ") }
+    let what = "Build all of it"
+    for (head, its) in every_script(asked) {
+        let role = head.strip_prefix("script ") ?? continue
+        let is_for_it = role == "coder" || !in_epic && (role == "qa_lead" || role.starts_with("task ") && role.split(" ").len() == 2)
+        if is_for_it { what.push("\n\n${blocks_of("task", "```$head\n$its```", [])}") }
+    }
+    let task = "\"title\":\"All of $ticket\",\"text\":${std.json.encode(what)},\"covers\":[${std.text.join(rules, ",")}],\"fixes\":[${std.text.join(numbers(asked, "- Finding "), ",")}]"
+    // with several repositories it's for the first one
+    if first_repository(asked) is .Some(there) { task.push(",\"repository\":${std.json.encode(there)}") }
+    ["printf %s ${in_quotes("{\"tasks\":[{$task}]}")} > \"$$HOME/plan.json\"", "swarm plan \"$$HOME/plan.json\""]
+}
+
+/// All blocks that begin with `script`, in their order.
+priv fn every_script(asked: str) -> Vec<(str, str)> {
+    let heads: Vec<str> = []
+    for line in asked.split("\n") {
+        if line.starts_with("```script ") && !heads.contains(line[3..line.len()]) { heads.push(line[3..line.len()].clone()) }
+    }
+    scripted.agent.blocks_with_heads(asked, heads)
+}
+
+priv fn first_repository(asked: str) -> Option<str> {
+    let lines = asked.split("\n")
+    for i in 0..lines.len() {
+        if lines[i] != "## The repositories" || i + 4 >= lines.len() || !lines[i + 1].is_empty() || !lines[i + 3].is_empty() { continue }
+        return named(lines[i + 4], "- `")
+    }
+    .None
+}
+
+/// What is wanted on the merge request becomes a story of its own, once the owner has seen it.
+priv fn changes(ticket: str, asked: str) -> Vec<str> {
+    let ask = "There will be another story"
+    if !asked.contains("asked the owner: $ask") { return ["swarm ask owner '$ask'"] }
+    let title = ""
+    for line in asked.lines() {
+        let rest = line.strip_prefix("# Epic ") ?? continue
+        title = after(rest, ": ")
+        break
+    }
+    let more = "{\"title\":\"What else is wanted\",\"text\":\"What it does\",\"rules\":{\"1\":\"It works\"}}"
+    let epic = in_quotes("{\"ticket\":$ticket,\"title\":${std.json.encode(title)},\"text\":\"What it's for\",\"stories\":[$more]}")
+    ["printf %s $epic > \"$$HOME/epic.json\"", "swarm epic \"$$HOME/epic.json\" --agreed 'Yes'"]
+}
+
+// ---- the shell ------------------------------------------------------------------------------------------------------
+
+/// One word for the shell, whatever is in it.
+pub fn in_quotes(word: str) -> str { "'${word.replace("'", "'\"'\"'")}'" }
+
+/// The words of a line, as the shell takes them.
+priv fn in_words(line: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let now: Option<Vec<u8>> = .None
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        i += 1
+        if quote == 0 && (c == ' ' || c == '\t') {
+            if now.take() is .Some(word) { found.push(std.text.from_utf8_lossy(word)) }
+            continue
+        }
+        let word = now.take() ?? []
+        if quote == 0 && (c == '\'' || c == '"') { quote = c }
+        else if c == quote { quote = 0 }
+        else if c == '\\' && quote != '\'' && i < line.len() {
+            word.push(line.byte(i))
+            i += 1
+        } else { word.push(c) }
+        now = .Some(word)
+    }
+    if now is .Some(word) { found.push(std.text.from_utf8_lossy(word)) }
+    found
+}

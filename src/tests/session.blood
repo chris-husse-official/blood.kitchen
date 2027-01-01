@@ -1,0 +1,208 @@
+/// A whole session with a scripted agent, through the program beside it.
+namespace tests.session
+
+/// Plays the swarm: what the agent asked, until it has ended.
+priv fn heard(mut session: run.Session, script: str) -> Vec<str> needs { sys.Linux, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    while true {
+        match session.next(20000)? {
+            .Said(_) => {}
+            .Asked(one) => {
+                seen.push("${one.verb} ${std.text.join(one.words, ",")} ${one.code}")
+                let text = if one.verb == "request" { tests.agents.asks(script) } else { "fine" }
+                session.answers(one.number, run.channel.Reply { ok: true, text, ends: one.verb == "turn-ended" })
+            }
+            .Nothing => {
+                seen.push("nothing for 20 seconds")
+                return seen
+            }
+            .Ended => return seen
+        }
+    }
+    seen
+}
+
+@tag("slow")
+test "a session is asked, answered and ended" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("session") { folder =>
+            provide { tests.local.Local(std.path.join(folder, "docker"), tests.local.variables()) } {
+                let s = tests.agents.stage(folder, "coder-1")?
+                let session = run.Session.start(s.container, s.request("run-1"), s.record("run-1")?)?
+                let seen = try heard(mut session, "swarm hello 'a b'")
+                let (worked, cost, is_well) = (session.worked, session.cost, session.trouble.is_none())
+                let code = session.end()
+                assert seen? == ["request  0", "hello a b 0", "turn-ended  0"]
+                assert worked && cost == .Some(0.25) && is_well && code == 0
+                run.Docker.clear(s.container)?
+                run.Docker.stop(s.container)
+                assert tests.local.there(std.path.join(folder, "docker")).is_empty()
+            }
+        }?
+    }
+}
+
+/// Each says something odd to the socket, and what came of it is a line in `answers`.
+const NONSENSE: str = "
+probe=$$SCRIPTED/scripted
+place=$$(dirname \"$$SWARM_SOCKET\")
+says() { (cd \"$$place\" && \"$$probe\" probe socket socket) >> answers; }
+sleep 1000 2> silent.log | (cd \"$$place\" && exec \"$$probe\" probe socket socket) > silent 2>&1 &
+{ printf '{\"verb\": \"ti'; exec sleep 1000 2> half.log; } | (cd \"$$place\" && exec \"$$probe\" probe socket socket) > half 2>&1 &
+gone() { (cd \"$$place\" && \"$$probe\" probe socket socket gone); }
+gone < /dev/null
+printf '{\"verb\": \"gone\", \"words\": []}\\n' | gone
+printf 'hello\\n' | says
+printf '\\377\\376\\n' | says
+printf '[]\\n' | says
+printf '{}\\n' | says
+printf '{\"verb\": 1, \"words\": []}\\n' | says
+printf '{\"verb\": \"ticket\", \"words\": {}}\\n' | says
+head -c 100000 /dev/zero | tr '\\0' '[' > deep; echo >> deep; says < deep
+head -c 10000000 /dev/zero | tr '\\0' x | says
+printf '{\"verb\": \"ticket\", \"words\": [\"1\"], \"files\": {}, \"ask\": 77, \"own\": true, \"run\": 5, \"code\": 3}\\n' | says
+swarm ask \"$$(printf 'a\\377b')\" > said
+for n in 1 2 3 4 5 6 7 8 9; do head -c 1000000 /dev/zero | tr '\\0' x > large$$n; done
+swarm epic large1 large2 large3 large4 large5 large6 large7 large8 large9 2> refused
+"
+
+/// Nothing in a request could name another run, or stand for the program beside the agent.
+@tag("slow")
+test "nonsense and too much on the socket is refused, and one that is silent, gone or half stops nobody" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("session") { folder =>
+            provide { tests.local.Local(std.path.join(folder, "docker"), tests.local.variables()) } {
+                let s = tests.agents.stage(folder, "coder-1")?
+                sys.write(std.path.join(folder, "work/nonsense.sh"), std.bytes.of_str(NONSENSE))?
+                let session = run.Session.start(s.container, s.request("run-1"), s.record("run-1")?)?
+                let seen = try heard(mut session, "sh nonsense.sh")
+                let code = session.end()
+                run.Docker.stop(s.container)
+                assert std.text.join(seen?, "; ") == "request  0; gone  0; ticket 1 0; ask a�b 0; turn-ended  0"
+                assert code == 0
+                let refused = "{\"ok\":false,\"text\":\"That isn't a request. Use the command `swarm`\",\"ends\":false}"
+                let answers = sys.read_text(std.path.join(folder, "work/answers"))?.lines()
+                assert answers.len() == 9
+                for i in 0..7 { assert answers[i] == refused }
+                assert answers[7] == "{\"ok\":false,\"text\":\"That's too long, 8 MB are allowed\",\"ends\":false}"
+                assert answers[8].contains("\"ok\":true,\"text\":\"fine\"") && sys.read_text(std.path.join(folder, "work/said"))? == "fine\n"
+                // and the agent itself sees why, although the connection broke while it still wrote
+                assert sys.read_text(std.path.join(folder, "work/refused"))?.contains("That's too long, 8 MB are allowed")
+            }
+        }?
+    }
+}
+
+/// Its command is gone at the very moment when its answer comes, and the program beside the agent sees both at once. So that
+/// one is stopped until both are there. Whoever reads `stopped` waits until it is.
+const AT_ONCE: str = "
+probe=$$SCRIPTED/scripted
+place=$$(dirname \"$$SWARM_SOCKET\")
+here=$$PWD
+mkfifo stopped
+waits() { for i in $$(seq 400); do [ -e \"$$here/$$1\" ] && return; sleep 0.05; done; }
+beside=$$PPID
+until tr '\\0' ' ' < /proc/$$beside/cmdline | grep -q '^[^ ]*inside agent '; do beside=$$(sed 's/.*) . //; s/ .*//' /proc/$$beside/stat); done
+{ printf '{\"verb\": \"gone\", \"words\": []}\\n'; waits answered; } | (cd \"$$place\" && \"$$probe\" probe socket socket gone) &
+waits asked
+kill -STOP $$beside
+: > stopped
+wait
+kill -CONT $$beside
+swarm hello > said
+"
+
+@tag("slow")
+test "a command that is gone when its answer comes stops nobody" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("session") { folder =>
+            provide { tests.local.Local(std.path.join(folder, "docker"), tests.local.variables()) } {
+                let s = tests.agents.stage(folder, "coder-1")?
+                let work = std.path.join(folder, "work")
+                sys.write("$work/at-once.sh", std.bytes.of_str(AT_ONCE))?
+                let session = run.Session.start(s.container, s.request("run-1"), s.record("run-1")?)?
+                let seen: Vec<str> = []
+                while true {
+                    match (session.next(20000) catch { std.sys.IoError { .. } => break }) {
+                        .Said(_) => {}
+                        .Asked(one) => {
+                            seen.push(one.verb.clone())
+                            if one.verb == "gone" {
+                                sys.write("$work/asked", []) ?? ()
+                                let _ = (try sys.run(sys.Command { words: ["cat", "$work/stopped"], variables: tests.suites.path(), limit: .Some(20000) })).ok()
+                            }
+                            let text = if one.verb == "request" { tests.agents.asks("sh at-once.sh") } else { "fine" }
+                            session.answers(one.number, run.channel.Reply { ok: true, text, ends: one.verb == "turn-ended" })
+                            if one.verb == "gone" { sys.write("$work/answered", []) ?? () }
+                        }
+                        .Nothing | .Ended => break
+                    }
+                }
+                let code = session.end()
+                run.Docker.stop(s.container)
+                assert seen == ["request", "gone", "hello", "turn-ended"] && code == 0
+                assert sys.read_text("$work/said")? == "fine\n"
+            }
+        }?
+    }
+}
+
+test "what comes from a container is only read as what it is" {
+    assert run.channel.read(std.bytes.of_str("half of a li")) == .Other("half of a li")
+    assert run.channel.read([0xff, 0xfe]) == .Other("��")
+    assert run.channel.read(std.bytes.of_str("{\"line\":\"{}\"}")) == .Line("{}")
+    // `own` is only what the program beside the agent asks itself, whatever a line says
+    let asked = run.channel.read(std.bytes.of_str("{\"ask\":4,\"verb\":\"turn-ended\",\"words\":[],\"own\":true}"))
+    assert asked == .Asked(run.channel.Asked { number: 4, verb: "turn-ended" })
+}
+
+/// Its command waits for an answer that never comes, and ends with the session. Nobody can ask there any more.
+@tag("slow")
+test "closing ends what waits" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("session") { folder =>
+            provide { tests.local.Local(std.path.join(folder, "docker"), tests.local.variables()) } {
+                let s = tests.agents.stage(folder, "coder-1")?
+                let session = run.Session.start(s.container, s.request("run-1"), s.record("run-1")?)?
+                let waits = false
+                while !waits {
+                    match (session.next(20000) catch { std.sys.IoError { .. } => break }) {
+                        .Asked(one) => if one.verb == "request" {
+                            session.answers(one.number, run.channel.Reply { ok: true, text: tests.agents.asks("echo \"$$SWARM_SOCKET\" > where; swarm hello > answer; echo after > after") })
+                        } else { waits = one.verb == "hello" }
+                        .Said(_) => {}
+                        _ => break
+                    }
+                }
+                let _ = session.end()
+                let left = run.machine.end_marked("${s.container.folder}/", true)
+                let there = sys.leads_to(std.path.join(s.container.folder, "swarm/run-1/socket"))
+                run.Docker.stop(s.container)
+                assert waits && left.is_empty() && there == .Nothing
+                assert sys.exists(std.path.join(folder, "work/where")) && !sys.exists(std.path.join(folder, "work/after"))
+            }
+        }?
+    }
+}
+
+/// It never says a word, and doesn't end. The run that waits for it goes on, and can end it at any time.
+@tag("slow")
+test "an agent that never answers can be ended" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("session") { folder =>
+            provide { tests.local.Local(std.path.join(folder, "docker"), tests.local.variables()) } {
+                let s = tests.agents.stage(folder, "coder-1")?
+                let request = s.request("run-1")
+                request.account.provider.starts = "sleep 1000"
+                let session = run.Session.start(s.container, request, s.record("run-1")?)?
+                let asks = 0i64
+                for _ in 0..3 { match (session.next(300) catch { std.sys.IoError { .. } => break }) { .Asked(_) | .Ended => asks += 1, _ => {} } }
+                let before = std.sys.Clock.now()
+                let _ = session.end()
+                let took = std.sys.Clock.now() - before
+                run.Docker.stop(s.container)
+                assert asks == 0 && took < 20000000000 && tests.local.there(std.path.join(folder, "docker")).is_empty()
+            }
+        }?
+    }
+}

@@ -1,0 +1,265 @@
+/// From a wish in the chat to an epic that starts, with everything that is said about it on the way.
+namespace tests.from_a_wish
+
+const HAND_IN: str = tests.under.HAND_IN
+const TOO_LONG: str = "9223372036854775808" // for a number in the database
+const NO: str = "{\"agreed\": false}"
+const FROM: str = "SELECT m.thread FROM chat_epic e JOIN chat_message m ON m.id = e.message"
+
+/// What the product manager is told to do about your message.
+priv fn wish(text: str, lines: str) -> str { "$text\n\n${tests.detours.does(lines)}" }
+
+priv fn doubted(text: str, answer: str) -> str { "$text\n\n${tests.detours.says([answer.clone()])}" }
+
+/// `its`: the number of the epic, and that of its story, for a new text of both.
+priv fn epic_file(title: str, text: str = "It doesn't include tips.", its: Option<(i64, i64)> = .None) -> str {
+    let (epic, story) = if its is .Some(numbers) { ("\"ticket\": ${numbers.0}, ", "\"ticket\": ${numbers.1}, ") } else { ("", "") }
+    let one = "{$story\"title\": \"An empty cart\", \"text\": \"$text\", \"rules\": {\"1\": \"A new cart is empty\"}}"
+    "{$epic\"title\": \"$title\", \"text\": \"What it's for\", \"stories\": [$one]}"
+}
+
+/// It writes one that comes from the message, and says so there. `then`: what it does in between.
+priv fn new_epic(title: str, then: str = "true") -> str {
+    "${tests.detours.gives("$title.json", epic_file(title))}\nswarm epic \"$$HOME/$title.json\" --for {here}\n$then\nswarm message {here} 'It is $title'"
+}
+
+priv fn has_started(u: tests.under.Under, epic: i64) -> bool needs { tests.under.Needed } { u.moves(epic).contains("started") }
+
+@tag("slow")
+test "[R4.2-6, R4.2-8, R4.7-3, R5.2-1] from a wish to the start" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#product", wish("I'd like carts", "swarm message {here} 'How many items?'"))
+            u.until_quiet()
+            let thread = u.thread()
+            assert tests.under.last(u.said_at(thread)) == "Pam|How many items?" && u.epics().is_empty()
+            u.you(thread, wish("100", new_epic("Carts")))
+            u.until_quiet()
+            assert u.epics().len() == 1
+            let epic = u.epics()[0]
+            assert u.all(FROM) == [thread.clone()] && tests.under.last(u.said_at(thread)) == "Pam|It is Carts"
+            // a comment on the story is answered there, with a new version of it
+            let story = u.story_of(epic)
+            let change = tests.detours.gives("epic.json", epic_file("Carts", "It doesn't include prices.", .Some((epic, story))))
+            u.you("#$story", wish("No prices, please", "$change\nswarm epic \"$$HOME/epic.json\"\nswarm message {here} \"Without prices now. Do you agree?\""))
+            u.until_quiet()
+            assert tests.under.last(u.said_at("#$story")) == "Pam|Without prices now. Do you agree?"
+            assert u.one("SELECT text FROM version WHERE ticket = $story ORDER BY number DESC") == "It doesn't include prices."
+            assert u.said_at("#$epic").is_empty() && u.state(epic) == "backlog"
+            // one yes is enough
+            u.you("#$epic", "Yes, like that")
+            u.until() { has_started(u, epic) }
+            u.until_quiet()
+            assert u.said_at("#$epic") == ["human|Yes, like that", "Pam|Fine"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a second wish in the thread is a second epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#product", wish("I'd like carts", new_epic("Carts")))
+            u.until_quiet()
+            let thread = u.thread()
+            u.you(thread, "${wish("And tips", new_epic("Tips"))}\n\n${tests.detours.says([NO])}")
+            u.until_quiet()
+            let epics = u.epics()
+            assert epics.len() == 2 && u.all("$FROM ORDER BY e.epic") == [thread.clone(), thread.clone()]
+            let (first, second) = (epics[0], epics[1])
+            // now nobody can know which one a yes is for
+            u.you(thread, "Yes")
+            u.until_quiet()
+            assert u.states(epics) == ["backlog", "backlog"]
+            let told = u.last_request()
+            for part in ["- epic $first: Carts", "- epic $second: Tips", "none of them", "# Epic $first: Carts", "# Epic $second: Tips"] { assert told.contains(part) }
+            u.you("#$first", "Yes")
+            u.until() { has_started(u, first) }
+            u.you(thread, "Yes to the other one too")
+            u.until() { u.moves(second).contains("agreed") }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a new epic says where it comes from" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // with two threads in one session nobody can know it
+            let write = "swarm epic \"$$HOME/epic.json\""
+            let file = tests.detours.gives("epic.json", epic_file("Carts"))
+            u.you("#general", wish("@pam carts, please", "$file\n$write\nswarm message {here} Done"))
+            u.until_quiet()
+            assert u.epics().len() == 1 && u.all(FROM) == [u.thread()]
+            let wrong = "$write --for 999\n$write --for\n$write --for one\n$write --for $TOO_LONG"
+            u.you("#general", "@pam hello")
+            u.you("#general", wish("@pam and again", "$file\n$write\n$wrong\n$write --for {here}\nswarm message {here} Done"))
+            u.until_quiet()
+            let heard = u.heard_in(tests.under.last(u.sessions("Pam")))
+            for refused in ["which message it comes from", "no message 999", "--for has nothing after it", "'one' isn't", "'$TOO_LONG' isn't"] { assert heard.contains(refused) }
+            assert u.epics().len() == 2 && tests.under.last(u.all("$FROM ORDER BY e.epic")) == u.one("SELECT max(id) FROM chat_message WHERE author = 'human'")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.1-5] a reply waits for what the message settles" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // the ticket moves first, and the request says so
+            let epic = u.written()
+            u.you("#$epic", doubted("Yes", "wait"))
+            u.until_held()
+            for _ in 0..3 { let _ = u.looks() }
+            assert u.sessions("Pam").is_empty() && u.state(epic) == "backlog"
+            u.lets_go()
+            u.until_quiet()
+            let told = u.last_request()
+            assert told.contains("This counts as an agreement to epic $epic. A model decided that it settles that.") && !told.contains("Its state is now: backlog")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a running session learns what a message settles when it sees it" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            let write = "swarm message '#$epic' 'It is short'"
+            let lines = "${tests.under.HOLD}\n$write\n$write\nswarm thread '#$epic'"
+            u.you("#$epic", "${wish("@pam what is it for?", lines)}\n\n${tests.detours.says([NO])}")
+            u.until_held()
+            u.you("#$epic", "Yes")
+            u.until() { u.all("SELECT 1 FROM llm_answer").len() == 2 }
+            let _ = u.looks()
+            u.lets_go()
+            u.until_quiet()
+            let parts = u.heard_in(u.sessions("Pam")[0]).split("$$ ")
+            assert parts.len() == 5 && parts[2].contains("Nothing is sent yet") && parts[3].contains("It's sent")
+            for said in [parts[2].clone(), parts[4].clone()] { assert said.split("    Yes")[1].contains("This counts as an agreement to epic $epic. A model decided that") }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a no is answered by the product manager" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", doubted("Good, but without tips", NO))
+            u.until_quiet()
+            assert u.state(epic) == "backlog" && tests.under.last(u.said_at("#$epic")) == "Pam|Fine"
+            assert u.last_request().contains("A model decided that it doesn't settle that. Its state is now: backlog.")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "after three failed decisions it is answered all the same" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", doubted("Yes", "maybe"))
+            for _ in 0..3 {
+                assert u.sessions("Pam").is_empty()
+                u.until_quiet()
+                u.moves_clock(6)
+            }
+            u.until_quiet()
+            // what you're told about it comes in the same moment
+            assert u.said_at("#$epic").contains("Pam|Fine") && u.state(epic) == "backlog"
+            assert u.last_request().contains("a model couldn't decide 3 times")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what the product manager can do in the chat" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let (first, second, third) = (u.written(), u.written(), u.written())
+            let lines: Vec<str> = [
+                "swarm order $TOO_LONG $first", "swarm cancel $TOO_LONG 'Nobody needs it'", "swarm order $second $first", "swarm cancel $third 'Nobody needs it'", "swarm agreed 'Yes'"
+                "swarm agreed $TOO_LONG 'Yes'", "swarm agreed $first 'Yes'", "swarm note $first 'Not before May'", "swarm protect --message 'It says so'", "swarm start", "swarm message {here} Done"
+            ]
+            u.you("#product", wish("Do all of it", std.text.join(lines, "\n")))
+            u.until_quiet()
+            let heard = u.heard_in(u.sessions("Pam")[0])
+            assert heard.contains("'$TOO_LONG' isn't the number of an epic")
+            for (text, times) in [("swarm cancel <number>", 1u64), ("swarm agreed <epic>", 2u64), ("That isn't for this request", 2u64)] { assert heard.split(text).len() == times + 1 }
+            assert u.state(third) == "cancelled" && u.moves(first).contains("agreed")
+            assert u.all("SELECT id FROM ticket WHERE level = 'epic' AND id <> $third ORDER BY priority") == ["$second", "$first"]
+            assert u.one("SELECT text FROM note") == "Not before May"
+            let listed = u.last_request().split("## The epics that aren't finished, in their order\n\n")[1]
+            assert listed.starts_with("- $first: An epic (backlog)\n- $second: An epic (backlog)\n- $third: ")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "another role can't write epics in the chat" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", wish("@ada write one", "swarm epic x\nswarm message {here} No"))
+            u.until_quiet()
+            assert u.heard_in(u.sessions("Ada")[0]).contains("Your role can't do that: epic")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R6.3-3, R4.7-1, R4.9-4] the comments on a task repeat no findings" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let wrong = tests.under.finds("The name is wrong", "one", "Rename it")
+            let epic = u.epic_of([[("coder", "echo one >> one\n$HAND_IN"), ("dev_lead", "$wrong\nnext run\n${tests.under.APPROVE}")]])
+            let task = u.tasks(epic)[0]
+            u.until_done([task])
+            u.until_quiet()
+            assert u.requests(task)[0].contains("The name is wrong") && u.said_at("#$task").is_empty()
+            u.you("#$task", "Why one?")
+            u.until_quiet()
+            assert u.said_at("#$task") == ["human|Why one?", "Dev|Fine"]
+            let said = u.said_at("#$epic")
+            assert said.len() == 1 && said[0].starts_with("Pam|") && said[0].contains("is merged into main") && u.said_at("#general").is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an epic is written once when the session breaks off" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let breaks = "fail {\"code\": -32603, \"message\": \"Broken\"}"
+            u.you("#product", wish("I'd like carts", "${new_epic("Carts", breaks)}\nnext run\nswarm message {here} 'It is Carts'"))
+            u.until_quiet()
+            u.moves_clock(1)
+            u.until_quiet()
+            assert u.epics().len() == 1 && u.last_request().contains("- It wrote epic ${u.epics()[0]}: Carts")
+            let said = u.said_at("#product")
+            assert said.len() == 2 && said[1] == "Pam|It is Carts"
+        }
+        u.close()
+    }? } }
+}

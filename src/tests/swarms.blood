@@ -1,0 +1,414 @@
+/// A whole swarm on a project of a test, with scripted agents (src/scripted/agent.blood): only the containers are a
+/// stand-in. It runs in a thread of its own, exactly as `internal swarm` does it. The test talks to it as `swarmcafe chat`
+/// does, and reads what is saved.
+///
+/// What each role does is in the text of its ticket, and without that it says yes.
+namespace tests.swarms
+
+pub const HAND_IN: str = "swarm hand-in --message 'Build it' --test 1=test_it"
+
+const PATIENCE: i64 = 20000 // ms that something may take, also when other tests share the machine
+const EVERY: i64 = 20 // ms between two looks
+const SOON: i64 = 2 // the same for the end of a program
+
+/// It fails when the file `bad` is there, and also when `left` and `right` are.
+pub const CHECK: str = "echo checking\ntest ! -e bad || { echo 'bad is there'; exit 1; }\ntest ! -e left || test ! -e right || { echo 'left and right are there'; exit 1; }\n"
+
+/// The whole suite. It fails when the file `broken` is there.
+pub const VERIFY: str = "echo testing\ntest ! -e broken || { echo 'broken is there'; exit 1; }\n"
+
+const TOOLS: str = "tools: {caches: {SCRIPTED: scripted}}"
+
+/// Without the stand-ins on the test's PATH, the gates are the project's own recipes.
+const RECIPES: str = "check:\n\t@sh check.sh\nverify:\n\t@sh verify.sh\n"
+
+/// All that a test provides.
+pub bundle Ground = { std.sys.Host, std.tasks.PoolTasks, sys.Machine, lite.Sqlite, tests.git_memory.Usual, lite.web.Curl, lite.web.Wire.Live, tests.hub_token.Signs, hub.token.Shared.Fake }
+
+pub bundle Needed = {
+    tests.project.Needed, std.sys.Random, lite.web.Curl, lite.web.Web, lite.web.Wire, hub.token.SignIns, hub.token.Shared, tests.hub_fake.Held, std.sys.Net, std.sys.Poll, lite.sign.Openssl, std.r#test.Asserts
+}
+
+/// What the settings of its project say. `lines` are more of them.
+pub struct How {
+    pub lines: str = ""
+    /// Its scripts, in the repository.
+    pub check: str = CHECK
+    pub verify: str = VERIFY
+    /// The coders, each with the model `one`: `Ada`, or `Bob other` for one of that provider. `Max scripted engineering_manager`
+    /// has another role.
+    pub coders: Vec<str> = ["Ada"]
+    /// Of everybody else.
+    pub provider: str = "scripted"
+    pub limits: str = "{}"
+    pub name: str = "default"
+    /// A second repository. Then the gates are in the settings, and in the folder of the first one.
+    pub also: str = ""
+    /// The project is on the stand-in for GitHub, as `acme/shop`. The test's own thread answers for it (`tests.under`).
+    pub on_github: bool = false
+    /// `also` is there too, as `acme/web`.
+    pub both_there: bool = false
+    /// Which of the two needs the other one, `none`, or empty when the settings don't say it.
+    pub needs: str = ""
+    /// The gates are here in the settings, and the repository has nothing for them.
+    pub gates: Vec<(str, str)> = []
+    /// Else commits are by whoever your Git names, which is in `$root/gitconfig`.
+    pub author: bool = true
+    /// In real containers with these tools, and `name` is one that only this test has (`tests.real.own`).
+    pub real: Option<projects.settings.Tools> = .None
+}
+
+/// The tools in the settings, with the folder of the scripted agent.
+fn How.tools(how: How) -> str {
+    let .Some(its) = how.real else { return TOOLS.clone() }
+    let caches: Vec<(str, str)> = [("SCRIPTED", "scripted")]
+    caches.append_cloned(its.caches)
+    std.text.join([
+        "tools: {base: ${std.json.encode(its.base)}"
+        "setup: [${std.text.join([std.json.encode(one) for one in its.setup], ", ")}]"
+        "caches: {${std.text.join(["${one.0}: ${one.1}" for one in caches], ", ")}}}"
+    ], ", ")
+}
+
+/// Whether the containers are real, and what the swarm of this folder is called.
+pub fn is_real(root: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$root/real") ?? false }
+
+pub fn name_at(root: str) -> str needs { std.sys.Fs } { (sys.read_text("$root/real") ?? "default").clone() }
+
+pub struct There {
+    pub root: str
+    pub home: sys.ProjectHome
+    pub project: tests.project.Project
+    /// All that its programs have.
+    pub variables: Vec<(str, str)>
+    pub providers: Vec<projects.providers.Provider>
+}
+
+/// What the settings say about it.
+priv fn How.needing(how: How, its: str, other: str) -> str { if how.needs == "" { "" } else if how.needs == its { ", needs: [$other]" } else { ", needs: []" } }
+
+/// `addresses`: of the repository with its name, and of `how.also`.
+pub fn configured(home: sys.Home, name: str, addresses: Vec<str>, how: How) needs { tests.project.Needed } fails { std.sys.IoError } {
+    let its = home.project(name)
+    let people: Vec<(str, str, str)> = [coder(one) for one in how.coders]
+    for one in [("Pam", "product_manager"), ("Dev", "dev_lead"), ("Quinn", "qa_lead"), ("Cy", "ci_agent")] { people.push((one.0.clone(), one.1.clone(), how.provider.clone())) }
+    let employees = std.text.join(["  - {name: ${one.0}, role: ${one.1}, provider: ${one.2}, model: one${if one.1 == "coder" { " high" } else { "" }}}\n" for one in people], "")
+    let repositories: Vec<str> = ["{name: $name, address: '${addresses[0]}', branch: main${how.needing(name, how.also)}}"]
+    if addresses.len() > 1 { repositories.push("{name: ${how.also}, address: '${addresses[1]}', branch: main${how.needing(how.also, name)}}") }
+    let protected = if addresses.len() > 1 || !how.gates.is_empty() { "" } else { "protected: ['docs/design/**']\n" } // only a repository that has its gates itself can have those
+    let scripts: Vec<(str, str)> = if !how.gates.is_empty() { how.gates.clone() } else if addresses.len() > 1 { [(one.clone(), "cd $name\nsh $one.sh\n") for one in ["check", "verify"]] } else { [] }
+    let author = if how.author { "author: {name: Olive Owner, address: olive@example.com}\n" } else { "" }
+    let text = "repositories: [${std.text.join(repositories, ", ")}]\n${author}default_provider: scripted\nproviders: {}\n${protected}employees:\n$employees${how.lines}"
+    sys.make_folders(home.settings())?
+    sys.write(home.shared(), std.bytes.of_str("limits: ${how.limits}\nassistant: {provider: scripted, model: one}\nimporter: {provider: scripted, model: one}\n"))?
+    projects.settings.write_project(its, text, .Some("${how.tools()}\n"), scripts)?
+    for caches in [its.caches(), its.ci_caches(), std.path.join(home.trials(), "cache")] { tests.agents.put(std.path.join(caches, "scripted"))? }
+}
+
+priv fn coder(one: str) -> (str, str, str) {
+    let parts = one.split(" ")
+    (parts[0].clone(), (parts.get_cloned(2) ?? "coder").clone(), (parts.get_cloned(1) ?? "scripted").clone())
+}
+
+/// In a folder of its own, and nothing runs yet.
+pub fn there(root: str, how: How) -> There needs { tests.project.Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    tests.project.ssh("$root/ssh", ":")?
+    let project = tests.project.Project.new("$root/project")?
+    if how.gates.is_empty() { project.save([("check.sh", how.check.clone()), ("verify.sh", how.verify.clone())], "a check")? }
+    if how.real.is_some() {
+        sys.write("$root/real", std.bytes.of_str(how.name))?
+        if !(std.sys.Fs.exists("$root/project/justfile") ?? false) { project.save([("justfile", RECIPES.clone())], "its recipes")? }
+    }
+    let addresses: Vec<str> = [if how.on_github { "ssh://git@github.com/${tests.hub_fake.OURS}" } else { "ssh://git@example.com$root/project" }]
+    if how.also.is_empty() && how.gates.is_empty() { project.save([("swarm.yaml", "check: {}\nverify: {}\n${how.tools()}\n")], "its gates")? }
+    if !how.also.is_empty() {
+        let _ = tests.project.Project.new("$root/${how.also}")?
+        addresses.push(if how.both_there { "ssh://git@github.com/acme/${how.also}" } else { "ssh://git@example.com$root/${how.also}" })
+    }
+    sys.write_new("$root/ssh/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+    let home = sys.Home.new("$root/home", how.name)?
+    configured(home, "shop", addresses, how)?
+    for one in ["scripted", "other"] { home.save_sign_in(one, "a \"secret\" of Ada") catch { sys.Damaged { why } => fail std.sys.IoError { path: why, kind: .Other { code: 0 } }, _ => ? } }
+    if !how.author { sys.write("$root/gitconfig", std.bytes.of_str("[user]\nname = Nora Lind\nemail = nora@example.com\n[commit]\ngpgSign = true\n[gpg]\nprogram = false\n"))? }
+    if how.on_github {
+        sys.make_folders("$root/github/acme")?
+        sys.make_link("$root/project/.git", "$root/github/${tests.hub_fake.OURS}.git")?
+        if how.both_there { sys.make_link("$root/${how.also}/.git", "$root/github/acme/${how.also}.git")? }
+        sys.write_new("$root/ssh/gh", std.bytes.of_str("#!/bin/sh\necho ${tests.hub_fake.TOKEN}\n"), 0o755)? // your own account's
+        home.save_sign_in("github", "{\"way\": \"account\"}") catch { sys.Damaged { why } => fail std.sys.IoError { path: why, kind: .Other { code: 0 } }, _ => ? }
+    }
+    at(root, how.name)?
+}
+
+/// Where its remotes are.
+pub fn network(root: str) -> projects.adding.Network needs { sys.Linux, std.sys.Fs } {
+    if !sys.exists("$root/github") { return projects.adding.Network {} }
+    projects.adding.Network { github: tests.hub_there.where_a_swarm_looks(), git: sys.read_text("$root/github/git") ?? "$root/github" }
+}
+
+/// Of a project that is on the stand-in for GitHub: over HTTP, since the swarm can be another program.
+pub layer lite.web.Wire.Of(root: str): lite.web.Wire needs { lite.web.Curl, std.sys.Fs } {
+    fn carry(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { carried(root, r)? }
+}
+
+pub fn carried(root: str, r: lite.web.Request) -> lite.web.Response needs { lite.web.Curl, std.sys.Fs } fails { lite.web.NoAnswer } {
+    let text = sys.read_text("$root/github/port") ?? return lite.web.ask(r)?
+    tests.hub_there.asked_at((std.num.parse_i64(text) ?? 0).to_u16(), r)?
+}
+
+pub layer lite.web.Web.Of(root: str): lite.web.Web needs { lite.web.Curl, std.sys.Fs } { fn ask(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { carried(root, r)? } }
+
+/// One that is there already.
+pub fn at(root: str, name: str) -> There needs { std.sys.Env, std.sys.Fs } fails { sys.BadName } {
+    let home = sys.Home.new("$root/home", name)?
+    let variables = tests.local.variables()
+    variables = run.machine.with(variables, [("PATH", "$root/ssh:${std.sys.Env.var("PATH") ?? ""}")])
+    if (std.sys.Fs.exists("$root/gitconfig") ?? false) { variables = run.machine.with(variables, [("GIT_CONFIG_GLOBAL", "$root/gitconfig"), ("GIT_CONFIG_NOSYSTEM", "1")]) }
+    There { root: root.clone(), home: home.project("shop"), project: tests.project.Project { path: "$root/project" }, variables, providers: providers(home) }
+}
+
+/// Whose program each project has in its own package folder.
+pub fn providers(home: sys.Home) -> Vec<projects.providers.Provider> {
+    [tests.agents.scripted(one, std.path.join(home.project("shop").caches(), "scripted")) for one in ["scripted", "other"]]
+}
+
+/// The same for a program. With a folder `agents` all projects have theirs there, and Claude is one of them, which the
+/// settings of a new project name.
+pub fn providers_at(root: str, home: sys.Home) -> Vec<projects.providers.Provider> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$root/agents") ?? false) { return providers(home) }
+    let all = [tests.agents.scripted(one, "$root/agents") for one in ["scripted", "other"]]
+    all.push(projects.providers.Provider { starts: all[0].starts.clone(), ..projects.providers.claude() })
+    all
+}
+
+layer run.Voice.Told(file: str): run.Voice needs { std.sys.Fs } { fn say(line: str) -> () { run.append(file, "$line\n") ?? () } }
+
+layer outer.loop.Impatient.Waits: outer.loop.Impatient {
+    fn gives_up() -> () {}
+    fn is_alone() -> () {}
+}
+
+/// What happens at the points that the swarm reaches: they are written down.
+layer sys.Points.Told(root: str): sys.Points needs { std.sys.Fs, std.sys.Process, sys.Linux, lite.Sqlite } {
+    fn reached(name: str) -> () {
+        run.append("$root/points", "$name\n") ?? ()
+        tests.life.waits(root, name)
+        happens_at(root, name)
+        tests.life.comes_to(root, name)
+    }
+}
+
+/// What `There.at` left for this point, once and in the project's folder. The point's name ends with that of the project.
+fn happens_at(root: str, name: str) needs { std.sys.Fs, std.sys.Process, sys.Linux } {
+    let file = "$root/at-${name.split(":")[0]}"
+    if !sys.exists(file) { return }
+    let begun = "$file-${std.sys.Process.pid()}"
+    let moved: Option<()> = try std.sys.Fs.rename(file, begun) // another thread can have been first
+    if moved.is_none() { return }
+    let c = std.sys.command("sh")
+    c.args = ["-e", begun]
+    c.cwd = "$root/project"
+    let done: Option<std.sys.Output> = try std.sys.Process.run(c)
+    assert done.is_some()
+}
+
+/// The next time that the swarm comes to this point, this is done there first, in the project's folder.
+pub fn There.at(t: There, point: str, script: str) needs { std.sys.Fs } { sys.write("${t.root}/at-$point", std.bytes.of_str("$script\n")) ?? () }
+
+/// What you commit in your clone, as shell commands.
+pub fn yours(file: str, text: str = "yours") -> str { "echo $text > $file; git add --all; git -c user.name=Owner -c user.email=owner@example.com commit --quiet -m Yours" }
+
+/// The swarm runs as long as `work` does. Why it couldn't start, if it couldn't.
+@inline
+pub fn There.serves(t: There, work: () -> () from {}) needs { Needed, std.tasks.Tasks } {
+    let stop = sys.Stop.new()
+    defer stop.close()
+    scope {
+        let its = fork {
+            let wrong = t.runs(stop)
+            if !wrong.is_empty() { run.append("${t.root}/said", "it didn't run: $wrong\n") ?? () }
+            wrong
+        }
+        work()
+        stop.set()
+        let wrong = its.join_ok()
+        assert wrong == ""
+    }
+}
+
+bundle Alone = {
+    sys.Linux, sys.Processes, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, lite.Sqlite, lite.web.Curl, lite.web.Wire, repo.Commands, repo.Tokens, repo.Heard, repo.Facts
+    hub.token.SignIns, hub.token.Shared
+}
+
+fn There.runs(t: There, stop: sys.Stop) -> str needs { Alone } {
+    provide {
+        run.Voice.Told("${t.root}/said"), sys.Points.Told(t.root), tests.local.Local("${t.root}/docker", t.variables), outer.loop.Impatient.Waits
+        std.sys.Env.Given(t.variables), lite.web.Web.OnWire
+    } {
+        let home = t.home.of.clone()
+        try {
+            outer.answering.writes_docs(home)?
+            let shared = projects.stores.shared(home, store.Lock.take(home.shared_database(), "a test")?) { line => run.Voice.say(line) }?
+            let program: Vec<str> = ["sh", "-c", "\"$$@\"; code=$$?; [ $$code = 0 ] || { echo \"$${3:-$$*} ended with exit code $$code\"; exit 10; }", "gate"]
+            let looks = outer.looking.Looks { home, providers: t.providers.clone(), network: network(t.root) }
+            swarm.Serving { looks, program, holder: "a test", chain: store.project(), variables: t.variables.clone() }.goes(move shared, stop)?
+            ""
+        } catch {
+            projects.Refusal { why } => why
+            lite.Refused { why, .. } => why
+            projects.settings.Wrong { problems } => std.text.join(problems, "\n")
+            std.sys.IoError { path, kind } => "$path: $kind"
+            store.InUse { holder, .. } => holder
+        }
+    }
+}
+
+// ---- you ------------------------------------------------------------------------------------------------------------
+
+/// `where`: `#general`, `#12` for ticket 12, or `42` for that thread.
+pub fn There.you(t: There, place: str, text: str) needs { Needed } {
+    let id = outer.requests.random()
+    let given = chat.Given.Post(chat.Post { id: id.clone(), author: core.HUMAN.clone(), place: t.place(place), text: text.clone() })
+    projects.letters.put(t.home.chat(), projects.letters.packed(given, false), id) ?? ()
+}
+
+fn There.place(t: There, place: str) -> core.Place needs { Needed } {
+    let name = place.strip_prefix("#") catch { NotFound { .. } => return core.Place { channel: .Some(t.one("SELECT channel FROM chat_message WHERE id = $place")), thread: (try std.num.parse_i64(place)).ok() } }
+    let number: Option<i64> = try std.num.parse_i64(name)
+    if number is .Some(ticket) { core.Place { ticket: .Some(ticket) } } else { core.Place { channel: .Some(name.clone()) } }
+}
+
+// ---- what there is --------------------------------------------------------------------------------------------------
+
+/// Each row in one line, with `|` between its columns.
+pub fn There.all(t: There, sql: str) -> Vec<str> needs { Needed } { rows(t.home.database(), sql) }
+
+pub fn rows(file: str, sql: str) -> Vec<str> needs { lite.Sqlite } {
+    let db = lite.open_to_read(file) ?? return []
+    defer db.close()
+    let found = db.rows(sql, []) ?? return []
+    [std.text.join([tests.play.word(row.values[i]) for i in 0..row.values.len()], "|") for row in found]
+}
+
+pub fn There.one(t: There, sql: str) -> str needs { Needed } { (t.all(sql).get_cloned(0) ?? "").clone() }
+
+pub fn There.said(t: There) -> Vec<str> needs { std.sys.Fs } { (sys.read_text("${t.root}/said") ?? "").lines() }
+
+pub fn There.points(t: There) -> Vec<str> needs { std.sys.Fs } { (sys.read_text("${t.root}/points") ?? "").lines() }
+
+/// What you were told in `#help`.
+pub fn There.told(t: There) -> Vec<str> needs { Needed } { rows(t.home.of.shared_database(), "SELECT text FROM chat_message ORDER BY id") }
+
+pub fn There.state(t: There, ticket: i64) -> str needs { Needed } { t.one("SELECT state FROM ticket WHERE id = $ticket") }
+
+/// Everything at once, for whoever looks why a test failed.
+pub fn There.looks(t: There) -> str needs { Needed } {
+    let runs = t.all("SELECT id, ticket, role, employee, how, why, file FROM run")
+    let last = if runs.is_empty() { "" } else { sys.read_text(runs[runs.len() - 1].split("|")[6]) ?? "" }
+    "tickets: ${t.all("SELECT id, level, state FROM ticket")}\nruns:\n${std.text.join(runs, "\n")}\nsaid:\n${std.text.join(t.said(), "\n")}\ntold: ${t.told()}\nchat: ${t.all("SELECT author, text FROM chat_message ORDER BY id")}\npoints: ${t.points()}\nthe last run:\n$last"
+}
+
+/// All that there is goes into a file of this repository, and its programs end.
+pub fn There.has_failed(t: There, why: str) needs { Needed } {
+    let file = std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? t.root, ".cache/swarm-that-failed")
+    sys.write(file, std.bytes.of_str("$why\n${t.looks()}\nout:\n${sys.read_text("${t.root}/out") ?? ""}")) ?? ()
+    for one in (sys.read_text("${t.root}/programs") ?? "").lines() { let _ = sys.Linux.signal_group((std.num.parse_i64(one) ?? 0).to_i32(), sys.KILL) }
+    assert "$why. All of it is in $file" == ""
+}
+
+/// Until this finds something.
+pub fn There.until(t: There, sql: str) needs { Needed } {
+    let left = PATIENCE
+    while t.all(sql).is_empty() {
+        if left <= 0 {
+            t.has_failed("it didn't happen: $sql")
+        }
+        run.rests(EVERY)
+        left -= EVERY
+    }
+}
+
+pub fn There.until_done(t: There, ticket: i64) needs { Needed } { t.until("SELECT 1 FROM ticket WHERE id = $ticket AND state = 'done'") }
+
+// ---- as a program ---------------------------------------------------------------------------------------------------
+
+/// `swarmcafe serve` of the test program (src/tests/stand), whose output is in the file `out`.
+pub linear struct Program { r: sys.Running, pub out: str }
+
+/// What a program needs that a test starts.
+pub bundle Starts = { sys.Processes, sys.Linux, std.sys.Fs, std.sys.Clock }
+
+/// `more`: variables of it.
+pub fn There.program(t: There, more: Vec<(str, str)>, words: Vec<str> = ["serve"]) -> Program needs { Starts } fails { std.sys.IoError } {
+    let out = "${t.root}/out"
+    let file = std.sys.Fs.open(out, .Append)?
+    let variables = run.machine.with(t.variables, [("SWARM_STAND", t.root.clone())])
+    variables = run.machine.with(variables, more)
+    let all: Vec<str> = [(sys.variable(t.variables, "SWARM_TEST_STAND") ?? "").clone()]
+    all.append_cloned(words)
+    let blocks = if more.find({ one => one.0 == "SWARM_TEST_BLOCKS" }) is .Some(one) { one.1.clone() } else { "" }
+    if !blocks.is_empty() {
+        // no file can have more blocks of 512 bytes, which is said as when the disk is full
+        let limited: Vec<str> = ["sh", "-c", "trap '' XFSZ; ulimit -f $blocks; exec \"$$@\"", "sh"]
+        limited.append_move(move all)
+        all = move limited
+    }
+    let its = sys.Command { words: all, variables, input: if words[0] == "swarm" { .Open } else { .Nothing }, output: .Into(file.borrow().raw_fd()), errors: .Into(file.borrow().raw_fd()) }
+    let begun = try sys.Processes.start(its)
+    std.sys.Fs.close_quiet(move file)
+    match move begun {
+        .Ok(r) => {
+            run.append("${t.root}/programs", "${r.pid}\n") ?? ()
+            Program { r, out }
+        }
+        .Err(e) => fail std.sys.IoError { path: e.why, kind: .NotFound }
+    }
+}
+
+/// The swarm runs, and nobody watches it, until it's killed at this point. How it ended. 0: it never got there.
+pub fn There.is_killed_at(t: There, point: str) -> i32 needs { Needed } fails { std.sys.IoError } {
+    let its = "$point:${t.home.name}"
+    let how = t.program([("SWARM_KILL_AT", its.clone()), ("BLOOD_THREADS", "254")], ["swarm", "--namespace", t.home.of.name.clone()])?.ends(if is_real(t.root) { 120000 } else { 3 * PATIENCE })
+    if how == -sys.KILL && !sys.exists("${t.root}/broke-${std.enc.hex_str(std.bytes.of_str(its))}") { 0 } else { how } // `ends` kills it too
+}
+
+/// The same, but it's killed by whoever has this program.
+pub fn There.unwatched(t: There) -> Program needs { Needed } fails { std.sys.IoError } { t.program([("BLOOD_THREADS", "254")], ["swarm", "--namespace", t.home.of.name.clone()])? }
+
+/// One life of this detour (src/tests/life.blood). How it ended.
+pub fn There.lives(t: There, detour: str) -> i32 needs { Starts } fails { std.sys.IoError } { t.program([("BLOOD_THREADS", "254")], ["lives", detour.clone()])?.ends(600000) }
+
+pub fn Program.pid(p: Program) -> i32 { p.r.pid }
+
+pub fn Program.signals(p: Program, number: i32) needs { sys.Linux } { p.r.signal(number) }
+
+pub fn Program.says(p: Program) -> str needs { std.sys.Fs } { sys.read_text(p.out) ?? "" }
+
+/// Once it has ended by itself. Below 0: the signal.
+pub fn Program.ends(move p: Program, ms: i64 = PATIENCE) -> i32 needs { sys.Linux, std.sys.Clock, std.sys.Fs } {
+    let Program { r, .. } = move p
+    let left = ms
+    while r.runs() && left > 0 {
+        run.rests(SOON) // a killed swarm is started again hundreds of times
+        left -= SOON
+    }
+    let done = if r.runs() { r.kill() } else { r.done() }
+    done.code
+}
+
+/// Until it says this.
+pub fn There.until_said(t: There, text: str) needs { Needed } {
+    let left = PATIENCE
+    while !(sys.read_text("${t.root}/out") ?? "").contains(text) {
+        if left <= 0 { t.has_failed("$text wasn't said") }
+        run.rests(EVERY)
+        left -= EVERY
+    }
+}
+
+/// It's stopped as you do it.
+pub fn Program.stops(move p: Program) -> i32 needs { sys.Linux, std.sys.Clock, std.sys.Fs } {
+    p.signals(sys.INT)
+    p.ends()
+}

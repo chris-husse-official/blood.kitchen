@@ -1,0 +1,251 @@
+/// A whole run of an agent: the real core, a real repository, the program beside the agent, and a scripted one. Only Docker is
+/// a stand-in.
+namespace tests.running
+
+pub bundle Needed = { tests.roles.Needed, std.tasks.Tasks, std.sim.ClockCtrl }
+
+/// Which sign-ins were refused, a line each.
+layer projects.accounts.Connected.Noted(file: str): projects.accounts.Connected needs { std.sys.Fs } {
+    fn usable(_provider: str) -> Option<str> { .None }
+    fn refuses(_provider: str, _secret: str) -> Option<projects.accounts.Reason> { .None }
+    fn was_refused(provider: str, trouble: projects.providers.Trouble, _model: Option<projects.providers.Model>, _secret: Option<str>) -> () {
+        run.append(file, "$provider: ${trouble.text}\n") ?? ()
+    }
+    fn for_one(_model: projects.providers.Model) -> projects.accounts.Account fails { projects.accounts.NotNow } { fail projects.accounts.NotNow { why: "nobody asks here" } }
+    fn troubles() -> Vec<(str, str)> { [] }
+    fn look(_shared: store.Store) -> (Vec<str>, Vec<projects.accounts.Small>) fails { lite.Refused } { ([], []) }
+    fn answered(_small: projects.accounts.Small, _answer: projects.accounts.Answer) -> () {}
+    fn lacks(_shared: store.Store, _provider: str) -> Vec<str> fails { lite.Refused } { [] }
+    fn save(_shared: store.Store) -> Vec<str> fails { lite.Refused } { [] }
+}
+
+/// What you read in the terminal.
+layer run.Voice.InRuns(file: str): run.Voice needs { std.sys.Fs } { fn say(line: str) -> () { run.append(file, "$line\n") ?? () } }
+
+/// `just check` fails when there is a file `bad`, and waits for `go` while there is a file `slow`.
+const JUST: str = """
+    #!/bin/sh
+    echo "just $$*"
+    if [ -e slow ]; then touch begun; while [ ! -e go ]; do sleep 0.02; done; rm -f slow go begun; fi
+    if [ -e bad ]; then echo 'bad is there'; exit 1; fi
+    """
+
+/// `work`: of the last run.
+/// `run`: the number of the last run.
+pub linear struct There { pub root: str, pub b: tests.roles.Bench, number: i64, work: Option<core.Work> = .None, pub run: i64 = 0, pub secret: str = "a-secret", programs: str, real: bool }
+
+/// With a task whose number is 3, which nobody has begun. `real`: with real containers, and then Docker is there.
+pub fn there(real: Option<tests.roles.ForDocker> = .None, work: (mut There) -> () from {} fails E) needs { tests.roles.Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    E
+} {
+    std.r#test.with_temp_dir("runs") { root =>
+        let b = tests.roles.Bench.new(root, tests.play.a_task(tests.play.at("")), real)?
+        let programs = if real.is_some() { std.path.join(b.home().caches(), "scripted") } else { std.path.join(root, "programs") }
+        let t = There { root: root.clone(), b, number: 0, programs: programs.clone(), real: real.is_some() }
+        defer t.close()
+        tests.agents.put(programs)?
+        sys.make_folders(std.path.join(root, "own"))?
+        sys.write_new(std.path.join(root, "own/just"), std.bytes.of_str(JUST), 0o755)?
+        sys.make_folders(t.b.home().repo())? // a container sees it, and the repository of this project is elsewhere
+        work(mut t)?
+    }?
+}
+
+pub fn There.close(move t: There) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let There { b, .. } = move t
+    b.close()
+}
+
+/// What the agent of this role does for this ticket, as src/scripted/agent.blood reads it.
+pub fn There.script(t: There, role: str, ticket: i64, lines: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sys.write("${t.programs}/script-$ticket-$role", std.bytes.of_str("$lines\n"))?
+}
+
+pub fn There.file(t: There) -> str { "${t.root}/runs/${t.run}.ndjson" }
+
+/// Someone takes the ticket and has a run for it. `during`: what happens meanwhile.
+pub fn There.runs(mut t: There, role: str, ticket: i64, lines: str, during: (run.agent.Course) -> () from { during }) needs { Needed, std.test.Asserts } fails {
+    std.sys.IoError
+    core.NotAllowed
+    run.agent.Broken
+} {
+    t.script(role, ticket, lines)?
+    let employee = t.employee(role)
+    t.number += 1
+    let _ = t.b.hands(.TakeWork(core.TakeWork { id: "take-${t.number}", ticket, role: role.clone(), employee: employee.name.clone() }))?
+    t.work = std.sync.Shared.with(t.b.shop) { shop => shop.desk.ask({ mut o => o.core.work(ticket)? }) ?? .None }
+    t.goes(role, ticket, .None, during)?
+}
+
+/// The work of the last run goes on in another one.
+pub fn There.goes_on(mut t: There, role: str, ticket: i64, during: (run.agent.Course) -> () from { during }) needs { Needed, std.test.Asserts } fails {
+    std.sys.IoError
+    core.NotAllowed
+    run.agent.Broken
+} {
+    let paused = run.halting.paused(t.kept())
+    assert paused.is_some()
+    t.goes(role, ticket, paused, during)?
+}
+
+/// Where the session of the last run is.
+pub fn There.kept(t: There) -> str { std.path.join(t.b.home().halted(), "${t.run}") }
+
+pub fn There.employee(t: There, role: str) -> projects.settings.Employee {
+    t.b.settings().employees.find({ one => one.role == role }) ?? projects.settings.Employee { name: "", role: "", model: tests.agents.model(""), personality: "" }
+}
+
+priv fn There.goes(mut t: There, role: str, ticket: i64, paused: Option<run.halting.Paused>, during: (run.agent.Course) -> () from { during }) needs { Needed, std.test.Asserts } fails {
+    std.sys.IoError
+    core.NotAllowed
+    run.agent.Broken
+} {
+    let .Some(work) = t.work.clone() else { return assert false }
+    let .Some(shown) = t.b.shown(ticket) else { return assert false }
+    let .Some(kind) = roles.kind_of(role, shown.level, shown.state) else { return assert false }
+    let .Some(does) = roles.does(kind, role) else { return assert false }
+    let started = core.RunStarted {
+        id: "run-${t.number}-${t.run}", ticket, work: .Some(work.id), provider: "scripted", model: "one", file: "a file", continues: if paused.is_some() { .Some(t.run) } else { .None }
+    }
+    let last = t.end()
+    let before = if t.run > 0 && paused.is_none() { Option.Some(last[(last.find(": ") ?? 0) + 2..last.len()].clone()) } else { Option<str>.None }
+    t.run = t.b.hands(.RunStarted(started))?
+    let employee = t.employee(role)
+    let programs = t.programs.clone()
+    let account = run.Account { provider: tests.agents.scripted("scripted", programs), model: tests.agents.model("scripted"), secret: t.secret.clone() }
+    let facts = run.agent.Facts {
+        run: run.RunFacts { number: t.run, employee: employee.clone(), account, file: t.file() }
+        about: .Work { ticket: shown.clone(), work: work.clone(), order: (0, 0, ticket), kind: kind.word() }
+        paused: paused.clone()
+    }
+    let job = roles.Job { does, work, ticket: shown, employee, number: t.run, before }
+    let variables: Vec<(str, str)> = [("PATH", "${t.root}/own:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"), ("SWARM_TEST_SCRIPTED", tests.local.scripted()), ("SCRIPTED", programs)]
+    let settings = roles.settings_of(t.b.home(), t.b.settings())
+    let its = (facts, settings, job)
+    if t.real {
+        provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } { t.works(its, during)? } }
+    } else {
+        provide { tests.local.Local(tests.suites.docker(t.root), variables) } { t.works(its, during)? }
+    }
+    let _ = std.sync.Shared.with(t.b.shop) { shop => (try shop.desk.ask({ mut o => o.core.run_until_quiet()?.len() })).ok() } // as the loop does it
+}
+
+priv fn There.works(t: There, its: (run.agent.Facts, repo.SettingsRepository, roles.Job), during: (run.agent.Course) -> () from { during }) needs { Needed, run.Docker } fails {
+    std.sys.IoError
+    run.agent.Broken
+} {
+    let (facts, settings, job) = its.clone()
+    provide {
+        tests.suites.Ahead, projects.accounts.Connected.Noted("${t.root}/refused")
+        run.Voice.InRuns("${t.root}/said"), run.Turnstile.Kept(projects.settings.ONE_EACH), run.agent.Phrases.OfRoles
+    } {
+        let course = run.agent.begun(std.sync.Shared.share(t.b.shop), facts)?
+        defer run.agent.let_go(move course)
+        provide { run.Run.Of(std.sync.Shared.share(course)) } { provide { run.Part.OnTicket(std.sync.Shared.share(t.b.shop), settings, job) } {
+            scope {
+                let work = fork { try run.agent.works(course) }
+                std.sync.Shared.with(course) { c => during(c) }
+                work.join_ok()
+            }?
+        } }
+    }
+}
+
+// ---- what came of it ------------------------------------------------------------------------------------------------
+
+/// What the swarm wrote into the file of the last run, without when it was.
+pub fn There.lines(t: There) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let all: Vec<std.json.Value> = []
+    for line in (sys.read_text(t.file()) ?? "").lines() {
+        let one = std.json.Value.parse(line) ?? continue
+        if one.get_view("swarm").is_some() { all.push(one) }
+    }
+    all
+}
+
+/// What its agent said and did, in order.
+pub fn There.heard(t: There) -> str needs { std.sys.Fs } {
+    let all = ""
+    for line in (sys.read_text(t.file()) ?? "").lines() { all.push(run.record.said(std.json.Value.parse(line) ?? continue)) }
+    all
+}
+
+/// Each request that its agent got.
+pub fn There.requests(t: There) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for line in (sys.read_text(t.file()) ?? "").lines() {
+        let one = std.json.Value.parse(line) ?? continue
+        if run.record.word(one, "method") != "session/prompt" { continue }
+        let text = one.get("params") ?? .Null
+        all.push(std.text.join([run.record.word(part, "text") for part in parts(text)], ""))
+    }
+    all
+}
+
+pub fn parts(given: std.json.Value) -> Vec<std.json.Value> {
+    let .Some(all) = given.get_view("prompt") else { return [] }
+    [all.at_view(i).map({ move one => one.to_owned() }) ?? std.json.Value.Null for i in 0..all.len()]
+}
+
+/// How the last run ended, as it's in its file: `failed: why`.
+pub fn There.end(t: There) -> str needs { std.sys.Fs } {
+    let all = t.lines()
+    if all.is_empty() { return "nothing" }
+    let last = all[all.len() - 1].clone()
+    "${run.record.word(last, "how")}: ${run.record.word(last, "why")}"
+}
+
+/// How the runs for this ticket ended, as the core knows it.
+pub fn There.ends(t: There, ticket: i64) -> Vec<str> needs { tests.roles.Needed } { t.b.all("SELECT how FROM run WHERE ticket = $ticket ORDER BY id") }
+
+pub fn There.said(t: There) -> Vec<str> needs { std.sys.Fs } { (sys.read_text("${t.root}/said") ?? "").lines() }
+
+pub fn nothing(_c: run.agent.Course) {}
+
+pub const HAND_IN: str = "swarm hand-in --message 'It is one' --test 1=a.txt"
+
+/// The agent waits until somebody says `go`: it touches `begun` in its folder.
+pub const WAITS: str = "touch begun; while [ ! -e go ]; do sleep 0.02; done; rm begun go"
+
+/// Its folder, once it works there.
+pub fn place(c: run.agent.Course) -> str { if c.checkout() is .Some(its) { its.path.clone() } else { "/nowhere" } }
+
+/// Until the agent waits as in `WAITS`, or check does.
+pub fn is_begun(c: run.agent.Course) needs { sys.Linux } { tests.suites.until({ => sys.exists(std.path.join(place(c), "begun")) }) }
+
+pub fn goes(c: run.agent.Course) needs { std.sys.Fs } { sys.write(std.path.join(place(c), "go"), []) ?? () }
+
+/// Until this is in its file.
+pub fn is_noted(c: run.agent.Course, text: str) needs { sys.Linux, std.sys.Fs } { tests.suites.until({ => (sys.read_text(c.record.path) ?? "").contains(text) }) }
+
+/// It still goes on after a while.
+pub fn goes_on_still(c: run.agent.Course) needs { sys.Linux } {
+    run.rests(400)
+    assert c.ending().is_none()
+}
+
+/// Something that you write on the task meanwhile.
+pub fn writes(all: std.sync.Shared<run.Shop>) needs { sys.Linux, lite.Sqlite, std.sys.Clock } {
+    let one = chat.Given.Post(chat.Post { id: "a-post", author: chat.HUMAN, place: core.Place.on(3), text: "Make it blue" })
+    let done: Option<i64> = std.sync.Shared.with(all) { shop => (try shop.desk.ask({ mut o => o.chat.hand_in(mut o.core, one)? })).ok() }
+    assert done.is_some()
+}
+
+pub fn cancels(all: std.sync.Shared<run.Shop>) needs { sys.Linux, lite.Sqlite, std.sys.Clock } {
+    let one = core.Input.Cancel(core.Cancel { id: "a-cancel", ticket: 1, role: core.PRODUCT_MANAGER, text: .Some("Not any more") })
+    let done: Option<i64> = std.sync.Shared.with(all) { shop => (try shop.desk.ask({ mut o => {
+        let event = o.hand_in(one)?
+        let _ = o.core.run_until_quiet()?
+        event
+    } })).ok() }
+    assert done.is_some()
+}
+
+/// Its end isn't written yet.
+pub fn is_open(c: run.agent.Course) needs { std.sys.Fs } { assert !(sys.read_text(c.record.path) ?? "").contains("\"swarm\": \"ended\"") }
+
+pub fn gives_back(move mine: Option<sys.Lock>) needs { std.sys.Fs } { match move mine { .Some(one) => one.release(), .None => {} } }

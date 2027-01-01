@@ -1,0 +1,241 @@
+/// Agents that are in no team, and short questions to a model.
+namespace tests.single
+
+const USED_UP: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+
+/// What its role keeps: a line for each thing that it was asked.
+layer run.alone.Role.Played(file: str, script: str): run.alone.Role needs { sys.Linux, std.sys.Fs } {
+    fn name() -> str { "assistant" }
+    fn commands() -> Vec<str> { ["reply", "slow"] }
+    fn request() -> str fails { run.alone.Broke } { asks(script) }
+    fn again() -> str { "Look at what is new." }
+    fn stopped() -> run.alone.Stops fails { run.alone.Broke } {
+        run.append(file, "stopped\n") ?? ()
+        if heard(file).contains("reply") { .Ends(run.Ending { how: .HandedIn, why: "it has answered" }) } else { .GoesOn("You haven't answered yet.") }
+    }
+    fn command(verb: str, words: Vec<str>, _files: Vec<(str, str)>) -> run.channel.Reply fails { run.Refused, run.Misused, run.alone.Broke } {
+        run.append(file, "$verb ${std.text.join(words, " ")}\n") ?? ()
+        if verb == "slow" {
+            tests.suites.until({ => sys.exists("$file.go") })
+            if words.len() > 0 { fail run.alone.Broke { why: "it broke" } }
+        }
+        run.channel.Reply { ok: true, text: "It's done." }
+    }
+    fn waited() -> i64 { if sys.exists("$file.free") { 7200000000000 } else { 0 } }
+}
+
+/// As the assistant is asked.
+priv fn asks(script: str) -> str {
+    let lines = std.text.join(["    $line" for line in "```sh\n$script\n```".lines()], "\n")
+    "You are the assistant of swarm.cafe.\n\n## What is new\n\nMessage 7 from you (new, you have to answer it):\n\n$lines\n"
+}
+
+priv fn heard(file: str) -> Vec<str> needs { std.sys.Fs } { [line.split(" ")[0].clone() for line in (sys.read_text(file) ?? "").lines()] }
+
+/// It refuses the sign-in once there is this file.
+layer projects.accounts.Connected.Until(file: str): projects.accounts.Connected needs { sys.Linux, std.sys.Fs } {
+    fn usable(_provider: str) -> Option<str> { .None }
+    fn refuses(_provider: str, _secret: str) -> Option<projects.accounts.Reason> { if sys.exists(file) { .Some(.SignInRefused) } else { .None } }
+    fn was_refused(_provider: str, _trouble: projects.providers.Trouble, _model: Option<projects.providers.Model>, _secret: Option<str>) -> () { sys.write(file, []) ?? () }
+    fn for_one(_model: projects.providers.Model) -> projects.accounts.Account fails { projects.accounts.NotNow } { fail projects.accounts.NotNow { why: "nobody asks here" } }
+    fn troubles() -> Vec<(str, str)> { [] }
+    fn look(_shared: store.Store) -> (Vec<str>, Vec<projects.accounts.Small>) fails { lite.Refused } { ([], []) }
+    fn answered(_small: projects.accounts.Small, _answer: projects.accounts.Answer) -> () {}
+    fn lacks(_shared: store.Store, _provider: str) -> Vec<str> fails { lite.Refused } { [] }
+    fn save(_shared: store.Store) -> Vec<str> fails { lite.Refused } { [] }
+}
+
+pub bundle Needed = { sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.tasks.Tasks }
+
+struct Place { root: str, programs: str, secret: str = "a-secret" }
+
+fn place(root: str) -> Place needs { sys.Linux, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let programs = std.path.join(root, "programs")
+    tests.agents.put(programs)?
+    Place { root: root.clone(), programs }
+}
+
+fn Place.variables(p: Place) -> Vec<(str, str)> needs { std.sys.Env } {
+    [("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"), ("SWARM_TEST_SCRIPTED", tests.local.scripted()), ("SCRIPTED", p.programs.clone())]
+}
+
+fn Place.account(p: Place) -> run.Account { run.Account { provider: tests.agents.scripted("scripted", p.programs), model: tests.agents.model("scripted"), secret: p.secret.clone() } }
+
+fn Place.file(p: Place, name: str) -> str { std.path.join(p.root, name) }
+
+const NO_TOOLS: projects.settings.Tools = projects.settings.Tools { base: "debian:trixie-slim", setup: [], caches: [] }
+
+/// One run of it. `during`: what happens meanwhile.
+priv fn Place.runs(p: Place, script: str, during: (sys.Stop) -> () from { during }) -> run.Ending needs { Needed } fails { std.sys.IoError } {
+    let work = run.alone.Work { account: p.account(), folder: "/run/swarm", file: p.file("said.ndjson"), limit: 30, kept: p.file("kept") }
+    let at = run.ThinkerAt { whose: run.Whose { swarm: "test" }, name: "assistant", folder: p.file("assistant"), caches: p.file("cache"), tools: NO_TOOLS }
+    provide { tests.suites.Ahead, tests.local.Local(p.file("docker"), p.variables()), projects.accounts.Connected.Until(p.file("refused")), run.alone.Role.Played(p.file("asked"), script) } {
+        let lives = run.Thinker.new(at)
+        defer lives.close()
+        let stop = sys.Stop.new()
+        defer stop.close()
+        let ending = scope {
+            let its = fork { try run.alone.works(work, lives, stop) }
+            during(stop)
+            its.join_ok()
+        }
+        run.Docker.stop(run.Container { name: "assistant", image: run.Image { name: "", tools: NO_TOOLS }, folder: at.folder.clone() })
+        ending?.ending
+    }
+}
+
+priv fn has_no_end(file: str) needs { std.sys.Fs } { assert !(sys.read_text(file) ?? "").contains("\"swarm\"") }
+
+priv fn nothing(_: sys.Stop) {}
+
+@tag("slow")
+test "an agent alone works until its role says that it's finished" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore() } {
+        std.r#test.with_temp_dir("alone") { root =>
+            let p = place(root)?
+            let ending = p.runs("swarm plan it\nswarm help\nnext turn\nswarm reply 7 Fine", nothing)?
+            assert ending == run.Ending { how: .HandedIn, why: "it has answered" }
+            assert sys.read_text(p.file("asked"))? == "stopped\nreply 7 Fine\nstopped\n"
+            let kept = sys.read_text(p.file("said.ndjson"))?
+            assert kept.contains("The commands are reply and slow.") && kept.contains("You haven't answered yet.") && kept.contains("with exit code") == false
+        }?
+    } }
+}
+
+@tag("slow")
+test "an agent alone that is halted goes on with what came of its command" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore() } {
+        std.r#test.with_temp_dir("alone") { root =>
+            let p = place(root)?
+            let (asked, refused) = (p.file("asked"), p.file("refused"))
+            let first = p.runs("echo hello\nswarm slow\nswarm reply 7 Fine", { _ =>
+                tests.suites.until({ => heard(asked).contains("slow") })
+                sys.write(refused, []) ?? ()
+                run.rests(300)
+                sys.write("$asked.go", []) ?? ()
+            })?
+            assert first == run.sign_in_refused() && sys.names_in(std.path.join(p.file("kept"), "home"))? == [".acpx", ".claude"]
+            sys.remove_file(refused)?
+            let second = p.runs("never", nothing)?
+            assert second.how == .HandedIn && !sys.exists(p.file("kept"))
+            let kept = sys.read_text(p.file("said.ndjson"))?
+            let request = kept[(kept.find(run.halting.PAUSED) ?? 0)..kept.len()].clone()
+            assert request.contains("What ran on meanwhile has ended:") && request.contains("`swarm slow` said:") && request.contains("Look at what is new.")
+        }?
+    } }
+}
+
+@tag("slow")
+test "an agent alone ends when its time is up, when it's stopped, and when its command breaks" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore() } {
+        std.r#test.with_temp_dir("alone") { root =>
+            let p = place(root)?
+            let (asked, said) = (p.file("asked"), p.file("said.ndjson"))
+            // what the swarm needed for it doesn't count
+            sys.write("$asked.free", [])?
+            let late = p.runs("echo begun; sleep 1000", { _ =>
+                tests.suites.until({ => (sys.read_text(said) ?? "").contains("session/prompt") })
+                tests.suites.later(140)
+                run.rests(300)
+                has_no_end(said)
+                tests.suites.later(20)
+                run.rests(300)
+                tests.suites.later(1) // it had 30 seconds to end its turn
+            })?
+            assert late == run.failed("the time was up after 30 minutes")
+            sys.remove_file(said)?
+            let stopped = p.runs("sleep 1000", { stop =>
+                tests.suites.until({ => (sys.read_text(said) ?? "").contains("session/prompt") })
+                stop.set()
+            })?
+            assert stopped == run.interrupted("the swarm was stopped", .Stopped)
+            sys.write("$asked.go", [])?
+            assert p.runs("swarm slow down", nothing)? == run.failed("it broke")
+        }?
+    } }
+}
+
+priv fn kind(k: projects.providers.Kind) -> str { match k { .Passing => "passing", .UsageLimit => "usage limit", .SignIn => "sign-in" } }
+
+fn Place.home(p: Place) -> sys.Home { sys.Home { root: p.root.clone(), name: "test" } }
+
+priv fn Place.tries(p: Place) -> str needs { Needed } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    provide { tests.local.Local(p.file("docker"), p.variables()) } {
+        let account = p.account()
+        let why = outer.requests.trial(p.home(), account.provider, p.secret)?
+        if why is .Some(one) { "${kind(one.kind)}: ${one.text}" } else { "it works" }
+    }
+}
+
+@tag("slow")
+test "a sign-in is tried with one short request" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore() } {
+        std.r#test.with_temp_dir("trial") { root =>
+            let p = place(root)?
+            p.secret = "wrong"
+            assert p.tries()? == "sign-in: Authentication required: •••"
+            assert sys.names_in(p.home().trials())?.filter({ one => !one.ends_with(".ndjson") && one != "cache" }).is_empty() // and its container is gone
+            assert tests.local.there(p.file("docker")).is_empty()
+        }?
+    } }
+}
+
+@tag("slow")
+test "every sign-in that is tried says what is wrong with it" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore() } {
+        std.r#test.with_temp_dir("trial") { root =>
+            let p = place(root)?
+            for (secret, said) in [("fine", "it works"), ("busy", "passing: Overloaded"), ("used-up", "usage limit: You've hit your session limit")] {
+                p.secret = secret.clone()
+                assert p.tries()? == said
+            }
+        }?
+    } }
+}
+
+priv fn answered(q: run.ask.Question, container: run.Container, stop: sys.Stop) -> str needs { run.ask.Asks } {
+    let said = run.ask.model(q, container, stop) catch {
+        run.ContainersFailed { why } => return why
+        std.sys.IoError { path, kind } => return "$path: $kind"
+    }
+    match said {
+        .Said(text) => "said: $text"
+        .Trouble(why) => why.text.clone()
+    }
+}
+
+/// Asks a model, and says what came of it.
+priv fn Place.answer(p: Place, request: str, during: (sys.Stop) -> () from { during }) -> str needs { Needed } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    provide { tests.suites.Ahead, tests.local.Local(p.file("docker"), p.variables()) } {
+        let whose = run.Whose { swarm: "test" }
+        let container = run.Docker.begin(whose, "thinker", p.file("thinker"), [], run.Docker.build(whose, NO_TOOLS)?)?
+        defer run.Docker.stop(container)
+        let stop = sys.Stop.new()
+        defer stop.close()
+        let q = run.ask.Question { request: request.clone(), name: "question-1", account: p.account(), caches: p.file("cache"), file: p.file("answer.ndjson") }
+        let said = scope {
+            let its = fork { answered(q, container, stop) }
+            during(stop)
+            its.join_ok()
+        }
+        assert sys.names_in(std.path.join(container.folder, "swarm"))?.is_empty() // nothing of what was asked is left
+        said
+    }
+}
+
+@tag("slow")
+test "a question to a model is answered, takes too long or is stopped" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore() } {
+        std.r#test.with_temp_dir("model") { root =>
+            let p = place(root)?
+            assert p.answer("Reply with OK", nothing)? == "said: "
+            let waits = asks("sleep 1000")
+            let file = p.file("answer.ndjson")
+            assert p.answer(waits, { _ =>
+                tests.suites.until({ => (sys.read_text(file) ?? "").split("session/prompt").len() == 3 })
+                std.sim.ClockCtrl.advance(121 * 1000000000)
+            })? == "it didn't answer for 120 seconds. $file says more"
+            assert p.answer(waits, { stop => stop.set() })? == "it was stopped"
+        }?
+    } }
+}

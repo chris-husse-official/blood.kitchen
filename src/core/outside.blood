@@ -1,0 +1,168 @@
+/// What comes from the merge request of an epic or of a task's draft.
+namespace core.outside
+
+pub fn save(mut w: board.step.Writer, f: flow.Facts, given: core.Input, r: flow.order.Repositories) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    match given {
+        .MrComment(one) => {
+            core.need_epic(f)?
+            w.does(.Wishes(me.id, board.Request {
+                id: w.id, kind: "comment", author: one.author.clone(), text: one.text.clone(), news: one.news, repository: one.repository.clone()
+            }))?
+        }
+        .MrChangesRequested(one) => changes_requested(mut w, f, one)?
+        .MrReviewWithdrawn(one) => {
+            core.need_epic(f)?
+            w.does(.ReviewsWithdrawn(me.id, one.author.clone(), me.question))?
+        }
+        .MrApprovals(one) => approvals(mut w, f, one)?
+        .MrInterfered(one) => interfered(mut w, f, one)?
+        .MrMergedByHand(one) => {
+            core.need_epic(f)?
+            core.need_open(f)?
+            core.need(f.merged_by_hand.is_none(), "it's known already that somebody else merged epic ${me.id}")?
+            let several = board.step.changed(f, r, []).len() > 1 || f.has_release_tasks()
+            core.need(!several, "epic ${me.id} changes several repositories, so say which one was merged")?
+            merged_by_hand(mut w, me.id, one.by, one.commit, one.passed_ci)?
+        }
+        .RepositoryMerged(one) => repository_merged(mut w, f, one, r)?
+        .Sorted(one) => {
+            core.need_epic(f)?
+            let there = [its.size for its in w.rows.requests if its.id == one.comment]
+            core.need(!there.is_empty(), "there is no comment ${one.comment} on the merge request of epic ${me.id}")?
+            core.need(there[0].is_none(), "comment ${one.comment} is sorted already")?
+            w.does(.RequestSized(one.comment, .Some(one.size)))?
+        }
+        _ => {}
+    }
+}
+
+priv fn merged_by_hand(mut w: board.step.Writer, epic: i64, who: str, sha: str, passed_ci: bool) fails { board.Refused } {
+    w.does(.MergedByHand(board.ByHand { id: w.id, epic, who: who.clone(), sha: sha.clone(), passed_ci }))?
+}
+
+priv fn changes_requested(mut w: board.step.Writer, f: flow.Facts, given: core.MrChangesRequested) fails { board.Refused, core.NotAllowed } {
+    core.need_epic(f)?
+    let text = given.text.trim()
+    w.does(.Wishes(f.ticket.id, board.Request {
+        id: w.id, kind: "review", author: given.author.clone(), text: text.clone(), news: given.news
+        repository: given.repository.clone(), size: if text.is_empty() { .None } else { given.size }
+    }))?
+    // the swarm asks under each review that doesn't say what should change, whatever the epic does now, unless its
+    // author has said it in another
+    let says = !text.is_empty()
+    for review in f.reviews { if review.author == given.author && !review.text.is_empty() { says = true } }
+    let .Some(news) = given.news else { return }
+    if says || f.ticket.state.is_final() { return }
+    let what = "this review requests changes and doesn't say which. What should change?"
+    let until = "The epic isn't merged until you say it, or withdraw the review."
+    w.answers_there("explain-${w.id}", f.ticket.id, news, "@${given.author}, $what $until")?
+}
+
+/// The service can need approvals although the project needs none, or yours. Then the epic waits for them from now on, and
+/// only for them.
+priv fn approvals(mut w: board.step.Writer, f: flow.Facts, given: core.MrApprovals) fails { board.Refused, core.NotAllowed } {
+    core.need_epic(f)?
+    let me = f.ticket
+    let left = [t.id for t in f.tickets if t.level == .Task && !t.state.is_final() && t.kind != .Wait]
+    if f.is_half_way() && left.is_empty() { return } // nothing is left to merge, so nothing needs one
+    let is_there = me.counts_as() is .Ci | .Release
+    if me.approval == .MergeRequest {
+        core.need(is_there, "the epic has no merge request that can be approved")?
+    } else {
+        core.need(me.approval == .Nobody || given.needed, "the epic isn't approved on its merge request")?
+        if !given.needed { return }
+        core.need_open(f)?
+        w.does(.NeedsApproval(w.id, me.id, me.approval))?
+        if !f.merge_begun { // else it counts once that is over
+            w.does(.ApprovedThere(me.id))?
+            if me.is_blocked_by("needs-approval") { // you were asked, and don't have to answer any more
+                let why = "approvals are required on the merge request now"
+                core.answers.passed_on(mut w, f, core.SWARM, core.COLLEAGUES, why)?
+            }
+        }
+        if !is_there { return }
+    }
+    w.hands_in(me, "approval", board.Result { ok: .Some(given.ok), sha: .Some(given.sha.clone()), place: .Some("merge_request"), ..core.nothing() })?
+}
+
+priv fn interfered(mut w: board.step.Writer, f: flow.Facts, given: core.MrInterfered) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    core.need(me.level != .Story, "a story has no merge request")?
+    core.need_open(f)?
+    core.need(!core.texts.before_it_starts(f), "epic ${me.epic} hasn't started, so it has no branch yet")?
+    // a draft is only there for CI, but what was pushed to it is never forgotten
+    let matters = me.level == .Epic || me.counts_as() == .Ci || given.what == .Commits
+    core.need(matters, "task ${me.id} isn't in CI, so it needs no draft")?
+    core.need(!(given.commit ?? "").is_empty() || given.what != .Commits, "it has to say which commit the branch is now")?
+    w.does(.Interferes(board.Interference {
+        id: w.id, ticket: me.id, what: given.what.word(), who: given.by.clone(), sha: given.commit.clone()
+        commits: given.commits.clone(), repository: given.repository.clone()
+    }))?
+}
+
+// ---- one of several repositories ------------------------------------------------------------------------------------
+
+/// What somebody else merged counts as merged when everything was ready for it. Otherwise you're asked.
+priv fn repository_merged(mut w: board.step.Writer, f: flow.Facts, given: core.RepositoryMerged, r: flow.order.Repositories) fails {
+    board.Refused
+    core.NotAllowed
+} {
+    core.need_epic(f)?
+    core.need_open(f)?
+    let me = f.ticket
+    let name = given.repository.clone()
+    core.need(board.step.changed(f, r, []).contains(name), "epic ${me.id} doesn't change $name")?
+    let left = core.releasing.left(f, r)
+    core.need(left.contains(name), "$name of epic ${me.id} is merged already")?
+    let landed = f.merging && !given.by_hand
+    let missing = flow.facts.missing(f, landed)
+    let first = core.releasing.not_yet(f, name, missing)
+    let main = given.main.clone() ?? ""
+    if main.is_empty() { main = given.sha.clone() }
+    if !given.by_hand {
+        if first is .Some(why) { fail core.not_allowed("$name can't be merged yet: $why") }
+        // that of another repository counts too
+        let other_main = given.other_main || (landed && flow.facts.untested(f).is_some())
+        merged(mut w, me.id, given, other_main)?
+        main_is(mut w, main)?
+        w.does(.WorkEnds(me.id, w.id))?
+        w.does(.PauseEnds(me.id))?
+        return
+    }
+    let who = given.by.clone() ?? ""
+    core.need(!who.is_empty(), "it has to say who merged it")?
+    core.need(!given.other_main, "what somebody else merged was never tested by the swarm")?
+    core.need(f.merged_by_hand.is_none(), "it's known already that somebody else merged epic ${me.id}")?
+    merged(mut w, me.id, given, false)?
+    // with the last one the epic is done, and what is still planned besides it, such as a wait, isn't needed any more
+    let is_last = left.len() == 1 && core.releasing.change_left(f, name).is_none() && !asked_elsewhere(w.rows, f, name)
+    let besides = [
+        t.id for t in f.tickets if t.level == .Task && t.in_release() && !t.state.is_final() && !(t.kind == .Merge && t.repository == name)
+    ]
+    let counts = if is_last { first.is_none() && besides.is_empty() } else { core.releasing.counts_by_hand(f, name, missing) }
+    if counts {
+        main_is(mut w, main)?
+        return
+    }
+    if given.main is .Some(sha) { main_is(mut w, sha)? }
+    if is_last { // nothing is left that could still be held up
+        merged_by_hand(mut w, me.id, who, given.sha, flow.facts.untested(f).is_none())?
+        return
+    }
+    w.does(.Interferes(board.Interference { id: w.id, ticket: me.id, what: "merged", who, sha: .Some(given.sha.clone()), repository: .Some(name) }))?
+}
+
+/// The latest version of main.
+priv fn main_is(mut w: board.step.Writer, sha: str) fails { board.Refused } { w.does(.MainIs(board.Main { id: w.id, sha: sha.clone() }))? }
+
+priv fn merged(mut w: board.step.Writer, epic: i64, given: core.RepositoryMerged, other_main: bool) fails { board.Refused } {
+    w.does(.Lands(board.Landed { id: w.id, epic, repository: given.repository.clone(), sha: given.sha.clone(), by_hand: given.by_hand, other_main }))?
+}
+
+/// Whether something is wanted or wrong in another repository of the epic, and no task has come of it yet.
+priv fn asked_elsewhere(rows: board.Rows, f: flow.Facts, repository: str) -> bool {
+    for one in f.findings { if one.repository is .Some(name) && name != repository { return true } }
+    for one in f.interference { if one.what == "commits" && one.repository != .Some(repository.clone()) { return true } }
+    rows.requests.any { one => one.state == "open" && one.repository != .Some(repository.clone()) }
+}

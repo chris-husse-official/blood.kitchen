@@ -1,0 +1,285 @@
+/// Runs the parts of a gate side by side, whatever fails, and shows the output of the failed ones at the end.
+///
+/// There are two lanes, each with as many cores as there are. The tests are in one. The computation is in the other, at the
+/// lowest priority, so it only takes what the tests leave idle. The short parts start at once.
+namespace tools.gate
+
+@derive(Copy, Eq, Show)
+pub enum Lane { Tests, Computation, Short }
+
+/// How many of the cores that are there.
+@derive(Copy, Eq, Show)
+pub enum Cores {
+    All
+    AtMost(u64)
+    /// All but these. With few of them, all.
+    Without(u64)
+    /// The first with few cores, the other otherwise.
+    Fixed(u64, u64)
+}
+
+const FEW: u64 = 8 // with fewer cores than this, no two big parts of the tests run side by side
+const QUIET_NS: u64 = 15000000000 // until a running part shows its progress again. With the pauses it stays under 20 s
+const LOOKS_MS: i64 = 20
+/// In a command: the number of workers.
+pub const WORKERS: str = "{workers}"
+
+pub fn Cores.of(c: Cores, there: u64) -> u64 {
+    match c {
+        .All => there
+        .AtMost(most) => std.num.min(most, there)
+        .Without(some) => if there < FEW { there } else { there - some }
+        .Fixed(few, many) => if there < FEW { std.num.min(there, few) } else { many }
+    }
+}
+
+pub struct Part {
+    pub name: str
+    pub words: Vec<str>
+    pub lane: Lane
+    /// About how long it takes. The longest starts first.
+    pub seconds: u64
+    /// The gates that it's in.
+    pub gates: Vec<str>
+    /// Patterns of everything that a heavy part reads. Empty: it's light, and always runs.
+    pub inputs: Vec<str> = []
+    /// Of those that are there. A short part counts nowhere.
+    pub cores: Cores = .All
+    /// `.None`: as many as cores.
+    pub workers: Option<Cores> = .None
+    /// It starts when these have ended, if they run at all.
+    pub after: Vec<str> = []
+    /// The part that has passed too when this one has.
+    pub covers: str = ""
+    /// It runs before the command, which only starts when this has passed.
+    pub first: Vec<str> = []
+}
+
+pub fn Part.is_heavy(p: Part) -> bool { !p.inputs.is_empty() }
+
+/// What it counts as in its lane, when there are this many cores.
+pub fn Part.takes(p: Part, there: u64) -> u64 {
+    if p.lane == .Short { 0 } else { std.num.max(1, std.num.min(p.cores.of(there), there)) }
+}
+
+pub fn Part.its_workers(p: Part, there: u64) -> u64 { std.num.max(1, (p.workers ?? p.cores).of(there)) }
+
+/// With the number of workers for this many cores, and at the priority of its lane.
+pub fn Part.command(p: Part, there: u64) -> Vec<str> {
+    p.with_priority([word.replace(WORKERS, "${p.its_workers(there)}") for word in p.words])
+}
+
+priv fn Part.with_priority(p: Part, words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = if p.lane == .Computation { ["nice", "-n", "19"] } else { [] }
+    out.append_cloned(words)
+    out
+}
+
+// ---- which part starts when -----------------------------------------------------------------------------------------
+
+/// The parts by their numbers: those that wait, the longest first, and those that run.
+pub struct Plan { priv parts: Vec<Part>, priv cores: u64, pub waiting: Vec<u64>, pub running: Vec<u64> }
+
+pub fn Plan.new(parts: Vec<Part>, cores: u64) -> Plan {
+    let waiting = [i for i in 0..parts.len()]
+    waiting.sort_by_key { i => std.u64.MAX - parts[i].seconds }
+    Plan { parts: parts.clone(), cores, waiting, running: [] }
+}
+
+/// Those that start now: in each lane, the longest that still fits into its cores.
+pub fn Plan.starts(mut p: Plan) -> Vec<u64> fails { tools.Failed } {
+    let out: Vec<u64> = []
+    let left: Vec<u64> = []
+    let open = [i for i in p.waiting]
+    open.append_cloned(p.running)
+    for i in p.waiting {
+        let part = p.parts[i]
+        let waits = false
+        for other in open { if part.after.contains(p.parts[other].name) { waits = true } }
+        let used = 0u64
+        for other in p.running { if p.parts[other].lane == part.lane { used += p.parts[other].takes(p.cores) } }
+        if waits || used + part.takes(p.cores) > p.cores {
+            left.push(i)
+            continue
+        }
+        p.running.push(i)
+        out.push(i)
+    }
+    if p.running.is_empty() && !left.is_empty() {
+        fail tools.Failed { why: "${std.text.join([p.parts[i].name.clone() for i in left], ", ")} wait for each other" }
+    }
+    p.waiting = left
+    out
+}
+
+pub fn Plan.ended(mut p: Plan, part: u64) { p.running.retain { i => i != part } }
+
+// ---- running them ---------------------------------------------------------------------------------------------------
+
+/// What a gate tells: the lines that it prints, and the heavy parts that passed.
+pub service Told {
+    fn line(text: str) -> ()
+    fn passed(part: str) -> ()
+}
+
+struct Running { part: u64, job: tools.Job, began: u64, shown: u64, digest: str, is_first: bool }
+
+pub struct How {
+    pub root: str
+    /// For what each part prints.
+    pub logs: str
+    pub cores: u64
+    /// Heavy parts that needn't run.
+    pub current: Vec<str> = []
+}
+
+/// 0: all have passed. `Told` hears of each heavy part that passed, unless what it reads has changed meanwhile.
+pub fn run(all: Vec<Part>, how: How) -> u8 needs { tools.Machine, Told } fails { tools.Failed } {
+    let began = std.sys.Clock.now()
+    let parts: Vec<Part> = []
+    for part in all {
+        if how.current.contains(part.name) { Told.line("${part.name} skipped, nothing it reads has changed") } else { parts.push(part.clone()) }
+    }
+    let stops = std.sys.Signals.open([.Int, .Term]) catch { e => fail tools.failed(e) } // so that no part ignores Ctrl+C, as a shell's `&` has it
+    defer std.sys.Signals.close(move stops) ?? ()
+    let plan = Plan.new(parts, how.cores)
+    let running: Vec<Running> = []
+    let took: Vec<(u64, str)> = []
+    let failed: Vec<Option<str>> = [.None for _ in parts]
+    while !plan.waiting.is_empty() || !running.is_empty() {
+        let now = std.sys.Clock.now()
+        for i in plan.starts()? {
+            let part = parts[i]
+            let digest = if part.is_heavy() { tools.stamp.digest(how.root, part.inputs)? } else { "" }
+            let is_first = !part.first.is_empty()
+            let words = if is_first { part.with_priority(part.first) } else { part.command(how.cores) }
+            match try tools.Job.start(tools.command(words, how.root), log_of(how, part), false) {
+                .Ok(job) => running.push(Running { part: i, job, began: now, shown: now, digest, is_first })
+                .Err(e) => {
+                    plan.ended(i)
+                    Told.line("${part.name} failed in 0 s")
+                    failed[i] = .Some(e.why)
+                }
+            }
+        }
+        let still: Vec<Running> = []
+        for one in running {
+            let part = parts[one.part]
+            let name = part.name.clone()
+            let seconds = (now - one.began + 500000000) / 1000000000
+            let .Some(code) = one.job.ended() else {
+                let shown = one.shown
+                if now - shown >= QUIET_NS {
+                    shown = now
+                    Told.line("$name … $seconds s${last(one.job.said())}")
+                }
+                still.push(Running { shown, ..one.clone() })
+                continue
+            }
+            if code == 0 && one.is_first {
+                let job = tools.Job.start(tools.command(part.command(how.cores), how.root), log_of(how, part), true)?
+                still.push(Running { job, is_first: false, ..one.clone() })
+                continue
+            }
+            plan.ended(one.part)
+            took.push((seconds, name.clone()))
+            if code != 0 {
+                Told.line("$name failed in $seconds s")
+                failed[one.part] = .Some("$name failed with exit code $code:\n${one.job.said()}")
+                continue
+            }
+            Told.line("$name passed in $seconds s${last(one.job.said())}")
+            if part.is_heavy() && tools.stamp.digest(how.root, part.inputs)? == one.digest { Told.passed(name) }
+        }
+        running = still
+        if (std.sys.Signals.try_recv(stops) ?? .None) is .Some(_) {
+            for one in running { one.job.end() }
+            fail tools.Failed { why: "Stopped before it was done. If it ran out of time, see the limit in omc/bin." }
+        }
+        if !running.is_empty() { tools.rest(LOOKS_MS) }
+    }
+    let red = false
+    for why in failed {
+        let .Some(it) = why else { continue }
+        red = true
+        for line in it.trim().lines() { Told.line(line) }
+    }
+    took.sort_by_key { one => std.u64.MAX - one.0 }
+    let longest = ["${took[i].1} ${took[i].0} s" for i in 0..std.num.min(5, took.len())]
+    Told.line("${if red { "Red" } else { "Green" }} after ${tools.seconds_since(began)}. The longest: ${std.text.join(longest, ", ")}")
+    if red { 1 } else { 0 }
+}
+
+priv fn log_of(how: How, part: Part) -> str { std.path.join(how.logs, "${part.name}.log") }
+
+/// The last line that says something.
+priv fn last(said: str) -> str {
+    let lines = said.trim().lines()
+    if lines.is_empty() { "" } else { ": ${lines[lines.len() - 1].trim()}" }
+}
+
+// ---- the cores ------------------------------------------------------------------------------------------------------
+
+/// Without core 0, which is for the desktop and everything else on the machine. CI has nothing else to do, so there it
+/// takes all, also those that `just omc gate run` has left free.
+pub fn to_use(allowed: Vec<u64>, machine: u64, is_ci: bool) -> Vec<u64> {
+    if is_ci { return [i for i in 0..machine] }
+    let rest = [i for i in allowed if i != 0]
+    if rest.is_empty() { allowed.clone() } else { rest }
+}
+
+/// This program keeps to them, and so does all that it starts. Where that can't be, it just goes on.
+pub fn keep_to(cores: Vec<u64>) needs { tools.Machine } {
+    let list = std.text.join(["$i" for i in cores], ",")
+    let done = try tools.run(tools.command(["taskset", "-a", "-cp", list, "${std.sys.Process.pid()}"], ""))
+    if done is .Err(e) { std.sys.Stdio.eprintln(e.why) }
+}
+
+/// How many cores the machine has.
+pub fn machine() -> u64 needs { std.sys.Fs } fails { tools.Failed } {
+    tools.blood.numbers(tools.text_in("/sys/devices/system/cpu/online")?.trim()).len()
+}
+
+// ---- the two gates --------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Usual
+    /// Everything, whatever the record says.
+    Full
+    /// No heavy part, and red when one is outdated: for pull requests, which rely on the record.
+    Recorded
+}
+
+/// `check` answers in seconds and leaves out the heavy parts. `verify` runs those that are outdated.
+pub fn gate(gate: str, mode: Mode, all: Vec<Part>, how: How) -> u8 needs { tools.Machine, Told } fails { tools.Failed } {
+    let parts = [part.clone() for part in all if part.gates.contains(gate)]
+    let light = [part.clone() for part in parts if !part.is_heavy()]
+    if gate == "check" && mode is .Usual { return run(light, how)? }
+    // first, so that a broken file doesn't only show at the end of a long run
+    let outdated = [one.clone() for one in tools.records.outdated(how.root, heavy(all))? if parts.view_of().any({ part => part.name == one.0 })]
+    if mode is .Full { return run(parts, how)? }
+    if gate == "verify" && mode is .Usual {
+        let current = [part.name.clone() for part in parts if part.is_heavy() && !outdated.view_of().any({ one => one.0 == part.name })]
+        return run(parts, How { current, ..how.clone() })?
+    }
+    let code = run(light, how)?
+    for one in outdated { Told.line("${one.0} is outdated: ${one.1}") }
+    if outdated.is_empty() { return code }
+    Told.line("Before you push, run `just verify` and commit ${tools.records.LOCK}.")
+    if mode is .Recorded { 1 } else { code }
+}
+
+pub fn heavy(all: Vec<Part>) -> Vec<tools.records.Reads> {
+    [tools.records.Reads { part: part.name.clone(), patterns: part.inputs.clone() } for part in all if part.is_heavy()]
+}
+
+/// It prints, and writes down which heavy parts have passed.
+pub layer Saved(move root: str, move all: Vec<Part>): Told needs { std.sys.Stdio, std.sys.Fs, sys.Linux } {
+    fn line(text: str) -> () { tools.say(text) }
+    fn passed(part: str) -> () {
+        let names: Vec<str> = [part.clone()]
+        for one in all { if one.name == part && !one.covers.is_empty() { names.push(one.covers.clone()) } }
+        tools.records.save(root, names, heavy(all)) catch { e => tools.say("$part isn't recorded: ${e.why}") }
+    }
+}

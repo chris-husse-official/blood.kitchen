@@ -1,0 +1,256 @@
+/// An epic of a project on GitHub, from CI to the merge, also while GitHub is away.
+namespace tests.shops
+
+priv fn there() -> How { How { on_github: true } }
+
+/// And nothing of it waits for anything.
+priv fn is_merged_once(t: There) needs { Needed, std.test.Asserts } {
+    same("the end", [t.state(1)], ["done"])
+    let (requests, me) = tests.hub_fake.tell() { mut f => (f.requests.clone(), f.me.clone()) }
+    assert requests.len() == 1 && requests[0].merged_as.is_some() && requests[0].merged_by == .Some(me) && requests[0].branch == "swarm/epic-1"
+    assert t.landed() == ["1"]
+    same("failures", t.results(1, "failure", "text"), [])
+    same("merges", t.all("SELECT id FROM outbox WHERE kind = 'merge' AND sent_at IS NULL AND given_up IS NULL"), [])
+    same("work", t.all("SELECT role FROM work WHERE ended IS NULL"), [])
+}
+
+/// It's the same content that was tested.
+priv fn is_what_was_tested(t: There) -> bool needs { Needed } {
+    let tested = t.results(1, "ci", "sha")
+    t.project.git(["diff", tested[tested.len() - 1].clone(), "main"]) == ""
+}
+
+@tag("slow")
+test "an epic is merged by itself" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            let before = t.main()
+            t.until_done(1)?
+            is_merged_once(t)
+            same("since then", t.project.git(["rev-list", "$before..main"]).lines(), [t.main()])
+            assert is_what_was_tested(t) && t.results(1, "ci", "sha") != [t.main()]
+            same("main", t.all("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1"), [t.main()])
+            let _ = t.acts(.Leaves { epic: 1, merged: true })?
+            same("its branch", tests.project.lines(t.project.git(["for-each-ref", "--format=%(refname:short)", "refs/heads/swarm"])), [])
+        }?
+    }
+}
+
+@tag("slow")
+test "every way to merge gives the tested content" {
+    provide { Ground } {
+        let ways: Vec<Vec<str>> = [["squash"], ["merge", "squash", "rebase"]]
+        for methods in ways {
+            opened(How { on_github: true, merge: if methods.len() == 1 { "rebase" } else { "commit" } }, tests.play.in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f =>
+                    f.methods = [one.clone() for one in methods]
+                    f.requests = []
+                }
+                t.built(1, [("b.txt", "b\n")])?
+                t.until_done(1)?
+                assert t.state(1) == "done" && is_what_was_tested(t) && t.results(1, "failure", "text") == []
+            }?
+        }
+    }
+}
+
+@tag("slow")
+test "main moves between CI and the merge" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.happens = [("merge begins", yours("yours.txt"))]
+            t.until_done(1)?
+            is_merged_once(t)
+            assert t.moves(1).contains("main-moved") && is_what_was_tested(t) && sys.exists("${t.project.path}/yours.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "main moves in the moment of the merge" {
+    provide { Ground } {
+        for strict in [false, true] {
+            opened(there(), tests.play.in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f =>
+                    f.main_moves_at_merge = true
+                    f.strict = strict
+                    f.requests = []
+                }
+                t.built(1, [("b.txt", "b\n")])?
+                t.until_done(1)?
+                is_merged_once(t)
+                assert t.moves(1).contains("main-moved") == strict && is_what_was_tested(t) == strict
+                same("it wasn't tested like that", t.results(1, "merge", "other_main"), if strict { ["0", "0"] } else { ["1"] })
+                same("main", t.all("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1"), [t.main()])
+            }?
+        }
+    }
+}
+
+/// It was done all the same, and it isn't done again.
+@tag("slow")
+test "an answer is lost" {
+    provide { Ground } {
+        for what in ["", "/pulls", "/merge"] {
+            opened(there(), tests.play.in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f =>
+                    f.requests = []
+                    f.loses = what.clone()
+                    f.loses_push = what == ""
+                }
+                t.built(1, [("b.txt", "b\n")])?
+                t.until_done(1)?
+                is_merged_once(t)
+                assert tests.hub_fake.tell() { mut f => f.loses == "" && !f.loses_push }
+                assert !t.moves(1).contains("main-moved")
+            }?
+        }
+    }
+}
+
+/// Its work in CI ends, so that others get the only worktree, and it's tried again later.
+@tag("slow")
+test "[R11.2-5] GitHub is away" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            tests.hub_fake.tell() { mut f => f.away = true }
+            t.does(1, .Test)?
+            assert t.state(1) == "ci" && t.shop.service.not_before(1).is_some() && t.results(1, "failure", "text") == []
+            same("work", t.all("SELECT role FROM work WHERE ended IS NULL"), [])
+            tests.hub_fake.tell() { mut f => f.away = false }
+            t.until_done(1)?
+            is_merged_once(t)
+            same("verify", t.gates(1, "verify"), ["1"])
+            assert t.shop.service.not_before(1).is_none()
+        }?
+    }
+}
+
+@tag("slow")
+test "the token is nowhere" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_done(1)?
+            is_merged_once(t)
+            let c = std.sys.command("sh")
+            c.args = ["-c", "grep -rl -e \"$$@\" || true", "sh", tests.hub_fake.TOKEN.clone(), t.shop.home.folder(), "${t.root}/said"]
+            assert sys.text_of(std.sys.Process.run(c)?.stdout) == ""
+        }?
+    }
+}
+
+/// `other`: with a commit of their own, which nobody has tested. Their branch stays then.
+@tag("slow")
+test "somebody merges it by hand" {
+    provide { Ground } {
+        for other in [false, true] {
+            opened(there(), tests.play.in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f =>
+                    f.requests = []
+                    f.person("bob", "write")
+                }
+                t.built(1, [("b.txt", "b\n")])?
+                t.does(1, .Test)?
+                t.looks()?
+                t.does(1, .WaitThere { base: t.main() })?
+                assert t.state(1) == "release"
+                if other { let _ = t.pushes("bob", "swarm/epic-1", "bobs.txt", "bob\n") }
+                t.merges_by_hand("bob")
+                t.until_done(1)?
+                assert t.state(1) == "done" && t.landed().contains("1")
+                same("by hand", t.all("SELECT who, passed_ci FROM merged_by_hand"), ["bob|${if other { "0" } else { "1" }}"])
+            }?
+        }
+    }
+}
+
+/// Until somebody resolves a conversation there, for example. You're told once, with the reason, but not the first time.
+@tag("slow")
+test "[R11.3-3] GitHub goes on refusing the merge" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            let no = tests.hub_fake.Answer { status: 405, message: "${"Repository rule violations found\n\n"}A conversation must be resolved before this pull request can be merged." }
+            let _goes_there = "PUT /repos/${tests.hub_fake.OURS}/pulls"
+            let told: Vec<u64> = []
+            for _ in 0..3 {
+                tests.hub_fake.tell() { mut f =>
+                    let pull = if f.requests.is_empty() { 1 } else { f.requests[0].number }
+                    f.meanwhile("PUT /repos/${tests.hub_fake.OURS}/pulls/$pull/merge", .Refuses(no.clone()))
+                }
+                while t.state(1) == "ci" { assert t.turn(1)? }
+                assert t.turn(1)? && t.state(1) == "ci"
+                told.push(t.all("SELECT text FROM chat_message WHERE text LIKE '%doesn''t let this epic into main%'").len())
+            }
+            assert told == [0, 1, 1]
+            let said = t.all("SELECT text FROM chat_message WHERE text LIKE '%doesn''t let this epic into main%'")[0].clone()
+            assert said.contains("A conversation must be resolved") && said.contains("no other epic is merged") && said.contains("by itself")
+            t.until_done(1)?
+            is_merged_once(t)
+        }?
+    }
+}
+
+/// The project's settings require none, and GitHub does.
+@tag("slow")
+test "the approvals that GitHub requires" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            tests.hub_fake.tell() { mut f =>
+                f.required_approvals = 1
+                f.person("carol", "write")
+            }
+            t.built(1, [("b.txt", "b\n")])?
+            let before = t.main()
+            t.until_done(1)?
+            assert t.state(1) == "blocked" && t.main() == before
+            tests.hub_fake.tell() { mut f => let _ = f.review("carol", f.requests[0].number, "APPROVED", "", []) }
+            t.until_done(1)?
+            is_merged_once(t)
+        }?
+    }
+}
+
+/// Their branch has the same name. Nothing is pushed over it, and you're asked.
+@tag("slow")
+test "somebody pushed before it was opened" {
+    provide { Ground } {
+        opened(there(), tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            tests.hub_fake.tell() { mut f => f.person("bob", "write") }
+            t.has_branch("bob", "swarm/epic-1", t.project.git(["rev-parse", "somebodys"]))
+            let theirs = t.pushes("bob", "swarm/epic-1", "bobs.txt", "bob\n")
+            t.until_done(1)?
+            assert t.state(1) == "blocked" && t.project.git(["rev-parse", "swarm/epic-1"]) == theirs
+            assert tests.hub_fake.tell() { mut f => f.requests.is_empty() } && t.results(1, "failure", "text") == []
+            same("by", t.all("SELECT who, what FROM interference"), ["bob|commits"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a cancelled epic is closed there" {
+    provide { Ground } {
+        for theirs in [false, true] {
+            opened(there(), tests.play.in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f =>
+                    f.requests = []
+                    f.person("bob", "write")
+                }
+                t.built(1, [("b.txt", "b\n")])?
+                t.does(1, .Test)?
+                if theirs { let _ = t.pushes("bob", "swarm/epic-1", "bobs.txt", "bob\n") }
+                t.hands(.Cancel(core.Cancel { id: "cancel", ticket: 1 }))?
+                assert t.state(1) == "cancelled"
+                let _ = t.acts(.Leaves { epic: 1, merged: false })?
+                assert tests.hub_fake.tell() { mut f => !f.requests[0].open && f.requests[0].merged_as.is_none() }
+                let left = tests.project.lines(t.project.git(["for-each-ref", "--format=%(refname:short)", "refs/heads/swarm"]))
+                same("its branch", left, if theirs { ["swarm/epic-1"] } else { [] })
+            }?
+        }
+    }
+}

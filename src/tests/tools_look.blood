@@ -1,0 +1,137 @@
+/// The website has one dark theme, every colour comes from it, and every component has a story, since only what has a story
+/// has a picture.
+namespace tests.tools_look
+
+/// The names of CSS that a colour can have, without those that only repeat another colour, like currentColor.
+const NAMES: str = "aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen"
+
+const WRITTEN: str = "(?<![\\w&-])#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})(?![\\w-])|\\b(?:rgb|hsl|hwb|(?:ok)?lab|(?:ok)?lch)a?\\("
+
+/// A name is only a colour where one can stand. In a text it's a word.
+priv fn named(css: bool) -> str {
+    let name = "(?<![\\w-])(?:${NAMES.replace(" ", "|")})(?![\\w-])"
+    if css { "[\\w-]+\\s*:[^;{}]*?$name" } else {
+        "(?:colou?r|background|fill|stroke|border|outline|shadow)\\w*[\"']?\\s*[:=]\\s*\\{?\\s*[\"'`][^\"'`]*?$name"
+    }
+}
+
+priv fn colours() -> (tools.Pattern, tools.Pattern, tools.Pattern) fails { tools.Failed } {
+    let any = tools.PatternOptions { any_case: true }
+    (tools.Pattern.of(WRITTEN, any)?, tools.Pattern.of(named(true), any)?, tools.Pattern.of(named(false), any)?)
+}
+
+priv fn colours_in(of: (tools.Pattern, tools.Pattern, tools.Pattern), text: str, css: bool) -> Vec<str> fails { tools.Failed } {
+    let bare = tools.Pattern.of("/\\*.*?\\*/", tools.PatternOptions { dots_all: true })?.replace(text, "")?
+    let out = [one[0].clone() for one in of.0.all(bare)?]
+    for one in (if css { of.1.all(bare)? } else { of.2.all(bare)? }) { out.push(one[0].clone()) }
+    out
+}
+
+/// The background of every block that sets it, by its selector. A repeated one counts as another theme.
+priv fn themes_in(css: str) -> Vec<(str, str)> fails { tools.Failed } {
+    let bare = tools.Pattern.of("/\\*.*?\\*/", tools.PatternOptions { dots_all: true })?.replace(css, "")?
+    let out: Vec<(str, str)> = []
+    for one in tools.Pattern.of("([^{};]+)\\{([^{}]*)\\}")?.all(bare)? {
+        for value in tools.Pattern.of("--bg\\s*:\\s*([^;]+)")?.all(one[2])? { out.push((one[1].trim(), value[1].trim())) }
+    }
+    out
+}
+
+/// How bright a colour like #1a1d21 is, from 0 to 1, as WCAG defines it.
+priv fn luminance(colour: str) -> f64 {
+    let parts: Vec<f64> = []
+    for i in [1u64, 3, 5] {
+        let part = (std.num.parse_u64_radix(tools.cut(colour, i, i + 2), 16) ?? 255).to_f64() / 255.0
+        parts.push(if part <= 0.04045 { part / 12.92 } else { std.f64.pow((part + 0.055) / 1.055, 2.4) })
+    }
+    0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+}
+
+priv fn web() -> str needs { std.sys.Env } { std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "web") }
+
+/// All code and stylesheets but the theme. A picture file has colours of its own, like a photo.
+priv fn sources() -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    [name.clone() for name in tools.stamp.files(web(), ["src/**/*.css", "src/**/*.ts", "src/**/*.tsx"])? if name != "src/theme.css"]
+}
+
+priv fn theme() -> str needs { tools.Machine } fails { tools.Failed } { tools.text_in(std.path.join(web(), "src/theme.css"))? }
+
+test "[R10.8-1] there is one theme and it is dark" {
+    provide { std.sys.Host, sys.Machine } {
+        assert themes_in(theme()?)? == [(":root", "#1a1d21")]
+        assert luminance("#1a1d21") < 0.1 && luminance("#ffffff") > 0.99 && theme()?.contains("color-scheme: dark")
+    }
+}
+
+test "[R10.8-1] no component has a colour of its own" {
+    provide { std.sys.Host, sys.Machine } {
+        let all = sources()?
+        let of = colours()?
+        let found: Vec<str> = []
+        for name in all { for one in colours_in(of, tools.text_in(std.path.join(web(), name))?, name.ends_with(".css"))? { found.push("$name: $one") } }
+        assert !all.is_empty() && found.is_empty()
+    }
+}
+
+test "every value that is used is in the theme" {
+    provide { std.sys.Host, sys.Machine } {
+        let theme = theme()?
+        let used = 0u64
+        for name in sources()? {
+            for one in tools.Pattern.of("var\\((--[\\w-]+)")?.all(tools.text_in(std.path.join(web(), name))?)? {
+                used += 1
+                assert theme.contains("${one[1]}:")
+            }
+        }
+        assert used > 0
+    }
+}
+
+test "a second theme is found" {
+    let first = ":root { --bg: #000; }"
+    assert themes_in(first)?.len() == 1
+    assert themes_in("$first [data-theme='light'] { --bg: #fff; }")?.len() == 2
+    assert themes_in("$first @media (prefers-color-scheme: light) { :root { --bg: #fff } }")?.len() == 2
+}
+
+test "a colour is found, and what only looks like one isn't" {
+    let of = colours()?
+    for css in ["a { color: #fff; }", "a { border: 1px solid Red; }", "a { color: rgb(0 0 0); }", "a { color: oklch(1 0 0); }"] { assert !colours_in(of, css, true)?.is_empty() }
+    for code in ["<i style={{ color: 'red' }} />", "<path fill=\"white\" />", "const c = '#e01e5a'", "x = 'hsl(1, 2%, 3%)'"] { assert !colours_in(of, code, false)?.is_empty() }
+    assert colours_in(of, "a { color: var(--accent); white-space: pre; background: transparent; } /* #fff */", true)?.is_empty()
+    assert colours_in(of, "<p title='#general'>The red button is brown now</p>", false)?.is_empty()
+}
+
+/// The components that no story in the file beside them shows.
+priv fn without_a_story(folder: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    let component = tools.Pattern.of("^export (?:default )?(?:function|const|class) ([A-Z]\\w*[a-z]\\w*)", tools.PatternOptions { lines: true })?
+    let out: Vec<str> = []
+    for name in tools.stamp.files(folder, ["**/*.tsx"])? {
+        if name.ends_with(".stories.tsx") || name.ends_with(".test.tsx") { continue }
+        let beside = std.path.join(folder, "${tools.cut(name, 0, name.len() - 4)}.stories.tsx")
+        let stories = if tools.is_file(beside) { tools.text_in(beside)? } else { "" }
+        for one in component.all(tools.text_in(std.path.join(folder, name))?)? {
+            if tools.Pattern.of("\\b${one[1]}\\b")?.all(stories)?.is_empty() { out.push("$name: ${one[1]}") }
+        }
+    }
+    out
+}
+
+test "every component has a story beside it" {
+    provide { std.sys.Host, sys.Machine } {
+        assert !tools.stamp.files(web(), ["src/**/*.stories.tsx"])?.is_empty()
+        assert without_a_story(std.path.join(web(), "src"))?.is_empty()
+    }
+}
+
+test "a component without a story is found" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("look") { folder =>
+            for one in [
+                ("Shown.tsx", "export function Shown() {}\nexport function Other() {}\n"), ("Shown.stories.tsx", "import { Shown } from './Shown'\n")
+                ("Hidden.tsx", "export const Hidden = () => null\n"), ("useIt.tsx", "export const useIt = () => null\n")
+            ] { tools.write(std.path.join(folder, one.0), one.1)? }
+            assert without_a_story(folder)? == ["Hidden.tsx: Hidden", "Shown.tsx: Other"]
+        }?
+    }
+}

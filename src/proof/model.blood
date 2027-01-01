@@ -1,0 +1,267 @@
+/// What the search looks at: one epic with its stories and tasks, in as few words as possible. What happens to it is only
+/// decided by the product's own code (steps.blood). Here is what a state says, and the limits of the search.
+namespace proof
+
+// who has passed something, as a set
+const PM: u8 = 1u8
+const DEV: u8 = 2u8
+const QA: u8 = 4u8
+const CI: u8 = 8u8
+const REVIEWED: u8 = 7u8
+
+const OF_EPIC: u8 = 1u8 // the epic's own findings, in a set of the tickets that have some
+
+// ---- the state ------------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Epic {
+    pub at: flow.State
+    /// The state it was blocked in.
+    pub from: Option<flow.State> = .None
+    /// The product manager's review: whether it has no findings.
+    pub said: Option<bool> = .None
+    /// Who has approved it since it was last In Progress.
+    pub passed: u8 = 0u8
+    /// The one that is required, and whether it was given.
+    pub approval: flow.Approval
+    pub approved: bool = false
+    /// The service requires it on the merge request, whatever the project says. It only matters between several merges.
+    pub is_needed: bool = false
+    /// Half way, a review requests changes and doesn't say which. No merge begins until it does, or no longer requests any.
+    pub is_held: bool = false
+    /// The stories don't say yet what you've agreed to on the merge request.
+    pub writes: bool = false
+    /// Somebody else merged it, or the last part of it. Another ticket can move before the epic does.
+    pub by_hand: bool = false
+    /// Alone, it gets its turn at once. With others, epics.blood says when.
+    pub has_turn: bool = true
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Story {
+    pub at: flow.State = .Backlog
+    pub from: Option<flow.State> = .None
+    pub said: Option<bool> = .None
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Task {
+    /// None: it isn't planned yet.
+    pub at: Option<flow.State> = .None
+    pub from: Option<flow.State> = .None
+    pub passed: u8 = 0u8
+    /// Its story, 0 for the epic.
+    pub owner: u8 = 0u8
+    pub builds_on: u8 = 0u8
+    pub kind: flow.Kind = .Work
+    pub repository: u8 = 0u8
+}
+
+/// What is in `main` of a repository.
+@derive(Copy, Eq, Show, Hash)
+pub enum Landed {
+    Nothing
+    /// Something that the epic has changed again since then.
+    Older
+    /// What the epic is now, but somebody else merged it before everything was ready.
+    ByHand
+    AsItIs
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct State {
+    pub epic: Epic
+    /// Like in the shape, the first one is never used.
+    pub stories: [Story; 3]
+    pub tasks: [Task; 9]
+    pub landed: [Landed; 3]
+    /// The stories with findings that aren't a task yet, and 0 for the epic.
+    pub findings: u8 = 0u8
+    // these keep the search finite
+    pub found: u8 = 0u8
+    pub setbacks: u8 = 0u8
+}
+
+/// What is searched.
+pub struct Model {
+    pub shape: Shape
+    /// At most one setback, so that it can be asked whether every epic ends.
+    pub bounded: bool = false
+    /// Whether other epics want their turn too.
+    pub is_shared: bool = false
+    pub broken: Option<Broken> = .None
+    pub lines: Lines
+    /// Those of the project.
+    pub repositories: flow.order.Repositories
+}
+
+pub fn Model.of(shape: Shape) -> Model {
+    let names: Vec<str> = [["api", "web"][i].clone() for i in 0..shape.repositories]
+    Model { shape, lines: Lines.new(), repositories: flow.order.Repositories { names, needs: Map.new() } }
+}
+
+fn Model.requires_ci(m: Model, k: u64) -> bool { k <= m.shape.planned && m.shape.each[k].requires_ci }
+
+fn Model.is_broken(m: Model, what: Broken) -> bool { m.broken == .Some(what) }
+
+/// Where every epic of this shape begins.
+pub fn start(shape: Shape, approval: flow.Approval) -> State {
+    let s = State { epic: Epic { at: .Backlog, approval }, stories: [Story {}; 3], tasks: [Task {}; 9], landed: [Landed.Nothing; 3] }
+    for k in 1..=shape.planned {
+        let its = shape.each[k]
+        s.tasks[k] = Task { owner: its.story, builds_on: its.builds_on, kind: its.kind, repository: its.repository }
+    }
+    s
+}
+
+// ---- what can be said about it --------------------------------------------------------------------------------------
+
+/// A blocked ticket still counts as being where it was blocked.
+pub fn Epic.counts_as(e: Epic) -> flow.State { e.from ?? e.at }
+
+pub fn Story.counts_as(s: Story) -> flow.State { s.from ?? s.at }
+
+fn Task.is_at(t: Task, state: flow.State) -> bool { t.at == .Some(state) }
+
+fn Task.is_final(t: Task) -> bool { if t.at is .Some(at) { at.is_final() } else { false } }
+
+/// Planned, and not finished.
+fn Task.is_open(t: Task) -> bool { if t.at is .Some(at) { !at.is_final() } else { false } }
+
+/// From the merge of its first repository on.
+fn Model.is_half_way(m: Model, s: State) -> bool {
+    for k in 1..=m.shape.tasks() { if s.tasks[k].kind == .Merge && s.tasks[k].is_at(.Done) { return true } }
+    false
+}
+
+fn Model.is_free(m: Model, s: State, k: u64) -> bool {
+    for on in 1..=m.shape.tasks() { if s.tasks[k].builds_on & task(on) != 0u8 && !s.tasks[on].is_at(.Done) { return false } }
+    true
+}
+
+/// A change that can be built now.
+fn Model.has_open_change(m: Model, s: State) -> bool {
+    for k in 1..=m.shape.tasks() { if s.tasks[k].is_open() && s.tasks[k].kind == .Change && m.is_free(s, k) { return true } }
+    false
+}
+
+fn Model.has_a_story(m: Model, s: State) -> bool {
+    for i in 1..=m.shape.stories { if s.stories[i].at != .Cancelled { return true } }
+    false
+}
+
+/// The product manager has to write a new story first. The model leaves that out, since its shape is fixed.
+fn Model.needs_a_story(m: Model, s: State) -> bool { s.epic.at == .Backlog && !m.has_a_story(s) }
+
+/// Whether everything is built, but for what was found on the epic itself. The product looks closer.
+fn Model.seems_built(m: Model, s: State) -> bool {
+    for i in 1..=m.shape.stories { if !(s.stories[i].at is .ProductReview | .Done | .Cancelled) { return false } }
+    for k in 1..=m.shape.tasks() { if s.tasks[k].is_open() && s.tasks[k].owner == 0u8 && s.tasks[k].kind == .Work { return false } }
+    without(s.findings, OF_EPIC) == 0u8
+}
+
+/// Whether something that wasn't cancelled covers what has to be built in this story, or in the epic.
+fn Model.is_covered(m: Model, s: State, place: u64) -> bool {
+    for k in 1..=m.shape.tasks() {
+        if s.tasks[k].is_at(.Done) && (place == 0 || s.tasks[k].owner.to_u64() == place) { return true }
+    }
+    false
+}
+
+/// Everything of the epic is tested, and only the approval is missing.
+fn Model.waits_for_approval(m: Model, s: State) -> bool {
+    s.epic.approval != .Nobody && !s.epic.approved && s.epic.passed & CI != 0u8 && !m.has_open_change(s)
+}
+
+/// Half way, what blocked an epic can be told: what somebody else did means that it has to be tested again.
+fn Model.is_interfered(m: Model, s: State) -> bool {
+    match s.epic.counts_as() {
+        .Backlog | .Ready => false
+        .Release => m.is_half_way(s) && s.epic.passed & CI == 0u8
+        _ => true
+    }
+}
+
+// ---- limits: no rule of the workflow, they only keep the search finite ----------------------------------------------
+
+/// How many more tasks can be planned for what is found.
+fn Model.spare(m: Model, s: State) -> u8 {
+    let left = 0u8
+    for k in m.shape.planned + 1..=m.shape.planned + m.shape.follow_ups { if s.tasks[k].at.is_none() { left += 1u8 } }
+    left
+}
+
+/// The first place for such a task, 0 when there is none.
+fn Model.next_free(m: Model, s: State) -> u64 {
+    for k in m.shape.planned + 1..=m.shape.planned + m.shape.follow_ups { if s.tasks[k].at.is_none() { return k } }
+    0
+}
+
+/// Every open finding has a follow-up left that can fix it: `kept` stay open, `new` are added, `used` follow-ups are created.
+fn Model.has_room(m: Model, s: State, kept: u8, new: u8, used: u8) -> bool {
+    s.found + size(new) <= m.shape.max_findings && size(kept | new) + used <= m.spare(s)
+}
+
+fn Model.sets_back(m: Model, mut s: State) -> bool {
+    if !m.bounded { return true }
+    s.setbacks += 1u8
+    s.setbacks == 1u8
+}
+
+// ---- steps ----------------------------------------------------------------------------------------------------------
+
+/// What a step is.
+@derive(Copy, Eq, Show, Hash)
+pub enum Doing {
+    /// What the machine of the ticket says. The number is that of the transition in `lines.blood`.
+    Moves(u8)
+    /// The product manager's review of the epic: a good one, or one with findings in these places.
+    ReviewOk
+    ReviewFinds(u8)
+    /// The latest `main` doesn't fit, or check fails with it.
+    MainConflict
+    /// Only protected files didn't fit, and the product manager solved them.
+    ConflictSolved
+    /// The product manager writes what you've agreed to into the stories, or you don't want it any more.
+    WishWritten
+    WishDropped
+    /// Half way, a review requests changes without a word, or no longer does.
+    ReviewHolds
+    ReviewLetsGo
+    /// Half way, something has to be tested again.
+    MainMoves
+    /// The service needs approvals on the merge request.
+    ApprovalsNeeded
+    /// The dev lead plans a story, what was found in this place, or the release.
+    Plan
+    PlanFollowUp
+    PlanRelease
+    /// Nobody does anything any more.
+    Standstill
+}
+
+/// One step: something comes in, and the machine of the ticket takes the transition that follows from it.
+@derive(Copy, Eq, Hash)
+pub struct Act {
+    pub ticket: u32
+    pub doing: Doing
+    pub open: Open = Open {}
+    /// The place of the task that replaces a cancelled one, 0 for none.
+    pub instead: u8 = 0u8
+}
+
+fn Model.is_all_merged(m: Model, s: State) -> bool {
+    for k in 1..=m.shape.tasks() { if s.tasks[k].is_open() { return false } }
+    m.is_half_way(s)
+}
+
+/// Whether an agent works on this task now, so that it can leave a question.
+priv fn works(s: State, k: u64) -> bool {
+    let kind = s.tasks[k].kind
+    if !(kind is .Work | .Change) { return false }
+    match s.tasks[k].at ?? .Done {
+        .Ready => kind == .Work
+        .InProgress | .CodeReview | .QaReview | .Ci => true
+        _ => false
+    }
+}

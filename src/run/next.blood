@@ -1,0 +1,69 @@
+/// What comes next for an epic or a task in CI and in Release: a CI agent, or something that plain code does. It only looks.
+namespace run
+
+pub enum Next {
+    /// Something failed on exactly what it is now, so an agent looks at it.
+    CiAgent
+    Plain(Does)
+    /// The project's CI goes on. It's looked at again in a moment.
+    Waits
+    /// The same, and it takes so long that you should know. The key is that of telling it.
+    Slow(str)
+    /// The CI of this merge's repository has failed on this commit, see `Shop.look_at_its_ci`.
+    ItsCiFailed { merge: core.Task, commit: str }
+}
+
+/// How far an epic in CI is. Only what happened to exactly what it is now counts.
+pub fn Shop.epic_in_ci(s: Shop, epic: i64) -> Next needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let commit = s.w().tip(epic)?
+    let tree = s.w().content(commit)?
+    let (failed, main, pushed) = s.desk.ask({ mut o => (o.core.failed_suite(epic, tree)?, o.core.main()?, is_pushed(o.core, epic, commit)?) })?
+    if failed is .Some(its) {
+        if its.gate != core.PROJECT_CI { return .CiAgent }
+        // somebody else can have had the failed jobs run again there
+        if main is .Some(base) {
+            for name in s.watched(epic, commit, base)? { if hub.MergeRequests.checks(name, commit)?.state == .Failed { return .CiAgent } }
+        }
+    }
+    let .Some(base) = main else { return .Plain(.Test) }
+    if !pushed || s.goes_there(commit, base)?.is_empty() { return .Plain(.Test) }
+    if s.service.is_only_here(commit) && !s.has_passed(tree)? { return .Plain(.Test) }
+    .Plain(.WaitThere { base: base.clone() })
+}
+
+/// Where the whole suite runs for a task that asks for CI.
+pub fn Shop.task_in_ci(s: Shop, task: i64) -> Does needs { Works } fails { repo.Failed, lite.Refused } {
+    let where = s.service.repository()
+    if !s.only_there() || !s.service.is_on_github(where) { return .TestTask }
+    let .Some(there) = s.desk.ask({ mut o => o.core.shown(task)? })? else { return .TestTask }
+    if s.w().repository_of(task)? is .Some(its) && its != where { return .TestTask } // it changes nothing there
+    if there.commit is .Some(commit) && s.service.is_only_here(commit) { .TestTask } else { .TestTaskThere }
+}
+
+/// For the merge of one repository, which can begin now, or what comes before it. None: there is nothing to do for this epic.
+pub fn Shop.before_a_merge(s: Shop, task: core.Task) -> Option<Next> needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let .Some(there) = s.desk.ask({ mut o => o.core.release(task.epic)? })? else { return .None }
+    if s.w().tip(task.epic)? != there.sha { return .Some(s.epic_in_ci(task.epic)?) } // CI has fixed something, and that isn't tested yet
+    .Some(s.its_ci_first(task, there.sha, there.base)?)
+}
+
+/// Its own CI has to pass with what was merged before it.
+priv fn Shop.its_ci_first(s: Shop, merge: core.Task, commit: str, base: str) -> Next needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let begins: Next = .Plain(.Release { part: .Some(merge.clone()) })
+    let where = merge.repository.clone() ?? s.service.repository()
+    let half_way = s.desk.ask({ mut o => o.core.merges(merge.epic)?.half_way })?
+    if !s.service.is_on_github(where) || !half_way || s.w().commit_in(commit, where)? == s.w().commit_in(base, where)? { return begins }
+    let there = hub.MergeRequests.checks(where, commit)?
+    let quiet = (heard_at(there) - there.since.ns) / 1000000000
+    let required = !(there.required ?? []).is_empty()
+    if there.state == .None && quiet >= hub.NONE_COMES && !required { return begins }
+    let has_ended = there.state == .Passed || there.state == .Failed
+    if !has_ended || !required && quiet < SETTLED { return if quiet >= SLOW_AFTER { .Slow("slow-ci-${merge.id}-$commit") } else { .Waits } }
+    if there.state == .Passed { return begins }
+    let tree = s.w().content(commit)?
+    let asks = s.desk.ask({ mut o => if o.core.failed_suite(merge.epic, tree)? is .Some(its) { o.core.saved(core.shown.again_id(its.id))?.is_none() } else { false } })?
+    if asks { .CiAgent } else { .ItsCiFailed { merge: merge.clone(), commit: commit.clone() } }
+}
+
+/// You're told that the project's CI takes long, once.
+pub fn Shop.tell_that_its_slow(s: Shop, epic: i64, key: str) needs { Works } fails { lite.Refused, core.NotAllowed } { s.tell(epic, key, SLOW)? }

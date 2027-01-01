@@ -1,0 +1,268 @@
+/// The projects that are there, and what can be done with them now. The swarm and whoever leaves an order both ask it.
+namespace projects.register
+
+/// Why a project is in its state while its remotes are asked whether it can come back. The next start asks them again.
+pub const COMES_BACK: str = "You've unarchived it, and its remotes are asked whether they can be used"
+pub const GOES: str = "You've asked to archive it" // and the swarm hasn't done it yet
+
+/// No loop runs for these.
+pub fn is_closed(state: str) -> bool { state == "importing" || state == "import_failed" || state == "archived" || state == "deleting" }
+
+@derive(Eq, Show)
+pub struct RepositoryShown { pub name: str, pub address: str, pub adopted: bool }
+
+/// `state`: `new` when only its settings are there, and the next start begins with it. `why`: it's in this state, when
+/// there is something to say about it. `repositories`: none, when its settings can't be read.
+@derive(Eq, Show)
+pub struct ProjectShown { pub name: str, pub state: str, pub why: Option<str>, pub repositories: Vec<RepositoryShown> }
+
+/// As everything is at one moment. `names`: of all projects, in order. `saved`: what the shared database has. `coming`:
+/// orders whose projects count as well.
+pub struct Register {
+    pub names: Vec<str>
+    home: sys.Home
+    providers: Vec<projects.providers.Provider>
+    saved: Vec<store.swarm.Known>
+    coming: Vec<projects.orders.Order>
+}
+
+/// `coming` has to be read before `saved`, as the swarm saves what it has done before it removes the order.
+pub fn Register.now(
+    home: sys.Home
+    providers: Vec<projects.providers.Provider>
+    saved: Vec<store.swarm.Known>
+    coming: Vec<projects.orders.Order>
+) -> Register needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let names = [one.name.clone() for one in saved]
+    for there in home.projects()? { if !names.contains(there.name) { names.push(there.name.clone()) } }
+    names.sort()
+    Register { names, home: home.clone(), providers: providers.clone(), saved: saved.clone(), coming: coming.clone() }
+}
+
+pub fn Register.state(r: Register, name: str) -> Option<store.swarm.Known> { r.saved.find { one => one.name == name } }
+
+priv fn no(why: str) -> projects.Refusal { projects.Refusal { why: why.clone() } }
+
+/// It's refused when it isn't there, or not for long.
+pub fn Register.known(r: Register, name: str) -> store.swarm.Known fails { projects.Refusal } {
+    let .Some(known) = r.state(name) else {
+        if !r.names.contains(name) {
+            let there = if r.names.is_empty() { "and no other one either" } else { "only ${projects.listed(r.names)}" }
+            fail no("there is no project $name, $there")
+        }
+        return store.swarm.Known { name: name.clone(), state: "ready", why: .None, since: "" } // nobody has started it yet
+    }
+    if known.state == "deleting" { fail no("$name is being deleted") }
+    known
+}
+
+/// As `known`, but once everything that still waits is done. The next order comes after that.
+pub fn Register.will_be(r: Register, name: str) -> store.swarm.Known fails { projects.Refusal } {
+    let waits = r.waits(name)
+    let is_new = !waits.is_empty() && waits[0].what == .Add && !r.names.contains(name)
+    let its = if is_new { store.swarm.Known { name: name.clone(), state: "importing", why: .None, since: "" } } else { r.known(name)? }
+    for one in waits { its = after(its, one) }
+    if its.state == "deleting" { fail no("$name is being deleted") }
+    its
+}
+
+priv fn comes_back(its: store.swarm.Known) -> bool { its.why == .Some(COMES_BACK.clone()) }
+
+/// What a project is once the swarm has done this. What it will refuse changes nothing.
+priv fn after(its: store.swarm.Known, order: projects.orders.Order) -> store.swarm.Known {
+    let archived = its.state == "archived"
+    if order.what == .Archive && (!archived || comes_back(its)) { return store.swarm.Known { state: "archived", why: .Some(GOES.clone()), ..its.clone() } }
+    if order.what == .Unarchive && archived { return store.swarm.Known { why: .Some(COMES_BACK.clone()), ..its.clone() } }
+    // which waits until it runs
+    if order.what == .Adopt && comes_back(its) { return store.swarm.Known { state: "ready", why: .None, ..its.clone() } }
+    if order.what == .Delete && archived { return store.swarm.Known { state: "deleting", why: .None, ..its.clone() } }
+    its.clone()
+}
+
+priv fn Register.waits(r: Register, name: str) -> Vec<projects.orders.Order> { [one.clone() for one in r.coming if one.project == name] }
+
+priv fn which(repositories: Vec<projects.settings.Repository>) -> Vec<(str, str)> { [(one.address.clone(), one.branch.clone()) for one in repositories] }
+
+priv fn Register.settings(r: Register, name: str) -> projects.settings.Settings needs { std.sys.Fs } fails { projects.settings.Wrong } {
+    projects.settings.read_now(r.home.project(name), r.providers, true)?
+}
+
+priv fn Register.settings_or_no(r: Register, name: str) -> projects.settings.Settings needs { std.sys.Fs } fails { projects.Refusal } {
+    r.settings(name) catch { wrong => fail no(wrong.said()) }
+}
+
+/// Whose repositories `name` may not have. Without a name, these are all.
+pub fn Register.others(r: Register, name: str) -> Vec<projects.adding.Known> needs { std.sys.Fs } {
+    let found: Vec<projects.adding.Known> = []
+    for other in r.names {
+        if other == name { continue }
+        let settings = r.settings(other) catch { projects.settings.Wrong { .. } => continue }
+        found.push(r.there(other, settings.repositories))
+    }
+    for one in r.coming { if one.what == .Add && one.project != name { found.push(r.there(one.project, one.repositories)) } }
+    found
+}
+
+priv fn Register.there(r: Register, name: str, repositories: Vec<projects.settings.Repository>) -> projects.adding.Known {
+    let known = projects.adding.Known { project: name.clone(), repositories: which(repositories) }
+    let its = r.will_be(name) catch { projects.Refusal { .. } => return projects.adding.Known { deleting: true, ..known } }
+    projects.adding.Known { archived: its.state == "archived" && !comes_back(its), ..known }
+}
+
+/// Its repositories.
+pub fn Register.asked(r: Register, name: str) -> Vec<projects.adding.Asked> needs { std.sys.Fs } fails { projects.Refusal } {
+    for one in r.waits(name) { if one.what == .Add { return asked_of(one.repositories) } } // it has no settings yet
+    asked_of(r.settings_or_no(name)?.repositories)
+}
+
+pub fn asked_of(repositories: Vec<projects.settings.Repository>) -> Vec<projects.adding.Asked> {
+    [projects.adding.Asked { address: one.address.clone(), branch: .Some(one.branch.clone()) } for one in repositories]
+}
+
+/// `adopted`: which of its repositories are, when somebody knows that already.
+pub fn Register.shown(r: Register, name: str, adopted: Option<Vec<str>>) -> ProjectShown needs { projects.Here } fails { repo.Failed } {
+    let project = r.home.project(name)
+    let there: Vec<projects.settings.Repository> = []
+    if (try r.settings(name)) is .Ok(its) { there = its.repositories.clone() }
+    let repositories: Vec<RepositoryShown> = []
+    for i in 0..there.len() {
+        let one: view projects.settings.Repository = there[i]
+        let is_adopted = if adopted is .Some(these) { these.contains(one.name) } else {
+            let folder = if i == 0 { project.repo() } else { project.repository(one.name) }
+            let c = repo.Central.new(folder, one.address, one.branch, "", repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+            sys.exists(folder) && c.commit(c.main)?.is_some() && c.is_adopted(c.main)?
+        }
+        repositories.push(RepositoryShown { name: one.name.clone(), address: one.address.clone(), adopted: is_adopted })
+    }
+    let (state, why): (str, Option<str>) = if r.state(name) is .Some(its) { (its.state.clone(), its.why.clone()) } else { ("new", .None) }
+    ProjectShown { name: name.clone(), state, why, repositories }
+}
+
+// ---- what can be done -----------------------------------------------------------------------------------------------
+
+/// How a new project with these repositories is called: like the first one, unless `name` says it.
+pub fn Register.name_for(r: Register, found: Vec<projects.settings.Repository>, name: Option<str>) -> str needs { std.sys.Fs } fails { projects.Refusal } {
+    no_other(which(found), r.others(""))?
+    let taken = r.names.clone()
+    for one in r.coming { if one.what == .Add { taken.push(one.project.clone()) } }
+    let .Some(its) = name else { return projects.adding.name_of(found[0].address, taken) }
+    if projects.settings.wrong_name(its) is .Some(why) { fail no(why) }
+    if taken.contains(its) {
+        if r.there(its, []).deleting { fail no("$its is being deleted. Give the new one another name, or add it once that is done") }
+        fail no("there is a project $its already. Give it another name")
+    }
+    its.clone()
+}
+
+priv fn no_other(asked: Vec<(str, str)>, known: Vec<projects.adding.Known>) fails { projects.Refusal } {
+    projects.adding.not_there(asked, known) catch { wrong => fail no(wrong.said()) }
+}
+
+pub fn Register.can_be_extended(r: Register, name: str) needs { sys.Linux } fails { projects.Refusal } {
+    let its = r.will_be(name)?
+    if comes_back(its) { fail no("$name is being unarchived. Add more once that is done") }
+    has_to_be_imported(its, "Add more")?
+    if (r.waits(name).any { one => one.what == .AddRepository }) || sys.exists(r.home.project(name).importing().wanted()) {
+        fail no("other repositories are being added to $name. Add more once that is done")
+    }
+}
+
+/// `what`: you can do once it is.
+priv fn has_to_be_imported(its: store.swarm.Known, what: str) fails { projects.Refusal } {
+    if !is_closed(its.state) { return }
+    let how = match its.state {
+        "archived" => "archived. Unarchive it first"
+        "import_failed" => "not imported yet"
+        _ => "still being imported. $what once that is done"
+    }
+    fail no("${its.name} is $how")
+}
+
+/// One that comes back can be: the swarm waits until it runs.
+pub fn Register.can_be_adopted(r: Register, name: str, repository: Option<str>) needs { projects.Here } fails { projects.Refusal, repo.Failed } {
+    let its = r.will_be(name)?
+    if !comes_back(its) { has_to_be_imported(its, "Adopt it")? }
+    let shown = r.shown(name, .None)?.repositories
+    let names = [one.name.clone() for one in shown]
+    if repository.is_none() && names.len() > 1 { fail no("$name has several repositories. Say which one: ${projects.listed(names)}") }
+    if repository is .Some(one) && !names.is_empty() && !names.contains(one) {
+        if r.being_added(name, names)?.contains(one) { fail no("$one is still being added to $name. Adopt it once that is done") }
+        fail no("there is no repository $one in $name, only ${projects.listed(names)}")
+    }
+    for one in shown {
+        if one.adopted && (repository.is_none() || repository == .Some(one.name.clone())) { fail no("${one.name} is adopted already") }
+    }
+}
+
+/// How the repositories are called that come into a project with these.
+priv fn Register.being_added(r: Register, name: str, there: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { projects.Refusal } {
+    for one in r.waits(name) { if one.what == .AddRepository { return names_for(asked_of(one.repositories), there) } }
+    [one.name.clone() for one in wanted(r.home.project(name))? ?? []]
+}
+
+/// The repositories that a project that is there gets with its next import. None: it gets none.
+pub fn wanted(project: sys.ProjectHome) -> Option<Vec<projects.settings.Repository>> needs { std.sys.Fs } fails { projects.Refusal } {
+    let file = project.importing().wanted()
+    let text = sys.maybe_text(file) catch { std.sys.IoError { path, kind } => fail no("$path can't be read: $kind") }
+    let .Some(its) = text else { return .None }
+    let given = projects.yaml.read(its) catch { projects.yaml.Wrong { why, .. } => fail no("$file isn't valid YAML: $why") }
+    let found: Vec<projects.settings.Repository> = []
+    if given is .List(all) {
+        for one in all { found.push(projects.settings.repository_from(one) ?? fail no("$file has something else than repositories")) }
+    }
+    .Some(found)
+}
+
+/// Each has the last part of its address, and a number when another one is called that already.
+pub fn names_for(asked: Vec<projects.adding.Asked>, taken: Vec<str>) -> Vec<str> {
+    let (all, found): (Vec<str>, Vec<str>) = (taken.clone(), [])
+    for one in asked {
+        let name = projects.adding.name_of(one.address, all)
+        all.push(name.clone())
+        found.push(name)
+    }
+    found
+}
+
+/// These repositories, as they are called in a project that is there.
+pub fn Register.new_in(r: Register, name: str, found: Vec<projects.settings.Repository>) -> Vec<projects.settings.Repository> needs {
+    projects.Here
+} fails { projects.Refusal } {
+    r.can_be_extended(name)?
+    let there = r.settings_or_no(name)?
+    if there.author.is_none() { check_that_git_knows_you()? }
+    let names = names_for(asked_of(found), [one.name.clone() for one in there.repositories])
+    let new: Vec<projects.settings.Repository> = []
+    for i in 0..found.len() { new.push(projects.settings.Repository { name: names[i].clone(), ..found[i].clone() }) }
+    for one in new {
+        for it in there.repositories {
+            if projects.adding.same(one.address, one.branch) == projects.adding.same(it.address, it.branch) {
+                fail no("${one.address} with the branch ${one.branch} is in $name already")
+            }
+        }
+    }
+    let all = which(there.repositories)
+    all.append_cloned(which(new))
+    no_other(all, r.others(name))?
+    new
+}
+
+/// What can be said without asking its remotes.
+pub fn Register.can_come_back(r: Register, name: str) needs { std.sys.Fs } fails { projects.Refusal, projects.adding.CanNot } {
+    if r.will_be(name)?.state != "archived" { fail no("$name isn't archived") }
+    projects.adding.refused_at_once(r.asked(name)?, r.others(name))?
+}
+
+/// `typed`: its name, as you typed it. None: you'll be asked for it.
+pub fn Register.can_be_deleted(r: Register, name: str, typed: Option<str>) fails { projects.Refusal } {
+    if r.will_be(name)?.state != "archived" { fail no("Only an archived project can be deleted. Archive $name first") }
+    if typed is .Some(its) && its != name { fail no("Deleting $name can't be undone. Type its name, $name, to confirm it") }
+}
+
+/// Whoever is asked has no `author` in the settings.
+pub fn check_that_git_knows_you() needs { std.sys.Env, sys.Processes, sys.Linux, std.sys.Clock } fails { projects.Refusal } {
+    if repo.person_of_machine().is_none() {
+        let why = "all commits are in your name, and Git doesn't know your name and address on this machine"
+        fail no("$why. ${repo.SAY_WHO}, and then add it again")
+    }
+}

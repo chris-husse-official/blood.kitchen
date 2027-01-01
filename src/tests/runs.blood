@@ -1,0 +1,440 @@
+/// Runs and gate runs, how they end, and what waits after that.
+namespace tests.runs
+
+const DEV: str = tests.play.DEV
+const PM: str = tests.play.PM
+const SHA: str = tests.play.SHA
+const MAIN: str = tests.play.MAIN
+
+fn a_task(state: str) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } {
+    tests.play.with(tests.play.a_task(tests.play.at(state)))?
+}
+
+/// The work of a coder who takes it.
+fn takes(mut r: tests.play.Running, ticket: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.takes(ticket, "coder", "Ada")?
+    let _ = r.run()?
+    if r.c.work(ticket)? is .Some(there) { there.id } else { 0 }
+}
+
+fn begins(ticket: i64, work: i64) -> core.RunStarted {
+    core.RunStarted { id: "", ticket, work: .Some(work), provider: "claude", model: "opus", effort: .Some("high"), file: "runs/1.ndjson" }
+}
+
+fn starts(mut r: tests.play.Running, ticket: i64, work: i64) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.hand { move id => .RunStarted(core.RunStarted { id, ..begins(ticket, work) }) }?
+}
+
+fn failed(ticket: i64) -> core.FailedTry { core.FailedTry { id: "", ticket, role: "coder", text: "Lost the connection" } }
+fn interrupted(ticket: i64, reason: core.Reason) -> core.Interrupted { core.Interrupted { id: "", ticket, role: "coder", reason } }
+fn ends(ticket: i64, run: i64, how: core.How) -> core.RunEnded { core.RunEnded { id: "", ticket: .Some(ticket), run, how } }
+
+fn halts(mut r: tests.play.Running, ticket: i64, run: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand {
+        move id => .RunEnded(core.RunEnded { id, why: .Some("its account is used up"), halted: .Some("halted/$run"), ..ends(ticket, run, .Interrupted) })
+    }?
+    let _ = r.run()?
+}
+
+/// The minutes from this event until the next try may start. -1: it needn't wait.
+fn pause(r: tests.play.Running, ticket: i64, event: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    for one in r.c.waiting()? {
+        if one.ticket == ticket && one.not_before is .Some(until) {
+            let since = store.times.read(r.one("SELECT at FROM event WHERE id = $event")?)
+            return (until.ns - since.ns) / 60_000_000_000
+        }
+    }
+    -1
+}
+
+// ---- how work ends --------------------------------------------------------------------------------------------------
+
+test "an interruption ends the work and is no try" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for reason in [core.Reason.Stopped, .Crashed, .MovedOn] {
+            let r = a_task("in_progress")?
+            defer r.close()
+            for _ in 0..4 { // more often than a task may fail
+                let work = takes(mut r, 3)?
+                let _ = r.hand { move id => .Interrupted(core.Interrupted { id, work: .Some(work), ..interrupted(3, reason) }) }?
+                assert r.run()?.is_empty()
+                assert r.c.work(3)?.is_none()
+            }
+            assert r.facts(3)?.counts.tries == 0
+            assert pause(r, 3, 1)? == -1
+            r.refused("nobody works on task") { move id => .Interrupted(core.Interrupted { id, ..interrupted(3, reason) }) }?
+        }
+    }
+}
+
+test "commit and check come together" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let check = core.Checked { tree: "t1", output: .Some("ok"), seconds: .Some(2.5) }
+        let _ = r.hand {
+            move id => .Commit(
+                core.Commit { id, ticket: 3, work: .Some(work), sha: "c1", branch: "b", tests: [(1, ["test_1"])], check: .Some(check.clone()) }
+            )
+        }?
+        assert r.c.work(3)?.is_none()
+        assert r.run()? == ["3 built"]
+        assert r.all("SELECT ok, sha, tree, output, seconds, late FROM result WHERE kind = 'check'")? == ["1 c1 t1 ok 2.5 0"]
+        assert r.all("SELECT rule, test FROM rule_test")? == ["1 test_1"]
+    }
+}
+
+test "a failed check without a commit counts" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        r.refused("only passes on a commit") { move id => .CheckResult(core.CheckResult { id, ticket: 3, ok: true, tree: .Some("t1") }) }?
+        r.refused("what it ran on") { move id => .CheckResult(core.CheckResult { id, ticket: 3, ok: false }) }?
+        let work = takes(mut r, 3)?
+        for number in 1..11 {
+            let _ = r.hand { move id => .CheckResult(core.CheckResult { id, ticket: 3, work: .Some(work), ok: false, tree: .Some("t$number") }) }?
+            assert r.run()? == if number == 10 { ["3 ask"].to_vec() } else { [] }
+        }
+        assert r.state(3)? == "blocked"
+        assert r.c.work(3)?.is_none()
+    }
+}
+
+// ---- pauses ---------------------------------------------------------------------------------------------------------
+
+test "pauses grow" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        for minutes in [1i64, 5] {
+            let event = r.fails(3, "coder")?
+            assert r.run()?.is_empty()
+            assert pause(r, 3, event)? == minutes
+        }
+        let third = r.fails(3, "coder")?
+        assert r.run()? == ["3 ask"]
+        assert pause(r, 3, third)? == -1 // now it waits for an answer
+        let _ = r.replies(3, DEV, "Try again")?
+        let _ = r.run()?
+        let event = r.fails(3, "coder")?
+        assert pause(r, 3, event)? == 1
+        let _ = r.hand { move id => .CheckResult(core.CheckResult { id, ticket: 3, ok: false, tree: .Some("t1") }) }?
+        assert pause(r, 3, event)? == -1 // any other result ends a pause
+    }
+}
+
+/// A model that has to decide something is asked again after a pause too, and after three failures only at the next start.
+test "a model that fails is asked again later" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(tests.play.from("in_progress")))?
+        defer r.close()
+        let _ = r.replies(3, DEV, "The existing one")?
+        let _ = r.quiet()?
+        let question = r.c.questions()?[0].id
+        assert r.c.next_try(question)? == core.NextTry {}
+        for number in 1i64..4 {
+            let run = r.hand {
+                move id => .RunStarted(core.RunStarted { id, ticket: 3, question: .Some(question), provider: "claude", model: "opus", file: "runs/$number" })
+            }?
+            let end = r.hand { move id => .RunEnded(core.RunEnded { id, why: .Some("No connection"), ..ends(3, run, .Failed) }) }?
+            let next = r.c.next_try(question)?
+            assert next.given_up == (number == 3)
+            let since = store.times.read(r.one("SELECT at FROM event WHERE id = $end")?)
+            assert next.not_before is .Some(until) && until.ns - since.ns == (if number == 1 { 60i64 } else { 300 }) * 1_000_000_000
+        }
+        r.restart()?
+        assert !r.c.next_try(question)?.given_up
+    }
+}
+
+// ---- runs -----------------------------------------------------------------------------------------------------------
+
+test "a run is saved from its start to its end" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        r.refused("there is no work 999") { move id => .RunStarted(core.RunStarted { id, ..begins(3, 999) }) }?
+        r.refused("there is no run 999") { move id => .RunEnded(core.RunEnded { id, ..ends(3, 999, .Failed) }) }?
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        let there = core.Run { id: run, work: .Some(work), ticket: .Some(3), role: "coder", employee: "Ada", provider: "claude", file: "runs/1.ndjson" }
+        assert r.c.open_runs()? == [there]
+        r.refused("run $run of work $work is still going on") { move id => .RunStarted(core.RunStarted { id, ..begins(3, work) }) }?
+        let _ = r.hand {
+            move id => .Commit(
+                core.Commit { id, ticket: 3, work: .Some(work), sha: "c1", branch: "b", tests: [(1, ["t"])], check: .Some(core.Checked { tree: "t1" }) }
+            )
+        }?
+        let _ = r.hand { move id => .RunEnded(core.RunEnded { id, cost: .Some(0.25), ..ends(3, run, .HandedIn) }) }?
+        assert r.c.open_runs()?.is_empty()
+        assert r.all("SELECT role, model, effort, how, cost, started <= ended FROM run")? == ["coder opus high handed_in 0.25 1"]
+        r.refused("run $run has ended already") { move id => .RunEnded(core.RunEnded { id, ..ends(3, run, .Failed) }) }?
+        r.refused("work $work has ended") { move id => .RunStarted(core.RunStarted { id, ..begins(3, work) }) }?
+    }
+}
+
+fn ends_with(id: str, run: i64, then: core.Then) -> core.Input { .RunEnded(core.RunEnded { id: id.clone(), then: .Some(then.clone()), ..ends(3, run, .Failed) }) }
+
+test "a run and what ended it are saved together" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        r.refused("but for the coder") { move id => ends_with(id, run, .FailedTry(core.FailedTry { role: DEV.clone(), ..failed(3) })) }?
+        r.refused("another ticket") { move id => ends_with(id, run, .FailedTry(failed(4))) }?
+        r.refused("another work") { move id => ends_with(id, run, .FailedTry(core.FailedTry { work: .Some(work + 1), ..failed(3) })) }?
+        r.refused("doesn't fit") { move id => ends_with(id, run, .Interrupted(interrupted(3, .Stopped))) }?
+        assert r.c.open_runs()?.len() == 1
+        let event = r.hand { move id => ends_with(id, run, .FailedTry(failed(3))) }?
+        assert r.c.open_runs()?.is_empty() && r.c.work(3)?.is_none()
+        assert r.all("SELECT kind FROM result WHERE id = $event")? == ["failure"]
+        assert r.facts(3)?.counts.tries == 1
+    }
+}
+
+test "a run whose ticket has moved on ends without a try" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        for number in 0..10 { let _ = r.hand { move id => .CheckResult(core.CheckResult { id, ticket: 3, ok: false, tree: .Some("t$number") }) }? }
+        let _ = r.run()?
+        assert r.state(3)? == "blocked"
+        let _ = r.hand { move id => .RunEnded(core.RunEnded { id, then: .Some(.Interrupted(interrupted(3, .MovedOn))), ..ends(3, run, .Interrupted) }) }?
+        assert r.c.open_runs()?.is_empty()
+        assert r.facts(3)?.counts.tries == 0
+    }
+}
+
+test "what the database refuses of a run is recorded" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        r.refuses = true
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        r.c.store.db.script("CREATE TRIGGER no_end BEFORE UPDATE ON run BEGIN SELECT RAISE (ABORT, 'no-end'); END;")?
+        let name = ""
+        let _ = r.c.hand_in(.RunEnded(core.RunEnded { id: "end", why: .Some("The end of it"), ..ends(3, run, .Interrupted) })) catch {
+            lite.Refused { name: its, .. } => {
+                name = its
+                0i64
+            }
+            _ => ?
+        }
+        assert name == "no-end"
+        assert r.one("SELECT facts FROM refusal")?.contains("The end of it")
+    }
+}
+
+/// Whether the database refuses this change, and why.
+fn why_not(r: tests.play.Running, sql: str) -> str needs { lite.Sqlite } {
+    r.c.store.db.script(sql) catch { lite.Refused { name, .. } => return name }
+    ""
+}
+
+test "a run only ends and a gate run never changes" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let _ = starts(mut r, 3, work)?
+        let _ = r.hand { move id => .GateEnded(gate(id, "t1", false, .None)) }?
+        let ends = "UPDATE run SET ended = 'now', how = 'failed'"
+        for change in ["$ends, model = 'x'", "UPDATE run SET file = 'x'", "DELETE FROM run", "UPDATE gate_run SET ok = 1", "DELETE FROM gate_run"] {
+            assert why_not(r, change) == "history-only-grows"
+        }
+        let another = """
+            INSERT INTO run (id, work, ticket, employee, role, provider, model, file, started)
+            SELECT (SELECT max(id) FROM event), work, ticket, employee, role, provider, model, file, started FROM run
+            """
+        assert why_not(r, another) == "one-open-run"
+        assert why_not(r, ends) == ""
+        assert why_not(r, ends) == "history-only-grows"
+    }
+}
+
+// ---- halted sessions ------------------------------------------------------------------------------------------------
+
+/// Neither is it a try. The next run goes on with the session, once.
+test "[R11.2-2] the work of a halted run is not over" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        halts(mut r, 3, run)?
+        for _ in 0..2 {
+            assert r.c.work(3)? is .Some(there) && there.id == work
+            assert r.c.open_runs()?.is_empty()
+            assert r.facts(3)?.counts.tries == 0
+            let there = core.Halted {
+                run
+                work: .Some(work)
+                ticket: .Some(3)
+                role: "coder"
+                employee: "Ada"
+                account: "claude"
+                file: "runs/1.ndjson"
+                folder: "halted/$run"
+            }
+            assert r.c.halted()? == [there]
+            r.restart()?
+        }
+        let again = r.hand { move id => .RunStarted(core.RunStarted { id, continues: .Some(run), ..begins(3, work) }) }?
+        assert r.c.halted()?.is_empty()
+        r.refused("still going on") { move id => .RunStarted(core.RunStarted { id, continues: .Some(run), ..begins(3, work) }) }?
+        halts(mut r, 3, again)?
+        assert [one.run for one in r.c.halted()?] == [again]
+    }
+}
+
+test "only a run of the same work goes on" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.play.a_task(tests.play.at("in_progress"))
+        let second = w.task(w.story(w.epic(tests.play.at("")), tests.play.at("")), tests.play.at("in_progress"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        halts(mut r, 3, run)?
+        let other = takes(mut r, second)?
+        r.refused("had another work") { move id => .RunStarted(core.RunStarted { id, continues: .Some(run), ..begins(second, other) }) }?
+    }
+}
+
+/// What becomes of its work is said beside it.
+test "a halted session that is given up" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        for then in [core.RunEnded { halted: .Some("h"), ..ends(3, run, .Failed) }, core.RunEnded { halted: .Some("h"), ..ends(3, run, .HandedIn) }] {
+            r.refused("was interrupted") { move id => .RunEnded(core.RunEnded { id, ..then.clone() }) }?
+        }
+        halts(mut r, 3, run)?
+        let _ = r.hand { move id => .GivenUp(core.GivenUp { id, run }) }?
+        assert r.c.halted()?.is_empty()
+        let _ = r.hand { move id => .Interrupted(core.Interrupted { id, work: .Some(work), ..interrupted(3, .Crashed) }) }?
+        let _ = r.run()?
+        assert r.c.work(3)?.is_none() && r.facts(3)?.counts.tries == 0
+        r.refused("isn't halted") { move id => .GivenUp(core.GivenUp { id, run }) }?
+    }
+}
+
+// ---- gates ----------------------------------------------------------------------------------------------------------
+
+fn gate(id: str, tree: str, ok: bool, run: Option<i64>) -> core.GateEnded {
+    core.GateEnded { id: id.clone(), ticket: 3, gate: "check", command: "just check", tree: tree.clone(), ok, waited: 1.5, seconds: 20.0, file: "g.log", run }
+}
+
+test "a pass counts for the same gate command and tree only" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let work = takes(mut r, 3)?
+        let run = starts(mut r, 3, work)?
+        let _ = r.hand { move id => .GateEnded(gate(id, "t1", true, .Some(run))) }?
+        let _ = r.hand { move id => .GateEnded(gate(id, "t2", false, .None)) }?
+        assert r.c.passed("check", "just check", "t1")?
+        assert !r.c.passed("check", "just check", "t2")?
+        assert !r.c.passed("build", "just check", "t1")?
+        assert !r.c.passed("check", "make check", "t1")?
+        let rows = r.all("SELECT ticket, run, tree, ok, waited, seconds, file FROM gate_run ORDER BY id")?
+        assert rows.len() == 2 && rows[0].starts_with("3 $run t1 1 1.5 20") && rows[1].starts_with("3 null t2 0 1.5 20")
+        r.refused("there is no run 999") { move id => .GateEnded(gate(id, "t1", true, .Some(999))) }?
+    }
+}
+
+/// `failed_suite` is about exactly this content, and `passed_ci` about exactly this commit.
+test "what the suite said is known by its content and by its commit" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let its = core.GateEnded { ticket: 1, gate: "verify", ..gate("", "t1", false, .None) }
+        let failed = r.hand { move id => .GateEnded(core.GateEnded { id, ..its.clone() }) }?
+        assert r.c.failed_suite(1, "t1")? == .Some(core.FailedGate { id: failed, gate: "verify", file: "g.log" })
+        assert r.c.failed_suite(1, "t2")?.is_none()
+        let _ = r.passes(1)?
+        assert r.c.passed_ci(1, SHA)? && !r.c.passed_ci(1, "c2")?
+    }
+}
+
+// ---- news and notes -------------------------------------------------------------------------------------------------
+
+fn comment(epic: i64) -> core.Input { .MrComment(core.MrComment { id: "news-4", ticket: epic, author: "bob", text: "Why?" }) }
+
+test "it goes on behind what was taken" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        assert r.c.read_until("merge_requests")? == 0
+        r.c.take_news("merge_requests", 4, .Some(comment(1)))?
+        assert r.c.is_known("news-4")? && !r.c.is_known("news-5")?
+        r.restart()?
+        assert r.c.read_until("merge_requests")? == 4 && r.c.read_until("another")? == 0
+        r.c.take_news("merge_requests", 5, .None)? // it leads to nothing
+        assert r.c.read_until("merge_requests")? == 5
+        assert r.all("SELECT text FROM change_request")? == ["Why?"]
+    }
+}
+
+/// And nothing else of it is saved.
+test "what is refused is read too" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.constraints.Ticket { approval: "merge_request" })
+        let r = tests.play.with(w)?
+        defer r.close()
+        let before = r.c.last_event()?
+        let why = ""
+        r.c.take_news("merge_requests", 1, .Some(.MrApprovals(core.MrApprovals { id: "news-1", ticket: epic, sha: SHA.clone() }))) catch {
+            core.NotAllowed { problems } => why = std.text.join(problems, "\n")
+            _ => ?
+        }
+        assert why.contains("no merge request")
+        assert r.c.read_until("merge_requests")? == 1 && r.c.last_event()? == before
+    }
+}
+
+test "[R4.2-5] everybody can attach what it found out" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for role in [PM, DEV, "coder", "qa_lead", "ci_agent", "engineering_manager"] {
+            let r = a_task("in_progress")?
+            defer r.close()
+            let _ = r.fails(3, "coder")?
+            let _ = r.hand { move id => .Note(core.Note { id, ticket: 3, role: role.clone(), employee: .Some("Ada"), text: "The table has no index" }) }?
+            assert r.run()?.is_empty()
+            assert r.c.shown(3)? is .Some(shown) && shown.notes == [(role.clone(), "The table has no index")]
+            assert r.one("SELECT count(*) FROM pause")? == "1" // the next try waits as before
+            r.refused("needs a text") { move id => .Note(core.Note { id, ticket: 1, role: DEV.clone(), text: " " }) }?
+            r.refused("for the stranger") { move id => .Note(core.Note { id, ticket: 1, role: "stranger", text: "Hello" }) }?
+        }
+    }
+}
+
+// ---- what is sent to other services ---------------------------------------------------------------------------------
+
+test "what was saved to be sent stays the same until it has arrived" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        assert r.c.saved("open")?.is_none()
+        let first = r.c.send("open", "open", 1, [("title", lite.text("One"))])?
+        assert first.int("ticket") == 1 && first.text("title") == "One"
+        assert r.c.send("open", "open", 1, [("title", lite.text("Two"))])?.text("title") == "One" // as before a crash
+        assert r.c.send_again("open", "open", 1, [("title", lite.text("Two"))])?.text("title") == "Two"
+        assert r.c.saved("open")? is .Some(there) && there.text("title") == "Two"
+        r.c.not_sent("open")?
+        assert r.c.sending("open")?.is_empty()
+        let _ = r.c.send_again("open", "open", 1, [("title", lite.text("Three"))])?
+        assert [one.payload.text("title") for one in r.c.sending("open")?] == ["Three"]
+        r.c.sent("open")?
+        assert r.c.sending("open")?.is_empty()
+        assert r.one("SELECT count(*) FROM outbox WHERE id = 'open' AND sent_at IS NOT NULL AND given_up IS NULL")? == "1"
+    }
+}

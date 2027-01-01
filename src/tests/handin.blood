@@ -1,0 +1,910 @@
+/// What comes in: what is saved, what is refused with a reason, and who may hand it in.
+namespace tests.handin
+
+const PM: str = tests.play.PM
+const DEV: str = tests.play.DEV
+const QA: str = tests.play.QA
+const CI: str = tests.play.CI
+const CODER: str = tests.play.CODER
+const OWNER: str = tests.play.OWNER
+const SWARM: str = tests.play.SWARM
+const SHA: str = tests.play.SHA
+const MAIN: str = tests.play.MAIN
+
+fn world() -> tests.constraints.World { tests.constraints.World.new() }
+fn at(state: str) -> tests.constraints.Ticket { tests.play.at(state) }
+fn wrong() -> core.Problem { tests.play.wrong() }
+fn needs_plan() -> core.Problem { core.Problem { needs_plan: true, ..wrong() } }
+fn covers(title: str, rules: Vec<i64>) -> core.TaskPlan { core.TaskPlan { title: title.clone(), text: "", covers: rules.clone() } }
+
+fn fixes(title: str, those: Vec<i64>) -> core.TaskPlan { core.TaskPlan { title: title.clone(), text: "", fixes: those.clone() } }
+
+fn take(id: str, ticket: i64) -> core.Input { .TakeWork(core.TakeWork { id: id.clone(), ticket, role: CODER.clone(), employee: "Bob" }) }
+
+fn reply(id: str, ticket: i64, role: str, plan: core.TaskPlan) -> core.Input {
+    .Reply(core.Reply { id: id.clone(), ticket, role: role.clone(), text: "So", plan: .Some(plan.clone()) })
+}
+
+/// An epic with one story that is planned next. The story has the number 2.
+fn a_story(rules: i64) -> tests.constraints.World {
+    let w = world()
+    let _ = w.story(w.epic(at("")), tests.constraints.Ticket { rules })
+    w
+}
+
+fn write(id: str, ticket: Option<i64>, stories: Vec<core.StoryText>) -> core.Input {
+    .WriteEpic(core.WriteEpic { id: id.clone(), title: "An epic", text: "Why", stories: stories.clone(), ticket })
+}
+
+fn plan(id: str, ticket: i64, tasks: Vec<core.TaskPlan>) -> core.Input { .Plan(core.Plan { id: id.clone(), ticket, tasks: tasks.clone() }) }
+
+fn requests(r: tests.play.Running) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } { r.all("SELECT author, state FROM change_request ORDER BY id")? }
+
+// ---- twice ----------------------------------------------------------------------------------------------------------
+
+test "the same id twice changes nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("code_review")))?
+        defer r.close()
+        let given: core.Input = .Review(core.Review { id: "review-7", ticket: 3, role: DEV.clone(), sha: SHA.clone(), findings: [wrong()] })
+        let first = r.c.hand_in(given)?
+        let before = r.contents()?
+        assert r.c.hand_in(given)? == first
+        assert r.contents()? == before
+        assert r.run()? == ["3 code-findings"]
+        let after = r.contents()?
+        assert r.c.hand_in(given)? == first // also once the ticket has moved on
+        r.restart()?
+        assert r.c.hand_in(given)? == first
+        assert r.run()?.is_empty()
+        assert r.contents()? == after
+    }
+}
+
+test "a new ticket is only created once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        for _ in 0..2 {
+            let event = r.c.hand_in(write("epic-1", .None, [tests.play.a_story()]))?
+            assert r.c.created(event)? == [1, 2]
+        }
+        assert r.one("SELECT count(*) FROM ticket")? == "2"
+    }
+}
+
+// ---- agreeing -------------------------------------------------------------------------------------------------------
+
+test "an epic without stories cannot be agreed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let _ = r.hand { move id => write(id, .None, []) }?
+        r.refused("it has no stories") { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }?
+        let _ = r.hand { move id => write(id, .Some(1), [tests.play.a_story()]) }?
+        let _ = r.hand { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }?
+        assert r.run()? == ["1 agreed", "2 agreed"]
+    }
+}
+
+test "[R4.1-3] a story without rules cannot be agreed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let _ = r.hand { move id => write(id, .None, [tests.play.a_story(), core.StoryText { title: "Another", text: "Without rules" }]) }?
+        r.refused("story 3 has no rules") { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }?
+        let _ = r.cancels(3)? // a cancelled one doesn't count
+        let _ = r.run()?
+        let _ = r.hand { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }?
+        assert r.run()?[0] == "1 agreed"
+    }
+}
+
+/// An epic and its story, both Ready.
+fn agreed(mut r: tests.play.Running, from_improvement: bool) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => .WriteEpic(core.WriteEpic { id, title: "An epic", text: "Why", stories: [tests.play.a_story()], from_improvement }) }?
+    if !from_improvement { let _ = r.hand { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }? }
+    let _ = r.run()?
+    assert r.state(1)? == "ready" && r.state(2)? == "ready"
+}
+
+test "a new version needs a new yes" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        agreed(mut r, false)?
+        let changed = core.StoryText { rules: [(1, "Someone sees it"), (2, "And hears it")], ticket: .Some(2), ..tests.play.a_story() }
+        let _ = r.hand { move id => write(id, .Some(1), [changed.clone()]) }?
+        assert r.all("SELECT ticket, max(number) FROM version GROUP BY ticket")? == ["1 1", "2 2"]
+        let _ = r.hand { move id => .RoomForEpic(core.RoomForEpic { id, ticket: 1 }) }?
+        let _ = r.hand { move id => .CheckedAgainstMain(core.CheckedAgainstMain { id, ticket: 1 }) }?
+        assert r.run()?.is_empty()
+        assert r.reason(1, "started")?.contains("current version of story 2")
+        let _ = r.hand { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes, that too" }) }?
+        assert r.run()? == ["1 started", "2 started"]
+    }
+}
+
+test "an improvement counts as the yes for the first version" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        agreed(mut r, true)?
+        assert r.asked.is_empty()
+        let _ = r.hand { move id => write(id, .Some(1), [core.StoryText { text: "Something else", ticket: .Some(2), ..tests.play.a_story() }]) }?
+        let _ = r.hand { move id => .RoomForEpic(core.RoomForEpic { id, ticket: 1 }) }?
+        let _ = r.hand { move id => .CheckedAgainstMain(core.CheckedAgainstMain { id, ticket: 1 }) }?
+        assert r.run()?.is_empty()
+        let _ = r.hand { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }?
+        assert r.run()?[0] == "1 started"
+    }
+}
+
+// ---- everything wrong is named at once ------------------------------------------------------------------------------
+
+test "everything wrong with a new epic is named at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let stories = [
+            core.StoryText { title: " ", text: "", rules: [(0, "x"), (2, " ")] }
+            core.StoryText { title: "A story", text: "", rules: [(1, "x")], ticket: .Some(7) }
+        ].to_vec()
+        let said = r.problems { move id => .WriteEpic(core.WriteEpic { id, title: "", text: "", stories: stories.clone() }) }?
+        assert said == [
+            "title: is empty"
+            "stories[0].title: is empty"
+            "stories[0].rules.0: a rule's number is 1 or more"
+            "stories[0].rules.2: is empty"
+            "stories[1].ticket: a new epic can't have a story of another one, such as 7"
+        ]
+    }
+}
+
+test "everything wrong with a changed epic is named at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at("product_review"))
+        let done = w.story(epic, at("product_review"))
+        let cancelled = w.story(epic, at("cancelled"))
+        let _ = w.task(done, at("done"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let stories = [
+            tests.play.a_story()
+            core.StoryText { title: "Other", text: "", rules: [(1, "x")], ticket: .Some(99) }
+            core.StoryText { title: "Other", text: "", rules: [(-1, "x")], ticket: .Some(cancelled) }
+        ].to_vec()
+        let said = r.problems { move id => write(id, .Some(epic), stories) }?
+        assert said == [
+            "stories[2].rules.-1: a rule's number is 1 or more"
+            "stories[0]: a new story can only be added before the epic starts"
+            "stories[1].ticket: ticket 99 is no story of this epic"
+            "stories[2].ticket: story $cancelled is in cancelled and can't change any more"
+        ]
+        let nowhere = r.problems { move id => .WriteEpic(core.WriteEpic { id, title: "", text: "t", ticket: .Some(99) }) }?
+        assert nowhere == ["title: is empty", "ticket: there is no ticket 99"]
+    }
+}
+
+test "what would be refused can be asked without saving anything" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("code_review")))?
+        defer r.close()
+        let before = r.contents()?
+        let fine = core.Review { id: "r", ticket: 3, role: DEV.clone(), sha: SHA.clone() }
+        let vague = core.Review { findings: [core.Problem { what: "", place: "here", fix: "" }], ..fine.clone() }
+        assert r.c.refusals(.Review(vague))? == ["findings[0].what: is empty", "findings[0].fix: is empty"]
+        assert r.c.refusals(.Review(fine))?.is_empty()
+        assert r.contents()? == before
+    }
+}
+
+// ---- plans ----------------------------------------------------------------------------------------------------------
+
+test "a plan with a circle is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(a_story(1))?
+        defer r.close()
+        let a = core.TaskPlan { after: [1], ..covers("a", [1]) }
+        let b = core.TaskPlan { after: [2], ..covers("b", []) }
+        r.refused("circle") { move id => plan(id, 2, [a.clone(), b.clone(), core.TaskPlan { after: [0], ..covers("c", []) }]) }?
+        r.refused("circle") { move id => plan(id, 2, [core.TaskPlan { after: [0], ..covers("a", [1]) }]) }?
+        let event = r.hand { move id => plan(id, 2, [a.clone(), b.clone(), covers("c", [])]) }?
+        assert r.c.created(event)? == [3, 4, 5]
+        assert r.all("SELECT task, other FROM builds_on ORDER BY task")? == ["3 4", "4 5"]
+    }
+}
+
+test "everything wrong with a plan is named at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(a_story(2))?
+        defer r.close()
+        let tasks = [
+            core.TaskPlan { fixes: [98, 99], after: [7], ..covers("a", [1, 3, 4]) }
+            core.TaskPlan { builds_on: [2, 97], ..covers(" ", [5]) }
+            core.TaskPlan { after: [2], ..covers("c", []) }
+        ].to_vec()
+        let said = std.text.join(r.problems { move id => plan(id, 2, tasks) }?, "\n")
+        for one in [
+            "a: story 2 has no rules 3, 4"
+            "a fixes what isn't open on story 2: findings 98, 99"
+            "a comes after tasks[7], which isn't in the plan"
+            "tasks[1] needs a title"
+            "tasks[1]: story 2 has no rule 5"
+            "tasks[1] builds on 2, which"
+            "tasks[1] builds on 97, which"
+            "the plan has a circle: c builds on itself"
+            "no task covers rule 2"
+        ] { if !said.contains(one) { std.test.assert_eq_str("what is wrong", said, one) } }
+        r.refused("at least one task") { move id => plan(id, 2, []) }?
+        let _ = r.hand { move id => plan(id, 2, [covers("a", [1]), covers("b", [2])]) }?
+        r.refused("nothing to plan") { move id => plan(id, 2, [covers("c", [1])]) }?
+    }
+}
+
+test "[R7.2-1] follow ups fix every finding" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        w.finding(epic, [])
+        w.finding(epic, [])
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("no task fixes finding 2") { move id => plan(id, epic, [fixes("a", [1])]) }?
+        r.refused("isn't open") { move id => plan(id, epic, [fixes("a", [1, 2, 99])]) }?
+        let _ = r.hand { move id => plan(id, epic, [fixes("a", [1]), fixes("b", [2])]) }?
+        assert r.facts(epic)?.findings.is_empty()
+    }
+}
+
+// ---- who may hand in what -------------------------------------------------------------------------------------------
+
+test "a role cannot hand in what is not its own" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let story = w.story(epic, at(""))
+        let (building, other) = (w.task(story, at("in_progress")), w.task(epic, at("ready")))
+        let ready = w.epic(at("ready"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("for the qa_lead") { move id => .Commit(core.Commit { id, ticket: building, role: QA.clone(), sha: SHA.clone(), branch: "b" }) }?
+        r.refused("for the coder") { move id => .Plan(core.Plan { id, ticket: story, role: CODER.clone(), tasks: [covers("a", [1])] }) }?
+        r.refused("for the coder") { move id => .RoomForEpic(core.RoomForEpic { id, ticket: ready, role: CODER.clone() }) }?
+        r.refused("but for the swarm") { move id => .RoomForEpic(core.RoomForEpic { id, ticket: ready, role: "engineering_manager" }) }?
+        r.refused("for the coder") { move id => .WriteEpic(core.WriteEpic { id, title: "An epic", text: "", role: CODER.clone() }) }?
+        r.refused("for the coder") { move id => .Cancel(core.Cancel { id, ticket: epic, role: CODER.clone() }) }?
+        r.refused("for the coder") { move id => .ReplaceTask(core.ReplaceTask { id, ticket: other, role: CODER.clone(), text: "too hard" }) }?
+        r.refused("new plan") { move id => .Cancel(core.Cancel { id, ticket: building }) }?
+        r.refused("for the dev_lead") { move id => .TakeWork(core.TakeWork { id, ticket: building, role: DEV.clone(), employee: "Lea" }) }?
+        r.refused("for the coder") { move id => .Reorder(core.Reorder { id, epics: [epic, ready], role: CODER.clone() }) }?
+    }
+}
+
+test "no agent merges a task or brings main in" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let task = w.task(w.story(w.epic(at("")), at("")), at("release"))
+        let built = w.epic(at(""))
+        let r = tests.play.with(w)?
+        defer r.close()
+        for one in r.c.waiting()? { if one.ticket == task || one.ticket == built { assert one.role == .Some(SWARM.clone()) } }
+        for role in [CI, DEV] {
+            let merge = core.MergeResult { id: "x", ticket: task, role: role.clone(), ok: true, sha: .Some(SHA.clone()) }
+            r.refused("but for the swarm") { move id => .MergeResult(core.MergeResult { id, ..merge.clone() }) }?
+            r.refused("but for the swarm") { move id => .MergeResult(core.MergeResult { id, ok: false, text: .Some("A conflict"), ..merge.clone() }) }?
+            r.refused("but for the swarm") { move id => .FailedTry(core.FailedTry { id, ticket: task, role: role.clone(), text: "No connection" }) }?
+            r.refused("but for the swarm") { move id => .MainBroughtIn(core.MainBroughtIn { id, ticket: built, role: role.clone(), ok: true, base: MAIN.clone() }) }?
+        }
+        let _ = r.fails(built, SWARM)?
+        let _ = r.hand { move id => .MainBroughtIn(core.MainBroughtIn { id, ticket: built, ok: true, base: MAIN.clone(), sha: .Some(SHA.clone()) }) }?
+        let _ = r.merges(task)?
+        let names = r.run()?
+        assert names.contains("$task merged") && names.contains("$built built")
+    }
+}
+
+test "the swarm or the ci agent merges an epic" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for role in [SWARM, CI] {
+            let w = world()
+            let epic = w.epic(at("release"))
+            let r = tests.play.with(w)?
+            defer r.close()
+            assert [one.role.clone() for one in r.c.waiting()?] == [.Some(CI.clone())]
+            let merge = core.MergeResult { id: "x", ticket: epic, role: DEV.clone(), ok: true, sha: .Some(SHA.clone()), base: .Some(MAIN.clone()) }
+            r.refused("but for the ci_agent or the swarm") { move id => .MergeResult(core.MergeResult { id, ..merge.clone() }) }?
+            let _ = r.hand { move id => .MergeResult(core.MergeResult { id, role: role.clone(), ..merge.clone() }) }?
+            assert r.run()? == ["$epic merged"]
+        }
+    }
+}
+
+test "ChangedTestsAreShown in every review" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("code_review")))?
+        defer r.close()
+        let its = core.Review { id: "x", ticket: 3, role: DEV.clone(), sha: SHA.clone() }
+        r.hand({ move id => .Review(core.Review { id, changed_tests: ["test_cart", "test_empty_cart"], ..its.clone() }) })?
+        r.run()?
+        r.hand({ move id => .Review(core.Review { id, role: QA.clone(), ..its.clone() }) })? // one that says nothing about it says that there is none
+        assert r.all("SELECT changed_tests FROM result WHERE ticket = 3 AND kind = 'review' AND visit > 1 ORDER BY id DESC LIMIT 2")? == ["[]", "[\"test_cart\", \"test_empty_cart\"]"]
+    }
+}
+
+test "a review belongs to its reviewer" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("code_review")))?
+        defer r.close()
+        let its = core.Review { id: "x", ticket: 3, role: DEV.clone(), sha: SHA.clone() }
+        for role in [QA, CODER] { r.refused("for the $role") { move id => .Review(core.Review { id, role: role.clone(), ..its.clone() }) }? }
+        for (why, problem) in [
+            ("only the QA lead", needs_plan())
+            ("findings[0].place: is empty", core.Problem { place: "", ..wrong() })
+            ("can't be on ticket", core.Problem { ticket: .Some(1), ..wrong() })
+        ] { r.refused(why) { move id => .Review(core.Review { id, findings: [problem.clone()], ..its.clone() }) }? }
+        let _ = r.reviews(3, DEV, [])?
+        r.refused("reviewed already") { move id => .Review(core.Review { id, ..its.clone() }) }?
+        r.refused("never has both") { move id => .Ask(core.Ask { id, ticket: 3, role: DEV.clone(), asked: OWNER.clone(), text: "Is that right?" }) }?
+        r.refused("handed in already") { move id => .FailedTry(core.FailedTry { id, ticket: 3, role: DEV.clone(), text: "Lost the connection" }) }?
+    }
+}
+
+test "the dev lead can fail at a new plan though the review is there" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("qa_review")))?
+        defer r.close()
+        let _ = r.reviews(3, QA, [needs_plan()])?
+        assert r.run()? == ["3 qa-findings-to-lead"]
+        let _ = r.fails(3, DEV)?
+    }
+}
+
+test "only one employee works on a ticket" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("")))?
+        defer r.close()
+        let _ = r.takes(3, CODER, "Ada")?
+        r.refused("working on task") { move id => .TakeWork(core.TakeWork { id, ticket: 3, role: CODER.clone(), employee: "Bob" }) }?
+        let _ = r.run()?
+        let its = core.Commit { id: "x", ticket: 3, employee: .Some("Bob"), sha: SHA.clone(), branch: "b", tests: [(1, ["t"])] }
+        r.refused("somebody else") { move id => .Commit(core.Commit { id, ..its.clone() }) }?
+        let _ = r.hand { move id => .Commit(core.Commit { id, employee: .Some("Ada"), ..its.clone() }) }?
+        let _ = r.checks(3, SHA, false)?
+        let _ = r.takes(3, CODER, "Bob")? // any free coder can go on
+    }
+}
+
+test "a task is only taken when it can start" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), at(""))
+        let (first, second) = (w.task(story, at("")), w.task(story, at("")))
+        let last = w.task(story, tests.constraints.Ticket { builds_on: [first] })
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("isn't merged yet") { move id => take(id, last) }?
+        let _ = r.takes(first, CODER, "Ada")?
+        r.refused("taken just now") { move id => take(id, second) }?
+        let _ = r.run()?
+        r.refused("worktree") { move id => take(id, second) }?
+    }
+}
+
+test "a commit names a test for every rule it covers" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("in_progress")))?
+        defer r.close()
+        let its = core.Commit { id: "x", ticket: 3, sha: SHA.clone(), branch: "b" }
+        r.refused("no test is named for rule 1") { move id => .Commit(core.Commit { id, ..its.clone() }) }?
+        r.refused("has no rules 2, 3") { move id => .Commit(core.Commit { id, tests: [(1, ["t"]), (2, ["t"]), (3, ["t"])], ..its.clone() }) }?
+        let _ = r.commits(3, SHA)?
+        r.refused("isn't the last commit") { move id => .CheckResult(core.CheckResult { id, ticket: 3, ok: true, sha: .Some("c9") }) }?
+        let _ = r.checks(3, SHA, false)?
+        let _ = r.hand { move id => .Commit(core.Commit { id, sha: "c2", ..its.clone() }) }? // the test is there already
+        let _ = r.checks(3, "c2", true)?
+        assert r.run()? == ["3 built"]
+        r.refused("isn't the commit that passed check") { move id => .Review(core.Review { id, ticket: 3, role: DEV.clone(), sha: SHA.clone() }) }?
+    }
+}
+
+test "[R6.5-1] [R6.5-2] a coder can ask for a ci run" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("in_progress")))?
+        defer r.close()
+        let _ = r.hand { move id => .Commit(core.Commit { id, ticket: 3, sha: SHA.clone(), branch: "b", tests: [(1, ["t"])], requires_ci: true }) }?
+        let _ = r.checks(3, SHA, true)?
+        for role in [DEV, QA] {
+            let _ = r.run()?
+            let _ = r.reviews(3, role, [])?
+        }
+        let _ = r.run()?
+        assert r.state(3)? == "ci"
+        let _ = r.hand { move id => .CiResult(core.CiResult { id, ticket: 3, ok: true, sha: SHA.clone() }) }?
+        assert r.run()? == ["3 ci-passed"]
+    }
+}
+
+test "only what passed is merged" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.play.a_task(at("release"))
+        let epic = w.epic(tests.constraints.Ticket { state: "release", approval: "owner" })
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("isn't the commit that passed") { move id => .MergeResult(core.MergeResult { id, ticket: 3, role: SWARM.clone(), ok: true, sha: .Some("c9") }) }?
+        let its = core.MergeResult { id: "x", ticket: epic, ok: true, sha: .Some(SHA.clone()), base: .Some(MAIN.clone()) }
+        r.refused("passed CI on m1") { move id => .MergeResult(core.MergeResult { id, base: .Some("m2"), ..its.clone() }) }?
+        r.refused("isn't approved") { move id => .MergeResult(core.MergeResult { id, ..its.clone() }) }?
+    }
+}
+
+test "ci needs the turn and lists real problems" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(tests.constraints.Ticket { state: "ci", turn: .Some(true) })
+        let waiting = w.epic(at("ci"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let its = core.CiResult { id: "x", ticket: epic, ok: true, sha: SHA.clone(), base: .Some(MAIN.clone()) }
+        r.refused("not the turn") { move id => .CiResult(core.CiResult { id, ticket: waiting, ..its.clone() }) }?
+        r.refused("not the turn") { move id => .TakeWork(core.TakeWork { id, ticket: waiting, role: CI.clone(), employee: "Cy" }) }?
+        r.refused("have to be listed") { move id => .CiResult(core.CiResult { id, ok: false, ..its.clone() }) }?
+        r.refused("can't pass") { move id => .CiResult(core.CiResult { id, findings: [wrong()], ..its.clone() }) }?
+        r.refused("which version of main") { move id => .CiResult(core.CiResult { id, base: .None, ..its.clone() }) }?
+        let _ = r.hand { move id => .CiResult(core.CiResult { id, ok: false, findings: [wrong()], ..its.clone() }) }?
+        // what it found is saved, so another run can't make it pass in the same visit
+        r.refused("failed already") { move id => .CiResult(core.CiResult { id, ..its.clone() }) }?
+        r.refused("never has both") { move id => .Ask(core.Ask { id, ticket: epic, role: CI.clone(), asked: DEV.clone(), text: "Is that real?" }) }?
+        r.refused("handed in already") { move id => .FailedTry(core.FailedTry { id, ticket: epic, role: CI.clone(), text: "Lost the connection" }) }?
+        assert r.run()?[0] == "$epic ci-failed"
+    }
+}
+
+test "an epic that passed on an older main is worked on again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.hand { move id => .MainMoved(core.MainMoved { id, sha: MAIN.clone() }) }?
+        let _ = r.passes(1)?
+        r.refused("handed in already") { move id => .FailedTry(core.FailedTry { id, ticket: 1, role: CI.clone(), text: "It crashed" }) }?
+        let _ = r.hand { move id => .MainMoved(core.MainMoved { id, sha: "m2" }) }?
+        let _ = r.fails(1, CI)?
+        let _ = r.asks(1, CI, DEV)?
+        assert r.run()? == ["1 ask"]
+    }
+}
+
+test "[R4.4-2] [R7.1-1] main comes in when everything is built" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(a_story(1))?
+        defer r.close()
+        r.refused("story 2 isn't built") { move id => .MainBroughtIn(core.MainBroughtIn { id, ticket: 1, ok: true, base: MAIN.clone() }) }?
+    }
+}
+
+test "a reply comes from the one who was asked or from you" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(tests.play.from("in_progress")))?
+        defer r.close()
+        r.refused("for the coder") { move id => .Reply(core.Reply { id, ticket: 3, role: CODER.clone(), text: "I think so" }) }?
+        r.refused("is blocked") { move id => .Commit(core.Commit { id, ticket: 3, sha: SHA.clone(), branch: "b" }) }?
+        let _ = r.fails(3, DEV)?
+        let _ = r.replies(3, OWNER, "This one")?
+        assert r.run()? == ["3 answered"]
+        r.refused("doesn't wait for an answer") { move id => .Reply(core.Reply { id, ticket: 3, role: DEV.clone(), text: "Or that one" }) }?
+    }
+}
+
+test "the dev lead changes the plan with the reply" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), tests.constraints.Ticket { rules: 2 })
+        let task = w.task(story, at("qa_review"))
+        let waiting = w.task(story, tests.constraints.Ticket { covers: .Some([2]) })
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.reviews(task, QA, [needs_plan()])?
+        assert r.run()? == ["$task qa-findings-to-lead"]
+        let old = r.facts(task)?.ticket.visit
+        assert r.all("SELECT * FROM passed WHERE ticket = $task")?.is_empty()
+        r.refused("for the owner") { move id => reply(id, task, OWNER, covers("Better", [1])) }?
+        r.refused("rule 1 any more") { move id => reply(id, task, DEV, covers("Better", [2])) }?
+        r.refused("isn't merged yet") { move id => reply(id, task, DEV, core.TaskPlan { builds_on: [waiting], ..covers("Better", [1]) }) }?
+        let wrong = core.TaskPlan { fixes: [99], builds_on: [waiting, 98], after: [0], ..covers("Better", [3]) }
+        let said = std.text.join(r.problems { move id => reply(id, task, DEV, wrong) }?, "\n")
+        for one in ["no other tasks", "other findings", "has no rule 3", "$waiting isn't merged", "on 98", "covers rule 1"] { assert said.split(one).len() == 2 }
+        let _ = r.hand { move id => reply(id, task, DEV, covers("Better", [1])) }?
+        assert r.run()? == ["$task answered"]
+        let now = r.facts(task)?.ticket
+        assert now.state == .InProgress && now.version == 2 && now.covers == [1] && now.visit > old
+    }
+}
+
+test "[R4.3-2] the order of epics can change" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        for _ in 0..3 { let _ = w.epic(at("backlog")) }
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.hand { move id => .Reorder(core.Reorder { id, epics: [3, 1] }) }?
+        assert r.all("SELECT id FROM ticket ORDER BY priority")? == ["3", "2", "1"]
+        let _ = r.hand { move id => .Reorder(core.Reorder { id, epics: [1, 2], role: OWNER.clone() }) }?
+        assert r.all("SELECT role, old_order, new_order FROM reorder ORDER BY id")? == ["product_manager [1, 3] [3, 1]", "owner [2, 1] [1, 2]"]
+        let said = r.problems { move id => .Reorder(core.Reorder { id, epics: [1, 99, 1, 98] }) }?
+        assert said == ["epic 1 is in the order twice", "ticket 99 isn't an epic", "ticket 98 isn't an epic"]
+    }
+}
+
+// ---- changes on the merge request -----------------------------------------------------------------------------------
+
+test "a change request stays open until it is settled" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at("release"))
+        let done = w.task(epic, at("done"))
+        w.finding(epic, [done])
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.comments(epic, "Eve", "Handle empty carts")?
+        assert r.run()?.is_empty() && requests(r)? == ["Eve open"] // it doesn't interrupt the merge
+        let _ = r.breaks_off(epic)?
+        r.says.insert("mr-findings", false)
+        assert r.run()? == ["$epic main-moved"]
+        assert requests(r)? == ["Eve no_change"] // it was taken up in CI
+        let _ = r.comments(epic, "Eve", "No, really")?
+        r.says.insert("mr-findings", true)
+        assert r.run()? == ["$epic mr-findings"]
+        assert requests(r)? == ["Eve no_change", "Eve finding"]
+        let findings = r.facts(epic)?.findings
+        assert findings.len() == 1 && findings[0].text.contains("No, really")
+        assert r.one("SELECT finding FROM change_request WHERE state = 'finding'")? == "${findings[0].id}"
+    }
+}
+
+test "[R7.4-7] a review that requests changes asks no model" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.wants(1, "Eve", "Handle empty carts")?
+        let _ = r.quiet()?
+        assert r.c.questions()?.is_empty() && r.all("SELECT * FROM llm_question")?.is_empty()
+        assert r.state(1)? == "in_progress"
+        let findings = r.facts(1)?.findings
+        assert findings.len() == 1 && findings[0].ticket == 1 && findings[0].text.contains("Eve: Handle empty carts")
+        assert requests(r)? == ["Eve finding"]
+    }
+}
+
+test "an empty review gives up the turn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(2))?
+        defer r.close()
+        let _ = r.wants(1, "Eve", "")?
+        assert r.run()? == ["1 needs-explanation"]
+        assert r.all("SELECT id FROM ticket WHERE turn = 1")? == ["4"]
+        let question = r.facts(1)?.question
+        assert question is .Some(its) && its.asked == .Some("colleagues") && (its.text.clone() ?? "").contains("Eve")
+        r.refused("isn't passed on") { move id => .PassOn(core.PassOn { id, ticket: 1, role: "colleagues", to: DEV.clone(), text: "You know it" }) }?
+    }
+}
+
+test "a comment answers an empty review" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.wants(1, "Eve", "")?
+        let _ = r.run()?
+        r.says.insert("mr-findings-while-waiting", false)
+        let _ = r.comments(1, "Eve", "Give me a minute")?
+        assert r.run()?.is_empty() && requests(r)? == ["Eve open", "Eve no_change"]
+        r.says.insert("mr-findings-while-waiting", true)
+        let _ = r.comments(1, "Ben", "She means the empty cart")?
+        assert r.run()? == ["1 mr-findings-while-waiting"]
+        assert requests(r)? == ["Eve finding", "Eve no_change", "Ben finding"]
+        assert r.facts(1)?.findings.len() == 1
+    }
+}
+
+test "what was withdrawn no longer counts" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.hand { move id => .MrReviewWithdrawn(core.MrReviewWithdrawn { id, ticket: 1, author: "Eve" }) }? // there was none
+        let _ = r.wants(1, "Eve", "Handle empty carts")?
+        let _ = r.hand { move id => .MrReviewWithdrawn(core.MrReviewWithdrawn { id, ticket: 1, author: "Eve" }) }?
+        assert r.run()?.is_empty() && requests(r)? == ["Eve withdrawn"]
+        r.refused("isn't an epic") { move id => .MrChangesRequested(core.MrChangesRequested { id, ticket: 2, author: "Eve", text: "So" }) }?
+    }
+}
+
+test "[R7.4-4] github needs approvals although the setting is none" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.approvals(1, false)?
+        let _ = r.passes(1)?
+        assert r.run()? == ["1 ci-passed", "1 needs-approval"]
+        assert r.facts(1)?.ticket.approval == .MergeRequest
+        let _ = r.approvals(1, true)?
+        assert r.run()? == ["1 mr-approved"]
+    }
+}
+
+/// You aren't asked any more, and what you say from then on settles nothing.
+test "[R7.4-4] github needs approvals while the epic waits for yours" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(tests.constraints.Ticket { state: "release", approval: "owner" })
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.run()?
+        let asked = r.facts(epic)?.ticket.clone()
+        assert !r.told()?.is_empty()
+        let _ = r.approvals(epic, false)?
+        assert r.run()?.is_empty()
+        let f = r.facts(epic)?
+        assert f.ticket.approval == .MergeRequest && f.ticket.state == .Blocked && f.ticket.visit == asked.visit
+        assert f.question is .Some(its) && asked.question == .Some(its.id) && its.asked == .Some("colleagues")
+        let waits = r.c.waiting()?
+        assert waits.len() == 1 && waits[0].reason.contains("from the colleagues") && r.told()?.is_empty()
+        r.refused("doesn't wait for your approval") { move id => .Approval(core.Approval { id, ticket: epic, text: "Ok" }) }?
+        let _ = r.approvals(epic, true)?
+        assert r.run()? == ["$epic mr-approved"]
+        let _ = r.passes(epic)?
+        assert r.run()? == ["$epic ci-passed"] // and nobody is asked again
+    }
+}
+
+test "[R7.4-4] github needs approvals after you have approved" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for state in ["ci", "release"] {
+            let w = world()
+            let epic = w.epic(tests.play.approved(state, "owner"))
+            let r = tests.play.with(w)?
+            defer r.close()
+            let _ = r.approvals(epic, false)?
+            let f = r.facts(epic)?
+            assert f.ticket.approval == .MergeRequest && !f.passed.contains("approval")
+            if state == "ci" {
+                let _ = r.run()?
+                let _ = r.passes(epic)?
+            }
+            let names = r.run()?
+            assert names[names.len() - 1] == "$epic needs-approval"
+            assert r.facts(epic)?.question is .Some(its) && its.asked == .Some("colleagues")
+            let _ = r.approvals(epic, true)?
+            assert r.run()? == ["$epic mr-approved"]
+            assert r.one("SELECT instead_of FROM approval_needed")? == "owner" // it is kept what the project asked for before
+        }
+    }
+}
+
+test "an approval that is needed during a merge counts after it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for merged in [true, false] {
+            let w = world()
+            let epic = w.epic(at("release"))
+            let r = tests.play.with(w)?
+            defer r.close()
+            let _ = r.takes(epic, SWARM, SWARM)?
+            let _ = r.approvals(epic, false)?
+            assert r.run()?.is_empty()
+            if merged { // it had begun before anybody needed one
+                let _ = r.merges_epic(epic)?
+                assert r.run()? == ["$epic merged"]
+            } else {
+                let _ = r.breaks_off(epic)?
+                let _ = r.run()?
+                let _ = r.passes(epic)?
+                assert r.run()? == ["$epic ci-passed", "$epic needs-approval"]
+            }
+        }
+    }
+}
+
+// ---- what somebody else does to the merge request -------------------------------------------------------------------
+
+test "[R4.8-1] [R9.1-2] merged by hand cancels what is open" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let (done, open) = (w.story(epic, at("done")), w.story(epic, at("")))
+        let _ = w.task(done, at("done"))
+        let (merging, ready) = (w.task(open, at("release")), w.task(open, at("")))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let by_hand = core.MrMergedByHand { id: "x", ticket: epic, by: "Ben", commit: "m9", passed_ci: false }
+        let _ = r.hand { move id => .MrMergedByHand(core.MrMergedByHand { id, ..by_hand.clone() }) }?
+        assert r.run()?.is_empty() // the merge of the task is finished first
+        r.refused("somebody else merged") { move id => .TakeWork(core.TakeWork { id, ticket: ready, role: CODER.clone(), employee: "Ada" }) }?
+        let _ = r.merges(merging)?
+        assert r.run()? == ["$merging merged", "$epic merged-by-hand"]
+        assert [r.state(one)? for one in [epic, done, open, merging, ready]] == ["done", "done", "cancelled", "done", "cancelled"]
+        let told = r.told()?
+        for one in ["is merged into main", "Ben", "hadn't passed CI", "story $open", "task $ready"] { assert told.contains(one) }
+        assert !told.contains("story $done") && !told.contains("task $merging")
+        r.refused("is done") { move id => .MrMergedByHand(core.MrMergedByHand { id, ..by_hand.clone() }) }?
+    }
+}
+
+test "[R9.1-7] you are asked what should happen with commits" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(2))?
+        defer r.close()
+        let _ = r.pushed(1, "b1", ["Fix the button", "Fix a typo"])?
+        assert r.run()? == ["1 interfered"]
+        assert r.all("SELECT id FROM ticket WHERE turn = 1")? == ["4"]
+        let told = r.told()?
+        for one in ["Ben", "2 commits", "Fix the button", "Fix a typo"] { assert told.contains(one) }
+        r.refused("isn't passed on") { move id => .PassOn(core.PassOn { id, ticket: 1, role: OWNER.clone(), to: DEV.clone(), text: "You know it" }) }?
+    }
+}
+
+test "you are asked whether a closed merge request is opened again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.hand { move id => .MrInterfered(core.MrInterfered { id, ticket: 1, what: .Closed, by: "Ben" }) }?
+        let _ = r.run()?
+        let told = r.told()?
+        assert told.contains("Ben closed its merge request") && told.contains("open") && told.contains("cancel")
+    }
+}
+
+test "[R9.1-7] drop only covers what you were told about" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        r.says.insert("import-wanted", false)
+        let _ = r.pushed(1, "b1", ["Fix the button"])?
+        let _ = r.run()?
+        let _ = r.replies(1, OWNER, "Throw them away")?
+        let _ = r.pushed(1, "b2", ["Another one"])?
+        assert r.run()? == ["1 interfered"] // before a model has read your answer
+        assert r.told()?.contains("Another one")
+        let _ = r.replies(1, OWNER, "That one too")?
+        assert r.run()? == ["1 drop-wanted"]
+        let _ = r.pushed(1, "b3", ["And one more"])?
+        assert r.run()? == ["1 interfered"] // and after the epic has gone on
+        assert r.told()?.contains("And one more")
+    }
+}
+
+test "[R7.4-2] main moved in the moment of the merge" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at("release"))
+        let task = w.task(w.story(w.epic(at("")), at("")), at("release"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let its = core.MergeResult { id: "x", ticket: epic, ok: true, sha: .Some(SHA.clone()), base: .Some("m2") }
+        r.refused("passed CI on") { move id => .MergeResult(core.MergeResult { id, ..its.clone() }) }?
+        r.refused("isn't the commit") { move id => .MergeResult(core.MergeResult { id, sha: .Some("c9"), other_main: true, ..its.clone() }) }?
+        r.refused("only an epic") { move id =>
+            .MergeResult(core.MergeResult { id, ticket: task, role: SWARM.clone(), ok: true, sha: .Some(SHA.clone()), merged: .Some("x"), other_main: true })
+        }?
+        r.refused("only a merge that worked") { move id => .MergeResult(core.MergeResult { id, ticket: epic, ok: false, other_main: true, text: .Some("it moved") }) }?
+        let _ = r.hand { move id => .MergeResult(core.MergeResult { id, main: .Some("m3"), other_main: true, ..its.clone() }) }?
+        assert r.run()? == ["$epic merged"]
+        assert r.c.main()? == .Some("m3")
+        assert r.told()?.contains("isn't exactly what was tested")
+    }
+}
+
+// ---- repositories ---------------------------------------------------------------------------------------------------
+
+test "[R4.1-6] a task without a repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with_repositories(a_story(1), ["api", "web"])?
+        defer r.close()
+        let its = covers("Do it", [1])
+        r.refused("Do it has to say in which repository it works: api, web") { move id => plan(id, 2, [its.clone()]) }?
+        r.refused("which is no repository of the project. It has api, web") { move id => plan(id, 2, [core.TaskPlan { repository: "docs", ..its.clone() }]) }?
+        r.refused("a merge belongs to the epic") { move id => plan(id, 2, [core.TaskPlan { repository: "web", kind: .Merge, ..its.clone() }]) }?
+        let _ = r.hand { move id => plan(id, 2, [core.TaskPlan { repository: "web", ..its.clone() }]) }?
+        assert r.all("SELECT kind, repository FROM task_place")? == ["work web"]
+    }
+}
+
+test "a task of a project with one repository needs not name it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(a_story(1))?
+        defer r.close()
+        let _ = r.hand { move id => plan(id, 2, [covers("Do it", [1])]) }?
+        assert r.all("SELECT * FROM task_place")?.is_empty()
+    }
+}
+
+/// The epic and that it's Ready are saved together, so none is left that waits for a yes.
+test "nothing is left of an epic that is ended before it is ready" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let its = core.WriteEpic { id: "adopt", title: "Adopt it", text: "Why", stories: [tests.play.a_story()] }
+        r.c.store.db.script("CREATE TRIGGER ends BEFORE INSERT ON event WHEN (SELECT count(*) FROM event) = 1 BEGIN SELECT RAISE(ABORT, 'killed'); END")?
+        let none: Option<i64> = try r.c.ready_at_once(its, false)
+        assert none.is_none()
+        assert r.all("SELECT id FROM ticket")?.is_empty() && r.all("SELECT id FROM event")?.is_empty()
+        r.c.store.db.script("DROP TRIGGER ends")?
+        let epic = r.c.ready_at_once(its, false)?
+        assert r.c.not_agreed(epic)?.is_none()
+    }
+}
+
+/// It's adopted, so you've said yes already. Asked for again, it's the same one.
+test "an epic that needs no yes is ready at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let its = core.WriteEpic { id: "adopt", title: "Adopt it", text: "Why", stories: [tests.play.a_story()] }
+        let epic = r.c.ready_at_once(its, false)?
+        assert r.c.ready_at_once(its, false)? == epic
+        assert r.all("SELECT id FROM ticket WHERE level = 'epic'")? == ["$epic"]
+        assert r.run()?[0] == "$epic ready-at-once"
+        assert r.c.not_agreed(epic)?.is_none()
+    }
+}
+
+// ---- what doesn't count ---------------------------------------------------------------------------------------------
+
+test "an epic that was written anew after your yes is not agreed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let _ = r.hand { move id => write(id, .None, [tests.play.a_story()]) }?
+        let _ = r.hand { move id => .Agree(core.Agree { id, ticket: 1, text: "Yes" }) }?
+        let _ = r.hand { move id => .WriteEpic(core.WriteEpic { id, title: "Another title", text: "Why", ticket: .Some(1) }) }?
+        assert r.run()?.is_empty() && r.asked.is_empty() && r.state(1)? == "backlog"
+    }
+}
+
+test "an improvement without an open story is not ready" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.empty()?
+        defer r.close()
+        let _ = r.hand { move id => .WriteEpic(core.WriteEpic { id, title: "Faster", text: "Why", from_improvement: true }) }?
+        assert r.run()?.is_empty() && r.state(1)? == "backlog"
+        let _ = r.hand { move id => .WriteEpic(core.WriteEpic { id, title: "Smaller", text: "Why", stories: [tests.play.a_story()], from_improvement: true }) }?
+        let _ = r.cancels(3)? // its only story
+        assert r.run()? == ["3 cancel"] && r.state(2)? == "backlog"
+    }
+}
+
+test "a review that wants a change with a blank says nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.wants(1, "Eve", " ")?
+        assert r.run()? == ["1 needs-explanation"] && r.facts(1)?.findings.is_empty()
+    }
+}
+
+test "approvals that are missing again are no approval" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(tests.constraints.Ticket { state: "release", approval: "merge_request" })
+        let r = tests.play.with(w)?
+        defer r.close()
+        assert r.run()? == ["$epic needs-approval"]
+        let _ = r.approvals(epic, true)?
+        let _ = r.approvals(epic, false)?
+        assert r.run()?.is_empty() && r.state(epic)? == "blocked"
+        let _ = r.approvals(epic, true)?
+        assert r.run()? == ["$epic mr-approved"]
+    }
+}
+
+test "one of two empty reviews is withdrawn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(1))?
+        defer r.close()
+        let _ = r.wants(1, "Eve", "")?
+        assert r.run()? == ["1 needs-explanation"]
+        let _ = r.wants(1, "Ben", "")?
+        let _ = r.hand { move id => .MrReviewWithdrawn(core.MrReviewWithdrawn { id, ticket: 1, author: "Eve" }) }?
+        assert r.run()?.is_empty() && r.state(1)? == "blocked" // Ben hasn't said it either
+        let _ = r.hand { move id => .MrReviewWithdrawn(core.MrReviewWithdrawn { id, ticket: 1, author: "Ben" }) }?
+        assert r.run()? == ["1 review-withdrawn"]
+    }
+}

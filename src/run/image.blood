@@ -1,0 +1,76 @@
+/// The image of a project: the project's tools from the settings, and what the swarm needs beside them.
+///
+/// What is the swarm's own is in /opt/swarm. Its Node isn't on the PATH, so that a project never gets it by mistake.
+namespace run.image
+
+pub const NODE: str = "24.24.0"
+pub const ACPX: str = "0.27.4"
+pub const ADAPTER: str = "0.119.2"
+pub const CLAUDE: str = "2.1.358"
+
+pub const HOME: str = "/home/agent"
+
+/// A stage of its own, so that other tools of the project don't install all this again.
+priv fn own() -> str {
+    "FROM node:$NODE-slim AS swarm
+WORKDIR /opt/swarm
+RUN mkdir -p bin node/bin && cp /usr/local/bin/node node/bin/node
+# The adapter would bring a second Claude along, which is optional
+RUN npm install --omit=optional --no-audit --no-fund acpx@$ACPX @agentclientprotocol/claude-agent-acp@$ADAPTER
+RUN npm install --prefix /tmp/claude --no-audit --no-fund @anthropic-ai/claude-code@$CLAUDE \\
+ && cp -L /tmp/claude/node_modules/@anthropic-ai/claude-code/bin/claude.exe bin/claude && bin/claude --version
+RUN printf '#!/bin/sh\\nexec /opt/swarm/node/bin/node /opt/swarm/node_modules/acpx/dist/cli.js \"$$@\"\\n' > bin/acpx \\
+ && chmod 755 bin/acpx && bin/acpx --version
+"
+}
+
+priv fn beside() -> str {
+    "RUN apt-get update \\
+ && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p $HOME && chmod 1777 $HOME
+COPY --from=swarm /opt/swarm /opt/swarm
+ENV PATH=$$PATH:/opt/swarm/bin CLAUDE_CODE_EXECUTABLE=/opt/swarm/bin/claude
+# Claude stops a command after 2 minutes. `swarm check` can take longer, and also has to wait for its slot
+ENV BASH_DEFAULT_TIMEOUT_MS=7200000 BASH_MAX_TIMEOUT_MS=7200000
+WORKDIR /
+ENTRYPOINT []
+COPY inside ${run.INSIDE}
+RUN chmod 755 ${run.INSIDE} \\
+ && printf '#!/bin/sh\\nexec ${run.INSIDE} swarm \"$$@\"\\n' > /opt/swarm/bin/swarm \\
+ && chmod 755 /opt/swarm/bin/swarm
+"
+}
+
+pub fn dockerfile(tools: projects.settings.Tools) -> str {
+    let all = "${own()}FROM ${tools.base}\nUSER root\n"
+    // as JSON, a line can have any character in it, also a line break
+    for line in tools.setup { all.push("RUN [\"/bin/sh\", \"-ec\", ${std.json.encode(line)}]\n") }
+    all.push(beside())
+    all
+}
+
+/// Another one whenever something in the image changes.
+pub fn name(whose: run.Whose, tools: projects.settings.Tools) -> str { name_with(whose, tools, run.made.inside()) }
+
+/// `inside`: the program inside the containers.
+pub fn name_with(whose: run.Whose, tools: projects.settings.Tools, inside: str) -> str {
+    let project = if whose.project is .Some(one) { std.json.encode(one) } else { "null" }
+    let content = "[${std.json.encode(whose.swarm)},$project,${std.json.encode(dockerfile(tools))},\"$inside\"]"
+    let hash = std.text.to_hex(std.crypto.sha256(std.bytes.of_str(content)).to_vec())
+    // the hash comes first, since a namespace can begin with a character that a tag can't, and both can be too long
+    let its = if whose.project is .Some(one) { "${whose.swarm}-$one" } else { whose.swarm.clone() }
+    "swarm-cafe:${hash[0..16]}-${its[0..std.num.min(its.len(), 100)]}"
+}
+
+/// What Docker needs to build it.
+pub fn write(folder: str, tools: projects.settings.Tools) needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.write(std.path.join(folder, "Dockerfile"), std.bytes.of_str(dockerfile(tools)))?
+    sys.write_new(std.path.join(folder, "inside"), program()?, 0o755)?
+}
+
+/// The program inside the containers.
+pub fn program() -> Vec<u8> fails { std.sys.IoError } {
+    std.enc.base64_decode_vec(std.bytes.of_str(run.made.inside()), .Standard) catch {
+        std.Malformed { .. } => fail std.sys.IoError { path: "inside", kind: .Other { code: 0 } }
+    }
+}

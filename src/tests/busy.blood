@@ -1,0 +1,174 @@
+/// An employee that is asked something while it's working: another session answers, and the work goes on with it.
+namespace tests.busy
+
+const HAND_IN: str = tests.under.HAND_IN
+const HOLD: str = tests.under.HOLD
+const ANSWERED: str = "touch \"$$SCRIPTED/asked\"; while [ ! -e \"$$SCRIPTED/answer\" ]; do sleep 0.02; done"
+const QUESTION: str = "@ada which colour is it?"
+const BUILDS: str = "echo one > one\n$HAND_IN"
+const LOOKS: str = "swarm message {here} \"$$(ls colour 2>&1)\""
+
+priv fn beside(u: tests.under.Under, name: str) -> str { std.path.join(u.t.home.caches(), "scripted/$name") }
+
+/// Your message, with what the employee does.
+priv fn asks(lines: str) -> str { "$QUESTION\n\n${tests.detours.does(lines)}" }
+
+priv fn until_answered(u: tests.under.Under) needs { tests.under.Needed } { u.until_some("SELECT 1 FROM run WHERE chat = 'session' AND how = 'handed_in'") }
+
+priv fn handled(u: tests.under.Under) -> Vec<str> needs { tests.under.Needed } { u.all("SELECT run FROM chat_handled WHERE employee = 'Ada'") }
+
+/// Its second session has the end of the first one's record, and the files with what isn't committed.
+priv fn answers_with_what_it_is_doing(u: tests.under.Under, on_the_task: bool) needs { tests.under.Needed } {
+    let task = u.task("echo dark blue > colour\necho I took the second one\n$HOLD\n$HAND_IN")
+    u.until_held()
+    let place = if on_the_task { "#$task" } else { "#general" }
+    u.you(place, asks("swarm message {here} \"It is $$(cat colour)\"; echo lost > colour"))
+    until_answered(u)
+    assert tests.under.last(u.said_at(place)) == "Ada|It is dark blue" && u.ends(task) == [""]
+    let told = u.told_in(u.sessions("Ada")[0])[0].split("\n## You're working at the same time\n")
+    assert told.len() == 2
+    for part in ["working on task $task, Task 0.", "I took the second one", "a copy of the files there"] { assert told[1].contains(part) }
+    u.lets_go()
+    u.until_done([task])
+    assert u.ends(task) == ["handed_in"]
+    assert u.git(["show", "${u.commit_of(task)}:colour"]) == "dark blue" // what the session changed stays there
+}
+
+/// It answers without the files.
+priv fn answers_without(u: tests.under.Under, task: i64, place: str) needs { tests.under.Needed } {
+    u.you(place, asks(LOOKS))
+    until_answered(u)
+    assert tests.under.last(u.said_at(place)).contains("No such file")
+    let told = u.told_in(u.sessions("Ada")[0])[0]
+    assert told.contains("working on task $task") && !told.contains("a copy of the files there")
+    u.lets_go()
+    u.until_done([task])
+}
+
+@tag("slow")
+test "[R5.1-1] it answers with what it is doing: on the task" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            answers_with_what_it_is_doing(u, true)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.1-1] it answers with what it is doing: in general" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            answers_with_what_it_is_doing(u, false)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "about another epic it has the files of that one" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo dark blue > colour\n$HOLD\n$HAND_IN")
+            u.until_held()
+            answers_without(u, task, "#${u.written("Another")}")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "it answers without the files when they can't be copied" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // Git can't read one of them. The same happens when one changes or goes while it's copied
+            let task = u.task("echo dark blue > colour; chmod 000 colour\n$HOLD\nrm -f colour\n$BUILDS")
+            u.until_held()
+            answers_without(u, task, "#$task")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "who isn't working reads nothing about work" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("$HOLD\n$BUILDS")
+            u.until_held()
+            u.you("#$task", "@quinn which colour is it?")
+            until_answered(u)
+            assert !u.told_in(u.sessions("Quinn")[0])[0].contains("at the same time")
+            u.lets_go()
+            u.until_done([task])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "it reads your message with its next command" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // once, and the message is only handled by the session that answers it
+            let task = u.task("true")
+            u.script("coder", task, "$HOLD\nswarm thread '#general'\necho and then\nswarm thread '#general'\n$BUILDS")
+            u.until_held()
+            u.you("#$task", asks("$ANSWERED\nswarm message {here} Blue"))
+            u.until() { sys.exists(beside(u, "asked")) }
+            u.lets_go()
+            u.until_done([task])
+            let parts = u.heard(task).split("and then")
+            let new = "This was written on task $task while you're working on it."
+            assert parts[0].split(new).len() == 2 && parts[0].split(QUESTION).len() == 2
+            let after = std.text.join([parts[i].clone() for i in 1..parts.len()], "")
+            assert !after.contains(new) && !after.contains(QUESTION)
+            assert handled(u).is_empty() && tests.under.last(u.said_at("#$task")).starts_with("human|")
+            sys.write(beside(u, "answer"), []) ?? ()
+            until_answered(u)
+            assert tests.under.last(u.said_at("#$task")) == "Ada|Blue" && handled(u) == u.sessions("Ada")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what was there before isn't news" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("true")
+            u.script("coder", task, "swarm thread '#general'\n$BUILDS")
+            u.you("#$task", "It isn't urgent")
+            u.until_done([task])
+            assert !u.heard(task).contains("It isn't urgent")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.1-1] a question that you pass on needs no free coder" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Bob"], limits: "{coders: 1}" })?
+        u.runs() {
+            // there is only one place for coders, and it's taken
+            let first = u.task("swarm ask owner 'Which colour?'\nnext run\nswarm answer Blue\nnext run\n$BUILDS")
+            u.until() { u.state(first) == "blocked" }
+            let second = u.task("$HOLD\necho two > two\n$HAND_IN")
+            u.until_held()
+            u.you("#$first", "@bob you decide\n\n${tests.detours.says(["{\"answered\": false}"])}")
+            u.until() { u.results(first, "reply").any({ one => one.contains("Blue") }) }
+            assert tests.under.last(u.said_at("#$first")).starts_with("Bob|") && u.ends(second) == [""]
+            u.lets_go()
+            u.until_done([first, second])
+        }
+        u.close()
+    }? } }
+}

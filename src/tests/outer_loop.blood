@@ -1,0 +1,805 @@
+/// The outer loop: how the projects come and go, and that none holds up the others.
+namespace tests.outer_loop
+
+bundle Stand = { tests.outer_stage.Stand }
+
+bundle Plays = { tests.outer_stage.Plays, std.sys.Random }
+
+const BOTH: [str; 2] = ["api", "shop"]
+
+/// A namespace with these projects, which works.
+priv fn swarm(folder: str, names: Vec<str>) -> tests.outer_stage.There needs { Plays } fails {
+    sys.BadName
+    std.sys.IoError
+    projects.Refusal
+    projects.stores.Stopped
+    projects.settings.Wrong
+    store.InUse
+    lite.Refused
+} {
+    let home = tests.outer_stage.home_in(folder)?
+    for name in names { tests.outer_stage.has(home, name)? }
+    let t = tests.outer_stage.There.new(home)?
+    let _ = t.settles() catch { e => {
+        t.close()
+        fail e
+    } }
+    t
+}
+
+priv fn says() -> Vec<str> needs { tests.outer_stage.Stage } { tests.outer_stage.stage() { mut s => s.says.clone() } }
+
+priv fn order(what: projects.orders.What, project: str) -> projects.orders.Order { projects.orders.Order { what, project: project.clone(), typed: project.clone() } }
+
+@tag("slow")
+test "the swarm starts empty, and what there is" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, [])?
+            defer t.close()
+            assert t.states()?.is_empty() && !t.p.tick()? && t.told()?.is_empty() && says() == ["The swarm default is running."]
+        }?
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            assert t.states()? == ["api ready", "shop ready"] && t.told()?.is_empty()
+            tests.outer_stage.of("api") { mut one => one.adopted = ["api"] }
+            let there = t.p.list()?
+            assert there[0].repositories == [projects.register.RepositoryShown { name: "api", address: tests.outer_stage.address("api"), adopted: true }]
+            assert there[1].state == "ready" && !there[1].repositories[0].adopted
+        }?
+    } }
+}
+
+@tag("slow")
+test "[R8.3-1] all of them share the coders" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            sys.write_whole(home.shared(), std.bytes.of_str("limits:\n  coders: 1\n"), 0o644)?
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            for name in BOTH { tests.outer_stage.of(name) { mut one => {
+                one.starts = true
+                one.wants_more = true
+            } } }
+            tests.outer_stage.forgets()
+            for _ in 0..4 {
+                assert t.p.tick()?
+                for name in BOTH { tests.outer_stage.of(name) { mut one => one.coders = 0 } } // it's done, and there is more
+                let _ = t.p.tick()?
+            }
+            let started = tests.outer_stage.did()
+            assert started.len() >= 4
+            for i in 1..started.len() { assert started[i] != started[i - 1] }
+        }?
+    } }
+}
+
+@tag("slow")
+test "the others don't wait for one that takes long to close" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            sys.write_whole(home.shared(), std.bytes.of_str("limits:\n  coders: 1\n"), 0o644)?
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            tests.outer_stage.of("api") { mut one => one.coders = 1 } // the only one
+            tests.outer_stage.of("shop") { mut one => {
+                one.wants_more = true
+                one.halts = 1000
+            } }
+            for _ in 0..5 { let _ = t.p.tick()? }
+            t.p.archive("shop")?
+            let _ = t.p.tick()?
+            tests.outer_stage.forgets()
+            for _ in 0..3 {
+                tests.outer_stage.of("api") { mut one => {
+                    one.coders = 0
+                    one.starts = true
+                    one.wants_more = true
+                } }
+                for _ in 0..2 { let _ = t.p.tick()? }
+            }
+            let did = tests.outer_stage.did()
+            assert did.len() >= 3 && did.all { one => one == "api starts a coder" }
+            tests.outer_stage.of("shop") { mut one => one.halts = 0 }
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop archived"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "an error in one doesn't stop the other" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            tests.outer_stage.of("shop") { mut one => one.broke = .Some("disk I/O error") }
+            assert t.p.tick()?
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop wrong"] && t.told()? == ["The project shop doesn't run:\nits loop ended with an error: disk I/O error\nThe others go on. The next start tries it again."]
+            assert tests.outer_stage.did().contains("shop is gone")
+            t.restart()?
+            assert t.states()? == ["api ready", "shop ready"] && t.told()?.len() == 1
+        }?
+    } }
+}
+
+@tag("slow")
+test "[R1.2-1] what is wrong with one is told once, and the others go on" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            let file = "${t.home.project("shop").settings()}/project.yaml"
+            let right = sys.read_text(file)?
+            let broken = "$right\nprotectde: []\n"
+            sys.write_whole(file, std.bytes.of_str(broken), 0o644)?
+            t.restart()?
+            assert t.states()? == ["api ready", "shop wrong"]
+            let told = t.told()?
+            assert told.len() == 1 && told[0].contains("shop/project.yaml") && told[0].contains("protectde") && told[0].contains(t.home.settings())
+            t.restart()?
+            assert t.told()?.len() == 1 // it's still the same
+            sys.write_whole(file, std.bytes.of_str(right), 0o644)?
+            t.restart()?
+            assert t.states()? == ["api ready", "shop ready"]
+            sys.write_whole(file, std.bytes.of_str(broken), 0o644)?
+            t.restart()?
+            assert t.told()?.len() == 2
+        }?
+    } }
+}
+
+/// The real code gets it ready, as far as that comes without its remote.
+priv fn starts_really(home: sys.Home) -> (Vec<str>, str) needs { Plays } fails { projects.Refusal, store.InUse, std.sys.IoError, projects.settings.Wrong, lite.Refused } {
+    tests.outer_stage.passes(1)
+    let t = tests.outer_stage.There.new(home)?
+    defer t.close()
+    t.really = ["shop"]
+    let _ = t.settles()?
+    (t.states()?, std.text.join(t.told()?, "\n"))
+}
+
+@tag("slow")
+test "a database that is newer, or settings that are gone, keep only that project out" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            for name in BOTH { tests.outer_stage.has(home, name)? }
+            let shop = home.project("shop")
+            tests.store.changed(shop.database(), "PRAGMA user_version = 99999")?
+            let before = sys.read(shop.database())?
+            let (states, told) = starts_really(home)?
+            assert sys.read(shop.database())? == before
+            assert states == ["api ready", "shop wrong"] && told.contains("newer version of swarm.cafe. Update swarm.cafe")
+            tests.store.changed(shop.database(), "PRAGMA user_version = ${store.project().last()}")?
+            sys.move_to(shop.settings(), "$folder/aside")?
+            let (states, told) = starts_really(home)?
+            assert states == ["api ready", "shop wrong"] && told.contains("its settings in ${shop.settings()} are gone") && sys.exists(shop.database())
+        }?
+    } }
+}
+
+priv fn noted(project: str, said: projects.outages.Said) needs { Plays } {
+    let now = std.sys.Clock.wall()
+    tests.outer_stage.of(project) { mut one => one.contact.noted("git", said, .Some("GitHub"), now) }
+}
+
+@tag("slow")
+test "an outage is told once in help and once when it's over" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            for name in BOTH { noted(name, .Away("no route to host")) }
+            let _ = t.p.tick()?
+            assert t.told()?.is_empty() // it can be over in a moment
+            tests.outer_stage.passes(11 * 60)
+            for name in BOTH { noted(name, .Away("no route to host")) }
+            for _ in 0..2 { let _ = t.p.tick()? }
+            assert t.told()?.len() == 1 && t.told()?[0].starts_with("GitHub can't be reached since ")
+            noted("api", .Yes)
+            let _ = t.p.tick()?
+            assert t.told()?.len() == 1 // the other project still can't
+            noted("shop", .Yes)
+            for _ in 0..2 { let _ = t.p.tick()? }
+            assert t.told()?.len() == 2 && t.told()?[1] == "GitHub can be reached again, so everything goes on."
+        }?
+    } }
+}
+
+// ---- one that waits for its remote ----------------------------------------------------------------------------------
+
+@tag("slow")
+test "while the remote of one doesn't answer the others work" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            for name in BOTH { tests.outer_stage.has(home, name)? }
+            let t = tests.outer_stage.There.new(home)?
+            defer t.close()
+            t.holds = ["shop"]
+            let _ = t.settles()?
+            assert tests.outer_stage.did() == ["api opens"] && !says().contains("The swarm default is running.")
+            t.lets_go()
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop ready"] && t.told()?.is_empty() && says().contains("The swarm default is running.")
+            // archived and back
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            assert t.states()?[1] == "shop archived"
+            t.holds = ["shop"]
+            t.p.unarchive("shop")?
+            t.p.unarchive("shop")? // to say it twice changes nothing
+            let _ = t.settles()?
+            assert t.states()?[1] == "shop archived"
+            // archived again meanwhile: nobody waits for that answer any more
+            t.p.archive("shop")?
+            assert t.later.len() == 1 && t.later[0].stop.is_set()
+            t.lets_go()
+            let _ = t.settles()?
+            assert t.states()?[1] == "shop archived" && t.told()?.is_empty()
+            // deleted meanwhile
+            t.holds = ["shop"]
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            t.p.archive("shop")?
+            t.p.delete("shop", "shop")?
+            t.lets_go()
+            let _ = t.settles()?
+            assert t.states()? == ["api ready"] && t.told()?.len() == 1 && !sys.exists(home.project("shop").folder())
+        }?
+    } }
+}
+
+@tag("slow")
+test "one that is stopped while it's unarchived goes on by itself" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            t.holds = ["shop"]
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            t.restart()?
+            assert t.states()? == ["api ready", "shop ready"] && t.told()?.is_empty()
+        }?
+    } }
+}
+
+priv fn keeps_out(name: str, why: Option<outer.starting.KeepsOut>) needs { tests.outer_stage.Stage } {
+    tests.outer_stage.stage() { mut s => if why is .Some(its) { s.keeps_out.insert(name.clone(), .Out(its.clone())) } else { let _ = s.keeps_out.remove(name) } }
+}
+
+@tag("slow")
+test "one that can't start is tried again, after longer and longer pauses or a sign-in" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let away = outer.starting.KeepsOut { again: true, troubles: [("example.com", outer.looking.Trouble.Away("no route to host"))] }
+            keeps_out("shop", .Some(away))
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            assert t.states()? == ["api ready", "shop wrong"] && t.told()?.is_empty() // about a service you're told once for all
+            assert says().any({ one => one == "The project shop doesn't run yet. It waits for a service that it needs before it can start. no route to host" })
+            let tries: Vec<i64> = []
+            for i in 1i64..41 {
+                tests.outer_stage.passes(1)
+                let _ = t.p.tick()?
+                if !t.p.is_quiet() { tries.push(i) }
+                let _ = t.settles()?
+            }
+            assert tries == [5, 15, 35]
+            tests.outer_stage.passes(11 * 60)
+            let _ = t.settles()?
+            let _ = t.settles()?
+            assert t.told()?.len() == 1 && t.told()?[0].starts_with("example.com can't be reached since ")
+            // a sign-in is tried at once
+            keeps_out("shop", .None)
+            t.home.save_sign_in("scripted", "secret")?
+            let _ = t.p.tick()?
+            assert !t.p.is_quiet()
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop ready"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "a problem of its own is told each time that it's another one" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            keeps_out("shop", .Some(outer.starting.KeepsOut { again: true, ..outer.starting.wrong("tools: no") }))
+            let t = swarm(folder, ["shop"])?
+            defer t.close()
+            assert t.told()? == ["The project shop doesn't run:\ntools: no\nThe others go on. The swarm tries it again by itself."]
+            tests.outer_stage.passes(6)
+            let _ = t.settles()?
+            assert t.told()?.len() == 1
+            keeps_out("shop", .Some(outer.starting.KeepsOut { state: "needs_remote", ..outer.starting.wrong("Push it") }))
+            tests.outer_stage.passes(20)
+            let _ = t.p.tick()?
+            let _ = t.settles()?
+            assert t.states()? == ["shop needs_remote"] && t.told()?[1] == "The project shop needs a remote before it goes on. Push it. The next start tries it again."
+            tests.outer_stage.passes(1000)
+            let _ = t.p.tick()?
+            assert t.p.is_quiet() // so nothing is tried any more
+        }?
+    } }
+}
+
+// ---- archiving and deleting -----------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a merge is finished first, and everything else halts" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            tests.outer_stage.forgets()
+            tests.outer_stage.of("shop") { mut one =>
+                one.coders = 2
+                one.merges = 2
+                one.halts = 2
+            }
+            t.p.archive("shop")?
+            let turns = 0i64
+            while !tests.outer_stage.did().contains("shop is gone") {
+                assert t.p.tick()?
+                turns += 1
+            }
+            assert turns == 5
+            let _ = t.settles()?
+            assert tests.outer_stage.did() == ["shop has finished", "shop is gone", "the containers of shop go", "the images of shop go"]
+            assert t.states()? == ["api ready", "shop archived"] && t.told()?.is_empty()
+            t.p.archive("shop")? // again, it's done
+            assert t.p.is_quiet()
+            // back while a merge still runs: what it doesn't finish now, the project does afterwards
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            tests.outer_stage.of("shop") { mut one => one.merges = 100 }
+            t.p.archive("shop")?
+            let _ = t.p.tick()?
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop ready"] && t.told()?.is_empty()
+        }?
+    } }
+}
+
+@tag("slow")
+test "the remotes of an archived project are checked again" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            tests.outer_stage.stage() { mut s => s.refused = .Some("the sign-in may only read it") }
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop archived"]
+            assert t.told()? == ["The project shop stays archived, since it can't go on:\nthe sign-in may only read it\nUnarchive it again once that is put right."]
+            tests.outer_stage.stage() { mut s => s.refused = .None }
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop ready"]
+        }?
+    } }
+}
+
+priv fn refused(how: Result<(), projects.Refusal>) -> str { if how is .Err(one) { one.why.clone() } else { "" } }
+
+priv fn deletes(mut t: tests.outer_stage.There, name: str, typed: str) -> str needs { Plays } fails { lite.Refused } {
+    try {
+        t.p.delete(name, typed)?
+        ""
+    } catch { projects.Refusal { why } => why, _ => ? }
+}
+
+@tag("slow")
+test "[R9.5-2] only an archived one is deleted, once its name is typed, and nothing is left" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            assert deletes(mut t, "shop", "shop")? == "Only an archived project can be deleted. Archive shop first"
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            let files = sys.all_in(t.home.root)
+            for typed in ["", "Shop", "shop ", "shpo", "api", "y"] {
+                assert deletes(mut t, "shop", typed)? == "Deleting shop can't be undone. Type its name, shop, to confirm it"
+            }
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop archived"] && sys.all_in(t.home.root) == files
+            let before = sys.read_text("${t.home.project("api").settings()}/project.yaml")?
+            assert deletes(mut t, "shop", "shop")? == ""
+            let _ = t.settles()?
+            let shop = t.home.project("shop")
+            assert t.states()? == ["api ready"] && !sys.exists(shop.folder()) && !sys.exists(shop.settings())
+            let told = t.told()?
+            assert told.len() == 1 && told[0].starts_with("The project shop is deleted, with everything that the swarm had of it on this machine. Its remote (${tests.outer_stage.address("shop")}) wasn't touched.")
+            assert told[0].contains("stay in the history of ${t.home.settings()}, and in its backup if you've named one.")
+            assert sys.read_text("${t.home.project("api").settings()}/project.yaml")? == before
+            // one with that name can come again
+            assert t.p.added([tests.outer_stage.repository("shop")], .None)? == "shop"
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop ready"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "what can't be deleted is told, and the next start goes on with it" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            let shop = t.home.project("shop")
+            sys.move_to(shop.folder(), "$folder/aside")?
+            sys.make_link("$folder/aside", shop.folder())?
+            assert deletes(mut t, "shop", "shop")? == ""
+            let _ = t.settles()?
+            assert t.states()? == ["api ready", "shop deleting"] && t.told()?.len() == 1 && t.told()?[0].starts_with("The project shop couldn't be deleted completely. The next start goes on with it. ")
+            assert sys.exists("$folder/aside/swarm.db") // a folder that is a link is left alone
+            t.restart()? // the same again, which you know
+            assert t.states()? == ["api ready", "shop deleting"] && t.told()?.len() == 1
+            sys.remove_file(shop.folder())?
+            t.restart()?
+            assert t.states()? == ["api ready"] && t.told()?.len() == 2
+        }?
+    } }
+}
+
+@tag("slow")
+test "a folder that can't be removed is told once, and tried again" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            let shop = t.home.project("shop").folder()
+            let locked = std.path.parent(shop) ?? ""
+            sys.change_mode(locked, 0o500)?
+            defer sys.change_mode(locked, 0o700) ?? ()
+            assert deletes(mut t, "shop", "shop")? == ""
+            let _ = t.settles()?
+            let told = t.told()?
+            assert told.len() == 1 && told[0] == "The project shop couldn't be deleted completely. The next start goes on with it. $shop: Permission denied"
+            t.restart()?
+            assert t.states()? == ["api ready", "shop deleting"] && t.told()? == told
+            sys.change_mode(locked, 0o700)?
+            t.restart()?
+            assert t.states()? == ["api ready"] && t.told()?.len() == 2
+        }?
+    } }
+}
+
+// ---- what you ask for with a command --------------------------------------------------------------------------------
+
+@tag("slow")
+test "what you ask for with a command is done once, in order" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, BOTH.to_vec())?
+            defer t.close()
+            t.asks(order(.Adopt, "api"))?
+            t.asks(order(.Archive, "shop"))?
+            t.asks(order(.Unarchive, "shop"))?
+            t.asks(order(.Adopt, "shop"))? // it waits until the project runs again
+            t.asks(order(.Delete, "api"))?
+            let _ = t.p.tick()?
+            assert [one.order.what.word() for one in projects.orders.waiting(t.home)?] == ["adopt"]
+            for _ in 0..3 { let _ = t.settles()? }
+            assert projects.orders.waiting(t.home)?.is_empty() && t.states()? == ["api ready", "shop ready"]
+            let told = t.told()?
+            assert told[0] == "That is epic 7 of api. It's Ready already, and goes through every step."
+            assert told[1] == "You asked to delete api. That can't be done: Only an archived project can be deleted. Archive api first"
+            assert told[2] == "That is epic 7 of shop. It's Ready already, and goes through every step." && told.len() == 3
+        }?
+    } }
+}
+
+priv fn asked(what: projects.orders.What, project: str) -> projects.orders.Order {
+    let name = if what == .Add { project.clone() } else { "more" }
+    let all: Vec<projects.settings.Repository> = if what == .Add || what == .AddRepository { [tests.outer_stage.repository(name)] } else { [] }
+    projects.orders.Order { repositories: all, ..order(what, project) }
+}
+
+/// The swarm does all that waits, and refuses nothing.
+priv fn does_all(mut t: tests.outer_stage.There) needs { Plays } fails { lite.Refused, projects.letters.NoLetter, std.sys.IoError } {
+    for _ in 0..6 { let _ = t.settles()? }
+    std.test.assert_eq_str("what is refused", std.text.join([one.clone() for one in t.told()? if one.contains("can't be done")], "\n"), "")
+    assert projects.orders.waiting(t.home)?.is_empty()
+}
+
+@tag("slow")
+test "the last one counts while another one waits" {
+    let cases: Vec<(projects.orders.What, projects.orders.What, str)> = [
+        (.Add, .Archive, "archived"), (.AddRepository, .Archive, "archived"), (.Adopt, .AddRepository, "ready"), (.Adopt, .Adopt, "ready")
+        (.Adopt, .Archive, "archived"), (.Archive, .Unarchive, "ready"), (.Archive, .Delete, ""), (.Unarchive, .Adopt, "ready")
+        (.Unarchive, .Archive, "archived"), (.Unarchive, .Delete, "")
+    ]
+    for (first, second, state) in cases {
+        provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+            std.r#test.with_temp_dir("outer") { folder =>
+                let t = swarm(folder, if first == .Add { [] } else { ["shop"] })?
+                defer t.close()
+                if first == .Unarchive {
+                    t.p.archive("shop")?
+                    let _ = t.settles()?
+                }
+                for one in [first, second] { t.asks(asked(one, "shop"))? }
+                does_all(mut t)?
+                std.test.assert_eq_str("$first, $second", std.text.join(t.states()?, ", "), if state == "" { "" } else { "shop $state" })
+                let adopts = tests.outer_stage.did().filter { one => one.starts_with("shop adopts") }
+                assert adopts.len() == if first == .Adopt && second == .Adopt { 2 } else if first == .Adopt || second == .Adopt { 1 } else { 0 }
+                assert t.told()?.any({ one => one.starts_with("That is epic 7 of shop") }) == !adopts.is_empty()
+                assert tests.outer_stage.did().any({ one => one.contains("with 1 more") }) == (second == .AddRepository)
+            }?
+        } }
+    }
+}
+
+@tag("slow")
+test "several in a row before the next start, also for a project that nobody has begun with" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, ["shop"])?
+            defer t.close()
+            t.asks(asked(.Add, "api"))?
+            for what in [projects.orders.What.Archive, projects.orders.What.Unarchive, projects.orders.What.Archive] { for name in BOTH { t.asks(asked(what, name))? } }
+            t.asks(asked(.Delete, "api"))?
+            t.restart()?
+            does_all(mut t)?
+            assert t.states()? == ["shop archived"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "an archived one adopts nothing while it ends" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, ["shop"])?
+            defer t.close()
+            tests.outer_stage.of("shop") { mut one => one.merges = 100 } // it still finishes a merge
+            t.p.archive("shop")?
+            let _ = t.p.tick()?
+            let why = try { "${t.p.adopt("shop", .None)?}" } catch { projects.Refusal { why } => why, _ => ? }
+            assert why.starts_with("shop doesn't run now: archived")
+            for what in [projects.orders.What.Unarchive, projects.orders.What.Adopt] { t.asks(asked(what, "shop"))? }
+            let _ = t.p.tick()?
+            assert [one.order.what.word() for one in projects.orders.waiting(t.home)?] == ["adopt"] // it waits until the project runs again
+            tests.outer_stage.of("shop") { mut one => one.merges = 0 }
+            does_all(mut t)?
+            assert t.states()? == ["shop ready"] && t.told()? == ["That is epic 7 of shop. It's Ready already, and goes through every step."]
+        }?
+    } }
+}
+
+@tag("slow")
+test "what you ask for while its remote is asked" {
+    for (what, restarts) in [
+        (projects.orders.What.Adopt, false), (projects.orders.What.Adopt, true), (projects.orders.What.Archive, false), (projects.orders.What.Archive, true)
+        (projects.orders.What.Delete, false), (projects.orders.What.Delete, true)
+    ] {
+        provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+            std.r#test.with_temp_dir("outer") { folder =>
+                let t = swarm(folder, ["shop"])?
+                defer t.close()
+                t.p.archive("shop")?
+                let _ = t.settles()?
+                t.holds = ["shop"]
+                t.p.unarchive("shop")?
+                let _ = t.settles()?
+                assert !t.later.is_empty() // and nobody answers
+                t.asks(asked(what, "shop"))?
+                if restarts { t.restart()? } else {
+                    let _ = t.settles()?
+                    t.lets_go()
+                }
+                does_all(mut t)?
+                std.test.assert_eq_str("$what, $restarts", std.text.join(t.states()?, ", "), match what {
+                    .Adopt => "shop ready"
+                    .Archive => "shop archived"
+                    _ => ""
+                })
+                assert tests.outer_stage.did().contains("shop adopts the only one") == (what == .Adopt)
+            }?
+        } }
+    }
+}
+
+/// What the command would refuse then, and the swarm refuses too.
+@tag("slow")
+test "no repository is added while its remote is asked" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, ["shop"])?
+            defer t.close()
+            t.p.archive("shop")?
+            let _ = t.settles()?
+            t.holds = ["shop"]
+            t.p.unarchive("shop")?
+            let _ = t.settles()?
+            t.asks(asked(.AddRepository, "shop"))?
+            let _ = t.settles()?
+            let told = t.told()?
+            assert told.len() == 1 && told[0].contains("shop is being unarchived. Add more once that is done")
+            t.lets_go()
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"]
+        }?
+    } }
+}
+
+// ---- importing ------------------------------------------------------------------------------------------------------
+
+priv fn ends(all: Vec<outer.importing.End>) needs { tests.outer_stage.Stage } { tests.outer_stage.stage() { mut s => s.ends = all.clone() } }
+
+@tag("slow")
+test "a new project is imported first, and what fails waits for your answer" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, [])?
+            defer t.close()
+            tests.outer_stage.forgets()
+            ends([.GaveUp("The project shop couldn't be imported. No tests.\n\nAnswer here"), .NeedsYourMachine("Install make")])
+            let order = projects.orders.Order { repositories: [tests.outer_stage.repository("shop")], ..order(.Add, "shop") }
+            t.asks(order)?
+            let _ = t.p.tick()?
+            assert t.states()? == ["shop importing"]
+            let _ = t.settles()?
+            assert t.states()? == ["shop import_failed"] && t.told()? == ["The project shop couldn't be imported. No tests.\n\nAnswer here"]
+            t.restart()? // it still waits
+            assert t.states()? == ["shop import_failed"] && t.told()?.len() == 1
+            answers(t, 0)?
+            let _ = t.settles()?
+            assert t.told()?.contains("Install make") && t.states()? == ["shop import_failed"]
+            answers(t, 1)?
+            t.restart()? // the next start sees it too
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"] && t.told()?.contains("The project shop is ready.")
+            let expected: Vec<str> = [
+                "shop is imported with 0 more and 0 messages", "shop is imported with 0 more and 2 messages", "shop is imported with 0 more and 4 messages"
+            ]
+            assert [one.clone() for one in tests.outer_stage.did() if one.contains("imported with")] == expected
+        }?
+    } }
+}
+
+/// You write something in the thread that began with this one of what you were told.
+priv fn answers(t: tests.outer_stage.There, number: u64) needs { Plays } fails { lite.Refused } {
+    let now = store.times.text(std.sys.Clock.wall())
+    t.p.ask { mut o =>
+        try o.core.store.transaction({ db =>
+            let thread = db.rows("SELECT id FROM chat_message WHERE told LIKE 'import_failed%' ORDER BY id", [])?[number].int(0)
+            let event = store.save.new_event(db, now, .Some("said-$number"))?
+            db.change("INSERT INTO chat_message (id, channel, thread, author, text) VALUES (?, 'help', ?, 'human', 'Try make')", [.Int(event), .Int(thread)])?
+        })
+    }?
+}
+
+@tag("slow")
+test "a repository comes into a project that works on meanwhile" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, ["shop"])?
+            defer t.close()
+            tests.outer_stage.forgets()
+            t.holds = ["shop"]
+            assert t.p.extended("shop", [tests.outer_stage.repository("api")])? == ["api"]
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"] && !tests.outer_stage.did().contains("shop is gone")
+            tests.outer_stage.stage() { mut s => s.not_saved = [.ChangedMeanwhile] }
+            t.lets_go()
+            for _ in 0..3 { let _ = t.settles()? }
+            assert tests.outer_stage.did() == [
+                "shop is imported with 1 more and 0 messages", "shop is gone", "shop is saved", "shop is imported with 1 more and 0 messages", "shop opens"
+                "shop is gone", "shop is saved", "shop opens"
+            ]
+            assert t.states()? == ["shop ready"] && t.told()? == ["The project shop is ready."] && !sys.exists(t.home.project("shop").importing().wanted())
+            // a repository that isn't adopted any more has no gates
+            tests.outer_stage.forgets()
+            tests.outer_stage.of("shop") { mut one => one.taken_out = true }
+            for _ in 0..3 { let _ = t.settles()? }
+            assert std.text.join(tests.outer_stage.did(), ", ") == "shop is imported with 0 more and 0 messages, shop is gone, shop is saved, shop opens"
+        }?
+    } }
+}
+
+@tag("slow")
+test "what is refused leaves nothing, and what can't be imported leaves the project as it is" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, ["shop"])?
+            defer t.close()
+            ends([.NotAdded("api isn't added"), .NotAdded("more can't be added to shop"), .GaveUp("The project shop couldn't be imported again")])
+            let _ = t.p.added([tests.outer_stage.repository("api")], .None)?
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"] && t.told()? == ["api isn't added"] && !sys.exists(t.home.project("api").settings())
+            let _ = t.p.extended("shop", [tests.outer_stage.repository("more")])?
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"] && !sys.exists(t.home.project("shop").importing().wanted()) && t.told()?.len() == 2
+            let _ = t.p.extended("shop", [tests.outer_stage.repository("more")])?
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"] && sys.exists(t.home.project("shop").importing().failed()) && t.told()?.len() == 3
+            t.restart()?
+            assert t.states()? == ["shop ready"] && t.told()?.len() == 3
+        }?
+    } }
+}
+
+@tag("slow")
+test "a project that is still starting when a repository is refused starts all the same" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            tests.outer_stage.has(home, "shop")?
+            let t = tests.outer_stage.There.new(home)?
+            defer t.close()
+            t.holds = ["shop"]
+            t.works()
+            ends([.NotAdded("api can't be added to shop")])
+            let _ = t.p.extended("shop", [tests.outer_stage.repository("api")])?
+            let _ = t.p.tick()?
+            t.works()
+            assert t.later.len() == 2
+            let starts = t.later[0].clone()
+            t.later = [t.later[1].clone()] // the import is faster
+            t.lets_go()
+            t.holds = ["shop"]
+            let _ = t.p.tick()?
+            t.later = [starts]
+            t.lets_go()
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"] && t.told()? == ["api can't be added to shop"] && !sys.exists(home.project("shop").importing().wanted())
+        }?
+    } }
+}
+
+@tag("slow")
+test "archived while it's imported" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, [])?
+            defer t.close()
+            t.holds = ["shop"]
+            let _ = t.p.added([tests.outer_stage.repository("shop")], .None)?
+            let _ = t.settles()?
+            tests.outer_stage.forgets()
+            t.p.archive("shop")?
+            t.works()
+            assert t.later.len() == 1 && t.later[0].stop.is_set() // and whoever removes its files waits for its end
+            t.lets_go()
+            let _ = t.settles()?
+            assert t.states()? == ["shop archived"] && t.told()?.is_empty()
+            t.p.unarchive("shop")? // it begins again
+            let _ = t.settles()?
+            assert t.states()? == ["shop ready"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "a small request is made beside the loop" {
+    provide { std.sys.Host } { provide { Stand, std.sys.Env.Overlay(tests.outer_stage.who()) } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            let t = swarm(folder, [])?
+            defer t.close()
+            let model = tests.settings.both()[1].cheapest.clone()
+            tests.outer_stage.stage() { mut s => s.small = [projects.accounts.Small { model: model.clone(), secret: "secret" }] }
+            assert t.p.tick()?
+            assert !t.settles()? && tests.outer_stage.did().contains("scripted has answered")
+        }?
+    } }
+}

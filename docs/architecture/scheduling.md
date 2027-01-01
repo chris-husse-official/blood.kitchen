@@ -36,9 +36,9 @@ until the swarm stops.
   interrupted for another.
 - Between swarms, whoever asks first gets the slot.
 - Waiting doesn't count towards the time a gate took, and neither does stepping back.
-- The gate itself holds its slot: check from inside the agent's container, the whole suite from its process on the
-  machine. So the slot is free again as soon as the gate ends, however it ends. A gate that goes on after the swarm was
-  killed keeps its slot until it's gone.
+- A process on the machine holds the slot as long as the gate runs: for check the `docker exec` that runs it in the agent's
+  container, for the whole suite its own process. So the slot is free again as soon as the gate ends, however it ends. A
+  gate that goes on after the swarm was killed keeps its slot until it's gone.
 - When swarms set different numbers of slots for a gate, each keeps to its own number. Together they never run more than
   the largest one.
 - A run that gives no output for too long is stopped. How long is set for each gate.
@@ -145,10 +145,15 @@ all coders are busy, with no other limit on their number. The next epic is the f
 | the ticket moved on while an agent worked on it | the agent is stopped | no |
 | GitHub can't be reached, or refuses the sign-in | what needs it waits, and is tried again with longer and longer pauses. `#help` says so once for all projects, and once when it's over | no |
 | the loop of a project has an error | that project stops until the next start, and `#help` says why | no |
+| the whole swarm breaks, because of a mistake in it | `serve` starts it again by itself, and it goes on as after a kill | no |
+| it breaks twice in a row in the same project | it goes on without that one until you start `serve` again, and `#help` says why | no |
 | the project's CI fails for an epic | a CI agent looks at it | no |
 | what GitHub has merged can't be fetched | it's tried again, and `serve` says why once | no |
 
 Work for other providers goes on.
+
+When the swarm breaks and nobody knows in which project, `serve` waits before it starts it again: a second at first, then
+twice as long each time, up to a minute.
 
 The third failed try doesn't always make a ticket stuck:
 

@@ -1,0 +1,249 @@
+/// Searches the models, and prints what came of it as JSON. `./tools.sh` starts it.
+///
+/// prove <shape>            every assumption in every state and step of the workflow
+/// finishes <shape>         that every epic of this shape ends, with one finding at most and one other setback
+/// epics [apart|together]   several epics at once, which change different repositories (also without a word) or the same one
+/// through <shape> <seed> <epics>   so many epics from their beginning to their end, by chance, each state on the way against the search
+/// broken <assumption>      the workflow with the mistake that this assumption has to catch
+namespace proof
+
+const USAGE: str = "usage: prove <shape> | finishes <shape> | epics [apart|together] | through <shape> <seed> <epics> | broken <assumption>"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let words = std.os.args()
+        if !words.is_empty() && words[0] == "through" { return goes_through(words) }
+        let .Some(said) = searched(mut words) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            std.sys.Stdio.write_out("${std.json.encode(said)}\n")?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+priv fn goes_through(words: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    try {
+        if words.len() == 4 && Shape.named(words[1]) is .Some(shape) {
+            let found = through(Model.of(shape), std.text.parse_u64(words[2]) ?? 0, std.text.parse_u64(words[3]) ?? 1)
+            std.sys.Stdio.write_out("${std.json.encode(found)}\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        2
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+priv fn workflow(shape: Shape, finishes: bool) -> Model {
+    let m = Model.of(shape)
+    m.bounded = finishes
+    if finishes { m.shape.max_findings = 1u8 }
+    m
+}
+
+/// With this mistake in it.
+priv fn mistaken(what: Broken) -> Model {
+    let m = Model.of(if what == .OneTaskPerWorktree { independent() } else { small() })
+    m.bounded = what == .EpicFinishes
+    m.broken = .Some(what)
+    m
+}
+
+/// On all cores. Only when something is wrong, `verify` searches again for the shortest way to it.
+priv fn searched_together(move models: Vec<Model>, move again: Model) -> Found needs { std.tasks.Tasks } {
+    if all_hold<Model, State, Act, Reached, Law>(move models, again.bounded) is .Some(size) { return proved(size) }
+    search(move again)
+}
+
+priv fn epics_together(apart: bool, what: Option<Broken>) -> Found needs { std.tasks.Tasks } {
+    let world = epics.World.of(apart, what)
+    let models = [epics.Model.of(world, what) for _ in 0..std.tasks.Tasks.width()]
+    if all_hold<epics.Model, epics.State, epics.Act, epics.Reached, epics.Law>(models, true) is .Some(size) { return proved(size) }
+    search_epics(epics.Model.of(world, what))
+}
+
+priv fn proved(size: Size) -> Found { Found { states: size.states, steps: size.steps, verdict: "proved" } }
+
+priv fn searched(mut words: Vec<str>) -> Option<Found> needs { std.tasks.Tasks } {
+    if words.len() == 1 && words[0] == "epics" { words.push("apart") }
+    if words.len() != 2 { return .None }
+    let cores = std.tasks.Tasks.width()
+    match words[0] {
+        "prove" | "finishes" => {
+            let shape = Shape.named(words[1])?
+            let finishes = words[0] == "finishes"
+            .Some(searched_together([workflow(shape, finishes) for _ in 0..cores], workflow(shape, finishes)))
+        }
+        "epics" => if words[1] is "apart" | "together" { .Some(epics_together(words[1] == "apart", .None)) } else { .None }
+        "broken" => {
+            let what = Broken.named(words[1])?
+            if what.is_of_epics() { return .Some(epics_together(true, .Some(what))) }
+            .Some(searched_together([mistaken(what) for _ in 0..cores], mistaken(what)))
+        }
+        _ => .None
+    }
+}
+
+// ---- the search -----------------------------------------------------------------------------------------------------
+
+impl verify.Model<State, Act> for Model {
+    fn init(m: Model, mut out: Vec<State>) {
+        for approval in [flow.Approval.Nobody, flow.Approval.Owner, flow.Approval.MergeRequest] { out.push(start(m.shape, approval)) }
+    }
+    fn actions(m: Model, s: State, mut out: Vec<Act>) {
+        each_step(m, s) { a, _n => out.push(a) }
+        if !m.bounded { return }
+        // nobody has to cancel an epic or merge it by hand. `verify` only sees that when it's a step
+        let goes_on = false
+        for a in out { if verify.Temporal.law(m, a).is_some() { goes_on = true } }
+        if !goes_on { out.push(Act { ticket: EPIC, doing: .Standstill }) }
+    }
+    fn step(m: Model, s: State, a: Act) -> Option<State> { if a.doing == .Standstill { .Some(s) } else { next(m, s, a) } }
+    fn check(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+        check_state(m, s, mut broken)
+        check_steps(m, s, mut broken)
+    }
+}
+
+@derive(Copy)
+pub enum Reached { End }
+
+@derive(Copy, Eq)
+pub enum Law { WorkGoesOn }
+
+impl verify.Temporal<State, Act, Reached, Law> for Model {
+    fn holds(m: Model, _p: Reached, s: State) -> bool { m.has_ended(s) }
+    /// Nobody has to cancel an epic, merge it by hand or change how the service approves it. All other work goes on.
+    fn law(m: Model, a: Act) -> Option<Law> {
+        let is_work = match a.doing {
+            .ApprovalsNeeded | .ReviewHolds => false
+            .Moves(number) => {
+                let name = m.lines.line(number).name.clone()
+                a.ticket != EPIC || m.is_the_end(a) || !(name == "cancel" || name == "merged-by-hand")
+            }
+            _ => true
+        }
+        if is_work { .Some(.WorkGoesOn) } else { .None }
+    }
+    fn law_bit(_m: Model, _law: Law) -> u8 { 0u8 }
+    fn properties(_m: Model, mut props: Vec<verify.Property<Reached>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.Eventually { pred: .End })
+        fair.push(.Weak { law: .WorkGoesOn })
+    }
+}
+
+priv fn search(move m: Model) -> Found {
+    let spec = verify.spec<Model, State, Act>(move m)
+    let found = spec.try_explore(verify.ExploreOptions {})
+    let is_safe = found.verdict is .Proved { .. }
+    let verdict = if spec.model.bounded && is_safe {
+        spec.try_liveness<Model, State, Act, Reached, Law, verify.Exact<Model, State>>(found.space, verify.LivenessOptions {})
+    } else { found.verdict }
+    let so_far = Found { states: found.space.states_len(), steps: found.space.generated_edges() }
+    let said = told(move so_far, verdict, .EpicFinishes) { a => in_words(spec.model, a) }
+    if verdict is .Violated { id, witness: .Trace { steps, .. }, .. } {
+        if last_step(spec.model, steps, id.op) is .Some(a) { said.way.push(in_words(spec.model, a)) }
+    }
+    said
+}
+
+priv fn search_epics(move m: epics.Model) -> Found {
+    let spec = verify.spec<epics.Model, epics.State, epics.Act>(move m)
+    let found = spec.try_explore(verify.ExploreOptions {})
+    let is_safe = found.verdict is .Proved { .. }
+    let verdict = if is_safe {
+        spec.try_liveness<epics.Model, epics.State, epics.Act, epics.Reached, epics.Law, verify.Exact<epics.Model, epics.State>>(
+            found.space
+            verify.LivenessOptions {}
+        )
+    } else { found.verdict }
+    let so_far = Found { states: found.space.states_len(), steps: found.space.generated_edges() }
+    let said = told(move so_far, verdict, .WaitingHoldsUpNobody) { a => epics.in_words(spec.model, a) }
+    if verdict is .Violated { id, witness: .Trace { steps, .. }, .. } {
+        if epics.last_step(spec.model, steps, id.op) is .Some(a) { said.way.push(epics.in_words(spec.model, a)) }
+    }
+    said
+}
+
+// ---- what is printed ------------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct Found {
+    pub states: u64
+    pub steps: u64
+    /// `proved`, `violated` or `unknown`.
+    pub verdict: str = "unknown"
+    pub assumption: Option<str> = .None
+    /// The shortest one that breaks it, or why nothing is known.
+    pub way: Vec<str> = []
+    /// What can then happen again and again, so that the end never comes.
+    pub again: Vec<str> = []
+}
+
+/// `eventually`: the assumption that is broken when something never happens.
+priv fn told<A>(move found: Found, verdict: verify.Proof<A>, eventually: Broken, words: A -> str from {}) -> Found {
+    match verdict {
+        .Proved { .. } => found.verdict = "proved"
+        .Violated { id, witness, .. } => {
+            found.verdict = "violated"
+            found.assumption = .Some(id.op.clone())
+            match witness {
+                .Trace { steps, .. } => for a in steps { found.way.push(words(a)) }
+                .Lasso { stem, cycle, .. } => {
+                    found.assumption = .Some(eventually.name())
+                    for a in stem { found.way.push(words(a)) }
+                    for a in cycle { found.again.push(words(a)) }
+                }
+                _ => {}
+            }
+        }
+        .Unknown { detail, .. } => found.way.push(detail.clone())
+        _ => found.way.push("the search ended too early")
+    }
+    found
+}
+
+/// The step that breaks an assumption about steps, after the way to where it's possible.
+priv fn last_step(m: Model, way: Vec<Act>, assumption: str) -> Option<Act> {
+    let starts: Vec<State> = []
+    verify.Model.init(m, mut starts)
+    for s in starts {
+        let (at, fits) = (s, true)
+        for a in way { if next(m, at, a) is .Some(n) { at = n } else { fits = false } }
+        if !fits { continue }
+        for a in offered(m, at) {
+            let .Some(n) = next(m, at, a) else { continue }
+            if broken_by(m, at, a, n) is .Some(what) { if what.name() == assumption { return .Some(a) } }
+        }
+    }
+    .None
+}
+
+/// In the words of the machine files, with the number of the story or task, as in `task 2: qa-findings`.
+pub fn in_words(m: Model, a: Act) -> str {
+    let who = if a.ticket == EPIC { "epic" } else if a.ticket < TASK { "story ${a.ticket - STORY}" } else { "task ${a.ticket - TASK}" }
+    let what = match a.doing {
+        .Moves(number) => m.lines.line(number).name.clone()
+        .ReviewOk => "a good review by the product manager"
+        .ReviewFinds(places) => {
+            let places_found: Vec<str> = []
+            for i in 0..=m.shape.stories { if has(places, i) { places_found.push(if i == 0 { "the epic" } else { "story $i" }) } }
+            "a review by the product manager, with findings in ${std.text.join(places_found, " and ")}"
+        }
+        .MainConflict => "the latest main doesn't fit"
+        .ConflictSolved => "the product manager solves the conflict"
+        .WishWritten => "the product manager writes into the stories what is wanted there"
+        .WishDropped => "what is wanted there isn't wanted any more"
+        .ReviewHolds => "a review requests changes, and doesn't say which"
+        .ReviewLetsGo => "that review doesn't request any more"
+        .MainMoves => "it has to be tested again"
+        .ApprovalsNeeded => "approvals are needed on the merge request"
+        .Plan => "planned"
+        .PlanFollowUp => "a follow-up is planned"
+        .PlanRelease => "its release is planned"
+        .Standstill => "nobody does anything any more"
+    }
+    "$who: $what"
+}

@@ -1,0 +1,117 @@
+/// YAML is read and written as PyYAML does it.
+namespace tests.yaml
+
+/// As `tests/said/yaml` has it: what JSON lacks is said in words.
+priv fn as_json(v: projects.yaml.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(is) => if is { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Big(digits) => digits.clone()
+        .Text(text) => std.json.encode(text)
+        .Float(_) => "{\"float\":\"${projects.yaml.shown(v)}\"}"
+        .Date(text) => "{\"date\":\"$text\"}"
+        .Bytes(bytes) => "{\"bytes\":\"${std.text.to_hex(bytes)}\"}"
+        .List(all) | .Pair(all) => "[${std.text.join([as_json(one) for one in all], ",")}]"
+        .Names(all) => {
+            let names = [as_json(one) for one in all]
+            names.sort()
+            "{\"set\":[${std.text.join(names, ",")}]}"
+        }
+        .Group(all) => "{\"map\":[${std.text.join(["[${as_json(one.0)},${as_json(one.1)}]" for one in all], ",")}]}"
+    }
+}
+
+priv fn read(text: str) -> str {
+    try { "{\"value\":${as_json(projects.yaml.read(text)?)}}" } catch {
+        projects.yaml.Wrong { line, why } => {
+            let where_ = if line is .Some(its) { "$its" } else { "null" }
+            "{\"error\":${std.json.encode(why)},\"line\":$where_}"
+        }
+    }
+}
+
+/// The same JSON, written the same way.
+priv fn tidy(json: str) -> str fails { std.json.Bad } { std.json.Value.parse(json)?.encode() }
+
+test "every recorded file is read as before, or has the same mistake in the same line" {
+    provide { std.sys.Host } {
+        let folder = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/said/yaml")
+        let count: u64 = 0
+        for file in std.sys.Fs.list(folder)? {
+            let name = file.name.strip_suffix(".yaml") ?? ""
+            if name.is_empty() { continue }
+            let expected = std.sys.Fs.read_text(std.path.join(folder, "$name.json"))?
+            // of what has no line, only the kind of the mistake was recorded
+            let unknown = "{\"error\":\"it has a character or a value that can't be read\",\"line\":null}"
+            for kind in ["ReaderError", "ValueError"] { if expected.contains("\"error\": \"$kind\"") { expected = unknown.clone() } }
+            std.test.assert_eq_str(name, tidy(read(std.sys.Fs.read_text(std.path.join(folder, file.name))?))?, tidy(expected)?)
+            count += 1
+        }
+        assert count >= 60
+    }
+}
+
+/// Texts that were made by chance, each with how it was read, shown and written by the first version, or
+/// with what the first version of the swarm made of it when one setting was changed.
+priv fn chances() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let file = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/tests/yaml.jsonl.gz")
+    let all = std.compress.gzip.decompress(std.sys.Fs.read(file)?, 100_000_000)?.to_str()?
+    [std.json.Value.parse(line)? for line in all.lines()]
+}
+
+priv fn its(one: std.json.Value, name: str) -> str {
+    if one.get_view(name) is .Some(there) { there.as_str() ?? "" } else { "" }
+}
+
+test "any text is read, shown and written as before" {
+    provide { std.sys.Host } {
+        for one in chances()? {
+            let text = its(one, "text")
+            if one.get_view("changed").is_some() { continue }
+            std.test.assert_eq_str(text, tidy(read(text))?, one.get("said")?.encode())
+            if one.get_view("written").is_none() { continue }
+            let value = projects.yaml.read(text)?
+            std.test.assert_eq_str(text, projects.yaml.shown(value), its(one, "shown"))
+            std.test.assert_eq_str(text, projects.yaml.written(value), its(one, "written"))
+        }
+    }
+}
+
+test "one setting is changed, and all else stays byte for byte" {
+    provide { std.sys.Host } {
+        for one in chances()? {
+            if one.get_view("changed").is_none() { continue }
+            let text = its(one, "text")
+            let value = projects.yaml.read(its(one, "value"))?
+            std.test.assert_eq_str(text, projects.yaml.changed(text, its(one, "name"), value), its(one, "changed"))
+        }
+    }
+}
+
+/// What you wrote between the old values goes with them, and what is after it stays.
+test "one setting is changed, and nothing else" {
+    let text = "# Mine\nrepositories:\n- name: api\n  # the old one\n\n- name: web\n# Only these\nprotected: [a]\n"
+    let changed = projects.yaml.changed(text, "repositories", projects.yaml.read("- name: shop")?)
+    assert changed == "# Mine\nrepositories:\n- name: shop\n# Only these\nprotected: [a]\n"
+    assert projects.yaml.changed(changed, "protected", projects.yaml.read("[b]")?) == changed.replace(" [a]", "\n- b")
+    assert projects.yaml.changed(changed, "approval", projects.yaml.read("owner")?) == "approval: owner\n$changed"
+}
+
+@tag("slow")
+test "a text that would never end is refused" {
+    let laughs = "a: &a [x, x, x, x, x, x, x, x, x, x]\n"
+    let last = "a"
+    for next in ["b", "c", "d", "e", "f", "g", "h", "i"] {
+        laughs.push("$next: &$next [${std.text.join([("*$last") for _ in 0..10], ", ")}]\n")
+        last = next.clone()
+    }
+    for text in [laughs, "[".repeat(100000), "a: &a\n  b: *a\n", "- ".repeat(100000)] {
+        assert read(text) == "{\"error\":\"it has a character or a value that can't be read\",\"line\":null}"
+    }
+}

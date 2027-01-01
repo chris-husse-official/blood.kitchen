@@ -1,0 +1,165 @@
+/// `serve` as a program: how it starts, stops, breaks and goes on.
+namespace tests.serve
+
+const SLOWLY: str = "I'd like a cart\n\n```script story coder\necho half > half\ntouch \"$$SCRIPTED/begun\"; sleep 1000\nnext run\ncat half\nswarm hand-in --message 'Build it' --test 1=test_it\n```"
+
+priv fn until_begun(t: tests.swarms.There) needs { tests.swarms.Needed } { until_there(t, "begun") }
+
+/// Until a coder has made this file.
+priv fn until_there(t: tests.swarms.There, name: str) needs { tests.swarms.Needed } {
+    let sign = std.path.join(t.home.caches(), "scripted/$name")
+    for _ in 0..1000 { if !sys.exists(sign) { run.rests(20) } }
+    if !sys.exists(sign) { t.has_failed("no coder has come to $name") }
+}
+
+@tag("slow")
+test "[R1.3-1, R1.3-2] after Ctrl-C the next start goes on" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("serve") { root =>
+            let t = tests.swarms.there(root, tests.swarms.How {})?
+            let first = t.program([])?
+            t.you("#product", SLOWLY)
+            t.until("SELECT 1 FROM ticket")
+            t.you("#1", "Yes")
+            until_begun(t)
+            assert first.stops() == 0
+            let said = sys.read_text("$root/out")?
+            assert said.contains("The swarm default starts. Ctrl-C stops it.") && said.contains("Stopping, and saving what isn't finished")
+            assert said.ends_with("Stopped. The next start goes on from here.\n")
+            assert tests.local.there("$root/docker").is_empty()
+            let second = t.program([])?
+            t.until_done(1)
+            assert second.stops() == 0
+            assert t.all("SELECT how FROM run WHERE role = 'coder' ORDER BY id") == ["interrupted", "handed_in"]
+            assert t.all("SELECT id FROM result WHERE kind = 'failure'").is_empty()
+            assert t.project.git(["ls-tree", "--name-only", "main"]).lines().any({ one => one == "half" })
+        }?
+    }
+}
+
+/// What a stopped coder has done is on the branch of its task.
+priv fn is_half_saved(t: tests.swarms.There) -> bool needs { tests.swarms.Needed } {
+    let task = t.one("SELECT ticket FROM run WHERE role = 'coder'")
+    let c = sys.Command { words: ["git", "--git-dir=${t.home.repo()}", "ls-tree", "--name-only", "swarm/task-$task"], variables: t.variables.clone() }
+    let done = sys.run(c) catch { sys.NotStarted { .. } | sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => return false }
+    done.said().lines().contains("half")
+}
+
+@tag("slow")
+test "[R1.3-1, R1.3-2] a second Ctrl-C ends it at once, and the next start cleans up what is left" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("serve") { root =>
+            let t = tests.swarms.there(root, tests.swarms.How {})?
+            // while the file is there, Git takes longer than anybody waits
+            let slow = "$root/slow"
+            let git = sys.which("git", t.variables) ?? ""
+            sys.write_new("$root/ssh/git", std.bytes.of_str("#!/bin/sh\n[ -e '$slow' ] && sleep 60\nexec '$git' \"$$@\"\n"), 0o755)?
+            let first = t.program([])?
+            t.you("#product", SLOWLY.replace("next run\n", "next run\ntouch \"$$SCRIPTED/again\"; sleep 1000\nnext run\n"))
+            t.until("SELECT 1 FROM ticket")
+            t.you("#1", "Yes")
+            until_begun(t)
+            assert first.stops() == 0 && tests.local.there("$root/docker").is_empty() && is_half_saved(t)
+            sys.remove_file("$root/out")?
+            let second = t.program([])?
+            until_there(t, "again")
+            std.sys.write_text(slow, "") ?? ()
+            second.signals(sys.INT)
+            t.until_said("Stopping")
+            let asked = std.sys.Clock.now()
+            second.signals(sys.INT)
+            let code = second.ends()
+            sys.remove_file(slow)?
+            assert code == 130 && std.sys.Clock.now() - asked < 10000000000 && !tests.local.there("$root/docker").is_empty()
+            let third = t.program([])?
+            t.until_done(1)
+            assert third.stops() == 0 && tests.local.there("$root/docker").is_empty()
+            assert t.all("SELECT how FROM run WHERE role = 'coder' ORDER BY id") == ["interrupted", "interrupted", "handed_in"]
+        }?
+    }
+}
+
+@tag("slow")
+test "[R1.2-4] a second serve says where the first is" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("serve") { root =>
+            let t = tests.swarms.there(root, tests.swarms.How {})?
+            let first = t.program([])?
+            t.until_said("starts. Ctrl-C")
+            let other = t.program([]) catch { e => {
+                let _ = first.stops()
+                fail e
+            } }
+            assert other.ends() == 1
+            let line = (sys.read_text("$root/out") ?? "").lines().find({ one => one.contains("is in use by") }) ?? ""
+            let machine = (sys.read_text("/proc/sys/kernel/hostname") ?? "").trim()
+            for part in ["${first.pid()}", machine, "`swarmcafe serve`", "Ctrl-C"] { assert (if line.contains(part) { "" } else { "$part isn't in $line" }) == "" }
+            assert first.stops() == 0
+        }?
+    }
+}
+
+@tag("slow")
+test "the swarm starts again when it breaks" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("serve") { root =>
+            let t = tests.swarms.there(root, tests.swarms.How {})?
+            let its = t.program([("SWARM_TRAP_AT", "taken:shop")])?
+            t.you("#product", "I'd like a cart")
+            t.until("SELECT 1 FROM ticket")
+            t.you("#1", "Yes")
+            t.until_done(1)
+            assert its.stops() == 0
+            let said = sys.read_text("$root/out")?
+            assert said.contains("The swarm broke in the project shop, there is a mistake in it. It starts again and goes on from here.")
+        }?
+    }
+}
+
+@tag("slow")
+test "a project that breaks it twice in a row is left out until the next start, and the others go on" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("serve") { root =>
+            let t = tests.together.there(root, ["shop", "web"])?.t
+            let web = tests.swarms.There { home: t.home.of.project("web"), project: tests.project.Project { path: "$root/web" }, ..t.clone() }
+            let its = t.program([("SWARM_TRAP_ALWAYS", "session taken:shop")])?
+            t.you("#product", "I'd like a cart")
+            t.until_said("It starts without that one.")
+            t.until_said("doesn't run: The swarm broke in it twice in a row")
+            assert t.told().any({ one => one.contains("The project shop doesn't run:\nThe swarm broke in it twice in a row, so it goes on without it.") })
+            web.you("#product", "I'd like a cart")
+            web.until("SELECT 1 FROM ticket")
+            web.you("#1", "Yes")
+            web.until_done(1)
+            assert web.project.git(["log", "--format=%s", "main"]).lines().len() > 1
+            assert t.all("SELECT 1 FROM ticket").is_empty() && !t.told().any({ one => one.contains("The project web doesn't run") })
+            assert its.stops() == 0
+            let again = t.program([])?
+            t.until("SELECT 1 FROM ticket")
+            assert again.stops() == 0
+        }?
+    }
+}
+
+@tag("slow")
+test "what the swarm refuses is said and removed" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("serve") { root =>
+            let t = tests.swarms.there(root, tests.swarms.How {})?
+            t.serves() { =>
+                // the channel can be gone, for example, since the file was written
+                t.you("#sales", "Any\nnews?")
+                projects.letters.put(t.home.chat(), projects.letters.packed(.React(chat.React { id: "2", author: "human", message: 999, emoji: "👍" }), false), "2") ?? ()
+                let place = core.Place { channel: .Some("general"), thread: .Some(999) }
+                projects.letters.put(t.home.chat(), projects.letters.packed(.Seen(chat.Seen { id: "3", place, until: 999 }), false), "3") ?? ()
+                t.you("#general", "Hello")
+                t.until("SELECT 1 FROM chat_message WHERE text = 'Hello'")
+            }
+            assert sys.names_in(t.home.chat())?.is_empty() && t.all("SELECT text FROM chat_message WHERE author = 'human'") == ["Hello"]
+            let said = std.text.join(t.said(), "\n")
+            for part in [
+                "your message isn't taken, since there is no channel #sales", ": Any\nnews?", "your reaction 👍 isn't taken, since there is no message 999", "what you have read isn't saved, since "
+            ] { assert (if said.contains(part) { "" } else { "$part isn't in $said" }) == "" }
+        }?
+    }
+}

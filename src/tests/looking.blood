@@ -1,0 +1,98 @@
+/// What is said about GitHub's settings and the roles, and what keeps a project from its start.
+namespace tests.looking
+
+const AT: str = "https://github.com/acme/shop/settings/rules"
+
+/// As the swarm wants it.
+priv fn needs() -> hub.Needs { hub.Needs { approvals: 0, checks: ["test"], up_to_date: true, stale_dismissed: false, methods: [.Rebase], known: true } }
+
+priv fn shop(merge: projects.settings.Merge) -> projects.settings.Repository {
+    projects.settings.Repository { name: "shop", address: "git@github.com:acme/shop.git", branch: "main", merge }
+}
+
+priv fn hints(needs: hub.Needs, approval: flow.Approval) -> Vec<str> { outer.looking.better_on_github(needs, approval, "main", "acme/shop") }
+
+test "a way to merge that the repository doesn't allow" {
+    let only_merge = hub.Needs { methods: [.Merge], ..needs() }
+    let said = outer.looking.wrong_way_to_merge(only_merge, shop(.Rebase), "acme/shop")
+    assert said == ["merge: rebase is something that acme/shop doesn't allow. Set it to commit, or allow rebase merging in https://github.com/acme/shop/settings and in the rules of main"]
+    let linear = hub.Needs { methods: [.Rebase, .Squash], ..needs() }
+    let other = outer.looking.wrong_way_to_merge(linear, shop(.Commit), "acme/shop")
+    assert other.len() == 1 && other[0].contains("commit is something that acme/shop doesn't allow. Set it to rebase, or allow merge commits in https://github.com/acme/shop")
+    // an epic is one commit, so a squash is as good as a rebase
+    let squash = hub.Needs { methods: [.Merge, .Squash], ..needs() }
+    for how in [projects.settings.Merge.Rebase, projects.settings.Merge.Commit] { assert outer.looking.wrong_way_to_merge(squash, shop(how), "acme/shop").is_empty() }
+}
+
+test "what github should better require" {
+    assert hints(needs(), .Nobody).is_empty()
+    let one = hints(hub.Needs { up_to_date: false, ..needs() }, .Nobody)
+    assert one.len() == 1 && one[0].contains("Require branches to be up to date before merging") && one[0].contains(AT)
+    one = hints(hub.Needs { checks: [], ..needs() }, .Nobody)
+    assert one.len() == 1 && one[0].contains("Require status checks to pass") && one[0].contains(AT) && one[0].contains("your machine may be all that tests")
+    one = hints(hub.Needs { approvals: 1, stale_dismissed: true, ..needs() }, .MergeRequest)
+    assert one.len() == 1 && one[0].contains("every push ends the approvals") && one[0].contains("turn off") && one[0].contains(AT)
+}
+
+test "[R7.4-4] approvals on github have to fit the settings" {
+    let wrong = outer.looking.wrong_approval(needs(), .MergeRequest, "main", "acme/shop")
+    assert wrong.len() == 1 && wrong[0].contains("main requires no approvals") && wrong[0].contains(AT) && wrong[0].contains("none or owner")
+    let one_each = hub.Needs { approvals: 1, ..needs() }
+    assert outer.looking.wrong_approval(one_each, .MergeRequest, "main", "acme/shop").is_empty() && hints(one_each, .MergeRequest).is_empty()
+    wrong = outer.looking.wrong_approval(one_each, .Owner, "main", "acme/shop")
+    assert wrong.len() == 1 && wrong[0].contains("main requires approvals on GitHub") && wrong[0].contains("merge_request") && wrong[0].contains(AT)
+    assert outer.looking.wrong_approval(one_each, .Nobody, "main", "acme/shop").is_empty()
+    let hint = hints(one_each, .Nobody)
+    assert hint.len() == 1 && hint[0].contains("every epic waits for them all the same") && hint[0].contains("merge_request")
+}
+
+test "what this sign-in can't see" {
+    let hidden = hub.Needs { known: false, checks: [], ..needs() }
+    let said = hints(hidden, .Nobody)
+    assert said.len() == 1 && said[0].contains("this sign-in can't see all that main requires") && said[0].contains("Somebody who manages the repository") && !said[0].contains("approval")
+    said = hints(hidden, .MergeRequest)
+    assert said.len() == 1 && said[0].contains("at least one approval, since `approval` is merge_request") && said[0].contains(AT)
+    assert outer.looking.wrong_approval(hidden, .MergeRequest, "main", "acme/shop").is_empty()
+}
+
+test "verify can't only run in a ci that nothing requires, and roles that nobody has" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("looking") { folder =>
+            let project = sys.Home.new("$folder/home", "default")?.project("shop")
+            let start = "${projects.settings.project_text([shop(.Rebase)], .None)}\nemployees:\n  - name: Coder\n    role: qa_lead\n    provider: scripted\n    model: script\n"
+            for (place, wrong) in [("machine", false), ("project", true)] {
+                projects.settings.write_project(project, "$start\nwhere: $place\n", .None, [("check", "true\n"), ("verify", "true\n")])?
+                let its = projects.settings.read_now(project, tests.settings.both(), false)?
+                assert outer.looking.verify_runs_nowhere(needs(), its, "acme/shop").is_empty()
+                let said = outer.looking.verify_runs_nowhere(hub.Needs { checks: [], ..needs() }, its, "acme/shop")
+                assert !said.is_empty() == wrong
+                if wrong { assert said[0].contains("where: verify can't run only in the project's CI") && said[0].contains("Require status checks to pass") && said[0].contains("machine") }
+                let missing = outer.looking.missing_roles(project, its)
+                assert missing.len() == 1 && missing[0].contains("nobody is product_manager, dev_lead, coder, ci_agent, and")
+                assert missing[0].contains("    provider: scripted\n    model: script")
+            }
+        }?
+    }
+}
+
+/// Of these: whether it may be tried again and what is said, or empty when it can start.
+priv fn out(looks: Vec<outer.looking.Look>, has_code: bool) -> (bool, str) {
+    match outer.starting.kept_out_by(looks, has_code) {
+        .Some(k) => (k.again, k.said())
+        .None => (false, "")
+    }
+}
+
+test "a project with its code starts without its remotes, and a problem keeps it out" {
+    let away = outer.looking.Look { about: "project", ready: "ready", trouble: .Some(.Away("no route")), at: "example.com" }
+    let refused = outer.looking.Look { about: "sign-in for github", problems: ["it's refused"], trouble: .Some(.SignIn("it's refused")), at: "GitHub" }
+    assert out([away.clone(), refused.clone()], true) == (false, "")
+    let waits = "It waits for a service that it needs before it can start. "
+    assert out([away.clone(), refused.clone()], false) == (true, "${waits}no route\n${waits}it's refused")
+    // nobody would notice this one before something is pushed
+    assert out([outer.looking.Look { noticed: false, ..refused.clone() }], true) == (true, "${waits}it's refused")
+    let wrong = outer.looking.Look { about: "branch", problems: ["there is no main"] }
+    assert out([wrong.clone()], true) == (false, "there is no main")
+    assert out([outer.looking.Look { outside: true, ..wrong.clone() }], true) == (true, "there is no main")
+    for no_reason in [outer.looking.Look { can_wait: true, ..wrong.clone() }, outer.looking.Look { for_all: true, ..wrong.clone() }] { assert out([no_reason.clone()], false) == (false, "") }
+}

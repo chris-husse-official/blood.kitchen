@@ -1,0 +1,291 @@
+/// Trying what an agent hands in: the two gates run as they're run later, check in a container with its tools, and the
+/// whole suite on the machine.
+namespace outer.importing
+
+const LINES: u64 = 12 // of a script that you're told
+
+/// What all imports share. `program`: the words that `sys.run_gate` is reached with here. `base`: the environment of the
+/// whole suite.
+pub struct With {
+    pub looks: outer.looking.Looks
+    pub shared: projects.settings.Shared
+    pub settings: repo.SettingsRepository
+    pub program: Vec<str>
+    pub base: Vec<(str, str)>
+    /// What the lock of a database says about this process.
+    pub holder: str
+    pub chain: store.Chain
+    /// In milliseconds. For so long nothing may come of a repository that is fetched.
+    pub silence: u64 = 30_000
+}
+
+struct SoFar {
+    /// Its agent.
+    role: roles.importer.Imports
+    given: Option<roles.importer.Imported> = .None
+    /// Of what was tried last, by the gate.
+    last: Vec<(str, run.GateRun)> = []
+    /// Nanoseconds that the gates took.
+    waited: i64 = 0
+    /// Why the swarm itself couldn't try it.
+    broke: Option<str> = .None
+}
+
+/// Who works for the agent of one import. `text`: of `project.yaml`, as it's afterwards.
+struct Trying {
+    w: With
+    home: sys.ProjectHome
+    text: str
+    settings: projects.settings.Settings
+    worktrees: repo.Worktrees
+    version: str
+    adopted: Vec<(str, bool)>
+    stop: sys.Stop
+    now: std.sync.Mutex<SoFar>
+}
+
+pub bundle Imports = {
+    outer.Here, projects.adding.Reach, projects.accounts.Connected, projects.stores.Files, run.Turnstile, std.sys.Random, std.tasks.Tasks
+}
+
+fn Trying.close(move t: Trying) {
+    let Trying { now, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move now)
+}
+
+fn Trying.names(t: Trying, adopted: bool) -> Vec<str> { [one.0.clone() for one in t.adopted if one.1 == adopted] }
+
+// ---- what it hands in -----------------------------------------------------------------------------------------------
+
+fn Trying.read(t: Trying, raw: roles.importer.Raw) -> roles.importer.Imported fails { run.Refused } {
+    let wrong: Vec<str> = []
+    let (others, names) = (t.names(false), [one.0.clone() for one in t.adopted])
+    for (gate, script) in [(run.CHECK.clone(), raw.check.clone()), (run.VERIFY.clone(), raw.verify.clone())] {
+        if !others.is_empty() && script == "" {
+            wrong.push("$gate: is empty, and ${projects.listed(others)} has none of its own")
+        } else if script != "" && others.is_empty() {
+            let why = if names.len() == 1 { "the repository is adopted" } else { "all repositories are adopted" }
+            wrong.push("$gate: $why, so leave this empty. Its own `just $gate` runs by itself")
+        }
+    }
+    let unsaid = [name.clone() for name in names if !(raw.needs.any { one => one.0 == name })]
+    if names.len() > 1 && !unsaid.is_empty() { wrong.push("needs: say which other repositories ${projects.listed(unsaid)} needs, with [] for none") }
+    for one in raw.needs { if !names.contains(one.0) { wrong.push("needs.${one.0}: there is no such repository, only ${std.text.join(names, ", ")}") } }
+    for one in flow.order.wrong_needs(names, with_needs(Map.new(), raw.needs)) { wrong.push("needs.${one.0}: ${one.1}") }
+    let gates = projects.yaml.written(roles.json.as_yaml(raw.gates))
+    let texts: Vec<str> = [raw.check.clone(), raw.verify.clone(), raw.requirements.clone(), gates.clone()]
+    texts.append_cloned(raw.missing)
+    for one in raw.support { texts.push(one.1.clone()) }
+    if has_a_secret(texts) { wrong.push(projects.secrets.FOUND.clone()) }
+    let settings = t.settings.clone()
+    let text = if raw.branch_prefix is .Some(prefix) { projects.yaml.changed(t.text, "branch_prefix", .Text(prefix.clone())) } else { t.text.clone() }
+    try { settings = t.w.settings_as(settings.name, text, .Some(gates))? } catch { projects.settings.Wrong { problems } => wrong.append_cloned(problems) }
+    if !wrong.is_empty() { fail run.Refused { problems: wrong } }
+    roles.importer.Imported {
+        check: raw.check.clone()
+        verify: raw.verify.clone()
+        support: raw.support.clone()
+        tools: settings.tools.clone()
+        silence: [(run.CHECK.clone(), settings.gates.check.silence), (run.VERIFY.clone(), settings.gates.verify.silence)]
+        requirements: raw.requirements.clone()
+        missing: raw.missing.clone()
+        branch_prefix: raw.branch_prefix.clone()
+        has_tests: raw.has_tests
+        needs: if names.len() > 1 { raw.needs.clone() } else { [] }
+    }
+}
+
+/// Whether the protected files fit is for you to put right, and told when the project starts.
+fn With.settings_as(w: With, name: str, text: str, gates: Option<str>) -> projects.settings.Settings fails { projects.settings.Wrong } {
+    let about = projects.settings.About { adopted: .None, swarm: .Some(w.looks.home.root.clone()) }
+    projects.settings.read_project(name, text, gates, w.shared, w.looks.providers, about)?
+}
+
+fn has_a_secret(texts: Vec<str>) -> bool { texts.any { one => projects.secrets.has_a_known_one(one) } }
+
+/// What it runs, for you: a few lines of it.
+fn Trying.shown(t: Trying, found: roles.importer.Imported, gate: str) -> str {
+    let all = ["cd $name && just $gate" for name in t.names(true)]
+    for line in (if gate == run.CHECK { found.check } else { found.verify }).lines() {
+        if roles.texts.stripped(line) != "" && !line.trim_start().starts_with("#") { all.push(line.clone()) }
+    }
+    let shown = all.slice(0, std.num.min(LINES, all.len()))
+    if all.len() > LINES { shown.push("…") }
+    std.text.join(shown, "\n")
+}
+
+// ---- the gates ------------------------------------------------------------------------------------------------------
+
+/// What the swarm itself couldn't do.
+enum Broken { Stopped, Why(str) }
+
+fn Trying.tried(t: Trying, given: roles.importer.Imported) -> roles.importer.Tried needs { Imports } {
+    t.now.with { mut n =>
+        n.given = .Some(given.clone())
+        n.last = []
+    }
+    let first = t.gate(run.CHECK)
+    if !first.ok { return first }
+    let second = t.gate(run.VERIFY)
+    roles.importer.Tried { said: "${first.said}\n\n${second.said}", ..second }
+}
+
+fn Trying.whole_suite(t: Trying) -> Option<roles.importer.Tried> needs { Imports } {
+    if t.run_of(run.VERIFY).is_some() { return .None }
+    .Some(t.gate(run.VERIFY))
+}
+
+fn Trying.run_of(t: Trying, gate: str) -> Option<run.GateRun> {
+    t.now.with { mut n =>
+        for one in n.last { if one.0 == gate { return .Some(one.1.clone()) } }
+        Option<run.GateRun>.None
+    }
+}
+
+/// None of the time that it takes is the agent's.
+fn Trying.gate(t: Trying, gate: str) -> roles.importer.Tried needs { Imports } {
+    let begun = std.sys.Clock.now()
+    let given = t.now.with { mut n => n.given.clone() }
+    let done = if given is .Some(its) { try t.tries(gate, its) } else { Result<roles.importer.Tried, Broken>.Err(.Why("nothing was handed in")) }
+    let took = (std.sys.Clock.now() - begun).to_i64()
+    t.now.with { mut n => n.waited += took }
+    match done {
+        .Ok(tried) => tried.clone()
+        .Err(broken) => {
+            let why = match broken { .Stopped => "the import was stopped", .Why(its) => its.clone() }
+            t.now.with { mut n => n.broke = .Some(why.clone()) }
+            roles.importer.Tried { ok: false, said: why }
+        }
+    }
+}
+
+/// On a copy of the code that nobody has changed. The agent can't write there.
+fn Trying.tries(t: Trying, gate: str, given: roles.importer.Imported) -> roles.importer.Tried needs { Imports } fails { Broken } {
+    let files = gate_files(given)
+    try {
+        let checkout = t.put_there(files)?
+        let folder = checkout.folder.clone()
+        let settings = with_gates(t.settings, given)
+        let there = run.gates_in(t.with_texts(files)?, settings, t.w.looks.home.folder())?
+        let before = t.worktrees.tree_of(folder)?
+        let number = sys.parts(next(t.home.gates(), ".log")?).1.strip_suffix(".log") ?? ""
+        let wanted = run.GateWanted { gate: gate.clone(), folder: if there.beside { folder.clone() } else { checkout.path.clone() }, tree: before.clone(), number, what: "its import", order: (0, 0, 0) }
+        let ran = if gate == run.VERIFY { t.runs(settings, there, wanted, .None)? } else {
+            t.in_container(settings, there, wanted) catch {
+                run.BuildFailed { said } => return roles.importer.Tried { ok: false, said: "The image can't be built from `tools`, so check didn't run.\n\n$said" }
+                _ => ?
+            }
+        }
+        if ran.why == run.STOPPED { fail Broken.Stopped }
+        if ran.why == run.BROKE { return roles.importer.Tried { ok: false, said: "$gate couldn't run to its end, so there is no result.\n\n${run.output(ran)}" } }
+        t.now.with { mut n => n.last.push((gate.clone(), ran.clone())) }
+        let said = "$gate ${if ran.ok { "passed" } else { "failed" }} after ${long(ran.seconds)}.\n\n${run.output(ran)}".trim_end().clone()
+        let changed = t.changed(folder, before, files)?
+        if !changed.is_empty() {
+            let names = std.text.join(["- $name" for name in changed], "\n")
+            said = "$said\n\nThese files changed while $gate ran:\n\n$names\n\nNeither gate may do that. Let it work on a copy."
+        }
+        roles.importer.Tried { ok: ran.ok && changed.is_empty(), said, failed: !ran.ok, changed: !changed.is_empty() }
+    } catch {
+        projects.settings.Wrong { problems } => fail Broken.Why(std.text.join(problems, "; "))
+        std.sys.IoError { path, kind } => fail Broken.Why("$path: $kind")
+        run.ContainersFailed { why } => fail Broken.Why(why)
+        repo.Failed.Stopped { .. } => fail Broken.Stopped
+        repo.Failed.Git { why } => fail Broken.Why(repo.in_one_line(why))
+        Broken.Stopped => fail Broken.Stopped
+        Broken.Why(why) => fail Broken.Why(why)
+        failed => fail Broken.Why(failed.why())
+    }
+}
+
+fn Trying.in_container(t: Trying, settings: projects.settings.Settings, there: run.GatesThere, wanted: run.GateWanted) -> run.GateRun needs { Imports } fails {
+    run.BuildFailed
+    run.ContainersFailed
+    std.sys.IoError
+} {
+    let without = projects.settings.Tools { caches: [], ..there.tools.clone() }
+    let room = run.Thinker.new(run.ThinkerAt {
+        whose: run.Whose { swarm: t.home.of.name.clone() }
+        name: "coder-import-${t.home.name}"
+        folder: std.path.join(t.home.agents(), "check")
+        caches: t.home.ci_caches()
+        tools: there.tools.clone()
+        sees: run.what_it_sees(t.home, settings, without, true)?
+        image: .Some(run.whose(t.home)) // its images go with the project
+    })
+    defer room.close()
+    defer room.stop()
+    room.lent({ container => t.runs(settings, there, wanted, .Some(container.clone()))? })?
+}
+
+fn Trying.runs(t: Trying, settings: projects.settings.Settings, there: run.GatesThere, wanted: run.GateWanted, container: Option<run.Container>) -> run.GateRun needs { Imports } fails { std.sys.IoError } {
+    let gates = run.Gates { machine: run.machine.Machine { folder: t.home.folder(), base: t.w.base.clone() }, program: t.w.program.clone(), slots: t.w.shared.slots }
+    let crew = run.Crew.new(t.home, settings)
+    defer crew.close()
+    provide { run.NoNews } { gates.run(crew, there, wanted, container, .None, t.stop)? }
+}
+
+// ---- the files ------------------------------------------------------------------------------------------------------
+
+fn has_scripts(files: Vec<(str, str)>) -> bool { files.any { one => one.0 == run.CHECK || one.0 == run.VERIFY } }
+
+fn text_in(files: Vec<(str, str)>, name: str) -> Option<str> {
+    for one in files { if one.0 == name { return .Some(one.1.clone()) } }
+    .None
+}
+
+fn Trying.with_texts(t: Trying, files: Vec<(str, str)>) -> run.GateFiles needs { repo.Here } fails { repo.Failed } {
+    let repositories: Vec<(str, Option<str>)> = []
+    for part in t.worktrees.parts(t.version)? { repositories.push((part.name.clone(), t.worktrees.one(part.name).central.text(part.id, repo.ADOPTED)?)) }
+    let settings: Option<run.SettingsFiles> = .None
+    if has_scripts(files) { settings = .Some(run.SettingsFiles { yaml: text_in(files, "gates.yaml"), check: text_in(files, run.CHECK), verify: text_in(files, run.VERIFY) }) }
+    run.GateFiles { repositories, settings }
+}
+
+fn with_gates(settings: projects.settings.Settings, given: roles.importer.Imported) -> projects.settings.Settings {
+    let its = settings.clone()
+    for one in given.silence { if one.0 == run.CHECK { its.gates.check.silence = one.1 } else { its.gates.verify.silence = one.1 } }
+    its.gates.check.place = .Container
+    its.gates.verify.place = .Machine
+    its.tools = given.tools.clone()
+    its
+}
+
+fn Trying.put_there(t: Trying, files: Vec<(str, str)>) -> repo.Checkout needs { repo.Here } fails { repo.Failed, std.sys.IoError } {
+    let checkout = t.worktrees.ci(t.home.ci_worktree(), t.version)?
+    let folder = std.path.join(checkout.folder, repo.GATES)
+    if sys.exists(folder) { sys.remove(folder)? }
+    if has_scripts(files) {
+        for one in files {
+            let path = std.path.join(folder, one.0)
+            sys.make_folders(sys.parts(path).0)?
+            sys.write_whole(path, std.bytes.of_str(one.1), if one.1.starts_with("#!") { 0o755 } else { 0o644 })?
+        }
+    }
+    checkout
+}
+
+fn Trying.changed(t: Trying, checkout: str, before: str, files: Vec<(str, str)>) -> Vec<str> needs { repo.Here } fails { repo.Failed } {
+    let now = t.worktrees.tree_of(checkout)?
+    let found: Vec<str> = if now == before { [] } else { t.worktrees.changed(before, now)? }
+    if t.adopted.len() == 1 { found = ["${t.adopted[0].0}/$name" for name in found] }
+    let folder = std.path.join(checkout, repo.GATES)
+    if !sys.exists(folder) { return found }
+    let there: Vec<str> = [name.clone() for name in sys.all_in(folder) if !sys.is_folder(std.path.join(folder, name))]
+    let others = [name.clone() for name in there if text_in(files, name).is_none()]
+    for one in files {
+        let same = there.contains(one.0) && (std.sys.Fs.read(std.path.join(folder, one.0)) ?? []) == sys.bytes_of(one.1)
+        if !same { others.push(one.0.clone()) }
+    }
+    others.sort()
+    found.append_move(["${repo.GATES}/$name" for name in others])
+    found
+}
+
+/// A file that isn't there yet, for the next one of its kind.
+fn next(folder: str, suffix: str) -> str needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.make_folders(folder)?
+    let number: i64 = 1
+    while sys.exists(std.path.join(folder, "import-$number$suffix")) { number += 1 }
+    std.path.join(folder, "import-$number$suffix")
+}

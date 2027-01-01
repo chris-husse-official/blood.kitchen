@@ -1,0 +1,239 @@
+/// The part of an agent that works on a ticket. The CI agent has its own (ci_agent.blood).
+namespace roles
+
+/// Where it is in its work.
+struct Now {
+    /// What is checked out, with everything of it that was committed since.
+    commit: str = ""
+    checkout: Option<repo.Checkout> = .None
+    brought: roles.coder.Brought = roles.coder.Brought {}
+    misfits: Option<repo.Misfits> = .None
+    conflict: Option<core.Conflict> = .None
+}
+
+/// `shop`: its share of it, which it gives back at the end. `settings`: `settings_of`.
+pub layer run.Part.OnTicket(move shop: std.sync.Shared<run.Shop>, move settings: repo.SettingsRepository, move job: Job): run.Part needs { Here } {
+    let now: std.sync.Mutex<Now> = nowhere()
+    defer no_more(move now, move shop)
+    fn limit() -> i64 { std.sync.Shared.with(shop) { s => limit(job.does, job.ticket.level, s.settings.limits) } }
+    fn in_ci() -> bool { false }
+    fn commands() -> Vec<str> { commands(job.does, job.ticket.level) }
+    fn workplace() -> repo.Checkout fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+        asks(shop, settings, job, now, .Workplace)?.worked()?.checkout()?.0
+    }
+    fn request() -> str fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+        asks(shop, settings, job, now, .Request)?.worked()?.text()?
+    }
+    fn command(verb: str, words: Vec<str>) -> run.channel.Reply fails {
+        run.Refused
+        run.Misused
+        repo.Failed
+        std.sys.IoError
+        lite.Refused
+        store.facts.NoTicket
+    } { asks(shop, settings, job, now, .Command { verb: verb.clone(), words: words.clone() })?.worked()?.reply()? }
+    fn files() -> str fails { repo.Failed } { files_in(shop, job, now)? }
+    fn over(ending: run.Ending) -> () fails { repo.Failed, std.sys.IoError } {
+        ends(shop, job, now, ending)?
+    }
+    fn pause() -> std.json.Value { now.with({ mut n => paused(job, n) }) }
+    fn go_on(kept: std.json.Value, checkout: repo.Checkout) -> () fails { run.Lost, repo.Failed } {
+        let can = goes_on(shop, job, now, kept, checkout)?
+        if !can { fail run.Lost { why: "the conflict isn't there any more" } }
+    }
+}
+
+priv fn nowhere() -> std.sync.Mutex<Now> { std.sync.Mutex.new(Now {}) }
+
+priv fn no_more(move now: std.sync.Mutex<Now>, move shop: std.sync.Shared<run.Shop>) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let _ = std.sync.Mutex.into_inner(move now)
+    run.let_go(move shop)
+}
+
+priv fn files_in(all: std.sync.Shared<run.Shop>, job: Job, now: std.sync.Mutex<Now>) -> str needs { repo.Here } fails { repo.Failed } {
+    std.sync.Shared.with(all) { shop => try files_of(shop, job, now) }?
+}
+
+/// It isn't asked for while a command begins, so it reads what is checked out without waiting for that.
+priv fn files_of(shop: run.Shop, job: Job, now: std.sync.Mutex<Now>) -> str needs { repo.Here } fails { repo.Failed } {
+    if !is_reading(job.does) { return shop.w().tree(job.ticket.epic)? }
+    let .Some(there) = now.with({ mut n => n.checkout.clone() }) else { return "" }
+    shop.w().tree_of(there.folder)?
+}
+
+/// It works in a reading worktree, and nothing there is kept.
+priv fn is_reading(does: Does) -> bool { does is .Plans | .Decides | .Answers | .AnswersAboutEpics }
+
+/// What the database says when something is thrown away or goes on.
+priv fn of_the_core(e: lite.Refused) -> repo.Failed { .Files { why: "$e" } }
+
+priv fn workplace_of(shop: run.Shop, job: Job, mut now: Now) -> repo.Checkout needs { Here } fails { repo.Failed, lite.Refused } {
+    let (w, me) = (shop.w(), job.ticket.clone())
+    let checkout = match job.does {
+        .Builds => roles.coder.workplace(shop, job, mut now.brought)?
+        .Plans => w.reading(w.newest(me.epic, .None)?, .None)?
+        .Decides | .Answers | .AnswersAboutEpics => w.reading(w.newest(me.epic, if me.level == .Task { .Some(me.id) } else { .None })?, .None)?
+        // The branch can be on a newer main than when the last protected file was changed
+        .Starts => {
+            now.commit = w.tip(me.epic)?
+            now.misfits = shop.epics.misfits(me.epic)?
+            w.review(me.epic, now.commit)?
+        }
+        .Solves => {
+            now.conflict = shop.desk.ask({ mut o => o.core.conflict(me.epic)? })?
+            now.commit = w.tip(me.epic)?
+            let .Some(there) = now.conflict else { fail repo.Failed.Git { why: "${core.BUG}: there is no conflict to solve" } }
+            shop.epics.solve(me.epic, there.base)?
+        }
+        _ => {
+            now.commit = me.commit ?? w.tip(me.epic)?
+            w.review(me.epic, now.commit)?
+        }
+    }
+    now.checkout = .Some(checkout.clone())
+    checkout
+}
+
+priv fn request_of(shop: run.Shop, job: Job, now: Now) -> str needs { Here } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let (w, me, who) = (shop.w(), job.ticket.clone(), job.employee.clone())
+    match job.does {
+        .Builds => roles.coder.request(shop, job, now.brought)
+        .Plans => roles.request.plan(who, me, [one.name.clone() for one in w.each], shop.settings.needs())
+        .Starts => roles.request.start(who, me, now.misfits)
+        .ReviewsEpic | .ReviewsTests => roles.shared.review_request(shop, job, now.commit)?
+        .ReviewsCode => {
+            let said = roles.shared.review_request(shop, job, now.commit)?
+            if me.level != .Epic { return said }
+            let names = shop.desk.ask({ mut o => o.core.merges(me.epic)? })?.left
+            if names.len() > 1 { roles.request.with_order(said, names, shop.settings.needs()) } else { said }
+        }
+        .Solves => {
+            let .Some(there) = now.conflict else { return "" }
+            roles.request.conflict(who, me, there, w.called(there.base, there.files)?)
+        }
+        .ChangesStories => roles.request.stories(who, me, shop.desk.ask({ mut o => o.core.agreed_changes(me.epic)? })?)
+        .Decides | .Answers | .AnswersAboutEpics => roles.request.question(who, me)
+        .Fixes => "" // that one has a part of its own
+    }
+}
+
+priv fn asks(all: std.sync.Shared<run.Shop>, settings: repo.SettingsRepository, job: Job, now: std.sync.Mutex<Now>, asked: roles.sharing.Asked) -> roles.sharing.Answer needs { Here } fails { repo.Failed } {
+    let done: Result<roles.sharing.Answer, repo.Failed> = std.sync.Shared.with(all) { shop => try answers(shop, settings, job, now, asked) }
+    done?
+}
+
+priv fn answers(shop: run.Shop, settings: repo.SettingsRepository, job: Job, now: std.sync.Mutex<Now>, asked: roles.sharing.Asked) -> roles.sharing.Answer needs { Here } fails { repo.Failed } {
+    now.with { mut n => try answer_of(shop, settings, job, mut n, asked) }?
+}
+
+priv fn answer_of(shop: run.Shop, settings: repo.SettingsRepository, job: Job, mut now: Now, asked: roles.sharing.Asked) -> roles.sharing.Answer needs { Here } fails { repo.Failed } {
+    try {
+        match asked {
+            .Workplace => .Workplace { checkout: workplace_of(shop, job, mut now)?, copied: .None }
+            .Request => .Request(request_of(shop, job, now)?)
+            .Command { verb, words } => .Reply(command_of(shop, settings, job, mut now, verb, words)?)
+        }
+    } catch {
+        run.Refused { problems, usage } => return .Refused(run.Refused { problems, usage })
+        run.Misused { usage } => return .Misused(run.Misused { usage })
+        std.sys.IoError { path, kind } => return .Files(std.sys.IoError { path, kind })
+        lite.Refused { code, why, name } => return .Core(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => return .NoTicket(store.facts.NoTicket { ticket })
+        _ => ?
+    }
+}
+
+priv fn command_of(shop: run.Shop, settings: repo.SettingsRepository, job: Job, mut now: Now, verb: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    match verb {
+        "message" | "thread" | "search" | "react" => {
+            let me = roles.chatting.Me { name: job.work.employee.clone(), number: job.number, team: shop.settings.team.clone() }
+            roles.chatting.command(shop.desk, me, verb, words)?
+        }
+        "ticket" => roles.shared.ticket(shop.desk, job, words)?
+        "note" => roles.shared.note(shop.desk, job, words)?
+        "ask" => {
+            let has_files = job.does is .Starts | .ReviewsEpic | .ChangesStories
+            roles.shared.ask_after(job, words, if has_files { roles.product_manager.left(shop, job, now.commit)? } else { [] })?
+        }
+        "check" => roles.shared.check(shop, job, words)?
+        "hand-in" => roles.coder.hand_in(shop, job, now.brought, words)?
+        "review" => roles.shared.review(job, now.commit, words, if job.does == .ReviewsEpic { roles.product_manager.left(shop, job, now.commit)? } else { [] })?
+        "answer" => if job.does == .Decides { roles.dev_lead.answer(job, words)? } else { roles.shared.answer(job, words)? }
+        "pass" => roles.shared.pass(job, words)?
+        "plan" => roles.dev_lead.plan(job, words)?
+        "replace" => roles.dev_lead.replace(job, words)?
+        "require" => roles.dev_lead.require(shop, settings, words)?
+        "start" => roles.product_manager.start(shop, job, now.commit, words)?
+        "protect" => {
+            let .Some(there) = now.conflict else { return roles.product_manager.protect(shop, job, mut now.commit, words)? }
+            roles.product_manager.solve(shop, job, now.commit, there, words)?
+        }
+        "agreed" => roles.product_manager.agreed(job, words)?
+        "epic" => if job.does == .ChangesStories { roles.product_manager.write(shop, job, now.commit, words)? } else { roles.product_manager.epic(shop, [], false, words)? }
+        "order" => roles.product_manager.order(words)?
+        "cancel" => roles.product_manager.cancel(words)?
+        "turn-down" => roles.product_manager.turn_down(shop, job, now.commit, words)?
+        _ => fail run.refused("there is no command $verb")
+    }
+}
+
+priv fn ends(all: std.sync.Shared<run.Shop>, job: Job, now: std.sync.Mutex<Now>, ending: run.Ending) needs { Here } fails { repo.Failed } {
+    let there = now.with { mut n => n.clone() }
+    std.sync.Shared.with(all) { shop => try over_of(shop, job, there, ending) }?
+}
+
+priv fn over_of(shop: run.Shop, job: Job, now: Now, ending: run.Ending) needs { Here } fails { repo.Failed } {
+    if job.does == .Builds { return roles.coder.over(shop, job, ending)? }
+    if is_reading(job.does) {
+        if now.checkout is .Some(its) { shop.w().give_back(its) }
+        return
+    }
+    if job.does is .ReviewsCode | .ReviewsTests | .ReviewsEpic {
+        let there = shop.desk.ask({ mut o => o.core.shown(job.ticket.id)? }) catch { lite.Refused { code, why, name } => fail of_the_core(lite.Refused { code, why, name }) }
+        if there is .Some(its) { roles.shared.keep_reviewed(shop.w(), its, job.work.role)? }
+    }
+    shop.w().put_back(job.ticket.epic)?
+}
+
+priv fn paused(job: Job, now: Now) -> std.json.Value {
+    if job.does == .Builds {
+        let its = now.brought.clone()
+        return run.json.object([
+            ("main", run.json.maybe(its.main))
+            ("solution", run.json.maybe(its.extra.solution))
+            ("solved", run.json.texts(its.extra.solved))
+            ("conflicts", run.json.texts(its.conflicts))
+        ])
+    }
+    run.json.object(if is_reading(job.does) { [] } else { [("commit", run.json.text(now.commit))] })
+}
+
+/// Whether it can.
+priv fn goes_on(all: std.sync.Shared<run.Shop>, job: Job, now: std.sync.Mutex<Now>, kept: std.json.Value, checkout: repo.Checkout) -> bool needs { Here } fails { repo.Failed } {
+    let there = Now {}
+    let can = std.sync.Shared.with(all) { shop => try goes_on_in(shop, job, mut there, kept, checkout) }?
+    now.with { mut n => n = there.clone() }
+    can
+}
+
+priv fn goes_on_in(shop: run.Shop, job: Job, mut now: Now, kept: std.json.Value, checkout: repo.Checkout) -> bool needs { Here } fails { repo.Failed } {
+    now.checkout = .Some(checkout.clone())
+    if job.does == .Builds {
+        now.brought = roles.coder.Brought {
+            main: roles.json.maybe_at(kept, "main")
+            extra: repo.Extra { solution: roles.json.maybe_at(kept, "solution"), solved: roles.json.texts_at(kept, "solved") }
+            conflicts: roles.json.texts_at(kept, "conflicts")
+        }
+    }
+    now.commit = roles.json.text_at(kept, "commit")
+    if job.does != .Solves { return true }
+    now.conflict = shop.desk.ask({ mut o => o.core.conflict(job.ticket.epic)? }) catch { lite.Refused { code, why, name } => fail of_the_core(lite.Refused { code, why, name }) }
+    now.conflict.is_some()
+}

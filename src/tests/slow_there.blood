@@ -1,0 +1,225 @@
+/// A remote that holds its answer back only holds up its own project, whatever that is doing: the others still merge.
+namespace tests.together
+
+/// The remote of the shop holds back its first answer, or that to the first fetch.
+const POINTS: [str; 2] = ["the first look", "the first fetch"]
+
+/// A swarm in which only `api` has run, and how many answers the shop needs until this point. `back`: it's asked first
+/// whether it can come back.
+priv fn one_ran(root: str, point: str, back: bool = false, branch: str = "main") -> (Together, i64) needs { Needed, std.tasks.Tasks } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    let g = there(root, ["api"])?
+    g.runs() { g.until_is("api", "ready") }
+    let start = g.asked("api") // which has only started, and is of the same kind
+    let _ = repository(root, "shop", [("swarm.yaml", "check: {}\nverify: {}\n${tests.swarms.TOOLS}\n")])?
+    tests.swarms.configured(g.t.home.of, "shop", [g.remote("shop").address], tests.swarms.How {})?
+    if branch != "main" { g.puts("shop", "project.yaml", g.file("shop", "project.yaml").replace("branch: main", "branch: $branch")) }
+    (g, if point == POINTS[0] { 0i64 } else { start - 1 + (if back { 2i64 } else { 0 }) })
+}
+
+/// While the shop waits for an answer.
+priv fn the_other_one_merges(g: Together) needs { Needed } {
+    g.until("the shop waits and the other one runs") { g.is_waiting("shop") && g.is("api", "ready") }
+    g.builds("api", "Meanwhile", BUILD)
+    assert g.is_waiting("shop")
+}
+
+priv fn it_works(g: Together) needs { Needed } {
+    g.until("both are ready") { g.states() == ["api ready", "shop ready"] }
+    g.builds("shop", "Afterwards", BUILD)
+}
+
+/// Whether some Git on this machine still asks the remote of the shop.
+priv fn still_asks(g: Together) -> bool needs { Needed } {
+    let mark = "${g.t.root}/shop"
+    for one in sys.names_in("/proc") ?? [] { if (sys.read_text("/proc/$one/cmdline") ?? "").contains(mark) { return true } }
+    false
+}
+
+priv fn comes_back(g: Together) needs { Needed } {
+    g.until_is("shop", "ready")
+    is_archived(g, "shop")
+}
+
+// ---- before a loop begins -------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a remote that is slow at the start holds nobody else up" {
+    for point in POINTS {
+        provide { Ground } { std.r#test.with_temp_dir("slow") { root =>
+            let (g, answers) = one_ran(root, point)?
+            let runs = "The swarm default is running."
+            let before = g.t.said().filter({ one => one == runs }).len()
+            g.holds("shop", answers)
+            g.runs() {
+                the_other_one_merges(g)
+                assert g.t.said().filter({ one => one == runs }).len() == before
+                g.answers("shop")
+                it_works(g)
+                assert g.t.said().filter({ one => one == runs }).len() == before + 1 && g.told().is_empty()
+            }
+        }? }
+    }
+}
+
+@tag("slow")
+test "a remote that is slow when its project is tried again" {
+    for point in POINTS {
+        provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("slow") { root =>
+            let (g, answers) = one_ran(root, point, false, "next")?
+            g.runs() {
+                g.until("it can't start") { g.states() == ["api ready", "shop wrong"] }
+                let _ = g.one("shop").project.git(["branch", "next"])
+                g.holds("shop", answers)
+                passes(6)
+                the_other_one_merges(g)
+                assert g.is("shop", "wrong")
+                g.answers("shop")
+                g.until_is("shop", "ready")
+                assert g.told().len() == 1
+            }
+        }? } }
+    }
+}
+
+@tag("slow")
+test "a remote that is slow when its project is unarchived" {
+    for point in POINTS {
+        provide { Ground } { std.r#test.with_temp_dir("slow") { root =>
+            let (g, answers) = one_ran(root, point, true)?
+            g.runs() {
+                comes_back(g)
+                g.holds("shop", answers)
+                g.does(.Unarchive, "shop")
+                the_other_one_merges(g)
+                assert g.is("shop", if point == POINTS[0] { "archived" } else { "ready" })
+                if point == POINTS[0] { g.does(.Unarchive, "shop") } // to say it twice changes nothing
+                g.answers("shop")
+                it_works(g)
+                assert g.times("shop stays archived") == 0
+            }
+        }? }
+    }
+}
+
+// ---- the swarm ends meanwhile ---------------------------------------------------------------------------------------
+
+@tag("slow")
+test "stopped while its remote is asked, and unarchived" {
+    for point in POINTS {
+        provide { Ground } { std.r#test.with_temp_dir("slow") { root =>
+            let (g, answers) = one_ran(root, point, true)?
+            let begun = 0u64
+            g.runs() {
+                comes_back(g)
+                g.holds("shop", answers)
+                g.does(.Unarchive, "shop")
+                g.until("it waits") { g.is_waiting("shop") }
+                begun = std.sys.Clock.now()
+            }
+            assert std.sys.Clock.now() - begun < 8000000000 && !still_asks(g)
+            g.answers("shop")
+            g.runs() {
+                it_works(g) // it goes on by itself
+                assert g.told().is_empty()
+            }
+        }? }
+    }
+}
+
+@tag("slow")
+test "killed while its remote is asked" {
+    for what in ["start", "unarchive"] {
+        provide { Ground } { std.r#test.with_temp_dir("slow") { root =>
+            let g = there(root, ["api", "shop"])?
+            g.runs() {
+                g.until("both are ready") { g.states() == ["api ready", "shop ready"] }
+                if what == "unarchive" { is_archived(g, "shop") }
+            }
+            g.holds("shop")
+            let its = g.t.unwatched()?
+            if what == "unarchive" {
+                g.until("it's up") { (sys.read_text("$root/out") ?? "").contains("is running.") }
+                g.does(.Unarchive, "shop")
+            }
+            g.until("it waits") { g.is_waiting("shop") }
+            its.signals(sys.KILL)
+            assert its.ends() == -sys.KILL
+            sys.remove_file("$root/ssh/waits-shop")?
+            g.runs() {
+                the_other_one_merges(g)
+                assert g.is("shop", if what == "unarchive" { "archived" } else { "ready" })
+                g.answers("shop")
+                it_works(g)
+                assert g.told().is_empty()
+            }
+        }? }
+    }
+}
+
+// ---- a loop that ends -----------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a merge that waits for its remote when its loop has to end" {
+    for how in ["delete", "unarchive", "error"] {
+        provide { Ground } { std.r#test.with_temp_dir("slow") { root =>
+            let g = there(root, ["api", "shop"])?
+            g.runs() {
+                g.until("both are ready") { g.states() == ["api ready", "shop ready"] }
+                g.waits_at("merge begins", "shop")
+                let epic = g.epic("shop", "First", BUILD)
+                g.until_there()
+                g.holds("shop")
+                g.goes_on()
+                g.until("the merge waits") { g.is_waiting("shop") }
+                if how == "error" {
+                    // the loop can't read it any more
+                    if (try lite.open(g.t.home.database())) is .Ok(db) {
+                        db.script("PRAGMA foreign_keys = OFF; DROP TABLE chat_wake;") ?? ()
+                        db.close()
+                    }
+                    g.until_is("shop", "wrong")
+                } else {
+                    g.does(.Archive, "shop")
+                    g.until_is("shop", "archived")
+                    g.does(if how == "delete" { .Delete } else { .Unarchive }, "shop")
+                }
+                g.builds("api", "Meanwhile", BUILD)
+                assert g.is_waiting("shop") && g.names().contains("shop")
+                g.answers("shop")
+                match how {
+                    "delete" => {
+                        g.until("it's gone") { g.states() == ["api ready"] }
+                        assert !sys.exists(g.t.home.folder())
+                    }
+                    "error" => {
+                        assert g.is("shop", "wrong") && g.told().len() == 1
+                    }
+                    _ => {
+                        g.until_is("shop", "ready")
+                        g.until_done("shop", epic)
+                        assert g.told().is_empty()
+                    }
+                }
+            }
+        }? }
+    }
+}
+
+@tag("slow")
+test "a backup of the settings that never answers holds no project up" {
+    provide { Ground } { std.r#test.with_temp_dir("slow") { root =>
+        let g = there(root, ["api", "shop"])?
+        sys.make_folders("$root/backup")?
+        let _ = tests.project.git_in("$root/backup", ["init", "--quiet", "--bare", "--initial-branch=main"])
+        let shared = g.t.home.of.shared()
+        sys.write(shared, std.bytes.of_str("${sys.read_text(shared)?}\nbackup: ssh://git@example.com$root/backup\n"))?
+        g.holds("backup")
+        g.runs() {
+            g.until("it's pushed") { g.is_waiting("backup") }
+            g.builds("api", "Meanwhile", BUILD)
+            assert g.is_waiting("backup") && g.told().is_empty()
+            g.answers("backup")
+        }
+        assert g.told().is_empty()
+    }? }
+}

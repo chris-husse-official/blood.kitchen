@@ -1,0 +1,571 @@
+/// What each setting means, what is refused when the settings are read, and how the files belong together.
+namespace tests.settings
+
+/// A second provider, so that there is something to choose.
+pub fn both() -> Vec<projects.providers.Provider> {
+    let all = projects.providers.real()
+    all.push(projects.providers.Provider {
+        name: "scripted"
+        models: ["script"]
+        efforts: []
+        secret_variable: "SCRIPTED_TOKEN"
+        cheapest: projects.providers.Model { provider: "scripted", name: "script", effort: .None }
+    })
+    all
+}
+
+priv fn text(of: str) -> projects.yaml.Value { .Text(of.clone()) }
+
+priv fn number(of: i64) -> projects.yaml.Value { .Int(of) }
+
+priv fn maybe(of: Option<str>) -> projects.yaml.Value { if of is .Some(one) { .Text(one.clone()) } else { .Null } }
+
+priv fn model(m: projects.providers.Model) -> projects.yaml.Value { .List([text(m.provider), text(m.name), maybe(m.effort)]) }
+
+priv fn gate(g: projects.settings.Gate) -> projects.yaml.Value {
+    let place = match g.place {
+        .Container => "container"
+        .Machine => "machine"
+        .Project => "project"
+    }
+    .List([maybe(g.command), number(g.slots), number(g.silence), text(place)])
+}
+
+/// All of it in one line, as the cases have it.
+priv fn told(s: projects.settings.Settings, shared: projects.settings.Shared) -> str {
+    let repositories: Vec<projects.yaml.Value> = []
+    for one in s.repositories {
+        let needs: projects.yaml.Value = if one.needs is .Some(all) { projects.yaml.texts(all) } else { .Null }
+        repositories.push(.List([text(one.name), text(one.address), text(one.branch), text(one.merge.word()), needs]))
+    }
+    let approval = match s.approval {
+        .Nobody => "none"
+        .Owner => "owner"
+        .MergeRequest => "merge_request"
+    }
+    let l = s.limits
+    let all: Vec<projects.yaml.Value> = [
+        text(s.name)
+        .List(repositories)
+        if s.author is .Some(who) { projects.yaml.texts([who.name.clone(), who.address.clone()]) } else { .Null }
+        text(s.branch_prefix)
+        projects.yaml.texts(s.protected)
+        text(approval)
+        model(s.transitions)
+        .List([.List([text(one.name), text(one.role), model(one.model), text(one.personality)]) for one in s.employees])
+        .List([.List([text(one.0), projects.yaml.texts(one.1)]) for one in s.team.channels])
+        .List([projects.yaml.texts([one.name.clone(), one.role.clone(), one.tag.clone()]) for one in s.team.members])
+        number(s.team.limit)
+        .List([number(l.coders), number(l.coder), number(l.answer), number(l.plan), number(l.ci), number(l.thread_messages)])
+        .List([gate(s.gates.check), gate(s.gates.verify)])
+        .List([
+            text(s.tools.base)
+            projects.yaml.texts(s.tools.setup)
+            .List([projects.yaml.texts([one.0.clone(), one.1.clone()]) for one in s.tools.caches])
+        ])
+        .List([
+            model(shared.assistant)
+            model(shared.importer)
+            maybe(shared.backup)
+            .List([number(shared.slots.check), number(shared.slots.verify)])
+        ])
+        projects.yaml.texts(s.missing_roles())
+    ]
+    projects.yaml.shown(.List(all))
+}
+
+priv fn names(given: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = []
+    if given is .List(items) { for i in 0..items.len() { all.push(items[i].as_str() ?? "") } }
+    all
+}
+
+/// The files of a case, read as they are.
+priv fn read(one: std.json.Value) -> str fails { NotFound } {
+    let files = one.get("files")?
+    let texts = names(files)
+    let providers = if one.get("both")?.as_bool() == .Some(true) { both() } else { projects.providers.real() }
+    let adopted = one.get("adopted")?
+    let about = projects.settings.About {
+        adopted: if adopted is .List(_) { .Some(names(adopted)) } else { .None }
+        swarm: one.get("swarm")?.as_str()
+        folders: one.get("folders")?.as_bool() == .Some(true)
+    }
+    try {
+        let shared = projects.settings.read_shared(texts[0], providers)?
+        let name = one.get("name")?.as_str() ?? ""
+        told(projects.settings.read_project(name, texts[1], .Some(texts[2].clone()), shared, providers, about)?, shared)
+    } catch {
+        projects.settings.Wrong { problems } => std.text.join(problems, "\n")
+        _ => ?
+    }
+}
+
+/// The settings of the project `shop` at https://github.com/acme/shop, with these lines in the file as well.
+pub fn made(lines: str) -> projects.settings.Settings fails { projects.settings.Wrong } {
+    made_of("repositories: [{name: shop, address: 'https://github.com/acme/shop'}]\n$lines", "", "")?
+}
+
+pub fn made_of(project: str, gates: str, shared: str) -> projects.settings.Settings fails { projects.settings.Wrong } {
+    let providers = both()
+    let there = projects.settings.read_shared(shared, providers)?
+    projects.settings.read_project("shop", project, .Some(gates.clone()), there, providers, projects.settings.About { adopted: .None })?
+}
+
+/// Everything that is wrong with them.
+priv fn problems(project: str, gates: str) -> Vec<str> {
+    try {
+        let _ = made_of(project, gates, "")?
+        []
+    } catch { projects.settings.Wrong { problems } => problems }
+}
+
+priv fn cases() -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let file = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/tests/settings.jsonl.gz")
+    let all = std.compress.gzip.decompress(std.sys.Fs.read(file)?, 100_000_000)?.to_str()?
+    [std.json.Value.parse(line)? for line in all.lines()]
+}
+
+test "any settings are read as before, or have the same problems in the same places" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for one in cases()? {
+            if one.get_view("files").is_none() { continue }
+            let said = one.get("said")?
+            let expected = said.as_str() ?? std.text.join(names(said), "\n")
+            std.test.assert_eq_str(one.get("files")?.encode(), read(one)?, expected)
+            count += 1
+        }
+        assert count >= 600
+    }
+}
+
+test "any address is seen as before: a folder, on GitHub, or with a password in it" {
+    provide { std.sys.Host } {
+        for one in cases()? {
+            if one.get_view("address").is_none() { continue }
+            let address = one.get("address")?.as_str() ?? ""
+            let secret = projects.address.has_secret(address)
+            let found = "${projects.address.is_folder(address)} ${secret ?? false} ${secret.is_none()} ${repo.github_repository(address) ?? ""}"
+            let expected = one.get("secret")?
+            let github = one.get("github")?.as_str() ?? ""
+            let its = "${one.get("folder")?.as_bool() ?? false} ${expected.as_bool() ?? false} ${expected.as_bool().is_none()} $github"
+            std.test.assert_eq_str(address, found, its)
+        }
+    }
+}
+
+priv fn claude(name: str, effort: str) -> projects.providers.Model {
+    projects.providers.Model { provider: "claude", name: name.clone(), effort: if effort.is_empty() { .None } else { .Some(effort.clone()) } }
+}
+
+const SHOP: str = "repositories: [{name: shop, address: 'https://github.com/acme/shop'}]\n"
+const TWO: str = "repositories: [{name: web, address: 'https://github.com/acme/web'}, {name: api, address: 'ssh://git@example.com/acme/api'}]\n"
+
+/// All of it, in the order in which it's said.
+priv fn is_wrong(project: str, gates: str, says: Vec<str>) needs { std.test.Asserts } {
+    let found = problems(project, gates)
+    std.test.assert_eq_str(project, "${found.len()}", "${says.len()}")
+    for i in 0..says.len() { assert found[i].contains(says[i]) }
+}
+
+test "[R8.1-2] the default files are valid, and say the same as none" {
+    let s = made("")?
+    let one = s.repository()
+    assert one.branch == "main" && one.merge == .Rebase && one.needs.is_none() && s.author.is_none()
+    assert s.branch_prefix == "swarm/" && s.protected.is_empty() && s.approval == .Nobody
+    assert s.transitions == claude("sonnet", "low")
+    assert s.limits == projects.settings.Limits { coders: 2, coder: 60, answer: 15, plan: 30, ci: 180, thread_messages: 50 }
+    assert s.gates.check == projects.settings.Gate { command: .Some("just check"), slots: 1, silence: 10, place: .Container }
+    assert s.gates.verify == projects.settings.Gate { command: .None, slots: 1, silence: 30, place: .Machine }
+    assert s.tools == projects.settings.Tools { base: "debian:trixie-slim", setup: [], caches: [] }
+    assert s.tools == projects.settings.usual_tools()
+    let project = projects.settings.PROJECT.replace("repositories: []", SHOP.replace("\n", ""))
+    let there = made_of(project, projects.settings.GATES_YAML, projects.settings.SHARED)?
+    assert there == s
+    let real = projects.providers.real()
+    assert projects.settings.read_shared(projects.settings.SHARED, real)? == projects.settings.read_shared("", real)?
+}
+
+test "[R2.2-2] [R2.2-3] a difficulty picks the default provider's model" {
+    let high = claude("fable", "high")
+    let medium = claude("opus", "high")
+    let found = ["${one.name}/${one.role}/${one.model == high}/${one.model == medium}" for one in made("")?.employees]
+    assert found == [
+        "product manager/product_manager/true/false", "dev lead/dev_lead/true/false", "coder/coder/false/true"
+        "QA lead/qa_lead/true/false", "CI agent/ci_agent/false/true"
+    ]
+    let other = "default_provider: scripted\ntransitions: script\nproviders: {claude: {}, scripted: {difficulties: {medium: script, high: script}}}\n"
+    for one in made(other)?.employees { assert one.model.provider == "scripted" && one.model.effort.is_none() }
+}
+
+test "a model for transitions that is left out is the provider's cheapest" {
+    assert made("default_provider: scripted\nemployees: []")?.transitions.name == "script"
+    is_wrong("${SHOP}transitions: gpt", "", ["transitions: claude has no model 'gpt', only fable, opus, sonnet, haiku"])
+}
+
+test "[R2.1-8] an employee can have a personality" {
+    let ada = "employees: [{name: Ada, role: coder, difficulty: low, personality: "
+    assert made("$ada' Patient, and likes tables '}]")?.employees[0].personality == "Patient, and likes tables"
+    assert made("")?.employees[0].personality == ""
+    is_wrong("$SHOP${ada}3}]", "", ["employees[0].personality: 3 isn't text"])
+}
+
+test "all roles that nobody has are named" {
+    let s = made("employees: [{name: Ada, role: coder, difficulty: low}]")?
+    assert s.missing_roles() == ["product_manager", "dev_lead", "qa_lead", "ci_agent"]
+    assert made("")?.missing_roles().is_empty()
+}
+
+test "[R7.4-4] you or your colleagues can approve every merge" {
+    assert made("approval: owner")?.approval == .Owner
+    assert made("approval: merge_request")?.approval == .MergeRequest
+    let elsewhere = "repositories: [{name: shop, address: 'ssh://git@example.com/shop'}]\napproval: merge_request"
+    is_wrong(elsewhere, "", ["approval: 'merge_request' is for a project on GitHub"])
+}
+
+test "[R7.4-1] merge is rebase or commit" {
+    let one = "repositories: [{name: shop, address: 'https://github.com/acme/shop', merge: "
+    assert made_of("${one}commit}]", "", "")?.repository().merge == .Commit
+    is_wrong("${one}squash}]", "", ["repositories[0].merge: there is no 'squash', only rebase, commit"])
+}
+
+test "[R2.2-1] [R2.2-4] any provider and model, and a model needs its provider" {
+    let two = "employees: [{name: Ada, role: coder, provider: claude, model: fable xhigh}, {name: Bob, role: coder, provider: scripted, model: script}]"
+    let all = made(two)?.employees
+    assert all[0].model == claude("fable", "xhigh") && all[1].model.provider == "scripted"
+    is_wrong("${SHOP}employees: [{name: Ada, role: coder, model: opus}]", "", ["employees[0]: model needs provider beside it"])
+}
+
+test "[R9.2-1, R9.3-3] protected files come from the settings, and only of an adopted repository" {
+    assert made("protected: ['docs/design/**', LICENSE]")?.protected == ["docs/design/**", "LICENSE"]
+    is_wrong("${TWO}protected: ['docs/**']", "", ["protected[0]: 'docs/**' has to begin with the name of a repository, only web, api"])
+    let shared = projects.settings.read_shared("", both())?
+    let why = try {
+        let about = projects.settings.About { adopted: .Some(["web"]) }
+        let text = "${TWO}protected: ['web/docs/**', 'api/docs/**']"
+        let _ = projects.settings.read_project("shop", text, .None, shared, both(), about)?
+        ""
+    } catch { projects.settings.Wrong { problems } => std.text.join(problems, "\n") }
+    assert why == "shop/project.yaml: protected[1]: api is only imported, so adopt it first"
+}
+
+test "[R8.5-1] [R8.5-3] [R8.5-2] where the whole suite runs" {
+    assert made("where: project")?.gates.verify.place == .Project && made("where: project")?.gates.check.place == .Container
+    is_wrong("${TWO}where: project", "", ["where: 'project' is for a project with one repository, since no repository's own CI has all"])
+    let said = "shop/gates/gates.yaml: verify.where: isn't allowed here, only you change that, in project.yaml"
+    is_wrong(SHOP, "verify: {where: project}", [said])
+}
+
+test "[R3.1-1] [R3.1-2] channels and who is in them" {
+    let team = made("")?.team
+    let everyone: Vec<str> = ["product manager", "dev lead", "coder", "QA lead", "CI agent"]
+    assert team.channels == [
+        ("general", everyone.clone()), ("product", ["product manager"])
+        ("dev", ["dev lead", "coder", "QA lead", "CI agent"]), ("instructions", [])
+    ]
+    assert team.members[3].tag == "qa-lead" && team.limit == 50
+    let own = made_of("${SHOP}channels: {help-2: [coder, dev lead, coder]}", "", "limits: {thread_messages: 7}")?.team
+    assert own.channels == [("general", everyone), ("help-2", ["coder", "dev lead"]), ("instructions", [])]
+    assert own.limit == 7
+}
+
+test "the default channels leave out who isn't there" {
+    let left = "employees: [{name: dev lead, role: coder, difficulty: low}, {name: coder, role: coder, difficulty: low}]\n"
+    let team = made("$left")?.team
+    assert team.channel("product") == .Some([]) && team.channel("dev") == .Some(["dev lead", "coder"])
+    // also when they are written out, beside one of your own
+    let more = made("${left}channels: {product: [product manager], dev: [dev lead, coder, QA lead, CI agent], extra: [coder]}")?.team
+    assert more.channel("product") == .Some([])
+    assert more.channel("dev") == .Some(["dev lead", "coder"]) && more.channel("extra") == .Some(["coder"])
+    is_wrong("$SHOP${left}channels: {dev: [coder, CI agent]}", "", ["channels.dev[1]: there is no employee 'CI agent', only dev lead, coder"])
+}
+
+test "what repositories need of each other" {
+    let some = "repositories: [{name: web, address: 'https://example.com/web', needs: [api]}, {name: api, address: 'https://example.com/api', needs: []}, {name: old, address: 'https://example.com/old'}]"
+    let s = made_of(some, "", "")?
+    assert (s.needs().get_cloned("web") ?? []) == ["api"] && s.needs().get_cloned("api").is_some() && s.needs().len() == 2
+    let written = projects.settings.repositories_of(s.repositories)
+    let text = projects.yaml.written(projects.yaml.group([("repositories", written)]))
+    assert made_of(text, "", "")?.repositories == s.repositories
+    if projects.yaml.read(text)?.get("repositories") is .Some(all) && all is .List(each) {
+        for i in 0..3 { assert projects.settings.repository_from(each[i]) == .Some(s.repositories[i].clone()) }
+    }
+}
+
+test "everything wrong is told together" {
+    let all = problems("${SHOP}colour: red\napproval: boss", "check: {silence_minutes: 0}")
+    let places = [std.text.join([part.clone() for part in std.text.splitn(one, ": ", 3)[0..2]], " ") for one in all]
+    assert places == ["shop/gates/gates.yaml check.silence_minutes", "shop/project.yaml colour", "shop/project.yaml approval"]
+}
+
+test "a password in an address is hidden, and a folder is no project" {
+    for address in ["https://me:secret@example.com/x", "https://secret@example.com/x", "ssh://a:secret@b/x"] {
+        let one = problems("repositories: [{name: shop, address: '$address'}]", "")
+        assert one.len() == 1 && one[0].contains("repositories[0].address: there is a password in it") && !one[0].contains("secret")
+        let why = try {
+            let _ = projects.settings.read_shared("backup: '$address'", both())?
+            ""
+        } catch { projects.settings.Wrong { problems } => std.text.join(problems, "\n") }
+        assert why.contains("backup: there is a password in it") && !why.contains("secret")
+    }
+    for address in ["/srv/shop", "file:///srv/shop", "./shop", "../shop.git"] {
+        is_wrong("repositories: [{name: shop, address: '$address'}]", "", ["repositories[0].address: a local folder can't be a project. Push it to a remote"])
+    }
+}
+
+test "names of repositories, and what they need of each other, can be wrong" {
+    assert problems("repositories: [{name: '', address: 'https://example.com/web'}]", "")[0].contains("repositories[0].name: ")
+    let web = "{name: web, address: 'https://example.com/web'"
+    let api = "{name: api, address: 'https://example.com/api'"
+    is_wrong("repositories: [$web}, {name: web, address: 'https://example.com/api'}]", "", ["repositories[1].name: 'web' is there twice"])
+    is_wrong("repositories: [$web}, {name: api, address: 'https://example.com/web'}]", "", ["repositories[1]: is the same repository and branch as one before it"])
+    // two branches of one are fine
+    assert made_of("repositories: [$web}, {name: old, address: 'https://example.com/web', branch: old}]", "", "")?.repositories.len() == 2
+    is_wrong("repositories: [$web}, $api, needs: [wbe]}]", "", ["repositories[1].needs: there is no other repository 'wbe', only web"])
+    is_wrong("repositories: [$web, needs: [api]}, $api, needs: [web]}]", "", ["repositories[0].needs: web needs api, api needs web. That is a circle"])
+    assert problems("repositories: [$web, needs: api}, $api}]", "")[0].contains("repositories[0].needs: 'api' isn't a list")
+}
+
+test "[R2.2-1] an employee has one way to its model" {
+    let ada = "${SHOP}employees: [{name: Ada, role: coder"
+    is_wrong("$ada}]", "", ["employees[0]: needs difficulty, or provider and model"])
+    is_wrong("$ada, provider: claude}]", "", ["employees[0]: provider needs model beside it"])
+    let both = "employees[0]: has difficulty beside provider and model, and only one of the two is allowed"
+    is_wrong("$ada, difficulty: medium, provider: claude, model: opus}]", "", [both])
+}
+
+test "everything else comes from the settings too" {
+    let project = "repositories: [{name: shop, address: 'git@example.com:me/shop.git'}]\nauthor: {name: Ada, address: ada@example.com}"
+    let gates = "tools: {setup: [apt-get install -y just], caches: {CARGO_HOME: cargo, /nix: nix, /opt/sdk: sdk}}"
+    let s = made_of(project, gates, "slots: {verify: 3}")?
+    let one = s.repository()
+    assert one.name == "shop" && one.address == "git@example.com:me/shop.git" && one.branch == "main" && one.merge == .Rebase
+    assert s.author is .Some(who) && who.name == "Ada" && who.address == "ada@example.com"
+    assert s.gates.verify == projects.settings.Gate { command: .None, slots: 3, silence: 30, place: .Machine }
+    assert s.tools.setup == ["apt-get install -y just"] && s.tools.caches == [("CARGO_HOME", "cargo"), ("/nix", "nix"), ("/opt/sdk", "sdk")]
+}
+
+test "branches that git allows" {
+    for (main, prefix) in [("release/2.0", "swarm/"), ("x.locked", "x.lock"), ("a-", "a."), ("HEAD/a", "HEAD")] {
+        let s = made_of("repositories: [{name: shop, address: 'https://github.com/acme/shop', branch: '$main'}]\nbranch_prefix: '$prefix'", "", "")?
+        assert s.repository().branch == main && s.branch_prefix == prefix
+    }
+}
+
+test "the tag of an employee" {
+    let team = made("employees: [{name: 'Jörg  Müller', role: coder, difficulty: low}, {name: Dr. Ada, role: coder, difficulty: low}, {name: engineering manager, role: engineering_manager, difficulty: low}]")?.team
+    assert [one.tag.clone() for one in team.members] == ["jörg-müller", "dr.-ada", "engineering-manager"]
+    assert team.tagged("JÖRG-MÜLLER") is .Some(one) && one.tag == "jörg-müller"
+    assert team.tagged("coder").is_none() && team.tagged("human").is_none()
+}
+
+test "a setting of an earlier version is ignored" {
+    assert made_of("${SHOP}name_servers: ['192.168.1.1']", "name_servers: []", "name_servers: x")? == made("")?
+}
+
+// ---- what Claude says -----------------------------------------------------------------------------------------------
+
+priv fn says(line: str) -> str fails { std.json.Bad } {
+    let .Some(one) = projects.providers.trouble(std.json.Value.parse(line)?) else { return "nothing" }
+    let kind = match one.kind {
+        .UsageLimit => "usage_limit"
+        .SignIn => "sign_in"
+        .Passing => "passing"
+    }
+    if one.until is .Some(at) { "$kind until ${store.times.text(at)}" } else { kind }
+}
+
+test "how claude is started, and what a sign-in is tried with" {
+    let claude = projects.providers.claude()
+    assert claude.agent(claude_opus()) == ["--model", "opus", "claude"] && claude.secret_variable == "CLAUDE_CODE_OAUTH_TOKEN"
+    assert claude.cheapest == projects.providers.Model { provider: "claude", name: "sonnet", effort: .Some("low") } && run.ask.TRY == "Reply with OK"
+}
+
+priv fn claude_opus() -> projects.providers.Model { claude("opus", "high") }
+
+test "what claude says when, and everything else is no trouble of the provider" {
+    let cases = [
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32000, \"message\": \"Authentication required\"}}", "sign_in")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"Failed to authenticate. API Error: 401 OAuth access token has expired\", \"data\": {\"errorKind\": \"authentication_failed\"}}}", "sign_in")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator.\", \"data\": {\"errorKind\": \"authentication_failed\"}}}", "sign_in")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"Failed to authenticate. API Error: 403 OAuth token has been revoked\", \"data\": {\"errorKind\": \"authentication_failed\"}}}", "sign_in")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"Your organization has disabled Claude subscription access for Claude Code\", \"data\": {\"errorKind\": \"oauth_org_not_allowed\"}}}", "sign_in")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32003, \"message\": \"You've hit your session limit · resets 6pm\", \"data\": {\"resetsAt\": \"2027-01-01T18:00:00.000Z\", \"errorKind\": \"rate_limit\", \"rateLimit\": {\"status\": \"rejected\", \"resetsAt\": 1798826400, \"rateLimitType\": \"five_hour\"}}}}", "usage_limit until 2027-01-01T18:00:00+00:00")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"errorKind\": \"rate_limit\", \"rateLimit\": {\"status\": \"rejected\", \"resetsAt\": 1798826400, \"rateLimitType\": \"five_hour\"}}}}", "usage_limit until 2027-01-01T18:00:00+00:00")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"errorKind\": \"rate_limit\"}}}", "usage_limit")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"resetsAt\": \"soon\"}}}", "usage_limit")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"You've hit your weekly limit · resets Mon\", \"data\": {\"errorKind\": \"rate_limit\"}}}", "usage_limit")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"API Error: Server is temporarily limiting requests\", \"data\": {\"errorKind\": \"rate_limit\"}}}", "passing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"API Error: Repeated 529 Overloaded errors.\", \"data\": {\"errorKind\": \"overloaded\"}}}", "passing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"API Error: 500 Internal server error\", \"data\": {\"errorKind\": \"server_error\"}}}", "passing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"API Error: Repeated 529 Overloaded errors.\"}}", "passing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32602, \"message\": \"Invalid value for config option effort: huge\"}}", "nothing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32002, \"message\": \"Resource not found\", \"data\": {\"sessionId\": \"x\"}}}", "nothing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"There's an issue with the selected model\", \"data\": {\"errorKind\": \"model_not_found\"}}}", "nothing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"error\": {\"code\": -32603, \"message\": \"Failed to authenticate. API Error: 403 Forbidden\", \"data\": {\"errorKind\": \"authentication_failed\"}}}", "nothing")
+        ("{\"jsonrpc\": \"2.0\", \"id\": 4, \"result\": {\"stopReason\": \"end_turn\"}}", "nothing")
+        ("{\"jsonrpc\": \"2.0\", \"method\": \"session/update\", \"params\": {\"text\": \"Overloaded. You've hit your session limit\"}}", "nothing")
+        ("{\"error\": \"Overloaded\"}", "nothing")
+        ("{\"error\": {\"code\": -32603, \"message\": null, \"data\": \"x\"}}", "nothing")
+        ("{}", "nothing")
+    ]
+    for one in cases { std.test.assert_eq_str(one.0, says(one.0)?, one.1) }
+}
+
+// ---- the files ------------------------------------------------------------------------------------------------------
+
+test "what is written is read" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("settings") { folder =>
+            let home = sys.Home.new(folder, "default")?.project("shop")
+            let one = projects.settings.Repository { name: "shop", address: "https://github.com/acme/shop", branch: "trunk", merge: .Commit }
+            let ada = projects.settings.Person { name: "Jörg", address: "joerg@example.com" }
+            let text = projects.settings.project_text([one.clone()], .Some(ada.clone()))
+            projects.settings.write_project(home, text, .Some("check: {silence_minutes: 3}"), [("verify", "just verify")])?
+            let s = projects.settings.settings_of(home, both(), .None, false)?
+            assert s.repositories == [one] && s.author == .Some(ada) && s.gates.check.silence == 3
+            assert s.gates.check.command == .Some("just check") && s.gates.verify.command == .Some("just verify")
+            assert std.sys.Fs.stat("${home.settings()}/gates/verify")?.mode & 0o777 == 0o755
+            assert std.sys.Fs.read_text("${home.settings()}/project.yaml")?.contains("# any text")
+        }?
+    }
+}
+
+test "a file that is no text, and a mistake in both files" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("settings") { folder =>
+            let home = sys.Home.new(folder, "default")?.project("shop")
+            projects.settings.write_project(home, SHOP, .None, [])?
+            sys.write_whole("${home.settings()}/gates/check", [255], 0o755)?
+            assert refused(home)? == "shop/gates/check: the file isn't text in UTF-8"
+            sys.write_whole("${home.settings()}/project.yaml", std.bytes.of_str("a: ["), 0o644)?
+            sys.write_whole(home.of.shared(), std.bytes.of_str("limits: 3"), 0o644)?
+            let both = refused(home)?
+            assert both.starts_with("shared.yaml: limits: 3 isn't a group of settings\nshop/project.yaml: the file isn't valid YAML in line 1")
+        }?
+    }
+}
+
+priv fn refused(home: sys.ProjectHome) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = projects.settings.settings_of(home, both(), .None, false)?
+        ""
+    } catch {
+        projects.settings.Wrong { problems } => std.text.join(problems, "\n")
+        _ => ?
+    }
+}
+
+test "a new namespace gets the default settings once, and its projects are those with settings" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("settings") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            assert home.projects()?.is_empty() && home.create(projects.settings.SHARED)?
+            assert projects.settings.shared_of(home, both())? == projects.settings.read_shared("", both())?
+            sys.write_whole(home.shared(), std.bytes.of_str("limits: {coders: 5}"), 0o644)?
+            assert !home.create(projects.settings.SHARED)? && projects.settings.shared_of(home, both())?.limits.coders == 5
+            for name in ["shop", "api"] { projects.settings.write_project(home.project(name), SHOP, .None, [])? }
+            sys.make_folders("${home.settings()}/empty")?
+            assert [one.name.clone() for one in home.projects()?] == ["api", "shop"]
+        }?
+    }
+}
+
+/// The last one can be read as JSON, but it has a byte in it that is no text.
+fn all_damaged() -> Vec<Vec<u8>> {
+    let all = [sys.bytes_of(one) for one in ["{\"claude\": \"secret", "[\"secret\"]", "{\"claude\": {\"secret\": 1}}", "secret", "{\"claude\": \"secret"]]
+    all[4].append_copy([0xFFu8, '"', '}'])
+    all
+}
+
+test "damaged sign-ins are refused without their content, and namespaces share none" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("settings") { folder =>
+            let home = sys.Home.new(folder, "shop")?
+            home.save_sign_in("claude", "first")?
+            assert sys.Home.new(folder, "other")?.sign_in("claude")?.is_none()
+            let file = "${home.folder()}/sign-ins.json"
+            for content in all_damaged() {
+                sys.write_whole(file, content, 0o600)?
+                for saves in [false, true] {
+                    let why = try {
+                        if saves { home.save_sign_in("claude", "two")? } else { let _ = home.sign_in("claude")? }
+                        ""
+                    } catch { sys.Damaged { why } => why, _ => ? }
+                    assert why.contains("$file is damaged. Remove it, and sign in again") && why.contains("--namespace shop") && !why.contains("secret")
+                    assert sys.read(file)? == content
+                }
+            }
+        }?
+    }
+}
+
+test "sign-ins are only readable by you" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("settings") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            let file = "${home.folder()}/sign-ins.json"
+            assert home.sign_in("claude")?.is_none()
+            home.save_sign_in("claude", "one")?
+            assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+            sys.change_mode(file, 0o644)?
+            home.save_sign_in("other", "two")?
+            home.save_sign_in("claude", "three")?
+            assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+            assert home.sign_in("claude")? == .Some("three") && home.sign_in("other")? == .Some("two")
+            assert sys.names_in(home.folder())? == ["sign-ins.json"]
+        }?
+    }
+}
+
+test "difficulties can be renamed" {
+    let s = made("providers: {claude: {difficulties: {quick: sonnet}}}\nemployees: [{name: Ada, role: coder, difficulty: quick}]")?
+    assert s.employees[0].model.provider == "claude" && s.employees[0].model.name == "sonnet" && s.employees[0].model.effort.is_none()
+}
+
+/// The folder of all namespaces, one above it, and one far below.
+test "no package folder hides the swarm's own files" {
+    let shared = projects.settings.read_shared("", both())?
+    for path in ["/srv", "/srv/swarms", "/srv/swarms/slots", "/srv/swarms/default/worktrees/epic-1"] {
+        let why = try {
+            let about = projects.settings.About { adopted: .None, swarm: .Some("/srv/swarms") }
+            let _ = projects.settings.read_project("shop", SHOP, .Some("tools: {caches: {'$path': x}}"), shared, both(), about)?
+            ""
+        } catch { projects.settings.Wrong { problems } => std.text.join(problems, "\n") }
+        assert why == "shop/gates/gates.yaml: tools.caches: $path can't be a package folder, since the swarm's own files are in /srv/swarms. Choose another path"
+    }
+}
+
+// ---- the folders. What is saved there is only found again at the same place ------------------------------------------
+
+test "a namespace has a name that is a folder" {
+    for name in ["", ".", "..", "a/b", ".x", "slots", "a b", "a\n", "é"] {
+        let why = try { sys.Home.new("/srv", name)?.name } catch { sys.BadName { why } => why }
+        assert why.contains("can't be the name of a namespace") && (why.contains("Use letters, digits") || why.contains("belongs to all namespaces"))
+    }
+}
+
+test "what all projects share is in the namespace's folder" {
+    let home = sys.Home.new("/srv", "My-shop_2.0")?
+    let its = "/srv/My-shop_2.0"
+    assert [home.folder(), home.settings(), home.shared()] == [its.clone(), "$its/settings", "$its/settings/shared.yaml"]
+    assert [home.shared_database(), home.copies(), home.orders()] == ["$its/shared.db", "$its/copies", "$its/orders"]
+    assert [home.slots(), home.holders()] == ["/srv/slots", "/srv/.holders"] // which is no name of a namespace either
+}
+
+test "everything of a project is in its folder" {
+    let of = sys.Home.new("/srv", "default")?
+    let (home, its) = (of.project("shop"), "/srv/default/projects/shop")
+    assert [home.folder(), home.database(), home.copies()] == [its.clone(), "$its/swarm.db", "$its/copies"]
+    assert [home.runs(), home.gates(), home.repo()] == ["$its/runs", "$its/gates", "$its/repo.git"]
+    assert [home.worktrees(), home.caches(), home.agents()] == ["$its/worktrees", "$its/cache", "$its/agents"]
+    assert home.owners() == "$its/worktree-owners" // not among the worktrees, where agents can write
+    assert [home.ci_worktree(), home.ci_caches()] == ["$its/ci-worktree", "$its/ci-cache"] // never a coder's
+    assert home.settings() == "/srv/default/settings/shop" // with nothing of it where agents look
+}

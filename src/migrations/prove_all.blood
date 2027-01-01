@@ -1,0 +1,106 @@
+/// Proves all migrations anew, and migrates fuzzed and recorded databases: `just prove-all-migrations [--if-touched]`.
+///
+/// The job `migrations` of CI runs it, and no gate does: whoever changes the schema runs `just migration`, which proves and
+/// tries the new migration. A pull request shows it when they didn't, or when a proof was made up.
+namespace migrations
+
+/// How many tests run at once, at most: the machine has other work too.
+pub const WORKERS: u64 = 8
+
+/// Something that runs beside the others: its commands, one after the other. The first one that fails ends it.
+pub struct Beside { pub name: str, pub commands: Vec<Vec<str>> }
+
+/// `program`: this one. `tests`: what runs the tests of the repository, and takes `--tag` and `--workers`.
+pub fn parts_of(program: str, tests: Vec<str>, workers: u64) -> Vec<Beside> {
+    [
+        // fuzzed databases, filled from what the schema says, and recorded ones, in which the scripted epic goes on
+        Beside { name: "migration-tests", commands: [with_more(tests, ["--tag", "migrations", "--workers", "${std.num.max(workers / 2, 1)}"])] }
+        // every migration anew, and then what CQL has to refuse. Each of those runs several programs of CQL, two at a time
+        Beside { name: "proofs", commands: [
+            [program.clone(), "prove", PROJECT.0.clone(), SHARED.0.clone(), EXAMPLE.0.clone()]
+            with_more(tests, ["--tag", "proofs", "--workers", "2"])
+        ] }
+    ]
+}
+
+priv fn with_more(all: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let out = all.clone()
+    out.append_move(more.clone())
+    out
+}
+
+struct Runs { pid: i32, part: u64, command: u64, log: str }
+
+/// Runs them side by side, and shows what each one says when it's over. The exit code.
+pub fn Places.run_parts(p: Places, parts: Vec<Beside>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, sys.Linux, sys.Processes, Halts, Says
+} fails { Halted } {
+    try { p.runs(parts)? } catch {
+        std.sys.IoError { kind, path, .. } => {
+            Says.say("$path can't be read or written: $kind")
+            1
+        }
+        sys.NotStarted { why, .. } => {
+            Says.say("it doesn't start: $why")
+            1
+        }
+        Halted { .. } => fail Halted {}
+    }
+}
+
+priv fn Places.runs(p: Places, parts: Vec<Beside>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, sys.Linux, sys.Processes, Halts, Says
+} fails { Halted, std.sys.IoError, sys.NotStarted } {
+    let began = std.sys.Clock.now()
+    let running: Vec<Runs> = []
+    defer end_all(running)
+    let code: u8 = 0
+    for i in 0..parts.len() { running.push(p.begins(parts, i, 0)?) }
+    while !running.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(LOOKS.to_i64()))
+        if Halts.came() { fail Halted {} }
+        let i: u64 = 0
+        while i < running.len() {
+            let one = running[i].clone()
+            let its: i32 = 0
+            if (sys.Linux.ended(one.pid, false, mut its) ?? 1) == 0 {
+                i += 1
+                continue
+            }
+            let part = parts[one.part]
+            if its == 0 && one.command + 1 < part.commands.len() {
+                running[i] = p.begins(parts, one.part, one.command + 1)?
+                continue
+            }
+            let _ = running.remove(i) ?? one
+            Says.say((sys.read_text(one.log) ?? "").trim())
+            Says.say("${part.name} ${if its == 0 { "passed" } else { "failed" }} after ${(std.sys.Clock.now() - began) / 1_000_000_000} s")
+            if its != 0 { code = 1 }
+        }
+    }
+    code
+}
+
+priv fn end_all(all: Vec<Runs>) needs { sys.Linux } {
+    for one in all { let _ = sys.Linux.signal_group(one.pid, sys.TERM) }
+    for one in all {
+        let code: i32 = 0
+        let _ = try sys.Linux.ended(one.pid, true, mut code)
+    }
+}
+
+/// What all commands of a part say goes into one file.
+priv fn Places.begins(p: Places, parts: Vec<Beside>, part: u64, command: u64) -> Runs needs {
+    std.sys.Fs, std.sys.Env, sys.Linux, sys.Processes
+} fails { std.sys.IoError, sys.NotStarted } {
+    let log = p.at("$WORK/${parts[part].name}.log")
+    sys.make_folders(p.at(WORK))?
+    if command == 0 { sys.write(log, [])? }
+    let into = std.sys.Fs.open(log, .Append)?
+    defer std.sys.Fs.close_quiet(move into)
+    let running = sys.Processes.start(sys.Command {
+        words: parts[part].commands[command].clone(), variables: std.sys.Env.vars(), folder: p.root.clone()
+        output: .Into(into.borrow().raw_fd()), errors: .WithOutput
+    })?
+    Runs { pid: running.leave(), part, command, log }
+}

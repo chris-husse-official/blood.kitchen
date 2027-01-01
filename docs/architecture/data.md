@@ -29,7 +29,7 @@ Epics, stories and tasks are the same kind of record. Each project counts its ow
 - Every time a ticket enters a state, a new visit starts. What is done there belongs to that visit.
 - Transitions only look at the current visit. That is how old results never move a ticket again.
 - After a question, coming back from Blocked continues the same visit, so nothing done before is lost.
-- After a clash, or after findings that need a new plan, the answer starts a new visit. What was handed in before no longer
+- After findings that need a new plan, the answer starts a new visit. What was handed in before no longer
   counts.
 - What is handed in for an earlier visit is saved with that visit and moves nothing.
   Three things aren't saved when they're late, but refused with the reason: a plan, since it would create tasks, the
@@ -250,8 +250,8 @@ The database is the last protection: even a mistake in the core can't save somet
 
 ## 11. Changing the schema
 
-There are two schemas, each with its own versions, snapshots and migrations: `store/schema.sql` for a project, and
-`projects/shared.sql` for what belongs to no project. The same command, proofs and checks cover both.
+There are two schemas, each with its own versions, snapshots and migrations: `src/store/sql/schema.sql` for a project,
+and `src/store/shared/shared.sql` for what belongs to no project. The same command, proofs and checks cover both.
 
 - Every change to the schema is a migration, and none may lose anything that is saved. There is no way to declare a loss or
   to have one approved.
@@ -286,10 +286,10 @@ There are two schemas, each with its own versions, snapshots and migrations: `st
   with its chat. Each one is migrated to the latest version, and everything in it is compared. Then the epic goes on to the same
   end as without a migration, and the triggers still refuse what they should.
 - An example that follows version 1 is proved and tested like our own migrations.
-- The proof is saved next to the migration. `check` only compares whether it still belongs to the schema and the migration,
-  and refuses any change of the schema without one. It also refuses any change of a migration that is in `main`.
+- The proof is saved next to the migration. `verify` only compares whether it still belongs to the schema and the migration.
+- `check` refuses any change of the schema without a migration, and any change of a migration that is in `main`.
 - CI proves and tries the migrations again when a pull request touches one, and all of them after each merge
-  ([Testing](testing.md#8-heavy-parts-and-dvclock)). `verify` doesn't.
+  ([Testing](testing.md#8-heavy-parts-and-passedlock)). `verify` doesn't.
 
 **`just migration` makes the migration** after `schema.sql` or `shared.sql` was changed. For each of the two:
 

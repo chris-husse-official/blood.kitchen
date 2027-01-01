@@ -1,0 +1,422 @@
+/// Everything stops after each thing that a conversation saves, and it ends with the same messages each time.
+///
+/// What SQLite had committed by then is there afterwards, and nothing else. So a copy of the database, taken right after
+/// each commit, is what a killed process leaves.
+namespace tests.chat
+
+const QUINN: str = "Quinn"
+/// So many changes after a start it stops again.
+const RECOVERS: i64 = 4
+/// Of the crashes, so that they run side by side.
+const SHARES: i64 = 4
+
+const ASKED: str = "@ada and @dev-lead, how far is the import?"
+/// While Ada prepares its answer.
+const MEANWHILE: str = "@ada and is it tested?"
+/// When it has answered, but is still there.
+const AFTERWARDS: str = "@ada and when is it done?"
+const TYPO: str = "The import has 2 tables"
+const CORRECTED: str = "The import has 3 tables"
+const SLOW: str = "The import takes an hour"
+const OLD: str = "The import reads the old table"
+const OVER: str = "@ada, @dev-lead and @quinn, that's all"
+/// It wakes nobody any more.
+const LAST: str = "Good night"
+const FIRST_ANSWER: str = "It reads all but one table"
+
+priv struct Line {
+    author: str
+    /// `#dev`, or the text of a message in the thread.
+    place: str
+    text: str
+    /// The text of that message.
+    replaces: Option<str> = .None
+    /// It doesn't wait until all is quiet.
+    at_once: bool = false
+}
+
+priv fn lines() -> Vec<Line> {
+    [
+        Line { author: chat.HUMAN.clone(), place: "#dev", text: ASKED.clone() }
+        Line { author: QUINN.clone(), place: "#dev", text: SLOW.clone() }
+        Line { author: ADA.clone(), place: "#dev", text: OLD.clone(), at_once: true }
+        Line { author: LEAD.clone(), place: ASKED.clone(), text: "Good to know", at_once: true }
+        Line { author: chat.HUMAN.clone(), place: "#dev", text: TYPO.clone() }
+        Line { author: chat.HUMAN.clone(), place: TYPO.clone(), text: CORRECTED.clone(), replaces: .Some(TYPO.clone()), at_once: true }
+        Line { author: chat.HUMAN.clone(), place: "#general", text: OVER.clone() }
+    ]
+}
+
+/// Whom a model wakes up for it.
+priv fn wakes(text: str) -> Vec<str> {
+    if text == SLOW { return [LEAD.clone()] }
+    if text == OLD { return [LEAD.clone(), QUINN.clone()] }
+    if text == TYPO || text == CORRECTED { return [QUINN.clone()] }
+    []
+}
+
+/// Who writes something about a message that is new for it, that message, and what it writes.
+priv fn answers() -> Vec<(str, str, str)> {
+    [
+        (ADA.clone(), ASKED.clone(), FIRST_ANSWER.clone())
+        (LEAD.clone(), ASKED.clone(), "The plan is done")
+        (ADA.clone(), MEANWHILE.clone(), "All of it is tested")
+        (ADA.clone(), AFTERWARDS.clone(), "Today")
+        (LEAD.clone(), SLOW.clone(), "Then it needs an index")
+        (LEAD.clone(), OLD.clone(), "It goes with the next task")
+        (QUINN.clone(), CORRECTED.clone(), "I test all 3")
+        (QUINN.clone(), OVER.clone(), LAST.clone())
+    ]
+}
+
+priv fn their_team() -> chat.Team {
+    let roles: Vec<(str, str)> = [(LEAD.clone(), core.DEV_LEAD.clone()), (ADA.clone(), core.CODER.clone()), (QUINN.clone(), core.QA_LEAD.clone())]
+    chat.Team.of(roles, [("dev", [LEAD.clone(), ADA.clone(), QUINN.clone()])], chat.THREAD_MESSAGES)
+}
+
+/// What the crashes of a conversation led to.
+struct Crashes {
+    /// An employee isn't told what it has done in a session that broke off.
+    forgets: bool = false
+    /// Which of the first crashes are played on.
+    share: i64
+    /// How it ends without a crash. Empty: this is that one, and it never stops.
+    expected: Vec<str> = []
+    /// So many commits left something new.
+    changes: i64 = 0
+    /// So often it was started again after one of those.
+    played: i64 = 0
+    /// And so often after a crash during the recovery.
+    again: i64 = 0
+    /// The crashes after which it didn't end the same way.
+    different: Vec<str> = []
+}
+
+/// What was open when it stopped is ended first, as the swarm does. Then it goes on from what is saved.
+linear struct Conversation {
+    c: core.Core
+    ch: chat.Chat
+    /// 0: the first one, 1: after a crash, 2: after another one during the recovery.
+    depth: i64
+    /// Of this one.
+    changes: i64
+    /// That the database had made when it was last looked at.
+    before: i64
+    name: str
+}
+
+fn Conversation.on(move s: store.Store, depth: i64, name: str) -> Conversation needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let c = core_on(s)?
+    errdefer c.close()
+    let ch = chat.Chat.new(c, their_team())?
+    Conversation { c, ch, depth, changes: 0, before: 0, name: name.clone() }
+}
+
+fn Conversation.close(move v: Conversation) needs { lite.Sqlite, std.sys.Fs } {
+    let Conversation { c, .. } = move v
+    c.close()
+}
+
+/// Rows that this connection has changed.
+priv fn changes_ever(c: core.Core) -> i64 needs { lite.Sqlite } fails { lite.Refused } { c.store.db.rows("SELECT total_changes()", [])?[0].int(0) }
+
+fn Conversation.last_event(v: Conversation) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    v.c.store.db.rows("SELECT coalesce(max(id), 0) FROM event", [])?[0].int(0)
+}
+
+/// Runs after everything that may have saved something.
+fn Conversation.saved(mut v: Conversation, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} fails { lite.Refused } {
+    let now = changes_ever(v.c)?
+    if now == v.before { return }
+    v.before = now
+    v.changes += 1
+    if seen.expected.is_empty() || v.depth == 2 { return }
+    if v.depth == 0 {
+        seen.changes += 1
+        if seen.changes % SHARES != seen.share { return }
+        seen.played += 1
+    } else {
+        if v.changes > RECOVERS { return }
+        seen.again += 1
+    }
+    let name = if v.depth == 0 { "change ${seen.changes}" } else { "${v.name} and change ${v.changes} of the recovery" }
+    let time = std.sys.Clock.wall()
+    goes_on(v.c.store.twin()?, v.depth + 1, name, mut seen)
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.nanos(time.ns.to_u64()))
+}
+
+/// Plays on to the end with what is there, and compares how it ends.
+priv fn goes_on(move s: store.Store, depth: i64, name: str, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} {
+    let wrong: Vec<str> = try {
+        let v = Conversation.on(s, depth, name)?
+        defer v.close()
+        v.plays(mut seen)?
+        differs(v.ends_with()?, seen.expected)
+    } catch {
+        core.NotAllowed { problems } => ["it doesn't go on: ${core.NotAllowed { problems }.why()}"]
+        lite.Refused { name: constraint, why, .. } => ["it doesn't go on: $constraint $why"]
+        chat.Newer { messages } => ["it doesn't go on: ${chat.Newer { messages }.why()}"]
+        store.facts.NoTicket { ticket } => ["it doesn't go on: there is no ticket $ticket"]
+    }
+    if !wrong.is_empty() { seen.different.push("after $name: ${std.text.join(wrong, "; ")}") }
+}
+
+/// What isn't the same.
+priv fn differs(found: Vec<str>, wanted: Vec<str>) -> Vec<str> {
+    let all = ["missing: $one" for one in wanted if !found.contains(one)]
+    for one in found { if !wanted.contains(one) { all.push("too much: $one") } }
+    if all.is_empty() && found.len() != wanted.len() { all.push("${found.len()} rows, not ${wanted.len()}") }
+    all
+}
+
+/// All that is said. What was said before a crash is known already.
+fn Conversation.plays(mut v: Conversation, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} fails { lite.Refused, core.NotAllowed, store.facts.NoTicket, chat.Newer } {
+    v.before = changes_ever(v.c)? // what is there already is no change
+    for row in v.c.store.db.rows("SELECT id, chat FROM run WHERE ended IS NULL", [])? {
+        let run = row.int(0)
+        let its = core.RunEnded { id: "run-$run-ended", run, how: .Interrupted, why: .Some("It was killed") }
+        if row.text(1) == "call" { v.ch.end_call(mut v.c, run, its, .None)? } else { v.ch.end_session(mut v.c, run, its)? }
+        v.saved(mut seen)?
+    }
+    for line in lines() {
+        if !line.at_once { v.until_quiet(mut seen)? }
+        v.says(line, mut seen)?
+    }
+    let message = v.number(FIRST_ANSWER)?
+    let _ = v.ch.hand_in(mut v.c, .React(chat.React { id: "reaction", author: chat.HUMAN.clone(), message, emoji: "👍" }))?
+    v.saved(mut seen)?
+    v.until_quiet(mut seen)?
+}
+
+fn Conversation.says(mut v: Conversation, line: Line, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} fails { lite.Refused, core.NotAllowed, store.facts.NoTicket, chat.Newer } {
+    let place = if line.place.starts_with("#") { in_channel(line.place.replace("#", "")) } else { chat.reading.place_of(v.c.store.db, v.number(line.place)?)? ?? core.Place {} }
+    let one = post(line.author, place, line.text)
+    one.id = "line: ${line.text}"
+    if line.replaces is .Some(before) { one.replaces = .Some(v.number(before)?) }
+    let _ = v.ch.hand_in(mut v.c, .Post(one))?
+    v.saved(mut seen)?
+}
+
+fn Conversation.number(v: Conversation, text: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    v.c.store.db.rows("SELECT min(id) FROM chat_message WHERE text = ?", [.Text(text.clone())])?[0].int(0)
+}
+
+fn Conversation.until_quiet(mut v: Conversation, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} fails { lite.Refused, core.NotAllowed, store.facts.NoTicket, chat.Newer } {
+    while true {
+        let call = v.ch.call(v.c)?
+        let sessions = v.ch.sessions(v.c)?
+        v.saved(mut seen)?
+        let times = [one.not_before for one in sessions]
+        if call is .Some(its) { times.push(its.not_before) }
+        if times.is_empty() { return }
+        if !times.any({ one => one.is_none() }) {
+            let first = times[0] ?? std.sys.Clock.wall()
+            for one in times { if one is .Some(at) && at.ns < first.ns { first = at } }
+            let now = std.sys.Clock.wall()
+            if first.ns > now.ns { std.sys.Clock.Test.advance(std.time.nanos((first.ns - now.ns).to_u64())) }
+        }
+        if call is .Some(its) && is_due(its.not_before) { v.calls(its, mut seen)? }
+        let started: Vec<(i64, chat.SessionWait)> = [] // all of them are there at once
+        for one in sessions { if is_due(one.not_before) {
+            let id = "session-${one.employee}-${v.last_event()?}"
+            started.push((v.ch.start_session(mut v.c, id, facts(), one.employee, numbers(one.messages), .None)?, one.clone()))
+            v.saved(mut seen)?
+        } }
+        for one in started { v.answers(one.0, one.1, mut seen)? }
+    }
+}
+
+priv fn is_due(at: Option<std.time.Timestamp>) -> bool needs { std.sys.Clock } { if at is .Some(its) { its.ns <= std.sys.Clock.wall().ns } else { true } }
+
+fn Conversation.calls(mut v: Conversation, its: chat.Call, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} fails { lite.Refused, core.NotAllowed } {
+    let run = v.ch.start_call(mut v.c, "call-${its.messages[0].id}-${v.last_event()?}", facts())?
+    v.saved(mut seen)?
+    let chosen = [(one.id, wakes(one.text)) for one in its.messages]
+    v.ch.end_call(mut v.c, run, core.RunEnded { id: "run-$run-ended", run, how: .HandedIn }, .Some(chosen))?
+    v.saved(mut seen)?
+}
+
+/// It goes through what is new, also through what comes meanwhile, and says what it has to say once.
+fn Conversation.answers(mut v: Conversation, run: i64, its: chat.SessionWait, mut seen: Crashes) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+    std.sys.Clock.TestControl
+} fails { lite.Refused, core.NotAllowed, store.facts.NoTicket, chat.Newer } {
+    let me = its.employee.clone()
+    let new = its.messages.clone()
+    let done = if seen.forgets { [] } else { v.ch.begun(v.c, run)? }
+    let at: u64 = 0
+    while at < new.len() {
+        let message = new[at].clone()
+        at += 1
+        let .Some(answer) = answers().find({ one => one.0 == me && one.1 == message.text }) else { continue }
+        let is_ada = message.text == ASKED && me == ADA
+        if is_ada { v.says(Line { author: chat.HUMAN.clone(), place: ASKED.clone(), text: MEANWHILE.clone() }, mut seen)? }
+        let is_sent = done.any({ one => one.ends_with(": ${answer.2}") })
+        while !is_sent {
+            let one = post(me, message.place, answer.2)
+            one.id = "chat-$run-${answer.2}"
+            one.run = .Some(run)
+            let more: Vec<chat.Message> = try {
+                let _ = v.ch.hand_in(mut v.c, .Post(one))?
+                []
+            } catch {
+                chat.Newer { messages } => messages
+                _ => ?
+            }
+            v.saved(mut seen)?
+            is_sent = more.is_empty()
+            for other in more { new.push(other.clone()) }
+        }
+        let _ = v.ch.hand_in(mut v.c, .React(chat.React { id: "chat-$run-seen-${message.id}", author: me.clone(), message: message.id, emoji: "👀" }))?
+        v.saved(mut seen)?
+        if is_ada { v.says(Line { author: chat.HUMAN.clone(), place: ASKED.clone(), text: AFTERWARDS.clone() }, mut seen)? }
+    }
+    v.ch.end_session(mut v.c, run, core.RunEnded { id: "run-$run-ended", run, how: .HandedIn })?
+    v.saved(mut seen)?
+}
+
+/// The numbers of messages and runs depend on what broke off, and their texts don't.
+fn Conversation.ends_with(v: Conversation) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<str> = []
+    for (name, query) in [
+        ("message", """
+            concat_ws('|', m.author, m.channel, t.text, m.text, r.text) FROM chat_message m
+            JOIN chat_message t ON t.id = m.thread LEFT JOIN chat_message r ON r.id = m.replaces
+            """)
+        ("tag", "concat_ws('|', m.text, x.employee, x.wakes) FROM chat_tag x JOIN chat_message m ON m.id = x.message")
+        ("reaction", "concat_ws('|', m.text, x.author, x.emoji) FROM chat_reaction x JOIN chat_message m ON m.id = x.message")
+        ("wake-up", "concat_ws('|', m.text, x.employee, x.why, x.dropped) FROM chat_wake x JOIN chat_message m ON m.id = x.message")
+        ("called", "m.text FROM chat_called x JOIN chat_message m ON m.id = x.message")
+        ("handled", """
+            concat_ws('|', m.text, x.employee, r.how) FROM chat_handled x
+            JOIN chat_message m ON m.id = x.message JOIN run r ON r.id = x.run
+            """)
+        ("held", "concat_ws('|', employee, place) FROM chat_holds")
+        ("open", "id FROM run WHERE ended IS NULL")
+    ] { for row in v.c.store.db.rows("SELECT '$name: ' || $query", [])? { all.push(row.text(0)) } }
+    all.sort()
+    all
+}
+
+/// Without a crash.
+priv fn the_end() -> Vec<str> needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let v = Conversation.on(store.Store.empty()?, 0, "")?
+    defer v.close()
+    let seen = Crashes { share: 0 }
+    v.plays(mut seen)?
+    v.ends_with()?
+}
+
+priv fn crashes(share: i64, forgets: bool) -> Crashes needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let seen = Crashes { share, forgets, expected: the_end()? }
+    let v = Conversation.on(store.Store.empty()?, 0, "")?
+    defer v.close()
+    v.plays(mut seen)?
+    seen
+}
+
+/// It has all that a crash could break.
+test "crashes: the conversation without a crash" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let there = the_end()?
+        let said = [(line.author.clone(), line.text.clone()) for line in lines()]
+        for one in answers() { said.push((one.0.clone(), one.2.clone())) }
+        for text in [MEANWHILE, AFTERWARDS] { said.push((chat.HUMAN.clone(), text.clone())) }
+        assert [one.clone() for one in there if one.starts_with("message: ")].len() == said.len()
+        assert there.contains("message: human|dev|$TYPO|$CORRECTED|$TYPO")
+        assert there.contains("reaction: $FIRST_ANSWER|human|👍")
+        for one in ["$ASKED|Ada|tag", "$ASKED|dev lead|tag", "$SLOW|dev lead|model", "$TYPO|Quinn|model"] { assert there.contains("wake-up: $one") }
+        // everybody has handled everything of others, but for the last one
+        let handled: Vec<str> = []
+        for (author, text) in said {
+            if text == LAST { continue }
+            for name in [ADA, LEAD, QUINN] { if name != author { handled.push("handled: $text|$name|handed_in") } }
+        }
+        handled.sort()
+        assert [one.clone() for one in there if one.starts_with("handled: ")] == handled
+        assert ![one.clone() for one in there].any({ one => one.starts_with("held: ") || one.starts_with("open: ") })
+    }
+}
+
+priv fn ends_the_same(share: i64) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let seen = crashes(share, false)?
+    std.test.assert_eq_str("what ended differently", std.text.join(seen.different, "\n"), "")
+    assert seen.changes > 40 && seen.played >= seen.changes / SHARES && seen.again > seen.played
+}
+
+@tag("slow")
+test "crashes: it ends the same after a crash at any commit, part 1" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } { ends_the_same(0)? }
+}
+
+@tag("slow")
+test "crashes: it ends the same after a crash at any commit, part 2" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } { ends_the_same(1)? }
+}
+
+@tag("slow")
+test "crashes: it ends the same after a crash at any commit, part 3" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } { ends_the_same(2)? }
+}
+
+@tag("slow")
+test "crashes: it ends the same after a crash at any commit, part 4" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } { ends_the_same(3)? }
+}
+
+@tag("slow")
+test "crashes: an employee that says it twice is found" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let seen = crashes(0, true)?
+        assert !seen.different.is_empty() && seen.different.len().to_i64() < seen.played + seen.again
+        for one in seen.different { assert one.contains("too much: message: ") || one.contains(" rows, not ") }
+    }
+}

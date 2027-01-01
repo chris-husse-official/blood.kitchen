@@ -1,0 +1,460 @@
+/// The central copy of a project's repository: its branches and commits, and what they are compared by.
+///
+/// Everything that needs no worktree is here. worktrees.blood and epics.blood build on it.
+namespace repo
+
+/// As the old value of a branch: it must not exist yet.
+pub const NOTHING: str = "0000000000000000000000000000000000000000"
+/// A commit with this file at the top is of an adopted repository.
+pub const ADOPTED: str = "swarm.yaml"
+/// How a tree has a folder that is a repository of its own: only with the id of a commit.
+priv const LINK: str = "160000"
+priv const WAS_ADOPTED: str = "refs/was-adopted" // the last main that was. Not among the swarm's own, which are about its epics
+priv const KEPT: str = "refs/swarm/kept/" // with an epic and a commit
+priv const COMING: str = "refs/coming/main" // what is fetched, until all of it is here
+
+@derive(Eq, Show)
+pub struct Commit {
+    pub id: str
+    pub parents: Vec<str>
+    /// Who made it here, or whoever Git says for one that isn't the swarm's.
+    pub author: str
+    /// None: by somebody else.
+    pub made: Option<store.Made>
+}
+
+pub fn Commit.ticket(c: Commit) -> Option<i64> { if c.made is .Some(made) { .Some(made.ticket) } else { .None } }
+
+pub fn Commit.work(c: Commit) -> Option<i64> { if c.made is .Some(made) { made.work } else { .None } }
+
+pub fn Commit.is_unfinished(c: Commit) -> bool { if c.made is .Some(made) { made.unfinished } else { false } }
+
+pub struct Central {
+    /// Its address.
+    pub project: str
+    pub git: Git
+    pub main_branch: str
+    pub main: str
+    pub prefix: str
+    /// In the project, by which the facts know it.
+    pub name: str = ""
+    /// Where the facts are. Without them, all that is known is in the messages.
+    pub facts: Option<str> = .None
+    /// What the name of a file begins with for people and agents, such as `web/`.
+    pub before: str = ""
+    /// For its branches, and for which worktree belongs to whom.
+    pub lock: sys.Turn
+    /// One of its own, since a service can take long to answer.
+    priv fetching: sys.Turn
+    priv memory: Memory
+    /// It's the copy of the project's gates, whose files are in the settings (settings_repository.blood).
+    priv gates: Option<GatesOf> = .None
+}
+
+/// `project`: its address.
+pub fn Central.new(repo: str, project: str, main_branch: str, prefix: str, its: GitOptions, lock: sys.Turn, memory: Memory) -> Central needs { sys.Linux, std.sys.Env } {
+    let address = if its.access is .Some(access) { access.url.clone() } else { project.clone() }
+    let git = Git.new(repo, GitOptions { settings: lfs_settings(address), ..its.clone() })
+    let main = "refs/remotes/origin/$main_branch"
+    Central { project: address, git, main_branch: main_branch.clone(), main, prefix: prefix.clone(), lock, fetching: sys.Turn.new(), memory }
+}
+
+/// Fetches main. It can fail with `Unreachable` and `SignInRefused`, as everything that asks the remote.
+pub fn Central.sync(c: Central) needs { Here } fails { Failed } {
+    if c.gates is .Some(gates) { return c.sync_gates(gates)? }
+    c.make_ready()?
+    c.fetching.take()
+    defer c.fetching.give()
+    // as long as Git says how far it is, something comes
+    let said = if c.git.its.silence.is_some() { "--progress" } else { "--quiet" }
+    let _ = c.reach(["fetch", said, "--", c.project.clone(), "+refs/heads/${c.main_branch}:$COMING"])?
+    lfs_fetch(c, COMING)? // main only moves once everything of it is here
+    let _ = c.git.with(["update-ref", "--stdin"], input: std.bytes.of_str("update ${c.main} $COMING\ndelete $COMING\n"))?
+    // a tag named like one of the swarm's branches would be taken for it
+    for tag in c.refs("refs/tags/${c.prefix}*")? { c.drop(tag)? }
+    let is_now = c.is_adopted(c.main)?
+    let before = c.commit(WAS_ADOPTED)?
+    if is_now && before != c.commit(c.main)? { let _ = c.git.run(["update-ref", WAS_ADOPTED, c.main.clone()])? }
+    let mark = "taken out ${c.git.repo}"
+    if before.is_some() && !is_now { let _ = c.memory.marks(mark) } else { c.memory.forgets(mark) }
+}
+
+/// Main isn't adopted any more, and was when it was fetched before.
+pub fn Central.taken_out(c: Central) -> bool needs { sys.Linux } { c.memory.has("taken out ${c.git.repo}") }
+
+/// Creates the copy, or puts it in order after a crash. It asks nobody.
+pub fn Central.make_ready(c: Central) needs { Here } fails { Failed } {
+    c.lock.take()
+    defer c.lock.give()
+    files(try sys.make_folders(c.git.repo))?
+    let _ = c.git.run(["init", "--quiet", "--bare", "--template="])?
+    if !c.memory.has("unlocked ${c.git.repo}") {
+        remove_old_locks(c.git.repo)?
+        let _ = c.memory.marks("unlocked ${c.git.repo}")
+    }
+    let _ = c.git.run(["symbolic-ref", "HEAD", c.main.clone()])?
+}
+
+/// Another copy of the same project, only with the files of main as it is now.
+pub fn Central.newest_only(c: Central, repo: str) -> Central needs { Here } fails { Failed } {
+    let its = GitOptions { person: .None, until: .None, silence: .None, ..c.git.its.clone() }
+    let there = Central { git: Git { repo: repo.clone(), its, variables: c.git.variables.clone() }, name: "", facts: .None, before: "", gates: .None, ..c.clone() }
+    files(try sys.make_folders(repo))?
+    let _ = there.git.run(["init", "--quiet", "--bare", "--template="])?
+    let _ = there.reach(["fetch", "--quiet", "--depth=1", "--no-tags", "--", c.project.clone(), "+refs/heads/${c.main_branch}:${c.main}"])?
+    there
+}
+
+/// Git on the remote. No answer is something else than a refusal.
+pub fn Central.reach(c: Central, words: Vec<str>) -> Vec<u8> needs { Here } fails { Failed } {
+    let answer = try { c.git.run(words)? } catch {
+        Failed.TookTooLong { why } => {
+            let wrong = Failed.Unreachable { why }
+            Heard.noted(c.project, .Some(wrong.clone()))
+            fail wrong
+        }
+        Failed.Git { why } => {
+            if meaning(why, c.git.its.access, c.project) is .Some(wrong) {
+                Heard.noted(c.project, .Some(wrong.clone()))
+                fail wrong
+            }
+            if c.git.its.access.is_none() || !answers(why).is_empty() { Heard.noted(c.project, .None) } // a no is an answer too
+            fail Failed.Git { why }
+        }
+        Failed.Unreachable { why } => { // there is no token
+            Heard.noted(c.project, .Some(Failed.Unreachable { why: why.clone() }))
+            fail Failed.Unreachable { why }
+        }
+        Failed.SignInRefused { why, fix, damaged } => {
+            Heard.noted(c.project, .Some(Failed.SignInRefused { why: why.clone(), fix: fix.clone(), damaged }))
+            fail Failed.SignInRefused { why, fix, damaged }
+        }
+        _ => ?
+    }
+    Heard.noted(c.project, .None)
+    answer
+}
+
+// ---- the branches there ---------------------------------------------------------------------------------------------
+
+/// The commit that it's at on the remote.
+pub fn Central.there(c: Central, branch: str) -> Option<str> needs { Here } fails { Failed } {
+    let said = std.text.from_utf8_lossy(c.reach(["ls-remote", "--", c.project.clone(), "refs/heads/$branch"])?)
+    for line in said.split("\n") {
+        let parts = [part.clone() for part in line.split("\t")]
+        if parts.len() == 2 && parts[1] == "refs/heads/$branch" { return .Some(parts[0].clone()) }
+    }
+    .None
+}
+
+/// The remote itself compares the branch with `expected`, in the moment in which it moves. It can be done again.
+///
+/// False: it's at another commit there, which stays. It fails when it's refused for another reason.
+pub fn Central.move_there(c: Central, branch: str, to: Option<str>, expected: Option<str>) -> bool needs { Here } fails { Failed } {
+    let lease = "--force-with-lease=refs/heads/$branch:${expected ?? ""}"
+    try {
+        let _ = c.reach(["push", "--quiet", lease, "--", c.project.clone(), "${to ?? ""}:refs/heads/$branch"])?
+        true
+    } catch {
+        Failed.Git { why } => {
+            let there = c.there(branch)?
+            if there == to { return true }
+            if there == expected { fail Failed.Git { why: why.clone() } }
+            false
+        }
+        _ => ?
+    }
+}
+
+/// Main becomes this commit on the remote, but only while it's still what the commit was tested with. It can be done
+/// again. What Git LFS keeps of it is there before main is.
+pub fn Central.land(c: Central, commit: str, tested: str) -> Option<Blocked> needs { Here } fails { Failed } {
+    if c.gates is .Some(gates) { return c.land_gates(gates, commit, tested)? }
+    try {
+        lfs_push(c, commit)?
+        if c.move_there(c.main_branch, .Some(commit.clone()), .Some(tested.clone()))? { return .None }
+    } catch {
+        Failed.Git { why } => return .Some(Blocked { why: in_one_line(why), refused: true })
+        _ => ?
+    }
+    c.sync()?
+    if c.has(c.main, commit)? { return .None } // it's done, and somebody else's commits came right after it
+    .Some(Blocked { why: "${c.main_branch} isn't at $tested any more" })
+}
+
+// ---- the branches here ----------------------------------------------------------------------------------------------
+
+pub fn Central.epic(c: Central, epic: i64) -> str { "refs/heads/${c.prefix}epic-$epic" }
+
+pub fn Central.task(c: Central, task: i64) -> str { "refs/heads/${c.prefix}task-$task" }
+
+/// Conflict marks have the name that Git was given.
+pub fn short(ref: str) -> str { ref.strip_prefix("refs/heads/") ?? ref.clone() }
+
+pub fn Central.commit(c: Central, ref: str) -> Option<str> needs { Here } fails { Failed } { c.git.commit(ref)? }
+
+/// None: there is no such commit.
+pub fn Git.commit(g: Git, ref: str) -> Option<str> needs { Here } fails { Failed } { g.found("$ref^{commit}")? }
+
+/// The name of this thing. None: it isn't there.
+pub fn Git.found(g: Git, what: str) -> Option<str> needs { Here } fails { Failed } {
+    let found = text(g.with(["rev-parse", "--verify", "--quiet", what.clone()], ok: [0, 1, 128])?)
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+pub fn Central.tree(c: Central, commit: str) -> str needs { Here } fails { Failed } { c.git.says(["rev-parse", "--verify", "$commit^{tree}"])? }
+
+pub fn Central.contains(c: Central, commit: str, older: str) -> bool needs { Here } fails { Failed } {
+    c.git.says(["rev-list", "--count", "--max-count=1", older.clone(), "^$commit"])? == "0"
+}
+
+/// The same for a commit that can be gone: Git removes what no branch has.
+pub fn Central.has(c: Central, commit: str, older: str) -> bool needs { Here } fails { Failed } {
+    c.commit(older)?.is_some() && c.contains(commit, older)?
+}
+
+/// The full names of the branches and what else is under this name.
+pub fn Central.refs(c: Central, under: str) -> Vec<str> needs { Here } fails { Failed } { c.git.refs(under)? }
+
+pub fn Git.refs(g: Git, under: str) -> Vec<str> needs { Here } fails { Failed } {
+    [one.clone() for one in g.says(["for-each-ref", "--format=%(refname)", under.clone()])?.split("\n") if !one.is_empty()]
+}
+
+pub fn Central.drop(c: Central, ref: str) needs { Here } fails { Failed } { let _ = c.git.run(["update-ref", "-d", ref.clone()])? }
+
+/// `ref` moves, wherever it was.
+pub fn Central.sets(c: Central, ref: str, to: str) needs { Here } fails { Failed } { let _ = c.git.run(["update-ref", ref.clone(), to.clone()])? }
+
+/// Until the epic ends, whatever happens to the branches. For what is saved outside of Git and used later.
+pub fn Central.keep(c: Central, epic: i64, commit: str) needs { Here } fails { Failed } { c.sets("$KEPT$epic/$commit", commit)? }
+
+pub fn Central.kept(c: Central, epic: i64) -> Vec<str> needs { Here } fails { Failed } {
+    [one.clone() for one in c.git.says(["for-each-ref", "--format=%(objectname)", "$KEPT$epic/"])?.split("\n") if !one.is_empty()]
+}
+
+pub fn Central.drop_kept(c: Central, epic: i64) needs { Here } fails { Failed } { for ref in c.refs("$KEPT$epic/")? { c.drop(ref)? } }
+
+pub fn Central.parents(c: Central, commit: str) -> Vec<str> needs { Here } fails { Failed } {
+    words_in(c.git.says(["log", "-1", "--format=%P", commit.clone()])?)
+}
+
+priv fn words_in(line: str) -> Vec<str> { [one.clone() for one in line.split(" ") if !one.is_empty()] }
+
+/// The newest first, and of a merge only the side it was made on.
+pub fn Central.commits(c: Central, since: str, until: str) -> Vec<Commit> needs { Here } fails { Failed } {
+    c.logged(["--first-parent", until.clone(), "^$since"])?
+}
+
+/// All that main doesn't have of the swarm's branches, and of what it keeps beside them.
+pub fn Central.of_branches(c: Central) -> Vec<Commit> needs { Here } fails { Failed } {
+    let which: Vec<str> = []
+    for ref in c.git.says(["for-each-ref", "--format=%(refname)", "refs/heads/${c.prefix}*", "refs/swarm/"])?.split("\n") { if !ref.is_empty() { which.push(ref.clone()) } }
+    if which.is_empty() { return [] }
+    if c.commit(c.main)?.is_some() { which.push("^${c.main}") }
+    c.logged(which)?
+}
+
+pub fn Central.about(c: Central, commit: str) -> Commit needs { Here } fails { Failed } {
+    let all = c.logged(["--max-count=1", commit.clone()])?
+    if all.is_empty() { fail Failed.Git { why: "git log failed: there is no commit $commit" } }
+    all[0].clone()
+}
+
+/// What the facts say counts. The lines in a message are all there is of commits from before.
+priv fn Central.logged(c: Central, which: Vec<str>) -> Vec<Commit> needs { Here } fails { Failed } {
+    let lines = std.text.join(["%(trailers:key=$key,valueonly,separator=%x20)" for key in ["Swarm-Ticket", "Swarm-Work", "Swarm-Unfinished", "Swarm-Employee"]], "%x00")
+    let words: Vec<str> = ["log", "--format=%H%x00%P%x00%an%x00$lines%x00%(trailers:key=Swarm-Fix,valueonly,separator=%x01)"]
+    words.append_cloned(which)
+    words.push("--")
+    let rows: Vec<Vec<str>> = []
+    for line in std.text.from_utf8_lossy(c.git.run(words)?).split("\n") {
+        if !line.is_empty() { rows.push([one.clone() for one in line.split("\0")]) }
+    }
+    let known: Map<str, store.Made> = if c.facts is .Some(database) && !rows.is_empty() { Facts.of(database, c.name, [row[0].clone() for row in rows])? } else { Map.new() }
+    let found: Vec<Commit> = []
+    for row in rows {
+        let author = if row[2].is_empty() { "somebody" } else { row[2].clone() }
+        let made = known.get_cloned(row[0])
+        if made is .Some(its) {
+            author = its.employee.clone() ?? "swarm"
+        } else if whole_number(row[3]) is .Some(ticket) {
+            if !row[6].is_empty() { author = row[6].clone() }
+            let fixes = [fix.clone() for fix in row[7].split("\x01") if !fix.is_empty()]
+            made = .Some(store.Made { ticket, work: whole_number(row[4]), employee: if author == "swarm" { .None } else { .Some(author.clone()) }, unfinished: !row[5].is_empty(), fixes })
+        }
+        found.push(Commit { id: row[0].clone(), parents: words_in(row[1]), author, made })
+    }
+    found
+}
+
+/// Of digits alone.
+priv fn whole_number(said: str) -> Option<i64> {
+    if said.is_empty() || digits(std.bytes.of_str(said), 0) != said.len() { return .None }
+    let found: Option<i64> = try said.parse_i64()
+    found
+}
+
+/// What CI put right in these commits, the first one first.
+pub fn Central.fixes(c: Central, since: str, until: str) -> Vec<str> needs { Here } fails { Failed } {
+    let found = c.commits(since, until)?
+    found.reverse()
+    let fixes: Vec<str> = []
+    for one in found { if one.made is .Some(made) { fixes.append_cloned(made.fixes) } }
+    fixes
+}
+
+pub fn Central.changed(c: Central, before: str, after: str) -> Vec<str> needs { Here } fails { Failed } {
+    names(c.git.run(["diff-tree", "-r", "-z", "--no-renames", "--name-only", before.clone(), after.clone()])?)
+}
+
+/// The newest commit that both have.
+pub fn Central.common(c: Central, one: str, other: str) -> str needs { Here } fails { Failed } { c.git.says(["merge-base", one.clone(), other.clone()])? }
+
+/// How these files differ, for people and agents. `files`: their names as Git has them.
+pub fn Central.diff(c: Central, before: str, after: str, files: Vec<str>) -> str needs { Here } fails { Failed } {
+    if files.is_empty() { return "" }
+    let words: Vec<str> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"]
+    if !c.before.is_empty() { words.append_move(["--src-prefix=a/${c.before}", "--dst-prefix=b/${c.before}"]) }
+    words.append_move([before.clone(), after.clone(), "--"])
+    for name in files { words.push(":(top,literal)$name") }
+    std.text.from_utf8_lossy(c.git.run(words)?)
+}
+
+/// Of the commits in between, the oldest first.
+pub fn Central.titles(c: Central, since: str, until: str) -> Vec<str> needs { Here } fails { Failed } {
+    let said = std.text.from_utf8_lossy(c.git.run(["log", "--reverse", "--no-merges", "--format=%s", until.clone(), "^$since", "--"])?)
+    let found = [line.clone() for line in said.split("\n")]
+    if found[found.len() - 1].is_empty() { found.truncate(found.len() - 1) }
+    found
+}
+
+pub fn Central.author(c: Central, commit: str) -> str needs { Here } fails { Failed } { c.about(commit)?.author }
+
+/// The folders in it that are repositories of their own.
+pub fn Central.links(c: Central, tree: str) -> Vec<str> needs { Here } fails { Failed } {
+    let found: Vec<str> = []
+    for one in names(c.git.run(["ls-tree", "-r", "-z", "--full-tree", tree.clone()])?) {
+        if one.starts_with(LINK) { found.push(after_tab(one)) }
+    }
+    found
+}
+
+/// The name in an entry: `<mode> <type> <id>\t<name>`.
+priv fn after_tab(entry: str) -> str { if (try entry.find("\t")) is .Ok(at) { entry[at + 1..entry.len()].clone() } else { "" } }
+
+/// The files with conflicts have both sides in them.
+@derive(Eq, Show)
+pub struct Merged { pub tree: str, pub conflicts: Vec<str> }
+
+/// `base`: what both are compared with, when it isn't the newest commit that they share, or empty.
+pub fn Central.merge_trees(c: Central, ours: str, theirs: str, base: str) -> Merged needs { Here } fails { Failed } {
+    let words: Vec<str> = ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages"]
+    if !base.is_empty() { words.push("--merge-base=$base") }
+    words.append_move([ours.clone(), theirs.clone()])
+    let attributes = if uses_lfs(c, ours)? { ours.clone() } else { "" }
+    let all = names(c.git.with(words, ok: [0, 1], attributes: attributes)?)
+    if all.is_empty() { fail Failed.Git { why: "git merge-tree failed: it said nothing" } }
+    let tree = all[0].clone()
+    let _ = all.remove(0) ?? ""
+    Merged { tree, conflicts: all }
+}
+
+/// The tree with these files as they are in the solution, which can also be that they are gone. Their names are those for
+/// people.
+pub fn Central.with_files(c: Central, tree: str, solution: str, files: Vec<str>) -> str needs { Here } fails { Failed } {
+    let wanted = [name.clone() for name in c.changed(tree, solution)? if files.contains(c.shown(name))]
+    if wanted.is_empty() { return tree.clone() }
+    in_temporary(c.git) { folder =>
+        let index = std.path.join(folder, "index")
+        let _ = c.git.with(["read-tree", tree.clone()], index: index.clone())?
+        for name in wanted {
+            let entry = c.git.run(["ls-tree", "-z", "--full-tree", solution.clone(), "--", ":(top,literal)$name"])?
+            let input = sys.bytes_of("0 $NOTHING\t$name\0")
+            input.append_copy(entry)
+            let _ = c.git.with(["update-index", "-z", "--index-info"], index: index.clone(), input: input)?
+        }
+        text(c.git.with(["write-tree"], index: index)?)
+    }?
+}
+
+/// The name of a file for people and agents, also of whose repository it is when there are several. A line break or bytes
+/// that are no text are written as in program texts.
+pub fn Central.shown(c: Central, name: str) -> str { sys.shown("${c.before}$name") }
+
+/// With the lines at its end.
+pub fn Central.message(c: Central, commit: str) -> str needs { Here } fails { Failed } { "${c.git.says(["log", "-1", "--format=%B", commit.clone()])?}\n" }
+
+/// A small file of a commit or a tree. None: it isn't there. In a commit it never changes, and the files with the gates
+/// are asked for again and again, so what was read is remembered.
+pub fn Central.text(c: Central, commit: str, name: str) -> Option<str> needs { Here } fails { Failed } {
+    let key = "${c.git.repo} $commit $name"
+    if c.memory.text(key) is .Some(known) { return known }
+    let found = if c.git.found("$commit:$name")? is .Some(blob) { Option.Some(std.text.from_utf8_lossy(c.git.run(["cat-file", "blob", blob])?)) } else { .None }
+    // one that is missing can be in a commit that isn't fetched yet
+    if is_whole(commit) && (found.is_some() || c.commit(commit)?.is_some()) { c.memory.keeps_text(key, found) }
+    found
+}
+
+/// The name of a commit, and not of a branch, which can move.
+priv fn is_whole(commit: str) -> bool {
+    (commit.len() == 40 || commit.len() == 64) && std.bytes.of_str(commit).all { b => std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f' }
+}
+
+/// Whether this tree or commit says so itself. Any other repository shows nothing of the swarm.
+pub fn Central.is_adopted(c: Central, tree: str) -> bool needs { Here } fails { Failed } { c.git.found("$tree:$ADOPTED")?.is_some() }
+
+/// It's imported now.
+pub fn Central.forget_adoption(c: Central) needs { Here } fails { Failed } {
+    c.drop(WAS_ADOPTED)?
+    c.memory.forgets("taken out ${c.git.repo}")
+}
+
+/// The one of a commit with this tree. Only an adopted repository has lines for people about it.
+pub fn Central.message_of(c: Central, tree: str, said: str, made: store.Made) -> str needs { Here } fails { Failed } {
+    if c.facts.is_some() && !c.is_adopted(tree)? { return "${cleaned(said)}\n" }
+    let its = made.clone()
+    if c.git.its.person.is_none() { its.employee = .None }
+    message_for(said, its)
+}
+
+priv fn cleaned(said: str) -> str { said.replace("\0", "").trim() }
+
+/// A commit of the swarm. What is known about it is saved before any branch can have it, so nothing is lost when a crash
+/// comes in between.
+pub fn Central.save(c: Central, tree: str, parents: Vec<str>, said: str, made: store.Made) -> str needs { Here } fails { Failed } {
+    c.save_as(tree, parents, c.message_of(tree, said, made)?, made)?
+}
+
+/// With exactly this message.
+pub fn Central.save_as(c: Central, tree: str, parents: Vec<str>, message: str, made: store.Made) -> str needs { Here } fails { Failed } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let later = 0i64
+    while true { // in the same second, two tickets can make the same commit
+        let at: Option<i64> = if later > 0 { .Some(now + later) } else { .None }
+        let commit = c.commit_tree(tree, parents, message, made.employee ?? "swarm", at)?
+        let .Some(database) = c.facts else { return commit }
+        if Facts.add(database, c.name, commit, made)? {
+            sys.Points.reached("commit known")
+            return commit
+        }
+        later += 1
+    }
+    ""
+}
+
+/// One that nobody needs to know anything about.
+pub fn Central.commit_tree(c: Central, tree: str, parents: Vec<str>, message: str, author: str, at: Option<i64>) -> str needs { Here } fails { Failed } {
+    let words: Vec<str> = ["commit-tree", tree.clone()]
+    for parent in parents { words.append_move(["-p", parent.clone()]) }
+    text(c.git.with(words, input: std.bytes.of_str(message), author: author.clone(), at: at)?)
+}
+
+/// The lines at the end are a paragraph of their own, so nothing in the text can pass for one of them.
+pub fn message_for(said: str, made: store.Made) -> str {
+    let out = "${cleaned(said)}\n\nSwarm-Ticket: ${made.ticket}\n"
+    if made.work is .Some(work) { out.push("Swarm-Work: $work\n") }
+    if made.unfinished { out.push("Swarm-Unfinished: yes\n") }
+    if made.employee is .Some(name) { out.push("Swarm-Employee: $name\n") }
+    for fix in made.fixes { out.push("Swarm-Fix: $fix\n") }
+    out
+}

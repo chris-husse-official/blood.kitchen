@@ -1,0 +1,333 @@
+/// Running Git so that nothing in a worktree, and none of your own settings, decides what runs.
+namespace repo
+
+/// Who the commits are from.
+@derive(Eq, Show)
+pub struct Person { pub name: str, pub address: str }
+
+pub const SAY_WHO: str = "Run `git config --global user.name \"<your name>\"` and `git config --global user.email <your address>`"
+
+priv const TOKEN: str = "SWARM_GIT_TOKEN"
+// a connection that went dead without a word ends after a minute, else nothing would ever be tried again. This is the same
+// over SSH, which never asks for anything: neither for a password nor whether it's the right machine
+priv const SSH: str = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+// Git asks it for a name and a password, and it has them from the environment. `get` is what Git calls it with then, and
+// `erase` once the remote refused them. From then on it has none: older versions of Git LFS, such as the one of Ubuntu 24.04,
+// would ask the remote again and again with the same ones, a hundred times a second
+priv const HELPER: str = "!f() { case \"$$1\" in erase) mkdir \"$$SWARM_GIT_REFUSED\" 2>/dev/null ;; get) if test -d \"$$SWARM_GIT_REFUSED\"; then echo quit=1; else echo username=x-access-token; echo \"password=$$SWARM_GIT_TOKEN\"; fi ;; esac; }; f"
+priv const REFUSED: str = "SWARM_GIT_REFUSED" // the folder that says so. Each command has its own
+
+/// What Git says when `HELPER` has no password any more.
+priv const NO_MORE: str = "told us to quit"
+
+/// Those of Git that hold for all that the swarm does with it.
+pub fn settings() -> Vec<(str, str)> {
+    [
+        ("core.hooksPath", "/dev/null")
+        ("core.fsmonitor", "false")
+        // Git reads these two from your home folder even without your settings
+        ("core.attributesFile", "/dev/null")
+        ("core.excludesFile", "/dev/null")
+        // cleaning up in the background would go on after a stop
+        ("gc.autoDetach", "false")
+        ("maintenance.autoDetach", "false")
+        // one that is made in the background would wait for a passphrase that nobody types
+        ("commit.gpgSign", "false")
+    ]
+}
+
+/// Whoever Git takes your own commits for, in any folder. None: it doesn't know a name or an address.
+pub fn person_of_machine() -> Option<Person> needs { std.sys.Env, sys.Processes, sys.Linux, std.sys.Clock } {
+    let name = yours("user.name")
+    let address = yours("user.email")
+    if name.is_empty() || address.is_empty() { .None } else { .Some(Person { name, address }) }
+}
+
+/// Empty: Git doesn't know it, or isn't there.
+priv fn yours(key: str) -> str needs { std.sys.Env, sys.Processes, sys.Linux, std.sys.Clock } {
+    let variables = [(one.0.clone(), one.1.clone()) for one in std.sys.Env.vars() if one.0 != "GIT_DIR" && one.0 != "GIT_WORK_TREE"]
+    let asked = sys.Command { words: ["git", "config", "--get", key.clone()], variables, folder: "/" }
+    let none = sys.Done { code: 1, out: [], errors: [] }
+    let done = try { sys.run(asked)? } catch { sys.NotStarted { .. } | sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => none }
+    done.said().trim()
+}
+
+/// Agents can put something else in its place or in that of the folder around it, such as a link to one of yours.
+pub fn make_sure(worktree: str) needs { sys.Linux } fails { Failed } {
+    for folder in [sys.parts(worktree).0, worktree.clone()] {
+        if !sys.is_folder(folder) { fail Failed.LedAway { why: "$folder isn't a folder of the swarm any more" } }
+    }
+}
+
+/// Those of a Git that was killed. Later ones belong to a Git that is still running.
+pub fn remove_old_locks(repo: str) needs { sys.Linux, std.sys.Fs } fails { Failed } {
+    remove_locks(repo, files(try sys.names_in(repo))?)?
+    let worktrees = std.path.join(repo, "worktrees")
+    for one in files(try sys.names_in(worktrees))? { remove_locks_of(std.path.join(worktrees, one))? }
+    let refs = std.path.join(repo, "refs")
+    remove_locks(refs, sys.all_in(refs))?
+}
+
+/// Those right in this folder.
+priv fn remove_locks_of(folder: str) needs { sys.Linux, std.sys.Fs } fails { Failed } {
+    if sys.is_folder(folder) { remove_locks(folder, files(try sys.names_in(folder))?)? }
+}
+
+priv fn remove_locks(folder: str, names: Vec<str>) needs { sys.Linux } fails { Failed } {
+    for name in names { if name.ends_with(".lock") { files(try sys.remove_file(std.path.join(folder, name)))? } }
+}
+
+/// Git on one central copy, which doesn't have to exist yet.
+pub struct Git {
+    pub repo: str
+    pub its: GitOptions
+    priv variables: Vec<(str, str)> // the swarm's own, without those that are about another repository
+}
+
+pub struct GitOptions {
+    /// For one on GitHub.
+    pub access: Option<Access> = .None
+    /// Those of the project (lfs.blood).
+    pub settings: Vec<(str, str)> = []
+    /// The milliseconds that each command may take.
+    pub limit: Option<u64> = .None
+    /// Who all commits are from, whoever made them here.
+    pub person: Option<Person> = .None
+    /// Once it's set, no command begins any more, and one that waits for a remote ends.
+    pub stop: Option<sys.Stop> = .None
+    /// When all of them have ended, by `std.sys.Clock.now`.
+    pub until: Option<u64> = .None
+    /// The milliseconds for which nothing may come from a remote.
+    pub silence: Option<u64> = .None
+}
+
+pub struct How {
+    pub worktree: str = ""
+    /// A worktree of which only HEAD is read or changed. Its files don't matter for that.
+    pub head_of: str = ""
+    pub index: str = ""
+    pub input: Vec<u8> = []
+    /// Its exit codes that are no failure.
+    pub ok: Vec<i32> = [0]
+    /// Only counts when the commits are from no person.
+    pub author: str = "swarm"
+    /// The commit whose `.gitattributes` count, for what is done without a worktree. Else none do.
+    pub attributes: str = ""
+    /// The folder with the files, for a repository that has them beside its own folder `.git`.
+    pub inside: str = ""
+    /// When a commit is made, in seconds.
+    pub at: Option<i64> = .None
+}
+
+pub fn Git.new(repo: str, its: GitOptions) -> Git needs { std.sys.Env } {
+    Git { repo: repo.clone(), its: its.clone(), variables: without_git(std.sys.Env.vars()) }
+}
+
+priv fn without_git(all: Vec<(str, str)>) -> Vec<(str, str)> { [(one.0.clone(), one.1.clone()) for one in all if !one.0.starts_with("GIT_")] }
+
+/// What Git keeps about a worktree. It's in the central copy, where no agent can write.
+///
+/// The worktrees of all repositories are beside each other in one folder, and that has the name that tells one worktree of
+/// this repository from another.
+pub fn Git.folder(g: Git, worktree: str) -> str { std.path.join(g.repo, "worktrees/${sys.parts(sys.parts(worktree).0).1}") }
+
+pub fn Git.run(g: Git, words: Vec<str>) -> Vec<u8> needs { Here } fails { Failed } { g.with(words, How {})? }
+
+/// What it printed, without the spaces around it. For what is always text.
+pub fn Git.says(g: Git, words: Vec<str>) -> str needs { Here } fails { Failed } { text(g.run(words)?) }
+
+priv fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).trim() }
+
+pub fn Git.with(g: Git, words: Vec<str>, how: How) -> Vec<u8> needs { Here } fails { Failed } {
+    if g.its.until is .Some(end) && std.sys.Clock.now() >= end {
+        fail Failed.TookTooLong { why: "git ${words[0]} wasn't started, since the time was up" }
+    }
+    if g.its.stop is .Some(stop) && stop.is_set() {
+        fail Failed.Stopped { why: "git ${words[0]} wasn't started, since nobody waits for it any more" }
+    }
+    if !how.worktree.is_empty() { make_sure(how.worktree)? }
+    let done = if g.its.access is .Some(access) && reaches_a_remote(words) {
+        let token = Tokens.token(access)?
+        let first = g.started(words, how, .Some(token.clone()))?
+        if was_refused(first.errors) {
+            Tokens.forget(access, token)
+            let another = Tokens.token(access)? // it can have ended meanwhile, and then nothing has been changed there
+            if another != token { g.started(words, how, .Some(another))? } else { first }
+        } else { first }
+    } else { g.started(words, how, .None)? }
+    sys.Points.reached("git ${std.text.join([words[i].clone() for i in 0..std.num.min(3, words.len())], " ")}")
+    if !how.ok.contains(done.code) {
+        let said = text(done.errors)
+        // a remote that hangs up while Git still writes to it can end Git by a signal, without a word
+        if said.is_empty() { said = if done.code == -sys.PIPE && reaches_a_remote(words) { "the connection was closed" } else { "exit code ${done.code}" } }
+        fail Failed.Git { why: "git ${words[0]} failed: ${without_keys(said)}" }
+    }
+    done.out
+}
+
+priv fn Git.started(g: Git, words: Vec<str>, how: How, token: Option<str>) -> sys.Done needs { Here } fails { Failed } {
+    let remote = reaches_a_remote(words)
+    let settings = settings()
+    for one in g.its.settings { put(mut settings, one.0, one.1) }
+    let variables = g.its_variables(how)
+    if remote {
+        put(mut settings, "http.lowSpeedLimit", "1")
+        put(mut settings, "http.lowSpeedTime", "60")
+    }
+    if !how.attributes.is_empty() { put(mut variables, "GIT_ATTR_SOURCE", how.attributes) }
+    let refused = std.path.join(sys.temporary(g.variables), "swarm-refused-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    defer sys.remove_empty_folder(refused) ?? ()
+    if token is .Some(secret) && g.its.access is .Some(access) {
+        put(mut settings, "credential.${access.service}.helper", HELPER)
+        put(mut variables, TOKEN, secret)
+        put(mut variables, REFUSED, refused.clone())
+    }
+    let command: Vec<str> = ["git"]
+    let silence: Option<u64> = if remote && how.input.is_empty() { g.its.silence } else { .None }
+    // else a file that comes slowly is nowhere to be seen until all of it is there
+    if silence.is_some() { command.append_move(["-c", "fetch.unpackLimit=1"]) }
+    for one in settings { command.append_move(["-c", "${one.0}=${one.1}"]) }
+    command.append_cloned(words)
+    let folder = if silence.is_some() { "/" } else if !how.worktree.is_empty() { how.worktree.clone() } else if !how.inside.is_empty() { how.inside.clone() } else if how.attributes.is_empty() { "/" } else { g.repo.clone() }
+    let c = sys.Command { words: command, variables, folder, input: .Bytes(how.input.clone()) }
+    if silence.is_some() {
+        // however long it takes. What comes is what it says, and what it writes into the copy: its packs, and the files of LFS
+        c.silence = silence
+        c.grows = [std.path.join(g.repo, "objects/pack"), std.path.join(g.repo, "lfs")]
+    } else {
+        c.limit = g.its.limit
+        c.until = g.its.until
+    }
+    if remote { c.stop = g.its.stop }
+    let done = try { Commands.ran(c)? } catch {
+        sys.NotStarted { why, .. } => fail Failed.Git { why: "git ${words[0]} failed: $why" }
+        sys.TookTooLong { .. } => {
+            let how_long = if g.its.limit is .Some(ms) { "longer than ${seconds(ms)} seconds" } else { "until the time was up" }
+            fail Failed.TookTooLong { why: "git ${words[0]} took $how_long" }
+        }
+        sys.Silent { .. } => fail Failed.TookTooLong { why: "git ${words[0]} got nothing for ${seconds(silence ?? 0)} seconds" }
+        sys.Stopped { .. } => fail Failed.Stopped { why: "nobody waits for its answer any more" }
+    }
+    if silence.is_some() { done.errors = without_progress(done.errors) }
+    done
+}
+
+priv fn Git.its_variables(g: Git, how: How) -> Vec<(str, str)> {
+    let all = [(one.0.clone(), one.1.clone()) for one in g.variables]
+    let about = if how.worktree.is_empty() { how.head_of.clone() } else { how.worktree.clone() }
+    let person = g.its.person.clone() ?? Person { name: how.author.clone(), address: "${how.author}@swarm.cafe.invalid" }
+    put(mut all, "GIT_DIR", if about.is_empty() { g.repo.clone() } else { g.folder(about) })
+    put(mut all, "GIT_CONFIG_GLOBAL", "/dev/null")
+    put(mut all, "GIT_CONFIG_NOSYSTEM", "1")
+    put(mut all, "GIT_ATTR_NOSYSTEM", "1")
+    // nothing may wait for somebody to type a password
+    put(mut all, "GIT_TERMINAL_PROMPT", "0")
+    put(mut all, "GIT_NO_LAZY_FETCH", "1") // what a copy was fetched without is missing there, and nobody asks for it
+    put(mut all, "GIT_ASKPASS", "")
+    put(mut all, "GIT_SSH_COMMAND", SSH)
+    put(mut all, "GIT_AUTHOR_NAME", person.name)
+    put(mut all, "GIT_AUTHOR_EMAIL", person.address)
+    put(mut all, "GIT_COMMITTER_NAME", person.name)
+    put(mut all, "GIT_COMMITTER_EMAIL", person.address)
+    put(mut all, "LC_ALL", "C")
+    if !how.worktree.is_empty() { put(mut all, "GIT_WORK_TREE", how.worktree) }
+    if how.at is .Some(at) {
+        put(mut all, "GIT_AUTHOR_DATE", "$at +0000")
+        put(mut all, "GIT_COMMITTER_DATE", "$at +0000")
+    }
+    if !how.index.is_empty() { put(mut all, "GIT_INDEX_FILE", how.index) }
+    all
+}
+
+/// In its place when it's there already, else at the end.
+priv fn put(mut all: Vec<(str, str)>, name: str, value: str) {
+    for one in mut all {
+        if one.0 == name {
+            one.1 = value.clone()
+            return
+        }
+    }
+    all.push((name.clone(), value.clone()))
+}
+
+priv fn reaches_a_remote(words: Vec<str>) -> bool {
+    let first = words[0]
+    if first == "lfs" { return words.len() > 1 && (words[1] == "fetch" || words[1] == "push" || words[1] == "smudge") }
+    first == "fetch" || first == "push" || first == "ls-remote"
+}
+
+/// Milliseconds as people write seconds: 60, 0.5.
+priv fn seconds(ms: u64) -> str {
+    let out = ""
+    out.push_f64_trimmed(ms.to_f64() / 1000.0, 3)
+    out
+}
+
+/// At the first question, or once the upload began. The last two are from Git LFS, and from Git when it asks for it.
+priv fn was_refused(errors: [u8]) -> bool {
+    let said = std.text.from_utf8_lossy(errors)
+    said.contains("Authentication failed") || said.contains("HTTP 401") || said.contains("too many authentication attempts") || said.contains(NO_MORE)
+}
+
+/// An address where Git LFS keeps a file can let anybody in, by what comes after its question mark.
+priv fn without_keys(said: str) -> str {
+    let all = std.bytes.of_str(said)
+    let out = std.bytes.Bytes.with_capacity(all.len())
+    let at = 0u64
+    while at < all.len() {
+        let start = if said.matches_at(at, "https://") { 8u64 } else if said.matches_at(at, "http://") { 7 } else { 0 }
+        if start == 0 {
+            out.push_byte(all[at])
+            at += 1
+            continue
+        }
+        let end = at + start
+        while end < all.len() && !ends_address(all[end]) && all[end] != '?' { end += 1 }
+        out.push_bytes(all.view_of()[at..end])
+        let is_address = end > at + start && end < all.len() && all[end] == '?'
+        at = end
+        if is_address { while at < all.len() && !ends_address(all[at]) { at += 1 } }
+    }
+    out.to_str() ?? said.clone()
+}
+
+priv fn ends_address(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 || b == '"' || b == '\'' }
+
+/// What Git says about how far it is, isn't why something went wrong.
+priv fn without_progress(errors: [u8]) -> Vec<u8> {
+    let lines: Vec<str> = []
+    for line in std.text.from_utf8_lossy(errors).replace("\r", "\n").split("\n") {
+        if !line.is_empty() && !is_progress(line) { lines.push(line.clone()) }
+    }
+    std.bytes.of_str(std.text.join(lines, "\n"))
+}
+
+priv fn is_progress(line: str) -> bool {
+    let said = line.strip_prefix("remote: ") ?? line.clone()
+    if said.starts_with("Enumerating objects") { return true }
+    let all = std.bytes.of_str(said)
+    if said.starts_with("Total ") && digits(all, 6) > 0 { return true }
+    // `<what>: 12% (1/8)`
+    for at in 0..all.len() {
+        if all[at] != ':' { continue }
+        let i = at + 1
+        while i < all.len() && all[i] == ' ' { i += 1 }
+        if i > at + 1 && after(all, digits(all, i), "% (") is .Some(a) && after(all, digits(all, a), "/") is .Some(b) && after(all, digits(all, b), ")") is .Some(_) { return true }
+    }
+    false
+}
+
+/// Where the digits from here end, or 0 when there are none.
+priv fn digits(all: [u8], from: u64) -> u64 {
+    let end = from
+    while end < all.len() && std.text.is_ascii_digit(all[end]) { end += 1 }
+    if end == from { 0 } else { end }
+}
+
+/// Where this ends, when it's right here.
+priv fn after(all: [u8], at: u64, what: str) -> Option<u64> {
+    let its = std.bytes.of_str(what)
+    if at == 0 || at + its.len() > all.len() { return .None }
+    for i in 0..its.len() { if all[at + i] != its[i] { return .None } }
+    .Some(at + its.len())
+}

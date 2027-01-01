@@ -1,0 +1,282 @@
+/// What a container is made of on this machine, and the stand-in for one. With real Docker: containers_real.blood.
+namespace tests.containers
+
+const SECOND: u64 = 1000000000
+
+/// Heard at once, until the end.
+priv fn lines(output: [u8]) -> Vec<str> {
+    let l = run.Lines.new()
+    l.hears(output, 0)
+    let found: Vec<str> = []
+    while l.next(0) is .Some(line) { found.push(std.text.from_utf8_lossy(line)) }
+    if l.rest() is .Some(line) { found.push(std.text.from_utf8_lossy(line)) }
+    found
+}
+
+test "lines of every kind" {
+    assert lines(std.bytes.of_str("ä\r\n10%\r20%\r\n\nend")) == ["ä", "10%", "20%", "", "end"]
+    assert lines([0xff, 10]) == ["�"]
+    assert lines([]).is_empty()
+}
+
+/// The dots of a test runner are a sign of life.
+test "a line that isn't ended is passed on" {
+    let l = run.Lines.new()
+    l.hears(std.bytes.of_str("..."), 0)
+    assert l.next(9 * SECOND).is_none() && l.next(10 * SECOND) == .Some(std.bytes.of_str("..."))
+    l.hears(std.bytes.of_str("..\n"), 11 * SECOND)
+    assert l.next(11 * SECOND) == .Some(std.bytes.of_str("..")) && l.next(60 * SECOND).is_none()
+}
+
+priv fn tools(caches: Vec<(str, str)>) -> projects.settings.Tools { projects.settings.Tools { base: "debian", setup: [], caches: caches.clone() } }
+
+test "package folders are at the same path" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("caches") { root =>
+            let cargo = std.path.join(root, "cache/cargo")
+            let (mounts, variables) = run.package_folders(std.path.join(root, "cache"), tools([("CARGO_HOME", "cargo"), ("OTHER", "cargo")]))?
+            assert sys.is_folder(cargo) && variables == [("CARGO_HOME", cargo.clone()), ("OTHER", cargo.clone())]
+            assert mounts == [run.Mount { source: cargo.clone(), writable: true }]
+        }?
+    }
+}
+
+/// For a tool that only works there, which needs no variable for it.
+test "a package folder can be at a fixed path" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("caches") { root =>
+            let (cargo, nix) = (std.path.join(root, "cargo"), std.path.join(root, "nix"))
+            let (mounts, variables) = run.package_folders(root, tools([("CARGO_HOME", "cargo"), ("/nix", "nix")]))?
+            assert sys.is_folder(nix) && variables == [("CARGO_HOME", cargo.clone())]
+            assert mounts == [run.Mount { source: cargo.clone(), writable: true }, run.Mount { source: nix.clone(), writable: true, target: .Some("/nix") }]
+        }?
+    }
+}
+
+// ---- where something is mounted -------------------------------------------------------------------------------------
+
+/// A container's folder, in whose `tmp/a` something of yours is mounted: `yours`.
+struct Mounted { folder: str, yours: str, place: str, kept: Vec<run.Kept> }
+
+priv fn mounted(root: str, is_folder: bool) -> Mounted needs { sys.Linux, sys.Points, std.sys.Fs } fails { std.sys.IoError } {
+    let (folder, yours) = (std.path.join(root, "coder-1"), std.path.join(root, "yours"))
+    if is_folder { sys.make_folders(yours)? } else { sys.write(yours, [])? }
+    let place = std.path.join(folder, "tmp/a/project")
+    let kept = run.create_own(folder, [run.Mount { source: yours.clone(), target: .Some(place.clone()) }], [one.clone() for one in run.OWN])?
+    Mounted { folder, yours, place, kept }
+}
+
+priv fn Mounted.in_tmp(m: Mounted, name: str) -> str { std.path.join(m.folder, "tmp/$name") }
+
+priv fn Mounted.is_refused(m: Mounted) -> bool needs { sys.Linux, sys.Points, std.sys.Fs } {
+    (try run.empty_own(m.folder, m.kept)) is .Err(run.ContainersFailed { why }) && why.contains("where something is mounted")
+}
+
+/// In the container the project's files are there. On the machine it's an empty folder.
+test "where something is mounted stays" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("own") { root =>
+            let m = mounted(root, true)?
+            sys.write(m.in_tmp("a/left"), [])?
+            sys.make_folders(m.in_tmp("b"))?
+            sys.change_mode(m.in_tmp("b"), 0o555)?
+            let before = run.identity(m.place)?
+            run.empty_own(m.folder, m.kept)?
+            assert run.identity(m.place)? == before
+            assert sys.names_in(m.in_tmp(""))? == ["a"] && sys.names_in(m.in_tmp("a"))? == ["project"]
+        }?
+    }
+}
+
+test "a link in place of a mount leads nowhere" {
+    provide { std.sys.Host, sys.Machine } {
+        for replaced in ["a", "a/project"] {
+            std.r#test.with_temp_dir("own") { root =>
+                let m = mounted(root, true)?
+                sys.make_folders(std.path.join(m.yours, "project"))?
+                sys.write(std.path.join(m.yours, "file"), [])?
+                std.sys.Fs.rename(m.in_tmp(replaced), m.in_tmp("moved"))?
+                sys.make_link(m.yours, m.in_tmp(replaced))?
+                assert m.is_refused()
+                let names = sys.names_in(m.yours)?
+                names.sort()
+                assert names == ["file", "project"]
+            }?
+        }
+    }
+}
+
+/// What a job leaves in it would be there for the next one, and the project wouldn't.
+test "another place at the path of a mount is noticed" {
+    provide { std.sys.Host, sys.Machine } {
+        for is_folder in [true, false] {
+            std.r#test.with_temp_dir("own") { root =>
+                let m = mounted(root, is_folder)?
+                std.sys.Fs.rename(m.in_tmp("a"), m.in_tmp("moved"))?
+                sys.make_folders(m.in_tmp("a"))?
+                if is_folder { sys.make_folders(m.place)? } else { sys.write(m.place, [])? }
+                for _ in 0..2 { assert m.is_refused() } // it stays unusable
+            }?
+        }
+    }
+}
+
+test "a place that was moved and moved back is the same" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("own") { root =>
+            let m = mounted(root, true)?
+            std.sys.Fs.rename(m.in_tmp("a"), m.in_tmp("moved"))?
+            std.sys.Fs.rename(m.in_tmp("moved"), m.in_tmp("a"))?
+            run.empty_own(m.folder, m.kept)?
+            assert sys.is_folder(m.place)
+        }?
+    }
+}
+
+// ---- the stand-in for a container -----------------------------------------------------------------------------------
+
+struct Room { root: str, project: str, container: run.Container, number: i64 = 0 }
+
+pub bundle Rooms = { run.Docker, sys.Linux, std.sys.Fs, std.sys.Clock }
+
+/// Of this machine, so `begun` is the folder of the stand-in.
+priv fn room(root: str, name: str) -> Room needs { Rooms } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    let project = std.path.join(root, "project")
+    sys.make_folders(project)?
+    let whose = run.Whose { swarm: "test", project: .Some("shop") }
+    let mounts: Vec<run.Mount> = [run.Mount { source: project.clone(), writable: true }]
+    let container = run.Docker.begin(whose, name, std.path.join(root, "agents/$name"), mounts, run.Docker.build(whose, tools([]))?)?
+    Room { root: root.clone(), project, container }
+}
+
+priv fn Room.job(mut r: Room, script: str) -> run.Job {
+    r.number += 1
+    run.Job { name: "run-${r.number}", command: ["sh", "-c", script.clone()], folder: r.project.clone(), says: .Channel }
+}
+
+priv fn Room.says(mut r: Room, script: str) -> tests.real.Ended needs { Rooms } fails { run.ContainersFailed } { tests.real.ended(r.container, r.job(script))? }
+
+/// The marks of the jobs that still go on in this folder.
+priv fn left(root: str) -> Vec<str> needs { sys.Linux, std.sys.Fs } {
+    let found: Vec<str> = []
+    for name in sys.names_in("/proc") ?? [] {
+        for one in sys.text_of(sys.read("/proc/$name/environ") ?? continue).split("\0") {
+            if one.starts_with("${run.machine.MARK}=$root/") { found.push(one.clone()) }
+        }
+    }
+    found
+}
+
+/// It has said that it begins.
+priv fn begins(mut running: run.Running) -> bool needs { sys.Linux, std.sys.Fs, std.sys.Clock } { running.line(60000) is .Line(said) && said == std.bytes.of_str("begun") }
+
+@tag("slow")
+test "nothing of a job is left in a room" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("room") { root =>
+            provide { tests.local.Local(std.path.join(root, "docker"), tests.local.variables()) } {
+                let r = room(root, "coder-1")?
+                let leaves = "
+                    setsid sleep 1000 > /dev/null 2>&1 &
+                    echo mine > \"$$HOME/left\"; echo mine > \"$$TMPDIR/left\"
+                    mkdir -p \"$$HOME/packages/inner\" && echo mine > \"$$HOME/packages/inner/file\"
+                    chmod 555 \"$$HOME/packages/inner\" \"$$HOME/packages\"; echo \"$$TOKEN\"
+                "
+                let done = tests.real.ended(r.container, run.Job { secrets: [("TOKEN", "secret")], ..r.job(leaves) })?
+                assert done.code == 0 && done.lines == ["secret"]
+                run.Docker.clear(r.container)?
+                assert left(root).is_empty()
+                for own in run.OWN { assert sys.names_in(std.path.join(r.container.folder, own))?.is_empty() }
+                assert r.says("echo \"[$$TOKEN]\"; exit 3")? == tests.real.Ended { code: 3, lines: ["[]"] }
+                run.Docker.stop(r.container)
+                assert sys.names_in(std.path.join(root, "agents"))?.is_empty() && tests.local.there(std.path.join(root, "docker")).is_empty()
+                run.Docker.stop(r.container) // once more does nothing
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a job inside another ends only its own in a room" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("room") { root =>
+            provide { tests.local.Local(std.path.join(root, "docker"), tests.local.variables()) } {
+                let r = room(root, "coder-1")?
+                let waits = "sleep 1000 & echo begun; wait"
+                let first = run.Docker.start(r.container, r.job(waits))?
+                let first_begins = begins(mut first)
+                let second = run.Docker.start(r.container, r.job(waits)) catch {
+                    run.ContainersFailed { why } => {
+                        let _ = first.kill()
+                        fail run.ContainersFailed { why }
+                    }
+                }
+                let second_begins = begins(mut second)
+                let (code, goes_on, still) = (second.kill(), first.runs(), left(root).len())
+                let _ = first.kill()
+                assert first_begins && second_begins && code != 0 && goes_on && still == 2
+                assert left(root).is_empty()
+                run.Docker.stop(r.container)
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a room that dies ends its job" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("room") { root =>
+            let docker = std.path.join(root, "docker")
+            provide { tests.local.Local(docker, tests.local.variables()) } {
+                let r = room(root, "coder-1")?
+                let running = run.Docker.start(r.container, r.job("echo begun; sleep 1000"))?
+                let was_there = begins(mut running) && run.Docker.is_there(r.container)
+                tests.local.dies(docker, r.container)
+                let ends = running.line(60000) is .End
+                let code = running.ended()
+                assert was_there && ends && code != 0 && !run.Docker.is_there(r.container)
+                assert r.says("true")?.code != 0
+                assert (try run.Docker.clear(r.container)) is .Err(_)
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "two rooms know nothing of each other" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("room") { root =>
+            provide { tests.local.Local(std.path.join(root, "docker"), tests.local.variables()) } {
+                let (one, other) = (room(root, "coder-1")?, room(root, "coder-2")?)
+                let running = run.Docker.start(other.container, other.job("echo begun; sleep 1000"))?
+                let begun = begins(mut running)
+                let cleared = try run.Docker.clear(one.container)
+                run.Docker.stop(one.container)
+                let goes_on = running.runs() && run.Docker.is_there(other.container)
+                let removed = try run.Docker.clean(run.Whose { swarm: "test" })
+                let _ = running.kill()
+                assert begun && cleared.is_ok() && goes_on
+                assert removed? == ["coder-2"] && left(root).is_empty() && !run.Docker.is_there(other.container)
+            }
+        }?
+    }
+}
+
+/// What a program prints isn't always a line of text. Nothing of it stops the swarm, and nothing is lost.
+@tag("slow")
+test "odd lines come through a job's file and its channel" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("room") { root =>
+            provide { tests.local.Local(std.path.join(root, "docker"), tests.local.variables()) } {
+                let r = room(root, "coder-1")?
+                let odd = "printf 'a\\377b\\n'; head -c 5000000 /dev/zero | tr '\\0' x; echo; printf half"
+                for says in [run.Says.Channel, run.Says.File(std.path.join(root, "gates/1.out"))] {
+                    let done = tests.real.ended(r.container, run.Job { says: says.clone(), ..r.job(odd) })?
+                    assert done.code == 0 && done.lines.len() == 3
+                    assert done.lines[0] == "a�b" && done.lines[1].len() == 5000000 && done.lines[2] == "half"
+                }
+                run.Docker.stop(r.container)
+            }
+        }?
+    }
+}

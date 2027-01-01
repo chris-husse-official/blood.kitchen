@@ -1,0 +1,255 @@
+/// Starts what the scheduler says.
+namespace swarm
+
+/// An account that can be used now.
+fn signed_in(providers: Vec<projects.providers.Provider>, model: projects.providers.Model) -> Option<run.Account> needs { projects.accounts.Connected } {
+    let provider = projects.providers.named(providers, model.provider)?
+    let secret = projects.accounts.Connected.usable(model.provider)?
+    .Some(run.Account { provider, model: model.clone(), secret })
+}
+
+fn id(what: str) -> str needs { std.sys.Random } { "$what-${outer.requests.random()}" }
+
+/// `free`: so many coders may start. Whether a coder or an epic did, and whether one more coder would have something to do.
+fn Now.start(mut n: Now, s: run.Shop, providers: Vec<projects.providers.Provider>, free: i64) -> (bool, bool) needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let plan = core.plan.decide(n.snapshot(s, free)?)
+    let took_turn = plan.room.is_some() || plan.starts.any { one => one.wait.role == core.CODER && one.wait.counts }
+    for one in plan.starts {
+        let .Some(can) = n.can.get_cloned(one.wait.key) else { continue }
+        match can {
+            .GoesOn(halted, paused) => n.go_on(s, providers, one.wait, halted, paused)?
+            .Merges(task) => n.does(one.wait, .Merges { task, order: core.plan.order(one.wait) })
+            .Plain(what) => n.start_plain(s, one.wait, what)?
+            .Agent(kind) => if one.employee is .Some(name) { n.start_agent(s, providers, one.wait, kind, name)? }
+            .Session(there) => n.start_session(s, providers, one.wait, there)?
+            .Decision(question) => n.start_decision(s, providers, one.wait, question)?
+            .Wakes => n.start_wake(s, providers, one.wait)?
+        }
+    }
+    if plan.room is .Some(epic) { let _ = s.desk.ask({ mut o => o.hand_in(.RoomForEpic(core.RoomForEpic { id: id("room"), ticket: epic }))? })? }
+    n.who_is_missing(s, plan.held_up)
+    (took_turn, plan.wants_more)
+}
+
+/// Takes the ticket. None: it's being cancelled, or what was started before has changed something.
+fn takes(s: run.Shop, ticket: i64, role: str, employee: str) -> Option<core.Work> needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    if hands(s, .TakeWork(core.TakeWork { id: id("take"), ticket, role: role.clone(), employee: employee.clone() }))?.is_some() { return .None }
+    s.desk.ask({ mut o => {
+        let _ = o.core.run_until_quiet()?
+        o.core.work(ticket)?
+    } })?
+}
+
+/// What plain code does for an epic, or for a task in CI.
+fn Now.start_plain(mut n: Now, s: run.Shop, wait: core.plan.Wait, what: run.Does) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(work) = takes(s, wait.ticket, core.SWARM, core.SWARM)? else { return }
+    sys.Points.reached("epic work taken")
+    let _ = n.left.insert(wait.ticket)
+    let base: Option<str> = if what is .WaitThere { base } { .Some(base.clone()) } else { .None }
+    let its = Active { wait: wait.clone(), stop: sys.Stop.new(), work: .Some(work.id), base, draft: what is .TestTaskThere, merges: what is .Release { .. } | .GoOnMerging(_) }
+    n.starts(its, .Does { work, what: what.clone(), order: core.plan.order(wait) }, .None)
+}
+
+fn Now.start_agent(
+    mut n: Now
+    s: run.Shop
+    providers: Vec<projects.providers.Provider>
+    wait: core.plan.Wait
+    kind: roles.Kind
+    name: str
+) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(employee) = s.settings.employees.find({ one => one.name == name }) else { return }
+    let .Some(does) = roles.does(kind, employee.role) else { return }
+    let .Some(account) = signed_in(providers, employee.model) else { return } // it was removed since it was looked at
+    let ticket = wait.ticket
+    let .Some(work) = takes(s, ticket, employee.role, employee.name)? else { return }
+    sys.Points.reached("taken")
+    if kind == .Start { s.desk.ask({ mut o => let _ = o.begun.remove(ticket) }) } // main can move until it's started again
+    if kind == .Task {
+        let _ = n.left.insert(ticket)
+        if wait.epic is .Some(epic) { let _ = n.left.insert(epic) }
+    }
+    let .Some(shown) = s.desk.ask({ mut o => o.core.shown(ticket)? })? else { return }
+    let file = "${s.home.runs()}/${work.id}.ndjson" // a piece of work has one run
+    let number = s.desk.ask({ mut o => o.hand_in(.RunStarted(core.RunStarted {
+        id: "work-${work.id}-started", ticket, work: .Some(work.id), provider: account.provider.name.clone(), model: account.model.name.clone()
+        effort: account.model.effort.clone(), file: file.clone()
+    }))? })?
+    let before = if kind == .Task && shown.last_run is .Some(last) { how_it_ended(last) } else { Option<str>.None }
+    let facts = run.agent.Facts {
+        run: run.RunFacts { number, employee: employee.clone(), account: account.clone(), file: file.clone(), before: before.clone() }
+        about: .Work { ticket: shown.clone(), work: work.clone(), order: core.plan.order(wait), kind: kind.word() }
+    }
+    let job = roles.Job { does, work, ticket: shown, employee, number, before }
+    n.runs(wait, .OnTicket(job), facts, "${name} starts, $file has everything")
+}
+
+/// None: it handed something in, or there is nothing left of it.
+fn how_it_ended(file: str) -> Option<str> needs { std.sys.Fs } {
+    let said = (run.record.last(file, "ended") ?? Option<std.json.Value>.None)?
+    if run.record.word(said, "how") == "handed_in" { .None } else { .Some(run.record.word(said, "why")) }
+}
+
+fn called(about: run.agent.About, employee: str) -> str {
+    match about {
+        .Work { ticket, .. } => "${ticket.level.word()} ${ticket.id}"
+        .Chat { .. } => "$employee in the chat"
+    }
+}
+
+fn Now.runs(mut n: Now, wait: core.plan.Wait, move what: What, facts: run.agent.Facts, says: str) needs { sys.Linux, run.Voice } {
+    let its = facts.run
+    run.Voice.say("${called(facts.about, its.employee.name)}: $says")
+    let work: Option<i64> = if facts.about is .Work { work, .. } { .Some(work.id) } else { .None }
+    let account: (str, str) = (its.employee.model.provider.clone(), its.account.secret.clone())
+    n.starts(Active { wait: wait.clone(), stop: sys.Stop.new(), employee: .Some(its.employee.name.clone()), run: .Some(its.number), work, account: .Some(account) }, what, .Some(facts.clone()))
+}
+
+/// With the session of a halted agent, in another run.
+fn Now.go_on(
+    mut n: Now
+    s: run.Shop
+    providers: Vec<projects.providers.Provider>
+    wait: core.plan.Wait
+    one: core.Halted
+    paused: run.halting.Paused
+) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    n.goes_on.retain { its => its.0 != wait.key }
+    let .Some(employee) = s.settings.employees.find({ its => its.name == one.employee }) else { return }
+    let .Some(account) = signed_in(providers, employee.model) else { return }
+    let (id, model) = ("run-${one.run}-goes-on", account.model.clone())
+    let says = "${employee.name} goes on where it was"
+    let .Some(ticket) = one.ticket else {
+        let numbers = messages_in(paused)
+        let messages = s.desk.ask({ mut o => chat.reading.by_number(o.core.store.db, numbers)? })?
+        let about = core.RunFacts { provider: one.account.clone(), model: model.name.clone(), effort: model.effort.clone(), file: one.file.clone() }
+        let number = s.desk.ask({ mut o => o.chat.start_session(mut o.core, id, about, one.employee, [its.id for its in messages], .Some(one.run))? })?
+        sys.Points.reached("goes on")
+        let facts = run.agent.Facts {
+            run: run.RunFacts { number, employee: employee.clone(), account, file: one.file.clone() }
+            about: .Chat { messages: [its.id for its in messages] }, paused: .Some(paused.clone())
+        }
+        return n.runs(wait, .InChat(roles.InSession { number, employee, messages }), facts, says)
+    }
+    let (work, shown) = s.desk.ask({ mut o => (o.core.work(ticket)?, o.core.shown(ticket)?) })?
+    let (.Some(its), .Some(there), .Some(kind)) = (work, shown, kind_in(paused)) else { return }
+    let .Some(does) = roles.does(kind, employee.role) else { return }
+    let number = s.desk.ask({ mut o => o.hand_in(.RunStarted(core.RunStarted {
+        id: id.clone(), ticket, work: .Some(its.id), provider: one.account.clone(), model: model.name.clone(), effort: model.effort.clone(), file: one.file.clone(), continues: .Some(one.run)
+    }))? })?
+    sys.Points.reached("goes on")
+    let facts = run.agent.Facts {
+        run: run.RunFacts { number, employee: employee.clone(), account, file: one.file.clone() }
+        about: .Work { ticket: there.clone(), work: its.clone(), order: core.plan.order(wait), kind: kind.word() }, paused: .Some(paused.clone())
+    }
+    n.runs(wait, .OnTicket(roles.Job { does, work: its, ticket: there, employee, number }), facts, says)
+}
+
+fn messages_in(paused: run.halting.Paused) -> Vec<i64> {
+    let found: Vec<i64> = []
+    let .Some(own) = paused.state.get_view("own") else { return found }
+    let .Some(all) = own.get_view("messages") else { return found }
+    for i in 0..all.len() { if all.at_view(i) is .Some(one) { if one.as_i64() is .Some(number) { found.push(number) } } }
+    found
+}
+
+/// An employee goes through what is new for it in the chat.
+fn Now.start_session(
+    mut n: Now
+    s: run.Shop
+    providers: Vec<projects.providers.Provider>
+    wait: core.plan.Wait
+    there: chat.SessionWait
+) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(employee) = s.settings.employees.find({ one => one.name == there.employee }) else { return }
+    let .Some(account) = signed_in(providers, employee.model) else { return }
+    let (name, file) = new_request(s, "session")
+    let (model, messages) = (account.model.clone(), [one.id for one in there.messages])
+    let about = core.RunFacts { provider: model.provider.clone(), model: model.name.clone(), effort: model.effort.clone(), file: file.clone() }
+    let number = s.desk.ask({ mut o => o.chat.start_session(mut o.core, "$name-started", about, employee.name, messages, .None)? })?
+    sys.Points.reached("session taken")
+    let facts = run.agent.Facts { run: run.RunFacts { number, employee: employee.clone(), account, file: file.clone() }, about: .Chat { messages } }
+    let says = "reads ${count(there.messages.len(), "new message")}, $file has everything"
+    n.runs(wait, .InChat(roles.InSession { number, employee, messages: there.messages.clone() }), facts, says)
+}
+
+/// The name of a run without a ticket, and its file.
+fn new_request(s: run.Shop, key: str) -> (str, str) needs { std.sys.Random } {
+    let name = "$key-${outer.requests.random()[0..8]}"
+    (name.clone(), "${s.home.runs()}/$name.ndjson")
+}
+
+/// It can be removed at any moment, and then it's refused.
+fn decider(s: run.Shop, providers: Vec<projects.providers.Provider>) -> Option<run.Account> needs { projects.accounts.Connected } {
+    let model = s.settings.transitions.clone()
+    .Some(run.Account { provider: projects.providers.named(providers, model.provider)?, model, secret: projects.accounts.Connected.usable(model.provider) ?? "" })
+}
+
+fn Now.start_decision(
+    mut n: Now
+    s: run.Shop
+    providers: Vec<projects.providers.Provider>
+    wait: core.plan.Wait
+    question: core.LlmQuestion
+) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(account) = decider(s, providers) else { return }
+    let (name, file) = new_request(s, wait.key)
+    let model = account.model.clone()
+    let number = s.desk.ask({ mut o => o.hand_in(.RunStarted(core.RunStarted {
+        id: "$name-started", ticket: question.ticket, question: .Some(question.id), provider: model.provider.clone(), model: model.name.clone(), effort: model.effort.clone(), file: file.clone()
+    }))? })?
+    sys.Points.reached("decision taken")
+    let there = s.desk.ask({ mut o => o.core.place(question.ticket)? })?
+    let what = "${if there is .Some(its) { its.level.word() } else { "ticket" }} ${question.ticket}"
+    let active = Active { wait: wait.clone(), stop: sys.Stop.new(), question: .Some(question.id), account: .Some((model.provider.clone(), account.secret.clone())) }
+    n.starts(active, .Asks(Question { what, name, number, request: roles.decide.request(question), account, file, about: .Decision(question.clone()) }), .None)
+}
+
+/// Asks who has to wake up for all that waits for that, unless nobody could.
+fn Now.start_wake(
+    mut n: Now
+    s: run.Shop
+    providers: Vec<projects.providers.Provider>
+    wait: core.plan.Wait
+) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(account) = decider(s, providers) else { return }
+    let .Some(call) = s.desk.ask({ mut o => o.chat.call(o.core)? })? else { return }
+    let threads: Vec<roles.wake.There> = []
+    for one in call.messages {
+        if threads.any({ its => its.place == one.place }) { continue }
+        threads.push(s.desk.ask({ mut o => roles.wake.There { place: one.place.clone(), followers: o.chat.followers(o.core, one.place)?, messages: chat.reading.messages(o.core.store.db, one.place)? } })?)
+    }
+    let asked = roles.wake.gather(call.messages, threads)
+    if !(asked.any { one => !one.candidates.is_empty() }) {
+        let (key, messages) = (id("nobody"), [one.id for one in call.messages])
+        return s.desk.ask({ mut o => o.chat.pass_over(mut o.core, key, messages)? })?
+    }
+    let (name, file) = new_request(s, WAKE)
+    let model = account.model.clone()
+    let about = core.RunFacts { provider: model.provider.clone(), model: model.name.clone(), effort: model.effort.clone(), file: file.clone() }
+    let number = s.desk.ask({ mut o => o.chat.start_call(mut o.core, "$name-started", about)? })?
+    sys.Points.reached("call taken")
+    let active = Active { wait: wait.clone(), stop: sys.Stop.new(), account: .Some((model.provider.clone(), account.secret.clone())) }
+    n.starts(active, .Asks(Question { what: "chat", name, number, request: roles.wake.request(asked, s.settings.team), account, file, about: .Wake(asked) }), .None)
+}
+
+/// A provider without a sign-in, when something waits for it. The outer loop knows whether you have to be told.
+fn Now.who_is_missing(mut n: Now, s: run.Shop, held_up: Vec<core.plan.Wait>) needs { projects.accounts.Connected } {
+    n.lacks = []
+    let all: Vec<str> = [one.model.provider.clone() for one in s.settings.employees]
+    all.push(s.settings.transitions.provider.clone())
+    for provider in all {
+        if n.lacks.contains(provider) || projects.accounts.Connected.usable(provider).is_some() { continue }
+        let decides = provider == s.settings.transitions.provider
+        let waits = held_up.any { wait =>
+            let its = s.settings.employees.any { one => one.model.provider == provider && (if wait.person is .Some(name) { one.name == name } else { one.role == wait.role }) }
+            its || decides && wait.group == .Model
+        }
+        if waits { n.lacks.push(provider.clone()) }
+    }
+}

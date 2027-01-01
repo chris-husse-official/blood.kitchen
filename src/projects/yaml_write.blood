@@ -1,0 +1,514 @@
+/// How a value is written: in YAML, and in a message. Both are as the first version of the swarm wrote them, since files of it are still there.
+namespace projects.yaml
+
+const WIDTH: u64 = 80 // a text goes on in the next line after the word that is there
+
+// ---- in YAML --------------------------------------------------------------------------------------------------------
+
+/// The names of a group stay in their order.
+pub fn written(v: Value) -> str {
+    let w = Writer {}
+    w.node(v, .None, false, false)
+    if w.column > 0 { w.line_break() }
+    // a word alone could go on
+    if is_plain_word(v) { w.out.push("...\n") }
+    w.out
+}
+
+/// One group in one line, such as `{table: run, column: size}`, however long that gets.
+pub fn written_in_line(all: Vec<(str, Value)>) -> str {
+    let w = Writer { width: 1_000_000, in_line: true }
+    w.sign("{", true, false)
+    w.is_open = true
+    for i in 0..all.len() {
+        if i > 0 { w.sign(",", false, false) }
+        w.scalar(.Text(all[i].0.clone()), 4, true)
+        w.sign(":", false, false)
+        w.scalar(all[i].1, 4, false)
+    }
+    w.sign("}", false, false)
+    w.out
+}
+
+priv fn is_plain_word(v: Value) -> bool {
+    !(v is .List(_) | .Group(_) | .Names(_) | .Pair(_) | .Bytes(_)) && style_of(v, false, false) == ' '
+}
+
+priv struct Writer {
+    out: str = ""
+    column: u64 = 0
+    /// The last sign was a space, or needs none after it.
+    is_open: bool = true
+    /// Nothing but indentation, `-` and `?` is in this line.
+    at_start: bool = true
+    width: u64 = WIDTH
+    /// All is within braces, where more signs need quotes.
+    in_line: bool = false
+}
+
+priv fn Writer.push(mut w: Writer, text: str) {
+    w.out.push(text)
+    w.column += text.char_count()
+}
+
+priv fn Writer.sign(mut w: Writer, sign: str, needs_space: bool, stays_at_start: bool) {
+    if needs_space && !w.is_open { w.push(" ") }
+    w.push(sign)
+    w.is_open = false
+    w.at_start = w.at_start && stays_at_start
+}
+
+priv fn Writer.line_break(mut w: Writer) { w.other_break('\n') }
+
+priv fn Writer.other_break(mut w: Writer, c: u32) {
+    w.out.push(std.text.from_scalar(c))
+    w.column = 0
+    w.is_open = true
+    w.at_start = true
+}
+
+priv fn Writer.to_indent(mut w: Writer, indent: u64) {
+    if !w.at_start || w.column > indent || w.column == indent && !w.is_open { w.line_break() }
+    if w.column < indent {
+        w.is_open = true
+        w.push(" ".repeat(indent - w.column))
+    }
+}
+
+/// `indent`: of what it is in. None: it's in nothing.
+priv fn Writer.node(mut w: Writer, v: Value, indent: Option<u64>, is_value: bool, is_name: bool) {
+    let deeper = if indent is .Some(its) { its + 2 } else { 0 }
+    match v {
+        .List(all) | .Pair(all) => {
+            if all.is_empty() { return w.sign("[]", true, false) }
+            let its = if is_value && !w.at_start { indent ?? 0 } else { deeper }
+            for one in all {
+                w.to_indent(its)
+                w.sign("-", true, true)
+                w.node(one, .Some(its), false, false)
+            }
+        }
+        .Group(all) => {
+            if all.is_empty() { return w.sign("{}", true, false) }
+            for one in all { w.pair(one.0, one.1, deeper) }
+        }
+        .Names(all) => {
+            w.sign("!!set", true, false)
+            if all.is_empty() { return w.sign("{}", true, false) }
+            for one in all { w.pair(one, .Null, deeper) }
+        }
+        _ => w.scalar(v, if indent is .Some(its) { its + 2 } else { 2 }, is_name)
+    }
+}
+
+priv fn Writer.pair(mut w: Writer, name: Value, value: Value, indent: u64) {
+    w.to_indent(indent)
+    if is_simple(name) {
+        w.node(name, .Some(indent), true, true)
+        w.sign(":", false, false)
+    } else {
+        w.sign("?", true, true)
+        w.node(name, .Some(indent), true, false)
+        w.to_indent(indent)
+        w.sign(":", true, true)
+    }
+    w.node(value, .Some(indent), true, false)
+}
+
+/// Whether it can be a name in one line. PyYAML counts a tag of five signs that it doesn't write.
+priv fn is_simple(name: Value) -> bool {
+    match name {
+        .Text(text) => !text.is_empty() && text.char_count() < 123 && !Looks.of(text).has_breaks
+        .List(_) | .Group(_) | .Names(_) | .Pair(_) | .Bytes(_) => false
+        _ => true
+    }
+}
+
+priv fn Writer.scalar(mut w: Writer, v: Value, indent: u64, is_name: bool) {
+    if v is .Bytes(bytes) {
+        w.sign("!!binary", true, false)
+        if bytes.is_empty() { return w.sign("\"\"", true, false) }
+        w.sign("|", true, false)
+        let text = std.enc.base64_str(bytes, .Standard)
+        let at: u64 = 0
+        while at < text.len() {
+            w.line_break()
+            w.push(" ".repeat(indent))
+            let end = std.num.min(at + 76, text.len())
+            w.push(text[at..end])
+            at = end
+        }
+        w.line_break()
+        return
+    }
+    let text = word_of(v)
+    let chars = codes(text)
+    match style_of(v, is_name, w.in_line) {
+        '\'' => w.quoted(chars, indent, !is_name)
+        '"' => w.escaped(chars, indent, !is_name)
+        _ => w.plain(chars, indent, !is_name)
+    }
+}
+
+/// Without quotes.
+priv fn word_of(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(is) => if is { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Big(digits) => digits.clone()
+        .Float(_) => {
+            let text = shown(v)
+            match text {
+                "inf" => ".inf"
+                "-inf" => "-.inf"
+                "nan" => ".nan"
+                _ => if text.contains("e") && !text.contains(".") { text.replace("e", ".0e") } else { text }
+            }
+        }
+        .Text(text) => text.clone()
+        .Date(text) => text.replace("T", " ")
+        _ => ""
+    }
+}
+
+/// A space for none, or the quote.
+priv fn style_of(v: Value, is_name: bool, in_line: bool) -> u32 {
+    let .Text(text) = v else { return ' ' }
+    let its = Looks.of(text)
+    if kind_of(text) == "${CORE}str" && its.can_be_plain && !(in_line && !its.can_be_in_line) && !(is_name && its.has_breaks) && !text.is_empty() { return ' ' }
+    if its.can_be_quoted && !(is_name && its.has_breaks) { '\'' } else { '"' }
+}
+
+/// What a text has in it that decides about its quotes.
+@derive(Copy)
+priv struct Looks { has_breaks: bool = false, can_be_plain: bool = true, can_be_in_line: bool = true, can_be_quoted: bool = true }
+
+/// `\r` is none here, since it can only be written with a backslash.
+priv fn breaks(c: u32) -> bool { c == 10 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+priv fn Looks.of(text: str) -> Looks {
+    let all = codes(text)
+    let its = Looks {}
+    if all.is_empty() { return its }
+    let last = all.len() - 1
+    if text.starts_with("---") || text.starts_with("...") { its.can_be_plain = false }
+    for i in 0..all.len() {
+        let c = all[i]
+        let before_gap = i == last || is_gap(all[i + 1])
+        let after_gap = i == 0 || is_gap(all[i - 1])
+        if i == 0 && (is_one_of(c, "#,[]{}&*!|>'\"%@`") || is_one_of(c, "?:-") && before_gap) { its.can_be_plain = false }
+        if i > 0 && (c == ':' && before_gap || c == '#' && after_gap) { its.can_be_plain = false }
+        if is_one_of(c, if i == 0 { "?:" } else { ",?[]{}:" }) { its.can_be_in_line = false }
+        if breaks(c) { its.has_breaks = true }
+        let is_special = !(c == 10 || c >= 0x20 && c <= 0x7E || c == 0x85 || c >= 0xA0 && c != 0xFEFF && c != 0xFFFE && c != 0xFFFF && c != 0x10FFFF)
+        if is_special { its.can_be_quoted = false }
+        if (c == ' ' || breaks(c)) && (i == 0 || i == last) { its.can_be_plain = false }
+        if c == ' ' && i > 0 && breaks(all[i - 1]) || breaks(c) && i > 0 && all[i - 1] == ' ' { its.can_be_quoted = false }
+    }
+    if its.has_breaks || !its.can_be_quoted { its.can_be_plain = false }
+    its
+}
+
+priv fn Writer.chars(mut w: Writer, all: [u32]) { for c in all { w.push(std.text.from_scalar(c)) } }
+
+priv fn Writer.plain(mut w: Writer, all: Vec<u32>, indent: u64, can_break: bool) {
+    if all.is_empty() { return }
+    if !w.is_open { w.push(" ") }
+    w.is_open = false
+    w.at_start = false
+    let at: u64 = 0
+    while at < all.len() {
+        let end = run_of(all, at)
+        if all[at] == ' ' && end == at + 1 && w.column > w.width && can_break {
+            w.to_indent(indent)
+            w.is_open = false
+            w.at_start = false
+        } else {
+            w.chars(all[at..end])
+        }
+        at = end
+    }
+}
+
+/// Where the spaces that begin there end, or the word.
+priv fn run_of(all: Vec<u32>, at: u64) -> u64 {
+    let end = at
+    while end < all.len() && (all[end] == ' ') == (all[at] == ' ') { end += 1 }
+    end
+}
+
+/// In single quotes.
+priv fn Writer.quoted(mut w: Writer, all: Vec<u32>, indent: u64, can_break: bool) {
+    w.sign("'", true, false)
+    let at: u64 = 0
+    while at < all.len() {
+        let c = all[at]
+        let end = at + 1
+        if c == ' ' {
+            end = run_of(all, at)
+            if end == at + 1 && w.column > w.width && can_break && at != 0 && end != all.len() {
+                w.to_indent(indent)
+            } else {
+                w.chars(all[at..end])
+            }
+        } else if breaks(c) {
+            while end < all.len() && breaks(all[end]) { end += 1 }
+            if c == 10 { w.line_break() }
+            for one in all[at..end] { w.other_break(one) }
+            w.to_indent(indent)
+        } else if c == '\'' {
+            w.push("''")
+        } else {
+            w.chars(all[at..end])
+        }
+        at = end
+    }
+    w.sign("'", false, false)
+}
+
+/// In double quotes. What nobody could see has a backslash.
+priv fn Writer.escaped(mut w: Writer, all: Vec<u32>, indent: u64, can_break: bool) {
+    w.sign("\"", true, false)
+    let (start, end): (u64, u64) = (0, 0)
+    while end <= all.len() {
+        let is_last = end == all.len()
+        let c = if is_last { 0 } else { all[end] }
+        let is_seen = c >= 0x20 && c <= 0x7E && c != '"' && c != '\\' || c >= 0xA0 && c <= 0xFFFD && c != 0x2028 && c != 0x2029 && c != 0xFEFF
+        if is_last || !is_seen {
+            if start < end {
+                w.chars(all[start..end])
+                start = end
+            }
+            if !is_last {
+                w.push(escape_of(c))
+                start = end + 1
+            }
+        }
+        if end > 0 && end + 1 < all.len() && (c == ' ' || start >= end) && w.column + end > w.width + start && can_break {
+            if start < end {
+                w.chars(all[start..end])
+                start = end
+            }
+            w.push("\\")
+            w.to_indent(indent)
+            w.is_open = false
+            w.at_start = false
+            if all[start] == ' ' { w.push("\\") }
+        }
+        end += 1
+    }
+    w.sign("\"", false, false)
+}
+
+priv fn escape_of(c: u32) -> str {
+    let short = match c {
+        0 => "0"
+        7 => "a"
+        8 => "b"
+        9 => "t"
+        10 => "n"
+        11 => "v"
+        12 => "f"
+        13 => "r"
+        27 => "e"
+        '"' => "\""
+        '\\' => "\\"
+        0x85 => "N"
+        0xA0 => "_"
+        0x2028 => "L"
+        0x2029 => "P"
+        _ => ""
+    }
+    if !short.is_empty() { return "\\$short" }
+    let code = c.to_u64()
+    if c <= 0xFF { "\\x${std.text.fmt_hex_u64_upper(code, 2)}" }
+    else if c <= 0xFFFF { "\\u${std.text.fmt_hex_u64_upper(code, 4)}" }
+    else { "\\U${std.text.fmt_hex_u64_upper(code, 8)}" }
+}
+
+// ---- in a message ---------------------------------------------------------------------------------------------------
+
+/// As the messages have it: `'sixty'`, `True` or `['dev']`.
+pub fn shown(v: Value) -> str {
+    match v {
+        .Null => "None"
+        .Bool(is) => if is { "True" } else { "False" }
+        .Int(n) => "$n"
+        .Big(digits) => digits.clone()
+        .Float(f) => shown_float(f)
+        .Text(text) => shown_text(text)
+        .Date(text) => shown_date(text)
+        .Bytes(bytes) => shown_bytes(bytes)
+        .List(all) => "[${shown_all(all)}]"
+        .Pair(all) => "(${shown_all(all)})"
+        .Names(all) => if all.is_empty() { "set()" } else { "{${shown_all(all)}}" }
+        .Group(all) => {
+            let parts = ["${shown(one.0)}: ${shown(one.1)}" for one in all]
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+priv fn shown_all(all: Vec<Value>) -> str { std.text.join([shown(one) for one in all], ", ") }
+
+/// What nobody can see, but for the signs that no version of Unicode has a name for yet.
+const UNSEEN: [(u32, u32); 25] = [
+    (0x0, 0x1f), (0x7f, 0xa0), (0xad, 0xad), (0x600, 0x605), (0x61c, 0x61c), (0x6dd, 0x6dd), (0x70f, 0x70f)
+    (0x890, 0x891), (0x8e2, 0x8e2), (0x1680, 0x1680), (0x180e, 0x180e), (0x2000, 0x200f), (0x2028, 0x202f)
+    (0x205f, 0x2064), (0x2066, 0x206f), (0x3000, 0x3000), (0xfeff, 0xfeff), (0xfff9, 0xfffb), (0x110bd, 0x110bd)
+    (0x110cd, 0x110cd), (0x13430, 0x1343f), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a), (0xe0001, 0xe0001), (0xe0020, 0xe007f)
+]
+
+priv fn is_seen(c: u32) -> bool {
+    if c >= 0x20 && c < 0x7f { return true }
+    if c >= 0xe000 && c <= 0xf8ff || c >= 0xf0000 { return false }
+    for one in UNSEEN { if c >= one.0 && c <= one.1 { return false } }
+    true
+}
+
+/// Whether all of it can be seen.
+pub fn is_printable(text: str) -> bool {
+    for c in text.chars() { if !is_seen(c) { return false } }
+    true
+}
+
+/// In quotes, as it's shown in a message.
+pub fn shown_text(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in text.chars() {
+        match c {
+            '\\' => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            '\'' => out.push(if quote == "'" { "\\'" } else { "'" })
+            _ => {
+                let code = c.to_u64()
+                if is_seen(c) { out.push(std.text.from_scalar(c)) }
+                else if c <= 0xFF { out.push("\\x${std.text.fmt_hex_u64(code, 2)}") }
+                else if c <= 0xFFFF { out.push("\\u${std.text.fmt_hex_u64(code, 4)}") }
+                else { out.push("\\U${std.text.fmt_hex_u64(code, 8)}") }
+            }
+        }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn shown_char(c: u32) -> str { shown_text(std.text.from_scalar(c)) }
+
+priv fn shown_bytes(bytes: Vec<u8>) -> str {
+    let quote: u8 = if bytes.contains('\'') && !bytes.contains('"') { '"' } else { '\'' }
+    let out = if quote == '"' { "b\"" } else { "b'" }
+    for b in bytes {
+        match b {
+            '\\' => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => {
+                if b == '\'' && quote == b { out.push("\\'") }
+                else if b >= 32 && b < 127 { out.push_byte(b) }
+                else { out.push("\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}") }
+            }
+        }
+    }
+    out.push_byte(quote)
+    out
+}
+
+/// The fewest digits that say which number it is.
+priv fn shown_float(f: f64) -> str {
+    if f != f { return "nan" }
+    let text = ""
+    std.text.push_f64_shortest(mut text, f)
+    if text.contains("inf") { return if f < 0.0 { "-inf" } else { "inf" } }
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let number = text.trim_matches("-")
+    let (mantissa, power): (str, i64) = (number.clone(), 0)
+    let at = number.find("e") ?? 0
+    if at > 0 {
+        mantissa = number[0..at].clone()
+        power = std.text.parse_i64(number[at + 1..].clone().replace("+", "")) ?? 0
+    }
+    let dot = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    // the number is 0.<digits> times ten to `point`
+    let point = dot.to_i64() + power
+    let zeros = std.text.skip_bytes(digits, 0) { b => b == '0' }
+    digits = std.text.trim_bytes(digits) { b => b == '0' }
+    if digits.is_empty() { return "${sign}0.0" }
+    point -= zeros.to_i64()
+    let count = digits.len().to_i64()
+    if point > 16 || point < -3 {
+        let rest = if count > 1 { ".${digits[1..]}" } else { "" }
+        let size = (if point > 0 { point - 1 } else { 1 - point }).to_u64()
+        return "$sign${digits[0..1]}${rest}e${if point > 0 { "+" } else { "-" }}${padded(size, 2)}"
+    }
+    if point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}$digits" }
+    if point >= count { return "$sign$digits${"0".repeat((point - count).to_u64())}.0" }
+    "$sign${digits[0..point.to_u64()]}.${digits[point.to_u64()..]}"
+}
+
+/// `datetime.date(2026, 1, 2)`.
+priv fn shown_date(text: str) -> str {
+    let .Some(its) = moment_of(text) else { return shown_text(text) }
+    let day = "${its.year}, ${its.month}, ${its.day}"
+    let .Some((hour, minute, second)) = its.time else { return "datetime.date($day)" }
+    let out = "datetime.datetime($day, $hour, $minute"
+    if second > 0 || its.micros > 0 { out.push(", $second") }
+    if its.micros > 0 { out.push(", ${its.micros}") }
+    if its.zone is .Some(zone) {
+        // whole days, and the seconds after them
+        let part = if zone < 0 { "days=-1, seconds=${(zone + 24 * 60) * 60}" } else { "seconds=${zone * 60}" }
+        out.push(if zone == 0 { ", tzinfo=datetime.timezone.utc" } else { ", tzinfo=datetime.timezone(datetime.timedelta($part))" })
+    }
+    "$out)"
+}
+
+// ---- one value of a text --------------------------------------------------------------------------------------------
+
+/// The text of a file where the setting with this name is another one, or a new one at the top. All else stays as it
+/// is, also what somebody wrote beside it.
+pub fn changed(text: str, name: str, value: Value) -> str {
+    let said = written(group([(name.clone(), value.clone())]))
+    let lines = lines_of(text)
+    let first: Option<u64> = .None
+    for i in 0..lines.len() { if first.is_none() && names(lines[i], name) { first = .Some(i) } }
+    let .Some(at) = first else { return "$said$text" }
+    // its own lines are further in, or those of a list. A comment after the last one of them is about what comes next
+    let last = at + 1
+    for i in at + 1..lines.len() {
+        let line = lines[i].replace("\u{85}", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n")
+        let begin = std.text.skip_bytes(line, 0) { b => std.text.is_ascii_space(b) }
+        let is_empty = begin == line.len()
+        let c: u8 = if is_empty { '#' } else { line.byte(begin) }
+        if begin > 0 && c != '#' || c == '-' && begin == 0 && (line.len() == 1 || std.text.is_ascii_space(line.byte(1))) {
+            last = i + 1
+        } else if begin == 0 && c != '#' {
+            break
+        }
+    }
+    "${std.text.join(lines.slice(0, at), "")}$said${std.text.join(lines.slice(last, lines.len()), "")}"
+}
+
+priv fn names(line: str, name: str) -> bool {
+    if !line.starts_with(name) { return false }
+    let at = std.text.skip_bytes(line, name.len()) { b => std.text.is_ascii_space(b) }
+    at < line.len() && line.byte(at) == ':'
+}
+
+/// Each with its end.
+priv fn lines_of(text: str) -> Vec<str> {
+    let (all, start): (Vec<str>, u64) = ([], 0)
+    for one in text.char_indices() {
+        let end = one.0 + std.text.scalar_len(text.byte(one.0))
+        if one.1 == 13 && end < text.len() && text.byte(end) == 10 || !is_break(one.1) { continue }
+        all.push(text[start..end].clone())
+        start = end
+    }
+    if start < text.len() { all.push(text[start..].clone()) }
+    all
+}

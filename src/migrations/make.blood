@@ -1,0 +1,216 @@
+/// Makes the migration for a changed schema: `just migration`.
+///
+/// It drafts the list of operations, generates the SQL, proves it, tries it on fuzzed databases and records databases of
+/// the new version. Only when all of that has passed is the version saved. What it can't know it names, and the coder adds
+/// that to the list and runs it again. A version that isn't in main yet is made anew each time. The first one of a schema
+/// is only its snapshot, since no database has to be brought to it.
+///
+/// There are two schemas: that of a project, and the one of what all projects share.
+namespace migrations
+
+pub const SEEDS: u64 = 5
+const KINDS: Vec<str> = ["yaml", "run.sql", "proof.json", "sql"] // in the order they are saved: the last one makes it a version
+
+/// What `make` does with a version before it's saved. Tests have stand-ins for it.
+pub service Tests {
+    /// The text of its .proof.json.
+    fn prove(c: Chain, number: i64) -> str fails { NotProved, ToolsFailed, Halted }
+    /// What is wrong with a fuzzed database after the migration.
+    fn try_out(old: str, new: str, p: Plan, script: str, folder: str, seed: u64) -> Vec<str>
+    /// Makes the databases of a new version.
+    fn record(c: Chain, number: i64) fails { NotRecorded }
+}
+
+pub layer Tests.Real(places: Places): Tests needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, lite.web.Web, Halts, Says
+} {
+    fn prove(c: Chain, number: i64) -> str fails { NotProved, ToolsFailed, Halted } { places.prove(c, number)? }
+    fn try_out(old: str, new: str, p: Plan, script: str, folder: str, seed: u64) -> Vec<str> { migrations.try_out(old, new, p, script, folder, seed) }
+    fn record(c: Chain, number: i64) fails { NotRecorded } {
+        // the code can't work with the tables of what all projects share, nor with those of an example
+        if c != places.project() { return }
+        Says.say("Recording databases of version $number")
+        try {
+            let schema = sys.read_text(c.schema)?
+            // nothing but this version
+            let only = store.Chain { versions: [store.Version { number, from: 0, snapshot: schema.clone(), run: "" }], schema }
+            migrations.record(places.recorded(number), only)?
+        } catch {
+            std.sys.IoError { kind, path, .. } => fail NotRecorded { why: "$path: $kind" }
+            NotRecorded { why } => fail NotRecorded { why }
+        }
+    }
+}
+
+/// Which versions a database may have, because main has them or once had them.
+pub enum InMain {
+    These(Vec<i64>)
+    /// Main as it was at this commit, where the branch left it, and everything before that.
+    Until(str)
+}
+
+fn InMain.has(m: InMain, c: Chain, number: i64) -> bool needs { Git, std.sys.Fs } fails { GitFailed } {
+    match m {
+        .These(all) => all.contains(number)
+        .Until(commit) => last_in_main(c, number, commit)? != ""
+    }
+}
+
+/// Of a chain that isn't ours, only the first version is taken for one that a database has. None: Git can't tell.
+pub fn Places.in_main(p: Places, c: Chain) -> Option<InMain> needs { Git, std.sys.Fs } {
+    let folder = std.sys.Fs.resolve(c.folder) ?? c.folder.clone()
+    if !folder.starts_with("${std.sys.Fs.resolve(p.root) ?? p.root.clone()}/") { return .Some(.These([1])) }
+    .Some(.Until(left_main()?))
+}
+
+/// The exit code.
+pub fn Places.make(p: Places, c: Chain, main: InMain) -> u8 needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web, Git, Tests, Halts, Says
+} fails { Halted } {
+    try { p.makes(c, main)? } catch {
+        Refused { reasons } => {
+            Says.say(std.text.join(reasons, "\n"))
+            1
+        }
+        std.sys.IoError { kind, path, .. } => {
+            Says.say("$path can't be read or written: $kind")
+            1
+        }
+        GitFailed { why } => {
+            Says.say("Git failed: $why")
+            1
+        }
+        Halted { .. } => fail Halted {}
+    }
+}
+
+priv fn Places.makes(p: Places, c: Chain, main: InMain) -> u8 needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web, Git, Tests, Halts, Says
+} fails { Refused, std.sys.IoError, GitFailed, Halted } {
+    let new = sys.read_text(c.schema)?
+    let _ = tables(new) catch {
+        Refused { reasons } => {
+            Says.say("${std.text.join(reasons, "\n")}\nCorrect ${c.schema}, and run this again.")
+            return 1
+        }
+    }
+    let shape = shape_of(new)?
+    let numbers = c.numbers()
+    if numbers.is_empty() {
+        Says.say("${c.folder} has no versions")
+        return 1
+    }
+    let last = numbers[numbers.len() - 1]
+    let is_changed = !is_same(shape, shape_of(c.snapshot(last)?)?)
+    if numbers == [1] && is_changed && !main.has(c, 1)? {
+        sys.write(c.file(1, "sql"), std.bytes.of_str(new))?
+        Says.say("Version 1 is saved in ${c.folder}. Commit it together with the schema.")
+        return 0
+    }
+    let replaces = numbers.len() > 1 && !main.has(c, last)?
+    if !is_changed && (!replaces || p.fits(c, last).is_empty()) {
+        Says.say("The schema hasn't changed since version $last.")
+        let left = lists_without_version(c)
+        for path in left { Says.say("The list of operations in $path isn't needed any more. Remove $path.") }
+        return if left.is_empty() { 0 } else { 1 }
+    }
+    let before = if replaces { numbers[numbers.len() - 2] } else { last }
+    let old = c.snapshot(before)?
+    if replaces && is_same(shape, shape_of(old)?) {
+        Says.say("Version $last isn't needed any more: the schema is that of version $before again. Remove ${std.path.join(c.folder, in_four(last))}.* and its recorded databases, if it has any.")
+        return 1
+    }
+    let number = if replaces { last } else { before + 1 }
+    while !(replaces && number == last) && main.has(c, number)? { number += 1 } // it was withdrawn, and some database may still have it
+
+    let listed = c.file(number, "yaml")
+    let reasons: Vec<str> = try {
+        let .Some(operations) = drafted(listed, before, old, new)? else { return 1 }
+        c.complete(before, number, old, new, operations)?
+        Says.say("Version $number is saved in ${c.folder}. Commit its files together with the schema.")
+        return 0
+    } catch {
+        Refused { reasons } => reasons
+        NotProved { reasons } => reasons
+        ToolsFailed { why } => [why]
+        NotRecorded { why } => ["No database of version $number could be recorded: $why"]
+        std.sys.IoError { kind, path, .. } => ["$path can't be read or written: $kind"]
+        Halted { .. } => fail Halted {}
+    }
+    Says.say("${std.text.join(reasons, "\n")}\nNothing but the list was saved, $listed. Correct it or the schema, and run this again.")
+    1
+}
+
+/// What a run leaves when it couldn't save the version.
+priv fn lists_without_version(c: Chain) -> Vec<str> needs { std.sys.Fs } {
+    let numbers = c.numbers()
+    let out: Vec<str> = []
+    for name in sys.names_in(c.folder) ?? [] {
+        if number_of_file(name, "yaml") is .Some(number) && !numbers.contains(number) { out.push(std.path.join(c.folder, name)) }
+    }
+    out.sort()
+    out
+}
+
+/// The operations. None: something is missing in them. The list is saved in any case, for the coder to complete.
+priv fn drafted(listed: str, before: i64, old: str, new: str) -> Option<Vec<Operation>> needs { lite.Sqlite, std.sys.Fs, sys.Linux, Says } fails {
+    Refused
+    std.sys.IoError
+} {
+    let (start, given): (i64, Vec<Operation>) = if sys.exists(listed) { read(sys.read_text(listed)?)? } else { (0, []) }
+    let (operations, missing) = draft(old, new, given)?
+    if start != before || given != operations { // else it stays as it was written, with its comments
+        sys.write(listed, std.bytes.of_str(write(before, operations)))?
+        Says.say("The operations are in $listed")
+    }
+    if missing.is_empty() { return .Some(operations) }
+    Says.say("${std.text.join(missing, "\n")}\nComplete $listed or correct the schema, and run this again.")
+    .None
+}
+
+/// Writes all files of the version into a folder of their own, with the version it starts from, and moves them here once
+/// everything has passed.
+priv fn Chain.complete(c: Chain, before: i64, number: i64, old: str, new: str, operations: Vec<Operation>) needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, sys.Linux, Tests, Halts, Says
+} fails { Refused, NotProved, ToolsFailed, NotRecorded, std.sys.IoError, Halted } {
+    let folder = std.path.join(c.folder, ".new-${std.sys.Process.pid()}")
+    sys.make_folders(folder)?
+    defer remove_quietly(folder)
+    let made = Chain { folder: folder.clone(), schema: c.schema.clone() }
+    let what = plan(old, new, operations)?
+    let sql = script(what, old, new)?
+    sys.write(made.file(before, "sql"), std.bytes.of_str(old))?
+    sys.write(made.file(number, "yaml"), std.bytes.of_str(write(before, operations)))?
+    sys.write(made.file(number, "sql"), std.bytes.of_str(new))?
+    sys.write(made.file(number, "run.sql"), std.bytes.of_str(sql))?
+    Says.say("Proving version $number")
+    sys.write(made.file(number, "proof.json"), std.bytes.of_str(Tests.prove(made, number)?))?
+    let problems: Vec<str> = []
+    for seed in chance_seeds(SEEDS) {
+        if Halts.came() { fail Halted {} }
+        Says.say("Trying it on fuzzed data with seed $seed")
+        problems.append_move(Tests.try_out(old, new, what, sql, folder, seed))
+    }
+    if !problems.is_empty() { fail NotProved { reasons: problems } }
+    Tests.record(c, number)?
+    if Halts.came() { fail Halted {} }
+    for kind in KINDS { std.sys.Fs.rename(made.file(number, kind), c.file(number, kind))? }
+}
+
+priv fn remove_quietly(folder: str) needs { sys.Linux } { provide { sys.NoPoints } { let _ = try sys.remove_folder(folder) } }
+
+/// The command, for these versions or for our two schemas.
+pub fn Places.make_all(p: Places, folder: Option<str>) -> u8 needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web, Git, Tests, Halts, Says
+} fails { Halted } {
+    let code: u8 = 0
+    let chains: Vec<Chain> = if folder is .Some(where_) { [Chain.in_folder(where_)] } else { [p.project(), p.shared()] }
+    for c in chains {
+        let .Some(main) = p.in_main(c) else {
+            Says.say(NO_MAIN)
+            return 1
+        }
+        code = std.num.max(code, p.make(c, main)?)
+    }
+    code
+}

@@ -1,0 +1,594 @@
+/// What somebody hands in for the ticket it works on.
+namespace core.work
+
+const NOT_AMONG: str = "a protected file that doesn't fit is among the conflicts too"
+
+/// Who hands something in, and for which work.
+pub struct By {
+    pub role: str
+    pub employee: Option<str>
+    pub visit: Option<i64>
+    pub work: Option<i64>
+}
+
+/// None: it's no work.
+pub fn by_whom(given: core.Input) -> Option<By> {
+    let (role, employee, visit, work) = match given {
+        .CheckedAgainstMain(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .Plan(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .Commit(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .CheckResult(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .Review(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .CiResult(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .MergeResult(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .MainBroughtIn(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .ConflictSolved(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .Ask(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .FailedTry(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        .Interrupted(one) => (one.role.clone(), one.employee.clone(), one.visit, one.work)
+        _ => return .None
+    }
+    .Some(By { role, employee, visit, work })
+}
+
+// ---- who works on what ----------------------------------------------------------------------------------------------
+
+/// Who works on a ticket in which state, in the order of the alphabet. The swarm itself makes an epic's branch, brings
+/// main in, runs the suite and merges, without an agent.
+priv fn workers_at(level: flow.Level, state: flow.State) -> Vec<str> {
+    match (level, state) {
+        (.Epic, .Backlog) | (.Epic, .ProductReview) | (.Task, .ProductReview) => ["product_manager"]
+        (.Story, .Backlog) | (.Story, .Ready) | (.Story, .ProductReview) => ["product_manager"]
+        (.Epic, .Ready) => ["product_manager", "swarm"]
+        (.Epic, .InProgress) => ["dev_lead", "product_manager", "swarm"]
+        (.Story, .InProgress) | (.Epic, .CodeReview) | (.Task, .CodeReview) => ["dev_lead"]
+        (.Task, .Ready) | (.Task, .InProgress) => ["coder"]
+        (.Epic, .QaReview) | (.Task, .QaReview) => ["qa_lead"]
+        (.Epic, .Ci) | (.Epic, .Release) | (.Task, .Ci) => ["ci_agent", "swarm"]
+        (.Task, .Release) => ["swarm"]
+        _ => []
+    }
+}
+
+/// Who works on the ticket now. A conflict in protected files comes before everything else, and so does what you've
+/// agreed to on the merge request.
+priv fn workers(f: flow.Facts) -> Vec<str> {
+    if f.ticket.level != .Epic || f.ticket.state != .InProgress { return workers_at(f.ticket.level, f.ticket.state) }
+    if core.has_protected_conflict(f) || f.to_write().is_some() { ["product_manager"] } else { ["dev_lead", "swarm"] }
+}
+
+pub fn take(mut w: board.step.Writer, f: flow.Facts, given: core.TakeWork) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    let name = core.called(me)
+    core.need_open(f)?
+    core.need_role(given.role, if me.state == .Blocked { [who_is_asked(f)] } else { workers(f) })?
+    core.need(f.worker.is_none(), "somebody is working on $name already")?
+    let going = f.cancelling.contains(me.id) || f.cancelling.contains(me.epic) || f.cancelling.contains(me.parent ?? me.id)
+    core.need(!going, "$name is being cancelled")?
+    let over = f.merged_by_hand.is_some() && me.state != .Release // a task's merge is still finished
+    core.need(!over, "somebody else merged epic ${me.epic}, so nothing is left to do for it")?
+    if me.level == .Epic && me.state is .Ci | .Release { core.need(me.turn, "it's not the turn of epic ${me.id}")? }
+    if me.level == .Task && me.state == .Ready {
+        core.need(f.is_free(me), "task ${me.id} builds on one that isn't merged yet")?
+        if flow.facts.worktree(f) is .Some(taken) { fail core.not_allowed(taken.clone()) }
+        core.need(!(me.kind is .Merge | .Wait), "no coder works on task ${me.id}: it's a ${me.kind.word()}")?
+        if flow.facts.too_early(f) is .Some(early) { fail core.not_allowed("task ${me.id} is for later: $early") }
+        let ready = [t.id for t in w.rows.tickets if t.level == .Task && t.state == .Ready]
+        let is_taken = w.rows.work.any { one => one.ended.is_none() && ready.contains(one.ticket) }
+        core.need(!is_taken, "another task of the epic was taken just now")?
+    }
+    w.does(.Works(board.Work { id: w.id, ticket: me.id, visit: me.visit, role: given.role.clone(), employee: given.employee.clone() }))?
+}
+
+/// Of a blocked ticket.
+pub fn who_is_asked(f: flow.Facts) -> str {
+    let asked: Option<str> = if f.question is .Some(question) { question.asked.clone() } else { .None }
+    let who = asked ?? ""
+    if who.is_empty() { core.DEV_LEAD.clone() } else { who }
+}
+
+/// Whether this role works on the ticket in its state, and nobody else is doing it.
+priv fn need_theirs(rows: board.Rows, f: flow.Facts, given: core.Input, by: By) fails { core.NotAllowed } {
+    let me = f.ticket
+    let only_ends = given is .FailedTry(_) | .Interrupted(_)
+    let allowed: Vec<str> = []
+    if me.state == .Blocked {
+        core.need(only_ends, "${core.called(me)} is blocked until its question is answered")?
+        allowed.push(who_is_asked(f))
+    } else {
+        allowed = workers(f)
+        let has_swarm = allowed.contains(core.SWARM)
+        if given is .CheckResult(_) {
+            if !has_swarm { allowed.push(core.SWARM.clone()) }
+        } else if given is .MainBroughtIn(_) && has_swarm {
+            allowed = [core.SWARM.clone()] // the dev lead only plans there
+        } else if (me.level == .Epic && me.state == .Ready && !only_ends) || (me.level == .Epic && given is .ConflictSolved(_)) {
+            allowed = [core.PRODUCT_MANAGER.clone()] // the swarm only makes the branch
+        }
+        allowed.sort()
+    }
+    core.need_role(by.role, allowed)?
+    let is_theirs = by.employee.is_some() && rows.work.any({ one => one.ticket == me.id && one.ended.is_none() && by.employee != .Some(one.employee.clone()) })
+    core.need(!is_theirs, "somebody else is working on ${core.called(me)}")?
+}
+
+// ---- one piece of work ----------------------------------------------------------------------------------------------
+
+pub fn save(mut w: board.step.Writer, f: flow.Facts, given: core.Input, r: flow.order.Repositories) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    let .Some(by) = by_whom(given) else { return }
+    if given is .CheckResult(one) {
+        core.need(is_said(one.sha) || is_said(one.tree), "a check says what it ran on: a commit, or the content")?
+        core.need(is_said(one.sha) || !one.ok, "check only passes on a commit")?
+    }
+    if core.late.find(w.rows, f, by.visit, by.work)? is .Some(late) {
+        core.late.save(mut w, f, given, late)?
+        return
+    }
+    core.need_open(f)?
+    need_theirs(w.rows, f, given, by)?
+    let may_have_both = given is .CheckResult(_) | .FailedTry(_) | .Interrupted(_)
+    core.need(may_have_both || f.open_question().is_none(), "there is an open question, and work never has both")?
+    let its = given.clone()
+    match given {
+        .Plan(one) => {
+            core.plans.plan(mut w, f, one, r)?
+            if me.state == .CodeReview { return } // the review itself goes on
+        }
+        .Commit(one) => {
+            core.need_place(f, me.level == .Task && me.state == .InProgress)?
+            core.none_of(wrong_tests(w.rows, f, one.tests))?
+        }
+        .Review(one) => {
+            need_review(w.rows, f, one)?
+            its = .Review(with_changes(w.rows, f, one))
+        }
+        .CiResult(one) => need_ci(w.rows, f, one)?
+        .CheckResult(one) => {
+            core.need_place(f, me.level == .Task && me.state == .InProgress)?
+            let last: Option<str> = if f.latest("commit") is .Some(commit) { commit.sha.clone() } else { .None }
+            if one.sha is .Some(sha) { core.need(last == .Some(sha.clone()), "$sha isn't the last commit of task ${me.id}")? }
+        }
+        .MergeResult(one) => {
+            need_merge(w.rows, f, one)?
+            if one.ok && me.level == .Epic && !flow.facts.on_latest_main(f, one.base) {
+                // it had moved before anybody could say that this is merged
+                its = .MergeResult(core.MergeResult { other_main: true, ..one.clone() })
+            }
+        }
+        .MainBroughtIn(one) => {
+            core.need_epic_in(f, .InProgress)?
+            if flow.facts.unbuilt(f) is .Some(missing) {
+                fail core.not_allowed("main comes in once everything is built: $missing")
+            }
+            main_in(one)?
+        }
+        .ConflictSolved(one) => solve(mut w, f, one)?
+        .CheckedAgainstMain(_) => core.need_epic_in(f, .Ready)?
+        .Ask(_) => {
+            let can_ask = !workers_at(me.level, me.state).is_empty() && !(me.level == .Task && me.state == .Release)
+            core.need(can_ask, "nothing can be asked in ${me.state.word()}")?
+            let merged = if f.latest("merge") is .Some(merge) { merge.is_ok() } else { false }
+            core.need(!merged, "epic ${me.id} is merged already")?
+            core.need(!is_decided(f), "the result is handed in already, and work never has both")?
+        }
+        // in Blocked it's the answer that failed, and the result is why somebody was asked
+        .FailedTry(_) => core.need(me.state == .Blocked || !is_decided(f), "the result is handed in already, so no try can fail")?
+        .Interrupted(_) => core.need(f.worker.is_some(), "nobody works on ${core.called(me)}")?
+        _ => {}
+    }
+    if its is .Plan(_) | .ConflictSolved(_) {
+        w.does(.PauseEnds(me.id))?
+    } else if !(its is .Interrupted(_)) {
+        let (kind, more, kept) = as_result(its)
+        w.keeps(w.id, me, kind, move more, move kept)?
+    }
+    left_behind(mut w, f, its, r)?
+    // check runs after the coder's work
+    if !(its is .CheckResult(_)) { w.does(.WorkEnds(me.id, w.id))? }
+}
+
+priv fn is_said(text: Option<str>) -> bool { !(text ?? "").is_empty() }
+
+/// What is saved of a result: its kind, and the rest.
+pub fn as_result(given: core.Input) -> (str, board.Result, board.Kept) {
+    let (kind, its, kept): (str, board.Result, board.Kept) = match given {
+        .CheckedAgainstMain(one) => ("main_checked", board.Result { ok: .Some(one.ok), text: one.text.clone(), ..core.nothing() }, board.Kept {})
+        .Commit(one) => (
+            "commit",
+            board.Result { sha: .Some(one.sha.clone()), text: one.text.clone(), ..core.nothing() },
+            board.Kept { branch: .Some(one.branch.clone()) }
+        )
+        .CheckResult(one) => (
+            "check",
+            board.Result { ok: .Some(one.ok), sha: one.sha.clone(), ..core.nothing() },
+            board.Kept { tree: one.tree.clone(), output: one.output.clone(), seconds: one.seconds }
+        )
+        .Review(one) => (
+            "review",
+            board.Result { ok: .Some(one.findings.is_empty()), sha: .Some(one.sha.clone()), text: one.text.clone(), ..core.nothing() },
+            board.Kept { changed_tests: .Some(one.changed_tests.clone()) }
+        )
+        .CiResult(one) => (
+            "ci",
+            board.Result {
+                ok: .Some(one.ok), sha: .Some(one.sha.clone()), base: one.base.clone(), small_fixes: one.small_fixes.len().to_i64()
+                ..core.nothing()
+            },
+            board.Kept {
+                tested: .Some(one.tested.word()), output: one.output.clone(), seconds: one.seconds, small_fixes: .Some(one.small_fixes.clone())
+            }
+        )
+        .MergeResult(one) => (
+            "merge",
+            board.Result {
+                ok: .Some(one.ok), sha: one.sha.clone(), base: one.base.clone(), text: one.text.clone(), merged: one.merged.clone()
+                ..core.nothing()
+            },
+            board.Kept { other_main: one.other_main }
+        )
+        .MainBroughtIn(one) => (
+            "main_in",
+            board.Result { ok: .Some(one.ok), base: .Some(one.base.clone()), text: one.text.clone(), sha: one.sha.clone(), ..core.nothing() },
+            board.Kept { output: one.check_failed.clone() }
+        )
+        .Ask(one) => ("question", board.Result { asked: .Some(one.asked.clone()), text: .Some(one.text.clone()), ..core.nothing() }, board.Kept {})
+        .FailedTry(one) => ("failure", board.Result { text: .Some(one.text.clone()), ..core.nothing() }, board.Kept {})
+        _ => ("", core.nothing(), board.Kept {})
+    }
+    if by_whom(given) is .Some(by) {
+        its.role = .Some(by.role.clone())
+        its.employee = by.employee.clone()
+    }
+    (kind, its, kept)
+}
+
+/// What is saved beside the result itself.
+priv fn left_behind(mut w: board.step.Writer, f: flow.Facts, given: core.Input, r: flow.order.Repositories) fails { board.Refused } {
+    let me = f.ticket
+    match given {
+        .Commit(one) => {
+            for its in one.tests {
+                for name in its.1 { w.does(.TestedBy(w.id, me.parent ?? me.epic, its.0, name.clone()))? }
+            }
+            if one.requires_ci { w.does(.RequiresCi(me.id))? }
+            if one.check is .Some(check) {
+                let (kind, more, kept) = as_result(checked(one, check))
+                w.keeps(w.right_after()?, me, kind, move more, move kept)?
+            }
+        }
+        .Review(one) => { for problem in one.findings { add_problem(mut w, me, problem, false)? } }
+        .CiResult(one) => { for problem in one.findings { add_problem(mut w, me, problem, false)? } }
+        .MergeResult(one) => {
+            if !one.ok || me.level != .Epic { return }
+            let main = one.main.clone() ?? ""
+            let sha = one.sha.clone() ?? ""
+            w.does(.MainIs(board.Main { id: w.id, sha: if main.is_empty() { sha.clone() } else { main } }))?
+            let changed = board.step.changed(f, r, [])
+            let repository = if changed.is_empty() { core.releasing.named("", r) } else { changed[0].clone() }
+            w.does(.Lands(board.Landed { id: w.id, epic: me.id, repository, sha, other_main: one.other_main }))?
+        }
+        .MainBroughtIn(one) => {
+            if one.ok {
+                if one.check_failed is .Some(said) { fails_with_main(mut w, me.id, one.base, said)? }
+                return
+            }
+            let text = one.text ?? ""
+            let what = if text.is_empty() { "There is a conflict with main" } else { text }
+            let _ = w.finds_this(board.Finding {
+                id: 0, event: 0, ticket: me.id, what: what.clone(), place: "main at ${one.base}", fix: "Bring main in and solve the conflict"
+                conflicts: one.conflicts.clone(), protected: one.protected.clone()
+            })?
+        }
+        .FailedTry(one) => {
+            w.does(.Pauses(me.id, w.id, core.runs.seconds_after((f.counts.tries + 1).to_u64())))?
+            nobody_can_answer(mut w, f, one.text)?
+        }
+        _ => {}
+    }
+}
+
+/// The check that came together with a commit is a result of its own.
+pub fn checked(commit: core.Commit, check: core.Checked) -> core.Input {
+    .CheckResult(core.CheckResult {
+        id: commit.id.clone()
+        ticket: commit.ticket
+        role: commit.role.clone()
+        employee: commit.employee.clone()
+        ok: true
+        sha: .Some(commit.sha.clone())
+        tree: .Some(check.tree.clone())
+        output: check.output.clone()
+        seconds: check.seconds
+    })
+}
+
+/// `dropped`: nobody has to deal with it, since what found it came too late.
+pub fn add_problem(mut w: board.step.Writer, me: flow.Ticket, one: core.Problem, dropped: bool) fails { board.Refused } {
+    let _ = w.finds_this(board.Finding {
+        id: 0
+        event: 0
+        ticket: one.ticket ?? me.id
+        what: one.what.clone()
+        place: one.place.clone()
+        fix: one.fix.clone()
+        needs_plan: one.needs_plan
+        conflicts: one.conflicts.clone()
+        protected: one.protected.clone()
+        repository: one.repository.clone()
+        settled: if dropped { .Some("dropped") } else { .None }
+        settled_by: if dropped { .Some(w.id) } else { .None }
+    })?
+}
+
+priv fn fails_with_main(mut w: board.step.Writer, epic: i64, base: str, said: str) fails { board.Refused } {
+    let what = "Check fails with the latest main\n\n$said".trim()
+    let _ = w.finds(epic, what, "main at $base", "Make check pass again", .None)?
+}
+
+/// After too many failed tries to answer a question, you are asked it.
+priv fn nobody_can_answer(mut w: board.step.Writer, f: flow.Facts, why: str) fails { board.Refused } {
+    let me = f.ticket
+    let .Some(question) = f.question else { return }
+    if me.state != .Blocked || core.own_way_out(me.blocked_by).is_some() || question.asked == .Some(core.OWNER.clone()) { return }
+    if f.counts.tries + 1 < core.TRIES.to_i64() { return }
+    core.answers.passed_on(mut w, f, core.SWARM, core.OWNER, why)?
+}
+
+// ---- main -----------------------------------------------------------------------------------------------------------
+
+priv fn fit_together(conflicts: Vec<str>, protected: Vec<str>) -> bool {
+    for one in protected { if !conflicts.contains(one) { return false } }
+    true
+}
+
+/// Either main is in, and check may fail with it, or there was a conflict.
+pub fn main_in(given: core.MainBroughtIn) fails { core.NotAllowed } {
+    if given.ok {
+        core.need(is_said(given.sha), "once main is in, it has to say which commit the epic is now")?
+        core.need(given.conflicts.is_empty() && given.protected.is_empty(), "there was no conflict when it came in")?
+        return
+    }
+    core.need(given.check_failed.is_none(), "check only runs once main is in")?
+    core.need(fit_together(given.conflicts, given.protected), NOT_AMONG)?
+}
+
+/// Saves the solution of the protected files. When nothing else was in conflict, main has come in with it.
+priv fn solve(mut w: board.step.Writer, f: flow.Facts, given: core.ConflictSolved) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    core.need_epic_in(f, .InProgress)?
+    let there = [
+        one.clone() for one in w.rows.findings
+        if one.id == given.finding && one.ticket == me.id && one.settled.is_none() && !one.protected.is_empty()
+    ]
+    core.need(!there.is_empty(), "there is no conflict ${given.finding} in protected files of epic ${me.id}")?
+    core.need(there[0].is_unsolved(), "conflict ${given.finding} is solved already")?
+    core.need(!given.solution.trim().is_empty(), "a solution is a commit")?
+    core.need(given.main_is_in || given.check_failed.is_none(), "check only runs once main is in")?
+    if !given.main_is_in {
+        w.does(.Solution(given.finding, given.solution.clone()))?
+        return
+    }
+    let others: Vec<str> = []
+    for one in there[0].conflicts { if !there[0].protected.contains(one) && !others.contains(one) { others.push(one.clone()) } }
+    others.sort()
+    core.need(others.is_empty(), "main can't be in yet, since these don't fit either: ${std.text.join(others, ", ")}")?
+    if flow.facts.unbuilt(solved(f, given.finding)) is .Some(missing) {
+        fail core.not_allowed("main comes in once everything is built: $missing")
+    }
+    w.does(.Solved(given.finding, given.solution.clone(), w.id))?
+    let base = ""
+    for one in w.rows.results { if one.id == there[0].event { base = one.base.clone() ?? "" } }
+    let main_in = board.Result {
+        role: .Some(given.role.clone()), employee: given.employee.clone(), ok: .Some(true), sha: .Some(given.solution.clone()), base: .Some(base.clone())
+        ..core.nothing()
+    }
+    w.keeps(w.id, me, "main_in", main_in, board.Kept { output: given.check_failed.clone() })?
+    if given.check_failed is .Some(said) { fails_with_main(mut w, me.id, base, said)? }
+}
+
+/// The epic without this finding.
+pub fn solved(f: flow.Facts, finding: i64) -> flow.Facts {
+    let left = f.clone()
+    left.findings.retain { one => one.id != finding }
+    left
+}
+
+pub fn protected_changed(mut w: board.step.Writer, f: flow.Facts, given: core.ProtectedChanged) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    let work = [one.clone() for one in w.rows.work if one.id == given.work && one.ticket == me.id]
+    core.need(!work.is_empty(), "there is no work ${given.work} on ${core.called(me)}")?
+    core.need(work[0].ended.is_none(), "work ${given.work} on ${core.called(me)} has ended")?
+    core.need_epic(f)?
+    core.need_place(f, me.state is .Ready | .ProductReview || (me.state == .InProgress && f.to_write().is_some()))?
+    core.need_role(work[0].role, [core.PRODUCT_MANAGER.clone()])?
+    let is_whole = !given.sha.trim().is_empty() && !given.files.is_empty()
+    core.need(is_whole, "it has to say which files changed, and in which commit")?
+    w.does(.ProtectedChanges(board.ProtectedChange {
+        id: w.id, epic: me.id, work: given.work, sha: given.sha.clone(), files: given.files.clone(), check_failed: given.check_failed.clone()
+    }))?
+}
+
+// ---- commits and reviews --------------------------------------------------------------------------------------------
+
+/// Every rule that a task covers needs a test, named now or with an earlier commit.
+pub fn wrong_tests(rows: board.Rows, f: flow.Facts, tests: Vec<(i64, Vec<str>)>) -> Vec<str> {
+    let me = f.ticket
+    let wrong: Vec<str> = []
+    let unknown = core.without([its.0 for its in tests], f.at(me.parent ?? me.epic).rules)
+    if !unknown.is_empty() { wrong.push("the story of task ${me.id} has no ${core.these("rule", unknown)}") }
+    let its = [one.id for one in rows.results if one.ticket == me.id && !one.late]
+    let tested = [one.rule for one in rows.tested if its.contains(one.result)]
+    for its in tests { if !its.1.is_empty() { tested.push(its.0) } }
+    let missing = core.without(me.covers, tested)
+    if !missing.is_empty() { wrong.push("no test is named for ${core.these("rule", missing)}") }
+    wrong
+}
+
+priv fn need_review(rows: board.Rows, f: flow.Facts, given: core.Review) fails { core.NotAllowed } {
+    let me = f.ticket
+    core.need_place(f, me.level != .Story && me.state is .ProductReview | .CodeReview | .QaReview)?
+    core.need(f.latest("review").is_none(), "${core.called(me)} is reviewed already")?
+    need_what_was_built(rows, f, given.sha)?
+    if me.level == .Epic && rows.epic_commit() is .Some(newest) {
+        core.need(newest == given.sha, "${given.sha} isn't the commit of epic ${me.id}, which is $newest")?
+    }
+    let lacks: Vec<str> = []
+    for at in 0..given.findings.len() { lacks.append_move(wrong_finding(f, given.role, at, given.findings[at])) }
+    if me.state == .ProductReview && flow.facts.not_agreed(f) is .Some(missing) { lacks.push(missing.clone()) }
+    core.none_of(move lacks)?
+}
+
+/// What is wrong with one finding of a review, each with its place in the file it comes from.
+priv fn wrong_finding(f: flow.Facts, role: str, at: u64, one: core.Problem) -> Vec<str> {
+    let me = f.ticket
+    let place = "findings[$at]"
+    let wrong = incomplete(at, one)
+    if !one.conflicts.is_empty() || !one.protected.is_empty() {
+        wrong.push("$place: only bringing main in finds a conflict, not a review")
+    }
+    if one.needs_plan && !(me.level == .Task && role == core.QA_LEAD) {
+        wrong.push("$place.needs_plan: only the QA lead sends a task's finding back to the dev lead")
+    }
+    if one.ticket is .Some(other) && other != me.id {
+        let fits = if core.in_epic(f, other) is .Some(there) { there.level == .Story && there.counts_as() == .ProductReview } else { false }
+        if !fits {
+            let only = "only on the ${me.level.word()} or a story in its review"
+            wrong.push("$place.ticket: a finding can't be on ticket $other, $only")
+        }
+    }
+    wrong
+}
+
+/// What the product manager changed in the review is a finding too, on the story or on the epic itself.
+priv fn with_changes(rows: board.Rows, f: flow.Facts, given: core.Review) -> core.Review {
+    let its = given.clone()
+    if f.ticket.state != .ProductReview { return its }
+    let epic = f.epic().id
+    let since = f.epic().entered
+    let changed = [
+        t.id for t in rows.tickets
+        if t.level != .Task && t.state != .Cancelled && rows.versions.any({ one => one.ticket == t.id && one.event > since })
+    ]
+    let named = [one.ticket ?? epic for one in given.findings]
+    for ticket in changed {
+        if named.contains(ticket) { continue }
+        its.findings.push(core.Problem {
+            what: "It was changed in the review"
+            place: "its text"
+            fix: "Build it as it says now"
+            ticket: .Some(ticket)
+        })
+    }
+    its
+}
+
+/// A finding says what is wrong, where, and what would fix it.
+pub fn incomplete(at: u64, one: core.Problem) -> Vec<str> {
+    let wrong: Vec<str> = []
+    if one.what.trim().is_empty() { wrong.push("findings[$at].what: is empty") }
+    if one.place.trim().is_empty() { wrong.push("findings[$at].place: is empty") }
+    if one.fix.trim().is_empty() { wrong.push("findings[$at].fix: is empty") }
+    wrong
+}
+
+/// A task is reviewed and tested on the commit that passed check.
+priv fn need_what_was_built(rows: board.Rows, f: flow.Facts, sha: str) fails { core.NotAllowed } {
+    if f.ticket.level != .Task { return }
+    let me = f.ticket
+    let built: Option<str> = .None // by the last one before this visit
+    for one in rows.results {
+        if one.ticket == me.id && one.kind == "check" && one.ok == .Some(true) && !one.late && one.id < me.visit { built = one.sha.clone() }
+    }
+    core.need(built.is_none() || built == .Some(sha.clone()), "$sha isn't the commit that passed check")?
+}
+
+// ---- CI and merges --------------------------------------------------------------------------------------------------
+
+/// Whether the work of this visit has its result. CI that passed on an older main has to run again. Half way through a
+/// release it passes in between, and the merges go on.
+priv fn is_decided(f: flow.Facts) -> bool {
+    if ci_has_failed(f) { return true }
+    if f.ticket.level == .Epic && f.ticket.state == .Release { return false }
+    let passed = if f.latest("ci") is .Some(ci) { f.ticket.level == .Task || flow.facts.on_latest_main(f, ci.base) } else { false }
+    passed || f.latest("review").is_some()
+}
+
+priv fn ci_has_failed(f: flow.Facts) -> bool { if f.latest("ci") is .Some(ci) { !ci.is_ok() } else { false } }
+
+priv fn need_ci(rows: board.Rows, f: flow.Facts, given: core.CiResult) fails { core.NotAllowed } {
+    let me = f.ticket
+    let is_between = me.level == .Epic && me.state == .Release && f.is_half_way()
+    core.need_place(f, (me.level != .Story && me.state == .Ci) || is_between)?
+    if is_between {
+        if f.next_change() is .Some(change) { fail core.not_allowed("task $change isn't done yet, so there is nothing to test") }
+        // what failed or changed after it passed is something new
+        let new = !given.ok || flow.facts.untested(f).is_some()
+        if f.passed.get_view("ci") is .Some(passed) && passed.sha != .Some(given.sha.clone()) { new = true }
+        core.need(new, "the suite has passed already for epic ${me.id}")?
+        fixes_what_is_left(f, given)?
+    }
+    core.need(!ci_has_failed(f), "CI failed already for ${core.called(me)}")?
+    need_what_was_built(rows, f, given.sha)?
+    core.need(!given.ok || given.findings.is_empty(), "CI can't pass with real problems")?
+    if me.level == .Task {
+        core.need(given.findings.is_empty() && given.small_fixes.is_empty(), "a task goes back to its coder with the results")?
+        return
+    }
+    core.need(me.turn, "it's not the turn of epic ${me.id}")?
+    core.need(is_said(given.base), "it has to say which version of main the epic was tested on")?
+    core.need(given.ok || !given.findings.is_empty(), "the real problems have to be listed")?
+    let lacks: Vec<str> = []
+    for at in 0..given.findings.len() {
+        let one = given.findings[at]
+        lacks.append_move(incomplete(at, one))
+        if !fit_together(one.conflicts, one.protected) { lacks.push("findings[$at].protected: $NOT_AMONG") }
+        if one.ticket is .Some(other) && other != me.id { lacks.push("findings[$at].ticket: what CI finds belongs to the epic") }
+    }
+    core.none_of(move lacks)?
+}
+
+/// A repository that is merged already isn't merged again after a small fix, only after a change.
+pub fn fixes_what_is_left(f: flow.Facts, given: core.CiResult) fails { core.NotAllowed } {
+    if given.small_fixes.is_empty() { return }
+    core.need(!given.fixed_in.is_empty(), "a part is merged already, so it has to say in which repositories it fixed something")?
+    let there: Vec<str> = []
+    for one in given.fixed_in { if f.in_main.contains(one) && !there.contains(one) { there.push(one.clone()) } }
+    if there.is_empty() { return }
+    there.sort()
+    let verb = if there.len() == 1 { "is" } else { "are" }
+    fail core.not_allowed("${std.text.join(there, " and ")} $verb merged already, so what is wrong there has to be a finding")
+}
+
+priv fn need_merge(rows: board.Rows, f: flow.Facts, given: core.MergeResult) fails { core.NotAllowed } {
+    let me = f.ticket
+    core.need_place(f, me.level != .Story && me.state == .Release)?
+    core.need(me.level == .Epic || !given.other_main, "only an epic is merged into main")?
+    core.need(given.ok || !given.other_main, "only a merge that worked can say that main had moved in that moment")?
+    let whole = me.level == .Task || !f.has_release_tasks()
+    core.need(whole || !given.ok, "epic ${me.id} is merged one repository after the other, so say which one it was")?
+    if !given.ok { return }
+    let passed = mergeable(rows, me)
+    let fits = if passed is .Some(one) { one.sha == given.sha } else { false }
+    core.need(fits, "${given.sha ?? "None"} isn't the commit that passed")?
+    says_what_it_became(me, given)?
+    if me.level != .Epic { return }
+    let base: Option<str> = if passed is .Some(one) { one.base.clone() } else { .None }
+    let same = given.other_main || base == given.base
+    core.need(same, "the epic passed CI on ${base ?? "None"}, not on ${given.base ?? "None"}")?
+    core.need(me.approval == .Nobody || f.passed.contains("approval"), "the merge isn't approved yet")?
+}
+
+/// What passed CI, or QA Review where CI isn't required.
+priv fn mergeable(rows: board.Rows, me: flow.Ticket) -> Option<board.Result> {
+    let who = if me.level == .Epic || me.requires_ci { "ci" } else { "qa_lead" }
+    for one in rows.passed {
+        if one.ticket != me.id || one.who != who { continue }
+        for its in rows.results { if its.id == one.result && !its.late { return .Some(its.clone()) } }
+    }
+    .None
+}
+
+pub fn says_what_it_became(me: flow.Ticket, given: core.MergeResult) fails { core.NotAllowed } {
+    core.need(me.level == .Epic || is_said(given.merged) || !given.ok, "the merge of task ${me.id} has to say what it became")?
+}

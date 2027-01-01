@@ -40,8 +40,8 @@
 
 ## 4. Drawing the workflow
 
-- States and transitions come from the definition that is running, so the drawing is never out of date. Their explanations
-  come from the [ticket workflow](../implementation/workflow.md).
+- States, transitions and their explanations come from `src/flow/made/workflow.json`. It's made from the same files as the code
+  that decides, so the drawing is never out of date (see [Workflow](workflow.md#4-defining-the-workflow)).
 - For a ticket, the current state and the way there are marked, taken from its history.
 
 ## 5. Showing text safely

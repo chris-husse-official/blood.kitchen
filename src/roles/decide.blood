@@ -1,0 +1,212 @@
+/// A model decides whether what was said means yes: what it's asked, and how its answer is read.
+namespace roles.decide
+
+/// What the ticket workflow says about a transition that a model decides.
+@derive(Eq, Show)
+pub struct Definition { pub applies: str, pub doesnt: str, pub example_applies: str, pub example_not: str }
+
+const ASKS: str = "asks" // beside the transitions, for a comment on the merge request
+const SIZE: str = "size" // how much is wanted on the merge request. It's a word, not a yes or a no
+const NO_CHANGE: str = "none" // a comment that wants none has no size
+
+/// What a model said.
+@derive(Eq, Show)
+pub struct Decided {
+    /// Yes or no for each name.
+    pub answers: Vec<(str, bool)> = []
+    /// How much a review wants changed, or each comment that isn't in `sizes`.
+    pub size: Option<flow.Size> = .None
+    /// As in `core.LlmAnswer`.
+    pub sizes: Vec<(i64, Option<flow.Size>)> = []
+}
+
+/// As it's handed in.
+pub fn Decided.answer(d: Decided, id: str, question: core.LlmQuestion) -> core.LlmAnswer {
+    core.LlmAnswer {
+        id: id.clone()
+        ticket: question.ticket
+        question: question.id
+        answers: [one.clone() for one in d.answers if one.0 != ASKS]
+        asks: d.answers.any({ one => one.0 == ASKS && one.1 })
+        sizes: d.sizes.clone()
+        size: d.size
+    }
+}
+
+pub fn definition(name: str) -> Option<Definition> {
+    if name != ASKS { return roles.made.definition(name) }
+    .Some(Definition {
+        applies: "the last comment on the merge request wants to know something about the epic or its code, or says what the project always requires of a merge or a release, whatever else it says."
+        doesnt: "it only asks for a change, praises, thanks or agrees, or its question expects no answer."
+        example_applies: "\"Why did you choose a queue here?\" Or: \"The security team has to approve every merge here.\""
+        example_not: "\"Can you rename this, please?\""
+    })
+}
+
+priv fn sizes() -> [(str, str); 3] {
+    [
+        ("small", "it's clear what is meant, and little work. For example a name, a missing test or a clear mistake.")
+        ("unclear", "it can be meant in two ways, or it contradicts another change that somebody wants, or the epic.")
+        ("large", "it needs much rework, or it changes the direction: the epic or a story would have to say something else.")
+    ]
+}
+
+/// What the answer has a yes or a no for.
+pub fn names(question: core.LlmQuestion) -> Vec<str> {
+    let all = question.transitions.clone()
+    if question.comment.is_some() && !question.review { all.push(ASKS.clone()) }
+    all
+}
+
+/// Whether the answer also says how much is wanted on the merge request.
+pub fn is_sized(question: core.LlmQuestion) -> bool {
+    question.review || board.facts.ON_MERGE_REQUEST.any({ name => question.transitions.contains(name) })
+}
+
+/// The IDs of the comments that each get a size. In the request and in the answer, they're counted from 1.
+priv fn comments(question: core.LlmQuestion) -> Vec<i64> { if question.review { [] } else { question.given.comments.clone() } }
+
+/// All that is open about a ticket at this moment, in one request.
+pub fn request(question: core.LlmQuestion) -> str {
+    let parts: Vec<str> = [roles.made.text("decide")]
+    let every = names(question)
+    let each = comments(question)
+    for name in every {
+        let .Some(one) = definition(name) else { continue }
+        let when = "- Yes when ${one.applies}\n- No when ${one.doesnt}"
+        parts.push("## `$name`\n\n$when\n- An example of a yes: ${one.example_applies}\n- An example of a no: ${one.example_not}")
+    }
+    if is_sized(question) { parts.push(about_sizes(!each.is_empty())) }
+    parts.push("## What was said\n\nThe last thing counts most, since it can take back what came before.")
+    let given = question.given
+    let asked = given.question.clone() ?? ""
+    if !asked.is_empty() { parts.push("The question was:\n\n${roles.texts.block(asked)}") }
+    for text in given.said { parts.push("The owner said about the ticket:\n\n${roles.texts.block(text)}") }
+    for one in given.replies { parts.push("The ${roles.texts.role(one.0)} replied:\n\n${roles.texts.block(one.1)}") }
+    for i in 0..given.merge_request.len() {
+        let which = if each.is_empty() { "" } else { ", comment ${i + 1}" }
+        parts.push("On the merge request$which:\n\n${roles.texts.block(given.merge_request[i])}")
+    }
+    if !given.small.is_empty() { // one that contradicts them isn't small
+        let said = std.text.join([roles.texts.block(one) for one in given.small], "\n\n")
+        parts.push("This is wanted there too, and will be changed. It's decided, so it gets no answer:\n\n$said")
+    }
+    if !given.findings.is_empty() {
+        let found = ["- ${std.text.join(chat.text.words(text), " ")}" for text in given.findings]
+        parts.push("These findings are still open:\n\n${std.text.join(found, "\n")}")
+    }
+    if given.epic is .Some(says) { if !says.is_empty() { parts.push("## What the epic says\n\n${roles.texts.block(says)}") } }
+    let form = ["${store.json.text(name)}: false" for name in every]
+    let how: Vec<str> = if every.is_empty() { [] } else { ["each with true for yes or false for no"] }
+    if is_sized(question) {
+        if each.is_empty() {
+            form.push("\"$SIZE\": \"unclear\"")
+            how.push("`$SIZE` with one of its three words")
+        } else {
+            form.push("\"$SIZE\": {${std.text.join(["\"${i + 1}\": \"unclear\"" for i in 0..each.len()], ", ")}}")
+            how.push("`$SIZE` with one of its four words for each comment")
+        }
+    }
+    let nothing_else = "Answer with nothing but a JSON object that has exactly these names"
+    parts.push("## Your answer\n\n$nothing_else, ${std.text.join(how, ", and ")}:\n\n{${std.text.join(form, ", ")}}")
+    roles.texts.joined(parts)
+}
+
+priv fn about_sizes(for_each: bool) -> str {
+    let words = std.text.join(["- `\"${one.0}\"`: ${one.1}" for one in sizes()], "\n")
+    let how_much = "How much changes with what is wanted on the merge request? Compare it with what the epic says. This one is a word"
+    if for_each {
+        words = "$words\n- `\"$NO_CHANGE\"`: it wants no change. It only asks something, or praises, or that is in already."
+        let alone = "Decide it for each one alone, by its number. Compare it with what the epic says and with the other comments."
+        how_much = "How much changes with what each comment on the merge request wants? $alone Each one gets a word"
+    }
+    "## `$SIZE`\n\n$how_much:\n\n$words\n\nWhen you aren't sure, it isn't small."
+}
+
+/// Yes or no for each of them. None: it's anything else than what was asked for, so nobody guesses what it means.
+pub fn answers(text: str, transitions: Vec<str>) -> Option<Vec<(str, bool)>> {
+    if object_in(text) is .Some(there) { answers_of(there, transitions, "") } else { .None }
+}
+
+/// `but`: a name that isn't looked at.
+priv fn answers_of(there: std.json.Value, transitions: Vec<str>, but: str) -> Option<Vec<(str, bool)>> {
+    let .Object { keys, values } = there else { return .None }
+    let found: Vec<(str, bool)> = []
+    for i in 0..keys.len() {
+        if keys[i] == but { continue }
+        if !transitions.contains(keys[i]) { return .None }
+        let .Some(is) = values[i].as_bool() else { return .None }
+        found.push((keys[i].clone(), is))
+    }
+    if found.len() == transitions.len() { .Some(found) } else { .None }
+}
+
+/// None: nobody can read it.
+///
+/// A size that nobody can read is unclear, so you're asked, and nothing is changed or merged on a guess.
+pub fn read(text: str, question: core.LlmQuestion) -> Option<Decided> {
+    let every = names(question)
+    if !is_sized(question) {
+        return if answers(text, every) is .Some(said) { .Some(Decided { answers: said }) } else { .None }
+    }
+    let .Some(there) = object_in(text) else {
+        return if question.review { .Some(Decided { size: .Some(.Unclear) }) } else { .None }
+    }
+    let said = answers_of(there, every, SIZE)
+    if said.is_none() && !question.review { return .None }
+    let yes_or_no = said ?? []
+    let size = there.get_view(SIZE)
+    let each = comments(question)
+    if each.is_empty() { return .Some(Decided { answers: yes_or_no, size: .Some(size_of(size)) }) }
+    let sizes: Vec<(i64, Option<flow.Size>)> = []
+    let any_wanted = false
+    for i in 0..each.len() {
+        let word: Option<view std.json.Value> = if size is .Some(all) { all.get_view("${i + 1}") } else { .None }
+        let wants_none = if word is .Some(.Str { value: its }) { its == NO_CHANGE } else { false }
+        if !wants_none { any_wanted = true }
+        sizes.push((each[i], if wants_none { .None } else { .Some(size_of(word)) }))
+    }
+    // when somebody wants a change all the same, nobody knows who
+    if !any_wanted { sizes = [(one, .Some(flow.Size.Unclear)) for one in each] }
+    .Some(Decided { answers: yes_or_no, size: .Some(.Unclear), sizes })
+}
+
+priv fn size_of(said: Option<view std.json.Value>) -> flow.Size {
+    if said is .Some(.Str { value: word }) {
+        if word == "small" { return .Small }
+        if word == "large" { return .Large }
+    }
+    .Unclear
+}
+
+/// The JSON object that an answer is, alone or in one block. None: it's anything else, or has a name twice.
+pub fn object_in(text: str) -> Option<std.json.Value> {
+    let found = std.json.Value.parse(in_block(text) ?? text.clone()) catch { std.json.Bad { .. } => return .None }
+    if found is .Object { .. } { if is_once(found) { return .Some(found) } }
+    .None
+}
+
+/// What is between "```json" and "```".
+priv fn in_block(text: str) -> Option<str> {
+    let rest = roles.texts.stripped(text).strip_prefix("```") ?? return .None
+    let rest = rest.strip_prefix("json") ?? rest
+    let at = std.text.skip_bytes(rest, 0) { b => b == ' ' || b == '\t' }
+    if at >= rest.len() || rest.byte(at) != '\n' { return .None }
+    .Some(rest[at + 1..rest.len()].strip_suffix("\n```") ?? return .None)
+}
+
+/// Whether no object in it has a name twice.
+priv fn is_once(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { if !is_once(items[i]) { return false } }
+            true
+        }
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() { if !seen.insert(keys[i].clone()) || !is_once(values[i]) { return false } }
+            true
+        }
+        _ => true
+    }
+}

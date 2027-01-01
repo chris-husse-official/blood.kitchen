@@ -1,0 +1,708 @@
+/// Tasks from Ready to merged, and what happens when something on the way fails.
+namespace tests.loop_ways
+
+const HAND_IN: str = tests.under.HAND_IN
+const APPROVE: str = tests.under.APPROVE
+const HOLD: str = tests.under.HOLD
+const LOST: str = "fail {\"code\": -32603, \"message\": \"API Error: 529 Overloaded\", \"data\": {\"errorKind\": \"overloaded\"}}"
+const REFUSED: str = "fail {\"code\": -32000, \"message\": \"Authentication required\"}"
+const WAITS: str = "touch begun; sleep 1000"
+
+priv fn used_up(at: str) -> str { "fail {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"resetsAt\": \"$at\"}}" }
+
+priv fn writes(name: str) -> str { "echo $name > $name\n$HAND_IN" }
+
+/// A task whose review waits until `lets_go`.
+priv fn held(script: str, role: str = "dev_lead") -> Vec<(str, str)> { [("coder", script.clone()), (role.clone(), "$HOLD\n$APPROVE")] }
+
+/// How often it failed.
+priv fn tries(u: tests.under.Under, task: i64) -> u64 needs { tests.under.Needed } { u.results(task, "failure").len() }
+
+/// The first check passes only because `bad` goes away while it runs. Then the files are again as they were.
+priv fn passes_once() -> str { "test -e \"$$SCRIPTED/once\" || { touch \"$$SCRIPTED/once\"; rm bad; }\n${tests.swarms.CHECK}" }
+
+priv fn passes_wrongly(u: tests.under.Under, command: str) needs { tests.under.Needed } {
+    let task = u.task("echo > bad\n$command\necho > bad\n$HAND_IN\nrm bad\n${writes("one")}")
+    u.until_done([task])
+    let parts = u.heard(task).split("$$ echo > bad\n")
+    assert parts[1].contains("These files changed while check ran") && parts[1].contains("again:\n- bad\n")
+    assert parts[2].contains("Nothing is handed in, because check failed.\n\nchecking\nbad is there\n")
+    assert u.gates(task) == ["0", "1"] && u.results(task, "commit").len() == 1
+    assert !u.files(u.commit_of(task)).contains("bad")
+}
+
+priv fn fails_and_changes(u: tests.under.Under, command: str) needs { tests.under.Needed } {
+    let task = u.task("echo > bad\n$command\n$command\nrm bad\n${writes("one")}")
+    u.until_done([task])
+    let parts = u.heard(task).split("$$ $command\n")
+    assert parts[1].contains("bad is there\n") && parts[1].contains("\n\nThese files changed while check ran:\n- late\n")
+    assert parts[2].contains("bad is there\n") && !parts[2].contains("These files changed")
+}
+
+// ---- the way to the merge -------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a task is built and merged" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "approval: owner\n" })?
+        u.runs() {
+            let epic = u.epic([writes("one")])
+            let task = u.tasks(epic)[0]
+            u.until_done([task])
+            let built = u.built(epic)
+            assert u.one("SELECT merged FROM result WHERE ticket = $task AND kind = 'merge'") == built[0] && built.len() == 1
+            assert u.files(built[0]).contains("one")
+            assert u.git(["log", "-1", "--format=%an %s", built[0].clone()]) == "Olive Owner Task 0"
+            assert u.one("SELECT employee FROM commit_fact WHERE sha = '${built[0]}'") == "Ada"
+            u.until_quiet()
+            assert u.git(["for-each-ref", "--format=%(refname:short)", "refs/heads"]) == "swarm/epic-$epic"
+            for one in sys.names_in(u.t.home.agents()) ?? [] { assert (sys.names_in(std.path.join(u.t.home.agents(), "$one/swarm")) ?? []).is_empty() }
+            assert u.t.said().contains("task $task: merged")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R6.1-2] a task starts after the one it builds on" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic([writes("one"), "cat one\n${writes("two")}"], true)
+            let tasks = u.tasks(epic)
+            u.until() { !["ready", "in_progress"].any { one => u.state(tasks[0]) == one } }
+            assert u.state(tasks[1]) == "ready" && u.ends(tasks[1]).is_empty()
+            u.until_done(tasks)
+            assert u.heard(tasks[1]).contains("$$ cat one\none\n(exit code 0)")
+            assert u.t.all("SELECT id FROM result WHERE kind = 'merge' AND ok = 1").len() >= 2
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R6.1-5] a red check refuses the hand-in" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo > bad\n$HAND_IN\nrm bad\n${writes("one")}")
+            u.until() { u.state(task) == "code_review" }
+            assert u.heard(task).contains("Nothing is handed in, because check failed.\n\nchecking\nbad is there\n")
+            assert u.all("SELECT ok FROM result WHERE ticket = $task AND kind = 'check' ORDER BY id") == ["0", "1"]
+            assert u.results(task, "commit").len() == 1
+            assert u.git(["rev-list", "--count", "origin/main..swarm/task-$task"]) == "1"
+            u.until() { u.ends(task) == ["handed_in"] }
+            assert u.requests(task).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "ten red hand-ins block the task and stop the agent" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task_of([("coder", "echo > bad\nfor n in $$(seq 12); do echo $$n > n; $HAND_IN; done; sleep 1000"), ("dev_lead", "swarm pass owner 'No idea'")])
+            u.until() { u.ends(task) == ["interrupted"] }
+            assert u.state(task) == "blocked"
+            assert u.all("SELECT DISTINCT ok, count(*) FROM result WHERE ticket = $task AND kind = 'check' GROUP BY ok") == ["0|10"]
+            assert tries(u, task) == 0
+            let files = u.files("swarm/task-$task")
+            assert files.contains("bad") && files.contains("n")
+            assert u.results(task, "question")[0].contains("check failed 10 times in a row")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "red checks while working don't count" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo > bad\nfor n in $$(seq 11); do swarm check; done\nrm bad\n${writes("one")}")
+            u.until_done([task])
+            assert u.gates(task).filter({ one => one == "0" }).len() == 11 && u.ends(task) == ["handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "check runs once for the same content" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo one > one\nswarm check\n$HAND_IN")
+            u.until_done([task])
+            assert u.gates(task) == ["1"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "check runs again when the epic has moved" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic_of([held("echo one > one\nswarm check\n$HAND_IN")])
+            let task = u.tasks(epic)[0]
+            u.until_held()
+            u.is_moved(epic, "other")
+            u.lets_go()
+            u.until_done([task])
+            assert u.gates(task) == ["1", "1"]
+            let files = u.files(u.one("SELECT merged FROM result WHERE ticket = $task AND kind = 'merge'"))
+            assert files.contains("one") && files.contains("other")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "files changed while check ran" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { check: "test -e late || echo late > late\n" })?
+        u.runs() {
+            let task = u.task("echo one > one\n$HAND_IN\n$HAND_IN")
+            u.until_done([task])
+            assert u.heard(task).contains("These files changed while check ran, so hand in again:\n- late\n")
+            assert u.gates(task) == ["1"] && u.results(task, "commit").len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a pass doesn't count when files changed while check ran" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { check: passes_once() })?
+        u.runs() {
+            passes_wrongly(u, "swarm check")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a hand-in doesn't count when files changed while check ran" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { check: passes_once() })?
+        u.runs() {
+            passes_wrongly(u, HAND_IN)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "files changed while a check ran that failed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { check: "test -e late || echo late > late\n${tests.swarms.CHECK}" })?
+        u.runs() {
+            fails_and_changes(u, "swarm check")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "files changed while the check of a hand-in ran that failed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { check: "test -e late || echo late > late\n${tests.swarms.CHECK}" })?
+        u.runs() {
+            fails_and_changes(u, HAND_IN)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a red check after the merge sends it back" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic_of([held("${writes("left")}\nnext run\nrm left\n${writes("one")}")])
+            let task = u.tasks(epic)[0]
+            u.until_held()
+            u.is_moved(epic, "right")
+            let tip = u.git(["rev-parse", "swarm/epic-$epic"])
+            u.lets_go()
+            u.until() { !u.results(task, "merge").is_empty() }
+            assert u.git(["rev-parse", "swarm/epic-$epic"]) == tip
+            u.until_done([task])
+            let told = u.requests(task)[0].clone()
+            assert told.contains("Check failed on the merged code") && told.contains("left and right are there")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "files changed while check ran on the merged code" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { check: "test ! -e other || test -e late || echo late > late\n" })?
+        u.runs() {
+            let epic = u.epic_of([held("${writes("one")}\nnext run\necho two > two\n$HAND_IN\n$HAND_IN")])
+            let task = u.tasks(epic)[0]
+            u.until_held()
+            u.is_moved(epic, "other")
+            let tip = u.git(["rev-parse", "swarm/epic-$epic"])
+            u.lets_go()
+            u.until() { !u.results(task, "merge").is_empty() }
+            let why = "These files changed while check ran on the merged code, so its pass doesn't count: late"
+            assert u.results(task, "merge") == ["0|$why"]
+            assert u.git(["rev-parse", "swarm/epic-$epic"]) == tip && u.gates(task) == ["1"]
+            u.until_done([task])
+            assert u.requests(task)[0].contains(why)
+            let files = u.files(u.one("SELECT merged FROM result WHERE ticket = $task AND kind = 'merge' AND ok = 1"))
+            assert ["one", "two", "other", "late"].all { one => files.contains(one) }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a conflict at the merge sends it back" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic_of([held("${writes("one")}\nnext run\necho both > one\n$HAND_IN")])
+            let task = u.tasks(epic)[0]
+            u.until_held()
+            u.is_moved(epic, "one")
+            u.lets_go()
+            u.until_done([task])
+            assert u.requests(task)[0].contains("The merge into the epic's branch has conflicts in one")
+            assert u.git(["show", "${u.one("SELECT merged FROM result WHERE ticket = $task AND kind = 'merge' AND ok = 1")}:one"]) == "both"
+        }
+        u.close()
+    }? } }
+}
+
+// ---- how much runs --------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R8.3-1] never more coders than the settings say" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 2}" })?
+        u.runs() {
+            let waits = "touch begun; while [ ! -e ../../go ]; do sleep 0.02; done; rm begun"
+            let tasks = [u.task("$waits\n${writes(name)}") for name in ["a", "b", "c"]]
+            u.until() { u.begun() == 2 }
+            for _ in 0..3 { let _ = u.looks() }
+            assert u.states(tasks) == ["in_progress", "in_progress", "ready"]
+            assert u.jobs("run-") == 2
+            sys.write(std.path.join(u.t.home.worktrees(), "go"), []) ?? ()
+            u.until_done(tasks)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R8.2-4] many tasks need no more containers" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let tasks = u.tasks(u.epic([writes(name) for name in ["a", "b", "c", "d", "e", "f"]]))
+            u.until_done(tasks)
+            u.until_quiet()
+            assert u.jobs("run-") >= 6 * 3
+            assert u.containers("coder-") == ["coder-1"]
+            let begun = u.containers("")
+            begun.sort()
+            assert begun == tests.local.there(u.docker())
+            u.closes()
+            assert tests.local.there(u.docker()).is_empty()
+            u.opens()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "merges and coders do not wait for each other" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            let epic = u.epic_of([held(writes("one"))])
+            let merged = u.tasks(epic)[0]
+            u.until_held()
+            u.is_moved(epic, "other") // so check has to run again
+            let busy = u.task(WAITS)
+            u.until() { u.begun() > 0 }
+            u.lets_go()
+            u.until_done([merged])
+            assert u.ends(busy) == [""] && u.gates(merged) == ["1", "1"]
+            assert u.containers("coder-") == ["coder-1", "coder-2"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "with more tasks than coders WorkFitsTheMachine" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 2}" })?
+        u.runs() {
+            let tasks = [u.task(writes(name)) for name in ["a", "b", "c", "d", "e"]]
+            let most: i64 = 0
+            u.until() {
+                most = std.num.max(most, tests.under.number(u.one("SELECT count(*) FROM run WHERE ended IS NULL AND role = 'coder'")))
+                tasks.all { one => u.state(one) == "done" }
+            }
+            assert most == 2 && u.coders() == tasks
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "epics go in their order" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            let epics = [u.epic([writes(name)]) for name in ["a", "b", "c"]]
+            u.reorders([epics[2], epics[1], epics[0]])
+            let tasks = [u.tasks(one)[0] for one in epics]
+            u.until_done(tasks)
+            assert u.coders() == [tasks[2], tasks[1], tasks[0]]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a task that comes back goes before new ones" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            let lead = "${tests.under.finds("It is wrong", "one", "Make it right")}\nnext run\n$APPROVE"
+            let epic = u.epic_of([[("coder", "${writes("one")}\nnext run\n${writes("two")}"), ("dev_lead", lead)]])
+            let back = u.tasks(epic)[0]
+            u.until() { !u.results(back, "review").is_empty() && u.state(back) == "in_progress" }
+            u.starts_again() // before a coder takes it again
+            let other = u.epic([writes("new")])
+            let new = u.tasks(other)[0]
+            u.reorders([other, epic])
+            u.until_done([back, new])
+            // A coder may have taken it right before the restart: that run was interrupted, and counts for nothing.
+            let handed_in = u.all("SELECT ticket FROM run WHERE role = 'coder' AND how = 'handed_in' ORDER BY id")
+            assert [tests.under.number(one) for one in handed_in] == [back, back, new]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R4.6-1, R12.2-1, R12.2-3] the next epic gets room when a coder has nothing to do" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 2}" })?
+        u.runs() {
+            let busy = u.epic([WAITS])
+            u.until() { u.begun() > 0 }
+            let (first, second) = (u.agreed(), u.agreed())
+            u.reorders([second, first])
+            for _ in 0..3 { let _ = u.looks() } // it hasn't started yet, so no other one gets room
+            assert u.all("SELECT ticket FROM result WHERE kind = 'room' ORDER BY id") == ["$busy", "$second"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the worktree goes to the next epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let first = u.epic([WAITS])
+            u.until() { u.begun() > 0 }
+            u.cancels(first)
+            u.until() { u.git(["for-each-ref", "--format=%(refname:short)", "refs/heads"]) == "" }
+            let task = u.task(writes("one"))
+            u.until_done([task])
+            assert !sys.exists(std.path.join(u.t.home.worktrees(), "2"))
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R8.3-3] nothing runs when there is nothing to do" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            assert !u.looks() && u.jobs("") == 0
+            let task = u.task("swarm ask owner Well")
+            u.until() { u.ends(task) == ["asked"] }
+            u.until_quiet()
+            let jobs = u.jobs("")
+            for _ in 0..5 { assert !u.looks() }
+            assert u.jobs("") == jobs && u.left().is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+// ---- what fails -----------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R11.2-1, R11.2-4] a lost connection is tried again and others go on" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let failing = u.task("$LOST\nnext run\n${writes("one")}")
+            let other = u.task(writes("other"))
+            u.until_done([other])
+            assert u.ends(failing) == ["failed"]
+            assert u.all("SELECT ok, text FROM result WHERE ticket = $failing AND kind = 'failure'") == ["null|API Error: 529 Overloaded"]
+            u.until_quiet()
+            assert u.ends(failing) == ["failed"] // not before the minute is over
+            u.moves_clock(1)
+            u.until_done([failing])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the third failure makes it stuck" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task_of([("coder", LOST), ("dev_lead", "swarm pass owner 'It is broken'")])
+            for minutes in [1i64, 5, 60] {
+                u.until_quiet()
+                u.moves_clock(minutes)
+            }
+            u.until_quiet()
+            assert u.ends(task) == ["failed", "failed", "failed"] && u.state(task) == "blocked"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a usage limit is no failure" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let at = std.time.format_rfc3339(std.time.Timestamp { ns: (std.sys.Clock.wall().ns / 1000000000 + 7200) * 1000000000 })
+            let task = u.task("echo one > one\n${used_up(at)}\n$HAND_IN")
+            u.until() { u.ends(task) == ["interrupted"] && !u.looks() }
+            assert u.said("for you: ").filter({ line => line.contains("is used up") }).len() == 1
+            assert tries(u, task) == 0
+            u.moves_clock(121)
+            u.until_done([task])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a coder of another provider goes on" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Bob other"], provider: "other" })?
+        u.runs() {
+            let halted = u.task("${used_up("2100-01-01T00:00:00Z")}\n${writes("one")}")
+            u.until() { u.ends(halted) == ["interrupted"] }
+            let task = u.task(writes("two"))
+            u.until_done([task])
+            assert u.all("SELECT ticket, employee, provider, how FROM run WHERE role = 'coder' ORDER BY id") == ["$halted|Ada|scripted|interrupted", "$task|Bob|other|handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a refused sign-in says what to do" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("$REFUSED\n${writes("one")}")
+            u.until() { u.ends(task) == ["interrupted"] && !u.looks() }
+            let told = u.said("for you: ")
+            assert told.len() == 1 && told[0].contains("Sign in again with `swarmcafe login scripted`. Then everything goes on where it was.")
+            u.moves_clock(600)
+            u.until_quiet()
+            assert u.ends(task) == ["interrupted"] && tries(u, task) == 0
+            u.t.home.of.save_sign_in("scripted", "a new one") catch { _ => assert false }
+            u.until_done([task])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what to do about a sign-in names the namespace" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { name: "shop" })?
+        u.runs() {
+            let task = u.task(REFUSED)
+            u.until() { !u.ends(task).is_empty() && !u.looks() }
+            assert std.text.join(u.t.said(), "\n").contains("Sign in again with `swarmcafe login scripted --namespace shop`.")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a question keeps the unfinished work" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic(["echo half > half\nswarm ask owner Well\nnext run\ncat half\n$HAND_IN", writes("two")])
+            let tasks = u.tasks(epic)
+            u.until_done([tasks[1]]) // it had the worktree meanwhile
+            assert u.state(tasks[0]) == "blocked" && !u.files(u.built(epic)[0]).contains("half")
+            u.you("#${tasks[0]}", "Like this")
+            u.until_done([tasks[0]])
+            assert u.heard(tasks[0]).contains("$$ cat half\nhalf\n")
+            let files = u.files(u.one("SELECT merged FROM result WHERE ticket = ${tasks[0]} AND kind = 'merge'"))
+            assert files.contains("half") && files.contains("two")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a cancelled task stops its agent first" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            let first = u.epic(["echo half > half\n$WAITS"])
+            let task = u.tasks(first)[0]
+            u.until() { u.begun() > 0 }
+            let other = u.task(writes("two"))
+            u.cancels(first)
+            u.until() { u.ends(other).len() == 1 } // which only starts once the agent is gone
+            assert !(u.left().any { one => one.contains("/run-1") && !one.contains("/run-1-") })
+            u.until_done([other])
+            assert u.state(task) == "cancelled" && u.ends(task) == ["interrupted"] && tries(u, task) == 0
+            assert u.all("SELECT 1 FROM run AS a, run AS b WHERE a.ticket = $task AND b.ticket = $other AND b.role = 'coder' AND b.started < a.ended").is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "docker stops while agents work" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let tasks = [u.task("$WAITS\nnext run\nrm -f begun\n${writes(name)}") for name in ["a", "b"]]
+            u.until() { u.begun() == 2 }
+            u.breaks_docker(true)
+            u.until_quiet()
+            for one in tasks { assert u.ends(one) == ["failed"] }
+            assert u.results(tasks[0], "failure")[0].contains("its container broke")
+            u.moves_clock(1)
+            u.until_quiet()
+            assert u.results(tasks[0], "failure")[1].contains("it isn't running. Start Docker")
+            u.breaks_docker(false)
+            u.moves_clock(5)
+            u.until_done(tasks)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a run whose container dies is tried again in a new one" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("$WAITS\nnext run\nrm begun\n${writes("one")}")
+            u.until() { u.begun() > 0 }
+            let _ = tests.local.all_die(u.docker())
+            u.until() { u.ends(task) == ["failed"] }
+            assert u.results(task, "failure")[0].contains("its container broke")
+            u.moves_clock(1)
+            u.until_done([task])
+            assert u.ends(task) == ["failed", "handed_in"]
+            assert u.containers("coder-") == ["coder-1", "coder-2"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "docker stops during a merge" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic_of([held(writes("one"), "qa_lead")])
+            let task = u.tasks(epic)[0]
+            u.until_held()
+            u.is_moved(epic, "other")
+            tests.local.breaks(u.docker(), true)
+            u.lets_go()
+            u.until() { !u.results(task, "failure").is_empty() }
+            tests.local.breaks(u.docker(), false)
+            assert u.state(task) == "release" // that says nothing about the task, so it isn't sent back
+            u.moves_clock(1)
+            u.until_done([task])
+            assert u.ends(task) == ["handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a merged task whose branch stays is merged" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "approval: owner\n" })?
+        u.runs() {
+            let task = u.task_of(held(writes("one"), "qa_lead"))
+            u.until_held()
+            let lock = std.path.join(u.t.home.repo(), "refs/heads/swarm/task-$task.lock")
+            sys.write(lock, []) ?? ()
+            u.lets_go()
+            u.until() { u.state(task) == "done" && !u.looks() }
+            assert tries(u, task) == 0
+            let said = u.said("task $task: ").filter { line => !line.contains(" starts, ") }
+            assert said.len() == 4 && said[3].starts_with("task $task: merged, but its branch couldn't be removed. The next start tries it again. ")
+            assert [one.clone() for one in said[0..3]] == ["task $task: handed in", "task $task: the dev lead approved it", "task $task: the QA lead approved it"]
+            let of_task: Vec<str> = ["for-each-ref", "--format=%(refname:short)", "refs/heads/swarm/task-$task"]
+            assert u.git(of_task) == "swarm/task-$task"
+            sys.remove_file(lock) ?? ()
+            u.starts_again()
+            assert u.git(of_task) == ""
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a protected file is refused" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let script = "echo no > docs/design/T1.md\n$HAND_IN\ngit show HEAD:docs/design/T1.md > docs/design/T1.md"
+            let task = u.task("$script\n${writes("one")}")
+            u.until_done([task])
+            assert u.heard(task).contains("docs/design/T1.md is protected") && u.gates(task) == ["1"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "plans and answers use the same worktree one after the other" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let planned = u.agreed()
+            u.until() { !u.tasks(planned).is_empty() }
+            let asks = "swarm ask dev-lead 'Which one?'"
+            let task = u.task("$asks\nnext run\n$asks\nnext run\n$HAND_IN")
+            u.until() { u.ends(task).filter({ one => one == "asked" }).len() == 2 && u.state(task) != "blocked" }
+            u.until_quiet()
+            assert (sys.names_in(u.t.home.worktrees()) ?? []).filter({ one => one.starts_with("read-") }) == ["read-1"]
+        }
+        u.close()
+    }? } }
+}

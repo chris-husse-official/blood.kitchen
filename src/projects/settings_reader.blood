@@ -1,0 +1,751 @@
+/// What each setting means. The reader goes on after a problem, so that all of them come at once.
+namespace projects.settings
+
+/// `adopted`: the names of its repositories that are, and None for all. `swarm`: the folder of all namespaces. The
+/// worktrees are in it, so no package folder may hide it in a container. `folders`: a repository can still be in one.
+pub struct About { pub adopted: Option<Vec<str>> = .Some([]), pub swarm: Option<str> = .None, pub folders: bool = false }
+
+/// What a file leaves out has its default.
+pub fn read_shared(text: str, providers: Vec<projects.providers.Provider>) -> Shared fails { Wrong } {
+    let r = Reader { providers: providers.clone(), about: About {}, file: "shared.yaml" }
+    let found = r.shared(text)
+    if r.problems.is_empty() && found is .Some(shared) { return shared }
+    fail Wrong.of(r.problems)
+}
+
+/// `project`: the text of `project.yaml`. `gates`: that of `gates.yaml`, and None when there is none.
+pub fn read_project(
+    name: str,
+    project: str,
+    gates: Option<str>,
+    shared: Shared,
+    providers: Vec<projects.providers.Provider>,
+    move about: About
+) -> Settings fails { Wrong } {
+    if wrong_name(name) is .Some(why) { fail Wrong.of([why]) }
+    let r = Reader { providers: providers.clone(), about, file: "$name/gates/gates.yaml" }
+    let (found, tools) = r.gates(gates ?? "", shared.slots)
+    r.file = "$name/project.yaml"
+    let settings = r.project(name, project, shared, found, tools)
+    if r.problems.is_empty() && settings is .Some(its) { return its }
+    fail Wrong.of(r.problems)
+}
+
+/// A `gates.yaml`, or the `swarm.yaml` of an adopted repository, which says the same.
+pub fn read_gates(file: str, text: str, slots: Slots, swarm: str) -> (Gates, Tools) fails { Wrong } {
+    let r = Reader { providers: [], about: About { swarm: .Some(swarm.clone()) }, file: file.clone() }
+    let found = r.gates(text, slots)
+    if !r.problems.is_empty() { fail Wrong.of(r.problems) }
+    found
+}
+
+/// For what belongs to no project.
+pub fn usual_tools() -> Tools {
+    let r = Reader { providers: [], about: About {}, file: "" }
+    r.gates("", ONE_EACH).1
+}
+
+/// Why no project can have this name.
+pub fn wrong_name(name: str) -> Option<str> {
+    if is_name(name) && name != flow.GATES { return .None }
+    let how = "Use lowercase letters, digits and single hyphens between them, but not '${flow.GATES}'"
+    .Some("${quoted(name)} can't be the name of a project. $how")
+}
+
+/// Of a project or a repository.
+pub fn is_name(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_small(c) || std.text.is_ascii_digit(c) { continue }
+        if c != '-' || i == 0 || i + 1 == text.len() || text.byte(i - 1) == '-' { return false }
+    }
+    !text.is_empty()
+}
+
+const YEAR: i64 = 525600 // in minutes, the longest time that can be set
+
+/// Settings of versions before. A file that still has one is read as if it hadn't.
+const GONE: str = "name_servers"
+
+/// What a container needs for itself, so no package folder is mounted over it or in it.
+const SYSTEM: [str; 18] = [
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/sbin", "/sys", "/usr"
+    "/home/agent", "/opt/swarm", "/run", "/tmp", "/var"
+]
+
+/// `file`: the one that is read now. `names`: of all employees, also of those with something wrong.
+struct Reader {
+    providers: Vec<projects.providers.Provider>
+    about: About
+    file: str
+    problems: Vec<str> = []
+    names: Vec<str> = []
+}
+
+/// The names of a group in their order, each with its value. `value`: None is missing, and has no default.
+struct Given { all: Vec<(str, Option<projects.yaml.Value>)> }
+
+priv fn quoted(text: str) -> str { projects.yaml.shown_text(text) }
+
+priv fn is_small(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+/// What a file says when it says nothing else.
+priv fn usual(text: str) -> projects.yaml.Value { projects.yaml.read(text) catch { projects.yaml.Wrong { .. } => .Null } }
+
+priv fn part(group: projects.yaml.Value, name: str) -> projects.yaml.Value {
+    if group is .Group(all) { for one in all { if one.0.as_text() == .Some(name.clone()) { return one.1.clone() } } }
+    .Null
+}
+
+priv fn each_of(group: projects.yaml.Value) -> Given {
+    let all: Vec<(str, Option<projects.yaml.Value>)> = []
+    if group is .Group(there) { for one in there { all.push((one.0.as_text() ?? "", .Some(one.1.clone()))) } }
+    Given { all }
+}
+
+/// Of one that is in the group for sure.
+priv fn at(given: Given, name: str) -> Option<projects.yaml.Value> {
+    for one in given.all { if one.0 == name { return one.1.clone() } }
+    .None
+}
+
+priv fn there(given: Given, name: str) -> projects.yaml.Value { at(given, name) ?? .Null }
+
+priv fn only(names: Vec<str>) -> str { if names.is_empty() { "there are none" } else { "only ${std.text.join(names, ", ")}" } }
+
+priv fn Reader.wrong(mut r: Reader, place: str, what: str) { r.problems.push("${r.file}: $place: $what") }
+
+priv fn Reader.provider(r: Reader, name: str) -> Option<projects.providers.Provider> { projects.providers.named(r.providers, name) }
+
+priv fn Reader.only_providers(r: Reader) -> str { only([one.name.clone() for one in r.providers]) }
+
+// ---- the files ------------------------------------------------------------------------------------------------------
+
+/// A file whose settings are those of `usual`, and which of them are in it. None: nothing in it can be read. No message
+/// shows the line, which can have a password in it.
+priv fn Reader.parsed(mut r: Reader, text: str, usual: projects.yaml.Value) -> Option<(Given, Vec<str>)> {
+    let given = projects.yaml.read(text) catch {
+        projects.yaml.Wrong { line, why } => {
+            let at_line = if line is .Some(its) { " in line $its" } else { "" }
+            r.problems.push("${r.file}: the file isn't valid YAML$at_line: $why")
+            return .None
+        }
+    }
+    let known: Vec<(projects.yaml.Value, projects.yaml.Value)> = []
+    match given {
+        .Group(all) => for one in all { if one.0.as_text() != .Some(GONE.clone()) { known.push(one.clone()) } }
+        .Null => {}
+        _ => {
+            r.problems.push("${r.file}: the file isn't a group of settings, such as `${each_of(usual).all[0].0}:`")
+            return .None
+        }
+    }
+    let names: Vec<str> = []
+    for one in known { if one.0.as_text() is .Some(name) { names.push(name) } }
+    .Some((r.group("", .Group(known), each_of(usual)), names))
+}
+
+priv fn Reader.shared(mut r: Reader, text: str) -> Option<Shared> {
+    let all = usual(SHARED)
+    let .Some((given, names)) = r.parsed(text, all) else { return .None }
+    let limits = r.group("limits", there(given, "limits"), each_of(part(all, "limits")))
+    let slots = r.group("slots", there(given, "slots"), each_of(part(all, "slots")))
+    let found = Limits {
+        coders: r.number("limits.coders", there(limits, "coders"))
+        coder: r.minutes("limits.coder_minutes", there(limits, "coder_minutes"))
+        answer: r.minutes("limits.answer_minutes", there(limits, "answer_minutes"))
+        plan: r.minutes("limits.plan_minutes", there(limits, "plan_minutes"))
+        ci: r.minutes("limits.ci_minutes", there(limits, "ci_minutes"))
+        thread_messages: r.number("limits.thread_messages", there(limits, "thread_messages"))
+    }
+    let its = Slots { check: r.number("slots.check", there(slots, "check")), verify: r.number("slots.verify", there(slots, "verify")) }
+    let assistant = r.models("assistant", there(given, "assistant"), names.contains("assistant"))
+    let importer = r.models("importer", there(given, "importer"), names.contains("importer"))
+    let backup = there(given, "backup")
+    let address: Option<str> = if backup.is_null() { .None } else { .Some(r.address("backup", backup, true)) }
+    .Some(Shared { limits: found, slots: its, assistant, importer, backup: address })
+}
+
+/// `gates`: without where the whole suite runs, which only this file says.
+priv fn Reader.project(mut r: Reader, name: str, text: str, shared: Shared, gates: Gates, tools: Tools) -> Option<Settings> {
+    let all = usual(PROJECT)
+    let .Some((given, names)) = r.parsed(text, all) else { return .None }
+    let repositories = r.repositories(there(given, "repositories"))
+    let employees = r.employees(given, all)
+    let its = gates.clone()
+    its.verify.place = r.place(there(given, "where"), repositories)
+    let author = r.author(there(given, "author"))
+    let prefix = r.branch("branch_prefix", there(given, "branch_prefix"), "epic-1", "begin the name of a branch")
+    let protected = r.protected(there(given, "protected"), repositories)
+    let approval = r.approval(there(given, "approval"), repositories)
+    let transitions = r.transitions(given, names.contains("transitions"), all)
+    let channels = r.channels(there(given, "channels"), part(all, "channels"))
+    .Some(Settings {
+        name: name.clone()
+        repositories
+        author
+        branch_prefix: prefix
+        protected
+        approval
+        transitions
+        team: chat.Team.of([(one.name.clone(), one.role.clone()) for one in employees], channels, shared.limits.thread_messages)
+        employees
+        limits: shared.limits
+        gates: its
+        tools: tools.clone()
+    })
+}
+
+/// The commands are the usual ones.
+priv fn Reader.gates(mut r: Reader, text: str, slots: Slots) -> (Gates, Tools) {
+    let all = usual(GATES_YAML)
+    let given = if r.parsed(text, all) is .Some(found) { found.0.clone() } else { each_of(all) }
+    let tools = r.group("tools", there(given, "tools"), each_of(part(all, "tools")))
+    let gates = Gates {
+        check: Gate { command: .Some("just check"), slots: slots.check, silence: r.silence("check", given, all) }
+        verify: Gate { command: .None, slots: slots.verify, silence: r.silence("verify", given, all) }
+    }
+    let its = Tools {
+        base: r.text("tools.base", at(tools, "base"))
+        setup: r.texts("tools.setup", there(tools, "setup"))
+        caches: r.caches(there(tools, "caches"))
+    }
+    (gates, its)
+}
+
+priv fn Reader.silence(mut r: Reader, name: str, given: Given, all: projects.yaml.Value) -> i64 {
+    let its = r.named(name, there(given, name))
+    if (its.any { one => one.0 == "where" }) { r.wrong("$name.where", "isn't allowed here, only you change that, in project.yaml") }
+    let rest = [(projects.yaml.Value.Text(one.0.clone()), one.1.clone()) for one in its if one.0 != "where"]
+    let gate = r.group(name, .Group(rest), each_of(part(all, name)))
+    r.minutes("$name.silence_minutes", there(gate, "silence_minutes"))
+}
+
+// ---- the parts ------------------------------------------------------------------------------------------------------
+
+/// Of a repository or a project.
+priv fn Reader.name(mut r: Reader, place: str, value: Option<projects.yaml.Value>) -> str {
+    let text = r.text(place, value)
+    if !text.is_empty() && !is_name(text) {
+        let named = "Only lowercase letters, digits and single hyphens between them can be in it"
+        r.wrong(place, "${quoted(text)} can't be a name. $named")
+    } else if text == flow.GATES {
+        r.wrong(place, "${quoted(text)} can't be a name, since the gates' own folder is called that")
+    }
+    text
+}
+
+/// What was given is never repeated, since it can have a password in it. `folders`: it can be a folder too.
+priv fn Reader.address(mut r: Reader, place: str, value: projects.yaml.Value, folders: bool) -> str {
+    let text = value.as_text() ?? ""
+    if chat.text.words(text).is_empty() {
+        r.wrong(place, "isn't the address of a Git repository")
+        return ""
+    }
+    let why = if folders { projects.address.unsafe_one(text) } else { projects.address.wrong(text) }
+    if why is .Some(no) { r.wrong(place, no.said()) }
+    text
+}
+
+priv fn Reader.repositories(mut r: Reader, value: projects.yaml.Value) -> Vec<Repository> {
+    let found: Vec<Repository> = []
+    let all = r.items("repositories", value)
+    for i in 0..all.len() {
+        let place = "repositories[$i]"
+        let usual = Given {
+            all: [
+                ("name", .None), ("address", .None), ("branch", .Some(.Text("main"))), ("merge", .Some(.Text("rebase")))
+                ("needs", .Some(.Null))
+            ]
+        }
+        let given = r.group(place, all[i], usual)
+        let name = r.name("$place.name", at(given, "name"))
+        let address = at(given, "address")
+        if address.is_none() { r.wrong("$place.address", "is missing") }
+        if !name.is_empty() && (found.any { one => one.name == name }) { r.wrong("$place.name", "${quoted(name)} is there twice") }
+        let its = if address is .Some(there) { r.address("$place.address", there, r.about.folders) } else { "" }
+        let branch = r.branch("$place.branch", there(given, "branch"), "", "be the name of a branch")
+        let merge = r.merge("$place.merge", there(given, "merge"))
+        let needs = there(given, "needs")
+        let others: Option<Vec<str>> = if needs.is_null() { .None } else { .Some(r.texts("$place.needs", needs)) }
+        if (found.any { one => one.address == its && one.branch == branch }) {
+            r.wrong(place, "is the same repository and branch as one before it")
+        }
+        found.push(Repository { name, address: its, branch, merge, needs: others })
+    }
+    let names = [one.name.clone() for one in found]
+    let needs: Map<str, Vec<str>> = Map.new()
+    for one in found { needs.insert(one.name.clone(), (one.needs ?? []).clone()) }
+    for wrong in flow.order.wrong_needs(names, needs) {
+        for i in 0..names.len() {
+            if names[i] == wrong.0 {
+                r.wrong("repositories[$i].needs", wrong.1)
+                break
+            }
+        }
+    }
+    if found.is_empty() && value is .List(_) { r.wrong("repositories", "there are none, and a project needs one at least") }
+    found
+}
+
+/// Git's authors have no `<` and `>`, and no line breaks.
+priv fn can_be_author(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c == 127 || c == '<' || c == '>' { return false } }
+    !chat.text.words(text).is_empty()
+}
+
+priv fn Reader.author(mut r: Reader, value: projects.yaml.Value) -> Option<Person> {
+    if value.is_null() { return .None }
+    let given = r.group("author", value, Given { all: [("name", .None), ("address", .None)] })
+    let person = Person { name: r.text("author.name", at(given, "name")), address: r.text("author.address", at(given, "address")) }
+    for one in [("name", person.name.clone()), ("address", person.address.clone())] {
+        if !one.1.is_empty() && !can_be_author(one.1) {
+            r.wrong("author.${one.0}", "${quoted(one.1)} isn't allowed, it has no line breaks and no < or >")
+        }
+    }
+    .Some(person)
+}
+
+/// The repository that a protected file is in. With several, its name comes first.
+priv fn belongs_to(glob: str, names: Vec<str>) -> str {
+    if names.len() == 1 { names[0].clone() } else { std.text.splitn(glob, "/", 2)[0].clone() }
+}
+
+/// An imported repository has nothing of the swarm in it, so its files can't be protected.
+priv fn Reader.protected(mut r: Reader, value: projects.yaml.Value, repositories: Vec<Repository>) -> Vec<str> {
+    let globs = r.texts("protected", value)
+    let names = [one.name.clone() for one in repositories]
+    for i in 0..globs.len() {
+        if globs[i].is_empty() || names.is_empty() { continue }
+        let its = belongs_to(globs[i], names)
+        if !names.contains(its) {
+            r.wrong("protected[$i]", "${quoted(globs[i])} has to begin with the name of a repository, ${only(names)}")
+        } else if r.about.adopted is .Some(adopted) && !adopted.contains(its) {
+            r.wrong("protected[$i]", "$its is only imported, so adopt it first")
+        }
+    }
+    globs
+}
+
+priv fn Reader.approval(mut r: Reader, value: projects.yaml.Value, repositories: Vec<Repository>) -> flow.Approval {
+    let word = value.as_text() ?? ""
+    if word == "owner" { return .Owner }
+    if word == "merge_request" {
+        if (repositories.any { one => repo.github_repository(one.address).is_some() }) { return .MergeRequest }
+        let why = "is for a project on GitHub, and nobody can approve anything elsewhere"
+        r.wrong("approval", "'merge_request' $why. Set it to owner, and you approve every merge")
+    } else if word != "none" {
+        r.choice("approval", value, ["none", "owner", "merge_request"])
+    }
+    .Nobody
+}
+
+priv fn Reader.merge(mut r: Reader, place: str, value: projects.yaml.Value) -> Merge {
+    let word = value.as_text() ?? ""
+    if word == "commit" { return .Commit }
+    if word != "rebase" { r.choice(place, value, ["rebase", "commit"]) }
+    .Rebase
+}
+
+/// Says what's wrong with a value that is none of `there`.
+priv fn Reader.choice(mut r: Reader, place: str, value: projects.yaml.Value, there: Vec<str>) {
+    let text = r.text(place, .Some(value.clone()))
+    if !text.is_empty() && !there.contains(text) { r.wrong(place, "there is no ${quoted(text)}, ${only(there)}") }
+}
+
+/// The default file names one of its own default provider. Another provider has its cheapest instead.
+priv fn Reader.transitions(mut r: Reader, given: Given, is_given: bool, all: projects.yaml.Value) -> projects.providers.Model {
+    let default = there(given, "default_provider").as_text() ?? ""
+    let .Some(provider) = r.provider(default) else {
+        // which is said where the employees' models are looked up
+        return projects.providers.Model { provider: "", name: "", effort: .None }
+    }
+    if !is_given && part(all, "default_provider").as_text() != .Some(default) { return provider.cheapest.clone() }
+    r.model("transitions", at(given, "transitions"), provider) ?? provider.cheapest.clone()
+}
+
+/// Of a provider: each difficulty with its model. None is one that is wrong, which has been said already.
+struct Levels { all: Vec<(str, Option<projects.providers.Model>)> }
+
+priv fn Reader.employees(mut r: Reader, given: Given, all: projects.yaml.Value) -> Vec<Employee> {
+    let difficulties = r.difficulties(there(given, "providers"), part(all, "providers"))
+    let default = r.text("default_provider", at(given, "default_provider"))
+    if !default.is_empty() && r.provider(default).is_none() {
+        r.wrong("default_provider", "there is no provider ${quoted(default)}, ${r.only_providers()}")
+    }
+    let known = Levels { all: [] }
+    for one in difficulties { if one.0 == default { known = one.1.clone() } }
+    let found: Vec<Employee> = []
+    let items = r.items("employees", there(given, "employees"))
+    for i in 0..items.len() {
+        let place = "employees[$i]"
+        let keys = Given { all: [(key.clone(), .Some(.Null)) for key in ["name", "role", "difficulty", "provider", "model", "personality"]] }
+        let its = r.group(place, items[i], keys)
+        let name = r.text("$place.name", at(its, "name"))
+        if !name.is_empty() && !can_be_author(name) {
+            r.wrong("$place.name", "${quoted(name)} isn't allowed, a name has no line breaks and no < or >")
+        }
+        let role = r.text("$place.role", at(its, "role"))
+        if !name.is_empty() && can_be_author(name) { r.tag("$place.name", name, role) }
+        r.names.push(name.clone())
+        if !role.is_empty() && !is_role(role) { r.wrong("$place.role", "there is no ${quoted(role)}, ${only(ROLES.to_vec())}") }
+        let model = r.employees_model(place, its, default, known)
+        let personality = there(its, "personality")
+        if !personality.is_null() && personality.as_text().is_none() {
+            r.wrong("$place.personality", "${projects.yaml.shown(personality)} isn't text")
+        }
+        if model is .Some(one) { found.push(Employee { name, role, model: one, personality: stripped(personality.as_text() ?? "") }) }
+    }
+    found
+}
+
+/// Everybody is called by a tag of their own, which comes from the name.
+priv fn Reader.tag(mut r: Reader, place: str, name: str, role: str) {
+    let tag = chat.tag_of(name)
+    let same = r.names.find { other => chat.tag_of(other) == tag }
+    if r.names.contains(name) {
+        r.wrong(place, "${quoted(name)} is there twice")
+    } else if same is .Some(other) {
+        r.wrong(place, "${quoted(name)} has the same tag as ${quoted(other)}, @$tag")
+    } else if tag == chat.HUMAN {
+        r.wrong(place, "${quoted(name)} isn't allowed, @${chat.HUMAN} is you")
+    } else if tag == chat.tag_of(chat.MANAGER) && is_role(role) && role != "engineering_manager" {
+        r.wrong(place, "${quoted(name)} isn't allowed for a $role, only for the engineering_manager")
+    } else if !chat.can_be_tagged(name) {
+        r.wrong(place, "${quoted(name)} can't be tagged, so use letters, digits, spaces and hyphens")
+    }
+}
+
+priv fn is_role(role: str) -> bool { ROLES.to_vec().contains(role) }
+
+priv fn is_channel(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(is_small(c) || i > 0 && (std.text.is_ascii_digit(c) || c == '-')) { return false }
+    }
+    !name.is_empty()
+}
+
+/// Those of the default file name its own employees. Whoever of them isn't there is left out.
+priv fn Reader.channels(mut r: Reader, value: projects.yaml.Value, all: projects.yaml.Value) -> Vec<(str, Vec<str>)> {
+    let found: Vec<(str, Vec<str>)> = []
+    for one in r.named("channels", value) {
+        let (channel, given) = (one.0.clone(), one.1.clone())
+        let place = "channels.$channel"
+        if channel == chat.GENERAL {
+            r.wrong(place, "is always there, with everyone in it. Leave it out")
+        } else if channel == chat.INSTRUCTIONS {
+            r.wrong(place, "is always there, and only you write in it. Leave it out")
+        } else if channel == chat.HELP {
+            r.wrong(place, "belongs to no project, you talk to the assistant there. Choose another name")
+        } else if !is_channel(channel) {
+            let how = "only lowercase letters, digits and - can be in it, and it begins with a letter"
+            r.wrong("channels", "${quoted(channel)} can't be the name of a channel, $how")
+        } else {
+            let is_usual = given == part(all, channel)
+            let names = r.texts(place, given)
+            let its: Vec<str> = []
+            for i in 0..names.len() {
+                let is_there = r.names.contains(names[i])
+                if !names[i].is_empty() && !is_there && !is_usual {
+                    let others = only([other.clone() for other in r.names if !other.is_empty()])
+                    r.wrong("$place[$i]", "there is no employee ${quoted(names[i])}, $others")
+                }
+                if is_there && !its.contains(names[i]) { its.push(names[i].clone()) }
+            }
+            found.push((channel, its))
+        }
+    }
+    found
+}
+
+/// `known`: the difficulties of the default provider.
+priv fn Reader.employees_model(mut r: Reader, place: str, given: Given, default: str, known: Levels) -> Option<projects.providers.Model> {
+    let difficulty = there(given, "difficulty")
+    let provider = there(given, "provider")
+    let model = there(given, "model")
+    if !difficulty.is_null() && !(provider.is_null() && model.is_null()) {
+        r.wrong(place, "has difficulty beside provider and model, and only one of the two is allowed")
+    } else if !difficulty.is_null() {
+        let name = r.text("$place.difficulty", .Some(difficulty))
+        for one in known.all { if one.0 == name { return one.1.clone() } }
+        if !name.is_empty() && r.provider(default).is_some() {
+            r.wrong("$place.difficulty", "there is no ${quoted(name)}, ${only([one.0.clone() for one in known.all])}")
+        }
+    } else if provider.is_null() && model.is_null() {
+        r.wrong(place, "needs difficulty, or provider and model")
+    } else if provider.is_null() {
+        r.wrong(place, "model needs provider beside it")
+    } else if model.is_null() {
+        r.wrong(place, "provider needs model beside it")
+    } else {
+        let name = r.text("$place.provider", .Some(provider))
+        if r.provider(name) is .Some(its) { return r.model("$place.model", .Some(model), its) }
+        if !name.is_empty() { r.wrong("$place.provider", "there is no provider ${quoted(name)}, ${r.only_providers()}") }
+    }
+    .None
+}
+
+priv fn Reader.difficulties(mut r: Reader, value: projects.yaml.Value, all: projects.yaml.Value) -> Vec<(str, Levels)> {
+    let found: Vec<(str, Levels)> = []
+    for one in r.named("providers", value) {
+        let (name, given) = (one.0.clone(), one.1.clone())
+        let place = "providers.$name"
+        let .Some(provider) = r.provider(name) else {
+            r.wrong(place, "there is no such provider, ${r.only_providers()}")
+            continue
+        }
+        let usual = if all.get(name) is .Some(its) { each_of(its) } else { Given { all: [("difficulties", .Some(.Group([])))] } }
+        let its = r.group(place, given, usual)
+        let levels = Levels { all: [] }
+        for level in r.named("$place.difficulties", there(its, "difficulties")) {
+            levels.all.push((level.0.clone(), r.model("$place.difficulties.${level.0}", .Some(level.1.clone()), provider)))
+        }
+        found.push((name, levels))
+    }
+    found
+}
+
+priv fn Reader.model(mut r: Reader, place: str, value: Option<projects.yaml.Value>, provider: projects.providers.Provider) -> Option<projects.providers.Model> {
+    let text = r.text(place, value)
+    if text.is_empty() { return .None }
+    let words = chat.text.words(text)
+    if words.len() > 2 {
+        r.wrong(place, "${quoted(text)} isn't a model, or a model and its effort")
+    } else if !provider.models.contains(words[0]) {
+        r.wrong(place, "${provider.name} has no model ${quoted(words[0])}, ${only(provider.models)}")
+    } else if words.len() == 2 && !provider.efforts.contains(words[1]) {
+        r.wrong(place, "${provider.name} has no effort ${quoted(words[1])}, ${only(provider.efforts)}")
+    } else {
+        let effort: Option<str> = if words.len() == 2 { .Some(words[1].clone()) } else { .None }
+        return .Some(projects.providers.Model { provider: provider.name.clone(), name: words[0].clone(), effort })
+    }
+    .None
+}
+
+/// One with its provider. When the default file's provider isn't there, it's the first one's cheapest.
+priv fn Reader.models(mut r: Reader, place: str, value: projects.yaml.Value, is_given: bool) -> projects.providers.Model {
+    let given = r.group(place, value, Given { all: [("provider", .None), ("model", .None)] })
+    let usual = r.providers[0].cheapest.clone()
+    if !is_given && r.provider(there(given, "provider").as_text() ?? "").is_none() { return usual }
+    let name = r.text("$place.provider", at(given, "provider"))
+    if r.provider(name) is .Some(its) { return r.model("$place.model", at(given, "model"), its) ?? usual }
+    if !name.is_empty() { r.wrong("$place.provider", "there is no provider ${quoted(name)}, ${r.only_providers()}") }
+    usual
+}
+
+/// No repository's own CI has several of them together.
+priv fn Reader.place(mut r: Reader, value: projects.yaml.Value, repositories: Vec<Repository>) -> Place {
+    if value.as_text() != .Some("project") {
+        r.choice("where", value, ["machine", "project"])
+    } else if repositories.len() > 1 {
+        let why = "is for a project with one repository, since no repository's own CI has all of them together"
+        r.wrong("where", "'project' $why. Set it to machine")
+    } else if repositories.is_empty() || repo.github_repository(repositories[0].address).is_some() {
+        return .Project
+    } else {
+        let why = "is for a project on GitHub, and this one has no CI of its own there"
+        r.wrong("where", "'project' $why. Set it to machine")
+    }
+    .Machine
+}
+
+priv fn is_variable(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || c == '_' || i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn is_folder_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' && i > 0) { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn Reader.caches(mut r: Reader, value: projects.yaml.Value) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for one in r.named("tools.caches", value) {
+        let (variable, given) = (one.0.clone(), one.1.clone())
+        if variable.starts_with("/") {
+            r.fixed_path(variable, found)
+        } else if !is_variable(variable) {
+            r.wrong("tools.caches", "${quoted(variable)} can't be the name of a variable")
+            continue
+        }
+        let place = "tools.caches.$variable"
+        let name = r.text(place, .Some(given))
+        if !name.is_empty() && !is_folder_name(name) {
+            let how = "only letters, digits, -, _ and . can be in it, and no . at the start"
+            r.wrong(place, "${quoted(name)} can't be the name of a folder, $how")
+        }
+        found.push((variable, name))
+    }
+    found
+}
+
+/// They are the same folder, or one is inside of the other.
+priv fn overlap(one: str, other: str) -> bool { is_in(one, other) || is_in(other, one) }
+
+priv fn is_in(inner: str, outer: str) -> bool {
+    inner == outer || inner.starts_with(if outer.ends_with("/") { outer.clone() } else { "$outer/" })
+}
+
+/// Written as a full path in the only way there is for it.
+priv fn is_full_path(path: str) -> bool {
+    if path == "/" { return true }
+    if !path.starts_with("/") || !projects.yaml.is_printable(path) { return false }
+    let parts = std.text.split(path[1..path.len()].clone(), "/")
+    !(parts.any { one => one.is_empty() || one == "." || one == ".." })
+}
+
+/// Where a package folder is in the container. `others`: those before it.
+priv fn Reader.fixed_path(mut r: Reader, path: str, others: Vec<(str, str)>) {
+    if !is_full_path(path) {
+        r.wrong("tools.caches", "${quoted(path)} isn't the full path of a folder. Write it like /nix")
+        return
+    }
+    let cannot = "$path can't be a package folder, since"
+    if r.about.swarm is .Some(swarm) && overlap(path, swarm) {
+        r.wrong("tools.caches", "$cannot the swarm's own files are in $swarm. Choose another path")
+        return
+    }
+    for needed in SYSTEM {
+        if overlap(path, needed) {
+            r.wrong("tools.caches", "$cannot the container needs $needed for itself. Choose another path")
+            return
+        }
+    }
+    for one in others {
+        if one.0.starts_with("/") && overlap(path, one.0) {
+            let pair = if path.len() >= one.0.len() { "$path is inside of ${one.0}" } else { "${one.0} is inside of $path" }
+            r.wrong("tools.caches", "$pair, which is a package folder already. Remove one")
+            return
+        }
+    }
+}
+
+// ---- values ---------------------------------------------------------------------------------------------------------
+
+/// A group whose names you choose.
+priv fn Reader.named(mut r: Reader, place: str, value: projects.yaml.Value) -> Vec<(str, projects.yaml.Value)> {
+    let found: Vec<(str, projects.yaml.Value)> = []
+    match value {
+        .Null => {}
+        .Group(all) => for one in all {
+            if one.0.as_text() is .Some(name) {
+                found.push((name, one.1.clone()))
+            } else {
+                r.wrong(place, "the name ${projects.yaml.shown(one.0)} isn't text. Put it in quotes")
+            }
+        }
+        _ => r.wrong(place, "${projects.yaml.shown(value)} isn't a group of settings")
+    }
+    found
+}
+
+/// A group whose names are those of `usual`, which also has what is left out.
+priv fn Reader.group(mut r: Reader, place: str, value: projects.yaml.Value, usual: Given) -> Given {
+    let given = r.named(place, value)
+    for one in given {
+        if !(usual.all.any { its => its.0 == one.0 }) {
+            let full = if place.is_empty() { one.0.clone() } else { "$place.${one.0}" }
+            r.wrong(full, "there is no such setting, ${only([its.0.clone() for its in usual.all])}")
+        }
+    }
+    let found: Vec<(str, Option<projects.yaml.Value>)> = []
+    for its in usual.all {
+        let its_value = its.1.clone()
+        for one in given {
+            // An empty group or list has its default. A single value without one is wrong, which `text` and `number` say
+            let is_many = its.1 is .Some(there) && there is .Group(_) | .List(_)
+            if one.0 == its.0 && !(one.1.is_null() && is_many) { its_value = .Some(one.1.clone()) }
+        }
+        found.push((its.0.clone(), its_value))
+    }
+    Given { all: found }
+}
+
+priv fn Reader.items(mut r: Reader, place: str, value: projects.yaml.Value) -> Vec<projects.yaml.Value> {
+    if value is .List(all) { return all.clone() }
+    r.wrong(place, "${projects.yaml.shown(value)} isn't a list")
+    []
+}
+
+priv fn Reader.texts(mut r: Reader, place: str, value: projects.yaml.Value) -> Vec<str> {
+    let all = r.items(place, value)
+    [r.text("$place[$i]", .Some(all[i].clone())) for i in 0..all.len()]
+}
+
+/// Empty when something is wrong with it.
+priv fn Reader.text(mut r: Reader, place: str, value: Option<projects.yaml.Value>) -> str {
+    let .Some(given) = value else {
+        r.wrong(place, "is missing")
+        return ""
+    }
+    if given.as_text() is .Some(text) {
+        if !chat.text.words(text).is_empty() { return text }
+        r.wrong(place, "has no value")
+    } else if given.is_null() {
+        r.wrong(place, "has no value")
+    } else {
+        r.wrong(place, "${projects.yaml.shown(given)} isn't text")
+    }
+    ""
+}
+
+/// What Git allows, and a bit less.
+priv fn is_branch(name: str) -> bool {
+    if name.is_empty() || name == "HEAD" || name.ends_with(".lock") { return false }
+    for part in ["..", "//", "/.", ".lock/"] { if name.contains(part) { return false } }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '_' { continue }
+        if !(c == '.' || c == '/' || c == '-') || i == 0 || i + 1 == name.len() && c != '-' { return false }
+    }
+    true
+}
+
+/// `rest` is what comes after it in the name of a branch.
+priv fn Reader.branch(mut r: Reader, place: str, value: projects.yaml.Value, rest: str, use_: str) -> str {
+    if value.as_text() is .Some(text) && (text.is_empty() || !is_branch("$text$rest")) {
+        r.wrong(place, "${quoted(text)} can't $use_")
+        return ""
+    }
+    r.text(place, .Some(value.clone()))
+}
+
+priv fn Reader.number(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_to(place, value, .None) }
+
+priv fn Reader.minutes(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_to(place, value, .Some(YEAR)) }
+
+priv fn Reader.number_to(mut r: Reader, place: str, value: projects.yaml.Value, most: Option<i64>) -> i64 {
+    let shown = projects.yaml.shown(value)
+    let number: i64 = match value {
+        .Int(n) => n
+        .Big(digits) => if digits.starts_with("-") { -1 } else { 9223372036854775807 }
+        .Null => {
+            r.wrong(place, "has no value")
+            return 1
+        }
+        .Float(_) => {
+            r.wrong(place, "$shown isn't a whole number")
+            return 1
+        }
+        _ => {
+            r.wrong(place, "$shown isn't a number")
+            return 1
+        }
+    }
+    if number < 1 {
+        r.wrong(place, "$shown isn't allowed, it has to be 1 or more")
+    } else if most is .Some(limit) && number > limit {
+        r.wrong(place, "$shown isn't allowed, it has to be $limit or less")
+    } else {
+        return number
+    }
+    1
+}

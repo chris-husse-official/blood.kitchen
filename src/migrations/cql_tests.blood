@@ -1,0 +1,208 @@
+/// The programs for CQL: what they say about a schema, and what they leave to the rules.
+namespace migrations
+
+/// The programs for this migration, when nothing is missing in its list.
+priv fn made_of(old: str, new: str, given: Vec<Operation>) -> Map<str, str> needs { lite.Sqlite } fails { Refused } {
+    let (operations, missing) = draft(old, new, given)?
+    assert missing.is_empty()
+    programs(plan(old, new, operations)?, "eprover")?
+}
+
+/// The lines of one part of a program.
+priv fn lines_in(program: str, head: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_inside = false
+    for line in program.split("\n") {
+        if line.starts_with(head) { is_inside = true } else if is_inside && line.starts_with("}") { return out } else if is_inside { out.push(line.trim().clone()) }
+    }
+    out
+}
+
+/// The schema with the first two columns of this table in the other order.
+priv fn swapped(schema: str, table: str) -> str {
+    let head = "CREATE TABLE $table (\n"
+    let at = (schema.find(head) ?? 0) + head.len()
+    let first = at + (schema[at..].find("\n") ?? 0) + 1
+    let second = first + (schema[first..].find("\n") ?? 0) + 1
+    "${schema[..at]}${schema[first..second]}${schema[at..first]}${schema[second..]}"
+}
+
+/// The program of a table of ours that was only rebuilt.
+priv fn of_ours(table: str) -> str needs { lite.Sqlite, std.sys.Env, std.sys.Fs } fails { Refused, NotFound, std.sys.IoError } {
+    let ours = our_schema()?
+    made_of(ours, swapped(ours, table), [])?.get(table)?.clone()
+}
+
+@tag("slow")
+test "a program has only the table and its neighbours" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let ours = our_schema()?
+        let all = made_of(ours, swapped(ours, "note"), [])?
+        assert all.len() == 1
+        let note = all.get("note")?
+        assert lines_in(note, "schema Old")[0] == "entities t_event t_ticket t_note"
+        assert lines_in(note, "schema New")[0] == "entities t_event t_ticket t_note"
+        // of those around it, only what a reference names
+        assert lines_in(note, "schema Old").filter({ line => line.contains(": t_ticket") }) == ["c_id : t_ticket -> Varchar"]
+        assert lines_in(of_ours("work")?, "schema New")[0] == "entities t_event t_ticket t_commit__fact t_protected__change t_work t_run t_step"
+    }
+}
+
+test "a table that is new or the same has no program" {
+    provide { std.sys.Host, lite.Sqlite } { assert made_of(SMALL, "${SMALL}CREATE TABLE more (id INTEGER PRIMARY KEY) STRICT;", [])?.is_empty() }
+}
+
+@tag("slow")
+test "only the three options are used" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let ours = our_schema()?
+        let all = made_of(ours, swapped(swapped(ours, "note"), "ticket"), [])?
+        assert all.len() == 2
+        for program in all.values_view() {
+            let head = program[..program.find("typeside")?].clone()
+            let options = [line.trim().split(" ")[0].clone() for line in head.split("\n") if line.contains(" =")]
+            assert options.filter({ one => one != "options" }) == ["always_reload", "e_path", "timeout"]
+            assert !program.contains("_unsafe") && program.split("options").len() == 2
+        }
+    }
+}
+
+@tag("slow")
+test "a table without a key is told apart by its rowid" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let program = of_ours("chat_seen")?
+        for rules in ["constraints OldC", "constraints NewC"] {
+            let its = lines_in(program, rules)
+            assert its.contains("forall a b : t_chat__seen where a.r_number = b.r_number -> where a = b")
+            assert !its.any({ line => line.starts_with("forall a b") && (line.contains(" where -> where a = b") || !line.contains(" where a.")) })
+        }
+        let facts = lines_in(program, "constraints PairC").filter({ line => line.contains("exists") })
+        assert facts.len() == 2 && facts.all({ line => line.contains("y.r_number = x.r_number") })
+    }
+}
+
+test "a table that loses its rowid is told apart by its key" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE label (name TEXT NOT NULL PRIMARY KEY, color TEXT) STRICT;"
+        let program = made_of(old, changed(old, [("STRICT", "STRICT, WITHOUT ROWID")]), [])?.get("label")?.clone()
+        assert !program.contains("r_number") && program.contains("forall a b : t_label where a.c_name = b.c_name -> where a = b")
+    }
+}
+
+test "names of tables and columns cant clash with cql" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE \"entity\" (\"commit\" TEXT, \"text\" TEXT, \"order\" TEXT, \"a-b\" TEXT, a_b TEXT, a_2d_b TEXT) STRICT;"
+        let program = made_of(old, changed(old, [("\"commit\" TEXT, \"text\" TEXT", "\"text\" TEXT, \"commit\" TEXT")]), [])?.get("entity")?.clone()
+        let names: Set<str> = Set.new()
+        for line in lines_in(program, "schema Old") {
+            if !line.contains(" : t_entity -> Varchar") { continue }
+            for name in line.split(" : ")[0].split(" ") {
+                assert (name.starts_with("c_") || name.starts_with("r_")) && !name.contains("-") && !name.contains("\"")
+                assert names.insert(name.clone())
+            }
+        }
+        assert names.len() == 7 && names.contains("c_commit") && names.contains("c_text") && names.contains("c_order")
+    }
+}
+
+test "a constant cant end its text" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE label (id INTEGER PRIMARY KEY) STRICT;"
+        let new = "CREATE TABLE label (id INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;"
+        let texts: Set<str> = Set.new()
+        for value in ["a\"b", "a\\b", "a\nb", "a\0b", "a$$22$$b", "é"] {
+            let program = made_of(old, new, [.AddColumn("label", "name", .Some(.Text(value.clone())))])?.get("label")?.clone()
+            let head = "forall y : t_label -> where y.c_name = \""
+            let found = program.split("\n").filter({ line => line.trim().starts_with(head) })
+            assert found.len() == 1
+            let text = found[0].trim()[head.len()..].clone()
+            assert text.ends_with("\"") && !text[..text.len() - 1].contains("\"") && !text.contains("\\")
+            texts.insert(text)
+        }
+        assert texts.len() == 6
+    }
+}
+
+@tag("slow")
+test "what cql cant state is left to the rules" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let ours = tables(our_schema()?)?
+        let (ticket, run) = (ours.get("ticket")?.clone(), ours.get("run")?.clone())
+        let all = ["${one.name} ${stated(one, ticket, .None)}" for one in ticket.unique]
+        all.sort()
+        assert all == ["OneEpicAtATime true", "OneTaskPerWorktree false"]
+        assert run.unique.all({ one => stated(one, run, .None) })
+        let program = of_ours("ticket")?
+        assert !program.contains("in_progress")
+        assert program.contains("a.c_turn = b.c_turn a.c_turn = \"1\" b.c_turn = \"1\" -> where a = b")
+    }
+}
+
+test "a unique index that compares in its own way is left to the rules" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for kind in ["REAL", "TEXT COLLATE NOCASE", "ANY", "INTEGER AS (id) VIRTUAL"] {
+            let table = tables("CREATE TABLE a (id INTEGER PRIMARY KEY, b $kind, c TEXT, UNIQUE (b), UNIQUE (c)) STRICT;")?.get("a")?.clone()
+            assert [stated(one, table, .None) for one in table.unique] == [false, true]
+        }
+    }
+}
+
+@tag("slow")
+test "a condition of null is the flag that is off" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert of_ours("work")?.contains("forall a b : t_work where a.c_ticket = b.c_ticket a.p_ended = false b.p_ended = false -> where a = b")
+    }
+}
+
+test "what no old row has isnt stated" {
+    provide { std.sys.Host, lite.Sqlite } {
+        // CQL calls it a contradiction, and the facts say that the column is NULL
+        let new = changed(SMALL, [("  role TEXT NOT NULL,", "  role TEXT NOT NULL,\n  about INTEGER UNIQUE REFERENCES note (id),")])
+        let program = made_of(SMALL, new, [])?.get("note")?.clone()
+        assert !lines_in(program, "constraints NewC").any({ line => line.contains("about") })
+        assert lines_in(program, "constraints PairC").contains("forall y : t_note -> where y.p_about = false")
+    }
+}
+
+test "a renamed neighbour keeps its values" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = changed(SMALL, [("REFERENCES step (id)", "REFERENCES stage (nr)"), ("CREATE TABLE step (id INTEGER", "CREATE TABLE stage (nr INTEGER")])
+        let all = made_of(SMALL, new, [.Rename("step", .None, "stage"), .Rename("stage", .Some("id"), "nr")])?
+        assert all.len() == 2 && all.contains("stage")
+        let ticket = all.get("ticket")?
+        assert ticket.contains("attributes c_nr -> x.c_id") && ticket.contains("entity t_stage -> {from x:t_step")
+    }
+}
+
+test "a required column that becomes optional has a value" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let program = made_of(SMALL, changed(SMALL, [("role TEXT NOT NULL", "role TEXT")]), [.Loosen("note", "role")])?.get("note")?.clone()
+        assert program.contains("p_role -> true")
+        assert lines_in(program, "constraints PairC").all({ line => line.contains("y.p_role = true") })
+    }
+}
+
+priv fn why_no_program(old: str, new: str, given: Vec<Operation>) -> str needs { lite.Sqlite } {
+    let _ = made_of(old, new, given) catch { Refused { reasons } => return std.text.join(reasons, "\n") }
+    ""
+}
+
+test "a reference that compares in its own way is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        // 1 and '1', or 'a' and 'A': SQLite finds the row, and CQL would not
+        for one in [("REAL", "REAL"), ("TEXT COLLATE NOCASE", "TEXT COLLATE NOCASE"), ("INTEGER", "TEXT")] {
+            let old = "CREATE TABLE a (id ${one.1} NOT NULL PRIMARY KEY) STRICT; CREATE TABLE b (a ${one.0} REFERENCES a (id), c TEXT) STRICT;"
+            let new = changed(old, [("a ${one.0} REFERENCES a (id), c TEXT", "c TEXT, a ${one.0} REFERENCES a (id)")])
+            assert why_no_program(old, new, [.Rebuild("b")]).contains("b: its reference from a to a can't be proved")
+        }
+    }
+}
+
+test "a reference to a new table needs null" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = "${changed(SMALL, [("  role TEXT NOT NULL,", "  role TEXT NOT NULL,\n  label INTEGER REFERENCES label (id),")])}CREATE TABLE label (id INTEGER PRIMARY KEY) STRICT;"
+        let all = made_of(SMALL, new, [.AddColumn("note", "label", .Some(.Null)), .AddTable("label")])?
+        assert all.len() == 1 && all.contains("note")
+        assert why_no_program(SMALL, new, [.AddColumn("note", "label", .Some(.Int(1))), .AddTable("label")]).contains("Start with null")
+    }
+}

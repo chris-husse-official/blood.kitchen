@@ -1,0 +1,696 @@
+/// The questions that the machine files ask about a ticket. Each says yes or no, and why. The reasons are saved in the
+/// history and shown, so every word counts.
+namespace flow.facts
+
+const TRIES: i64 = 3 // with so many of each, a ticket is stuck
+const CHECKS: i64 = 10
+const REVIEWS: i64 = 10
+const FOLLOW_UPS: i64 = 3
+
+const JUST_MERGED: str = "what was merged just now is written down first"
+const MERGE_FIRST: str = "a merge is finished first"
+const NOBODY_ASKED: str = "nobody asked for a change on the merge request"
+
+priv fn yes(move why: str) -> flow.Fact { flow.Fact { is: .Some(true), why } }
+
+priv fn no(move why: str) -> flow.Fact { flow.Fact { is: .Some(false), why } }
+
+priv fn either(is: bool, move if_yes: str, move if_no: str) -> flow.Fact { if is { yes(move if_yes) } else { no(move if_no) } }
+
+/// No, when there is a reason against it.
+priv fn unless(move against: Option<str>, move otherwise: str) -> flow.Fact {
+    match move against {
+        .Some(why) => no(move why)
+        .None => yes(move otherwise)
+    }
+}
+
+/// What a model says about this transition. It's only asked when `possible` is a yes.
+priv fn model(f: flow.Facts, transition: str, move possible: flow.Fact) -> flow.Fact {
+    if !possible.is_yes() { return possible }
+    match f.answers.lookup(transition) {
+        .None => flow.Fact { is: .None, why: "a model has to decide: ${possible.why}" }
+        .Some(said) => either(said, "a model said yes: ${possible.why}", "a model said no: ${possible.why}")
+    }
+}
+
+// ---- every ticket ---------------------------------------------------------------------------------------------------
+
+/// Whether nothing is left of an epic that was agreed to. Before that, it only waits for new stories.
+priv fn lost_its_stories(f: flow.Facts) -> bool {
+    if f.ticket.level != .Epic || f.ticket.counts_as() == .Backlog { return false }
+    let any = false
+    for t in f.tickets {
+        if t.level == .Story {
+            if t.state != .Cancelled && !f.cancelling.contains(t.id) { return false }
+            any = true
+        }
+    }
+    any
+}
+
+/// What stops when a ticket is cancelled: it, everything open below it, and what builds on that, all the way.
+pub fn below(f: flow.Facts, ticket: flow.Ticket) -> Vec<i64> {
+    if ticket.level == .Epic { return [t.id for t in f.tickets if !t.state.is_final()] }
+    let going: Vec<i64> = []
+    let more = true
+    while more {
+        more = false
+        for t in f.tickets {
+            if t.level != .Task || t.state.is_final() || going.contains(t.id) { continue }
+            let goes = t.id == ticket.id || t.parent == .Some(ticket.id)
+            for on in t.builds_on { if going.contains(on) { goes = true } }
+            if goes {
+                going.push(t.id)
+                more = true
+            }
+        }
+    }
+    [t.id for t in f.tickets if t.id == ticket.id || going.contains(t.id)]
+}
+
+pub fn cancelled(f: flow.Facts) -> flow.Fact {
+    let why = "somebody asked to cancel it"
+    if !f.cancelling.contains(f.ticket.id) {
+        let above = f.cancelling.contains(f.ticket.epic)
+        if f.ticket.parent is .Some(parent) && f.cancelling.contains(parent) { above = true }
+        if above { return no("it's cancelled together with the one above it") }
+        if !lost_its_stories(f) { return no("nobody asked to cancel it") }
+        why = "all its stories are cancelled"
+    }
+    // what is merged already is no merge that could be finished
+    let stays = f.is_half_way() && !f.merge_begun
+    for id in below(f, f.ticket) {
+        if f.at(id).state == .Release && !(stays && id == f.ticket.epic) {
+            return no("the merge of ticket $id is finished first")
+        }
+    }
+    yes(move why)
+}
+
+/// Who is asked when work doesn't get anywhere, and why. It's asked in In Progress, or where the tries failed.
+pub struct Stuck { pub asked: str, pub why: str }
+
+pub fn stuck(f: flow.Facts) -> Option<Stuck> {
+    let c = f.counts
+    let (is_epic, is_task) = (f.ticket.level == .Epic, f.ticket.level == .Task)
+    if f.ticket.state == .InProgress {
+        if is_epic && c.follow_ups >= FOLLOW_UPS && !f.findings.is_empty() {
+            return .Some(Stuck { asked: "owner", why: "after ${c.follow_ups} rounds of follow-ups there are still findings" })
+        }
+        if is_task && c.merges >= TRIES { return .Some(Stuck { asked: "dev_lead", why: "its merge failed ${c.merges} times" }) }
+        if is_task && c.checks >= CHECKS {
+            return .Some(Stuck { asked: "dev_lead", why: "check failed ${c.checks} times in a row" })
+        }
+        if is_task && c.reviews >= REVIEWS {
+            return .Some(Stuck { asked: "dev_lead", why: "it had ${c.reviews} rounds of review" })
+        }
+    }
+    if c.tries < TRIES { return .None }
+    if is_epic && f.ticket.state == .Release { // before its first merge, it goes back to CI
+        if !f.is_half_way() { return .None }
+        return .Some(Stuck { asked: "owner", why: "${c.tries} tries to merge the next repository failed" })
+    }
+    if is_epic && f.ticket.state == .Ready { // nothing in it is for the dev lead yet
+        return .Some(Stuck { asked: "owner", why: "${c.tries} tries to start it failed" })
+    }
+    .Some(Stuck { asked: "dev_lead", why: "${c.tries} tries failed" })
+}
+
+pub fn asks(f: flow.Facts) -> flow.Fact {
+    if f.is_just_merged() { return no(JUST_MERGED.clone()) }
+    if f.open_question() is .Some(question) { return yes("the work left a question for the ${question.asked ?? ""}") }
+    match stuck(f) {
+        .Some(s) => yes("it's stuck: ${s.why}")
+        .None => no("there is no question")
+    }
+}
+
+pub fn answered(f: flow.Facts) -> flow.Fact {
+    let waits_for = match f.ticket.blocked_by ?? "" {
+        "needs-approval" => "an approval"
+        "needs-explanation" => "what a review wants changed"
+        "interfered" => "what should happen after somebody else changed its merge request, or wants a change there"
+        _ => ""
+    }
+    if !waits_for.is_empty() { return no("it waits for $waits_for") }
+    model(f, "answered", either(!f.replies.is_empty(), "there is a reply", "nobody has replied yet"))
+}
+
+/// The reason why a task can't have the epic's worktree now. Tasks whose question is settled come first.
+pub fn worktree(f: flow.Facts) -> Option<str> {
+    for t in f.tickets {
+        if t.level == .Task && t.state.is_coding() { return .Some("task ${t.id} has the epic's worktree") }
+    }
+    if !f.answered.is_empty() && f.answered[0] != f.ticket.id {
+        return .Some("task ${f.answered[0]} was answered and goes on first")
+    }
+    .None
+}
+
+/// Of a blocked task.
+pub fn can_go_back(f: flow.Facts) -> flow.Fact {
+    if f.ticket.came_from is .Some(from) && from.is_coding() {
+        if worktree(f) is .Some(taken) { return no("the question is settled, but $taken") }
+    }
+    yes("nothing is in the way")
+}
+
+/// Whether you've said what should happen. `theirs`: after commits, or when somebody wants a change.
+priv fn you_answered(f: flow.Facts, theirs: bool) -> flow.Fact {
+    if !f.ticket.is_blocked_by("interfered") {
+        return no("nobody else has changed its branch or closed its merge request")
+    }
+    let (pushed, wanted) = (false, false)
+    for one in f.interference { if one.asked && one.what == "commits" { pushed = true } }
+    for one in f.wanted { if one.asked && one.decided.is_none() { wanted = true } }
+    if (pushed || wanted) != theirs {
+        if wanted { return no("somebody wants a change") }
+        return no(if pushed { "commits were pushed to its branch" } else { "nobody else pushed commits to its branch" })
+    }
+    you_replied(f)
+}
+
+priv fn you_replied(f: flow.Facts) -> flow.Fact { either(!f.replies.is_empty(), "you replied", "you haven't replied yet") }
+
+pub fn import_wanted(f: flow.Facts) -> flow.Fact { model(f, "import-wanted", you_answered(f, true)) }
+
+pub fn import_wanted_half_way(f: flow.Facts) -> flow.Fact { model(f, "import-wanted-half-way", you_answered(f, true)) }
+
+pub fn drop_wanted(f: flow.Facts) -> flow.Fact { model(f, "drop-wanted", you_answered(f, true)) }
+
+pub fn reopen_wanted(f: flow.Facts) -> flow.Fact { model(f, "reopen-wanted", you_answered(f, false)) }
+
+// ---- reviews of epics and tasks -------------------------------------------------------------------------------------
+
+/// Who reviews in the state of this ticket.
+priv fn reviewer(f: flow.Facts) -> str {
+    match f.ticket.state {
+        .ProductReview => "product_manager"
+        .CodeReview => "dev_lead"
+        _ => "qa_lead"
+    }
+}
+
+pub fn reviewed(f: flow.Facts) -> flow.Fact {
+    let who = reviewer(f)
+    either(f.review_of(who).is_some(), "the $who has reviewed it", "the $who hasn't reviewed it")
+}
+
+pub fn clean(f: flow.Facts) -> flow.Fact {
+    let who = reviewer(f)
+    let .Some(review) = f.review_of(who) else { return no("the $who hasn't reviewed it") }
+    either(review.is_ok(), "the $who has no findings", "the $who has findings")
+}
+
+// ---- an epic before it starts ---------------------------------------------------------------------------------------
+
+/// What an epic lacks before anybody can agree to it.
+pub fn unwritten(f: flow.Facts) -> Option<str> {
+    let (any, left) = (false, false)
+    for t in f.tickets {
+        if t.level == .Story {
+            any = true
+            if t.state != .Cancelled { left = true }
+        }
+    }
+    if !any { return .Some("it has no stories") }
+    if !left { return .Some("all its stories are cancelled") }
+    for t in f.tickets {
+        if t.level == .Story && t.state != .Cancelled && t.rules.is_empty() { return .Some("story ${t.id} has no rules") }
+    }
+    .None
+}
+
+pub fn not_agreed(f: flow.Facts) -> Option<str> {
+    let missing: Vec<str> = []
+    if f.epic().state != .Cancelled && !f.epic().agreed { missing.push("epic ${f.epic().id}") }
+    for t in f.tickets {
+        if t.level == .Story && t.state != .Cancelled && !t.agreed { missing.push("story ${t.id}") }
+    }
+    if missing.is_empty() { return .None }
+    .Some("you haven't agreed to the current version of ${std.text.join(missing, ", ")}")
+}
+
+pub fn from_improvement(f: flow.Facts) -> flow.Fact {
+    either(f.epic().from_improvement, "it comes from an improvement you approved", "it doesn't come from an improvement")
+}
+
+pub fn at_once(f: flow.Facts) -> flow.Fact { either(f.at_once, "it's Ready at once", "it doesn't come from an import") }
+
+pub fn agreed(f: flow.Facts) -> flow.Fact {
+    let .Some(said) = f.latest("agreement") else { return no("you haven't said anything about it yet") }
+    if said.id < f.written { return no("it changed after what you said about it") }
+    model(f, "agreed", unless(unwritten(f), "you said something about it and its stories"))
+}
+
+pub fn written(f: flow.Facts) -> flow.Fact {
+    if unwritten(f) is .Some(missing) { return no(missing.clone()) }
+    unless(not_agreed(f), "it's written")
+}
+
+pub fn can_start(f: flow.Facts) -> flow.Fact {
+    if f.import_first is .Some(epic) { return no("epic $epic fixes the tests of an import first") }
+    if f.latest("room").is_none() { return no("the swarm hasn't said that there is room") }
+    let checked = if f.latest("main_checked") is .Some(result) { result.is_ok() } else { false }
+    if !checked { return no("the product manager hasn't compared it with main, or found a problem") }
+    unless(not_agreed(f), "there is room, and it still makes sense on the latest main")
+}
+
+// ---- an epic that is built and reviewed -----------------------------------------------------------------------------
+
+/// What the epic itself has merged since then counts as expected.
+pub fn on_latest_main(f: flow.Facts, base: Option<str>) -> bool {
+    let .Some(main) = f.main else { return true }
+    let .Some(tested) = base else { return false }
+    tested == main || f.tested_too.contains(tested)
+}
+
+/// What is still missing before an epic is built and `main` can come in.
+pub fn unbuilt(f: flow.Facts) -> Option<str> {
+    for t in f.tickets {
+        if t.level == .Story && !t.state.is_final() && t.state != .ProductReview { return .Some("story ${t.id} isn't built yet") }
+    }
+    if f.to_write() is .Some(one) { return .Some("the stories don't say yet what ${one.author} wants changed") }
+    if !f.findings.is_empty() { return .Some("a finding on ticket ${f.findings[0].ticket} isn't fixed yet") }
+    for t in f.tickets {
+        if t.level == .Task && t.parent == .Some(f.ticket.epic) && !t.state.is_final() && !t.in_release() {
+            return .Some("follow-up ${t.id} isn't finished yet")
+        }
+    }
+    .None
+}
+
+pub fn epic_built(f: flow.Facts) -> flow.Fact {
+    if unbuilt(f) is .Some(missing) { return no(missing.clone()) }
+    let .Some(brought_in) = f.latest("main_in") else { return no("main hasn't been brought in") }
+    if !brought_in.is_ok() { return no("main hasn't been brought in") }
+    either(
+        on_latest_main(f, brought_in.base)
+        "everything is built, and the latest main is in"
+        "main has moved since it was brought in"
+    )
+}
+
+pub fn stories_done(f: flow.Facts) -> flow.Fact {
+    for t in f.tickets {
+        if t.level == .Story && !t.state.is_final() { return no("story ${t.id} isn't done yet") }
+    }
+    yes("all its stories are done")
+}
+
+// ---- an epic in CI and Release --------------------------------------------------------------------------------------
+
+/// Why the whole suite has to pass again before the next merge. None: it doesn't.
+pub fn untested(f: flow.Facts) -> Option<str> {
+    let .Some(passed) = f.passed.get_view("ci") else { return .Some("the suite hasn't passed since it changed") }
+    if on_latest_main(f, passed.base) { .None } else { .Some("main has moved since the suite passed") }
+}
+
+/// What the next merge of a repository still needs. `f` is about the epic. What came in after that merge began doesn't
+/// hold it up any more. `landed`: it's in main now, so it doesn't matter either that another main has moved meanwhile.
+pub fn missing(f: flow.Facts, landed: bool) -> Option<str> {
+    if f.epic().state != .Release { return .Some("the epic isn't in Release") }
+    if f.open_change() is .Some(task) { return .Some("task $task isn't done yet") }
+    if untested(f) is .Some(first) { if !landed || !f.passed.contains("ci") { return .Some(first.clone()) } }
+    let approval = lacks_approval(f)
+    if approval.is_yes() { return .Some(approval.why.clone()) }
+    if f.merging { return .None }
+    if f.to_decide() is .Some(one) { return .Some("you haven't decided yet on what ${one.author} wants changed") }
+    if new_interference(f) is .Some(who) { return .Some("you haven't been asked yet about what $who did") }
+    if f.unexplained() is .Some(review) { return .Some(hasnt_said(review.author)) }
+    if f.unsorted() is .Some(review) { return .Some(unsorted(review.author)) }
+    // before that, it's taken up after the first merge
+    if f.is_half_way() && !(f.requests.is_empty() && f.reviews.is_empty() && f.wanted.is_empty()) {
+        return .Some("somebody wrote on the merge request, and that isn't dealt with yet")
+    }
+    .None
+}
+
+priv fn hasnt_said(who: str) -> str { "$who requests changes, and hasn't said which" }
+
+priv fn unsorted(who: str) -> str { "a model hasn't said yet how much $who wants changed" }
+
+pub fn suite_passed(f: flow.Facts) -> flow.Fact {
+    if !f.epic().turn { return no("it's not its turn") }
+    let .Some(ci) = f.latest("ci") else { return no("the suite hasn't passed") }
+    if !ci.is_ok() { return no("the suite hasn't passed") }
+    if f.unsorted() is .Some(review) { return no(unsorted(review.author)) }
+    either(on_latest_main(f, ci.base), "the suite passed on top of the latest main", "main has moved since the suite passed")
+}
+
+pub fn real_problem(f: flow.Facts) -> flow.Fact {
+    let .Some(ci) = f.latest("ci") else { return no("the suite hasn't run") }
+    either(!ci.is_ok(), "the CI agent found a real problem", "the suite passed")
+}
+
+priv fn somebody_wrote(f: flow.Facts) -> flow.Fact {
+    either(!f.requests.is_empty(), "somebody wrote on the merge request", NOBODY_ASKED.clone())
+}
+
+pub fn mr_findings(f: flow.Facts) -> flow.Fact { model(f, "mr-findings", somebody_wrote(f)) }
+
+pub fn mr_findings_while_waiting(f: flow.Facts) -> flow.Fact { model(f, "mr-findings-while-waiting", somebody_wrote(f)) }
+
+pub fn mr_findings_half_way(f: flow.Facts) -> flow.Fact { model(f, "mr-findings-half-way", somebody_wrote(f)) }
+
+pub fn change_requested(f: flow.Facts) -> flow.Fact {
+    let .Some(review) = f.requested() else { return no(NOBODY_ASKED.clone()) }
+    yes("${review.author} requests changes on the merge request")
+}
+
+pub fn unexplained(f: flow.Facts) -> flow.Fact {
+    let .Some(review) = f.unexplained() else { return no(NOBODY_ASKED.clone()) }
+    yes("${review.author} requests changes, and doesn't say which")
+}
+
+pub fn half_way(f: flow.Facts) -> flow.Fact {
+    either(f.is_half_way(), "a part of it is merged already", "nothing of it is merged yet")
+}
+
+pub fn merge_begun(f: flow.Facts) -> flow.Fact { either(f.merge_begun, MERGE_FIRST.clone(), "no merge has begun") }
+
+/// Of the epic itself.
+pub fn merge_sent(f: flow.Facts) -> flow.Fact { either(f.merging, MERGE_FIRST.clone(), "no merge was sent") }
+
+pub fn change_is_next(f: flow.Facts) -> flow.Fact {
+    if f.next_change() is .Some(task) { yes("task $task isn't done yet") } else { no("no change can be built") }
+}
+
+pub fn has_to_go_back(f: flow.Facts) -> flow.Fact {
+    if f.is_half_way() || f.is_just_merged() { return no("a part of it is merged already") }
+    let (merge, several) = (f.latest("merge"), f.has_release_tasks())
+    // it can be in main already, and has to be saved as that
+    if several && f.merging && merge.is_none() && f.counts.tries == 0 { return no(MERGE_FIRST.clone()) }
+    if f.cancelling.contains(f.ticket.id) && f.worker.is_none() { return yes("it's being cancelled, and no merge has begun") }
+    if f.passed.get_view("ci") is .Some(passed) && !on_latest_main(f, passed.base) { return yes("main has moved") }
+    if several && !f.merge_begun && f.unexplained() is .Some(review) { // CI is where that is asked about
+        return yes(hasnt_said(review.author))
+    }
+    if merge is .Some(result) && !result.is_ok() { return yes("the merge is blocked") }
+    if f.counts.tries >= TRIES { return yes("the merge failed ${f.counts.tries} times") }
+    no("main hasn't moved, and nothing blocks the merge")
+}
+
+priv fn lacks_approval(f: flow.Facts) -> flow.Fact {
+    if f.epic().approval == .Nobody { return no("the project doesn't require an approval") }
+    either(!f.passed.contains("approval"), "it needs an approval, and there is none that counts", "it's approved")
+}
+
+/// Half way it asks only you, and only once nothing else is missing. For colleagues it waits in Release.
+pub fn needs_approval(f: flow.Facts) -> flow.Fact {
+    if f.is_just_merged() { return no(JUST_MERGED.clone()) }
+    if f.is_half_way() {
+        if f.epic().approval != .Owner { return no("the approval isn't yours") }
+        if f.next_change() is .Some(task) { return no("task $task isn't done yet") }
+        if untested(f) is .Some(first) { return no(first.clone()) }
+    }
+    lacks_approval(f)
+}
+
+pub fn epic_merged(f: flow.Facts) -> flow.Fact {
+    if f.has_release_tasks() {
+        if !f.is_all_merged() { return no("not all of its repositories are merged yet") }
+        // the plan makes sure of a merge for each
+        if !f.unmerged.is_empty() { return no("what it changed in ${f.unmerged[0]} isn't in main") }
+        return yes("all of its repositories are merged into main")
+    }
+    if !f.has_ok("merge") { return no("it isn't merged") }
+    if lacks_approval(f).is_yes() { return no("it was merged without the approval it needs") }
+    yes("it's merged into main")
+}
+
+// ---- what somebody else did -----------------------------------------------------------------------------------------
+
+pub fn merged_by_hand(f: flow.Facts) -> flow.Fact {
+    let .Some(who) = f.merged_by_hand else { return no("nobody else merged it") }
+    if f.has_ok("merge") { return no("the swarm has merged it already") }
+    for t in f.tickets {
+        if t.level == .Task && t.state == .Release { return no("the merge of task ${t.id} is finished first") }
+    }
+    yes("$who merged it")
+}
+
+/// Whether somebody asks for a change that isn't small, and you haven't been asked about it yet. It waits until you've
+/// decided on what somebody did, or said what you want changed yourself.
+priv fn wants_a_decision(f: flow.Facts) -> bool {
+    let new = false
+    for one in f.wanted { if one.decided.is_none() && !one.asked { new = true } }
+    if !new || !f.interference.is_empty() { return false }
+    if f.answers.lookup("changes-wanted") == .Some(true) || f.answers.lookup("changes-wanted-half-way") == .Some(true) {
+        return false
+    }
+    let waits = match f.ticket.blocked_by {
+        .None => true
+        .Some(by) => by == "needs-approval" || by == "needs-explanation" || by == "interfered"
+    }
+    f.ticket.counts_as() is .Ci | .Release && waits
+}
+
+/// Who did something to the branch or the merge request that you haven't been asked about yet.
+priv fn new_interference(f: flow.Facts) -> Option<str> {
+    for one in f.interference { if !one.asked { return .Some(one.by.clone()) } }
+    .None
+}
+
+pub fn epic_changed(f: flow.Facts) -> flow.Fact {
+    let new = new_interference(f)
+    if new.is_none() && !wants_a_decision(f) {
+        return no("nobody else has changed its branch or closed its merge request, or wants more than a small change")
+    }
+    if f.ticket.counts_as() is .Backlog | .Ready { return no("it hasn't started") }
+    if f.merge_begun || f.has_ok("merge") { return no("its merge has begun") }
+    if f.is_all_merged() { return no("all of it is merged") }
+    if f.is_just_merged() { return no(JUST_MERGED.clone()) }
+    if new is .Some(who) { return yes("$who changed its branch or its merge request") }
+    let who = if f.to_decide() is .Some(one) { one.author.clone() } else { "" }
+    yes("$who wants more than a small change")
+}
+
+/// Its draft is only there for CI. What was pushed to it before is asked about once the task is in CI again.
+pub fn draft_changed(f: flow.Facts) -> flow.Fact {
+    let .Some(who) = new_interference(f) else { return no("nobody else has changed its branch or closed its merge request") }
+    either(f.ticket.counts_as() == .Ci, "$who changed its branch or its merge request", "it isn't in CI")
+}
+
+// ---- a blocked epic -------------------------------------------------------------------------------------------------
+
+pub fn waits_for_approval(f: flow.Facts) -> flow.Fact {
+    either(f.ticket.is_blocked_by("needs-approval"), "it waits for an approval", "it doesn't wait for an approval")
+}
+
+pub fn waits_for_others(f: flow.Facts) -> flow.Fact {
+    either(
+        f.ticket.is_blocked_by("needs-approval") || f.ticket.is_blocked_by("needs-explanation")
+        "it waits for an approval, or for what should change"
+        "it waits neither for an approval nor for what should change"
+    )
+}
+
+/// To the question whether the epic may be merged.
+priv fn you_said(f: flow.Facts) -> flow.Fact {
+    if f.epic().approval != .Owner { return no("the approval is given on the merge request") }
+    you_replied(f)
+}
+
+pub fn approved(f: flow.Facts) -> flow.Fact { model(f, "approved", you_said(f)) }
+
+pub fn approved_half_way(f: flow.Facts) -> flow.Fact { model(f, "approved-half-way", you_said(f)) }
+
+pub fn changes_wanted(f: flow.Facts) -> flow.Fact { model(f, "changes-wanted", you_said(f)) }
+
+pub fn changes_wanted_half_way(f: flow.Facts) -> flow.Fact { model(f, "changes-wanted-half-way", you_said(f)) }
+
+priv fn approvals_there(f: flow.Facts) -> flow.Fact {
+    let there = if f.on_merge_request is .Some(result) { result.is_ok() } else { false }
+    either(there, "all approvals are there", "approvals are missing on the merge request")
+}
+
+pub fn mr_approved(f: flow.Facts) -> flow.Fact {
+    if f.epic().approval != .MergeRequest { return no("the approval is yours, in the chat") }
+    approvals_there(f)
+}
+
+/// Also when you were asked before approvals were required there.
+pub fn mr_approved_half_way(f: flow.Facts) -> flow.Fact {
+    if f.ticket.state == .Blocked && !f.ticket.is_blocked_by("needs-approval") { return no("it doesn't wait for an approval") }
+    if f.epic().approval != .MergeRequest { return no("the merge isn't approved on the merge request") }
+    if f.passed.contains("approval") { return no("it's approved") }
+    approvals_there(f)
+}
+
+pub fn review_withdrawn(f: flow.Facts) -> flow.Fact {
+    if !f.ticket.is_blocked_by("needs-explanation") { return no("it doesn't wait for what should change") }
+    if f.unexplained() is .Some(review) { return no("${review.author} still requests changes") }
+    yes("the review was withdrawn")
+}
+
+pub fn findings_accepted(f: flow.Facts) -> flow.Fact { model(f, "findings-accepted", only_findings_left(f)) }
+
+priv fn only_findings_left(f: flow.Facts) -> flow.Fact {
+    let after_follow_ups = false
+    if f.question is .Some(question) {
+        after_follow_ups = question.is_from("swarm") && question.asked == .Some("owner") && !f.passed_on
+    }
+    if !f.ticket.is_blocked_by("ask") || f.ticket.came_from != .Some(.InProgress) || !after_follow_ups {
+        return no("it wasn't blocked after too many follow-ups")
+    }
+    let replied = false
+    for reply in f.replies { if reply.is_from("owner") { replied = true } }
+    if !replied { return no("you haven't replied yet") }
+    if f.findings.is_empty() { return no("there is no open finding") }
+    for finding in f.findings {
+        let built = false
+        for t in f.tickets {
+            let its = finding.ticket == f.ticket.epic || t.parent == .Some(finding.ticket)
+            if t.level == .Task && its && t.state == .Done { built = true }
+        }
+        if finding.lost || !built { return no("what is missing on ticket ${finding.ticket} still has to be built") }
+    }
+    yes("you replied, and every open finding is one that can stay as it is")
+}
+
+// ---- a story --------------------------------------------------------------------------------------------------------
+
+pub fn epic_agreed(f: flow.Facts) -> flow.Fact {
+    either(f.epic().counts_as() != .Backlog, "its epic is Ready", "its epic isn't agreed yet")
+}
+
+pub fn epic_started(f: flow.Facts) -> flow.Fact {
+    either(!(f.epic().counts_as() is .Backlog | .Ready), "its epic has started", "its epic hasn't started")
+}
+
+/// The first rule of a story that no task covers. Cancelled ones don't count.
+pub fn uncovered(f: flow.Facts, story: i64) -> Option<i64> {
+    for rule in f.at(story).rules {
+        let covered = false
+        for t in f.tickets {
+            if t.level == .Task && t.parent == .Some(story) && t.state != .Cancelled && t.covers.contains(rule) { covered = true }
+        }
+        if !covered { return .Some(rule) }
+    }
+    .None
+}
+
+pub fn story_built(f: flow.Facts) -> flow.Fact {
+    let me = f.ticket.id
+    let planned = false
+    for t in f.tickets {
+        if t.level != .Task || t.parent != .Some(me) { continue }
+        planned = true
+        if !t.state.is_final() { return no("task ${t.id} isn't finished yet") }
+    }
+    if !planned { return no("it isn't planned yet") }
+    if uncovered(f, me) is .Some(rule) { return no("no task covers rule $rule") }
+    for finding in f.findings { if finding.ticket == me { return no("a finding isn't fixed yet") } }
+    yes("all its tasks are finished and cover everything")
+}
+
+pub fn judged(f: flow.Facts) -> flow.Fact {
+    either(f.judgement.is_some(), "the product manager has reviewed the epic", "the product manager hasn't reviewed the epic")
+}
+
+pub fn story_clean(f: flow.Facts) -> flow.Fact {
+    let .Some(judgement) = f.judgement else { return no("the product manager hasn't reviewed the epic") }
+    either(
+        !judgement.found.contains(f.ticket.id)
+        "the product manager has no findings on it"
+        "the product manager has findings on it"
+    )
+}
+
+pub fn epic_is_back(f: flow.Facts) -> flow.Fact {
+    either(f.epic().counts_as() == .InProgress, "its epic is back in In Progress", "its epic isn't back in In Progress yet")
+}
+
+// ---- a task ---------------------------------------------------------------------------------------------------------
+
+/// Why nobody can work on a change yet that is only done while its epic is released.
+pub fn too_early(f: flow.Facts) -> Option<str> {
+    if f.ticket.kind != .Change || (f.epic().counts_as() == .Release && f.is_half_way()) { return .None }
+    .Some("a part of the epic has to be merged first")
+}
+
+pub fn taken(f: flow.Facts) -> flow.Fact {
+    if f.ticket.kind is .Merge | .Wait { return no("no coder works on it") }
+    if !f.is_free(f.ticket) { return no("a task it builds on isn't merged yet") }
+    if too_early(f) is .Some(early) { return no(early.clone()) }
+    if worktree(f) is .Some(busy) { return no(busy.clone()) }
+    either(f.worker == .Some("coder"), "a coder is free, and so is the worktree", "no coder has taken it")
+}
+
+/// Why something that no agent works on can't be over yet.
+priv fn not_in_release(f: flow.Facts, kind: flow.Kind) -> Option<str> {
+    if f.ticket.kind != kind { return .Some("it's no task of the kind ${kind.word()}") }
+    if f.epic().state == .Release { .None } else { .Some("its epic isn't in Release") }
+}
+
+/// Somebody else can merge it in another order. That counts, unless the release still changes it.
+pub fn repository_merged(f: flow.Facts) -> flow.Fact {
+    if not_in_release(f, .Merge) is .Some(early) { return no(early.clone()) }
+    let name = f.ticket.repository.clone()
+    if !f.in_main.contains(name) { return no("$name isn't merged yet") }
+    for t in f.tickets {
+        if t.level == .Task && t.kind == .Change && t.repository == name && !t.state.is_final() {
+            return no("task ${t.id} still changes $name, so it's merged again after that")
+        }
+    }
+    if !f.in_order.contains(name) {
+        if !f.is_free(f.ticket) { return no("a task it builds on isn't done yet") }
+        if f.missing is .Some(missing) { return no(missing.clone()) }
+    }
+    yes("$name is in main")
+}
+
+pub fn wait_begun(f: flow.Facts) -> flow.Fact {
+    if not_in_release(f, .Wait) is .Some(early) { return no(early.clone()) }
+    either(f.is_free(f.ticket), "it's its turn", "a task it builds on isn't done yet")
+}
+
+pub fn wait_over(f: flow.Facts) -> flow.Fact {
+    either(f.latest("waited").is_some(), "what it waits for has happened", "what it waits for hasn't happened")
+}
+
+pub fn said_over(f: flow.Facts) -> flow.Fact {
+    let said = either(f.latest("agreement").is_some(), "you said something about it", "you haven't said that it's there")
+    model(f, "said-over", move said)
+}
+
+pub fn task_built(f: flow.Facts) -> flow.Fact {
+    let .Some(commit) = f.latest("commit") else { return no("the coder isn't finished") }
+    if commit.version is .Some(version) && version != f.ticket.version { return no("the plan changed after the commit") }
+    let .Some(check) = f.latest("check") else { return no("check hasn't run on the commit") }
+    if check.id < commit.id { return no("check hasn't run on the commit") }
+    either(check.is_ok(), "the coder is finished, and check passes", "check failed")
+}
+
+pub fn requires_ci(f: flow.Facts) -> flow.Fact { either(f.ticket.requires_ci, "it requires CI", "it doesn't require CI") }
+
+pub fn needs_plan(f: flow.Facts) -> flow.Fact {
+    let needs = if f.review_of(reviewer(f)) is .Some(review) { review.needs_plan } else { false }
+    either(needs, "a finding needs a new plan", "a coder can fix all findings")
+}
+
+pub fn ci_ran(f: flow.Facts) -> flow.Fact { either(f.latest("ci").is_some(), "CI has run", "CI hasn't run") }
+
+pub fn ci_passed(f: flow.Facts) -> flow.Fact {
+    let .Some(ci) = f.latest("ci") else { return no("CI hasn't run") }
+    either(ci.is_ok(), "CI passed", "CI failed")
+}
+
+pub fn task_merged(f: flow.Facts) -> flow.Fact {
+    either(f.has_ok("merge"), "it's merged into the epic's branch", "it isn't merged")
+}
+
+/// Of a change. What is merged there now was tested without it.
+pub fn waits_for_merge(f: flow.Facts) -> flow.Fact {
+    either(f.ticket.kind == .Change && f.merging, "a merge of its epic is finished first", "no merge of its epic is in the way")
+}
+
+pub fn merge_failed(f: flow.Facts) -> flow.Fact {
+    for r in f.results {
+        if r.kind == "merge" && !r.is_ok() { return yes("there was a conflict, or check failed on the merged code") }
+    }
+    if f.counts.tries >= TRIES { return yes("the merge failed ${f.counts.tries} times") }
+    no("the merge hasn't failed")
+}

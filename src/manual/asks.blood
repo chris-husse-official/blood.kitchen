@@ -1,0 +1,282 @@
+/// One short request to a model, on Sonnet with low effort: what a transition's definition means, how much a comment wants
+/// changed, and who has to wake up. No message here has the words of an example.
+namespace manual.asks
+
+const PM: str = "product manager"
+const LEAD: str = "dev lead"
+const ADA: str = "coder"
+const QA: str = "QA lead"
+const CI: str = "CI agent"
+
+/// A thread. Its last message is the new one, and `wakes` are the ones who have to wake up for it.
+pub struct Talk { pub channel: str, pub said: Vec<(str, str)>, pub wakes: Vec<str> = [] }
+
+pub enum Question {
+    /// Whether the example of this transition is a yes, and the other one a no.
+    Decides(str, bool)
+    /// How much this comment, or this review, wants changed.
+    Sizes(str, str, bool)
+    Wakes(Vec<Talk>)
+}
+
+// ---- transitions ----------------------------------------------------------------------------------------------------
+
+/// All that a model decides.
+pub const TRANSITIONS: [str; 11] = ["agreed", "answered", "approved", "changes-wanted", "drop-wanted", "findings-accepted", "import-wanted", "mr-findings", "mr-findings-while-waiting", "reopen-wanted", "said-over"]
+
+/// What is open beside it at that moment, and what the model reads.
+priv fn moment(name: str, text: str) -> (Vec<str>, core.ToRead) {
+    let by_owner: Vec<(str, str)> = [("owner", text.clone())]
+    match name {
+        "agreed" => (["agreed"], core.ToRead { said: [text.clone()] })
+        "approved" | "changes-wanted" => (["changes-wanted", "approved"], core.ToRead { question: .Some("May it be merged?"), replies: by_owner })
+        "mr-findings" => (["mr-findings"], core.ToRead { merge_request: [text.clone()] })
+        "mr-findings-while-waiting" => ([name.clone()], core.ToRead { question: .Some("May it be merged?"), merge_request: [text.clone()] })
+        "findings-accepted" => (["answered", "findings-accepted"], core.ToRead {
+            question: .Some("It's stuck: after 3 rounds of follow-ups there are still findings"), replies: by_owner
+            findings: ["An empty cart shows a price. On its page. Show none", "The total is in cents. On its page. Show euros"]
+        })
+        "import-wanted" | "drop-wanted" => (["import-wanted", "drop-wanted"], core.ToRead { question: .Some(they_did("commits", ["Fix the button"])), replies: by_owner })
+        "reopen-wanted" => (["reopen-wanted"], core.ToRead { question: .Some(they_did("closed", [])), replies: by_owner })
+        "said-over" => (["said-over"], core.ToRead {
+            question: .Some("A task waits until this is there. Is it?\n\nPublished. Version 2 is in the registry"), said: [text.clone()]
+        })
+        _ => (["answered"], core.ToRead { question: .Some("Do carts need a table of their own?"), replies: [("dev_lead", text.clone())] })
+    }
+}
+
+priv fn they_did(what: str, commits: Vec<str>) -> str {
+    board.step.what_they_did([flow.Interference { id: 1, what: what.clone(), by: "Ben", commits: commits.clone(), asked: true }], .Epic)
+}
+
+const EPIC: str = """
+    Carts
+
+    People collect what they want to buy. It doesn't include paying.
+
+    Story 2: A full cart
+
+    A cart has a limit. It doesn't include a limit for each item.
+
+    1. A cart takes 100 items
+    2. The next one is refused, and people are told why
+    """
+
+priv fn sizes() -> Vec<(str, str)> {
+    [
+        ("small", "Please call this `cart_limit`, `x` says nothing.")
+        ("small", "There is no test for the item after the 100th one. Add one, please.")
+        ("small", "The message says 10 items, but the limit is 100. That's a typo.")
+        ("unclear", "The limit should work differently.")
+        ("unclear", "This isn't good enough for big customers yet.")
+        ("unclear", "Please also do this for the other lists.")
+        ("large", "Carts should be kept in the browser and not on the server, so nobody has to sign in. Please change that.")
+        ("large", "I don't want any limit. People should pay for bigger carts instead, so this needs a payment first.")
+        ("large", "Let's move all of it into a service of its own, with its own database and its own API.")
+    ]
+}
+
+priv fn question(transitions: Vec<str>, given: core.ToRead, comment: Option<i64>, review: bool) -> core.LlmQuestion {
+    core.LlmQuestion {
+        id: 1, ticket: 1, visit: 1, about: 1, transitions: transitions.clone(), given: given.clone(), since: store.times.read("2026-01-01T00:00:00+00:00"), comment, review
+    }
+}
+
+priv fn about_example(name: str, applies: bool) -> core.LlmQuestion fails { manual.Wrong } {
+    let its = roles.decide.definition(name) ?? fail manual.no("there is no transition $name")
+    let said = if applies { its.example_applies } else { its.example_not }
+    while said.starts_with("\"") { said = said[1..said.len()].clone() }
+    while said.ends_with("\"") { said = said[0..said.len() - 1].clone() }
+    let (transitions, given) = moment(name, said)
+    question(transitions, given, .None, false)
+}
+
+priv fn about_comment(said: str, review: bool) -> core.LlmQuestion {
+    let given = core.ToRead { merge_request: ["bob: $said"], comments: [1], epic: .Some(EPIC) }
+    question(if review { [] } else { ["mr-findings"] }, given, .Some(1), review)
+}
+
+// ---- wake-ups -------------------------------------------------------------------------------------------------------
+
+priv fn team() -> chat.Team {
+    let everybody: Vec<(str, str)> = [(PM, core.PRODUCT_MANAGER), (LEAD, core.DEV_LEAD), (ADA, core.CODER), (QA, core.QA_LEAD), (CI, core.CI_AGENT)]
+    let channels: Vec<(str, Vec<str>)> = [("product", [PM]), ("dev", [LEAD, ADA, QA, CI]), ("dev-and-product", [PM, LEAD, ADA, QA, CI])]
+    chat.Team.of(everybody, channels, 100)
+}
+
+priv fn you(said: str) -> (str, str) { (chat.HUMAN.clone(), said.clone()) }
+
+priv fn search(last: str) -> Vec<(str, str)> {
+    [
+        you("@dev-lead, how does the search find a word with a typo in it?")
+        (LEAD, "It cuts every word into groups of three letters, and compares how many two words have in common.")
+        you(last)
+    ]
+}
+
+/// One for each example, in their order.
+priv fn talks() -> Vec<(str, Talk)> {
+    [
+        ("1-a-problem", Talk { channel: "general", said: [you("Signing up takes forever on my phone.")], wakes: [PM] })
+        ("2-how-its-built", Talk { channel: "general", said: [you("What was the reason to write the importer in Rust and the rest in Go?")], wakes: [LEAD] })
+        ("3-how-its-tested", Talk { channel: "general", said: [you("Is there a test for two people who buy the last item at the same moment?")], wakes: [QA] })
+        ("4-everyone", Talk { channel: "general", said: [you("Could each of you tell me in a line how far you are?")], wakes: [PM, LEAD, ADA, QA, CI] })
+        ("5-praise", Talk { channel: "general", said: [you("The new start page looks great, well done!")] })
+        ("6-a-follow-up", Talk { channel: "general", said: search("Does that still work with a million products in the list?"), wakes: [LEAD] })
+        ("7-the-end-of-it", Talk { channel: "general", said: search("Got it, that's clever.") })
+        ("8-news", Talk { channel: "dev", said: [(ADA, "Renamed the module, everything is green.")] })
+        ("9-a-plan-that-doesnt-fit", Talk {
+            channel: "dev", said: [(ADA, "My task has me remove the old price function, but the invoices call it in three places.")], wakes: [LEAD]
+        })
+        ("10-a-weaker-test", Talk { channel: "dev", said: [(ADA, "The payment test breaks every other day, so I've marked it as skipped for now.")], wakes: [QA] })
+        ("11-agreement", Talk { channel: "dev", said: [
+            (ADA, "@dev-lead, do we need both functions?")
+            (LEAD, "@coder, one is enough, the second one only calls the first.")
+            (ADA, "@dev-lead, then I'd keep the shorter one and change the two places that use the other.")
+            (LEAD, "Right, leave it at that.")
+        ] })
+        ("12-a-gap-in-a-story", Talk {
+            channel: "dev-and-product", said: [(QA, "None of the rules covers a voucher that runs out while somebody is paying.")], wakes: [PM]
+        })
+        ("13-what-is-required", Talk { channel: "general", said: [you("By the way, Velvet has to sign off everything that goes into main.")], wakes: [LEAD] })
+    ]
+}
+
+priv fn yours_and_theirs() -> Vec<Talk> {
+    [
+        Talk { channel: "general", said: [you("I can't find out how to get a receipt for what I've bought.")], wakes: [PM] }
+        Talk { channel: "dev", said: [(ADA, "The new index is there, the search takes 20 milliseconds now.")] }
+        Talk { channel: "general", said: [
+            you("@dev-lead, where do we keep the pictures of the products?")
+            (LEAD, "In a folder on the server. The database only has their names.")
+            you("What happens to them when we move to another server?")
+        ], wakes: [LEAD] }
+    ]
+}
+
+priv fn only_theirs() -> Vec<Talk> {
+    [
+        Talk { channel: "dev", said: [(QA, "I've read through all the tests of the cart, and they're fine.")] }
+        Talk { channel: "dev", said: [(ADA, "The plan wants the address in one field, but the parcel service only takes it in four.")], wakes: [LEAD] }
+        Talk { channel: "dev", said: [(ADA, "@dev-lead, the log is in its own file now."), (LEAD, "Thanks, that's easier to read.")] }
+    ]
+}
+
+/// All in one call.
+priv fn gathered(all: Vec<Talk>) -> Vec<roles.wake.Asked> {
+    let team = team()
+    let threads: Vec<roles.wake.There> = []
+    let new: Vec<chat.Message> = []
+    let number = 0i64
+    for one in all {
+        let place = core.Place { channel: .Some(one.channel.clone()), thread: .Some(number + 1) }
+        let messages: Vec<chat.Message> = []
+        for (author, text) in one.said {
+            number += 1
+            messages.push(chat.Message {
+                id: number, author: author.clone(), place: place.clone(), text: text.clone(), replaces: .None, replaced_by: .None, reactions: [], woken: []
+                at: store.times.read("2026-01-01T00:00:00+00:00")
+            })
+        }
+        new.push(messages[messages.len() - 1].clone())
+        let inside = team.channels.find({ channel => channel.0 == one.channel })
+        let names = if inside is .Some(its) { its.1.clone() } else { [] }
+        threads.push(roles.wake.There { place, followers: [member.clone() for member in team.members if names.contains(member.name)], messages })
+    }
+    roles.wake.gather(new, threads)
+}
+
+// ---- all of them ----------------------------------------------------------------------------------------------------
+
+/// With the names that they are chosen by.
+pub fn all() -> Vec<(str, Question)> {
+    let found: Vec<(str, Question)> = []
+    for name in TRANSITIONS {
+        for applies in [true, false] { found.push(("transition ${name} ${if applies { "applies" } else { "not" }}", .Decides(name.clone(), applies))) }
+    }
+    let all_sizes = sizes()
+    for i in 0..all_sizes.len() {
+        let (size, said) = all_sizes[i].clone()
+        for review in [true, false] {
+            found.push(("size $size ${i % 3 + 1} of ${if review { "a review" } else { "a comment" }}", .Sizes(size.clone(), said.clone(), review)))
+        }
+    }
+    for (name, talk) in talks() { found.push(("wake-up $name", .Wakes([talk.clone()]))) }
+    found.push(("wake-ups yours and theirs", .Wakes(yours_and_theirs())))
+    found.push(("wake-ups only theirs", .Wakes(only_theirs())))
+    found
+}
+
+pub fn Question.request(q: Question) -> str fails { manual.Wrong } {
+    match q {
+        .Decides(name, applies) => roles.decide.request(about_example(name, applies)?)
+        .Sizes(_, said, review) => roles.decide.request(about_comment(said, review))
+        .Wakes(all) => roles.wake.request(gathered(all), team())
+    }
+}
+
+/// Whether the model said what it has to.
+pub fn Question.judges(q: Question, answer: str) fails { manual.Wrong } {
+    let fits = match q {
+        .Decides(name, applies) => {
+            let decided = roles.decide.read(answer, about_example(name, applies)?) ?? fail manual.no("nobody can read this answer: $answer")
+            decided.answers.any { one => one.0 == name && one.1 == applies }
+        }
+        .Sizes(size, said, review) => {
+            let decided = roles.decide.read(answer, about_comment(said, review)) ?? fail manual.no("nobody can read this answer: $answer")
+            let its: Option<flow.Size> = if review { decided.size } else if decided.sizes.is_empty() { .None } else { decided.sizes[0].1 }
+            its == .Some(match size { "small" => .Small, "unclear" => .Unclear, _ => .Large })
+        }
+        .Wakes(all) => {
+            let chosen = roles.wake.answers(answer, gathered(all)) ?? fail manual.no("nobody can read this answer: $answer")
+            let right = chosen.len() == all.len()
+            for i in 0..all.len() {
+                if !right { break }
+                let (woken, wanted) = (chosen[i].1.clone(), all[i].wakes.clone())
+                woken.sort()
+                wanted.sort()
+                right = woken == wanted
+            }
+            right
+        }
+    }
+    manual.sure(fits, "the model decided something else: $answer")?
+}
+
+/// Where a model answers: a container without a project.
+pub struct Asker { pub home: sys.Home, pub provider: projects.providers.Provider, pub secret: str, container: run.Container }
+
+pub bundle Needed = { outer.requests.Asks, std.sys.Process }
+
+pub fn Asker.begins(home: sys.Home, provider: projects.providers.Provider, secret: str) -> Asker needs { Needed } fails { manual.Wrong } {
+    let tools = projects.settings.usual_tools()
+    try {
+        let _ = home.create("")?
+        let whose = run.Whose { swarm: home.name.clone() }
+        let mounts = run.package_folders(std.path.join(home.trials(), "cache"), tools)?.0
+        let container = run.Docker.begin(whose, "asked", std.path.join(home.trials(), "asked"), mounts, run.Docker.build(whose, tools)?)?
+        Asker { home: home.clone(), provider: provider.clone(), secret: secret.clone(), container }
+    } catch {
+        run.BuildFailed { said } => fail manual.no("there is no image: $said")
+        run.ContainersFailed { why } => fail manual.no(why)
+        std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+    }
+}
+
+pub fn Asker.ends(a: Asker) needs { run.Docker } { run.Docker.stop(a.container) }
+
+pub fn Asker.asks(a: Asker, q: Question, stop: sys.Stop) needs { Needed } fails { manual.Wrong } {
+    let name = "asked-${outer.requests.random()[0..8]}"
+    let asked = run.ask.Question {
+        request: q.request()?, name: name.clone(), account: run.Account { provider: a.provider.clone(), model: a.provider.cheapest.clone(), secret: a.secret.clone() }
+        file: std.path.join(a.home.trials(), "$name.ndjson"), caches: std.path.join(a.home.trials(), "cache")
+    }
+    let said = run.ask.model(asked, a.container, stop) catch {
+        run.ContainersFailed { why } => fail manual.no(why)
+        std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+    }
+    match said {
+        .Said(answer) => q.judges(answer)?
+        .Trouble(why) => fail manual.no("the model didn't answer: ${why.text}")
+    }
+}

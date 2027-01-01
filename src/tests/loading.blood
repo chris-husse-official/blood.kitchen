@@ -1,0 +1,172 @@
+/// What `store.facts.load` leaves out, where the recorded facts have nothing that it could take by mistake.
+namespace tests.constraints
+
+/// This world, and what somebody did to it after that. `work` may write whatever it likes.
+priv fn in_world(w: World, more: str, work: lite.Db -> () from {} fails E) needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused, E } {
+    let s = store.Store.empty()?
+    defer s.close()
+    s.allow(flow.made.moves.all())?
+    std.test.assert_eq_str("the world", why_refused(s, w.sql(), ""), "")
+    std.test.assert_eq_str("and more", why_refused(s, more, ""), "")
+    s.db.runs_triggers(false)
+    s.db.script("BEGIN")?
+    defer { s.db.script("ROLLBACK") ?? () }
+    work(s.db)?
+}
+
+/// The facts of a ticket there.
+priv fn load_in(w: World, more: str, ticket: i64) -> flow.Facts needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails {
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let found: Option<flow.Facts> = .None
+    in_world(w, more) { db => found = .Some(store.facts.load(db, ticket, ["api", "web"])?) }?
+    found ?? fail store.facts.NoTicket { ticket }
+}
+
+priv fn conflict(epic: i64, solution: str) -> str {
+    finding(epic, NOW, [("protected", "'[\"a.md\"]'"), ("solution", solution.clone())])
+}
+
+test "facts: a finding counts for its open tickets, and a solved one says so" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let story = w.story(epic, at("cancelled"))
+        w.finding(story, [])
+        w.finding(epic, [])
+        let review = result(epic, "review", [("role", "'$PM'"), ("ok", "0"), ("sha", SHA.clone()), ("changed_tests", "'[]'")])
+        let f = load_in(w, "$review${conflict(epic, "NULL")}${conflict(epic, "'c9'")}", epic)?
+        assert [(one.id, one.unsolved) for one in f.findings] == [(2i64, false), (3i64, true), (4i64, false)]
+    }
+}
+
+/// The commit in which CI fixed something itself.
+priv fn fixed_by_ci(epic: i64, kind: str, ok: str, sha: str) -> str {
+    let its: Vec<(str, str)> = [("ok", ok.clone()), ("sha", "'$sha'"), ("small_fixes", "'[\"a typo\"]'")]
+    if kind == "review" {
+        its.push(("role", "'$DEV'"))
+        its.push(("changed_tests", "'[]'"))
+    }
+    result(epic, kind, its)
+}
+
+test "facts: an approval on the merge request counts until CI has fixed something" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let approval: Vec<(str, str)> = [("role", "'owner'"), ("ok", "1"), ("sha", "'c1'"), ("place", "'merge_request'")]
+        for (kind, ok, sha, comes_after, counts) in [
+            ("ci", "1", "c2", true, false)
+            ("ci", "1", "c1", true, true) // it approved that one
+            ("ci", "1", "c2", false, true) // that was there before
+            ("ci", "0", "c2", true, true) // nothing was fixed
+            ("review", "1", "c2", true, true)
+        ] {
+            let w = World.new()
+            let epic = w.epic(Ticket { state: "ci", approval: "merge_request" })
+            let (yes, fix) = (result(epic, "approval", approval), fixed_by_ci(epic, kind, ok, sha))
+            let f = load_in(w, if comes_after { "$yes$fix" } else { "$fix$yes" }, epic)?
+            assert f.on_merge_request.is_some() == counts
+        }
+    }
+}
+
+test "facts: only tasks are answered and wait for the worktree" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket { state: "blocked", came_from: .Some("in_progress") })
+        let task = w.task(epic, from("in_progress"))
+        let more = ""
+        for ticket in [epic, task] {
+            more.push(result(ticket, "reply", [("role", "'owner'"), ("text", "'So'"), ("question", of(ticket, "question"))]))
+            more.push("${event()}INSERT INTO llm_question (id, ticket, visit, about, transitions, given) VALUES ($NOW, $ticket, ${of(ticket, "visit")}, $NOW - 1, '[\"answered\"]', '{}');\n")
+            more.push("${event()}INSERT INTO llm_answer (id, question, answers) VALUES ($NOW, $NOW - 1, '{\"answered\": true}');\n")
+        }
+        assert load_in(w, more, task)?.answered == [task]
+    }
+}
+
+test "facts: what an epic was tested with is a commit" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        let f = load_in(w, "${event()}${is_main("m2")}", epic)?
+        assert f.main == .Some("m2")
+        assert f.tested_too == [] // somebody else moved it
+        let own = "DROP TRIGGER repository_is_merged;\n${in_main(epic, "api", false)}${is_main("m2")}"
+        assert load_in(w, own, epic)?.tested_too == ["m1"]
+    }
+}
+
+priv fn by(role: str) -> Vec<(str, str)> { [("role", "'$role'"), ("ok", "1"), ("sha", SHA.clone()), ("changed_tests", "'[]'")] }
+
+test "facts: the judgement of a story is the product manager's review that counts" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let story = w.story(epic, at("product_review"))
+        let _ = w.task(story, at("done"))
+        let good = result(epic, "review", by(PM))
+        assert load_in(w, good, story)?.judgement.is_some()
+        assert load_in(w, result(epic, "review", by(QA)), story)?.judgement.is_none()
+        assert load_in(w, result(epic, "review", over(by(PM), [("late", "1")])), story)?.judgement.is_none()
+        assert load_in(w, result(epic, "ci", over(by(PM), [("base", MAIN.clone())])), story)?.judgement.is_none()
+        // somebody pushed something, so it will be looked at again
+        let more: Vec<(str, str)> = [("came_from", "'product_review'"), ("question", asked(epic))]
+        let blocked = "${question(epic, "owner")}${take(epic, "interfered", "blocked", more)}"
+        assert load_in(w, "$good$blocked", story)?.judgement.is_none()
+        assert load_in(w, "$blocked$good", story)?.judgement.is_none() // and what comes in after that is about the old one
+    }
+}
+
+test "facts: failed merges of a task that came back are counted" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("release"))
+        let fails = result(task, "failure", [("text", "'No connection'")])
+        let late = result(task, "failure", [("text", "'No connection'"), ("late", "1")])
+        let back = "${loses(task, "%")}${take(task, "merge-failed", "in_progress", [])}"
+        assert load_in(w, "$fails$fails$late$back", task)?.counts.merges == 2
+        assert load_in(w, back, task)?.counts.merges == 0
+        // it's not about what went wrong in a review
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("code_review"))
+        let fails = result(task, "failure", [("text", "'No connection'")])
+        assert load_in(w, "$fails${take(task, "code-findings", "in_progress", [])}", task)?.counts.merges == 0
+    }
+}
+
+test "facts: what came too late or was given up isn't there" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        assert load_in(w, result(epic, "failure", [("text", "'No connection'"), ("late", "1")]), epic)?.results.is_empty()
+        let sent = "${event()}INSERT INTO outbox (id, event, kind, payload) VALUES ('merge', $NOW, 'merge', '{\"ticket\": $epic}');\n"
+        assert load_in(w, sent, epic)?.merging
+        assert !load_in(w, "${sent}UPDATE outbox SET given_up = $NOW;", epic)?.merging
+    }
+}
+
+test "facts: the suite counts until something is done in the release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (state, left) in [("release", 1u64), ("done", 0)] {
+            let w = World.new()
+            let epic = w.changes_two(at("release"), true, []).epic
+            let change = w.task(epic, Ticket { state: "release", kind: "change", repository: .Some("web") })
+            let ran = result(epic, "ci", [("ok", "1"), ("sha", SHA.clone()), ("base", MAIN.clone())])
+            let merged = if state == "done" { "${merge(change, [])}${take(change, "merged", "done", [])}" } else { sets(change, "requires_ci = 0") }
+            let other = take(w.next() - 2, "cancel", "cancelled", []) // the last merge, whose step says nothing about it
+            assert load_in(w, "$ran$merged${if state == "done" { "" } else { other }}", epic)?.results.len() == left
+        }
+    }
+}
+
+test "facts: an import holds others up until its epic is over" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (state, holds) in [("in_progress", true), ("done", false), ("cancelled", false)] {
+            let w = World.new()
+            let (first, other) = (w.epic(at(state)), w.epic(at("backlog")))
+            let f = load_in(w, "${event()}INSERT INTO approved_by_import VALUES ($first, $NOW, 1);", other)?
+            assert f.import_first.is_some() == holds
+        }
+    }
+}

@@ -1,0 +1,186 @@
+/// Reads what was written: threads, channels, the comments on tickets, and what is new for you.
+///
+/// It only needs a database, so it also works beside the swarm.
+namespace chat
+
+@derive(Eq, Show)
+pub struct Message {
+    pub id: i64
+    pub author: str
+    pub place: core.Place
+    pub text: str
+    pub replaces: Option<i64>
+    /// The latest correction of it.
+    pub replaced_by: Option<i64>
+    /// Who, and the emoji.
+    pub reactions: Vec<(str, str)>
+    /// The employees that had to wake up for it, by a tag or for another reason.
+    pub woken: Vec<str>
+    pub at: std.time.Timestamp
+    /// What a ticket waited for.
+    pub used_as: Option<core.UsedAs> = .None
+    /// That ticket. It can be one below the epic that the message is on.
+    pub used_for: Option<i64> = .None
+    /// The number of the news it's from, when it was asked on the epic's merge request.
+    pub news: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Thread {
+    pub first: Message
+    /// The first one again when nobody has answered.
+    pub last: Message
+    pub answers: i64
+}
+
+// ---- the queries ----------------------------------------------------------------------------------------------------
+
+namespace chat.reading
+
+const ALL: str = """
+    SELECT m.id, m.author, m.channel, m.thread, m.ticket, m.text, m.replaces,
+      (SELECT max(id) FROM chat_message WHERE replaces = m.id), v.at, m.used_as, r.ticket, m.news
+    FROM chat_message m JOIN event v ON v.id = m.id LEFT JOIN result r ON r.id = m.id
+    """
+/// There can be more numbers than a query may have values.
+const AMONG: str = "IN (SELECT value FROM json_each(?))"
+
+/// The thread or the ticket it's in. None: there is no such message.
+pub fn place_of(db: lite.Db, message: i64) -> Option<core.Place> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT channel, thread, ticket FROM chat_message WHERE id = ?", [.Int(message)])?
+    if rows.is_empty() { .None } else { .Some(place(rows[0], 0)) }
+}
+
+/// From the three columns that begin there.
+pub fn place(row: lite.Row, at: u64) -> core.Place {
+    core.Place { channel: row.maybe_text(at), thread: row.maybe_int(at + 1), ticket: row.maybe_int(at + 2) }
+}
+
+/// The column that says which messages are there, and its value.
+pub fn column(place: core.Place) -> (str, lite.Val) {
+    if place.ticket is .Some(ticket) { return ("ticket", .Int(ticket)) }
+    ("thread", if place.thread is .Some(thread) { .Int(thread) } else { .Null })
+}
+
+/// All of a thread, of a ticket's comments, or of a whole channel, the first one first.
+pub fn messages(db: lite.Db, place: core.Place) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    if place.ticket.is_none() && place.thread.is_none() {
+        return those(db, "WHERE m.channel = ?", [if place.channel is .Some(name) { .Text(name.clone()) } else { .Null }])?
+    }
+    let (which, number) = column(place)
+    those(db, "WHERE m.$which = ?", [number])?
+}
+
+/// What others have written on a ticket since this event, but for what you're told.
+pub fn written_on(db: lite.Db, ticket: i64, after: i64, reader: str) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    those(db, "WHERE m.ticket = ? AND m.id > ? AND m.author <> ? AND m.told IS NULL", [.Int(ticket), .Int(after), .Text(reader.clone())])?
+}
+
+/// The ones where somebody wrote last, the latest first.
+pub fn threads(db: lite.Db, channel: str, last: i64) -> Vec<chat.Thread> needs { lite.Sqlite } fails { lite.Refused } {
+    let there = db.rows("""
+        SELECT thread, max(id), count(*) - 1 FROM chat_message WHERE channel = ?
+        GROUP BY thread ORDER BY max(id) DESC LIMIT ?
+        """, [.Text(channel.clone()), .Int(last)])?
+    let numbers: Vec<i64> = []
+    for row in there {
+        numbers.push(row.int(0))
+        numbers.push(row.int(1))
+    }
+    let found = by_number(db, numbers)?
+    let all: Vec<chat.Thread> = []
+    for row in there {
+        if found.find({ one => one.id == row.int(0) }) is .Some(first) && found.find({ one => one.id == row.int(1) }) is .Some(latest) {
+            all.push(chat.Thread { first, last: latest, answers: row.int(2) })
+        }
+    }
+    all
+}
+
+/// What others wrote behind the point up to which you have read, in every channel and on every ticket.
+pub fn new_for_you(db: lite.Db) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    those(db, """
+        LEFT JOIN chat_seen s ON s.thread = m.thread OR s.ticket = m.ticket
+        WHERE m.author <> ? AND m.id > coalesce(s.until, 0)
+        """, [.Text(chat.HUMAN.clone())])?
+}
+
+/// Those that come from this thread or from this ticket, the first one first.
+pub fn linked_epics(db: lite.Db, place: core.Place) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT e.epic FROM chat_epic e JOIN chat_message m ON m.id = e.message
+        WHERE m.thread = ? OR m.ticket = ? ORDER BY e.epic
+        """, [maybe(place.thread), maybe(place.ticket)])?
+    [row.int(0) for row in rows]
+}
+
+pub fn maybe(number: Option<i64>) -> lite.Val { if number is .Some(n) { .Int(n) } else { .Null } }
+
+/// What applies to every employee, the first one first. Of one that was corrected only the latest version.
+pub fn instructions(db: lite.Db) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let first: Map<i64, i64> = Map.new() // of each message the one that its corrections began with
+    let latest: Vec<(i64, str)> = [] // by that one
+    for row in db.rows("SELECT id, replaces, text FROM chat_message WHERE channel = ? ORDER BY id", [.Text(chat.INSTRUCTIONS.clone())])? {
+        let its = row.int(0)
+        if row.maybe_int(1) is .Some(before) { its = first.get_cloned(before) ?? before }
+        first.insert(row.int(0), its)
+        latest.retain { one => one.0 != its } // so the order is that of the latest versions
+        latest.push((its, row.text(2)))
+    }
+    [one.1.clone() for one in latest]
+}
+
+/// Numbers as a query takes them.
+pub fn listed(numbers: Vec<i64>) -> lite.Val { .Text("[${std.text.join(["$n" for n in numbers], ", ")}]") }
+
+/// Those of them that are there, by their numbers.
+pub fn by_number(db: lite.Db, numbers: Vec<i64>) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    those(db, "WHERE m.id $AMONG", [listed(numbers)])?
+}
+
+pub fn one_of(db: lite.Db, number: i64) -> Option<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    by_number(db, [number])?.get_cloned(0)
+}
+
+priv fn used(word: Option<str>) -> Option<core.UsedAs> {
+    match word ?? "" {
+        "agreement" => .Some(.Agreement)
+        "approval" => .Some(.Approval)
+        "answer" => .Some(.Answer)
+        _ => .None
+    }
+}
+
+/// A moment as it's saved.
+pub fn moment(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 } }
+
+priv fn those(db: lite.Db, which: str, values: Vec<lite.Val>) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<chat.Message> = []
+    let places: Map<i64, u64> = Map.new()
+    for row in db.rows("$ALL $which ORDER BY m.id", values)? {
+        places.insert(row.int(0), all.len())
+        all.push(chat.Message {
+            id: row.int(0)
+            author: row.text(1)
+            place: place(row, 2)
+            text: row.text(5)
+            replaces: row.maybe_int(6)
+            replaced_by: row.maybe_int(7)
+            reactions: []
+            woken: []
+            at: moment(row.text(8))
+            used_as: used(row.maybe_text(9))
+            used_for: row.maybe_int(10)
+            news: row.maybe_int(11)
+        })
+    }
+    if all.is_empty() { return all }
+    let numbers = listed([one.id for one in all])
+    for row in db.rows("SELECT message, author, emoji FROM chat_reaction WHERE message $AMONG", [numbers.clone()])? {
+        if places.get_cloned(row.int(0)) is .Some(at) { all[at].reactions.push((row.text(1), row.text(2))) }
+    }
+    for row in db.rows("SELECT message, employee FROM chat_wake WHERE dropped IS NULL AND message $AMONG", [numbers])? {
+        if places.get_cloned(row.int(0)) is .Some(at) { all[at].woken.push(row.text(1)) }
+    }
+    all
+}

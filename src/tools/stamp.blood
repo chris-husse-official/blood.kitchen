@@ -1,0 +1,71 @@
+/// The files that a part of a gate reads, and their contents as hashes.
+namespace tools.stamp
+
+/// The files that these patterns name now, from this folder, each once and sorted. `*` is a part of a name, and `**` any
+/// folders or none. Neither names what begins with a dot.
+pub fn files(root: str, patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for pattern in patterns { below(root, "", pattern.split("/"), 0, mut out)? }
+    out.to_vec_cloned()
+}
+
+priv fn below(root: str, folder: str, steps: Vec<str>, at: u64, mut out: std.BTreeSet<str>) needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let here = std.path.join(root, folder)
+    let step = steps[at]
+    let is_last = at + 1 == steps.len()
+    if step == "**" {
+        below(root, folder, steps, at + 1, mut out)?
+        for name in tools.names_in(here)? {
+            if !name.starts_with(".") && sys.is_folder(std.path.join(here, name)) { below(root, joined(folder, name), steps, at, mut out)? }
+        }
+        return
+    }
+    let names: Vec<str> = if step.contains("*") {
+        [name.clone() for name in tools.names_in(here)? if fits(name, step) && (!name.starts_with(".") || step.starts_with("."))]
+    } else { [step.clone()] }
+    for name in names {
+        let path = std.path.join(here, name)
+        if is_last { if tools.is_file(path) { out.insert(joined(folder, name)) } } else if sys.leads_to(path) == .Folder {
+            below(root, joined(folder, name), steps, at + 1, mut out)?
+        }
+    }
+}
+
+priv fn joined(folder: str, name: str) -> str { if folder.is_empty() { name.clone() } else { "$folder/$name" } }
+
+/// Whether this name is as the pattern says. `*` stands for any characters or none.
+pub fn fits(name: str, pattern: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return name == pattern }
+    let last = parts[parts.len() - 1]
+    if !name.starts_with(parts[0]) || !name.ends_with(last) || name.len() < parts[0].len() + last.len() { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() - 1 {
+        let found = name.find_from(parts[i], at) catch { NotFound { .. } => return false }
+        at = found + parts[i].len()
+    }
+    at + last.len() <= name.len()
+}
+
+pub fn hash(bytes: [u8]) -> str { std.text.to_hex(std.crypto.sha256(bytes).to_vec()) }
+
+/// The hashes of files, each read only once however many parts read it.
+pub struct Hashes { priv root: str, priv known: Map<str, str> }
+
+pub fn Hashes.of(root: str) -> Hashes { Hashes { root: root.clone(), known: Map.new() } }
+
+pub fn Hashes.file(mut h: Hashes, name: str) -> str needs { std.sys.Fs } fails { tools.Failed } {
+    if h.known.get_cloned(name) is .Some(it) { return it }
+    let bytes = sys.read(std.path.join(h.root, name)) catch { e => fail tools.failed(e) }
+    let it = hash(bytes)
+    h.known.insert(name.clone(), it.clone())
+    it
+}
+
+/// A hash of the names and contents of all these files, so that a change while a part runs is noticed.
+pub fn digest(root: str, patterns: Vec<str>) -> str needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let h = Hashes.of(root)
+    let whole = ""
+    for name in files(root, patterns)? { whole.push("$name\0${h.file(name)?}\n") }
+    hash(std.bytes.of_str(whole))
+}

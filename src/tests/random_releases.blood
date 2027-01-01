@@ -1,0 +1,536 @@
+/// Releases in which anything happens at any time. Whatever that is, an epic is only done when everything that was changed for
+/// it is in main, and the swarm merges nothing there that hasn't passed.
+namespace tests.random_releases
+
+const PM: str = tests.play.PM
+const DEV: str = tests.play.DEV
+const QA: str = tests.play.QA
+const CI: str = tests.play.CI
+const OWNER: str = tests.play.OWNER
+const SWARM: str = tests.play.SWARM
+
+const REPOSITORIES: [str; 4] = ["api", "web", "app", "gates"]
+const SURPRISES: u64 = 60 // so many things happen before only the usual ones do
+const LONGEST: u64 = 60
+
+bundle Needed = { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts }
+
+/// What everybody hands in, and beside it which changes are in which repository, and in its main. What the swarm refuses
+/// isn't there. A part is a task that changes something, by its number. One of the epic's branches has it, in the repository
+/// where its coder worked.
+struct Release {
+    epic: i64
+    branch: Map<str, Vec<i64>>
+    main: Map<str, Vec<i64>>
+    /// What the suite saw last, unless it failed.
+    passed: Map<str, Vec<i64>>
+    /// What the run of the suite that goes on now looks at.
+    tested: Map<str, Vec<i64>>
+    /// The work of that run.
+    runs: Option<i64>
+    /// The repository whose merge has begun.
+    sending: Option<str>
+    worked_in: Map<i64, str>
+    /// The commit of main.
+    version: str
+    number: i64
+    /// The last things that were taken, for whoever looks why it failed.
+    said: Vec<str>
+}
+
+/// A task of the epic itself.
+struct Its { task: i64, kind: str, repository: str, state: str }
+
+fn picked<T: Clone>(mut chance: std.rand.Rng, all: [T]) -> T { all[chance.below(all.len())].clone() }
+
+fn often(mut chance: std.rand.Rng, part: f64) -> bool { chance.unit() < part }
+
+fn put(mut all: Map<str, Vec<i64>>, name: str, part: i64) {
+    let its = all.get_cloned(name) ?? []
+    if !its.contains(part) { its.push(part) }
+    its.sort()
+    all.insert(name.clone(), move its)
+}
+
+fn parts(all: Map<str, Vec<i64>>, name: str) -> Vec<i64> { all.get_cloned(name) ?? [] }
+
+fn names(all: Map<str, Vec<i64>>) -> Vec<str> {
+    let found = all.keys_view().to_vec()
+    found.sort()
+    found
+}
+
+fn begun(seed: u64, mut chance: std.rand.Rng) -> (tests.play.Running, Release) needs { Needed } fails { lite.Refused } {
+    let four = REPOSITORIES.to_vec()
+    chance.shuffle(mut four)
+    four.truncate(2 + chance.below(3))
+    let w = tests.constraints.World.new()
+    let approval = picked(mut chance, ["none", "none", "owner", "merge_request"])
+    let epic = w.epic(tests.constraints.Ticket { state: "code_review", approval })
+    let story = w.story(epic, tests.play.at("done"))
+    let branch: Map<str, Vec<i64>> = Map.new()
+    for one in four {
+        let task = w.task(story, tests.constraints.Ticket { state: "done", repository: .Some(one.clone()) })
+        put(mut branch, one, task)
+    }
+    let r = tests.play.with_repositories(w, REPOSITORIES.to_vec())?
+    errdefer r.close()
+    let _ = r.hand { move id => .MainMoved(core.MainMoved { id, sha: tests.play.MAIN.clone() }) }?
+    let its = Release {
+        epic, branch, main: Map.new(), passed: Map.new(), tested: Map.new(), runs: .None, sending: .None, worked_in: Map.new(), version: tests.play.MAIN.clone(), number: 0
+        said: ["release $seed"]
+    }
+    (r, its)
+}
+
+/// Whether it was taken.
+fn hand(mut r: tests.play.Running, mut its: Release, make: (move str) -> core.Input) -> bool needs { Needed } fails { lite.Refused } {
+    its.number += 1
+    let given = make("random-${its.number}")
+    let taken = true
+    let _ = r.c.hand_in(given) catch {
+        core.NotAllowed { .. } => {
+            taken = false
+            0i64
+        }
+        _ => ?
+    }
+    if taken { its.said.push("$given") }
+    taken
+}
+
+fn new_id(mut its: Release, begins: str) -> str {
+    its.number += 1
+    "$begins-${its.number}"
+}
+
+fn tasks(r: tests.play.Running, its: Release) -> Vec<Its> needs { Needed } fails { lite.Refused } {
+    let rows = r.c.store.db.rows("SELECT t.id, p.kind, coalesce(p.repository, ''), t.state FROM ticket t JOIN current_place p ON p.task = t.id WHERE t.parent = ? ORDER BY t.id", [.Int(its.epic)])?
+    [Its { task: row.int(0), kind: row.text(1), repository: row.text(2), state: row.text(3) } for row in rows]
+}
+
+fn some(r: tests.play.Running, mut chance: std.rand.Rng, its: Release, kinds: Vec<str>, states: Vec<str>) -> Option<Its> needs { Needed } fails { lite.Refused } {
+    let there = tasks(r, its)?.filter { one => kinds.contains(one.kind) && states.contains(one.state) }
+    if there.is_empty() { return .None }
+    let at = chance.below(there.len())
+    .Some(Its { task: there[at].task, kind: there[at].kind.clone(), repository: there[at].repository.clone(), state: there[at].state.clone() })
+}
+
+fn change() -> Vec<str> { ["change", "work"] }
+
+fn state(r: tests.play.Running, its: Release) -> str needs { Needed } fails { lite.Refused } { r.state(its.epic)? }
+
+fn is_over(r: tests.play.Running, its: Release) -> bool needs { Needed } fails { lite.Refused } {
+    let now = state(r, its)?
+    now == "done" || now == "cancelled"
+}
+
+/// Who has to do something for it, when nobody does yet.
+fn acts(r: tests.play.Running, ticket: i64) -> str needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    for one in r.c.waiting()? { if one.ticket == ticket { return one.role.clone() ?? "" } }
+    ""
+}
+
+// ---- what usually happens -------------------------------------------------------------------------------------------
+
+/// One thing that brings the release on, tried in any order.
+fn usual(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let ways: Vec<str> = ["review", "suite", "merge", "wait", "build", "answer", "approve", "fix"]
+    chance.shuffle(mut ways)
+    for way in ways {
+        does(mut r, mut chance, mut its, way)?
+        settles(mut r, mut chance, mut its)?
+    }
+}
+
+fn does(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release, way: str) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let epic = its.epic
+    match way {
+        "review" => {
+            for role in [PM, DEV, QA] {
+                let _ = hand(mut r, mut its) { move id => .Review(core.Review { id, ticket: epic, role: role.clone(), sha: "c1" }) }?
+                let _ = r.run()?
+            }
+        }
+        "suite" => {
+            suite_begins(mut r, mut its)?
+            suite_ends(mut r, mut chance, mut its, true)?
+        }
+        "suite begins" => suite_begins(mut r, mut its)?
+        "suite ends" => suite_ends(mut r, mut chance, mut its, false)?
+        "merge" => {
+            begins(mut r, mut its)?
+            lands(mut r, mut its)?
+        }
+        "begin" => begins(mut r, mut its)?
+        "land" => lands(mut r, mut its)?
+        "fail" => {
+            if its.sending.is_none() { return }
+            let is_taken = hand(mut r, mut its) { move id => .FailedTry(core.FailedTry { id, ticket: epic, role: CI.clone(), text: "No answer" }) }?
+            if is_taken { over(r, mut its)? }
+        }
+        "wait" => {
+            if some(r, mut chance, its, ["wait"], ["ready"])? is .Some(one) { let _ = hand(mut r, mut its) { move id => .WaitOver(core.WaitOver { id, ticket: one.task }) }? }
+        }
+        "build" => builds(mut r, mut chance, mut its)?
+        "build on" => builds_on(mut r, mut chance, mut its)?
+        "answer" => {
+            let blocked: Vec<i64> = [epic]
+            for one in tasks(r, its)? { if one.state == "blocked" { blocked.push(one.task) } }
+            for ticket in blocked { let _ = hand(mut r, mut its) { move id => .Reply(core.Reply { id, ticket, role: OWNER.clone(), text: "Go on" }) }? }
+        }
+        "approve" => {
+            let _ = hand(mut r, mut its) { move id => .Approval(core.Approval { id, ticket: epic, text: "Yes" }) }?
+            let _ = hand(mut r, mut its) { move id => .MrApprovals(core.MrApprovals { id, ticket: epic, sha: "c1", needed: false }) }?
+            let _ = hand(mut r, mut its) { move id => .MrReviewWithdrawn(core.MrReviewWithdrawn { id, ticket: epic, author: "Eve" }) }?
+        }
+        "fix" => fixes(mut r, mut chance, mut its)?
+        "request" => requests(mut r, mut chance, mut its)?
+        "push" => {
+            if often(mut chance, 0.5) {
+                let (where_, commit) = (picked(mut chance, names(its.branch)), new_id(mut its, "c"))
+                let _ = hand(mut r, mut its) {
+                    move id => .MrInterfered(core.MrInterfered { id, ticket: epic, what: .Commits, by: "Ben", commit: .Some(commit.clone()), commits: ["Fix"], repository: .Some(where_.clone()) })
+                }?
+            }
+        }
+        "by hand" => by_hand(mut r, mut chance, mut its)?
+        "main moves" => {
+            if often(mut chance, 0.4) {
+                let sha = moved(mut its)
+                let _ = hand(mut r, mut its) { move id => .MainMoved(core.MainMoved { id, sha: sha.clone() }) }?
+            }
+        }
+        "ask" => asks(mut r, mut chance, mut its)?
+        "pass on" => {
+            if some(r, mut chance, its, change(), ["blocked"])? is .Some(one) {
+                let (by, to) = if often(mut chance, 0.5) { (DEV, OWNER) } else { (OWNER, DEV) }
+                passes_on(mut r, mut its, one.task, by, to, "Your turn")?
+            }
+        }
+        "replan" => replans(mut r, mut chance, mut its)?
+        "replace" => {
+            let kinds: Vec<str> = if often(mut chance, 0.5) { change() } else { ["merge"] }
+            if some(r, mut chance, its, kinds, ["ready", "blocked"])? is .Some(one) {
+                let plan = core.TaskPlan { title: "Another", text: "", repository: anywhere(mut chance) }
+                let _ = hand(mut r, mut its) { move id => .ReplaceTask(core.ReplaceTask { id, ticket: one.task, text: "No", tasks: [plan.clone()] }) }?
+            }
+        }
+        "cancel" => { if often(mut chance, 0.1) { let _ = hand(mut r, mut its) { move id => .Cancel(core.Cancel { id, ticket: epic, knows_what_stays: true }) }? } }
+        "die" => r.restart()? // nothing of the core outlives that but what is saved
+        _ => { assert way == "something that somebody does" }
+    }
+}
+
+/// Before the first merge, what was found is planned as follow-ups, and main comes in after them.
+fn fixes(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    if state(r, its)? != "in_progress" { return }
+    let epic = its.epic
+    let plans: Vec<core.TaskPlan> = []
+    for row in r.c.store.db.rows("SELECT id, coalesce(repository, '') FROM open_finding WHERE ticket = ?", [.Int(epic)])? {
+        let repository = if row.text(1).is_empty() { anywhere(mut chance) } else { row.text(1) }
+        plans.push(core.TaskPlan { title: "Fix it", text: "", fixes: [row.int(0)], repository })
+    }
+    if !plans.is_empty() { let _ = hand(mut r, mut its) { move id => .Plan(core.Plan { id, ticket: epic, tasks: plans.clone() }) }? }
+    builds(mut r, mut chance, mut its)?
+    let base = its.version.clone()
+    let _ = hand(mut r, mut its) { move id => .MainBroughtIn(core.MainBroughtIn { id, ticket: epic, ok: true, base: base.clone(), sha: .Some("c1") }) }?
+}
+
+fn suite_begins(mut r: tests.play.Running, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.run()?
+    let epic = its.epic
+    if acts(r, epic)? != CI { return }
+    let is_taken = hand(mut r, mut its) { move id => .TakeWork(core.TakeWork { id, ticket: epic, role: CI.clone(), employee: "Cy" }) }?
+    if is_taken {
+        its.tested = its.branch.clone()
+        its.runs = .Some(number(r, "SELECT max(id) FROM work WHERE ticket = $epic")?)
+    }
+}
+
+fn number(r: tests.play.Running, sql: str) -> i64 needs { Needed } fails { lite.Refused } { std.num.parse_i64(r.one(sql)?) ?? 0 }
+
+/// It passes, or finds something now and then. The run can also have been stopped, and says so too late.
+fn suite_ends(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release, always: bool) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(work) = its.runs else { return }
+    let ok = always || often(mut chance, 0.8)
+    let where_: Option<str> = if often(mut chance, 0.2) { .None } else { .Some(picked(mut chance, names(its.branch))) }
+    let findings: Vec<core.Problem> = if ok { [] } else { [core.Problem { what: "wrong", place: "here", fix: "so", repository: where_ }] }
+    let (epic, sha, base) = (its.epic, new_id(mut its, "c"), its.version.clone())
+    let is_taken = hand(mut r, mut its) {
+        move id => .CiResult(core.CiResult { id, ticket: epic, ok, sha: sha.clone(), base: .Some(base.clone()), work: .Some(work), employee: .Some("Cy"), findings: findings.clone() })
+    }?
+    if is_taken && number(r, "SELECT late FROM result ORDER BY id DESC LIMIT 1")? == 0 { its.passed = if ok { its.tested.clone() } else { Map.new() } }
+    its.runs = .None
+}
+
+/// The swarm asks what comes next, as the runner does.
+fn begins(mut r: tests.play.Running, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.run()?
+    if its.sending.is_some() { return }
+    for one in tasks(r, its)? {
+        if one.kind != "merge" || one.state != "ready" || acts(r, one.task)? != SWARM { continue }
+        let _ = r.c.send(new_id(mut its, "merge"), "merge", its.epic, [("repository", lite.text(one.repository))])?
+        its.said.push("The merge of ${one.repository} begins")
+        its.sending = .Some(one.repository.clone())
+        return
+    }
+}
+
+/// It's in main, whatever happened since it was sent.
+fn lands(mut r: tests.play.Running, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(where_) = its.sending.clone() else { return }
+    if parts(its.passed, where_) != parts(its.branch, where_) { fails_with(its, "$where_ hasn't passed like that") }
+    let (epic, sha) = (its.epic, moved(mut its))
+    let is_taken = hand(mut r, mut its) { move id => .RepositoryMerged(core.RepositoryMerged { id, ticket: epic, repository: where_.clone(), sha: sha.clone() }) }?
+    if !is_taken { fails_with(its, "$where_ is in main already") }
+    its.main.insert(where_.clone(), parts(its.branch, where_))
+    over(r, mut its)?
+}
+
+fn over(r: tests.play.Running, mut its: Release) needs { Needed } fails { lite.Refused } {
+    its.sending = .None
+    for one in r.c.sending("merge")? { r.c.sent(one.id)? }
+}
+
+fn moved(mut its: Release) -> str {
+    its.version = new_id(mut its, "m")
+    its.version.clone()
+}
+
+fn builds(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    for _ in 0..6 {
+        builds_on(mut r, mut chance, mut its)?
+        let _ = r.run()?
+    }
+}
+
+/// One step of a task: a coder takes it, builds it, it's reviewed, and merged into the epic's branch.
+fn builds_on(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let goes_on = some(r, mut chance, its, change(), ["in_progress", "code_review", "qa_review", "release"])?
+    let .Some(one) = if goes_on.is_some() { goes_on } else { some(r, mut chance, its, change(), ["ready"])? } else { return }
+    let (task, sha) = (one.task, "c-${one.task}")
+    match one.state {
+        "ready" => { let _ = hand(mut r, mut its) { move id => .TakeWork(core.TakeWork { id, ticket: task, role: "coder", employee: "Ada" }) }? }
+        "in_progress" => {
+            its.worked_in.insert(task, one.repository.clone()) // a changed plan can say another one before the release
+            let _ = hand(mut r, mut its) { move id => .Commit(core.Commit { id, ticket: task, sha: sha.clone(), branch: "task-$task" }) }?
+            let _ = hand(mut r, mut its) { move id => .CheckResult(core.CheckResult { id, ticket: task, ok: true, sha: .Some(sha.clone()) }) }?
+        }
+        "code_review" => { let _ = hand(mut r, mut its) { move id => .Review(core.Review { id, ticket: task, role: DEV.clone(), sha: sha.clone() }) }? }
+        "qa_review" => {
+            let wrong = core.Problem { what: "wrong", place: "here", fix: "so", needs_plan: often(mut chance, 0.5) }
+            let findings: Vec<core.Problem> = if often(mut chance, 0.2) { [wrong] } else { [] }
+            let _ = hand(mut r, mut its) { move id => .Review(core.Review { id, ticket: task, role: QA.clone(), sha: sha.clone(), findings: findings.clone() }) }?
+        }
+        _ => { let _ = hand(mut r, mut its) { move id => .MergeResult(core.MergeResult { id, ticket: task, ok: true, sha: .Some(sha.clone()), merged: .Some(sha.clone()), role: SWARM.clone() }) }? }
+    }
+}
+
+/// Until the first repository is in main, since most of what can go wrong is after that.
+fn starts(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    plans(mut r, mut chance, mut its)?
+    for way in ["review", "suite", "approve", "suite", "merge"] {
+        does(mut r, mut chance, mut its, way)?
+        r.says = Map.new()
+        r.says.insert("changes-wanted", false)
+        let _ = r.run()?
+    }
+}
+
+// ---- what else can happen -------------------------------------------------------------------------------------------
+
+/// Each with how often it does.
+const WAYS: [(str, u64); 21] = [
+    ("build on", 8), ("wait", 2), ("suite begins", 3), ("suite ends", 4), ("begin", 3), ("land", 3), ("fail", 1), ("request", 4), ("push", 1), ("by hand", 1), ("main moves", 1)
+    ("ask", 3), ("pass on", 3), ("replan", 5), ("replace", 1), ("answer", 1), ("approve", 3), ("fix", 1), ("review", 1), ("cancel", 1), ("die", 1)
+]
+
+fn surprises(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let all: Vec<str> = []
+    for one in WAYS { for _ in 0..one.1 { all.push(one.0.clone()) } }
+    let way = picked(mut chance, all)
+    does(mut r, mut chance, mut its, way)?
+}
+
+fn anywhere(mut chance: std.rand.Rng) -> str { REPOSITORIES[chance.below(4)].clone() }
+
+fn step(title: str, kind: flow.Kind, repository: str, after: Vec<i64>) -> core.TaskPlan {
+    core.TaskPlan { title: title.clone(), text: "Is it?", kind, repository: repository.clone(), after: after.clone() }
+}
+
+/// Waits and changes before some of the merges, which come one after the other or beside each other.
+fn plans(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let any_order = names(its.branch)
+    chance.shuffle(mut any_order)
+    let order: Vec<str> = [any_order[0].clone()]
+    let rest = [any_order[i].clone() for i in 1..any_order.len()]
+    if rest.contains("gates") { order.push("gates") } // those right after the first one
+    for one in rest { if one != "gates" { order.push(one.clone()) } }
+    let all: Vec<core.TaskPlan> = [step("Merge ${order[0]}", .Merge, order[0], [])]
+    let first = 0i64
+    for i in 1..order.len() {
+        let where_ = order[i].clone()
+        let on = if often(mut chance, 0.5) { first } else { all.len().to_i64() - 1 }
+        if where_ != "gates" && often(mut chance, 0.5) {
+            all.push(step("Published", .Wait, "", [on]))
+            on = all.len().to_i64() - 1
+        }
+        if where_ != "gates" && often(mut chance, 0.5) {
+            all.push(step("Change $where_", .Change, where_, [on]))
+            on = all.len().to_i64() - 1
+        }
+        all.push(step("Merge $where_", .Merge, where_, [on]))
+        if where_ == "gates" { first = all.len().to_i64() - 1 }
+    }
+    let epic = its.epic
+    let _ = hand(mut r, mut its) { move id => .Plan(core.Plan { id, ticket: epic, tasks: all.clone() }) }?
+}
+
+fn passes_on(mut r: tests.play.Running, mut its: Release, task: i64, by: str, to: str, text: str) needs { Needed } fails { lite.Refused } {
+    let _ = hand(mut r, mut its) { move id => .PassOn(core.PassOn { id, ticket: task, role: by.clone(), to: to.clone(), text: text.clone() }) }?
+}
+
+/// The dev lead changes the plan of a change that is stuck, also to another repository.
+fn replans(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(one) = some(r, mut chance, its, change(), ["blocked"])? else { return }
+    if often(mut chance, 0.5) { // you agree
+        passes_on(mut r, mut its, one.task, DEV, OWNER, "It needs more")?
+        passes_on(mut r, mut its, one.task, OWNER, DEV, "Yes, do that")?
+    }
+    let repository = picked(mut chance, ["", one.repository.clone(), anywhere(mut chance)])
+    let builds_on: Vec<i64> = []
+    for other in tasks(r, its)? { if other.state == "done" && often(mut chance, 0.3) { builds_on.push(other.task) } }
+    let plan = core.TaskPlan { title: "Do it differently", text: "More", repository, builds_on }
+    let _ = hand(mut r, mut its) { move id => .Reply(core.Reply { id, ticket: one.task, role: DEV.clone(), text: "Like this", plan: .Some(plan.clone()) }) }?
+}
+
+fn asks(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let asked = picked(mut chance, [DEV.clone(), DEV.clone(), OWNER.clone()])
+    let epic = its.epic
+    if some(r, mut chance, its, change(), ["in_progress"])? is .Some(one) {
+        let _ = hand(mut r, mut its) { move id => .Ask(core.Ask { id, ticket: one.task, role: "coder", asked: asked.clone(), text: "How?" }) }?
+    } else if its.sending.is_none() && often(mut chance, 0.2) {
+        let _ = hand(mut r, mut its) { move id => .Ask(core.Ask { id, ticket: epic, role: CI.clone(), asked: OWNER.clone(), text: "How?" }) }?
+    }
+}
+
+fn requests(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let (epic, repository) = (its.epic, picked(mut chance, names(its.branch)))
+    if often(mut chance, 0.3) {
+        let _ = hand(mut r, mut its) { move id => .MrComment(core.MrComment { id, ticket: epic, author: "Eve", text: "Blue", repository: .Some(repository.clone()) }) }?
+        return
+    }
+    let text = picked(mut chance, ["Blue", "Blue", ""])
+    let _ = hand(mut r, mut its) {
+        move id => .MrChangesRequested(core.MrChangesRequested { id, ticket: epic, author: "Eve", text: text.clone(), repository: .Some(repository.clone()), size: .Some(.Small) })
+    }?
+}
+
+/// Ben merges a repository as it is now. That is in main also when the swarm doesn't want to know.
+fn by_hand(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let where_ = picked(mut chance, names(its.branch))
+    if !often(mut chance, 0.3) || its.sending == .Some(where_.clone()) || parts(its.main, where_) == parts(its.branch, where_) { return }
+    let (epic, sha, main) = (its.epic, new_id(mut its, "c"), moved(mut its))
+    let is_taken = hand(mut r, mut its) {
+        move id => .RepositoryMerged(core.RepositoryMerged { id, ticket: epic, repository: where_.clone(), sha: sha.clone(), main: .Some(main.clone()), by_hand: true, by: .Some("Ben") })
+    }?
+    if !is_taken { fails_with(its, "$where_ was merged by hand") }
+    its.main.insert(where_.clone(), parts(its.branch, where_))
+}
+
+// ---- playing --------------------------------------------------------------------------------------------------------
+
+/// What a model has to decide is decided in any way. Then what was built is on the epic's branch.
+fn settles(mut r: tests.play.Running, mut chance: std.rand.Rng, mut its: Release) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    if often(mut chance, 0.8) {
+        r.says = Map.new()
+        for name in ["changes-wanted", "changes-wanted-half-way", "drop-wanted", "mr-findings-half-way"] { r.says.insert(name.clone(), often(mut chance, 0.5)) }
+        let _ = r.run()?
+    } else { // something else comes in first
+        let some = [one.task for one in tasks(r, its)? if one.state == "ready"]
+        some.push(its.epic)
+        let _ = r.c.step_once(picked(mut chance, some))?
+    }
+    for one in tasks(r, its)? {
+        if one.state == "done" && change().contains(one.kind) && its.worked_in.get_cloned(one.task) is .Some(where_) { put(mut its.branch, where_, one.task) }
+    }
+    if state(r, its)? != "done" { return }
+    for name in names(its.branch) { if parts(its.branch, name) != parts(its.main, name) { fails_with(its, "$name isn't in main as it is") } }
+}
+
+fn fails_with(its: Release, why: str) needs { std.test.Asserts } {
+    let from = if its.said.len() > 40 { its.said.len() - 40 } else { 0 }
+    std.test.assert_eq_str("${its.said[0]}: $why", std.text.join([its.said[i].clone() for i in from..its.said.len()], "\n"), "")
+}
+
+/// How it ended.
+fn play(seed: u64) -> str needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let chance = std.rand.seeded(seed)
+    let (r, its) = begun(seed, mut chance)?
+    defer r.close()
+    if often(mut chance, 0.8) { starts(mut r, mut chance, mut its)? }
+    for _ in 0..SURPRISES {
+        if is_over(r, its)? { break }
+        surprises(mut r, mut chance, mut its)?
+        settles(mut r, mut chance, mut its)?
+    }
+    for _ in 0..LONGEST {
+        if is_over(r, its)? { break }
+        usual(mut r, mut chance, mut its)?
+    }
+    if !is_over(r, its)? { fails_with(its, "it never ends: ${state(r, its)?}") }
+    state(r, its)?
+}
+
+/// Every one of them comes to an end, and nearly all of them in main.
+fn all_of(from: u64, to: u64) needs { Needed } fails { lite.Refused, store.facts.NoTicket } {
+    let done = 0u64
+    for seed in from..to { if play(seed)? == "done" { done += 1 } }
+    assert done * 2 > to - from
+}
+
+// one test each, so that they run at the same time
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: one release" { provide { std.sys.Host, lite.Sqlite } { all_of(0, 1)? } }
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: another release" { provide { std.sys.Host, lite.Sqlite } { all_of(1, 2)? } }
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: a third release" { provide { std.sys.Host, lite.Sqlite } { all_of(2, 3)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 3 to 19" { provide { std.sys.Host, lite.Sqlite } { all_of(3, 20)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 20 to 39" { provide { std.sys.Host, lite.Sqlite } { all_of(20, 40)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 40 to 59" { provide { std.sys.Host, lite.Sqlite } { all_of(40, 60)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 60 to 79" { provide { std.sys.Host, lite.Sqlite } { all_of(60, 80)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 80 to 99" { provide { std.sys.Host, lite.Sqlite } { all_of(80, 100)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 100 to 119" { provide { std.sys.Host, lite.Sqlite } { all_of(100, 120)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 120 to 139" { provide { std.sys.Host, lite.Sqlite } { all_of(120, 140)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 140 to 159" { provide { std.sys.Host, lite.Sqlite } { all_of(140, 160)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 160 to 179" { provide { std.sys.Host, lite.Sqlite } { all_of(160, 180)? } }
+
+@timeout(ms: 300000)
+@tag("slow")
+test "[R7.4-11, R7.4-14] an epic is only done with all that was changed for it: releases 180 to 199" { provide { std.sys.Host, lite.Sqlite } { all_of(180, 200)? } }

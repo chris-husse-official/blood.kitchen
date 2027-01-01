@@ -1,0 +1,346 @@
+/// When npm, Storybook, Nix and the browser run again, with stand-ins for all of them. The real ones run in the parts
+/// web-types, web-lint, web-tests and pictures of the gates.
+namespace tests.tools_website
+
+/// `npm` and `node`, which note what they were asked in the file `ran`, and leave behind what the real ones would. The
+/// files `code`, `node`, `seconds` and `draws` say how they do it.
+const NPM: str = """
+    #!/bin/sh
+    here=$$(dirname "$$0")
+    echo "$$*" >>"$$here/ran"
+    sleep "$$(cat "$$here/seconds")"
+    code=$$(cat "$$here/code")
+    [ "$$code" = 0 ] || exit "$$code"
+    [ "$$1" = ci ] && mkdir -p node_modules
+    for last; do :; done
+    case " $$* " in
+      *" draw "*) . "$$here/draws" ;;
+      *" storybook "* | *" page "*) mkdir -p "$$last" ;;
+    esac
+    exit 0
+    """
+
+struct Web { its: tools.website.Website, bin: str, folder: str }
+
+priv fn put(path: str, text: str) needs { tools.Machine } fails { tools.Failed } {
+    tools.make_folders(sys.parts(path).0)?
+    tools.write(path, text)?
+}
+
+/// A small web/ in this folder.
+priv fn web(folder: str) -> Web needs { tools.Machine } fails { tools.Failed } {
+    let bin = std.path.join(folder, "bin")
+    for one in [("code", "0"), ("seconds", "0"), ("draws", ""), ("ran", "")] { put(std.path.join(bin, one.0), one.1)? }
+    script(bin, "npm", NPM)?
+    script(bin, "node", "#!/bin/sh\necho v26.7.0\n")?
+    for one in [("package-lock.json", "{}"), ("index.html", "<!doctype html>"), ("src/theme.css", ":root {}"), (".storybook/preview.tsx", "export default {}")] {
+        put(std.path.join(folder, "web/${one.0}"), one.1)?
+    }
+    let path = "$bin:${std.sys.Env.var("PATH") ?? ""}"
+    let its = tools.website.Website {
+        web: std.path.join(folder, "web"), cache: std.path.join(folder, "cache"), pin: std.path.join(folder, "nixpkgs.json")
+        variables: tools.variables([("PATH", path)])
+    }
+    Web { its, bin, folder: folder.clone() }
+}
+
+priv fn script(bin: str, name: str, text: str) needs { tools.Machine } fails { tools.Failed } {
+    put(std.path.join(bin, name), text)?
+    sys.change_mode(std.path.join(bin, name), 0o755) catch { e => fail tools.failed(e) }
+}
+
+/// How it goes from now on.
+priv fn Web.says(w: Web, what: str, value: str) needs { tools.Machine } fails { tools.Failed } { put(std.path.join(w.bin, what), value)? }
+
+/// How often a command with this word ran.
+priv fn Web.count(w: Web, word: str) -> u64 needs { tools.Machine } fails { tools.Failed } {
+    [line.clone() for line in tools.text_in(std.path.join(w.bin, "ran"))?.lines() if " $line ".contains(" $word ")].len()
+}
+
+/// Whether it fails, and why.
+priv fn why(what: str, w: Web, into: str) -> str needs { tools.Machine } {
+    try {
+        let _ = made(what, w, into)?
+        ""
+    } catch { tools.Failed { why } => why }
+}
+
+priv fn made(what: str, w: Web, into: str) -> str needs { tools.Machine } fails { tools.Failed } {
+    match what {
+        "storybook" => w.its.storybook(into)?
+        "page" => w.its.page(into)?
+        "node" => w.its.node_version()?
+        "browser" => w.its.browser()?.chromium
+        _ => {
+            w.its.install()?
+            ""
+        }
+    }
+}
+
+service Printed { fn all() -> str }
+
+/// Keeps what is printed.
+layer Listening: std.sys.Stdio, Printed {
+    let said: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn all() -> str { said.with { mut s => s.clone() } }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) -> () fails { std.sys.IoError } { said.with { mut s => s.push(std.text.from_utf8_lossy(bytes)) } }
+    fn write_err_bytes(bytes: [u8]) -> () fails { std.sys.IoError } { assert bytes.len() == 0 }
+    fn eprintln(s: str) -> () { assert s.is_empty() }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+/// The machine, but for what is printed.
+layer HeardHere = {
+    std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live
+    std.sys.Signals.Live, std.sys.SystemEnv, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, sys.Machine, Listening
+}
+
+@tag("slow")
+test "a second install starts no npm" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let w = web(folder)?
+            w.its.install()?
+            assert tools.text_in(std.path.join(w.bin, "ran"))? == "ci --ignore-scripts --no-audit --no-fund\n"
+            w.its.install()?
+            assert w.count("ci")? == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "a long command shows that it still runs" { // a gate ends a build that says nothing for a minute
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let w = web(folder)?
+            assert tools.website.Website.of(folder).quiet <= 20000
+            w.says("seconds", "0.2")?
+            let quick = tools.website.Website { quiet: 40, ..w.its.clone() }
+            let _ = quick.storybook(std.path.join(folder, "built"))?
+            let said = Printed.all()
+            assert said.split("Installing the website's packages … ").len() > 2 && said.split("The Storybook is being built … ").len() > 2
+        }?
+    }
+}
+
+@tag("slow")
+test "a changed lock file or another Node installs again" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let w = web(folder)?
+            w.its.install()?
+            put(std.path.join(w.its.web, "package-lock.json"), "{\"changed\": true}")?
+            w.its.install()?
+            assert w.count("ci")? == 2
+            script(w.bin, "node", "#!/bin/sh\necho v27.0.0\n")?
+            w.its.install()?
+            assert w.count("ci")? == 3
+        }?
+    }
+}
+
+@tag("slow")
+test "a failed install is tried again" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let w = web(folder)?
+            w.says("code", "1")?
+            assert why("install", w, "") == "npm ci failed, see above"
+            w.says("code", "0")?
+            w.its.install()?
+            assert w.count("ci")? == 2
+        }?
+    }
+}
+
+test "without Node or Nix it says what is missing" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let w = web(folder)?
+            put(w.its.pin, "{\"revision\": \"one\"}")?
+            let bare = Web { its: tools.website.Website { variables: [("PATH", folder.clone())], ..w.its.clone() }, ..w.clone() }
+            assert why("node", bare, "") == "The website needs Node, which isn't installed."
+            assert why("browser", bare, "") == "The pictures need Nix, which isn't installed."
+        }?
+    }
+}
+
+@tag("slow")
+test "it is only built again when something it reads changed" {
+    let cases: Vec<(str, str, u64)> = [
+        ("storybook", "src/theme.css", 2), ("storybook", ".storybook/preview.tsx", 2), ("page", "src/theme.css", 2), ("page", "index.html", 2)
+        ("page", ".storybook/preview.tsx", 1) // which is of no use to the page
+    ]
+    provide { HeardHere } {
+        for one in cases {
+            std.r#test.with_temp_dir("web") { folder =>
+                let w = web(folder)?
+                let into = std.path.join(folder, "built")
+                assert made(one.0, w, into)? == into && made(one.0, w, into)? == into && w.count(one.0)? == 1
+                put(std.path.join(w.its.web, one.1), "changed")?
+                let _ = made(one.0, w, into)?
+                assert w.count(one.0)? == one.2
+            }?
+        }
+    }
+}
+
+@tag("slow")
+test "a failed build is tried again" {
+    provide { HeardHere } {
+        for what in ["storybook", "page"] {
+            std.r#test.with_temp_dir("web") { folder =>
+                let w = web(folder)?
+                w.its.install()?
+                w.says("code", "1")?
+                for _ in 0..2 { assert why(what, w, std.path.join(folder, "built")).contains("couldn't be built") }
+                assert w.count(what)? == 2
+            }?
+        }
+    }
+}
+
+test "every file a build reads is there" {
+    provide { std.sys.Host, sys.Machine } {
+        let all = tools.website.storybook_reads()
+        all.append_cloned(tools.website.page_reads())
+        let web = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "web")
+        for pattern in all { assert !tools.stamp.files(web, [pattern.clone()])?.is_empty() }
+    }
+}
+
+test "no font of the machine is used" {
+    let settings = tools.website.font_settings("/nix/store/c-fontconfig", ["/nix/store/a-dejavu", "/nix/store/b-emoji"], "/here/cache/fonts")
+    let folders: Vec<str> = []
+    for line in settings.lines() {
+        if line.starts_with("<dir>") { folders.push(line.clone()) }
+        if line.starts_with("<dir") || line.starts_with("<include") { assert line.contains(">/nix/store/") }
+        if line.starts_with("<cachedir") { assert line == "<cachedir>/here/cache/fonts</cachedir>" }
+    }
+    assert folders == ["<dir>/nix/store/a-dejavu</dir>", "<dir>/nix/store/b-emoji</dir>"]
+    assert settings.contains("<include>/nix/store/c-fontconfig/share/fontconfig/conf.avail/45-latin.conf</include>")
+}
+
+/// Nix, which has built five packages of this revision.
+const NIX: str = """
+    #!/bin/sh
+    here=$$(dirname "$$0")
+    echo "$$*" >>"$$here/ran"
+    for last; do :; done
+    revision=$${last#*nixpkgs/}
+    revision=$${revision%%#*}
+    mkdir -p "$$here/store/$$revision-0/bin"
+    printf '['
+    for i in 0 1 2 3 4; do
+      mkdir -p "$$here/store/$$revision-$$i"
+      [ $$i = 0 ] || printf ','
+      printf '{"outputs":{"out":"%s"}}' "$$here/store/$$revision-$$i"
+    done
+    printf ']'
+    """
+
+@tag("slow")
+test "Nix is only asked when the pin or a file changed" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let w = web(folder)?
+            script(w.bin, "nix", NIX)?
+            put(w.its.pin, "{\"revision\": \"one\"}")?
+            let first = w.its.browser()?
+            assert first.chromium == std.path.join(w.bin, "store/one-0/bin/chromium") && tools.text_in(first.fonts)?.split("<dir>").len() == 4
+            assert w.its.browser()? == first && w.count("build")? == 1
+            put(w.its.pin, "{\"revision\": \"two\"}")?
+            assert w.its.browser()? != first && w.count("build")? == 2
+            tools.remove(std.path.join(w.bin, "store/two-0"))? // as after Nix has cleaned up
+            let _ = w.its.browser()?
+            assert w.count("build")? == 3
+        }?
+    }
+}
+
+// ---- pictures -------------------------------------------------------------------------------------------------------
+
+/// A Storybook with the stories a--one and a--two, and a browser that draws what the shell says.
+priv fn drawn(folder: str, draws: str) -> (Web, tools.pictures.Drawing) needs { tools.Machine } fails { tools.Failed } {
+    let w = web(folder)?
+    script(w.bin, "nix", NIX)?
+    put(w.its.pin, "{\"revision\": \"one\"}")?
+    w.says("draws", draws)?
+    let storybook = std.path.join(folder, "storybook")
+    let entries = std.text.join(["\"${one.0}\": {\"id\": \"${one.0}\", \"type\": \"${one.1}\"}" for one in [("a--one", "story"), ("a--two", "story"), ("a--docs", "docs")]], ", ")
+    put(std.path.join(storybook, "index.json"), "{\"entries\": {$entries}}")?
+    let d = tools.pictures.Drawing { storybook, pictures: std.path.join(folder, "pictures"), into: std.path.join(folder, "different") }
+    tools.make_folders(d.pictures)?
+    (w, d)
+}
+
+@tag("slow")
+test "what was drawn is sorted into different, missing and left over" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let (w, d) = drawn(folder, "printf new >\"$$DRAWN/a--one.png\"; printf new >\"$$DRAWN/a--two.png\"")?
+            for name in ["a--one", "gone--story"] { put(std.path.join(d.pictures, "$name.png"), "old")? }
+            put(std.path.join(d.into, "from-an-earlier-run.png"), "")?
+            let wrong = tools.pictures.Result { different: ["a--one"], missing: ["a--two"], left_over: ["gone--story"] }
+            assert tools.pictures.check(w.its, d)? == wrong
+            assert tools.names_in(d.into)? == ["a--one.png", "a--two.png"] && tools.text_in(std.path.join(d.pictures, "a--one.png"))? == "old"
+            assert tools.pictures.update(w.its, d)? == wrong && tools.names_in(d.pictures)? == ["a--one.png", "a--two.png"]
+            for name in ["a--one", "a--two"] { assert tools.text_in(std.path.join(d.pictures, "$name.png"))? == "new" }
+        }?
+    }
+}
+
+@tag("slow")
+test "drawing gets the pinned browser, and a failure is told" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let look = "echo \"$$CHROMIUM $$FONTCONFIG_FILE $$STORYBOOK $$PICTURES\" >\"$$here/seen\"; exit 3"
+            let (w, d) = drawn(folder, look)?
+            let failed = try {
+                let _ = tools.pictures.check(w.its, tools.pictures.Drawing { workers: 3, ..d.clone() })?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert failed == "Some stories couldn't be drawn, see above"
+            let seen = "${w.bin}/store/one-0/bin/chromium ${w.its.cache}/fonts.conf ${d.storybook} ${d.pictures}\n"
+            assert tools.text_in(std.path.join(w.bin, "seen"))? == seen
+            assert w.count("--workers 3 --output ${d.into}.output")? == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "only drawing into the same folder has to wait" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let (w, d) = drawn(folder, "")?
+            let _ = tools.pictures.check(w.its, d)?
+            let names = [name.clone() for name in tools.names_in(w.its.cache)? if name.starts_with("draw-")]
+            let _ = tools.pictures.check(w.its, d)?
+            assert names.len() == 1 && [name.clone() for name in tools.names_in(w.its.cache)? if name.starts_with("draw-")] == names
+            let _ = tools.pictures.check(w.its, tools.pictures.Drawing { into: std.path.join(folder, "two/different"), ..d.clone() })?
+            assert [name.clone() for name in tools.names_in(w.its.cache)? if name.starts_with("draw-")].len() == 2
+        }?
+    }
+}
+
+test "pictures that Git LFS hasn't fetched are no different pictures" {
+    provide { HeardHere } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let (w, d) = drawn(folder, "")?
+            put(std.path.join(d.pictures, "a--one.png"), "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n")?
+            let failed = try {
+                let _ = tools.pictures.check(w.its, d)?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert failed.contains("git lfs pull")
+        }?
+    }
+}
+
+test "the message names the stories and what to run" {
+    let text = tools.pictures.message(tools.pictures.Result { different: ["a--one"], missing: ["a--two"], left_over: ["gone--story"] })
+    assert text.contains("  a--one\n") && text.contains("  a--two\n") && text.contains("  gone--story\n")
+    assert text.ends_with("If that's intended, run: just pictures")
+}

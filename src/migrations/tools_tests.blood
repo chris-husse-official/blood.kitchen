@@ -1,0 +1,225 @@
+/// Fetching CQL and E, with files in place of the internet.
+namespace migrations
+
+const A_JAR: str = "a jar"
+const CQL_URL: str = "https://example.org/9/cql.jar"
+const CONFIGURES: str = "echo configured > settings"
+
+/// Answers what these files say, by address, and notes what it's asked. `fails`: what it says first, before that.
+layer lite.web.Web.Files(files: Map<str, Vec<u8>>, fails_with: Vec<str>): lite.web.Web needs { Notebook } {
+    fn ask(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } {
+        let before = Notebook.notes().len()
+        Notebook.note(r.url)
+        if before < fails_with.len() {
+            let why = fails_with[before].clone()
+            let status = std.text.parse_i64(why) ?? 0
+            if status != 0 { return lite.web.Response { status: status.to_u64(), headers: [], body: [] } }
+            fail lite.web.NoAnswer { code: 7, why }
+        }
+        lite.web.Response { status: 200, headers: [], body: files.lookup(r.url) ?? [] }
+    }
+}
+
+/// An archive like E's. `name`: of its first file.
+priv fn source_of_e(folder: str, configures: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, sys.Linux, sys.Processes } fails {
+    std.sys.IoError, ToolsFailed
+} {
+    let from = std.path.join(folder, "source-${configures.len()}-${name.len()}")
+    sys.make_folders("$from/E/PROVER")?
+    shell_script("$from/E/configure", configures)?
+    sys.write("$from/E/Makefile", std.bytes.of_str("all:\n\tcp settings PROVER/eprover\n"))?
+    sys.write("$from/E/PROVER/README", [])?
+    let words: Vec<str> = ["tar", "-czPf", "$from.tgz", "-C", from.clone(), "--transform", "s,^E/configure,$name,", "E/configure", "E/Makefile", "E/PROVER/README"]
+    let (code, said) = heard(words, "")?
+    assert "$code $said" == "0 "
+    sys.read("$from.tgz")?
+}
+
+priv fn sha256_of(bytes: Vec<u8>) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+/// What GitHub says about CQL's newest release.
+priv fn newest_release(tag: str) -> str {
+    "{\"tag_name\": \"$tag\", \"assets\": [{\"name\": \"cql.jar\", \"browser_download_url\": \"$CQL_URL\", \"digest\": \"sha256:${sha256_of(std.bytes.of_str(A_JAR))}\"}]}"
+}
+
+/// What is there when a test begins. Every checksum is right, and nothing is in the repository.
+struct Internet {
+    jar: str = A_JAR
+    newest: str = newest_release("20270101.2")
+    configures: str = CONFIGURES
+    name: str = "E/configure"
+    /// Before it answers: statuses, or other reasons.
+    fails_with: Vec<str> = []
+    /// What the program `java` does. Empty: there is none.
+    java: str = "echo 'openjdk version \"21.0.13.0.2\" 2026-10-22' >&2"
+}
+
+/// What came of it. `said`: which files are used, or why it failed.
+struct Outcome { said: str, version: str = "", asked: Vec<str> = [], kept: Vec<str> = [], built: Vec<str> = [], outside: bool = false }
+
+/// Gets the tools ready in an empty repository with these files, twice when it works, with nothing of the real internet
+/// and a clock that never waits.
+priv fn outcome(its: Internet, before: Vec<(str, Vec<u8>)>) -> Outcome needs { std.sys.Host, sys.Machine } fails { std.sys.IoError, std.Malformed, ToolsFailed } {
+    std.r#test.with_temp_dir("tools") { folder =>
+        let e = source_of_e(folder, its.configures, its.name)?
+        let files: Map<str, Vec<u8>> = Map.new()
+        files.insert(CQL_NEWEST.clone(), std.bytes.of_str(its.newest))
+        files.insert(CQL_URL.clone(), std.bytes.of_str(its.jar))
+        files.insert(E_URL.clone(), e.clone())
+        sys.make_folders("$folder/programs")?
+        if its.java != "" { shell_script("$folder/programs/java", its.java)? }
+        let p = Places { root: "$folder/repository", e_sha256: sha256_of(e) }
+        for one in before {
+            sys.make_folders(p.at(FILES))?
+            sys.write(p.at("$FILES/${one.0}"), if one.1.is_empty() { e } else { one.1 })?
+        }
+        let path = if its.java == "" { "$folder/programs" } else { "$folder/programs:${std.sys.Env.var("PATH") ?? ""}" }
+        provide { std.sys.Env.Overlay(patched([("PATH", path)])?), Notebook.Here, Seconds(std.sync.Atomic.new(0)) } {
+            provide { lite.web.Web.Files(files, its.fails_with.clone()) } {
+                let version = ""
+                let said = try {
+                    let tools = p.ready()?
+                    let again = p.ready()?
+                    assert tools.java == "$folder/programs/java" && again.java == tools.java && again.cql == tools.cql && again.e == tools.e
+                    version = p.cql_version()?
+                    "${std.path.file_name(tools.cql) ?? ""}: ${sys.read_text(tools.cql)?}, E: ${sys.read_text(tools.e)?.trim()}"
+                } catch { ToolsFailed { why } => why, _ => ? }
+                let outside = sys.exists("$folder/outside") || sys.exists("$folder/repository/outside") || sys.exists(p.at("$WORK/outside"))
+                Outcome { said, version, asked: Notebook.notes(), kept: names_or_none(p.at(FILES)), built: names_or_none(p.at(WORK)), outside }
+            }
+        }
+    }?
+}
+
+priv fn names_or_none(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = sys.names_in(folder) ?? []
+    all.sort()
+    all
+}
+
+const E_FILE: str = "E-$E_VERSION.tgz"
+
+@tag("slow")
+test "tools that are missing are downloaded once" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet {}, [])?
+        assert found.said == "cql-20270101.2.jar: a jar, E: configured" && found.version == "20270101.2"
+        assert found.kept == [E_FILE.clone(), "cql-20270101.2.jar"] && found.built.len() == 1
+        assert found.asked == [CQL_NEWEST.clone(), CQL_URL.clone(), E_URL.clone()]
+    }
+}
+
+@tag("slow")
+test "the tools that are there are used without the internet" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet {}, [("cql-1.jar", std.bytes.of_str("an old jar")), (E_FILE.clone(), [])])?
+        assert found.said == "cql-1.jar: an old jar, E: configured" && found.version == "1" && found.asked.is_empty()
+    }
+}
+
+@tag("slow")
+test "two versions of a tool are refused" {
+    provide { std.sys.Host, sys.Machine } {
+        let jar = std.bytes.of_str(A_JAR)
+        assert outcome(Internet {}, [("cql-1.jar", jar.clone()), ("cql-2.jar", jar.clone()), (E_FILE.clone(), [])])?.said.contains("Only one of these")
+    }
+}
+
+@tag("slow")
+test "a file that git lfs has not fetched is refused" {
+    provide { std.sys.Host, sys.Machine } {
+        for name in ["cql-1.jar", E_FILE] {
+            let pointer = std.bytes.of_str("version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n")
+            assert outcome(Internet {}, [(name.clone(), pointer)])?.said.contains("$name. Run: git lfs pull")
+        }
+    }
+}
+
+@tag("slow")
+test "an archive that changed is never unpacked" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet {}, [(E_FILE.clone(), std.bytes.of_str("another"))])?
+        assert found.said.contains("checksum") && found.built.is_empty()
+    }
+}
+
+@tag("slow")
+test "a jar with another checksum is refused and not kept" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet { jar: "another jar" }, [])?
+        assert found.said.contains("checksum") && found.kept.is_empty()
+    }
+}
+
+@tag("slow")
+test "an unexpected answer about cql is refused" {
+    provide { std.sys.Host, sys.Machine } {
+        for newest in ["<html>", "[]", "{}", newest_release("../../outside")] {
+            let found = outcome(Internet { newest: newest.clone() }, [])?
+            assert found.said.contains("newest version as expected") && found.kept.is_empty() && !found.outside
+        }
+    }
+}
+
+@tag("slow")
+test "a server that is away for a moment is asked again" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet { fails_with: ["503", "refused"] }, [])?
+        assert found.said.starts_with("cql-20270101.2.jar: a jar") && found.asked.len() == 5
+    }
+}
+
+@tag("slow")
+test "a server that stays away is an error" {
+    provide { std.sys.Host, sys.Machine } {
+        for one in [(["refused", "refused", "refused", "refused"].to_vec(), 3u64), (["404", "404"].to_vec(), 1)] {
+            let found = outcome(Internet { fails_with: one.0.clone() }, [])?
+            assert found.said.contains("couldn't be downloaded") && found.asked.len() == one.1
+        }
+    }
+}
+
+@tag("slow")
+test "a build that fails says why and leaves nothing" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet { configures: "echo no compiler here\nexit 1" }, [])?
+        assert found.said.contains("no compiler here") && found.built.is_empty()
+    }
+}
+
+@tag("slow")
+test "an archive cant write beside its folder" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet { name: "../../outside" }, [])?
+        assert found.said.contains("couldn't be unpacked") && found.built.is_empty() && !found.outside
+    }
+}
+
+@tag("slow")
+test "without java it says so" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet { java: "" }, [])?
+        assert found.said.contains("needs Java 21") && found.asked.is_empty()
+    }
+}
+
+@tag("slow")
+test "an older java is refused and a newer one is fine" {
+    provide { std.sys.Host, sys.Machine } {
+        for version in ["1.8.0_482", "17.0.19", "20"] {
+            let found = outcome(Internet { java: "echo 'openjdk version \"$version\" 2026-10-22' >&2" }, [])?
+            assert found.said.contains("needs Java 21 or newer") && found.said.contains(version) && found.asked.is_empty()
+        }
+        for version in ["21", "25.0.1", "27-ea"] {
+            assert outcome(Internet { java: "echo 'openjdk version \"$version\" 2026-10-22' >&2" }, [])?.said.ends_with("E: configured")
+        }
+    }
+}
+
+@tag("slow")
+test "a java that doesnt start is refused" {
+    provide { std.sys.Host, sys.Machine } {
+        let found = outcome(Internet { java: "echo 'no runtime here'\nexit 1" }, [])?
+        assert found.said.contains("needs Java 21 or newer") && found.said.contains("no runtime here") && found.asked.is_empty()
+    }
+}

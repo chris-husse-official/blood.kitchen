@@ -1,0 +1,382 @@
+/// What starts first, what has to wait, when the next epic gets room, and who may compete for a slot of a gate.
+///
+/// One employee of each role, and nothing that limits anything unless a test says so.
+namespace tests.plan
+
+const CODER: str = "coder"
+const PM: str = "product_manager"
+const QA: str = "qa_lead"
+const SWARM: str = "swarm"
+
+fn now() -> std.time.Timestamp { store.times.read("2026-12-26T12:00:00+00:00") }
+
+fn role_of(group: core.plan.Group) -> str {
+    match group {
+        .Halted | .Returned | .New => CODER.clone()
+        .Answer | .Start => PM.clone()
+        .Model | .Ci => SWARM.clone()
+        .Review => QA.clone()
+        .Plan => "dev_lead"
+    }
+}
+
+fn person(name: str, role: str) -> core.plan.Person { core.plan.Person { name: name.clone(), role: role.clone(), usable: true } }
+
+fn team() -> Vec<core.plan.Person> { [person(role, role) for role in [PM, "dev_lead", CODER, QA]] }
+
+fn wait(ticket: i64, group: core.plan.Group) -> core.plan.Wait {
+    core.plan.Wait { key: "$ticket", group, role: role_of(group), place: 0, ticket }
+}
+
+/// A new task in the worktree of this epic.
+fn task(ticket: i64, worktree: i64) -> core.plan.Wait { core.plan.Wait { worktree: .Some(worktree), ..wait(ticket, .New) } }
+
+fn there(waits: Vec<core.plan.Wait>) -> core.plan.Snapshot {
+    core.plan.Snapshot { now: now(), waits: waits.clone(), people: team(), coders: 9 }
+}
+
+fn busy(key: str, role: str, worktree: Option<i64>) -> core.plan.Busy {
+    core.plan.Busy { key: key.clone(), role: role.clone(), employee: if role == SWARM { .None } else { .Some(role.clone()) }, worktree }
+}
+
+fn started(there: core.plan.Snapshot) -> Vec<i64> { [one.wait.ticket for one in core.plan.decide(there).starts] }
+
+fn keys(waits: Vec<core.plan.Wait>) -> Vec<str> { [one.key.clone() for one in waits] }
+
+// ---- what starts first ----------------------------------------------------------------------------------------------
+
+test "[R4.5-1] [R6.1-1] [R6.1-6] the order of the groups" {
+    let groups: Vec<core.plan.Group> = [.Halted, .Answer, .Model, .Ci, .Review, .Returned, .New, .Plan, .Start]
+    // against the order of the tickets and of the epics
+    let waits: Vec<core.plan.Wait> = []
+    for i in [4u64, 0, 8, 2, 6, 1, 7, 3, 5] {
+        let place = 9 - i.to_i64()
+        waits.push(core.plan.Wait { place, ..wait(place, groups[i]) })
+    }
+    assert [one.wait.group for one in core.plan.decide(there(waits)).starts] == groups
+}
+
+test "within a group the epics place decides" {
+    let waits = [
+        core.plan.Wait { place: 2, ..wait(1, .New) }
+        core.plan.Wait { place: 1, ..wait(4, .New) }
+        core.plan.Wait { place: 1, ..wait(3, .New) }
+    ].to_vec()
+    assert started(there(waits)) == [3, 4, 1]
+    assert started(core.plan.Snapshot { coders: 1, ..there(waits) }) == [3]
+    assert core.plan.order(waits[1]) == (6, 1, 4)
+}
+
+test "[R6.1-7] a worktree has one at a time" {
+    let waits = [core.plan.Wait { worktree: .Some(7), ..wait(1, .Review) }, task(2, 7), task(3, 8), wait(4, .New), wait(5, .New)].to_vec()
+    assert started(there(waits)) == [1, 3, 4, 5]
+    assert started(core.plan.Snapshot { busy: [busy("merge", SWARM, .Some(7))], ..there(waits) }) == [3, 4, 5]
+}
+
+/// Only it goes on there, and it doesn't wait behind anybody.
+test "a halted agent keeps its worktree" {
+    let halted = core.plan.Wait { worktree: .Some(7), ..wait(3, .Halted) }
+    let (first, second) = (core.plan.Wait { worktree: .Some(7), ..wait(1, .Review) }, task(2, 8))
+    // its account can't be used yet
+    assert started(core.plan.Snapshot { kept: [7], ..there([first.clone(), second.clone()]) }) == [2]
+    assert started(core.plan.Snapshot { kept: [7], coders: 1, ..there([halted, first, second]) }) == [3]
+}
+
+/// And it doesn't keep the worktree from the others meanwhile.
+test "nothing starts before its time" {
+    let later = std.time.add(now(), std.time.seconds(1)) ?? now()
+    assert started(there([core.plan.Wait { not_before: .Some(later), ..task(1, 7) }, task(2, 7)])) == [2]
+    assert started(there([core.plan.Wait { not_before: .Some(now()), ..task(1, 7) }, task(2, 7)])) == [1]
+}
+
+test "what is going on doesnt start again" {
+    assert started(core.plan.Snapshot { busy: [busy("1", PM, .None)], ..there([wait(1, .Answer)]) }).is_empty()
+}
+
+/// It needs nobody of the team, no worktree and no coder, and waits when that model can't be used.
+test "a wake up call goes with what a model decides" {
+    let call = core.plan.Wait { key: "wake", ..wait(0, .Model) }
+    let waits = [wait(4, .Ci), core.plan.Wait { place: 1, ..wait(3, .Model) }, call.clone(), wait(2, .Answer)].to_vec()
+    let its = core.plan.Snapshot { coders: 0, ..there(waits) }
+    assert started(its) == [2, 0, 3, 4]
+    assert core.plan.decide(its).starts[1].employee.is_none()
+    assert started(core.plan.Snapshot { busy: [busy("wake", SWARM, .None)], ..there([call]) }).is_empty()
+    let plan = core.plan.decide(core.plan.Snapshot { can_decide: false, ..there(waits) })
+    assert [one.wait.ticket for one in plan.starts] == [2, 4]
+    assert keys(plan.held_up) == ["wake", "3"]
+}
+
+// ---- sessions of the chat -------------------------------------------------------------------------------------------
+
+fn session(name: str, group: core.plan.Group) -> core.plan.Wait {
+    core.plan.Wait { key: "session-$name", group, role: CODER.clone(), place: 0, ticket: 0, person: .Some(name.clone()), counts: false }
+}
+
+fn with(names: Vec<str>) -> Vec<core.plan.Person> {
+    let all = team()
+    for name in names { all.push(person(name, CODER)) }
+    all
+}
+
+fn ada_builds() -> core.plan.Busy { core.plan.Busy { key: "ticket-9", role: CODER.clone(), employee: .Some("Ada"), worktree: .Some(7) } }
+
+test "a session of yours comes first and others with the reviews" {
+    let waits = [wait(1, .Ci), session("Bob", .Review), wait(2, .Returned), wait(3, .Model), session("Ada", .Answer)].to_vec()
+    let plan = core.plan.decide(core.plan.Snapshot { people: with(["Ada", "Bob"]), ..there(waits) })
+    assert keys([one.wait.clone() for one in plan.starts]) == ["session-Ada", "3", "1", "session-Bob", "2"]
+}
+
+/// And it takes no coder away from the tasks.
+test "[R5.1-1] a coders session starts while every coder is busy" {
+    let its = core.plan.Snapshot { people: with(["Ada"]), coders: 1, ..there([]) }
+    let plan = core.plan.decide(core.plan.Snapshot { waits: [session("Ada", .Answer), wait(1, .New)], busy: [ada_builds()], ..its.clone() })
+    assert plan.starts.len() == 1 && plan.starts[0].wait.key == "session-Ada" && plan.starts[0].employee == .Some("Ada")
+    let talks = core.plan.Busy { key: "session-Ada", worktree: .None, counts: false, ..ada_builds() }
+    assert started(core.plan.Snapshot { waits: [wait(1, .New)], busy: [talks.clone()], ..its.clone() }) == [1]
+    let ready = core.plan.Snapshot { waits: [session("Ada", .Answer)], busy: [talks], ready: [5], ..its }
+    assert core.plan.decide(ready).room == .Some(5)
+}
+
+/// Also when another one has fewer runs. It waits when just that provider can't be used.
+test "a session is for its employee and no other" {
+    let waits = [session("Ada", .Answer)].to_vec()
+    let plan = core.plan.decide(core.plan.Snapshot { busy: [ada_builds()], people: with(["Ada", "Bob"]), ..there(waits) })
+    assert plan.starts.len() == 1 && plan.starts[0].employee == .Some("Ada")
+    let people = with(["Bob"])
+    let without = core.plan.decide(core.plan.Snapshot { people: people.clone(), ..there(waits) })
+    assert without.starts.is_empty() // it has left the team
+    people.push(core.plan.Person { usable: false, ..person("Ada", CODER) })
+    let waiting = core.plan.decide(core.plan.Snapshot { people, ..there(waits) })
+    assert waiting.starts.is_empty() && keys(waiting.held_up) == ["session-Ada"]
+}
+
+// ---- how many at once, and who takes it -----------------------------------------------------------------------------
+
+test "[R12.2-2] only coders count" {
+    let waits = [wait(1, .Review), wait(2, .New), wait(3, .Plan)].to_vec()
+    assert started(core.plan.Snapshot { busy: [busy("busy", CODER, .None)], coders: 1, ..there(waits) }) == [1, 3]
+    assert started(core.plan.Snapshot { busy: [busy("review", QA, .None)], coders: 1, ..there(waits) }) == [1, 2, 3]
+}
+
+test "[R2.1-7] one employee does everything of its role" {
+    let plan = core.plan.decide(there([wait(ticket, .Review) for ticket in 0i64..5]))
+    assert plan.starts.len() == 5
+    for one in plan.starts { assert one.employee == .Some(QA.clone()) }
+}
+
+test "the one with the fewest runs is taken" {
+    let people = [core.plan.Person { usable: false, ..person("Cleo", QA) }, person("Ann", QA), person("Bob", QA)]
+    let its = core.plan.Busy { key: "busy", role: QA.clone(), employee: .Some("Ann") }
+    let plan = core.plan.decide(core.plan.Snapshot { busy: [its], people: people.to_vec(), ..there([wait(ticket, .Review) for ticket in 1i64..4]) })
+    assert [one.employee.clone() ?? "" for one in plan.starts] == ["Bob", "Ann", "Bob"]
+    assert plan.held_up.is_empty()
+}
+
+/// Others go on, also in the same worktree. What couldn't start anyway isn't named.
+test "what only waits for a provider is held up" {
+    let people = [core.plan.Person { usable: one.role != CODER, ..one.clone() } for one in team()]
+    let waits = [task(1, 7), task(2, 8), core.plan.Wait { worktree: .Some(7), ..wait(3, .Plan) }].to_vec()
+    let its = core.plan.Snapshot { people, ..there(waits) }
+    let plan = core.plan.decide(core.plan.Snapshot { busy: [busy("merge", SWARM, .Some(8))], ..its.clone() })
+    assert [one.wait.ticket for one in plan.starts] == [3] && keys(plan.held_up) == ["1"]
+    assert core.plan.decide(core.plan.Snapshot { busy: [busy("busy", CODER, .None)], coders: 1, ..its }).held_up.is_empty()
+}
+
+/// It needs no employee, and what else the swarm does goes on.
+test "a decision is held up while its provider cant be used" {
+    let waits = [wait(1, .Model), wait(2, .Ci)].to_vec()
+    assert started(there(waits)) == [1, 2]
+    let plan = core.plan.decide(core.plan.Snapshot { can_decide: false, ..there(waits) })
+    assert [one.wait.ticket for one in plan.starts] == [2] && keys(plan.held_up) == ["1"]
+}
+
+test "the swarm itself needs no employee" {
+    let plan = core.plan.decide(core.plan.Snapshot { people: [], ..there([wait(1, .Ci)]) })
+    assert plan.starts.len() == 1 && plan.starts[0].employee.is_none()
+}
+
+// ---- when the next epic gets room, and which one --------------------------------------------------------------------
+
+/// One task, and two coders.
+fn room() -> core.plan.Snapshot { core.plan.Snapshot { coders: 2, ready: [5, 6], ..there([task(1, 7)]) } }
+
+fn room_with(more: core.plan.Wait) -> Option<i64> {
+    let merging = busy("merge", SWARM, .Some(8))
+    core.plan.decide(core.plan.Snapshot { waits: [task(1, 7), more.clone()], busy: [merging], ..room() }).room
+}
+
+test "[R4.6-1] [R12.2-1] [R12.2-3] room when coders lack work" {
+    assert core.plan.decide(room()).room == .Some(5)
+    assert core.plan.decide(core.plan.Snapshot { waits: [], ..room() }).room == .Some(5)
+}
+
+test "no room" {
+    for (why, there) in [
+        ("enough tasks", core.plan.Snapshot { waits: [task(1, 7), task(2, 8)], ..room() })
+        ("all coders are busy", core.plan.Snapshot { waits: [], busy: [busy("a", CODER, .None), busy("b", CODER, .None)], ..room() })
+        ("starting", core.plan.Snapshot { starting: true, ..room() })
+        ("none is ready", core.plan.Snapshot { ready: [], ..room() })
+    ] {
+        std.test.assert_eq_str(why, if core.plan.decide(there).room.is_some() { "room" } else { "" }, "")
+    }
+}
+
+test "a task that cant start is no work for a coder" {
+    let later = std.time.add(now(), std.time.seconds(60)) ?? now()
+    assert room_with(task(2, 7)) == .Some(5) // the same epic
+    assert room_with(task(2, 8)) == .Some(5) // its worktree is busy
+    assert room_with(core.plan.Wait { not_before: .Some(later), ..task(2, 9) }) == .Some(5)
+    assert room_with(core.plan.Wait { worktree: .Some(9), ..wait(2, .Review) }) == .Some(5) // it isn't for a coder
+    assert room_with(task(2, 9)).is_none()
+}
+
+/// More epics wouldn't bring anybody more to do.
+test "tasks that wait for a provider are enough work" {
+    let nobody = core.plan.Person { usable: false, ..person(CODER, CODER) }
+    assert core.plan.decide(core.plan.Snapshot { people: [nobody], waits: [task(1, 7), task(2, 8)], ..room() }).room.is_none()
+}
+
+test "one more coder is wanted when it would have something to do" {
+    assert core.plan.decide(core.plan.Snapshot { coders: 1, ..there([task(1, 7), task(2, 8)]) }).wants_more
+    assert !core.plan.decide(there([task(1, 7), task(2, 8)])).wants_more
+    let busy = [busy("busy", CODER, .None)].to_vec()
+    assert core.plan.decide(core.plan.Snapshot { coders: 1, ready: [5], busy, ..there([]) }).wants_more // an epic would start for it
+}
+
+// ---- slots of a gate ------------------------------------------------------------------------------------------------
+
+fn run(place: i64, number: i64, key: str, project: str) -> core.plan.Waits {
+    core.plan.Waits { order: (place, number, number), key: key.clone(), project: project.clone() }
+}
+
+test "only the first ones compete" {
+    let waiting = [run(6, 5, "c", ""), run(3, 9, "a", ""), run(6, 4, "b", "")].to_vec()
+    assert core.plan.compete(waiting, 1, 2, .None) == ["a"]
+    assert core.plan.compete(waiting, 0, 2, .None) == ["a", "b"]
+    assert core.plan.compete(waiting, 2, 2, .None).is_empty()
+    assert core.plan.compete(waiting, 3, 2, .None).is_empty()
+    assert core.plan.compete([], 0, 2, .None).is_empty()
+}
+
+test "projects take turns" {
+    assert core.plan.in_turn(["b", "c", "a"], .Some("a")) == ["b", "c", "a"]
+    assert core.plan.in_turn(["b", "c", "a"], .None) == ["a", "b", "c"]
+    assert core.plan.in_turn(["c", "a"], .Some("b")) == ["c", "a"] // that one has nothing that waits
+    let waiting = [run(1, 1, "a1", "a"), run(1, 2, "a2", "a"), run(6, 1, "b1", "b")].to_vec()
+    assert core.plan.compete(waiting, 0, 2, .Some("a")) == ["b1", "a1"]
+    assert core.plan.compete(waiting, 0, 3, .None) == ["a1", "b1", "a2"]
+}
+
+/// Else it would be the turn of a project that can't take it.
+test "[R8.3-2] what doesnt wait for a coder isnt a turn" {
+    let merging = busy("merge", SWARM, .Some(7))
+    let nobody = [core.plan.Person { usable: one.role != CODER, ..one.clone() } for one in team()]
+    // its worktree is busy
+    assert !core.plan.decide(core.plan.Snapshot { coders: 0, busy: [merging], ..there([task(1, 7)]) }).wants_more
+    assert !core.plan.decide(core.plan.Snapshot { coders: 0, people: nobody.clone(), ..there([wait(1, .New)]) }).wants_more
+    // an epic is ready, with a task that nobody can take
+    let ready = core.plan.Snapshot { ready: [5], people: nobody.clone(), ..there([wait(1, .New)]) }
+    for coders in [0i64, 1] {
+        let its = core.plan.decide(core.plan.Snapshot { coders, ..ready.clone() })
+        assert its.starts.is_empty() && its.room.is_none() && !its.wants_more
+    }
+    assert core.plan.decide(core.plan.Snapshot { coders: 0, waits: [], ..ready.clone() }).wants_more // the epic itself still starts, and is planned
+    assert !core.plan.decide(core.plan.Snapshot { coders: 1, ..there([wait(1, .New)]) }).wants_more
+    assert !core.plan.decide(core.plan.Snapshot { coders: 0, ready: [5], starting: true, ..there([wait(1, .Plan)]) }).wants_more
+}
+
+/// Its turn only says how many start.
+test "[R8.3-2] [R12.2-3] the order within a project stays" {
+    let waits = [wait(3, .New), wait(4, .Returned), core.plan.Wait { place: 1, ..wait(2, .New) }].to_vec()
+    let its = core.plan.decide(core.plan.Snapshot { coders: 1, ..there(waits) })
+    assert [one.wait.ticket for one in its.starts] == [4] && its.wants_more
+    // the epic that gets room is the first one in the order of its project
+    let ready = core.plan.Snapshot { coders: 1, ready: [8, 5], ..there([]) }
+    let one = core.plan.decide(ready)
+    assert one.room == .Some(8) && !one.wants_more
+    let none = core.plan.decide(core.plan.Snapshot { coders: 0, ..ready })
+    assert none.room.is_none() && none.wants_more
+}
+
+// ---- several projects -----------------------------------------------------------------------------------------------
+
+/// A project that is only what the scheduler sees of it. Its epics are planned at once.
+struct Played { name: str, usable: bool, starting: bool, ready: Vec<i64>, waits: Vec<core.plan.Wait>, busy: Vec<core.plan.Busy> }
+
+fn any_project(mut dice: std.rand.Rng, name: str) -> Played {
+    let groups: Vec<core.plan.Group> = [.New, .Returned, .Plan, .Review]
+    let waits: Vec<core.plan.Wait> = []
+    for ticket in 0..dice.below(5) {
+        let place = dice.below(4).to_i64()
+        waits.push(core.plan.Wait { worktree: if place == 0 { .None } else { .Some(place) }, ..wait(ticket.to_i64(), groups[dice.below(4)]) })
+    }
+    let ready: Vec<i64> = [100 + i.to_i64() for i in 0..dice.below(3)]
+    let merging: Vec<core.plan.Busy> = if dice.below(10) < 3 { [busy("merge", SWARM, .Some(1))] } else { [] }
+    Played { name: name.clone(), usable: dice.below(10) < 6, starting: dice.below(10) < 2, ready, waits, busy: merging }
+}
+
+fn Played.coders(p: Played) -> i64 { p.busy.filter({ one => one.role == CODER }).len().to_i64() }
+
+/// `free`: how many it may still start.
+fn Played.plan(p: Played, free: i64) -> core.plan.Plan {
+    let people = [core.plan.Person { usable: p.usable || one.role != CODER, ..one.clone() } for one in team()]
+    core.plan.decide(core.plan.Snapshot { busy: p.busy.clone(), people, coders: p.coders() + free, ready: p.ready.clone(), starting: p.starting, ..there(p.waits) })
+}
+
+/// Whether it took its turn.
+fn takes(its: core.plan.Plan) -> bool { its.room.is_some() || its.starts.any({ one => one.wait.role == CODER }) }
+
+fn Played.carries_out(mut p: Played, its: core.plan.Plan) {
+    for start in its.starts {
+        let key = start.wait.key.clone()
+        p.waits.retain { one => one.key != key }
+        // everybody else has ended by the next look
+        if start.wait.role == CODER { p.busy.push(busy(key, CODER, start.wait.worktree)) }
+    }
+    if its.room is .Some(epic) {
+        p.ready.retain { one => one != epic }
+        p.waits.push(task(epic, epic))
+    }
+}
+
+fn round_of_all(mut all: Vec<Played>, mut turns: projects.turns.Turns, most: i64) -> bool {
+    let (took, coders) = (false, 0i64)
+    for i in 0..all.len() {
+        let name = all[i].name.clone()
+        let its = all[i].plan(turns.free(name))
+        all[i].carries_out(its)
+        turns.looked(name, all[i].coders(), its.wants_more, takes(its))
+        took = took || takes(its)
+    }
+    for one in all { coders += one.coders() }
+    assert coders <= most
+    took
+}
+
+/// Whatever the projects' states are: once nothing starts any more, no project could use a coder that is free.
+test "[R8.3-2] nobody waits behind one that cant start anything" {
+    for seed in 0u64..300 {
+        let dice = std.rand.seeded(seed)
+        let names = ["api", "shop", "web", "zoo"][0..2 + dice.below(3)].to_vec()
+        let all: Vec<Played> = []
+        for name in names { all.push(any_project(mut dice, name)) }
+        let most = 1 + dice.below(4).to_i64()
+        let turns = projects.turns.Turns.of(most, names)
+        for _ in 0..dice.below(20) {
+            let _ = round_of_all(mut all, mut turns, most)
+            for i in 0..all.len() {
+                let coding = [at for at in 0..all[i].busy.len() if all[i].busy[at].role == CODER]
+                if !coding.is_empty() && dice.below(10) < 3 { let _ = try all[i].busy.remove(coding[dice.below(coding.len())]) }
+            }
+        }
+        let quiet = 0u64
+        for _ in 0..200 {
+            if round_of_all(mut all, mut turns, most) { quiet = 0 } else { quiet += 1 }
+            if quiet > all.len() { break }
+        }
+        assert quiet > all.len()
+        let coders = 0i64
+        for one in all { coders += one.coders() }
+        if coders < most { for one in all { std.test.assert_eq_str("$seed ${one.name}", if takes(one.plan(1)) { "could" } else { "" }, "") } }
+    }
+}

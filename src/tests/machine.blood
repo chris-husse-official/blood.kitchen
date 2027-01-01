@@ -1,0 +1,141 @@
+/// Jobs on the machine itself: all that they started ends with them, and nothing of anybody else.
+namespace tests.on_the_machine
+
+/// Starts one that leaves its group and doesn't mind a hang-up, and a child of that one. Their numbers are in files.
+const AWAY: str = "nohup setsid sh -c 'echo $$$$ > child; sleep 1000 & echo $$! > grandchild; wait' > away.log 2>&1 &"
+const LEAVES: str = "$AWAY while [ ! -s grandchild ]; do sleep 0.02; done; echo begun"
+const BOTH: [str; 2] = ["child", "grandchild"]
+
+priv fn job(folder: str, script: str, name: str) -> run.Job {
+    run.Job { name: name.clone(), command: ["sh", "-c", script.clone()], folder: folder.clone(), variables: [("PLACE", "here")], says: .Channel }
+}
+
+priv fn alive(folder: str) -> Vec<str> needs { sys.Linux, std.sys.Fs } {
+    [name.clone() for name in BOTH if sys.exists("/proc/${(sys.read_text(std.path.join(folder, name)) ?? "none").trim()}")]
+}
+
+pub bundle Here = { sys.Processes, sys.Linux, std.sys.Fs, std.sys.Clock }
+
+/// One whose processes are there.
+priv fn begun(m: run.machine.Machine, folder: str, name: str) -> run.Running needs { Here } fails { run.ContainersFailed } {
+    let running = m.start(job(folder, "$LEAVES; sleep 1000", name))?
+    let _ = running.line(60000)
+    running
+}
+
+priv fn machine(folder: str) -> run.machine.Machine needs { std.sys.Env } { run.machine.Machine { folder: folder.clone(), base: sys.all_variables() } }
+
+/// No job here is in a container.
+priv layer None: run.Docker {
+    fn problems() -> Vec<str> { [] }
+    fn build(_: run.Whose, _tools: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } { fail run.ContainersFailed { why: "" } }
+    fn begin(_: run.Whose, _name: str, _folder: str, _mounts: Vec<run.Mount>, _image: run.Image) -> run.Container fails { run.ContainersFailed } { fail run.ContainersFailed { why: "" } }
+    fn start(_: run.Container, _job: run.Job) -> run.Running fails { run.ContainersFailed } { fail run.ContainersFailed { why: "" } }
+    fn end(_: run.Container, _job: str) -> () {}
+    fn clear(_: run.Container) -> () fails { run.ContainersFailed } {}
+    fn is_there(_: run.Container) -> bool { false }
+    fn stop(_: run.Container) -> () {}
+    fn clean(_: run.Whose) -> Vec<str> fails { run.ContainersFailed } { [] }
+    fn remove_images(_: run.Whose) -> Vec<str> fails { run.ContainersFailed } { [] }
+}
+
+@tag("slow")
+test "everything ends with the job: killed" {
+    provide { std.sys.Host, sys.Machine, None } {
+        std.r#test.with_temp_dir("machine") { root =>
+            let running = begun(machine(root), root, "verify-1-1")?
+            let before = alive(root)
+            let code = running.kill()
+            assert before == ["child", "grandchild"] && code == -9 && alive(root).is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "everything ends with the job: by itself" {
+    provide { std.sys.Host, sys.Machine, None } {
+        std.r#test.with_temp_dir("machine") { root =>
+            let running = machine(root).start(job(root, "$LEAVES; exit 3", "verify-1-1"))?
+            let (first, last) = (running.line(60000), running.line(60000))
+            let code = running.ended()
+            assert first is .Line(said) && said == std.bytes.of_str("begun")
+            assert last is .End && code == 3 && alive(root).is_empty()
+        }?
+    }
+}
+
+const PLAYS: str = "SWARM_TEST_PLAYS" // the folder, for the swarm that is killed
+
+/// This test's own program is the swarm that is killed.
+@tag("slow")
+test "clean ends what a killed swarm left" {
+    provide { std.sys.Host, sys.Machine, None } {
+        if std.sys.Env.var(PLAYS) is .Some(root) {
+            let running = begun(machine(root), root, "verify-1-1")?
+            sys.write(std.path.join(root, "ready"), []) ?? ()
+            let _ = running.line(60000)
+            let _ = running.kill()
+            return
+        }
+        std.r#test.with_temp_dir("machine") { root =>
+            let swarm = tests.outside.again([(PLAYS.clone(), root.clone())])?
+            tests.suites.until({ => sys.exists(std.path.join(root, "ready")) })
+            let _ = swarm.kill()
+            let left = alive(root)
+            let m = machine(root)
+            let (first, second) = (m.clean(), m.clean())
+            assert left == ["child", "grandchild"]
+            assert first == ["verify-1-1"] && second.is_empty() && alive(root).is_empty()
+        }?
+    }
+}
+
+/// Also when its name begins the same, and so do other jobs of the same one when only one ends.
+@tag("slow")
+test "another namespace's jobs stay" {
+    provide { std.sys.Host, sys.Machine, None } {
+        std.r#test.with_temp_dir("machine") { root =>
+            let folders = ["$root/a", "$root/b", "$root/c"]
+            for folder in folders { sys.make_folders(folder)? }
+            let (one, other) = (machine("$root/one"), machine("$root/one-more"))
+            let first = begun(one, folders[0], "verify-1-1")?
+            errdefer { let _ = first.kill() }
+            let second = begun(one, folders[1], "verify-1-11")?
+            errdefer { let _ = second.kill() }
+            let third = begun(other, folders[2], "verify-1-1")?
+            let _ = first.kill()
+            let after_first = [alive(folder).len() for folder in folders]
+            let cleaned = one.clean()
+            let after_clean = [alive(folder).len() for folder in folders]
+            let _ = second.kill()
+            let _ = third.kill()
+            assert after_first == [0, 2, 2] && cleaned == ["verify-1-11"] && after_clean == [0, 0, 2]
+        }?
+    }
+}
+
+@tag("slow")
+test "no sign-in is in its environment" {
+    provide { std.sys.Host, sys.Machine, None } {
+        let given: Vec<(str, str)> = [("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"), ("SCRIPTED_SIGN_IN", "secret"), ("VIRTUAL_ENV", "/swarm"), ("LANG", "C")]
+        let base = run.machine.environment(given, [tests.agents.scripted("scripted", "/")])
+        let running = run.machine.Machine { folder: "one", base }.start(job("/", "env", "verify-1-1"))?
+        let lines: Vec<str> = []
+        while running.line(60000) is .Line(line) { lines.push(sys.text_of(line)) }
+        assert running.ended() == 0
+        assert !lines.any({ one => one.starts_with("SCRIPTED_SIGN_IN=") || one.starts_with("VIRTUAL_ENV=") || one.contains("secret") })
+        for one in ["LANG=C", "PLACE=here", "SWARM_CAFE_JOB=one/verify-1-1"] { assert lines.contains(one) }
+    }
+}
+
+test "a folder that isn't there" {
+    provide { std.sys.Host, sys.Machine, None } {
+        match try machine("one").start(job("/tmp/nowhere-at-all", "true", "verify-1-1")) {
+            .Ok(running) => {
+                let code = running.kill()
+                assert "it was started, and ended with $code" == ""
+            }
+            .Err(run.ContainersFailed { why }) => assert why.contains("nowhere-at-all")
+        }
+    }
+}

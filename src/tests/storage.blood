@@ -1,0 +1,377 @@
+/// The storage in memory and the one in SQLite do the same. The workflow is searched over the one in memory, and the product
+/// saves in the other. So the same random changes go to both, several at once as in a step, and after each call both have to
+/// hold the same rows. Some calls are wrong on purpose, and then nothing of them may be there.
+///
+/// SQLite may refuse more: its constraints know what a workflow never does. What memory refuses, SQLite has to refuse too. The
+/// triggers are off, since they check the workflow and not the storage.
+namespace tests.storage
+
+const EVENTS: i64 = 400 // more than any run has calls
+const NOBODY: i64 = 9999 // the number of something that isn't there
+const EPIC: i64 = 1
+
+bundle Needed = { lite.Sqlite, std.sys.Fs, std.test.Asserts }
+
+fn picked<T: Clone>(mut chance: std.rand.Rng, all: [T]) -> T { all[chance.below(all.len())].clone() }
+
+fn often(mut chance: std.rand.Rng, part: f64) -> bool { chance.unit() < part }
+
+/// One of them, and now and then something that isn't there.
+fn one_of(mut chance: std.rand.Rng, all: Vec<i64>) -> i64 { if all.is_empty() || often(mut chance, 0.02) { NOBODY } else { picked(mut chance, all) } }
+
+fn maybe(mut chance: std.rand.Rng, text: str) -> Option<str> { if often(mut chance, 0.5) { .Some(text.clone()) } else { .None } }
+
+fn some_text(mut chance: std.rand.Rng) -> str { picked(mut chance, ["A", "Zwölf", "two\nlines", "it's \"so\"", "a \\ b", "🦊", "0", "null"]) }
+
+// ---- random changes -------------------------------------------------------------------------------------------------
+
+/// Any change that a step could make to these rows, whether or not it makes sense there.
+fn any_change(mut chance: std.rand.Rng, r: board.Rows, event: i64, number: u64) -> board.Change {
+    let ticket = one_of(mut chance, [t.id for t in r.tickets])
+    let tasks = [t.id for t in r.tickets if t.level == .Task]
+    let version = std.num.max(r.version_of(ticket), 1)
+    let result = one_of(mut chance, [one.id for one in r.results])
+    let request = one_of(mut chance, [one.id for one in r.requests if one.state == "open"])
+    let finding = one_of(mut chance, [one.id for one in r.findings if one.settled.is_none()])
+    match chance.below(35) {
+        0 | 1 => .NewTicket(new_ticket(mut chance, r, event))
+        2 => .Moves(board.Move { step: event, ticket, name: some_text(mut chance), source: "ready", target: "ci" })
+        3 | 4 | 5 => .Is(moved(mut chance, r, event, ticket, result))
+        6 => .ApprovedThere(EPIC)
+        7 => {
+            let rules: Vec<(i64, str)> = [(number, some_text(mut chance)) for number in 1..=chance.below(3).to_i64()]
+            .Says(board.Text { ticket, number: r.version_of(ticket) + if often(mut chance, 0.05) { 0 } else { 1 }, event, title: some_text(mut chance), text: some_text(mut chance), rules })
+        }
+        8 => {
+            let kind = picked(mut chance, [flow.Kind.Work, .Merge, .Wait, .Change])
+            let waits = kind == .Wait
+            .WorksIn(board.Place {
+                task: one_of(mut chance, tasks), version: 1, kind, repository: if waits { .None } else { .Some(some_text(mut chance)) }
+                command: if waits { maybe(mut chance, "make") } else { .None }
+            })
+        }
+        9 => .BuildsOn(board.Part { ticket, version, number: one_of(mut chance, tasks) })
+        10 => .Covers(board.Part { ticket, version, number: chance.below(6).to_i64() })
+        11 => .Fixes(board.Part { ticket, version, number: finding })
+        12 => .Agreed(ticket, version, event)
+        13 | 14 => {
+            let fixed: Option<Vec<str>> = if often(mut chance, 0.3) { .Some([some_text(mut chance)]) } else { .None }
+            let its = board.Result {
+            id: if often(mut chance, 0.05) { result } else { event }
+            ticket
+            visit: event
+            version: if r.version_of(ticket) == 0 { .None } else { .Some(version) }
+            kind: picked(mut chance, ["ci", "review", "approval", "waited"])
+            role: .Some("owner")
+            employee: maybe(mut chance, "Ada")
+            ok: .Some(often(mut chance, 0.5))
+            sha: .Some(some_text(mut chance))
+            base: maybe(mut chance, "main")
+            text: maybe(mut chance, "Well")
+            place: maybe(mut chance, "chat")
+            late: often(mut chance, 0.2)
+            small_fixes: if fixed.is_some() && !often(mut chance, 0.05) { 1 } else { 0 }
+            merged: maybe(mut chance, "e1")
+            }
+            .Handed(its, board.Kept {
+                branch: maybe(mut chance, "task-2"), tree: maybe(mut chance, "t1"), tested: maybe(mut chance, "machine"), output: maybe(mut chance, "Red")
+                seconds: if often(mut chance, 0.5) { .Some(1.5) } else { .None }, changed_tests: .Some([some_text(mut chance)]), small_fixes: fixed
+            })
+        }
+        15 | 16 => .Found(board.Finding {
+            id: if often(mut chance, 0.05) { finding } else { r.next_finding }
+            event
+            ticket
+            what: some_text(mut chance)
+            place: some_text(mut chance)
+            fix: some_text(mut chance)
+            needs_plan: often(mut chance, 0.3)
+            repository: maybe(mut chance, "api")
+            conflicts: ["a.md", "b.md"]
+            protected: if often(mut chance, 0.5) { ["a.md"] } else { [] }
+            settled: if event % 7 == 0 { .Some("dropped") } else { .None }
+            settled_by: if event % 7 == 0 { .Some(event) } else { .None }
+        })
+        17 => if often(mut chance, 0.3) { .Covered(finding, one_of(mut chance, tasks), event) } else { .Settled(finding, picked(mut chance, ["accepted", "dropped"]), event) }
+        18 => .Passes(board.Passed { ticket, who: picked(mut chance, ["product_manager", "dev_lead", "qa_lead", "ci", "approval"]), result })
+        19 => .Loses(ticket, picked(mut chance, ["", "ci", "approval", "qa_lead"]))
+        20 => match chance.below(3) {
+            0 => .RequestAsked(request, result)
+            1 => .RequestAnswered(request, event)
+            _ => .InterferenceAsked(one_of(mut chance, [one.id for one in r.interference]), result)
+        }
+        21 => if often(mut chance, 0.5) { .RequestClosed(request, picked(mut chance, ["declined", "stories"]), event) } else { .RequestFound(request, finding) }
+        22 => .Works(board.Work { id: event, ticket, visit: event, role: "coder", employee: some_text(mut chance), ended: if often(mut chance, 0.2) { .Some(event) } else { .None } })
+        23 => if often(mut chance, 0.7) { .WorkEnds(ticket, event) } else { .PauseEnds(ticket) }
+        24 => .Wishes(EPIC, board.Request {
+            id: event, kind: picked(mut chance, ["comment", "review"]), author: picked(mut chance, ["Ben", "Eve"]), text: some_text(mut chance)
+            news: if often(mut chance, 0.5) { .Some(event) } else { .None }, repository: maybe(mut chance, "api")
+            size: if often(mut chance, 0.5) { .Some(picked(mut chance, [flow.Size.Small, .Unclear, .Large])) } else { .None }
+        })
+        34 => match chance.below(3) {
+            0 => .RequestIs(request, picked(mut chance, ["no_change", "stories"]))
+            1 => .RequestAsks(request, often(mut chance, 0.5))
+            // both know what was asked, and only one answer to it is taken
+            _ => .Said(event, board.Answer { question: 17, ticket: EPIC, visit: 1, about: 2, said: if often(mut chance, 0.2) { [] } else { [("it's \"so\"", true), ("a", often(mut chance, 0.5))] } })
+        }
+        25 => if often(mut chance, 0.5) { .RequestSized(request, picked(mut chance, [Option<flow.Size>.None, .Some(.Small), .Some(.Unclear), .Some(.Large)])) } else {
+            .ReviewsWithdrawn(EPIC, picked(mut chance, ["Ben", "Eve"]), if often(mut chance, 0.5) { .Some(result) } else { .None })
+        }
+        26 => .Interferes(board.Interference {
+            id: event, ticket, what: picked(mut chance, ["commits", "closed"]), who: "Ben", sha: .Some(some_text(mut chance))
+            commits: [some_text(mut chance)], repository: maybe(mut chance, "api")
+        })
+        27 => match chance.below(5) {
+            0 => .MergedByHand(board.ByHand { id: event, epic: EPIC, who: some_text(mut chance), sha: "m4", passed_ci: often(mut chance, 0.5) })
+            1 => .Lands(board.Landed { id: event, epic: EPIC, repository: some_text(mut chance), sha: "m5", by_hand: often(mut chance, 0.5), other_main: often(mut chance, 0.5) })
+            2 => .MainIs(board.Main { id: event, sha: some_text(mut chance) })
+            3 => .PassesOn(board.PassedOn { id: event, question: result, by_role: "coder", to_role: "dev_lead", why: some_text(mut chance) })
+            _ => .NeedsApproval(event, EPIC, .Owner)
+        }
+        29 => match chance.below(3) {
+            0 => .Solution(finding, some_text(mut chance))
+            1 => .Solved(finding, some_text(mut chance), event)
+            _ => .RequiresCi(ticket)
+        }
+        30 => .TestedBy(result, ticket, chance.below(6).to_i64(), some_text(mut chance))
+        31 => match chance.below(3) {
+            0 => .ProtectedChanges(board.ProtectedChange { id: event, epic: EPIC, work: one_of(mut chance, [one.id for one in r.work]), sha: some_text(mut chance), files: ["a.md"] })
+            1 => .Event(EVENTS + event * 10 + number.to_i64(), event)
+            _ => .Pauses(ticket, event, 60)
+        }
+        32 => .AtOnce(EPIC, event, often(mut chance, 0.5))
+        28 => .WaitsFor(ticket, some_text(mut chance), event)
+        _ => if often(mut chance, 0.4) { .MergeGivenUp(EPIC, event) } else {
+            let kind = picked(mut chance, ["merge", "reply"])
+            .Sends(board.Post { event, key: "$event-$number", kind, payload: [("ticket", .Int(EPIC)), ("text", .Text(some_text(mut chance))), ("commit", .Null)] })
+        }
+    }
+}
+
+fn new_ticket(mut chance: std.rand.Rng, r: board.Rows, event: i64) -> board.Ticket {
+    let is_task = often(mut chance, 0.7)
+    let stories = [t.id for t in r.tickets if t.level != .Task]
+    board.Ticket {
+        id: if often(mut chance, 0.05) { EPIC } else { r.next_ticket }
+        level: if is_task { .Task } else { .Story }
+        parent: .Some(if is_task { one_of(mut chance, stories) } else { EPIC })
+        state: .Ready
+        visit: event
+        step: event
+        waits_for: .Some(some_text(mut chance))
+        waits_since: .Some(event)
+        requires_ci: is_task && often(mut chance, 0.5)
+    }
+}
+
+fn moved(mut chance: std.rand.Rng, r: board.Rows, event: i64, ticket: i64, result: i64) -> board.Moved {
+    let level = if r.ticket(ticket) is .Some(t) { t.level } else { flow.Level.Task }
+    let state = match level {
+        .Epic => picked(mut chance, [flow.State.Backlog, .InProgress, .CodeReview, .Ci, .Release, .Blocked, .Done])
+        .Story => picked(mut chance, [flow.State.Backlog, .InProgress, .ProductReview, .Blocked, .Done, .Cancelled])
+        .Task => picked(mut chance, [flow.State.Ready, .InProgress, .Ci, .Blocked, .Blocked, .Done, .Cancelled])
+    }
+    if r.ticket(ticket) is .Some(t) { if t.state.is_final() { state = t.state } } // nothing leaves these
+    let is_blocked = state == .Blocked && !often(mut chance, 0.05)
+    let waits = maybe(mut chance, "somebody")
+    board.Moved {
+        ticket
+        state
+        came_from: if is_blocked { .Some(.InProgress) } else { .None }
+        question: if is_blocked && often(mut chance, 0.5) { .Some(result) } else { .None }
+        step: event
+        visit: if often(mut chance, 0.5) { event } else { EPIC }
+        waits_since: if waits.is_some() { .Some(event) } else { .None }
+        waits_for: move waits
+        turn: level == .Epic && state is .Ci | .Release && often(mut chance, 0.7)
+    }
+}
+
+/// What a step changes: mostly what can be, since each change is made for the rows as they are after the others.
+fn any_step(mut chance: std.rand.Rng, before: board.Rows, event: i64) -> Vec<board.Change> {
+    let (r, all): (board.Rows, Vec<board.Change>) = (before.clone(), [])
+    for number in 0..1 + chance.below(6) {
+        let one = any_change(mut chance, r, event, number)
+        let done = try r.change(one)
+        all.push(move one)
+        if done is .Err(_) { break }
+    }
+    all.push(.Ends(board.Ended { event, epic: EPIC, ticket: EPIC, name: some_text(mut chance), asked: [] }))
+    all
+}
+
+// ---- both of them ---------------------------------------------------------------------------------------------------
+
+/// An epic with all that others do to it, which no step writes. Both have it from the start, each in its own words.
+fn begins(db: lite.Db) -> board.Rows needs { Needed } fails { lite.Refused, board.Refused } {
+    db.runs_triggers(false)
+    db.transaction() { db.script("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $EVENTS) INSERT INTO event (id, at) SELECT i, '2026' FROM n")? }?
+    let r = board.Rows { epic: EPIC }
+    let first: Vec<board.Change> = [
+        .NewTicket(board.Ticket { id: EPIC, level: .Epic, state: .Backlog, visit: 1, step: 1, priority: .Some(3), source: .Some("SHOP-1"), from_improvement: true, approval: .Owner })
+        .Says(board.Text { ticket: EPIC, number: 1, event: 1, title: "Payments", text: "", rules: [] })
+        .Handed(board.Result { id: 1, ticket: EPIC, visit: 1, kind: "question", role: .Some("coder"), asked: .Some("owner"), text: .Some("How?") }, board.Kept {})
+        .Ends(board.Ended { event: 1, epic: EPIC, ticket: EPIC, name: "created", asked: [] })
+    ]
+    r.save(first)?
+    db.transaction() {
+        store.sql.save(db, first)?
+        db.script("""
+            INSERT INTO change_request (id, epic, kind, author, text, news, size, repository) VALUES
+              (2, 1, 'comment', 'Eve', 'Blue', 7, 'large', 'api'), (3, 1, 'review', 'Ben', '', NULL, NULL, NULL), (4, 1, 'review', 'Ben', 'Red', 8, 'unclear', NULL);
+            INSERT INTO interference (id, ticket, what, who, sha, commits, repository) VALUES
+              (5, 1, 'commits', 'Ben', 'b1', '["One", "Two"]', 'api'), (6, 1, 'closed', 'Eve', NULL, '[]', NULL);
+            INSERT INTO main_version VALUES (7, 'm1'), (8, 'm2');
+            INSERT INTO repository_merged VALUES (10, 1, 'api', 'm2', 0, 1), (11, 1, 'web', 'm3', 0, 0);
+            INSERT INTO passed_on VALUES (12, 1, 'dev_lead', 'owner', 'Your turn');
+            INSERT INTO approval_needed VALUES (13, 1, 'none');
+            INSERT INTO pause VALUES (1, '2027');
+            INSERT INTO llm_question (id, ticket, visit, about, transitions, given) VALUES (15, 1, 1, 14, '["agreed"]', '{}'), (17, 1, 1, 2, '["a"]', '{}');
+            INSERT INTO llm_answer VALUES (16, 15, '{"b": true, "a": false}');
+            """)?
+    }?
+    r.requests = [
+        board.Request { id: 2, kind: "comment", author: "Eve", text: "Blue", news: .Some(7), size: .Some(.Large), repository: .Some("api") }
+        board.Request { id: 3, kind: "review", author: "Ben", text: "" }
+        board.Request { id: 4, kind: "review", author: "Ben", text: "Red", news: .Some(8), size: .Some(.Unclear) }
+    ]
+    r.interference = [
+        board.Interference { id: 5, ticket: 1, what: "commits", who: "Ben", sha: .Some("b1"), commits: ["One", "Two"], repository: .Some("api") }
+        board.Interference { id: 6, ticket: 1, what: "closed", who: "Eve" }
+    ]
+    r.mains = [board.Main { id: 7, sha: "m1" }, board.Main { id: 8, sha: "m2" }]
+    r.merged = [board.Merged { id: 10, repository: "api", other_main: true }, board.Merged { id: 11, repository: "web" }]
+    r.passed_on = [board.PassedOn { id: 12, question: 1, by_role: "dev_lead", to_role: "owner", why: "Your turn" }]
+    r.approval_needed = true
+    r.paused = [1]
+    r.answers = [board.Answer { question: 15, ticket: 1, visit: 1, about: 14, said: [("b", true), ("a", false)] }]
+    assert differs(r, there(db)?) == ""
+    r
+}
+
+fn there(db: lite.Db) -> board.Rows needs { lite.Sqlite } fails { lite.Refused } { store.sql.load(db, EPIC)? ?? board.Rows { epic: 0 } }
+
+/// The first thing that isn't the same, or empty.
+fn differs(memory: board.Rows, sql: board.Rows) -> str {
+    if memory == sql { return "" }
+    let (a, b) = ("$memory", "$sql")
+    let (one, other) = (a.split(", "), b.split(", "))
+    for i in 0..std.num.min(one.len(), other.len()) {
+        if one[i] != other[i] {
+            let from = if i < 4 { 0u64 } else { i - 4 }
+            let (left, right) = (one.slice(from, std.num.min(i + 3, one.len())), other.slice(from, std.num.min(i + 3, other.len())))
+            return "memory has ${std.text.join(left, ", ")}, and SQLite has ${std.text.join(right, ", ")}"
+        }
+    }
+    "one of them has more rows"
+}
+
+/// Both save the same, and hold the same after it. True: it was saved.
+fn saves(db: lite.Db, mut r: board.Rows, step: Vec<board.Change>, mut why: str) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let in_memory = try r.save(step)
+    let in_sql = try db.transaction() { store.sql.save(db, step)? }
+    if in_memory is .Err(e) {
+        if in_sql is .Ok(_) { why = "only memory refuses it: ${e.why}" } else { why = differs(r, there(db)?) }
+        return false
+    }
+    if in_sql is .Err(e) {
+        if e.code % 256 != 19 { why = "SQLite fails: ${e.why}" } // it isn't a constraint
+        r = there(db)?
+        return false
+    }
+    why = differs(r, there(db)?)
+    true
+}
+
+/// Whether these steps still lead to a difference in an empty database.
+fn goes_wrong(steps: Vec<Vec<board.Change>>) -> str needs { Needed } fails { lite.Refused, board.Refused } {
+    let s = store.Store.empty()?
+    defer s.close()
+    let r = begins(s.db)?
+    for step in steps {
+        let why = ""
+        let _ = saves(s.db, mut r, step, mut why)?
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// Only those steps and changes without which it wouldn't happen.
+fn shortest(all: Vec<Vec<board.Change>>) -> Vec<Vec<board.Change>> needs { Needed } fails { lite.Refused, board.Refused } {
+    let steps = all.clone()
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        let fewer = steps.clone()
+        let _ = try fewer.remove(i)
+        if !goes_wrong(fewer)?.is_empty() {
+            steps = move fewer
+            continue
+        }
+        let k = steps[i].len()
+        while k > 0 {
+            k -= 1
+            let less = steps.clone()
+            let _ = try less[i].remove(k)
+            if !goes_wrong(less)?.is_empty() { steps = move less }
+        }
+    }
+    steps
+}
+
+/// `kinds`: gets each kind of change that was saved.
+fn run(db: lite.Db, seed: u64, mut kinds: Set<str>) needs { Needed } fails { lite.Refused, board.Refused } {
+    let chance = std.rand.seeded(seed)
+    let r = begins(db)?
+    let steps: Vec<Vec<board.Change>> = []
+    for call in 0..60 {
+        let step = any_step(mut chance, r, 20 + call.to_i64())
+        let why = ""
+        if saves(db, mut r, step, mut why)? { for one in step { let _ = kinds.insert("$one".split(" ")[0].clone()) } }
+        steps.push(move step)
+        if !why.is_empty() { std.test.assert_eq_str("seed $seed, after ${shortest(steps)?}", why, "") }
+    }
+}
+
+const KINDS: u64 = 48 // of `board.Change`
+
+fn all_of(from: u64, to: u64) needs { Needed } fails { lite.Refused, board.Refused } {
+    let kinds: Set<str> = Set.new()
+    for seed in from..to {
+        let s = store.Store.empty()?
+        defer s.close()
+        run(s.db, seed, mut kinds)?
+    }
+    assert kinds.len() == KINDS // or it would say nothing about the others
+}
+
+test "SQLite holds the same as memory after any steps, and after steps that are refused" { provide { std.sys.Host, lite.Sqlite } { all_of(0, 15)? } }
+
+@tag("slow")
+test "SQLite holds the same as memory after any steps: more of them" { provide { std.sys.Host, lite.Sqlite } { all_of(15, 300)? } }
+
+@tag("slow")
+test "SQLite holds the same as memory after any steps: many more" { provide { std.sys.Host, lite.Sqlite } { all_of(300, 560)? } }
+
+@tag("slow")
+test "SQLite holds the same as memory after any steps: the rest of them" { provide { std.sys.Host, lite.Sqlite } { all_of(560, 820)? } }
+
+test "SQLite still holds the same as memory after it was closed and opened again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("storage") { folder =>
+            let (path, chance) = (std.path.join(folder, "project.db"), std.rand.seeded(7))
+            let first = store.Store.open(path, "the first")?
+            let r = begins(first.db) catch { e => { first.close(); fail e } }
+            first.close()
+            for call in 0..20 {
+                let s = store.Store.open(path, "the next")?
+                defer s.close()
+                s.db.runs_triggers(false)
+                assert differs(r, there(s.db)?) == ""
+                let why = ""
+                let _ = saves(s.db, mut r, any_step(mut chance, r, 20 + call.to_i64()), mut why)?
+                assert why == ""
+            }
+        }?
+    }
+}

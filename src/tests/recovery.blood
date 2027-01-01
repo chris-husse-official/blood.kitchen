@@ -1,0 +1,273 @@
+/// The swarm is killed, and the next one goes on. That each point is survived is in src/tests/survives_kills.blood.
+namespace tests.recovery
+
+const HAND_IN: str = tests.under.HAND_IN
+const APPROVE: str = tests.under.APPROVE
+const PAGE: str = "docs/design/T1.md"
+
+priv fn starts_again(u: tests.under.Under) needs { tests.under.Needed } {
+    let known = u.containers("")
+    u.opens()
+    assert !u.left().any({ one => known.contains(one) })
+}
+
+/// Only this epic is held up, and nothing is touched where the link leads.
+priv fn starts_although_it_became_a_link(u: tests.under.Under, role: str) needs { tests.under.Needed } {
+    let waits = "touch held; sleep 1000\nnext run\necho again\nsleep 1000"
+    let scripts: Vec<(str, str)> = if role == "coder" { [("coder", waits.clone())] } else { [("coder", "echo one > one\n$HAND_IN"), (role.clone(), waits.clone())] }
+    let task = u.task_of(scripts)
+    u.until() { u.begun("held") > 0 }
+    u.is_killed_at("agent works")
+    let (path, yours) = (std.path.join(u.t.home.worktrees(), "1"), "${u.t.root}/yours")
+    let _ = u.shell("mv '$path' '${u.t.root}/moved'; mkdir '$yours'; echo yours > '$yours/one'; ln -s '$yours' '$path'")
+    u.opens()
+    assert tests.under.last(u.ends(task, role)) == "interrupted"
+    assert u.t.said().any({ line => line.contains("$path isn't a folder of the swarm any more") })
+    u.until() { u.ends(task, role).contains("failed") }
+    assert (sys.names_in(yours) ?? []) == ["one"] && (sys.read_text("$yours/one") ?? "") == "yours\n"
+}
+
+/// Another one starts it again, on the same commit, without what the first one tried out.
+priv fn killed_during_a_review(u: tests.under.Under, role: str) needs { tests.under.Needed } {
+    let review = "echo tried > one; echo new > new\ntouch held; sleep 1000\nnext run\ngit status --porcelain\n$APPROVE"
+    let task = u.task_of([("coder", "echo one > one\n$HAND_IN"), (role.clone(), review)])
+    u.until() { u.begun("held") > 0 }
+    u.is_killed_at("agent works")
+    starts_again(u)
+    u.until_done([task])
+    let ends = u.ends(task, role)
+    assert ends[0] == "interrupted" && tests.under.last(ends) == "handed_in"
+    assert u.heard(task, role).contains("$$ git status --porcelain\n(exit code 0)")
+    assert u.ends(task) == ["handed_in"] && !u.files(u.commit_of(task)).contains("new")
+}
+
+/// Whether main comes in with it, or a coder still has to solve the rest.
+priv fn killed_after_a_conflict_was_solved(u: tests.under.Under, others: Vec<str>) needs { tests.under.Needed } {
+    let start = "echo mine > $PAGE\nswarm protect --message Mine\nswarm start"
+    let lines = "$start\nnext run\necho both > $PAGE\nswarm protect --message Both"
+    let epic = u.agreed(tests.under.with([("product_manager", lines)]), tests.under.with([("coder", "echo one > one\n$HAND_IN")]))
+    u.until() { u.state(epic) == "in_progress" }
+    let files: Vec<(str, str)> = [(PAGE.clone(), "from main\n")]
+    for one in others { files.push((one.clone(), "from main\n")) }
+    u.t.project.save(files, "On main") ?? ()
+    u.is_killed_at("conflict solved")
+    u.opens()
+    assert u.ends(epic, "product_manager") == ["handed_in", "handed_in"] // it isn't solved again
+    let found = u.all("SELECT solution, settled FROM finding WHERE protected <> '[]'")
+    assert found.len() == 1
+    let its = found[0].split("|")
+    assert u.git(["show", "${its[0]}:$PAGE"]) == "both"
+    assert (u.git(["rev-parse", "swarm/epic-$epic"]) == its[0], its[1].clone()) == (if others.is_empty() { (true, "solved") } else { (false, "null") })
+}
+
+@tag("slow")
+test "NothingIsOnlyInASession: after a crash another coder goes on" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("setsid sleep 1000 & echo half > half; sleep 1000\nnext run\ncat half\n$HAND_IN")
+            u.is_killed_after("half")
+            let left = u.left()
+            assert !left.is_empty() // nobody could stop it
+            u.opens()
+            assert !u.left().any({ one => left.contains(one) }) && u.ends(task)[0] == "interrupted"
+            u.until_done([task])
+            assert u.heard(task).contains("$$ cat half\nhalf\n")
+            assert u.requests(task)[0].contains("before anything was handed in: the swarm ended unexpectedly")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the swarm starts although a coder's worktree became a link" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            starts_although_it_became_a_link(u, "coder")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the swarm starts although a reviewer's worktree became a link" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            starts_although_it_became_a_link(u, "dev_lead")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed again while it recovers" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo one > one\n$HAND_IN")
+            u.is_killed_at("committed")
+            u.is_killed_at("branch moved")
+            u.opens()
+            u.until_done([task])
+            assert u.ends(task) == ["handed_in"] && u.gates(task).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed after a question" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // the task has moved on, but its run is still open
+            let task = u.task("echo half > half\nswarm ask owner Well\nnext run\ncat half\n$HAND_IN")
+            u.is_killed_at("asked")
+            u.opens()
+            assert u.state(task) == "blocked" && u.ends(task) == ["interrupted"]
+            u.you("#$task", "Like this")
+            u.until_done([task])
+            assert u.heard(task).contains("$$ cat half\nhalf\n")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a restart goes on with what was stopped" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo half > half\ntouch begun; sleep 1000\nnext run\nrm begun\n$HAND_IN")
+            u.until() { u.begun() > 0 }
+            u.starts_again()
+            assert u.ends(task) == ["interrupted"]
+            u.until_done([task])
+            assert u.all("SELECT id FROM result WHERE kind = 'failure'").is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed during a review: the dev lead's" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            killed_during_a_review(u, "dev_lead")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed during a review: the QA lead's" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            killed_during_a_review(u, "qa_lead")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed after a review" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // its commit is kept, although the run didn't get to that
+            let lead = "${tests.under.finds("It is one", "one", "Make it two")}\nnext run\n$APPROVE"
+            let task = u.task_of([("coder", "echo one > one\n$HAND_IN\nnext run\necho two > one\n$HAND_IN"), ("dev_lead", lead)])
+            u.is_killed_at("reviewed")
+            u.opens()
+            let reviewed = u.one("SELECT sha FROM result WHERE kind = 'review'")
+            assert u.git(["rev-parse", "refs/swarm/reviewed/$task/dev_lead"]) == reviewed
+            u.until_done([task])
+            assert u.requests(task, "dev_lead")[0].contains("at commit $reviewed. Only what was changed since")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed after a protected file was committed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let lines = "echo new > docs/design/T2.md\nswarm protect --message New\nswarm start\nnext run\nswarm start"
+            let epic = u.agreed(tests.under.with([("product_manager", lines)]))
+            u.is_killed_at("protected committed")
+            u.opens()
+            let commit = u.git(["rev-parse", "swarm/epic-$epic"])
+            assert u.all("SELECT sha, files FROM protected_change") == ["$commit|[\"docs/design/T2.md\"]"]
+            u.until() { u.ends(epic, "product_manager") == ["interrupted", "handed_in"] }
+            assert u.built(epic)[0] == commit
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed after a conflict was solved, and main comes in with it" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            killed_after_a_conflict_was_solved(u, [])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "killed after a conflict was solved, and a coder solves the rest" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            killed_after_a_conflict_was_solved(u, ["one"])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.1-3] what you say while the product manager is busy comes next" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#product", "First\n\n${tests.detours.does("swarm message {here} One\n${tests.under.HOLD}")}")
+            u.until_held()
+            let thread = u.thread()
+            for (number, text) in [("Two", "Second"), ("Three", "Third")] { u.you(thread, "$text\n\n${tests.detours.does("swarm message {here} $number")}") }
+            u.until() { u.all("SELECT id FROM chat_message").len() == 4 }
+            assert u.sessions("Pam").len() == 1
+            u.lets_go()
+            u.until_quiet()
+            assert u.all("SELECT text FROM chat_message WHERE author = 'Pam' ORDER BY id") == ["One", "Two", "Three"] && u.sessions("Pam").len() == 2
+            assert u.all("SELECT how FROM run ORDER BY id") == ["handed_in", "handed_in"] && u.asks_for(.Counts).made[0] == 0
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a merge right before a kill is still said once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic(["echo one > one\n$HAND_IN"])
+            u.is_killed_at("main has it")
+            u.is_killed_at("merge handed in") // that start asked the remote, and nobody has been told yet
+            for _ in 0..3 {
+                u.opens()
+                u.until_quiet()
+                assert u.said("for you: epic $epic, ").len() == 1
+                u.closes()
+            }
+            u.opens()
+        }
+        u.close()
+    }? } }
+}

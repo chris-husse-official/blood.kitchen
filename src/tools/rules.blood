@@ -1,0 +1,233 @@
+/// Which rules of docs/design and which assumptions of the ticket workflow have a test, and what untested.toml says.
+///
+/// A rule has a test when one is marked with it: `test "[R4.8-1] some words"`, or `// rules: R4.8-1` behind a case of src/manual, for
+/// what only a real model can show. An assumption has one when a test has it in its name. Everything else is in untested.toml, with the reason and
+/// the step that will cover it.
+namespace tools.rules
+
+pub const LIST: str = "src/tools/untested.toml"
+const SCHEMA: str = "src/store/sql/schema.sql"
+const BUILD_ORDER: str = "docs/implementation/build-order.md"
+
+/// `step`: empty when no step will test it, or when it's there without a word.
+@derive(Eq, Show)
+pub struct Listed { pub name: str, pub reason: str, pub step: Option<str> }
+
+/// The tests of each rule, and the names of all tests in one word: `One is refused` is `test_One_is_refused`.
+pub struct Marked { pub rules: std.BTreeMap<str, Vec<str>>, pub names: std.BTreeSet<str> }
+
+pub fn Marked.new() -> Marked { Marked { rules: std.BTreeMap.new(), names: std.BTreeSet.new() } }
+
+pub fn Marked.add(mut m: Marked, rules: Vec<str>, name: str) {
+    m.names.insert(name.clone())
+    for rule in rules {
+        let tests = m.rules.get_cloned(rule) ?? []
+        tests.push(name.clone())
+        m.rules.insert(rule.clone(), tests)
+    }
+}
+
+/// Everything that is wrong with the tests and the list as they are.
+pub fn check(root: str) -> Vec<str> needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let there = tests(root, ["src/**/*.blood"])?
+    let steps = steps(tools.text_in(std.path.join(root, BUILD_ORDER))?)
+    let list = tools.json.toml(tools.text_in(std.path.join(root, LIST))?)?
+    let known = tools.document.assumptions(tools.text_in(std.path.join(root, tools.document.FILE))?)?
+    let schema = tools.text_in(std.path.join(root, SCHEMA))?
+    let out = missing_rules(rules(root)?, there, listed(list, "rules"), steps)
+    out.append_cloned(missing_assumptions(known, there, listed(list, "assumptions"), constraints(schema), steps))
+    out
+}
+
+/// All of them, as the documents say them: `- [R1.1-1] …`.
+pub fn rules(root: str) -> Vec<str> needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let out: Vec<str> = []
+    for file in tools.stamp.files(root, ["docs/design/T*.md"])? {
+        for line in tools.text_in(std.path.join(root, file))?.lines() {
+            let .Some(rest) = tools.after(line, "- [R") else { continue }
+            let end = rest.find("]") catch { NotFound { .. } => continue }
+            let number = rest[0..end].clone()
+            let parts = number.replace("-", ".").split(".")
+            if parts.len() == 3 && !parts.view_of().any({ part => tools.number_in(part).is_none() }) { out.push("R$number") }
+        }
+    }
+    out
+}
+
+/// Those in Blood, read from the files, without running anything.
+pub fn tests(root: str, patterns: Vec<str>) -> Marked needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let out = Marked.new()
+    for file in tools.stamp.files(root, patterns)? {
+        let text = tools.text_in(std.path.join(root, file))?
+        in_blood(text, mut out)
+    }
+    out
+}
+
+/// `test "[R1.1-1] [R1.1-2, R1.1-3] words"` at the start of a line, also after its attributes.
+pub fn in_blood(text: str, mut out: Marked) {
+    for line in text.lines() {
+        if line.contains("Played { name: \"") && line.contains(" // rules: ") {
+            let name = line.split("name: \"")[1].split("\"")[0].clone()
+            out.add(line.split(" // rules: ")[1].split(" "), "manual_${as_name(name)}")
+            continue
+        }
+        let rest = if tools.after(line, "test \"") is .Some(it) { it } else if line.starts_with("@") && line.contains(" test \"") {
+            line[(line.find(" test \"") ?? 0) + 7..line.len()].clone()
+        } else { continue }
+        let marks: Vec<str> = []
+        while rest.starts_with("[") {
+            let end = rest.find("]") catch { NotFound { .. } => break }
+            for one in tools.cut(rest, 1, end).replace(",", " ").split(" ") { if !one.is_empty() { marks.push(one.clone()) } }
+            rest = rest[end + 1..rest.len()].trim()
+        }
+        let bytes = std.bytes.of_str(rest)
+        let end = 0u64
+        while end < bytes.len() && bytes[end] != '"' { end += if bytes[end] == '\\' { 2 } else { 1 } }
+        if end < bytes.len() { out.add(marks, "test_${as_name(rest[0..end].clone())}") }
+    }
+}
+
+/// With `_` for everything between its words.
+priv fn as_name(words: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for c in std.bytes.of_str(words) {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80 {
+            if gap && out.len() > 0 { out.push_byte('_') }
+            gap = false
+            out.push_byte(c)
+        } else { gap = true }
+    }
+    out.to_str() ?? ""
+}
+
+/// The assumptions that the database protects: `LikeThis`. What else it refuses has a name like-this.
+pub fn constraints(schema: str) -> Vec<str> {
+    [name.clone() for name in refusals(schema) if is_big_word(name)]
+}
+
+/// The name of everything that the database refuses, however it's written.
+pub fn refusals(schema: str) -> Vec<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for whole in schema.lines() {
+        let line = whole.split("--")[0].clone()
+        for sign in ["CONSTRAINT ", "UNIQUE INDEX ", "RAISE"] {
+            let pieces = line.split(sign)
+            for i in 1..pieces.len() {
+                let rest = pieces[i].trim()
+                if sign == "RAISE" {
+                    let .Some(call) = tools.after(rest, "(ABORT, '") else { continue }
+                    if call.contains("')") { out.insert(call.split("'")[0].clone()) }
+                } else {
+                    let name = word_at(if rest.starts_with("\"") { rest[1..rest.len()].clone() } else { rest })
+                    if !name.is_empty() { out.insert(name) }
+                }
+            }
+        }
+    }
+    out.to_vec_cloned()
+}
+
+priv fn word_at(text: str) -> str {
+    let all = std.bytes.of_str(text)
+    let end = 0u64
+    while end < all.len() {
+        let c = all[end]
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { break }
+        end += 1
+    }
+    text[0..end].clone()
+}
+
+priv fn is_big_word(name: str) -> bool {
+    let all = std.bytes.of_str(name)
+    for c in all { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return false } }
+    !all.is_empty() && all[0] >= 'A' && all[0] <= 'Z'
+}
+
+/// Of the build order: the first word of each row. A step can be built in parts: `| 4, first part |`.
+pub fn steps(build_order: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in build_order.lines() {
+        if !line.starts_with("| ") { continue }
+        let cell = tools.cut(line, 2, line.len()).split(" |")[0].clone()
+        let step = cell.split(",")[0].clone()
+        if (cell == step || cell.ends_with(" part")) && !step.contains(" ") && step != "Step" { out.push(step) }
+    }
+    out
+}
+
+pub fn listed(list: std.json.Value, part: str) -> Vec<Listed> {
+    let all = tools.json.field(list, part)
+    let out: Vec<Listed> = []
+    for name in tools.json.names(all) {
+        let one = tools.json.field(all, name)
+        let step = tools.json.field(one, "step")
+        out.push(Listed { name: name.clone(), reason: tools.json.text(one, "reason"), step: if step.is_null() { .None } else { .Some(tools.json.text(one, "step")) } })
+    }
+    out
+}
+
+priv fn of(all: Vec<Listed>, name: str) -> Option<Listed> {
+    for one in all { if one.name == name { return .Some(one.clone()) } }
+    .None
+}
+
+pub fn missing_rules(known: Vec<str>, there: Marked, untested: Vec<Listed>, steps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in known {
+        if !there.rules.contains(rule) && of(untested, rule).is_none() { out.push("$rule has no test and isn't listed") }
+    }
+    for entry in there.rules.entries_cloned() {
+        if !known.contains(entry.0) { out.push("${entry.0} is marked on ${entry.1[0]}, but there is no such rule") }
+        if of(untested, entry.0).is_some() { out.push("${entry.0} is listed, but ${entry.1[0]} tests it") }
+    }
+    for one in untested {
+        if !known.contains(one.name) { out.push("${one.name} is listed, but there is no such rule") }
+        out.append_cloned(incomplete(one, steps, true))
+    }
+    out
+}
+
+pub fn missing_assumptions(known: Vec<tools.document.Assumption>, there: Marked, untested: Vec<Listed>, protected: Vec<str>, steps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in protected {
+        if !known.view_of().any({ one => one.name == name }) { out.push("$name is a constraint, but no assumption of the ticket workflow") }
+    }
+    let words: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in there.names.to_vec_cloned() { for word in name.split("_") { words.insert(word.clone()) } }
+    for assumption in known {
+        let name = assumption.name.clone()
+        let tested = words.contains(name)
+        let is_protected = protected.contains(name)
+        let one = of(untested, name)
+        let step: Option<str> = if one is .Some(it) { it.step.clone() } else { .None }
+        if !is_protected && one.is_none() { out.push("$name is no constraint in the schema and isn't listed") }
+        if is_protected && one.is_some() { out.push("$name is listed, but it's a constraint in the schema") }
+        if is_protected && !there.names.contains("test_${name}_is_refused") {
+            out.push("$name is a constraint, but there is no test_${name}_is_refused")
+        } else if assumption.by_code && !tested && step.is_none() {
+            out.push("$name is marked (code), but no test names it and no step is listed for it")
+        }
+        if step is .Some(it) && tested { out.push("$name is listed for step $it, but it has a test") }
+    }
+    for one in untested {
+        if !known.view_of().any({ it => it.name == one.name }) { out.push("${one.name} is listed, but there is no such assumption") }
+        out.append_cloned(incomplete(one, steps, false))
+    }
+    out
+}
+
+priv fn incomplete(one: Listed, steps: Vec<str>, needs_step: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if one.reason.trim().is_empty() { out.push("${one.name} is listed without a reason") }
+    let .Some(step) = one.step else {
+        if needs_step { out.push("${one.name} is listed without a step") }
+        return out
+    }
+    if step.trim().is_empty() { out.push("${one.name} is listed without a step") } else if !steps.contains(step) {
+        out.push("${one.name} is listed for step $step, which isn't in the build order")
+    }
+    out
+}

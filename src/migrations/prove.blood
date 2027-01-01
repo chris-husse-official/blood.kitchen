@@ -1,0 +1,343 @@
+/// Proves migrations. First come the rules that SQLite can try (rules.blood), then the programs of CQL. The proof is saved
+/// with hashes of all that it's about. It covers the operations, and not whether the SQL does what they say. The fuzzed
+/// databases show that.
+namespace migrations
+
+const AT_ONCE: u64 = 2
+const LOOKS: u64 = 100 // milliseconds until it's looked again whether one is done
+
+@derive(Eq, Show)
+pub struct NotProved { pub reasons: Vec<str> }
+
+/// Somebody has stopped the program with Ctrl-C or SIGTERM, and nothing that it had started runs any more.
+@derive(Copy, Eq, Show)
+pub struct Halted {}
+
+/// Whether somebody wants the program to end.
+pub service Halts { fn came() -> bool }
+
+pub layer Halts.Never: Halts { fn came() -> bool { false } }
+
+/// Where all goes that is said to people, line by line.
+pub service Says { fn say(line: str) }
+
+pub layer Says.Printed: Says needs { std.sys.Stdio } { fn say(line: str) { let _ = try std.sys.Stdio.write_out("$line\n") } }
+
+/// The text of its .proof.json.
+pub fn Places.prove(p: Places, c: Chain, number: i64) -> str needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, lite.web.Web, Halts, Says
+} fails { NotProved, ToolsFailed, Halted } {
+    let made = p.record_of(c, number)?
+    if !made.programs.is_empty() {
+        let tools = p.ready()?
+        let wrong = p.run(tools, made.programs)?
+        if !wrong.is_empty() { fail NotProved { reasons: wrong } }
+    }
+    "${std.json.encode_pretty_with(made.proof, std.json.PrettyOptions {})}\n"
+}
+
+/// Why the saved proof isn't about these files. It makes everything anew but the runs of CQL.
+pub fn Places.fits(p: Places, c: Chain, number: i64) -> Vec<str> needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web
+} {
+    let name = "${in_four(number)}.proof.json"
+    let text = sys.read_text(c.file(number, "proof.json")) catch { std.sys.IoError { kind, .. } => return ["$name can't be read: $kind"] }
+    let saved = std.json.Value.parse(text) catch { std.json.Bad { .. } => return ["$name can't be read: it's no JSON"] }
+    if !saved.is_object() { return ["$name isn't a proof"] }
+    let made = p.record_of(c, number) catch {
+        NotProved { reasons } => return reasons
+        ToolsFailed { why } => return [why]
+    }
+    let what: Set<str> = Set.new()
+    for one in [made.proof.clone(), saved.clone()] { if one is .Object { keys, .. } { for i in 0..keys.len() { what.insert(keys[i].clone()) } } }
+    ["$name: $one isn't what was proved" for one in what.items() if said_of(saved, one) != said_of(made.proof, one)]
+}
+
+priv fn said_of(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(its) { its.encode() } else { "" } }
+
+// ---- what it's about ------------------------------------------------------------------------------------------------
+
+/// The proof, true once CQL agrees to these programs.
+struct Record { proof: std.json.Value, programs: Map<str, str> }
+
+fn Places.record_of(p: Places, c: Chain, number: i64) -> Record needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web
+} fails { NotProved, ToolsFailed } {
+    try {
+        let (before, operations) = read(sys.read_text(c.file(number, "yaml"))?)?
+        let (old, new) = (c.snapshot(before)?, c.snapshot(number)?)
+        let sql = sys.read_text(c.file(number, "run.sql"))?
+        let what = plan(old, new, operations)?
+        let indexed = indexed_in(what)
+        let reasons: Vec<str> = []
+        for change in what.changes { if change.old is .Some(table) { reasons.append_move(broken(change, table)) } }
+        for change in indexed { if change.old is .Some(table) { reasons.append_move(broken(change, table)) } }
+        if !reasons.is_empty() { fail NotProved { reasons } }
+        let asked = programs(what, e_path())? // the same text on every machine
+        let proved: Vec<(str, std.json.Value)> = []
+        for change in what.changes { if change.old is .Some(table) { proved.push((change.new.name.clone(), proved_of(what, change, table))) } }
+        for change in indexed { if change.old is .Some(table) { proved.push((change.new.name.clone(), proved_indexes(change, table))) } }
+        let proof = object([
+            ("from", std.json.Value.from_i64(before)), ("old schema", in_json(hashed(schema_text(old)?))), ("new schema", in_json(hashed(schema_text(new)?)))
+            ("operations", in_json(hashed(write(before, operations)))), ("sql", in_json(hashed(store.joined(store.tokens(sql)))))
+            ("programs", object([(one.0.clone(), in_json(hashed(one.1))) for one in asked.entries()]))
+            ("tools", object([("cql", in_json(p.cql_version()?)), ("e", in_json(E_VERSION))])), ("proved", object(proved))
+        ])
+        Record { proof, programs: asked }
+    } catch {
+        Refused { reasons } => fail NotProved { reasons }
+        std.sys.IoError { kind, path, .. } => fail NotProved { reasons: ["$path can't be read: $kind"] }
+        NotProved { reasons } => fail NotProved { reasons }
+        ToolsFailed { why } => fail ToolsFailed { why }
+    }
+}
+
+priv fn in_json(text: str) -> std.json.Value { .Str(text.clone()) }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for one in fields { o.push(one.0, one.1) }
+    o.finish()
+}
+
+/// Its parts without comments, whatever their order.
+priv fn schema_text(sql: str) -> str needs { lite.Sqlite } fails { Refused } {
+    let all: Vec<(str, str, str)> = []
+    for (what, text) in shape_of(sql)?.entries() {
+        let at = what.find(" ") ?? 0
+        all.push((what[0..at].clone(), what[at + 1..].clone(), text.clone()))
+    }
+    all.sort_by { a, b => if a.0 == b.0 { std.text.cmp(a.1, b.1) } else { std.text.cmp(a.0, b.0) } }
+    std.text.join([one.2.clone() for one in all], "\n")
+}
+
+/// As the proof has it.
+pub fn hashed(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// The tables that stay as they are, but get another unique index. They need no operation and no program of CQL.
+priv fn indexed_in(p: Plan) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for table in p.new.values_view() {
+        if p.change(table.name).is_some() { continue }
+        let .Some(old) = p.old.lookup(table.name) else { continue }
+        if other_indexes(old.unique, table.unique).is_empty() { continue }
+        let columns: Map<str, Source> = Map.new()
+        for column in table.written() { columns.insert(column.clone(), .Old(column.clone())) }
+        out.push(Change { new: table.clone(), old: .Some(old), columns })
+    }
+    out
+}
+
+priv fn other_indexes(old: Vec<Unique>, new: Vec<Unique>) -> Vec<Unique> {
+    new.filter({ one => !old.any({ its => its.columns == one.columns && its.where_ == one.where_ }) })
+}
+
+/// The rules that old rows could break, or that can't be tried.
+fn broken(change: Change, old: Table) -> Vec<str> needs { lite.Sqlite } {
+    let name = change.new.name.clone()
+    let out: Vec<str> = []
+    for rule in change.new.rules {
+        match guaranteed(rule.text, change, old) {
+            .Broken(example) => out.push("$name: an old row could break `${rule.text}`, such as one with ${shown_row(example)}")
+            .Unknown(why) => out.push("$name: a different rule has to be one that can be tried. $why")
+            .Holds(_) => {}
+        }
+    }
+    for unique in change.new.unique {
+        let columns = std.text.join(unique.columns, ", ")
+        match still_unique(unique, change, old) {
+            .Broken(example) => {
+                let such = if example.is_empty() { "" } else { ", such as two with ${shown_row(example)}" }
+                out.push("$name: old rows could have the same $columns, which has to be unique now$such")
+            }
+            .Unknown(why) => out.push("$name: whether $columns is unique in old rows can't be tried. $why")
+            .Holds(_) => {}
+        }
+    }
+    out
+}
+
+priv fn shown_row(row: Vec<(str, lite.Val)>) -> str { std.text.join(["${one.0} ${shown(one.1)}" for one in row], ", ") }
+
+/// A value for people.
+fn shown(v: lite.Val) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(number) => "$number"
+        .Real(number) => projects.yaml.shown(.Float(number))
+        .Text(text) => projects.yaml.shown_text(text)
+        .Bytes(bytes) => projects.yaml.shown(.Bytes(bytes.clone()))
+    }
+}
+
+/// What holds for this table, and what shows it.
+priv fn proved_of(p: Plan, change: Change, old: Table) -> std.json.Value needs { lite.Sqlite } {
+    let proved: Map<str, str> = Map.new()
+    proved.insert("every row and value", "cql")
+    if !change.new.key.is_empty() { proved.insert("PRIMARY KEY (${std.text.join(change.new.key, ", ")})", "cql") }
+    for unique in change.new.unique {
+        proved.insert(said_index(unique), if stated(unique, change.new, .Some(change.clone())) { "cql" } else { how(still_unique(unique, change, old)) })
+    }
+    for (table, r) in references(p.new, change.new.name) {
+        proved.insert("${table.name} (${std.text.join(r.columns, ", ")}) REFERENCES ${r.table} (${std.text.join(r.to, ", ")})", trivial(p, table, r) ?? "cql")
+    }
+    for rule in change.new.rules { proved.insert("CHECK (${rule.text})", how(guaranteed(rule.text, change, old))) }
+    object([(one.0.clone(), in_json(one.1)) for one in proved.entries()])
+}
+
+/// The same for a table that only gets another unique index.
+priv fn proved_indexes(change: Change, old: Table) -> std.json.Value needs { lite.Sqlite } {
+    object([(said_index(unique), in_json(how(still_unique(unique, change, old)))) for unique in other_indexes(old.unique, change.new.unique)])
+}
+
+priv fn said_index(unique: Unique) -> str {
+    let when = if unique.where_ is .Some(condition) { " WHERE $condition" } else { "" }
+    "UNIQUE (${std.text.join(unique.columns, ", ")})$when"
+}
+
+priv fn how(found: Found) -> str {
+    match found {
+        .Holds(0) => "same rule"
+        .Holds(1) => "1 combination"
+        .Holds(count) => "$count combinations"
+        _ => "" // `broken` has refused it before
+    }
+}
+
+// ---- running CQL ----------------------------------------------------------------------------------------------------
+
+/// One program that runs, with the folder that has all of its files.
+struct Proving { pid: i32, table: str, folder: str, started: u64 }
+
+/// Ends it with every E that it started. It never ends by itself, because CQL keeps a window's thread.
+priv fn Proving.stop(one: Proving) needs { sys.Linux } {
+    let code: i32 = 0
+    let _ = sys.Linux.signal_group(one.pid, sys.KILL)
+    let _ = try sys.Linux.ended(one.pid, true, mut code)
+}
+
+/// Runs these programs, by table, and says why which proof failed. What belongs to a failed one stays in the folder
+/// `proofs`.
+pub fn Places.run(p: Places, tools: Tools, asked: Map<str, str>) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, Halts, Says
+} fails { ToolsFailed, Halted } {
+    let running: Vec<Proving> = []
+    defer stop_all(running)
+    p.run_all(tools, asked, mut running)?
+}
+
+priv fn stop_all(all: Vec<Proving>) needs { sys.Linux } { for one in all { one.stop() } }
+
+priv fn Places.run_all(p: Places, tools: Tools, asked: Map<str, str>, mut running: Vec<Proving>) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, Halts, Says
+} fails { ToolsFailed, Halted } {
+    let wrong: Vec<str> = []
+    let next: u64 = 0
+    let all = asked.entries()
+    while next < all.len() || !running.is_empty() {
+        while next < all.len() && running.len() < AT_ONCE {
+            running.push(p.started(tools, all[next].0, all[next].1)?)
+            next += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOKS.to_i64()))
+        if Halts.came() { fail Halted {} }
+        let i: u64 = 0
+        while i < running.len() {
+            let one = running[i].clone()
+            let code: i32 = 0
+            let ended = (sys.Linux.ended(one.pid, false, mut code) ?? 1) != 0 // before reading, or its last lines could be missed
+            let output = sys.read_text(std.path.join(one.folder, "output")) ?? ""
+            let seconds = (std.sys.Clock.now() - one.started) / 1_000_000_000
+            let has_last = last_of(output).is_some()
+            if !ended && !has_last && seconds < tools.limit {
+                i += 1
+                continue
+            }
+            one.stop()
+            let _ = running.remove(i) ?? one
+            let .Some(why) = judged(output) else {
+                Says.say("  ${one.table} proved in $seconds s")
+                let _ = try std.sys.Fs.remove_tree(one.folder)
+                continue
+            }
+            let reason = if seconds >= tools.limit && !has_last { "CQL wasn't done after ${tools.limit} s" } else { why }
+            Says.say("  ${one.table} not proved after $seconds s")
+            wrong.push("${one.table}: $reason. See ${one.folder}")
+        }
+    }
+    wrong
+}
+
+priv fn Places.started(p: Places, tools: Tools, table: str, program: str) -> Proving needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes
+} fails { ToolsFailed } {
+    let started = std.sys.Clock.now()
+    let folder = p.at("$WORK/proofs/${std.sys.Process.pid()}-$started")
+    try {
+        sys.make_folders(folder)?
+        let (file, output) = (std.path.join(folder, "program.cql"), std.path.join(folder, "output"))
+        sys.write(file, std.bytes.of_str(program))?
+        let into = std.sys.Fs.open(output, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move into)
+        let words: Vec<str> = [
+            tools.java.clone(), "-Xmx4g", "-Djava.awt.headless=true", "-Dpolyglot.engine.WarnInterpreterOnly=false", "-Djava.io.tmpdir=$folder"
+            "-cp", tools.cql.clone(), "catdata.cql.CqlCmdLine", file
+        ]
+        // the program names E from the root of the repository
+        let running = sys.Processes.start(sys.Command {
+            words, variables: std.sys.Env.vars(), folder: p.root.clone(), output: .Into(into.borrow().raw_fd()), errors: .WithOutput, alone: .Session
+        })?
+        Proving { pid: running.leave(), table: table.clone(), folder, started }
+    } catch {
+        std.sys.IoError { kind, path, .. } => fail ToolsFailed { why: "$path can't be written: $kind" }
+        sys.NotStarted { why, .. } => fail ToolsFailed { why: "CQL doesn't start: $why" }
+    }
+}
+
+const NEW_RULES: str = "an old row could break a key, a unique index, a reference or a required column"
+const FACTS: str = "a row or a value could get lost, change or appear"
+
+/// What is printed about the last thing in each program. None: it hasn't come that far.
+priv fn last_of(output: str) -> Option<str> {
+    let head = "query Zend ="
+    let lines = std.text.split(output, "\n")
+    for i in 0..lines.len() - 1 { if lines[i].starts_with(head) { return .Some(lines[i][head.len()..].clone()) } }
+    .None
+}
+
+/// Why it isn't a proof. CQL prints nothing about a command that passed, so only the result of the last line shows that it
+/// came to its end. An error is never a proof, even with that result.
+pub fn judged(output: str) -> Option<str> {
+    let (names, means): (Vec<str>, Vec<str>) = ([], [])
+    let error = ""
+    for line in std.text.split(output, "\n") {
+        for one in [("proveNewRules", NEW_RULES), ("proveFacts", FACTS)] {
+            if line.starts_with("command ${one.0} = no result") && !names.contains(one.0) {
+                names.push(one.0.clone())
+                means.push(one.1.clone())
+            }
+        }
+        if error == "" && is_error(line) { error = line.clone() }
+    }
+    if !names.is_empty() && (error.contains("RuntimeException: Failed:") || error.contains("RuntimeException: Contradictions:")) {
+        return .Some("${std.text.join(means, " and ")}. CQL has no result for ${std.text.join(names, " and ")}")
+    }
+    if error != "" { return .Some("CQL stopped with an error, $error") }
+    let is_done = if last_of(output) is .Some(said) { !said.contains("no result") } else { false }
+    if is_done && names.is_empty() { .None } else { .Some("CQL stopped without a result") }
+}
+
+/// Whether the line begins with the name of an error, such as "Exception in thread …" or "java.lang.Error: …".
+priv fn is_error(line: str) -> bool {
+    let end = std.text.skip_bytes(line, 0) { b => is_in_name(b) || b == '.' || b == '$' }
+    for word in ["Exception", "Error"] {
+        let at: u64 = 0
+        while std.text.find_sub_in(line, at, end, word) is .Some(found) {
+            at = found + word.len()
+            if at == end || !is_in_name(line.byte(at)) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_in_name(b: u8) -> bool { b >= 128 || b == '_' || std.text.is_ascii_alnum(b) }

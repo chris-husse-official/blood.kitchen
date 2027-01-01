@@ -1,0 +1,381 @@
+/// Tickets in any state, with everything that belongs to them there, and the steps that change them. All of it is SQL, so
+/// that a test can say what a database refuses.
+namespace tests.constraints
+
+/// The event that was written last, which is also the step that is being written.
+pub const NOW: str = "(SELECT max(id) FROM event)"
+pub const SHA: str = "'c1'"
+pub const MAIN: str = "'m1'"
+pub const PM: str = "product_manager"
+pub const DEV: str = "dev_lead"
+pub const QA: str = "qa_lead"
+
+// ---- single rows ----------------------------------------------------------------------------------------------------
+
+pub fn event() -> str { "INSERT INTO event (at) VALUES ('2026');\n" }
+
+/// Columns, each with its value as SQL. The later one of two for the same column counts.
+fn over(first: Vec<(str, str)>, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for one in first { if !names(more).contains(one.0) { all.push(one.clone()) } }
+    for one in more { all.push(one.clone()) }
+    all
+}
+
+priv fn names(all: Vec<(str, str)>) -> Vec<str> { [one.0.clone() for one in all] }
+
+pub fn insert(table: str, values: Vec<(str, str)>) -> str {
+    let its = [one.1.clone() for one in values]
+    "INSERT INTO $table (${std.text.join(names(values), ", ")}) VALUES (${std.text.join(its, ", ")});\n"
+}
+
+/// The value that a ticket has now.
+pub fn of(ticket: i64, column: str) -> str { "(SELECT $column FROM ticket WHERE id = $ticket)" }
+
+/// A result of the ticket's current visit, unless `more` says otherwise.
+pub fn result(ticket: i64, kind: str, more: Vec<(str, str)>) -> str {
+    let values: Vec<(str, str)> = [("id", NOW.clone()), ("ticket", "$ticket"), ("kind", "'$kind'"), ("visit", of(ticket, "visit"))]
+    "${event()}${insert("result", over(values, more))}"
+}
+
+/// An approval that counts, with the result it comes from.
+pub fn passes(ticket: i64, who: str, more: Vec<(str, str)>) -> str {
+    let values: Vec<(str, str)> = [("sha", SHA.clone()), ("ok", "1")]
+    let kind = "review"
+    if who == "ci" {
+        kind = "ci"
+        values.push(("base", MAIN.clone()))
+    } else if who == "approval" {
+        kind = "approval"
+        values.push(("role", "'owner'"))
+    } else {
+        values.push(("role", "'$who'"))
+        values.push(("changed_tests", "'[]'"))
+    }
+    "${result(ticket, kind, over(values, more))}INSERT INTO passed (ticket, who, result) VALUES ($ticket, '$who', $NOW);\n"
+}
+
+pub fn loses(ticket: i64, who: str) -> str { "DELETE FROM passed WHERE ticket = $ticket AND who LIKE '$who';\n" }
+
+pub fn question(ticket: i64, asked: str) -> str {
+    result(ticket, "question", [("role", "'coder'"), ("asked", "'$asked'"), ("text", "'How?'")])
+}
+
+/// The question that a ticket was asked last.
+pub fn asked(ticket: i64) -> str { "(SELECT max(id) FROM result WHERE ticket = $ticket AND kind = 'question')" }
+
+/// `source`: the event that it comes from.
+pub fn finding(ticket: i64, source: str, more: Vec<(str, str)>) -> str {
+    let values: Vec<(str, str)> = [("event", source.clone()), ("ticket", "$ticket"), ("what", "'wrong'"), ("place", "'here'"), ("fix", "'so'")]
+    insert("finding", over(values, more))
+}
+
+/// What a version of a ticket says.
+@derive(Eq, Show)
+pub struct Content {
+    pub rules: Vec<i64> = []
+    pub builds_on: Vec<i64> = []
+    pub covers: Vec<i64> = []
+    pub fixes: Vec<i64> = []
+    /// What is done in a task, and its repository. None: nobody said it.
+    pub place: Option<(str, Option<str>)> = .None
+}
+
+/// The next version of a ticket, all of it from the event `source`.
+pub fn version_from(ticket: i64, source: str, c: Content) -> str {
+    let its = "(SELECT max(number) FROM version WHERE ticket = $ticket)"
+    let all = "INSERT INTO version SELECT $ticket, coalesce(max(number), 0) + 1, $source, 'Ticket', 'What to do' FROM version WHERE ticket = $ticket;\n"
+    for rule in c.rules { all.push("INSERT INTO rule VALUES ($ticket, $its, $rule, 'Rule $rule');\n") }
+    if c.place is .Some(place) {
+        let repository = if place.1 is .Some(name) { "'$name'" } else { "NULL" }
+        all.push("INSERT INTO task_place VALUES ($ticket, $its, $repository, '${place.0}', NULL);\n")
+    }
+    for one in c.builds_on { all.push("INSERT INTO builds_on VALUES ($ticket, $its, $one);\n") }
+    for one in c.covers { all.push("INSERT INTO covers VALUES ($ticket, $its, $one);\n") }
+    for one in c.fixes { all.push("INSERT INTO fixes VALUES ($ticket, $its, $one);\n") }
+    all
+}
+
+pub fn version(ticket: i64, c: Content) -> str { "${event()}${version_from(ticket, NOW, c)}" }
+
+/// Your yes to its latest version.
+pub fn agree(ticket: i64) -> str {
+    "INSERT INTO agreement SELECT $ticket, max(number), $NOW FROM version WHERE ticket = $ticket;\n"
+}
+
+// ---- steps ----------------------------------------------------------------------------------------------------------
+
+/// The line of the history and the new state. `more`: what else changes on the ticket.
+pub fn move_to(ticket: i64, name: str, to: str, more: Vec<(str, str)>) -> str {
+    let is_final = to == "done" || to == "cancelled"
+    let values: Vec<(str, str)> = [("state", "'$to'"), ("came_from", "NULL"), ("question", "NULL"), ("step", NOW.clone())]
+    if to != "blocked" { values.push(("visit", NOW.clone())) }
+    if !is_final {
+        values.push(("waits_for", "'somebody'"))
+        values.push(("waits_since", NOW.clone()))
+    }
+    let sets = ["${one.0} = ${one.1}" for one in over(values, more)]
+    let line = "INSERT INTO move SELECT $NOW, id, '$name', state, '$to' FROM ticket WHERE id = $ticket;\n"
+    "${line}UPDATE ticket SET ${std.text.join(sets, ", ")} WHERE id = $ticket;\n"
+}
+
+pub fn end_step(ticket: i64, name: str) -> str {
+    "INSERT INTO step (id, epic, ticket, name, asked) SELECT $NOW, epic, id, '$name', '{}' FROM ticket WHERE id = $ticket;\n"
+}
+
+/// A whole step that moves one ticket.
+pub fn take(ticket: i64, name: str, to: str, more: Vec<(str, str)>) -> str {
+    "${event()}${move_to(ticket, name, to, more)}${end_step(ticket, name)}"
+}
+
+/// Somebody asks, and the ticket waits for the answer.
+pub fn ask(ticket: i64) -> str {
+    "${question(ticket, DEV)}${take(ticket, "ask", "blocked", [("came_from", "state"), ("question", asked(ticket))])}"
+}
+
+pub fn first_state(level: str) -> str { if level == "task" { "ready" } else { "backlog" } }
+
+/// The line and the row of a new ticket.
+pub fn create_in(ticket: i64, level: str, parent: Option<i64>, epic: i64, more: Vec<(str, str)>) -> str {
+    let above = if parent is .Some(id) { "$id" } else { "NULL" }
+    let state = first_state(level)
+    let values: Vec<(str, str)> = [
+        ("id", "$ticket")
+        ("level", "'$level'")
+        ("parent", above)
+        ("epic", "$epic")
+        ("state", "'$state'")
+        ("waits_for", "'somebody'")
+        ("waits_since", NOW.clone())
+        ("step", NOW.clone())
+        ("visit", NOW.clone())
+    ]
+    "INSERT INTO move VALUES ($NOW, $ticket, 'created', '', '$state');\n${insert("ticket", over(values, more))}"
+}
+
+/// A whole step that creates a story or a task with the number `ticket`. `c`: None: it says nothing yet.
+pub fn create(ticket: i64, level: str, parent: i64, epic: i64, c: Option<Content>) -> str {
+    let its = if c is .Some(content) { version_from(ticket, NOW, content) } else { "" }
+    "${event()}${create_in(ticket, level, .Some(parent), epic, [])}$its${end_step(parent, "created")}"
+}
+
+// ---- a whole world --------------------------------------------------------------------------------------------------
+
+/// A ticket. What isn't said is what one in that state has when all went well.
+pub struct Ticket {
+    /// Empty: In Progress, and Ready for a task.
+    pub state: str = ""
+    pub came_from: Option<str> = .None
+    /// Who has passed it.
+    pub passed: Option<Vec<str>> = .None
+    /// Who has its question when it's blocked. None: the dev lead for a task, and you for the rest.
+    pub asked: Option<str> = .None
+    // of an epic
+    pub approval: str = "none"
+    /// It has it when it's in Release.
+    pub turn: Option<bool> = .None
+    // of an epic or a story
+    pub agreed: bool = true
+    /// The number of them.
+    pub rules: i64 = 1
+    // of a task
+    pub builds_on: Vec<i64> = []
+    /// All rules of its story.
+    pub covers: Option<Vec<i64>> = .None
+    pub requires_ci: bool = false
+    /// From Release on, each rule has a test.
+    pub tested: bool = true
+    pub kind: str = "work"
+    pub repository: Option<str> = .None
+}
+
+priv struct Made {
+    id: i64
+    level: str
+    parent: Option<i64>
+    epic: i64
+    its: Ticket
+    passed: Vec<str>
+    content: Content
+}
+
+priv fn Made.counts_as(m: Made) -> str { m.its.came_from.clone() ?? m.its.state.clone() }
+
+/// Collects tickets, and says how they're written.
+pub struct World { priv all: Vec<Made>, priv findings: Vec<(i64, Vec<i64>)> }
+
+pub fn World.new() -> World { World { all: [], findings: [] } }
+
+/// The number of the next ticket.
+pub fn World.next(w: World) -> i64 { (w.all.len() + 1).to_i64() }
+
+pub fn World.epic(mut w: World, move its: Ticket) -> i64 { w.add("epic", .None, its) }
+
+pub fn World.story(mut w: World, epic: i64, move its: Ticket) -> i64 { w.add("story", .Some(epic), its) }
+
+/// `parent`: a story or an epic.
+pub fn World.task(mut w: World, parent: i64, move its: Ticket) -> i64 { w.add("task", .Some(parent), its) }
+
+/// A finding of an earlier review, on an epic or a story, and the tasks that fix it.
+pub fn World.finding(mut w: World, ticket: i64, fixed_by: Vec<i64>) { w.findings.push((ticket, fixed_by.clone())) }
+
+priv fn World.add(mut w: World, level: str, parent: Option<i64>, move its: Ticket) -> i64 {
+    let id = w.next()
+    if its.state.is_empty() { its.state = if level == "task" { "ready" } else { "in_progress" } }
+    let above: Option<view Made> = .None
+    if parent is .Some(number) { for i in 0..w.all.len() { if w.all[i].id == number { above = .Some(w.all[i]) } } }
+    let content = Content {}
+    if level == "story" { content.rules = [n for n in 1..its.rules + 1] }
+    if level == "task" {
+        content.builds_on = its.builds_on.clone()
+        content.covers = if its.covers is .Some(rules) { rules.clone() } else if above is .Some(story) { story.content.rules.clone() } else { [] }
+        if its.kind != "work" || its.repository.is_some() { content.place = .Some((its.kind.clone(), its.repository.clone())) }
+    }
+    let made = Made { id, level: level.clone(), parent, epic: if above is .Some(one) { one.epic } else { id }, its: its.clone(), passed: [], content }
+    made.passed = if its.passed is .Some(who) { who.clone() } else { who_passed(level, made.counts_as(), its.requires_ci) }
+    if its.kind == "merge" || its.kind == "wait" { made.passed = [] } // nobody reviews those
+    w.all.push(made)
+    id
+}
+
+priv fn who_passed(level: str, state: str, requires_ci: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    let place: u64 = match state {
+        "code_review" => 1
+        "qa_review" => 2
+        "ci" => 3
+        "release" => 4
+        "done" => 5
+        _ => 0
+    }
+    if level == "epic" {
+        for i in 0..place { if i < 4 { all.push([PM, DEV, QA, "ci"][i].clone()) } }
+    } else if level == "task" {
+        if place > 1 { all.push(DEV.clone()) }
+        if place > 2 { all.push(QA.clone()) }
+        if place > 3 && requires_ci { all.push("ci") }
+    }
+    all
+}
+
+/// Everything, for one transaction. References are only checked at its end.
+pub fn World.sql(w: World) -> str {
+    let all = "PRAGMA defer_foreign_keys = ON;\n"
+    // the way there isn't one that tickets take
+    for level in ["epic", "story", "task"] {
+        for state in ["ready", "in_progress", "product_review", "code_review", "qa_review", "ci", "release", "done", "cancelled"] {
+            if state != first_state(level) { all.push("INSERT INTO defined_move VALUES ('$level', '${first_state(level)}', 'world', '$state');\n") }
+        }
+    }
+    all.push("INSERT INTO defined_move VALUES ('story', 'product_review', 'world', 'done');\n")
+    // blocked ones first, since they give up the turn again
+    let number = 0i64
+    for is_blocked in [true, false] {
+        for one in w.all {
+            if one.level != "epic" || (one.its.state == "blocked") != is_blocked { continue }
+            number += 1
+            all.push(w.whole(one, 1000000 * number))
+        }
+    }
+    all.push("DELETE FROM defined_move WHERE name = 'world';\n")
+    all
+}
+
+/// `now`: the number of the step that brings them where they are, higher than all before it.
+priv fn World.whole(w: World, epic: Made, now: i64) -> str {
+    // what was handed in before belongs to an old visit. Its step is written while the epic is still empty
+    let all = event()
+    let past = "(SELECT min(step) FROM move WHERE ticket = ${epic.id})"
+    let columns: Vec<(str, str)> = [("priority", "${epic.id}"), ("approval", "'${epic.its.approval}'")]
+    all.push(create_in(epic.id, "epic", .None, epic.id, columns))
+    all.push(end_step(epic.id, "created"))
+    let its = [one.id for one in w.all if one.epic == epic.id]
+    let found: Vec<(i64, str)> = [] // each task, and the finding it fixes
+    for i in 0..w.findings.len() {
+        let one = w.findings[i]
+        if !its.contains(one.0) { continue }
+        all.push(result(epic.id, "review", [("visit", past.clone()), ("role", "'$PM'"), ("ok", "0"), ("sha", SHA.clone()), ("changed_tests", "'[]'")]))
+        all.push(finding(one.0, NOW, [("id", "${i + 1}")]))
+        for task in one.1 { found.push((task, "${i + 1}")) }
+    }
+    all.push(event())
+    // the step that brings them where they are. What it needs is written before it
+    let written = "(SELECT max(id) FROM event WHERE id < $now)"
+    for one in w.all {
+        if one.epic == epic.id && one.level != "epic" {
+            let more: Vec<(str, str)> = [("step", "$now"), ("visit", "$now"), ("waits_since", "$now")]
+            if one.its.requires_ci { more.push(("requires_ci", "1")) }
+            all.push(create_in(one.id, one.level, one.parent, epic.id, more).replace("INTO move VALUES ($NOW", "INTO move VALUES ($now"))
+        }
+    }
+    for one in w.all {
+        if one.epic != epic.id || one.level == "task" { continue }
+        all.push(version_from(one.id, written, one.content))
+        if one.its.agreed { all.push(agree(one.id)) }
+    }
+    for one in w.all { if one.epic == epic.id { all.push(handed_in(one, past)) } }
+    all.push("INSERT INTO event (id, at) VALUES ($now, '2026');\n")
+    for one in w.all {
+        if one.epic != epic.id || one.level != "task" { continue }
+        all.push(version_from(one.id, "$now", one.content))
+        for pair in found { if pair.0 == one.id { all.push("INSERT INTO fixes VALUES (${one.id}, 1, ${pair.1});\n") } }
+    }
+    let last = if its.len() > 1 { "${epic.id}, 'created'" } else { "" } // an epic in Backlog without stories is there already
+    for is_blocked in [true, false] {
+        for one in w.all {
+            if one.epic != epic.id || (one.its.state == "blocked") != is_blocked { continue }
+            all.push(one.moves(mut last))
+        }
+    }
+    for one in w.all { // after what was built in it, and before the step is checked
+        if one.epic != epic.id || one.its.kind != "merge" || one.its.state != "done" { continue }
+        all.push("${event()}INSERT INTO repository_merged (id, epic, repository, sha, by_hand) VALUES ($NOW, ${epic.id}, '${one.its.repository.clone() ?? ""}', $SHA, 1);\n")
+    }
+    if !last.is_empty() { all.push("INSERT INTO step (id, epic, ticket, name, asked) VALUES ($now, ${epic.id}, $last, '{}');\n") }
+    all
+}
+
+/// The results that a ticket has where it is.
+priv fn handed_in(one: Made, past: str) -> str {
+    let all = ""
+    let visit = ("visit", past.clone())
+    for who in one.passed { all.push(passes(one.id, who, [visit.clone()])) }
+    let its = one.its
+    let is_built = one.level == "task" && (its.kind == "work" || its.kind == "change")
+    if its.state == "done" && its.kind == "wait" {
+        all.push(result(one.id, "waited", [visit.clone()]))
+    } else if its.state == "done" && one.level != "story" && its.kind != "merge" {
+        all.push(result(one.id, "merge", [visit.clone(), ("ok", "1"), ("sha", SHA.clone()), ("base", MAIN.clone())]))
+    }
+    if (its.state == "release" || its.state == "done") && is_built && its.tested {
+        all.push(result(one.id, "commit", [visit.clone(), ("sha", SHA.clone()), ("branch", "'task-${one.id}'")]))
+        for rule in one.content.covers {
+            all.push("INSERT INTO rule_test (result, story, rule, test) SELECT $NOW, parent, $rule, 'test_$rule' FROM ticket WHERE id = ${one.id};\n")
+        }
+    }
+    if its.state == "blocked" { all.push(question(one.id, its.asked.clone() ?? if one.level == "task" { DEV.clone() } else { "owner" })) }
+    all
+}
+
+/// The way of a ticket from its first state to where it is. `last`: a ticket that moved, and by which name.
+priv fn Made.moves(one: Made, mut last: str) -> str {
+    let its = one.its
+    let first = first_state(one.level)
+    let turn: Vec<(str, str)> = []
+    let has_turn = its.turn ?? (one.level == "epic" && its.state == "release")
+    if one.level == "epic" { turn.push(("turn", if has_turn { "1" } else { "0" })) }
+    let all = ""
+    let at = one.counts_as()
+    if one.level == "story" && its.state == "done" { all.push(move_to(one.id, "world", "product_review", [])) }
+    if at != first {
+        let there: Vec<(str, str)> = if its.state == "blocked" && one.level == "epic" && at == "release" { [("turn", "1")] } else { turn.clone() }
+        all.push(move_to(one.id, "world", at, there))
+        last = "${one.id}, 'world'"
+    }
+    if its.state != "blocked" { return all }
+    let name = if at == "release" { "needs-approval" } else { "ask" }
+    let more: Vec<(str, str)> = [("came_from", "'$at'"), ("visit", NOW.clone()), ("question", asked(one.id))]
+    all.push(move_to(one.id, name, "blocked", over(more, turn)))
+    last = "${one.id}, '$name'"
+    all
+}

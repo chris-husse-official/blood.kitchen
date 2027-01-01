@@ -1,0 +1,846 @@
+/// The worktree manager: the only one that creates worktrees, switches branches, commits and merges.
+///
+/// An epic works in all repositories of its project. What is called a commit here is a version, which names one commit for
+/// each of them, and a tree is the content of one (versions.blood). What is done in a single repository is in
+/// one_repository.blood. A task works in one repository, so its branch is only there.
+///
+/// It keeps no state of its own but which reading worktrees are taken, and a start frees those. With several repositories,
+/// an epic is where `versions.git` says. That moves first and in one step, and then its branch in each repository follows.
+/// So after a crash, either none of them has moved or the next start moves the rest.
+namespace repo
+
+/// A repository of a project.
+pub struct Source {
+    /// In the project.
+    pub name: str
+    /// Its central copy.
+    pub repo: str
+    pub address: str
+    /// Its main one.
+    pub branch: str
+    pub access: Option<Access> = .None
+}
+
+@derive(Eq, Show)
+pub struct Checkout {
+    /// Where an agent works: the only repository's worktree, or with several, the folder with all of them.
+    pub path: str
+    /// With the worktrees of all repositories beside each other.
+    pub folder: str
+    pub repositories: Vec<Place>
+    /// Files the coder has to solve.
+    pub conflicts: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Place { pub name: str, pub path: str }
+
+/// How somebody who works in a checkout sees what differs between two versions.
+@derive(Eq, Show)
+pub struct Compared {
+    /// One for each repository that differs.
+    pub commands: Vec<str>
+    /// What no command shows there: the copy of the settings repository is in no container.
+    pub text: str
+}
+
+/// What CI put right in a repository, the first one first.
+@derive(Eq, Show)
+pub struct Fixes { pub repository: str, pub fixes: Vec<str> }
+
+pub struct Worktrees {
+    /// The first is the project's first one.
+    pub each: Vec<OneRepository>
+    pub versions: Versions
+    priv folders: Folders
+    priv memory: Memory
+    priv alone: bool // then its files are called as in the repository
+}
+
+pub struct WorktreesAt {
+    pub folder: str
+    /// The files that say whose the folders are.
+    pub owners: str
+    pub versions: str
+    /// Of the swarm's branches.
+    pub prefix: str
+    /// The project's part of the settings repository, unless all it needs is adopted.
+    pub gates: Option<GatesAt> = .None
+}
+
+/// `copy`: the central one of the gates.
+pub struct GatesAt { pub copy: str, pub settings: str, pub project: str }
+
+/// `its`: who the commits are from, and what ends what waits for a remote. The access is that of each source.
+pub fn Worktrees.new(sources: Vec<Source>, at: WorktreesAt, its: GitOptions) -> Worktrees needs { sys.Linux, std.sys.Env } {
+    let lock = sys.Turn.new()
+    let memory = Memory.new()
+    let alone = sources.len() == 1
+    let centrals: Vec<Central> = []
+    for one in sources {
+        let there = Central.new(one.repo, one.address, one.branch, at.prefix, GitOptions { access: one.access.clone(), ..its.clone() }, lock, memory)
+        there.name = one.name.clone()
+        there.before = if alone { "" } else { "${one.name}/" }
+        centrals.push(there)
+    }
+    if at.gates is .Some(gates) {
+        let there = gates_of(gates.copy, gates.settings, gates.project, at.prefix, its.person, lock, memory)
+        there.name = GATES
+        there.before = if alone { "../$GATES/" } else { "$GATES/" }
+        centrals.push(there)
+    }
+    let folders = Folders.new(at.folder, at.owners, lock, memory)
+    let versions = Versions.new(at.versions, centrals, memory)
+    Worktrees { each: [OneRepository.new(one.name, one, folders) for one in centrals], versions, folders, memory, alone }
+}
+
+/// Whether the project has only one repository, beside what the settings have for it.
+pub fn Worktrees.is_alone(w: Worktrees) -> bool { w.alone }
+
+/// Of the project's first repository.
+pub fn Worktrees.central(w: Worktrees) -> view Central { w.each[0].central }
+
+/// Then all versions are its commits.
+pub fn Worktrees.has_one(w: Worktrees) -> bool { w.each.len() == 1 }
+
+/// The repository with this name, or the first one.
+pub fn Worktrees.one(w: Worktrees, name: str) -> view OneRepository {
+    for i in 0..w.each.len() { if w.each[i].name == name { return w.each[i] } }
+    w.each[0]
+}
+
+/// From now on, what is known about a commit is kept in this database.
+pub fn Worktrees.know(mut w: Worktrees, database: str) { for one in mut w.each { one.central.facts = .Some(database.clone()) } }
+
+/// The start that it was made in is over, so what ended that doesn't end anything any more.
+pub fn Worktrees.outlives_its_start(mut w: Worktrees) {
+    for one in mut w.each { one.central.git.its.stop = .None }
+    for one in mut w.versions.centrals { one.git.its.stop = .None }
+}
+
+// ---- the project ----------------------------------------------------------------------------------------------------
+
+/// Whether the project needs Git LFS and this machine doesn't have it. Changes nothing.
+pub fn Worktrees.lfs_problems(w: Worktrees) -> Vec<str> needs { Here } fails { Failed } {
+    let found: Vec<str> = []
+    for one in w.each {
+        if one.name == GATES { continue }
+        for problem in lfs_problems(one.central)? { if !found.contains(problem) { found.push(problem.clone()) } }
+    }
+    found
+}
+
+/// Fetches main of all repositories. The first time it also finishes what was begun before a crash or an update.
+pub fn Worktrees.sync(w: Worktrees) needs { Here } fails { Failed } {
+    w.put_in_order()?
+    for one in w.each { one.central.sync()? } // without the lock, since a service can take long to answer
+}
+
+priv fn Worktrees.put_in_order(w: Worktrees) needs { Here } fails { Failed } {
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    w.take_over()?
+    for one in w.each { one.central.make_ready()? }
+    w.settle()?
+}
+
+/// What versions before left. They kept the files with the owners beside the worktrees, where agents can write.
+///
+/// So that is done once: from then on, such files there mean nothing. When it's killed in between, the next start goes on
+/// with it.
+priv fn Worktrees.take_over(w: Worktrees) needs { Here } fails { Failed } {
+    let owned = w.folders.owned
+    let folder = w.folders.folder
+    let its_worktrees = std.path.join(w.central().git.repo, "worktrees")
+    if !sys.exists(owned) {
+        let (around, name) = sys.parts(owned)
+        let new = std.path.join(around, ".$name.new")
+        files(try sys.make_folders(new))?
+        for file in files(try sys.names_in(folder))? {
+            if file.ends_with(".epic") && !file.starts_with(".") { files(try sys.move_to(std.path.join(folder, file), std.path.join(new, file)))? }
+        }
+        files(try sys.move_to(new, owned))?
+    }
+    for one in w.folders.owners()? { w.each[0].take_in(one.folder)? }
+    let old: Vec<str> = [] // those for reading, which are quickly made again
+    let of_before: Vec<str> = []
+    for file in files(try sys.names_in(owned))? {
+        if file.starts_with("read-") && file.ends_with(".ready") && file.count(".") == 1 {
+            of_before.push(file.clone())
+            old.push(file[0..file.len() - 6].clone())
+        }
+    }
+    for place in [folder.clone(), its_worktrees.clone()] {
+        for name in files(try sys.names_in(place))? { if name.starts_with("small-") && !old.contains(name) { old.push(name.clone()) } }
+    }
+    for name in old { for place in [folder.clone(), its_worktrees.clone()] { files(try sys.remove(std.path.join(place, name)))? } }
+    for file in of_before { files(try sys.remove_file(std.path.join(owned, file)))? }
+}
+
+/// Each branch of an epic follows, if a crash came before that.
+priv fn Worktrees.settle(w: Worktrees) needs { Here } fails { Failed } {
+    if w.has_one() || w.memory.has("settled") { return }
+    w.versions.make_ready()?
+    for branch in w.versions.branches()? { w.follow(branch)? }
+    let _ = w.memory.marks("settled")
+}
+
+/// That of all repositories, as it was fetched last. None: one never was.
+pub fn Worktrees.main(w: Worktrees) -> Option<str> needs { Here } fails { Failed } {
+    let there: Vec<Part> = []
+    for one in w.each {
+        let .Some(commit) = one.central.commit(one.central.main)? else { return .None }
+        there.push(Part { name: one.name.clone(), id: commit })
+    }
+    .Some(w.versions.make(there, [])?)
+}
+
+// ---- versions -------------------------------------------------------------------------------------------------------
+
+/// The commit of each repository, or the tree when it's a content. One from before a repository came into the project has
+/// that as it is in main.
+pub fn Worktrees.parts(w: Worktrees, version: str) -> Vec<Part> needs { Here } fails { Failed } {
+    let there = w.versions.commits(version)?
+    let all: Vec<Part> = []
+    for one in w.each { all.push(Part { name: one.name.clone(), id: if part_of(there, one.name) is .Some(id) { id } else { main_of(one)? } }) }
+    all
+}
+
+priv fn main_of(one: OneRepository) -> str needs { Here } fails { Failed } {
+    one.central.commit(one.central.main)? ?? fail Failed.Git { why: "there is no branch ${one.central.main_branch} of ${one.name} yet" }
+}
+
+/// The names of what a version has, which can be fewer than there are repositories now.
+priv fn Worktrees.has_all(w: Worktrees, version: str) -> bool needs { Here } fails { Failed } { w.versions.commits(version)?.len() == w.each.len() }
+
+/// This version of the epic with other commits in some repositories. It's kept until the epic ends.
+pub fn Worktrees.together(w: Worktrees, epic: i64, version: str, new: Vec<Part>) -> str needs { Here } fails { Failed } {
+    let before = w.parts(version)?
+    let after = with_parts(before, new)
+    if w.has_one() { return after[0].id.clone() }
+    if after == before && w.has_all(version)? { return version.clone() }
+    let made = w.versions.make(after, [version.clone()])?
+    w.keep(epic, made)?
+    made
+}
+
+/// The tree of all its files. It's the same for the same files, whatever their commits.
+pub fn Worktrees.content(w: Worktrees, version: str) -> str needs { Here } fails { Failed } { w.versions.content(version)? }
+
+pub fn Worktrees.commit_in(w: Worktrees, version: str, repository: str) -> str needs { Here } fails { Failed } { its(w.parts(version)?, repository) }
+
+/// Where it works, once it has begun.
+pub fn Worktrees.repository_of(w: Worktrees, task: i64) -> Option<str> needs { Here } fails { Failed } {
+    for one in w.each { if one.central.commit(one.central.task(task))?.is_some() { return .Some(one.name.clone()) } }
+    .None
+}
+
+/// The repositories whose commits differ.
+pub fn Worktrees.moved(w: Worktrees, before: str, after: str) -> Vec<str> needs { Here } fails { Failed } {
+    let old = w.parts(before)?
+    let new = w.parts(after)?
+    [old[i].name.clone() for i in 0..old.len() if old[i].id != new[i].id]
+}
+
+/// The one that has a file which is named as in the epic's folder.
+pub fn Worktrees.repository_with(w: Worktrees, file: str) -> str {
+    let name = first_of(file, "/")
+    let is_one = file.len() > name.len() + 1 && w.each.any { one => one.name == name }
+    if is_one && (name == GATES || !w.alone) { name } else { w.each[0].name.clone() }
+}
+
+/// How somebody in a checkout uses Git on it.
+pub fn Worktrees.in_git(w: Worktrees, repository: str) -> str { if w.alone { "git" } else { "git -C $repository" } }
+
+/// Until the epic ends, whatever happens to the branches.
+pub fn Worktrees.keep(w: Worktrees, epic: i64, version: str) needs { Here } fails { Failed } {
+    for one in w.parts(version)? { w.one(one.name).central.keep(epic, one.id)? }
+    if !w.has_one() && w.has_all(version)? { w.versions.keep(epic, version)? }
+}
+
+priv fn Worktrees.are_same(w: Worktrees, one: str, other: str) -> bool needs { Here } fails { Failed } { one == other || w.parts(one)? == w.parts(other)? }
+
+/// The repositories that these files are in, by what their names begin with.
+priv fn begins(files: Vec<str>) -> Vec<str> { [first_of(file, "/") for file in files] }
+
+/// A version for people and agents, who can only look up commits. `files`: only the repositories of these, if there are any.
+pub fn Worktrees.called(w: Worktrees, version: str, files: Vec<str>) -> str needs { Here } fails { Failed } {
+    let parts = w.parts(version)?
+    if w.alone { return parts[0].id.clone() }
+    let of = begins(files)
+    std.text.join(["${one.id} in ${one.name}" for one in parts if if of.is_empty() { one.name != GATES } else { of.contains(one.name) }], ", ")
+}
+
+/// The commands that show a file of a version, for each repository that these files are in.
+pub fn Worktrees.shows(w: Worktrees, version: str, files: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let parts = w.parts(version)?
+    if w.alone { return ["git show ${parts[0].id}:<file>"] }
+    let of = begins(files)
+    ["git -C ${one.name} show ${one.id}:<file in ${one.name}>" for one in parts if of.contains(one.name)]
+}
+
+// ---- before a run ---------------------------------------------------------------------------------------------------
+
+/// The task's branch in its epic's folder. Only for a coder, what's new in the epic comes into it first.
+///
+/// `repository`: the one that the task works in, which is the project's first one if it's empty. Later on, the task stays
+/// there. All others are as the epic has them. The main of `extra` comes in only in that repository.
+pub fn Worktrees.prepare(w: Worktrees, epic: i64, task: i64, repository: str, coder: bool, extra: Extra) -> Checkout needs { Here } fails { Failed } {
+    let folder = w.takes(epic)?
+    let one = w.one(w.repository_of(task)? ?? repository.clone())
+    for other in w.parts(w.tip(epic)?)? { if other.name != one.name { w.one(other.name).check_out(epic, other.id)? } }
+    let there = Extra {
+        main: if extra.main is .Some(main) { .Some(w.commit_in(main, one.name)?) } else { .None }
+        solution: if extra.solution is .Some(solution) { .Some(w.commit_in(solution, one.name)?) } else { .None }
+        solved: extra.solved.clone()
+    }
+    Checkout { conflicts: one.prepare(epic, task, coder, there)?, ..w.checkout(folder) }
+}
+
+/// The repository of a task that has begun.
+priv fn Worktrees.its(w: Worktrees, task: i64) -> str needs { Here } fails { Failed } {
+    w.repository_of(task)? ?? fail Failed.Git { why: "task $task has no branch" }
+}
+
+priv fn Worktrees.checkout(w: Worktrees, folder: str) -> Checkout {
+    let there = [Place { name: one.name.clone(), path: std.path.join(folder, one.name) } for one in w.each]
+    Checkout { path: if w.alone { there[0].path.clone() } else { folder.clone() }, folder: folder.clone(), repositories: there }
+}
+
+// ---- for those who only read ----------------------------------------------------------------------------------------
+
+/// A free folder with only the source. Nobody else gets it until `give_back`, or until the next start.
+///
+/// `files_of`: a folder in which somebody is working on this commit. The files are as they are there now, but without what
+/// Git ignores.
+pub fn Worktrees.reading(w: Worktrees, commit: str, files_of: Option<str>) -> Checkout needs { Here } fails { Failed } {
+    let folder = w.folders.take_for_reading()
+    // what can't be used stays taken, else the next one would fail there too
+    errdefer w.frees_usable(folder)
+    for one in w.parts(commit)? { w.one(one.name).read(folder, one.id, files_of)? }
+    w.checkout(folder)
+}
+
+priv fn Worktrees.frees_usable(w: Worktrees, folder: str) needs { sys.Linux } { if w.usable(folder) { w.folders.free(folder) } }
+
+priv fn Worktrees.usable(w: Worktrees, folder: str) -> bool needs { sys.Linux } {
+    if is_something_else(folder) { return false }
+    for one in w.each { if !one.usable(folder) { return false } }
+    true
+}
+
+/// The worktrees in this folder, with nothing else in the place of one.
+pub fn Worktrees.is_still_there(w: Worktrees, folder: str) -> bool needs { sys.Linux } {
+    if !w.usable(folder) || !sys.is_folder(folder) { return false }
+    for one in w.each { if !sys.is_folder(std.path.join(folder, one.name)) { return false } }
+    true
+}
+
+/// This folder has somebody from before the start, who goes on there. Nobody else gets it.
+pub fn Worktrees.keep_reading(w: Worktrees, folder: str) needs { sys.Linux } { w.folders.keep(folder) }
+
+/// Nobody goes on there.
+pub fn Worktrees.free_reading(w: Worktrees, folder: str) needs { sys.Linux } { w.folders.free(folder) }
+
+/// What is checked out there.
+pub fn Worktrees.checked_out(w: Worktrees, folder: str) -> str needs { Here } fails { Failed } {
+    let there: Vec<Part> = []
+    for one in w.each { there.push(Part { name: one.name.clone(), id: one.at(folder)? }) }
+    w.versions.make(there, [])?
+}
+
+/// A reading one with the commit and the files that this folder has now, while somebody is working there.
+pub fn Worktrees.copy_of(w: Worktrees, folder: str) -> Checkout needs { Here } fails { Failed } { w.reading(w.checked_out(folder)?, .Some(folder.clone()))? }
+
+/// What is in it is removed when the next one gets it.
+pub fn Worktrees.give_back(w: Worktrees, checkout: Checkout) needs { sys.Linux } { w.folders.free(checkout.folder) }
+
+// ---- CI -------------------------------------------------------------------------------------------------------------
+
+/// CI's own folder with exactly this commit, beside what was built in it before. No epic ever gets it.
+///
+/// Only when no job is left in it.
+pub fn Worktrees.ci(w: Worktrees, folder: str, commit: str) -> Checkout needs { Here } fails { Failed } {
+    w.take_in_ci(folder)?
+    for one in w.parts(commit)? { w.one(one.name).ci(folder, one.id)? }
+    w.checkout(folder)
+}
+
+/// Versions before had it itself as the worktree, and a file beside it.
+priv fn Worktrees.take_in_ci(w: Worktrees, folder: str) needs { Here } fails { Failed } {
+    let old = "$folder.ready"
+    if !sys.exists(old) { return }
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    w.each[0].take_in(folder)?
+    files(try sys.remove_file(old))?
+}
+
+/// Why CI can't put its fixes on the epic's branch as they are.
+pub fn Worktrees.refusals_of_ci(w: Worktrees, commit: str, tree: str, protected: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let wrong: Vec<str> = []
+    for one in w.differ(commit, tree, false)? { wrong.append_move(w.one(one.name).refusals_of_ci(one.old, one.new, protected)?) }
+    wrong
+}
+
+/// Puts this tree on the epic's branch, with what it fixes. None: the branch isn't at `onto` any more.
+///
+/// `onto`: what was checked out there. HEAD can be another commit by now, since the CI agent can use Git on the machine.
+pub fn Worktrees.fix(w: Worktrees, epic: i64, folder: str, onto: str, work: i64, employee: str, fixes: Vec<str>, tree: str) -> Option<str> needs { Here } fails { Failed } {
+    let changed: Vec<Part> = []
+    for one in w.differ(onto, tree, true)? {
+        changed.push(Part { name: one.name.clone(), id: w.one(one.name).with_fixes(epic, one.old, work, employee, fixes, one.new)? })
+    }
+    let commit = w.together(epic, onto, changed)?
+    if !w.advance(epic, onto, commit, false)? { return .None }
+    w.stay_at(folder, commit)?
+    .Some(commit)
+}
+
+/// What CI put right since this version of main, by the repositories that it was in.
+///
+/// A fix that needed several of them is there in each.
+pub fn Worktrees.fixes(w: Worktrees, base: str, commit: str) -> Vec<Fixes> needs { Here } fails { Failed } {
+    let old = w.parts(base)?
+    let new = w.parts(commit)?
+    let found: Vec<Fixes> = []
+    for one in w.each {
+        let fixes = one.central.fixes(its(old, one.name), its(new, one.name))?
+        if !fixes.is_empty() { found.push(Fixes { repository: one.name.clone(), fixes }) }
+    }
+    found
+}
+
+/// The epic's branch at this commit again, wherever it is: the CI agent can move it with Git on the machine.
+///
+/// `work`: a fix that the swarm committed for this work right on top of it stays, also when it's a part of the epic's one
+/// commit already (`Epics.as_one`).
+pub fn Worktrees.put_branch_back(w: Worktrees, epic: i64, commit: str, work: Option<i64>) needs { Here } fails { Failed } {
+    if w.has_one() { return w.each[0].put_branch_back(epic, commit, work)? }
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    let branch = w.central().epic(epic)
+    let now = w.versions.at(branch)?
+    let stays = if now is .Some(there) { w.has_fix(epic, there, commit, work)? } else { false }
+    if !stays { w.versions.move_to(branch, w.together(epic, commit, [])?, now)? }
+    w.follow(branch)?
+}
+
+priv fn Worktrees.has_fix(w: Worktrees, epic: i64, now: str, commit: str, work: Option<i64>) -> bool needs { Here } fails { Failed } {
+    let there = w.parts(now)?
+    for old in w.parts(commit)? {
+        let new = its(there, old.name)
+        if new != old.id && !w.one(old.name).has_fix(epic, new, old.id, work)? { return false }
+    }
+    true
+}
+
+// ---- commits in the epic's folder -----------------------------------------------------------------------------------
+
+/// What there is of a task. Before it's begun that's its epic, and before that one is, main.
+pub fn Worktrees.newest(w: Worktrees, epic: i64, task: Option<i64>) -> str needs { Here } fails { Failed } {
+    let there = if w.has_branch(epic)? { w.tip(epic)? } else {
+        let all: Vec<Part> = []
+        for one in w.each { all.push(Part { name: one.name.clone(), id: main_of(one)? }) } // whichever has none yet is named
+        w.versions.make(all, [])?
+    }
+    if task is .Some(id) && w.repository_of(id)? is .Some(name) { return w.versions.make(with_part(w.parts(there)?, name, w.one(name).newest_of(id)?), [])? }
+    there
+}
+
+/// The epic's folder with exactly this commit. `put_back` removes what is changed there.
+pub fn Worktrees.review(w: Worktrees, epic: i64, commit: str) -> Checkout needs { Here } fails { Failed } { w.check_out(epic, commit)? }
+
+pub fn Worktrees.check_out(w: Worktrees, epic: i64, commit: str) -> Checkout needs { Here } fails { Failed } {
+    let folder = w.takes(epic)?
+    for one in w.parts(commit)? { w.one(one.name).check_out(epic, one.id)? }
+    w.checkout(folder)
+}
+
+/// The epic's folder with a merge of `other` in the files, as this tree has it.
+pub fn Worktrees.with_merge(w: Worktrees, epic: i64, tree: str, other: str) -> Checkout needs { Here } fails { Failed } {
+    let folder = w.takes(epic)?
+    let theirs = w.parts(other)?
+    let tips = w.parts(w.tip(epic)?)?
+    for part in w.parts(tree)? {
+        let one = w.one(part.name)
+        let tip = its(tips, part.name)
+        let its_other = its(theirs, part.name)
+        if one.central.contains(tip, its_other)? { one.check_out(epic, tip)? } else { one.with_merge(epic, part.id, its_other)? }
+    }
+    w.checkout(folder)
+}
+
+/// Removes what was changed on a commit. A worktree that a coder left on its branch isn't touched.
+pub fn Worktrees.put_back(w: Worktrees, epic: i64) needs { Here } fails { Failed } {
+    if w.folders.find(epic)?.is_some() { for one in w.each { one.put_back(epic)? } }
+}
+
+// ---- handing in -----------------------------------------------------------------------------------------------------
+
+/// All files as they are now. `refusals` says whether it may be committed.
+pub fn Worktrees.tree(w: Worktrees, epic: i64) -> str needs { Here } fails { Failed } { w.tree_of(w.folders.of(epic)?)? }
+
+/// The same for any folder with worktrees.
+pub fn Worktrees.tree_of(w: Worktrees, folder: str) -> str needs { Here } fails { Failed } {
+    let trees: Vec<Part> = []
+    for one in w.each { trees.push(Part { name: one.name.clone(), id: one.tree_of(std.path.join(folder, one.name))? }) }
+    w.versions.of_trees(trees)?
+}
+
+/// A repository in which something differs.
+priv struct Differs { name: str, old: str, new: str }
+
+/// Those in which something differs between two trees or commits. `always`: the only one of a project too, if there is no
+/// other.
+priv fn Worktrees.differ(w: Worktrees, before: str, after: str, always: bool) -> Vec<Differs> needs { Here } fails { Failed } {
+    let new = w.parts(after)?
+    let found: Vec<Differs> = []
+    for old in w.parts(before)? {
+        let now = its(new, old.name)
+        if always && w.has_one() || old.id != now && !w.one(old.name).central.changed(old.id, now)?.is_empty() { found.push(Differs { name: old.name.clone(), old: old.id.clone(), new: now }) }
+    }
+    found
+}
+
+/// The files that differ between two trees or commits.
+pub fn Worktrees.changed(w: Worktrees, before: str, after: str) -> Vec<str> needs { Here } fails { Failed } {
+    let found: Vec<str> = []
+    for one in w.differ(before, after, false)? { found.append_move(w.one(one.name).changed(one.old, one.new)?) }
+    found
+}
+
+/// How they differ, with the repository before the name of each file when there are several.
+pub fn Worktrees.diff(w: Worktrees, before: str, after: str) -> str needs { Here } fails { Failed } {
+    let out = ""
+    for one in w.differ(before, after, false)? { out.push(w.diff_in(one)?) }
+    out
+}
+
+priv fn Worktrees.diff_in(w: Worktrees, one: Differs) -> str needs { Here } fails { Failed } {
+    let central = w.one(one.name).central
+    central.diff(one.old, one.new, central.changed(one.old, one.new)?)?
+}
+
+/// The same for somebody who can use Git in a checkout.
+pub fn Worktrees.compare(w: Worktrees, before: str, after: str) -> Compared needs { Here } fails { Failed } {
+    let commands: Vec<str> = []
+    let shown = ""
+    for one in w.differ(before, after, false)? {
+        if one.name == GATES { shown = w.diff_in(one)? } else { commands.push("${w.in_git(one.name)} diff ${one.old} ${one.new}") }
+    }
+    if w.alone && commands.is_empty() && shown.is_empty() { commands.push("git diff ${w.called(before, [])?} ${w.called(after, [])?}") }
+    Compared { commands, text: shown }
+}
+
+/// Why this tree can't be handed in, for the one who wants to. The files may be others by now. `extra`: what `prepare` got.
+pub fn Worktrees.refusals(w: Worktrees, epic: i64, task: i64, tree: str, protected: Vec<str>, extra: Extra) -> Vec<str> needs { Here } fails { Failed } {
+    let name = w.its(task)?
+    let folder = w.folders.of(epic)?
+    let now = w.parts(tree)?
+    let others: Vec<str> = []
+    for one in w.each {
+        if one.name == name { continue }
+        for file in one.changed(one.at(folder)?, its(now, one.name))? { others.push("$file isn't in $name, and this task only works there. Put it back as it was") }
+    }
+    let there = Extra { solution: if extra.solution is .Some(solution) { .Some(w.commit_in(solution, name)?) } else { .None }, solved: extra.solved.clone() }
+    let wrong = w.one(name).refusals(epic, task, its(now, name), protected, there)?
+    if others.is_empty() || wrong != [NOTHING_CHANGED] { others.append_move(wrong) }
+    others
+}
+
+/// Commits this tree, whatever is in the worktree by now.
+pub fn Worktrees.commit(w: Worktrees, epic: i64, task: i64, work: i64, employee: str, message: str, tree: str) -> str needs { Here } fails { Failed } {
+    let name = w.its(task)?
+    let commit = w.one(name).commit(epic, task, work, employee, message, its(w.parts(tree)?, name), { made => let _ = w.made(epic, task, name, made)? })?
+    if w.of_its_commit(task, commit)? is .Some(version) { version } else { w.made(epic, task, name, commit)? }
+}
+
+/// For a commit of the task, before a branch has it: the version of the epic with that, which is kept.
+priv fn Worktrees.made(w: Worktrees, epic: i64, task: i64, repository: str, commit: str) -> str needs { Here } fails { Failed } {
+    let version = w.together(epic, w.tip(epic)?, [Part { name: repository.clone(), id: commit.clone() }])?
+    if !w.has_one() { w.versions.keep_of_task(task, commit, version)? }
+    version
+}
+
+priv fn Worktrees.of_its_commit(w: Worktrees, task: i64, commit: str) -> Option<str> needs { Here } fails { Failed } {
+    if w.has_one() { .Some(commit.clone()) } else { w.versions.of_task(task, commit)? }
+}
+
+/// What this work handed in. Unfinished work isn't.
+pub fn Worktrees.committed(w: Worktrees, task: i64, work: i64) -> Option<str> needs { Here } fails { Failed } {
+    let .Some(name) = w.repository_of(task)? else { return .None }
+    let .Some(commit) = w.one(name).committed(task, work)? else { return .None }
+    .Some(w.of_its_commit(task, commit)? ?? commit)
+}
+
+/// `how` the run ended. None: there is nothing to save, or the run never got its worktree.
+///
+/// What it changed in another repository than the task's is thrown away with the next checkout.
+pub fn Worktrees.save_unfinished(w: Worktrees, epic: i64, task: i64, work: i64, employee: str, how: str) -> Option<str> needs { Here } fails { Failed } {
+    let .Some(name) = w.repository_of(task)? else { return .None }
+    let saved = w.one(name).save_unfinished(epic, task, work, employee, how, { made => let _ = w.made(epic, task, name, made)? })?
+    if saved is .Some(commit) { w.of_its_commit(task, commit)? } else { .None }
+}
+
+// ---- the product manager --------------------------------------------------------------------------------------------
+
+/// The protected files that were changed since this commit.
+pub fn Worktrees.protected(w: Worktrees, commit: str, tree: str, protected: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let found: Vec<str> = []
+    for one in w.differ(commit, tree, false)? { found.append_move(w.one(one.name).protected(one.old, one.new, protected)?) }
+    found
+}
+
+/// Why the changes since this commit aren't only those of protected files.
+pub fn Worktrees.refusals_of_protected(w: Worktrees, commit: str, tree: str, protected: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let differ = w.differ(commit, tree, false)?
+    if differ.is_empty() { return ["nothing changed"] }
+    let wrong: Vec<str> = []
+    for one in differ { wrong.append_move(w.one(one.name).refusals_of_protected(one.old, one.new, protected)?) }
+    wrong
+}
+
+/// Only the commit, on top of the epic's branch. It's kept, and `advance` and `move_to` follow.
+pub fn Worktrees.commit_protected(w: Worktrees, epic: i64, work: i64, employee: str, message: str, tree: str) -> str needs { Here } fails { Failed } {
+    let tip = w.tip(epic)?
+    let changed: Vec<Part> = []
+    for one in w.differ(tip, tree, true)? { changed.push(Part { name: one.name.clone(), id: w.one(one.name).commit_protected(epic, work, employee, message, one.new)? }) }
+    w.together(epic, tip, changed)?
+}
+
+/// The epic's folder is at this commit now, with its files as they are.
+pub fn Worktrees.move_to(w: Worktrees, epic: i64, commit: str) needs { Here } fails { Failed } { w.stay_at(w.folders.of(epic)?, commit)? }
+
+/// The same for any folder with worktrees.
+pub fn Worktrees.stay_at(w: Worktrees, folder: str, commit: str) needs { Here } fails { Failed } {
+    for one in w.parts(commit)? { w.one(one.name).stay_at(std.path.join(folder, one.name), one.id)? }
+}
+
+// ---- reviews --------------------------------------------------------------------------------------------------------
+
+/// What a task's or an epic's commit is compared with: the epic it was built on, or main.
+pub fn Worktrees.base(w: Worktrees, epic: i64, commit: str, of_task: bool) -> str needs { Here } fails { Failed } {
+    let all: Vec<Part> = []
+    for one in w.parts(commit)? { all.push(Part { name: one.name.clone(), id: w.one(one.name).base(epic, one.id, of_task)? }) }
+    w.versions.make(all, [])?
+}
+
+/// The files of a task or an epic that differ from what was reviewed before.
+///
+/// What only came in with a newer base isn't its own, also when the branch was rebased since.
+pub fn Worktrees.changed_since(w: Worktrees, epic: i64, before: str, commit: str, of_task: bool) -> Vec<str> needs { Here } fails { Failed } {
+    let found: Vec<str> = []
+    for one in w.differ(before, commit, false)? { found.append_move(w.one(one.name).changed_since(epic, one.old, one.new, of_task)?) }
+    found
+}
+
+/// So that the next review can be compared with it, whatever happens to the branch.
+pub fn Worktrees.keep_reviewed(w: Worktrees, ticket: i64, role: str, commit: str) needs { Here } fails { Failed } {
+    for one in w.parts(commit)? { w.one(one.name).keep_reviewed(ticket, role, one.id)? }
+}
+
+pub fn Worktrees.drop_reviewed(w: Worktrees, ticket: i64) needs { Here } fails { Failed } { for one in w.each { one.drop_reviewed(ticket)? } }
+
+// ---- merging --------------------------------------------------------------------------------------------------------
+
+/// The task as one commit on top of the epic's branch in its repository. No branch is moved, that's `advance`.
+///
+/// When main came in with the task, it's a parent too: from then on it's part of the epic.
+pub fn Worktrees.merge(w: Worktrees, epic: i64, task: i64, title: str) -> Merge needs { Here } fails { Failed } {
+    let name = w.its(task)?
+    let onto = w.tip(epic)?
+    let there = w.one(name).merge(epic, task, title)?
+    let .Some(commit) = there.commit.clone() else { return Merge { onto, ..there } }
+    let version = w.made(epic, task, name, commit)?
+    Merge { tree: .Some(w.versions.content(version)?), commit: .Some(version), onto, conflicts: [] }
+}
+
+/// The commit that the task became on its epic's branch.
+pub fn Worktrees.merged(w: Worktrees, epic: i64, task: i64) -> Option<str> needs { Here } fails { Failed } {
+    if !w.has_branch(epic)? { return .None }
+    for one in w.each {
+        if one.merged(epic, task)? is .Some(commit) { return .Some(if w.of_its_commit(task, commit)? is .Some(version) { version } else { w.tip(epic)? }) }
+    }
+    .None
+}
+
+/// Whether the epic's branch is at `commit` now. It isn't when it had left `onto`.
+///
+/// Only commits that were `replayed` on another version of main can leave out what the branch had.
+pub fn Worktrees.advance(w: Worktrees, epic: i64, onto: str, commit: str, replayed: bool) -> bool needs { Here } fails { Failed } {
+    if !replayed && !w.versions.contains(commit, onto)? { fail Failed.Git { why: "$commit doesn't have everything that the branch of epic $epic had" } }
+    if w.has_one() { return w.each[0].advance(epic, onto, commit)? }
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    let now = w.tip(epic)?
+    if !w.are_same(now, onto)? {
+        if !w.are_same(now, commit)? { return false }
+        w.follow(w.central().epic(epic))? // it can have failed the last time
+        return true
+    }
+    w.goes_to(epic, .Some(now), commit)?
+    true
+}
+
+/// The epic's branch, which is at `onto`, in all repositories. None: there is none yet.
+pub fn Worktrees.goes_to(w: Worktrees, epic: i64, onto: Option<str>, commit: str) needs { Here } fails { Failed } {
+    let branch = w.central().epic(epic)
+    if w.has_one() {
+        let _ = w.central().git.run(["update-ref", branch, commit.clone(), onto.clone() ?? NOTHING])?
+        return
+    }
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    w.versions.move_to(branch, w.together(epic, commit, [])?, onto)?
+    sys.Points.reached("version")
+    w.follow(branch)?
+}
+
+priv fn Worktrees.follow(w: Worktrees, branch: str) needs { Here } fails { Failed } {
+    let .Some(version) = w.versions.at(branch)? else { return }
+    for one in w.versions.commits(version)? {
+        let central = w.one(one.name).central
+        if central.commit(branch)? != .Some(one.id.clone()) {
+            central.sets(branch, one.id)?
+            sys.Points.reached(one.name)
+        }
+    }
+}
+
+/// The same for the branch of a task that nobody works on.
+pub fn Worktrees.advance_task(w: Worktrees, task: i64, onto: str, commit: str) -> bool needs { Here } fails { Failed } {
+    let name = w.its(task)?
+    let there = w.commit_in(commit, name)?
+    if !w.has_one() { w.versions.keep_of_task(task, there, commit)? }
+    w.one(name).advance_task(task, w.commit_in(onto, name)?, there)?
+}
+
+pub fn Worktrees.tip(w: Worktrees, epic: i64) -> str needs { Here } fails { Failed } {
+    if w.has_one() { return w.each[0].tip(epic)? }
+    if w.versions.at(w.central().epic(epic))? is .Some(version) { version } else { w.come_from_before(epic)? }
+}
+
+/// An epic that began while the project had only its first repository. It gets a branch in the others too.
+priv fn Worktrees.come_from_before(w: Worktrees, epic: i64) -> str needs { Here } fails { Failed } {
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    let version = w.together(epic, w.each[0].tip(epic)?, [])?
+    w.goes_to(epic, .None, version)?
+    version
+}
+
+pub fn Worktrees.has_branch(w: Worktrees, epic: i64) -> bool needs { Here } fails { Failed } {
+    let branch = w.central().epic(epic)
+    w.versions.at(branch)?.is_some() || w.central().commit(branch)?.is_some()
+}
+
+/// Removes what was kept of its reviews, and its branch.
+///
+/// The branch goes last: after a crash, `tasks` finds what is left by it.
+pub fn Worktrees.drop_task(w: Worktrees, task: i64) needs { Here } fails { Failed } {
+    w.versions.drop_of_task(task)?
+    for one in w.each { one.drop_task(task)? }
+}
+
+/// Its folder is free for the next epic. Its branch stays: only `Epics.end` removes that.
+pub fn Worktrees.release(w: Worktrees, epic: i64) needs { Here } fails { Failed } {
+    w.leaves(epic)?
+    w.drop_reviewed(epic)?
+}
+
+priv fn Worktrees.leaves(w: Worktrees, epic: i64) needs { Here } fails { Failed } {
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    if w.folders.find(epic)? is .Some(folder) {
+        for one in w.each { one.leave(folder)? }
+        w.folders.release(epic)?
+    }
+}
+
+// ---- the way into main ----------------------------------------------------------------------------------------------
+
+/// Whether this version of main has what the commit changes in this repository. That can be gone here.
+pub fn Worktrees.has_landed(w: Worktrees, main: str, commit: str, repository: str) -> bool needs { Here } fails { Failed } {
+    w.one(repository).central.has(w.commit_in(main, repository)?, w.commit_in(commit, repository)?)?
+}
+
+/// Main when one repository is at this commit. `others`: the version with all others, or else main itself.
+pub fn Worktrees.main_with(w: Worktrees, repository: str, commit: str, others: Option<str>) -> str needs { Here } fails { Failed } {
+    let there: Vec<Part> = if others is .Some(version) { w.parts(version)? } else { [] }
+    if others.is_none() { for one in w.each { there.push(Part { name: one.name.clone(), id: main_of(one)? }) } }
+    w.versions.make(with_part(there, repository, commit), [])?
+}
+
+pub fn Worktrees.branch(w: Worktrees, task: i64) -> str { short(w.central().task(task)) }
+
+/// Those that have a branch.
+pub fn Worktrees.tasks(w: Worktrees) -> Vec<i64> needs { Here } fails { Failed } {
+    let found: Vec<i64> = []
+    for one in w.each { found.append_move(one.tasks()?) }
+    found.sort()
+    found.dedup()
+    found
+}
+
+/// Those that have a folder with worktrees.
+pub fn Worktrees.epics(w: Worktrees) -> Vec<i64> needs { sys.Linux, std.sys.Fs } fails { Failed } { w.folders.epics()? }
+
+/// Gives a folder with worktrees to an epic that has a branch.
+pub fn Worktrees.take(w: Worktrees, epic: i64) needs { Here } fails { Failed } { let _ = w.takes(epic)? }
+
+/// The folder that it has, or a free one, or a new one. All its worktrees are there afterwards.
+priv fn Worktrees.takes(w: Worktrees, epic: i64) -> str needs { Here } fails { Failed } {
+    let tips = w.parts(w.tip(epic)?)?
+    w.folders.lock.take()
+    defer w.folders.lock.give()
+    let owners = w.folders.owners()?
+    for one in owners {
+        if one.epic == .Some(epic) {
+            make_sure(one.folder)?
+            w.fill(one.folder, tips)?
+            return one.folder.clone()
+        }
+    }
+    for one in owners {
+        if one.epic.is_none() && sys.is_folder(one.folder) && w.usable(one.folder) {
+            w.fill(one.folder, tips)?
+            w.folders.give(one.folder, "$epic")?
+            return one.folder.clone()
+        }
+    }
+    let number = 1u64
+    let folder = std.path.join(w.folders.folder, "1")
+    while owners.any({ one => one.folder == folder }) || !w.usable(folder) {
+        number += 1
+        folder = std.path.join(w.folders.folder, "$number")
+    }
+    w.fill(folder, tips)?
+    w.folders.give(folder, "$epic")?
+    folder
+}
+
+/// Makes the worktrees that it lacks.
+priv fn Worktrees.fill(w: Worktrees, folder: str, tips: Vec<Part>) needs { Here } fails { Failed } {
+    for one in w.each { one.have(folder, its(tips, one.name))? }
+}
+
+/// Those of a project, with what the settings have for its gates. `prefix`: of the swarm's branches. `scripts`: the names of
+/// the gates, one of which has to be in the settings, or a copy from before has to be there.
+pub fn worktrees_of(home: sys.ProjectHome, sources: Vec<Source>, prefix: str, scripts: Vec<str>, its: GitOptions) -> Worktrees needs { Here, std.sys.Env } fails { Failed } {
+    let person = its.person.clone()
+    if person.is_none() { person = person_of_machine() }
+    let gates: Option<GatesAt> = .None
+    if sys.exists(home.gates_copy()) || has_scripts(home, scripts) {
+        let _ = SettingsRepository.new(home.of.settings(), .None, .None, person).commit(BY_HAND)?
+        gates = .Some(GatesAt { copy: home.gates_copy(), settings: home.of.settings(), project: home.name.clone() })
+    }
+    let at = WorktreesAt { folder: home.worktrees(), owners: home.owners(), versions: home.versions(), prefix: prefix.clone(), gates }
+    Worktrees.new(sources, at, GitOptions { person, ..its.clone() })
+}
+
+/// Whether the settings have a gate of the project. Without one, all its repositories have their own.
+pub fn has_scripts(home: sys.ProjectHome, scripts: Vec<str>) -> bool needs { sys.Linux } {
+    for name in scripts { if sys.leads_to(std.path.join(home.settings(), "$GATES/$name")) != .Nothing { return true } }
+    false
+}

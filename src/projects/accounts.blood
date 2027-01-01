@@ -1,0 +1,400 @@
+/// The accounts of the providers. All projects of a swarm use the same ones, so one that is used up halts everybody who
+/// works with it: docs/architecture/agents.md. It's told in `#help` once for all, and this also notices when it's over.
+namespace projects.accounts
+
+const BETWEEN: i64 = 15 * 60 * 1000000000 // ns between two small requests that try whether a used-up account was loaded up
+
+/// Why somebody can't work with a sign-in now.
+@derive(Copy, Eq, Show)
+pub enum Reason { UsedUp, SignInRefused }
+
+/// A small request that says whether an account can be used again. The model is the one that was refused.
+@derive(Eq, Show)
+pub struct Small { pub model: projects.providers.Model, pub secret: str }
+
+/// How one of them ended. `Nobody`: it couldn't be asked, and the next one says more.
+pub enum Answer { Fine, Refused(projects.providers.Trouble), Nobody }
+
+/// Only the loop has it: whoever asks a provider in another thread tells the loop what came of it.
+pub struct Accounts {
+    home: sys.Home
+    providers: Vec<projects.providers.Provider>
+    refused: Vec<store.swarm.AccountRefused> = []
+    /// As it's in the database.
+    saved: Vec<store.swarm.AccountRefused> = []
+    /// When somebody last heard from each of them.
+    looked: Vec<(str, std.time.Timestamp)> = []
+    /// Of these, a small request runs now.
+    asking: Vec<str> = []
+}
+
+/// `shared`: where it's saved, and with `#help`.
+pub fn Accounts.of(home: sys.Home, providers: Vec<projects.providers.Provider>, shared: store.Store) -> Accounts needs {
+    lite.Sqlite
+} fails { lite.Refused } {
+    let there = store.swarm.accounts(shared.db)?
+    Accounts { home: home.clone(), providers: providers.clone(), refused: there.clone(), saved: there }
+}
+
+/// As it is now, so a new one counts at once. None: there is none, or the file with them is damaged, which `look` tells.
+pub fn Accounts.sign_in(a: Accounts, provider: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    a.home.sign_in(provider) catch { sys.Damaged { .. } => .None, _ => ? }
+}
+
+pub fn Accounts.usable(a: Accounts, provider: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(secret) = a.sign_in(provider)? else { return false }
+    a.refuses(provider, secret).is_none()
+}
+
+/// Why whoever works with this sign-in has to end now. None: it goes on.
+pub fn Accounts.refuses(a: Accounts, provider: str, secret: str) -> Option<Reason> {
+    let .Some(one) = a.of_provider(provider) else { return .None }
+    if one.sign_in != name_of(secret) { return .None }
+    .Some(if one.reason == "usage_limit" { .UsedUp } else { .SignInRefused })
+}
+
+priv fn Accounts.of_provider(a: Accounts, provider: str) -> Option<store.swarm.AccountRefused> {
+    a.refused.find { one => one.provider == provider }
+}
+
+/// Halts everybody who works with it. `secret`: the sign-in that was refused. When another one is there by now, nothing
+/// happens.
+pub fn Accounts.was_refused(
+    mut a: Accounts,
+    provider: str,
+    trouble: projects.providers.Trouble,
+    model: Option<projects.providers.Model>,
+    secret: Option<str>,
+    now: std.time.Timestamp
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(there) = a.sign_in(provider)? else { return }
+    if trouble.kind == .Passing || secret is .Some(its) && its != there { return }
+    let limit = trouble.kind == .UsageLimit
+    let until: Option<str> = if limit && trouble.until is .Some(at) && at.ns > now.ns { .Some(store.times.text(at)) } else { .None }
+    let effort: Option<str> = if model is .Some(its) { its.effort.clone() } else { .None }
+    let one = store.swarm.AccountRefused {
+        provider: provider.clone()
+        reason: if limit { "usage_limit" } else { "sign_in" }
+        until: until.clone()
+        since: store.times.text(now)
+        sign_in: name_of(there)
+        model: if model is .Some(its) { .Some(its.name.clone()) } else { .None }
+        effort
+    }
+    a.heard_from(provider, now)
+    let .Some(old) = a.of_provider(provider) else {
+        a.refused.push(one)
+        return
+    }
+    if old.sign_in != one.sign_in || old.reason != one.reason && !limit {
+        a.put(one)
+    } else if limit && old.reason == one.reason && until is .Some(at) && is_later(at, old.until) {
+        a.put(store.swarm.AccountRefused { until: .Some(at.clone()), ..old.clone() })
+    }
+}
+
+priv fn is_later(at: str, before: Option<str>) -> bool {
+    if before is .Some(one) { store.times.read(at).ns > store.times.read(one).ns } else { true }
+}
+
+priv fn Accounts.put(mut a: Accounts, one: store.swarm.AccountRefused) {
+    for i in 0..a.refused.len() { if a.refused[i].provider == one.provider { a.refused[i] = one.clone() } }
+}
+
+priv fn Accounts.heard_from(mut a: Accounts, provider: str, now: std.time.Timestamp) {
+    a.looked.retain { one => one.0 != provider }
+    a.looked.push((provider.clone(), now))
+}
+
+/// In words, by the provider: since when each can't be used, and until when.
+pub fn Accounts.troubles(a: Accounts, now: std.time.Timestamp) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let all: Vec<(str, str)> = []
+    for one in a.refused { if a.is_current(one)? { all.push((one.provider.clone(), how_it_is(one, now))) } }
+    all
+}
+
+/// Its sign-in, and not only its limit.
+pub fn Accounts.needs_sign_in(a: Accounts, provider: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(one) = a.of_provider(provider) else { return false }
+    one.reason == "sign_in" && a.is_current(one)?
+}
+
+/// Whether it's still about the sign-in that is there.
+priv fn Accounts.is_current(a: Accounts, one: store.swarm.AccountRefused) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(secret) = a.sign_in(one.provider)? else { return true }
+    name_of(secret) == one.sign_in
+}
+
+// ---- in the loop ----------------------------------------------------------------------------------------------------
+
+/// Whether one can be used again: its limit has reset, there is another sign-in, or a small request says it. Saves and
+/// tells what is new. Gives back what has to be said here, and the small requests that have to be made now. How each of
+/// them ended, `answered` has to be told.
+pub fn Accounts.look(mut a: Accounts, shared: store.Store, now: std.time.Timestamp) -> (Vec<str>, Vec<Small>) needs {
+    lite.Sqlite
+    std.sys.Fs
+    std.sys.Clock
+} fails { lite.Refused, std.sys.IoError } {
+    let lines: Vec<str> = []
+    let damaged = try {
+        let _ = a.home.sign_ins()?
+        ""
+    } catch { sys.Damaged { why } => why, _ => ? }
+    if !damaged.is_empty() {
+        let key = "damaged sign-ins ${projects.help.saved(a.home)}"
+        tell(shared, key, "$damaged. Nobody can work until then.", now, mut lines)?
+    }
+    let small: Vec<Small> = []
+    for one in a.refused.clone() {
+        let is_over = one.until is .Some(at) && store.times.read(at).ns <= now.ns
+        if is_over || !a.is_current(one)? {
+            a.is_usable(one)
+        } else if one.reason == "usage_limit" && a.is_time(one.provider, now) && a.request(one)? is .Some(its) {
+            a.heard_from(one.provider, now)
+            a.asking.push(one.provider.clone())
+            small.push(its)
+        }
+    }
+    a.save(shared, now, mut lines)?
+    (lines, small)
+}
+
+/// Whether nobody has heard from it for long enough. The first time, that begins now.
+priv fn Accounts.is_time(mut a: Accounts, provider: str, now: std.time.Timestamp) -> bool {
+    if a.asking.contains(provider) { return false }
+    if a.looked.find({ one => one.0 == provider }) is .Some(one) { return now.ns >= one.1.ns + BETWEEN }
+    a.heard_from(provider, now)
+    false
+}
+
+priv fn Accounts.request(a: Accounts, one: store.swarm.AccountRefused) -> Option<Small> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(secret) = a.sign_in(one.provider)? else { return .None }
+    let .Some(provider) = projects.providers.named(a.providers, one.provider) else { return .None }
+    let model = if one.model is .Some(name) {
+        projects.providers.Model { provider: one.provider.clone(), name: name.clone(), effort: one.effort.clone() }
+    } else {
+        provider.cheapest.clone()
+    }
+    .Some(Small { model, secret })
+}
+
+/// What came of a small request.
+pub fn Accounts.answered(mut a: Accounts, small: Small, answer: Answer, now: std.time.Timestamp) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let provider = small.model.provider.clone()
+    a.asking.retain { one => one != provider }
+    match answer {
+        .Fine => a.refused.retain { one => one.provider != provider || one.sign_in != name_of(small.secret) }
+        .Refused(trouble) => a.was_refused(provider, trouble, .Some(small.model.clone()), .Some(small.secret.clone()), now)?
+        .Nobody => {}
+    }
+}
+
+priv fn Accounts.is_usable(mut a: Accounts, its: store.swarm.AccountRefused) {
+    a.refused.retain { one => one.provider != its.provider || one.sign_in != its.sign_in }
+}
+
+/// Somebody waits for it. When no sign-in is there, you're told, once until something is signed in. Gives back what has
+/// to be said here.
+pub fn Accounts.lacks(a: Accounts, shared: store.Store, provider: str, now: std.time.Timestamp) -> Vec<str> needs {
+    lite.Sqlite
+    std.sys.Fs
+} fails { lite.Refused, std.sys.IoError } {
+    let lines: Vec<str> = []
+    let there = a.home.sign_ins() catch { sys.Damaged { .. } => return lines, _ => ? }
+    // when there is none at all, whoever answers in `#help` says that
+    let is_none = !(there.any { one => one.0 != "github" })
+    if (there.any { one => one.0 == provider }) || is_none { return lines }
+    let how = "Sign in with ${login(provider, a.home.option())}. Then it goes on by itself"
+    let text = "No account is connected for $provider, and there is work that waits for it. $how."
+    tell(shared, "no account for $provider since ${projects.help.saved(a.home)}", text, now, mut lines)?
+    lines
+}
+
+/// What is new since the last time. Also when nobody works with any of them any more.
+pub fn Accounts.save(mut a: Accounts, shared: store.Store, now: std.time.Timestamp, mut lines: Vec<str>) needs {
+    lite.Sqlite
+    std.sys.Clock
+} fails { lite.Refused } {
+    for old in a.saved.clone() {
+        if a.of_provider(old.provider).is_some() { continue }
+        shared.transaction() { db => store.swarm.forget_account(db, old.provider)? }?
+        lines.push("${old.provider}: its account can be used again, and everything goes on")
+    }
+    for i in 0..a.refused.len() {
+        let one = a.refused[i].clone()
+        if !one.told {
+            let key = "account ${one.provider} ${one.reason} since ${one.since}"
+            tell(shared, key, cannot_be_used(one, a.home.option(), now), now, mut lines)?
+            one.told = true
+            a.refused[i] = one.clone()
+        }
+        let before = a.saved.find { its => its.provider == one.provider }
+        if before != .Some(one.clone()) { shared.transaction() { db => store.swarm.save_account(db, one)? }? }
+    }
+    a.saved = a.refused.clone()
+}
+
+priv fn tell(
+    shared: store.Store,
+    key: str,
+    text: str,
+    now: std.time.Timestamp,
+    mut lines: Vec<str>
+) needs { lite.Sqlite } fails { lite.Refused } {
+    let is_new = shared.transaction() { db => store.swarm.tell(db, key, text, store.times.text(now))? }?
+    if is_new { lines.push("for you: $text") }
+}
+
+// ---- for all threads ------------------------------------------------------------------------------------------------
+
+/// The accounts that all projects of a swarm use. Any thread can ask, and say that one was refused.
+pub shareable service Connected {
+    /// The sign-in, if somebody can work with it now.
+    fn usable(provider: str) -> Option<str>
+    /// Why whoever works with this sign-in has to end now. None: it goes on.
+    fn refuses(provider: str, secret: str) -> Option<Reason>
+    /// Halts everybody who works with this sign-in.
+    fn was_refused(provider: str, trouble: projects.providers.Trouble, model: Option<projects.providers.Model>, secret: Option<str>) -> ()
+    /// For one agent that is in no team.
+    fn for_one(model: projects.providers.Model) -> Account fails { NotNow }
+    fn troubles() -> Vec<(str, str)>
+    /// Only the loop calls these, with the shared database: `Accounts.look`, `Accounts.answered`, `Accounts.lacks` and
+    /// `Accounts.save`.
+    fn look(shared: store.Store) -> (Vec<str>, Vec<Small>) fails { lite.Refused }
+    fn answered(small: Small, answer: Answer) -> ()
+    fn lacks(shared: store.Store, provider: str) -> Vec<str> fails { lite.Refused }
+    fn save(shared: store.Store) -> Vec<str> fails { lite.Refused }
+}
+
+/// `given`: from `Accounts.of`. While the file with the sign-ins can't be read, it's as if none was there.
+pub layer Connected.Kept(given: Accounts): Connected needs { std.sys.Fs, std.sys.Clock, lite.Sqlite } {
+    let all: std.sync.Mutex<Accounts> = kept(given)
+    defer kept_no_more(move all)
+    fn usable(provider: str) -> Option<str> { all.with { mut a => usable_now(a, provider) } }
+    fn refuses(provider: str, secret: str) -> Option<Reason> { all.with { mut a => a.refuses(provider, secret) } }
+    fn was_refused(provider: str, trouble: projects.providers.Trouble, model: Option<projects.providers.Model>, secret: Option<str>) -> () {
+        all.with { mut a => a.was_refused(provider, trouble, model, secret, std.sys.Clock.wall()) ?? () }
+    }
+    fn for_one(model: projects.providers.Model) -> Account fails { NotNow } {
+        all.with { mut a => try one_now(a, model) }?
+    }
+    fn troubles() -> Vec<(str, str)> { all.with { mut a => a.troubles(std.sys.Clock.wall()) ?? [] } }
+    fn look(shared: store.Store) -> (Vec<str>, Vec<Small>) fails { lite.Refused } {
+        all.with { mut a => try look_now(mut a, shared) }?
+    }
+    fn answered(small: Small, answer: Answer) -> () { all.with { mut a => a.answered(small, answer, std.sys.Clock.wall()) ?? () } }
+    fn lacks(shared: store.Store, provider: str) -> Vec<str> fails { lite.Refused } {
+        all.with { mut a => try lacks_now(a, shared, provider) }?
+    }
+    fn save(shared: store.Store) -> Vec<str> fails { lite.Refused } {
+        all.with { mut a => try save_now(mut a, shared) }?
+    }
+}
+
+priv fn kept(given: Accounts) -> std.sync.Mutex<Accounts> { std.sync.Mutex.new(given.clone()) }
+
+priv fn kept_no_more(move all: std.sync.Mutex<Accounts>) { let _ = std.sync.Mutex.into_inner(move all) }
+
+priv fn one_now(a: Accounts, model: projects.providers.Model) -> Account needs { std.sys.Fs, std.sys.Clock } fails { NotNow } {
+    a.for_one(model, std.sys.Clock.wall()) catch { std.sys.IoError { path, kind } => fail NotNow { why: "$path can't be read: $kind" }, _ => ? }
+}
+
+priv fn look_now(mut a: Accounts, shared: store.Store) -> (Vec<str>, Vec<Small>) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused } {
+    a.look(shared, std.sys.Clock.wall()) catch { std.sys.IoError { .. } => (Vec<str>.new(), Vec<Small>.new()), _ => ? }
+}
+
+priv fn lacks_now(a: Accounts, shared: store.Store, provider: str) -> Vec<str> needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused } {
+    a.lacks(shared, provider, std.sys.Clock.wall()) catch { std.sys.IoError { .. } => Vec<str>.new(), _ => ? }
+}
+
+priv fn save_now(mut a: Accounts, shared: store.Store) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    let lines: Vec<str> = []
+    a.save(shared, std.sys.Clock.wall(), mut lines)?
+    lines
+}
+
+priv fn usable_now(a: Accounts, provider: str) -> Option<str> needs { std.sys.Fs } {
+    let there: Option<str> = a.sign_in(provider) ?? .None
+    if there is .Some(secret) && a.refuses(provider, secret).is_none() { .Some(secret) } else { .None }
+}
+
+// ---- in words -------------------------------------------------------------------------------------------------------
+
+pub fn how_it_is(one: store.swarm.AccountRefused, now: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let since = projects.times.shown(store.times.read(one.since), now)
+    if one.reason == "sign_in" { return "refused since $since" }
+    let until = if one.until is .Some(at) { ", until ${projects.times.shown(store.times.read(at), now)}" } else { "" }
+    "used up since $since$until"
+}
+
+/// What you have to know about it, and what you can do. `option`: what a command needs to be about this namespace.
+pub fn cannot_be_used(one: store.swarm.AccountRefused, option: str, now: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let how = login(one.provider, option)
+    let halted = "Everybody who works with it is halted, in all projects"
+    let since = projects.times.shown(store.times.read(one.since), now)
+    if one.reason == "sign_in" {
+        let what = "The sign-in for ${one.provider} is refused since $since. $halted"
+        return "$what. Sign in again with $how. Then everything goes on where it was."
+    }
+    let end = if one.until is .Some(at) {
+        "It goes on by itself when the limit resets, at ${projects.times.shown(store.times.read(at), now)}"
+    } else {
+        "Nobody knows when its limit resets"
+    }
+    let sooner = "To go on sooner, load it up, which is noticed within 15 minutes, or sign in with another one: $how"
+    "The account for ${one.provider} is used up since $since. $halted. $end. $sooner."
+}
+
+pub fn login(provider: str, option: str) -> str { "`swarmcafe login $provider$option`" }
+
+/// Tells one sign-in from another without saying it.
+priv fn name_of(secret: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(secret)).to_vec()) }
+
+// ---- for one agent --------------------------------------------------------------------------------------------------
+
+/// What an agent that is in no team works with.
+@derive(Eq, Show)
+pub struct Account { pub model: projects.providers.Model, pub secret: str }
+
+/// Why it can't work now, and what you can do.
+@derive(Eq, Show)
+pub struct NotNow { pub why: str }
+
+/// `model`: with its provider.
+pub fn Accounts.for_one(a: Accounts, model: projects.providers.Model, now: std.time.Timestamp) -> Account needs {
+    std.sys.Fs
+    std.sys.Clock
+} fails { NotNow, std.sys.IoError } {
+    let name = model.provider.clone()
+    let how = login(name, a.home.option())
+    let there = a.home.sign_in(name) catch { sys.Damaged { why } => fail NotNow { why }, _ => ? }
+    let .Some(secret) = there else {
+        fail NotNow { why: "no account is connected for $name. Run $how in a terminal of the machine that the swarm runs on" }
+    }
+    for one in a.troubles(now)? {
+        if one.0 != name { continue }
+        if a.needs_sign_in(name)? { fail NotNow { why: "$name doesn't accept the sign-in any more. Sign in again with $how" } }
+        fail NotNow { why: "the account for $name is ${one.1}. If you don't want to wait, sign in with another one: $how" }
+    }
+    Account { model: model.clone(), secret }
+}
+
+/// `connected`: whether there is a sign-in, which is never shown. `trouble`: why it can't be used now.
+@derive(Eq, Show)
+pub struct Shown { pub name: str, pub connected: bool, pub trouble: Option<str> = .None }
+
+/// Those of all providers, and those of GitHub that are there. `refused`: how it is with those that can't be used.
+pub fn shown(home: sys.Home, providers: Vec<projects.providers.Provider>, refused: Vec<(str, str)>) -> Vec<Shown> needs { std.sys.Fs } fails {
+    sys.Damaged
+    std.sys.IoError
+} {
+    let there = home.sign_ins()?
+    let all: Vec<Shown> = []
+    for one in providers {
+        let trouble: Option<str> = .None
+        for its in refused { if its.0 == one.name { trouble = .Some(its.1.clone()) } }
+        all.push(Shown { name: one.name.clone(), connected: there.any { its => its.0 == one.name }, trouble })
+    }
+    for one in there { if hub.token.is_github(one.0) { all.push(Shown { name: one.0.clone(), connected: true }) } }
+    all
+}

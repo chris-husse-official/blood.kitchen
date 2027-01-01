@@ -1,0 +1,324 @@
+/// What plain code does for an epic, each in a thread of its own like a merge: making its branch, and bringing in main.
+///
+/// What it does in CI is in ci.blood and project_ci.blood, and Release in release.blood. Every try begins again. What was
+/// already done is found in the repository.
+namespace run
+
+/// A gate has no result, or nobody has seen one, which says nothing about the epic.
+@derive(Eq, Show)
+pub struct GateBroke { pub why: str }
+
+/// What plain code can do for a ticket.
+pub enum Does {
+    /// The epic's branch on the latest main, and a worktree. The product manager starts the epic there afterwards.
+    Begin
+    /// The latest main in the finished epic. The branch also moves when check fails, so that a coder has that.
+    BringIn
+    /// It merges the epic, or the repository that this task is for.
+    Release { part: Option<core.Task> }
+    /// This merge had begun when the swarm ended, so the first question is what became of it.
+    GoOnMerging(core.Sending)
+    /// It tests the epic on the machine, and opens its merge requests.
+    Test
+    TestTask
+    /// The epic is pushed, on top of this version of main. It waits for the project's CI.
+    WaitThere { base: str }
+    /// A task that asks for CI, where the whole suite only runs in the project's.
+    TestTaskThere
+}
+
+/// `called`: for you.
+pub struct Doing { pub work: core.Work, pub level: flow.Level, pub called: str, pub stop: sys.Stop, pub order: (i64, i64, i64) }
+
+priv fn Does.called(d: Does) -> str {
+    match d {
+        .Begin => "making its branch"
+        .BringIn => "bringing in main"
+        .Release { .. } | .GoOnMerging(_) => "the merge into main"
+        .Test | .TestTask => "running the whole suite"
+        .WaitThere { .. } | .TestTaskThere => "waiting for the project's CI"
+    }
+}
+
+/// `work` was taken for the swarm. It ends with a result, a failed try, or nothing when it was stopped. `order`: of its
+/// gates, for a slot.
+pub fn Shop.does(s: Shop, work: core.Work, what: Does, order: (i64, i64, i64), stop: sys.Stop) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    let d = Doing { work: work.clone(), level: if what is .TestTask | .TestTaskThere { .Task } else { .Epic }, called: what.called(), stop, order }
+    let failed = try {
+        match what {
+            .Begin => d.begins(s)?
+            .BringIn => d.brings_in(s)?
+            .Release { part } => d.releases(s, .None, part)?
+            .GoOnMerging(before) => d.releases(s, .Some(before.clone()), .None)?
+            .Test => d.tests(s)?
+            .TestTask => d.tests_task(s)?
+            .WaitThere { base } => d.waits_there(s, base)?
+            .TestTaskThere => d.tests_task_there(s)?
+        }
+        return
+    } catch {
+        GateBroke { why } => why.clone()
+        repo.Failed.Unreachable { why } | hub.Failed.Unreachable { why } => bug(why)
+        repo.Failed.SignInRefused { why, .. } | hub.Failed.SignInRefused { why, .. } => bug(why)
+        hub.Failed.SomebodyPushed { why } | hub.Failed.NeverOpened { why } => bug(why)
+        hub.Failed.Refused { why, .. } => why.clone()
+        hub.Failed.NotYet { why } => why.clone()
+        core.NotAllowed { problems } => bug(core.NotAllowed { problems: problems.clone() }.why())
+        lite.Refused { why, .. } => bug(why)
+        store.facts.NoTicket { ticket } => bug("there is no ticket $ticket")
+        repo.Failed.Git { why } | repo.Failed.TookTooLong { why } | repo.Failed.Stopped { why } => why.clone()
+        repo.Failed.LedAway { why } | repo.Failed.NotCheckedOut { why } | repo.Failed.Files { why } => why.clone()
+    }
+    d.failed(s, failed)?
+}
+
+pub fn bug(why: str) -> str { "${core.BUG}: $why" }
+
+// ---- how it ends ----------------------------------------------------------------------------------------------------
+
+priv fn reason_word(r: core.Reason) -> str {
+    match r {
+        .Stopped => "stopped"
+        .Crashed => "crashed"
+        .MovedOn => "moved_on"
+    }
+}
+
+/// The end of work without a result. It's no try.
+pub fn not_finished(work: core.Work, reason: core.Reason, text: str) -> core.Input {
+    .Interrupted(core.Interrupted {
+        id: "work-${work.id}-${reason_word(reason)}", ticket: work.ticket, role: work.role.clone(), employee: .Some(work.employee.clone())
+        work: .Some(work.id), reason, text: text.clone()
+    })
+}
+
+/// Nothing after the one that isn't allowed is handed in, since then it was cancelled at the same moment. Whether all were.
+pub fn Doing.hands_in(d: Doing, s: Shop, all: Vec<core.Input>) -> bool needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    let wrong = s.desk.ask({ mut o =>
+        for given in all { let _ = o.hand_in(given) catch {
+            core.NotAllowed { problems } => return core.NotAllowed { problems: problems.clone() }.why()
+            _ => ?
+        } }
+        ""
+    })?
+    if wrong != "" { d.says("${d.called} came too late. $wrong") }
+    wrong == ""
+}
+
+pub fn Doing.moves_on(d: Doing, s: Shop, why: str) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = d.hands_in(s, [not_finished(d.work, .MovedOn, why)])?
+}
+
+pub fn Doing.was_stopped(d: Doing, s: Shop) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = d.hands_in(s, [not_finished(d.work, .Stopped, "the swarm was stopped")])?
+}
+
+/// It says nothing about the epic, so it's tried again.
+priv fn Doing.failed(d: Doing, s: Shop, why: str) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = d.hands_in(s, [.FailedTry(core.FailedTry {
+        id: "work-${d.work.id}-failed", ticket: d.work.ticket, role: SWARM, employee: .Some(d.work.employee.clone()), work: .Some(d.work.id), text: why.clone()
+    })])?
+    d.says("${d.called} failed, $why")
+}
+
+pub fn Doing.says(d: Doing, what: str) needs { Voice } { Voice.say("${d.level.word()} ${d.work.ticket}: $what") }
+
+// ---- what is merged -------------------------------------------------------------------------------------------------
+
+const SWARM: str = "swarm"
+
+/// Of the merge itself, which is the same one however often it's tried in a visit of Release.
+pub fn merge_id(epic: i64, visit: i64) -> str { "epic-$epic-visit-$visit-merge" }
+
+/// Of the merge of one repository, for which there is this task. It can be tried in several visits of Release.
+pub fn part_id(epic: i64, task: i64) -> str { "epic-$epic-merge-task-$task" }
+
+/// The repository that it's merged into, which is the only one that it changes.
+pub fn Shop.merged_in(s: Shop, merge: core.Sending) -> str needs { repo.Here } fails { repo.Failed } {
+    if merge.payload.maybe_text("repository") is .Some(name) { return name.clone() }
+    let moved = s.w().moved(merge.payload.text("base"), merge.payload.text("commit"))?
+    if moved.is_empty() { s.service.repository() } else { moved[0].clone() }
+}
+
+/// Main has it. The epic may have moved on since it was saved, and may know it already.
+///
+/// `landed`: what main became in its repository. `other_main`: with something else in it that wasn't tested.
+pub fn Shop.hand_in_merge(s: Shop, mut o: Office, merge: core.Sending, landed: str, other_main: bool) needs { repo.Here, lite.Sqlite } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let (at, id) = (s.merged_in(merge)?, "${merge.id}-done")
+    if merge.payload.has("repository") {
+        if !o.core.is_known(id)? {
+            // what else has moved in main is only known once that is handed in
+            let main = s.w().main_with(at, landed, o.core.main()?)?
+            let _ = o.hand_in(.RepositoryMerged(core.RepositoryMerged {
+                id, ticket: merge.ticket, repository: at, sha: landed.clone(), main: .Some(main), other_main
+            }))?
+        }
+    } else if o.core.release(merge.ticket)? is .Some(release) && merge.id == merge_id(merge.ticket, release.visit) {
+        let main = s.w().main_with(at, landed, .Some(merge.payload.text("base")))?
+        let _ = o.hand_in(.MergeResult(core.MergeResult {
+            id, ticket: merge.ticket, role: SWARM, ok: true, sha: .Some(release.sha.clone()), base: .Some(release.base.clone()), main: .Some(main), other_main
+        }))?
+    }
+    o.core.sent(merge.id)?
+}
+
+/// What main became in the repository of this merge, for the time after a crash or a lost answer. None: the remote doesn't
+/// have it. `main`: when it was fetched just now.
+pub fn Shop.what_landed(s: Shop, merge: core.Sending, main: Option<str>) -> Option<str> needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+} {
+    let (commit, at) = (merge.payload.text("commit"), s.merged_in(merge)?)
+    if s.service.is_on_github(at) { return hub.MergeRequests.landed(at, merge.ticket)? }
+    let is_there = try {
+        let now = if main is .Some(its) { its.clone() } else { s.epics.main()? }
+        s.w().has_landed(now, commit, at)?
+    } catch {
+        e => { // nobody can tell yet
+            if !e.is_of_git() { fail e }
+            fail s.not_known(merge, "whether it's merged isn't known yet", "main can't be fetched: ${e.why()}")
+        }
+    }
+    s.service.is_over(merge.id)
+    if !is_there { return .None }
+    let noted = try {
+        hub.MergeRequests.merged(at, merge.id, merge.ticket, commit)?
+        ""
+    } catch { lite.Refused { why, .. } => why.clone() }
+    // main counts, whatever its merge request says
+    if noted != "" { Voice.say("epic ${merge.ticket}: its merge request doesn't say that it's merged. $noted") }
+    .Some(s.w().commit_in(commit, at)?)
+}
+
+/// Whether main has something else in it than what was tested, now that this repository is merged.
+pub fn Shop.is_other_main(s: Shop, merge: core.Sending, landed: str) -> bool needs { Works } fails { hub.Failed, repo.Failed } {
+    let at = s.merged_in(merge)?
+    if !s.service.is_on_github(at) { return false } // it's the commit that was pushed
+    let central: view repo.Central = s.w().one(at).central
+    let other = try {
+        repo.Remote.new(central).fetch(landed)?
+        central.tree(landed)? != central.tree(s.w().commit_in(merge.payload.text("commit"), at)?)?
+    } catch {
+        e => { // it's merged all the same, so this can only wait
+            if !e.is_of_git() { fail e }
+            fail s.not_known(merge, "it's merged, but it isn't done yet", "what was merged can't be fetched: ${e.why()}")
+        }
+    }
+    s.service.is_over(merge.id)
+    other
+}
+
+/// It's said once, however often it's tried again.
+priv fn Shop.not_known(s: Shop, merge: core.Sending, what: str, why: str) -> hub.Failed needs { Voice } {
+    if s.service.is_new(merge.id) { Voice.say("epic ${merge.ticket}: $what, since $why. It's tried again") }
+    .Unreachable { why: why.clone() }
+}
+
+/// Fetches it, and tells the core when it has moved, also by a commit of yours.
+///
+/// A merge that was killed right after it was done is told first. Otherwise its epic would be tested again on itself.
+pub fn Shop.latest_main(s: Shop) -> str needs { Works } fails { hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    s.service.moving_main.take()
+    defer s.service.moving_main.give()
+    while true {
+        let known = s.desk.ask({ mut o => o.core.main()? })?
+        let now = s.epics.main()?
+        for merge in s.desk.ask({ mut o => o.core.sending("merge")? })? {
+            let .Some(landed) = s.what_landed(merge, .Some(now.clone()))? else { continue }
+            let other = s.is_other_main(merge, landed)?
+            s.desk.ask({ mut o => s.hand_in_merge(mut o, merge, landed, other)? })?
+        }
+        let is_right = s.desk.ask({ mut o =>
+            if o.core.main()? != known { return false } // an epic was merged meanwhile, so what was fetched can be older
+            if known != .Some(now.clone()) { let _ = o.hand_in(.MainMoved(core.MainMoved { id: "main-${o.core.last_event()?}-$now", sha: now.clone() }))? }
+            true
+        })?
+        if is_right { return now }
+    }
+    ""
+}
+
+/// The same, again and again while its service is away. None: it was stopped.
+pub fn Doing.latest_main(d: Doing, s: Shop) -> Option<str> needs { Works } fails { hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        return .Some(s.latest_main() catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => continue
+            _ => ?
+        })
+    }
+    .None
+}
+
+// ---- its branch, and main in it -------------------------------------------------------------------------------------
+
+/// In the epic's own worktree. What it said when it failed, or why its pass doesn't count. None: nothing is wrong, or it was
+/// stopped.
+pub fn Doing.checks(d: Doing, s: Shop, commit: str, tree: str) -> Option<str> needs { Works } fails {
+    GateBroke
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let epic = d.work.ticket
+    let wanted = GateFor { gate: CHECK, ticket: epic, tree: tree.clone(), files: .Epic { epic, commit: commit.clone() }, order: d.order }
+    let .Some(result) = s.gate(wanted, d.stop)? else { return .None }
+    if result.why == STOPPED { return .None }
+    if result.why == BROKE { fail GateBroke { why: "check couldn't run to its end. ${output(result)}" } }
+    if !result.ok { return .Some(output(result)) }
+    let now = s.w().tree(epic)?
+    if now == tree { return .None }
+    .Some("These files changed while check ran, so its pass doesn't count: ${std.text.join(s.w().changed(tree, now)?, ", ")}")
+}
+
+priv fn Doing.begins(d: Doing, s: Shop) needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let epic = d.work.ticket
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        let _ = s.epics.begin(epic) catch {
+            repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => continue
+            _ => ?
+        }
+        sys.Points.reached("epic begun")
+        s.desk.ask() { mut o => let _ = o.begun.insert(epic) }
+        return d.moves_on(s, "the branch is there, and the product manager goes on")?
+    }
+    d.was_stopped(s)?
+}
+
+priv fn Doing.brings_in(d: Doing, s: Shop) needs { Works } fails { GateBroke, hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let epic = d.work.ticket
+    while !d.stop.is_set() {
+        let .Some(base) = d.latest_main(s)? else { break }
+        let there = s.epics.bring_in(epic, base, .None)?
+        let given = core.MainBroughtIn { id: "work-${d.work.id}-main", ticket: epic, employee: .Some(d.work.employee.clone()), work: .Some(d.work.id), ok: false, base: base.clone() }
+        let .Some(commit) = there.commit else {
+            given.conflicts = [sys.shown(name) for name in there.conflicts]
+            given.protected = [sys.shown(name) for name in there.conflicts if repo.matches(name, s.settings.protected)]
+            let files = std.text.join(given.conflicts, ", ")
+            given.text = .Some("There is a conflict with main in $files")
+            let _ = d.hands_in(s, [.MainBroughtIn(given)])?
+            return d.says("main doesn't fit in $files")
+        }
+        sys.Points.reached("main computed")
+        let failed = d.checks(s, commit, there.tree ?? "")?
+        if d.stop.is_set() { break }
+        sys.Points.reached("main checked")
+        if !s.w().advance(epic, there.onto, commit, there.replayed)? { continue }
+        sys.Points.reached("main is in")
+        given.ok = true
+        given.sha = .Some(commit)
+        given.check_failed = failed.clone()
+        let _ = d.hands_in(s, [.MainBroughtIn(given)])?
+        return d.says("main is in${if failed.is_none() { "" } else { ", but check fails with it" }}")
+    }
+    d.was_stopped(s)?
+}

@@ -1,0 +1,259 @@
+/// Plans of stories, of follow-ups and of releases, and what changes in them later.
+namespace core.plans
+
+const ASK_THE_OWNER: str = "If it needs more than was planned, pass its question on to the owner, and say what you would plan. Once the owner has answered that, you can change the plan when you're asked again"
+
+pub fn plan(mut w: board.step.Writer, f: flow.Facts, given: core.Plan, r: flow.order.Repositories) fails { board.Refused, core.NotAllowed } {
+    let parent = f.ticket
+    core.need_place(f, match (parent.level, parent.state) {
+        (.Story, .InProgress) | (.Epic, .InProgress) | (.Epic, .CodeReview) => true
+        _ => false
+    })?
+    if parent.state == .CodeReview {
+        plan_release(mut w, f, given, r)?
+        return
+    }
+    let found = core.findings_of(f, parent.id)
+    let first = parent.level == .Story && core.tasks_of(f, parent.id).is_empty()
+    core.need(first || !found.is_empty(), "there is nothing to plan for ${core.called(parent)}")?
+    // while the epic is blocked, you may still accept its findings
+    core.need(first || f.epic().state == .InProgress, "epic ${f.epic().id} is ${f.epic().state.word()}")?
+    core.need(!given.tasks.is_empty(), "a plan needs at least one task")?
+    let lacks = wrong_in_plan(f, parent, given.tasks, found, [])
+    lacks.append_move(core.releasing.wrong_places(given.tasks, r.names, false))
+    let missing = core.without(core.uncovered(f, parent.id), covered_by(given.tasks))
+    if !missing.is_empty() { lacks.push("no task covers ${core.these("rule", missing)}") }
+    let left = core.without(found, fixed_by(given.tasks))
+    if !left.is_empty() { lacks.push("no task fixes ${core.these("finding", left)}") }
+    core.none_of(move lacks)?
+    create_tasks(mut w, parent, given.tasks, r)?
+    w.ends(parent.epic, parent.id, "created", [])?
+}
+
+/// What happens between the merges of an epic, in place of what was planned for it before.
+priv fn plan_release(mut w: board.step.Writer, f: flow.Facts, given: core.Plan, r: flow.order.Repositories) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    core.need_role(given.role, [core.DEV_LEAD.clone()])?
+    core.need(f.latest("review").is_none(), "epic ${me.id} is reviewed already")?
+    core.need(!given.tasks.is_empty(), "a plan needs at least one task")?
+    let old = [t.id for t in f.tickets if t.level == .Task && t.in_release() && !t.state.is_final()]
+    let wrong = wrong_in_plan(f, me, given.tasks, [], old)
+    wrong.append_move(core.releasing.wrong_places(given.tasks, r.names, true))
+    core.none_of(move wrong)?
+    core.none_of(core.releasing.wrong_release(f, old, given.tasks, r))?
+    for task in old { w.move_to(f.at(task), "cancel", .Cancelled)? }
+    create_tasks(mut w, me, given.tasks, r)?
+    w.ends(me.id, me.id, "created", [])?
+}
+
+priv fn covered_by(tasks: Vec<core.TaskPlan>) -> Vec<i64> {
+    let all: Vec<i64> = []
+    for task in tasks { all.append_copy(task.covers) }
+    all
+}
+
+priv fn fixed_by(tasks: Vec<core.TaskPlan>) -> Vec<i64> {
+    let all: Vec<i64> = []
+    for task in tasks { all.append_copy(task.fixes) }
+    all
+}
+
+/// Everything that is wrong with the tasks themselves. `replaced`: the tasks that the plan replaces.
+priv fn wrong_in_plan(
+    f: flow.Facts
+    parent: flow.Ticket
+    tasks: Vec<core.TaskPlan>
+    fixable: Vec<i64>
+    replaced: Vec<i64>
+) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let where_ = core.called(parent)
+    let before = core.releasing.all_after(tasks)
+    for at in 0..tasks.len() {
+        let task = tasks[at]
+        let name = core.releasing.called(task, at)
+        if task.title.trim().is_empty() { wrong.push("$name needs a title") }
+        let unknown = core.without(task.covers, parent.rules)
+        if !unknown.is_empty() { wrong.push("$name: $where_ has no ${core.these("rule", unknown)}") }
+        let others = core.without(task.fixes, fixable)
+        if !others.is_empty() { wrong.push("$name fixes what isn't open on $where_: ${core.these("finding", others)}") }
+        for on in core.without(task.after, []) {
+            if on < 0 || on >= tasks.len().to_i64() { wrong.push("$name comes after tasks[$on], which isn't in the plan") }
+        }
+        for on in task.builds_on {
+            if !will_be_merged(f, on, replaced) {
+                wrong.push("$name builds on $on, which is no task of this epic that will be merged")
+            } else if task.kind == .Work && f.at(on).in_release() {
+                wrong.push("$name builds on $on, which only happens once the epic is released")
+            }
+        }
+        if before[at].contains(at) { wrong.push("the plan has a circle: $name builds on itself") }
+    }
+    wrong
+}
+
+/// Or is already.
+priv fn will_be_merged(f: flow.Facts, task: i64, replaced: Vec<i64>) -> bool {
+    let .Some(there) = core.in_epic(f, task) else { return false }
+    there.level == .Task && there.state != .Cancelled && !replaced.contains(task)
+}
+
+priv fn create_tasks(mut w: board.step.Writer, parent: flow.Ticket, tasks: Vec<core.TaskPlan>, r: flow.order.Repositories) fails { board.Refused } {
+    let created: Vec<i64> = []
+    for task in tasks { created.push(w.create(.Task, .Some(parent.id), board.step.More { requires_ci: task.requires_ci })?) }
+    for at in 0..tasks.len() {
+        let task = tasks[at]
+        let builds_on = task.builds_on.clone()
+        for place in task.after { builds_on.push(created[place.to_u64()]) }
+        w.plans(created[at], task.title, task.text, core.releasing.placed(task, r), board.step.Aims {
+            builds_on
+            covers: task.covers.clone()
+            fixes: task.fixes.clone()
+        })?
+    }
+}
+
+// ---- another task in its place --------------------------------------------------------------------------------------
+
+pub fn replace_task(mut w: board.step.Writer, f: flow.Facts, given: core.ReplaceTask, r: flow.order.Repositories) fails {
+    board.Refused
+    core.NotAllowed
+} {
+    core.need_role(given.role, [core.DEV_LEAD.clone()])?
+    let me = f.ticket
+    core.need(me.level == .Task, "ticket ${me.id} isn't a task")?
+    core.need_open(f)?
+    core.need(!me.in_release(), why_it_stays(f))?
+    let parent = f.at(me.parent ?? me.epic)
+    let going = flow.facts.below(f, me)
+    let beside = core.tasks_of(f, parent.id)
+    let own = [f.at(id).clone() for id in beside if going.contains(id)]
+    let stay = [f.at(id).clone() for id in beside if !going.contains(id) && f.at(id).state != .Cancelled]
+    let freed: Vec<i64> = []
+    for t in own { freed.append_copy(t.fixes) }
+    let fixable = core.findings_of(f, parent.id)
+    fixable.append_copy(freed)
+    let lacks = wrong_in_plan(f, parent, given.tasks, fixable, going)
+    lacks.append_move(core.releasing.wrong_places(given.tasks, r.names, false))
+    let replaced = !given.tasks.is_empty()
+    for t in f.tickets {
+        if t.level == .Task && t.state == .Done && (parent.level == .Epic || t.parent == .Some(parent.id)) { replaced = true }
+    }
+    if !replaced { lacks.push("another task has to take over, since none is finished yet") }
+
+    let (rules, taken, fixed): (Vec<i64>, Vec<i64>, Vec<i64>) = ([], covered_by(given.tasks), fixed_by(given.tasks))
+    for t in own { for rule in t.covers { if parent.rules.contains(rule) { rules.push(rule) } } }
+    for t in stay {
+        taken.append_copy(t.covers)
+        fixed.append_copy(t.fixes)
+    }
+    rules = core.without(rules, taken)
+    if !rules.is_empty() { lacks.push("no other task covers ${core.these("rule", rules)}") }
+    for one in given.settled {
+        let (finding, task) = (one.0, one.1)
+        if !freed.contains(finding) { lacks.push("finding $finding isn't one that the cancelled tasks were for") }
+        let fits = if core.in_epic(f, task) is .Some(there) { there.level == .Task && there.state == .Done } else { false }
+        if !fits { lacks.push("ticket $task is no finished task of this epic") }
+        fixed.push(finding)
+    }
+    let left = core.without(freed, fixed)
+    if !left.is_empty() { lacks.push("no other task fixes ${core.these("finding", left)}") }
+    core.none_of(move lacks)?
+
+    w.hands_in(me, "cancel", board.Result { role: .Some(given.role.clone()), text: .Some(given.text.clone()), ..core.nothing() })?
+    let now = board.facts.of(w.rows, me.id, []) ?? fail board.refused("there is no ticket ${me.id}")
+    let choice = flow.ask.choose(now)
+    let cancels = if choice.taken is .Move(one) { one.name == "cancel" } else { false }
+    if !cancels {
+        for one in choice.asked { if one.0 == "cancel" { fail core.not_allowed(one.1.reason.clone()) } }
+        fail core.not_allowed("it can't be cancelled")
+    }
+    w.steps(now, choice, core.no_repositories()) { mut w =>
+        try {
+            create_tasks(mut w, parent, given.tasks, r)?
+            for one in given.settled { w.does(.Covered(one.0, one.1, w.id))? }
+        }
+    } catch {
+        board.step.NothingChosen { .. } => fail core.not_allowed("it can't be cancelled")
+        _ => ?
+    }
+}
+
+/// Why nothing takes the place of a release task, and what the dev lead can do instead.
+priv fn why_it_stays(f: flow.Facts) -> str {
+    let me = f.ticket
+    let stays = "task ${me.id} belongs to the release, so no other task takes its place"
+    if f.epic().counts_as() != .Release {
+        return "$stays. The release is planned anew as a whole, in the code review of the epic"
+    }
+    if me.kind == .Change { return "$stays. Say what the coder should do with `swarm answer`. $ASK_THE_OWNER" }
+    "$stays. It goes on by itself, or once the owner has answered what is asked about the epic"
+}
+
+// ---- a new plan with an answer --------------------------------------------------------------------------------------
+
+/// The dev lead changes the plan of a blocked task with the answer to its question. `asked`: who that was for.
+pub fn change(
+    mut w: board.step.Writer
+    f: flow.Facts
+    role: str
+    asked: str
+    plan: core.TaskPlan
+    r: flow.order.Repositories
+) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    core.need_role(role, [core.DEV_LEAD.clone()])?
+    let changes = me.level == .Task && me.came_from == .Some(.InProgress) && asked == core.DEV_LEAD
+    core.need(changes, "a plan only changes while its task is blocked in In Progress, after a question to the dev lead")?
+    let parent = f.at(me.parent ?? me.epic)
+    core.need(!me.in_release() || owner_agreed(w.rows, me.id), "task ${me.id} belongs to the release. $ASK_THE_OWNER")?
+    let lacks: Vec<str> = []
+    if !plan.after.is_empty() { lacks.push("a changed plan has no other tasks beside it") }
+    let others = core.without(plan.fixes, me.fixes)
+    if !others.is_empty() { lacks.push("a changed plan can't take over other findings: ${core.these("finding", others)}") }
+    // it goes on where it was, unless the plan says something else
+    let where_ = if plan.repository.is_empty() { me.repository.clone() } else { plan.repository.clone() }
+    if me.in_release() && where_ != me.repository {
+        lacks.push("task ${me.id} is merged with ${me.repository} in the release, so it can't work in $where_")
+    }
+    if !where_.is_empty() {
+        let there = core.TaskPlan { repository: where_.clone(), kind: .Work, ..plan.clone() }
+        lacks.append_move(core.releasing.wrong_places([there], r.names, false))
+    }
+    let alone = core.TaskPlan { after: [], fixes: [], kind: me.kind, ..plan.clone() }
+    lacks.append_move(wrong_in_plan(f, parent, [alone], [], [me.id]))
+    for on in plan.builds_on {
+        if will_be_merged(f, on, [me.id]) && f.at(on).state != .Done {
+            lacks.push("task ${me.id} has started, and $on isn't merged yet")
+        }
+    }
+    let taken = plan.covers.clone()
+    for id in core.tasks_of(f, parent.id) {
+        if id != me.id && f.at(id).state != .Cancelled { taken.append_copy(f.at(id).covers) }
+    }
+    let missing = core.without([rule for rule in me.covers if parent.rules.contains(rule)], taken)
+    if !missing.is_empty() { lacks.push("no task covers ${core.these("rule", missing)} any more") }
+    core.none_of(move lacks)?
+    let name = core.releasing.named(where_, r)
+    let place = board.step.Placed { kind: me.kind, repository: if name.is_empty() { .None } else { .Some(name) } }
+    w.plans(me.id, plan.title, plan.text, place, board.step.Aims {
+        builds_on: plan.builds_on.clone()
+        covers: plan.covers.clone()
+        fixes: me.fixes.clone()
+    })?
+}
+
+/// Whether the owner has settled what the dev lead passed on about this task, since it was planned last.
+priv fn owner_agreed(rows: board.Rows, task: i64) -> bool {
+    let planned: i64 = 0
+    for one in rows.versions { if one.ticket == task { planned = std.num.max(planned, one.event) } }
+    for one in rows.passed_on {
+        if one.by_role != core.DEV_LEAD || one.to_role != core.OWNER || one.id <= planned { continue }
+        if !rows.results.any({ its => its.id == one.question && its.ticket == task }) { continue }
+        let answered = rows.results.any { its =>
+            its.kind == "reply" && its.question == .Some(one.question) && its.role == .Some(core.OWNER.clone()) && its.id > one.id
+        }
+        if answered || rows.passed_on.any({ its => its.question == one.question && its.by_role == core.OWNER && its.id > one.id }) { return true }
+    }
+    false
+}

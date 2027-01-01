@@ -1,0 +1,300 @@
+/// The settings of a namespace and of its projects. The files are `shared.yaml`, and for each project a folder with
+/// `project.yaml` and `gates/`.
+namespace projects.settings
+
+/// Everything that is wrong with the files, each with its file and its place in it. A password in an address is hidden.
+@derive(Eq, Show)
+pub struct Wrong { pub problems: Vec<str> }
+
+pub fn Wrong.of(problems: Vec<str>) -> Wrong { Wrong { problems: [without_secret(one) for one in problems] } }
+
+pub fn Wrong.said(w: Wrong) -> str { std.text.join(w.problems, "\n") }
+
+/// Of an address in it, rather too much is left out than too little.
+pub fn without_secret(text: str) -> str {
+    let from: u64 = 0
+    while from + 2 <= text.len() && !(text.byte(from) == '/' && text.byte(from + 1) == '/') { from += 1 }
+    let to = text.len()
+    while to > from + 2 && text.byte(to - 1) != '@' { to -= 1 }
+    if to <= from + 2 { return text.clone() }
+    "${text[0..from]}//***@${text[to..text.len()]}"
+}
+
+/// `personality`: any text.
+@derive(Eq, Show)
+pub struct Employee { pub name: str, pub role: str, pub model: projects.providers.Model, pub personality: str = "" }
+
+/// Where a gate runs. `Project`: in the project's own CI.
+@derive(Copy, Eq, Show)
+pub enum Place { Container, Machine, Project }
+
+@derive(Eq, Show)
+pub struct Gate {
+    /// None: it still has to be set, which only `verify` allows.
+    pub command: Option<str>
+    pub slots: i64
+    /// Minutes that it may print nothing.
+    pub silence: i64
+    pub place: Place = .Container
+}
+
+/// The times are in minutes.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub coders: i64
+    pub coder: i64
+    /// Also for reviews.
+    pub answer: i64
+    /// Also for starting an epic.
+    pub plan: i64
+    pub ci: i64
+    /// Between employees without a word from you.
+    pub thread_messages: i64
+}
+
+@derive(Eq, Show)
+pub struct Tools {
+    pub base: str
+    pub setup: Vec<str>
+    /// An environment variable or a path in the container, and the name of the folder there.
+    pub caches: Vec<(str, str)>
+}
+
+/// How an epic gets into the main branch.
+@derive(Copy, Eq, Show)
+pub enum Merge { Rebase, Commit }
+
+pub fn Merge.word(m: Merge) -> str {
+    match m {
+        .Rebase => "rebase"
+        .Commit => "commit"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Repository {
+    /// In its project.
+    pub name: str
+    pub address: str
+    /// Its main one.
+    pub branch: str
+    pub merge: Merge
+    /// The others that are merged before it. None: nobody has said it.
+    pub needs: Option<Vec<str>> = .None
+}
+
+/// Who writes commits.
+@derive(Eq, Show)
+pub struct Person { pub name: str, pub address: str }
+
+/// How many of each gate can run at once.
+@derive(Copy, Eq, Show)
+pub struct Slots { pub check: i64, pub verify: i64 }
+
+pub const ONE_EACH: Slots = Slots { check: 1, verify: 1 }
+
+/// What all projects of a swarm have together. `backup`: the address of the settings' own remote.
+@derive(Eq, Show)
+pub struct Shared {
+    pub limits: Limits
+    pub slots: Slots
+    pub assistant: projects.providers.Model
+    pub importer: projects.providers.Model
+    pub backup: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Gates { pub check: Gate, pub verify: Gate }
+
+/// Of one project.
+@derive(Eq, Show)
+pub struct Settings {
+    pub name: str
+    pub repositories: Vec<Repository>
+    /// None: whoever Git on this machine says.
+    pub author: Option<Person>
+    pub branch_prefix: str
+    pub protected: Vec<str>
+    /// Of the epics that are created from now on.
+    pub approval: flow.Approval
+    /// Decides yes-or-no questions.
+    pub transitions: projects.providers.Model
+    pub employees: Vec<Employee>
+    /// The same employees, as the chat knows them.
+    pub team: chat.Team
+    pub limits: Limits
+    pub gates: Gates
+    pub tools: Tools
+}
+
+/// The first one.
+pub fn Settings.repository(s: Settings) -> Repository { s.repositories[0].clone() }
+
+/// Of each repository of which it's known.
+pub fn Settings.needs(s: Settings) -> Map<str, Vec<str>> {
+    let all: Map<str, Vec<str>> = Map.new()
+    for one in s.repositories { if one.needs is .Some(needs) { all.insert(one.name.clone(), needs.clone()) } }
+    all
+}
+
+/// Those that an epic needs and nobody has.
+pub fn Settings.missing_roles(s: Settings) -> Vec<str> {
+    [role.clone() for role in NEEDED if !s.employees.any { one => one.role == role }]
+}
+
+/// All roles that an employee can have.
+pub const ROLES: [str; 6] = ["product_manager", "dev_lead", "coder", "qa_lead", "ci_agent", "engineering_manager"]
+/// Without one of these, no epic gets to its end.
+pub const NEEDED: [str; 5] = ["product_manager", "dev_lead", "coder", "qa_lead", "ci_agent"]
+/// In the folder `gates`, each runs the gate with its name.
+pub const SCRIPTS: [str; 2] = ["check", "verify"]
+
+// ---- the files ------------------------------------------------------------------------------------------------------
+
+/// None: there is no such file. A line ends the same way in all of them.
+pub fn text_of(home: sys.Home, file: str) -> Option<str> needs { std.sys.Fs } fails { Wrong, std.sys.IoError } {
+    let bytes = try { std.sys.Fs.read(file)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => {
+            let settings = "${home.settings()}/"
+            let name = if file.starts_with(settings) { file[settings.len()..file.len()].clone() } else { file.clone() }
+            fail Wrong.of(["$name: the file isn't text in UTF-8"])
+        }
+    }
+    .Some(text.replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+pub fn shared_of(home: sys.Home, providers: Vec<projects.providers.Provider>) -> Shared needs { std.sys.Fs } fails {
+    Wrong
+    std.sys.IoError
+} {
+    read_shared(text_of(home, home.shared())? ?? "", providers)?
+}
+
+/// As the files are now. `folders`: also those of a project that is still in one, which can only be read. `adopted`: the
+/// names of its repositories that are. None: that isn't known here, and what needs it isn't looked at.
+pub fn settings_of(home: sys.ProjectHome, providers: Vec<projects.providers.Provider>, adopted: Option<Vec<str>>, folders: bool) -> Settings needs {
+    std.sys.Fs
+} fails { Wrong, std.sys.IoError } {
+    let problems: Vec<str> = []
+    let shared = try { shared_of(home.of, providers)? } catch {
+        Wrong { problems: found } => {
+            problems = found
+            read_shared("", providers)? // so that what's wrong with the project is told as well
+        }
+        _ => ?
+    }
+    let folder = home.settings()
+    let project = text_of(home.of, "$folder/project.yaml")? ?? ""
+    let gates = text_of(home.of, "$folder/gates/gates.yaml")?
+    let about = About { adopted: adopted.clone(), swarm: .Some(home.of.root.clone()), folders }
+    let settings = try { read_project(home.name, project, gates, shared, providers, about)? } catch {
+        Wrong { problems: found } => {
+            for one in found { problems.push(one.clone()) }
+            fail Wrong.of(problems)
+        }
+    }
+    if !problems.is_empty() { fail Wrong.of(problems) }
+    if text_of(home.of, "$folder/gates/check")? is .Some(text) && !text.is_empty() {
+        settings.gates.check.command = .Some(stripped(text))
+    }
+    if text_of(home.of, "$folder/gates/verify")? is .Some(text) && !text.is_empty() {
+        settings.gates.verify.command = .Some(stripped(text))
+    }
+    settings
+}
+
+/// Without the spaces and line breaks around it.
+priv fn stripped(text: str) -> str {
+    let all = [c for c in text.chars()]
+    let from: u64 = 0
+    let to = all.len()
+    while from < to && chat.text.is_space(all[from]) { from += 1 }
+    while to > from && chat.text.is_space(all[to - 1]) { to -= 1 }
+    let out = ""
+    for i in from..to { out.push(std.text.from_scalar(all[i])) }
+    out
+}
+
+/// The file of a new project: everything else has its default, with what it means beside it.
+pub fn project_text(repositories: Vec<Repository>, author: Option<Person>) -> str {
+    let who = if author is .Some(one) {
+        projects.yaml.group([("name", projects.yaml.Value.Text(one.name.clone())), ("address", projects.yaml.Value.Text(one.address.clone()))])
+    } else {
+        projects.yaml.Value.Null
+    }
+    let out = projects.yaml.written(projects.yaml.group([("repositories", repositories_of(repositories))]))
+    out.push(projects.yaml.written(projects.yaml.group([("author", who)])))
+    for line in PROJECT.lines() {
+        if line.starts_with("repositories: []") || line.starts_with("author: null") { continue }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// As the settings have them. What a repository needs is only there when somebody has said it.
+pub fn repositories_of(repositories: Vec<Repository>) -> projects.yaml.Value {
+    let all: Vec<projects.yaml.Value> = []
+    for one in repositories {
+        let its: Vec<(str, projects.yaml.Value)> = [
+            ("name", projects.yaml.Value.Text(one.name.clone())), ("address", projects.yaml.Value.Text(one.address.clone()))
+            ("branch", projects.yaml.Value.Text(one.branch.clone())), ("merge", projects.yaml.Value.Text(one.merge.word()))
+        ]
+        if one.needs is .Some(needs) { its.push(("needs", projects.yaml.texts(needs))) }
+        all.push(projects.yaml.group(its))
+    }
+    .List(all)
+}
+
+/// One of what `repositories_of` gives. None: it's something else.
+pub fn repository_from(given: projects.yaml.Value) -> Option<Repository> {
+    let .Some(name) = given_text(given, "name") else { return .None }
+    let .Some(address) = given_text(given, "address") else { return .None }
+    let .Some(branch) = given_text(given, "branch") else { return .None }
+    let .Some(merge) = given_text(given, "merge") else { return .None }
+    let needs: Option<Vec<str>> = .None
+    if given.get("needs") is .Some(there) && there is .List(all) {
+        let names: Vec<str> = []
+        for one in all { names.push(one.as_text() ?? return .None) }
+        needs = .Some(names)
+    }
+    .Some(Repository { name, address, branch, merge: if merge == "commit" { .Commit } else { .Rebase }, needs })
+}
+
+priv fn given_text(given: projects.yaml.Value, name: str) -> Option<str> {
+    let .Some(there) = given.get(name) else { return .None }
+    there.as_text()
+}
+
+/// `scripts`: those of `SCRIPTS`, by their names.
+pub fn write_project(home: sys.ProjectHome, project: str, gates: Option<str>, scripts: Vec<(str, str)>) needs {
+    sys.Linux
+    sys.Points
+    std.sys.Fs
+    std.sys.Process
+    std.sys.Clock
+} fails { std.sys.IoError } {
+    let folder = "${home.settings()}/gates"
+    sys.make_folders(folder)?
+    for one in scripts {
+        let text = if one.1.ends_with("\n") { one.1.clone() } else { "${one.1}\n" }
+        sys.write_whole("$folder/${one.0}", std.bytes.of_str(text), 0o755)?
+    }
+    if gates is .Some(text) { sys.write_whole("$folder/gates.yaml", std.bytes.of_str(text), 0o644)? }
+    // the last one, since it makes this a project
+    sys.write_whole("${home.settings()}/project.yaml", std.bytes.of_str(project), 0o644)?
+}
+
+/// As `settings_of`, for people: what is wrong says where it's put right.
+pub fn read_now(home: sys.ProjectHome, providers: Vec<projects.providers.Provider>, folders: bool) -> Settings needs { std.sys.Fs } fails { Wrong } {
+    settings_of(home, providers, .None, folders) catch {
+        Wrong { problems } => fail Wrong { problems: [to_correct(home.of, one) for one in problems] }
+        std.sys.IoError { path, kind } => fail Wrong { problems: [to_correct(home.of, "$path can't be read: $kind")] }
+    }
+}
+
+pub fn to_correct(home: sys.Home, problem: str) -> str { "settings: $problem. Correct it in ${home.settings()}" }

@@ -1,0 +1,332 @@
+/// What `check` says about the versions of the schema, in Git repositories of their own. None of it needs CQL.
+namespace migrations
+
+priv fn with_table(name: str) -> str { "${SMALL}CREATE TABLE $name (id INTEGER PRIMARY KEY, name TEXT) STRICT;\n" }
+
+/// Version 1 is in main, and a branch goes on from there. New tables need no CQL.
+struct Repository { root: str, chain: Chain }
+
+
+priv fn Repository.new(root: str) -> Repository needs { std.sys.Fs, std.sys.Clock, std.sys.Env, sys.Linux, sys.Processes } fails { std.sys.IoError, GitFailed } {
+    let r = Repository { root: root.clone(), chain: Chain { folder: "$root/versions", schema: "$root/schema.sql" } }
+    sys.make_folders(r.chain.folder)?
+    r.write(1, "sql", SMALL)?
+    r.changes(SMALL)?
+    r.git(["init", "--quiet", "-b", "main"])?
+    r.commit()?
+    r.lands("")?
+    r
+}
+
+priv fn Repository.git(r: Repository, words: Vec<str>) needs { std.sys.Env, std.sys.Clock, sys.Linux, sys.Processes } fails { GitFailed } { let _ = git_there(r.root, words)? }
+
+priv fn Repository.commit(r: Repository) needs { std.sys.Env, std.sys.Clock, sys.Linux, sys.Processes } fails { GitFailed } {
+    r.git(["add", "--all"])?
+    r.git(["commit", "--quiet", "--allow-empty", "-m", "a change"])?
+}
+
+/// This commit is in main now, and released when it gets a tag.
+priv fn Repository.lands(r: Repository, tag: str) needs { std.sys.Env, std.sys.Clock, sys.Linux, sys.Processes } fails { GitFailed } {
+    r.git(["update-ref", "refs/remotes/origin/main", "HEAD"])?
+    if tag != "" { r.git(["tag", tag.clone()])? }
+}
+
+priv fn Repository.write(r: Repository, number: i64, kind: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { sys.write(r.chain.file(number, kind), std.bytes.of_str(text))? }
+
+priv fn Repository.changes(r: Repository, schema: str) needs { std.sys.Fs } fails { std.sys.IoError } { sys.write(r.chain.schema, std.bytes.of_str(schema))? }
+
+/// This schema as a version that follows the first one, with its proof.
+priv fn Repository.adds(r: Repository, number: i64, schema: str) needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes
+} fails { std.sys.IoError, Refused, NotProved, ToolsFailed, Halted } {
+    let old = r.chain.snapshot(1)?
+    let (operations, missing) = draft(old, schema, [])?
+    assert missing.is_empty()
+    r.changes(schema)?
+    r.write(number, "sql", schema)?
+    r.write(number, "yaml", write(1, operations))?
+    r.write(number, "run.sql", script(plan(old, schema, operations)?, old, schema)?)?
+    provide { lite.web.Web.Nobody, Halts.Never, Notebook.Here } { provide { Says.Noted } { r.write(number, "proof.json", here().prove(r.chain, number)?)? } }
+}
+
+priv fn Repository.removes(r: Repository, number: i64) needs { sys.Linux } fails { std.sys.IoError } {
+    for kind in ["sql", "yaml", "run.sql", "proof.json"] { if sys.exists(r.chain.file(number, kind)) { sys.remove_file(r.chain.file(number, kind))? } }
+}
+
+priv fn Repository.problems(r: Repository) -> Vec<str> needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes
+} fails { GitFailed } { provide { Git.In(r.root.clone()), lite.web.Web.Nobody } { here().problems(r.chain, true)? } }
+
+priv fn Repository.is_touched(r: Repository) -> bool needs { std.sys.Env, std.sys.Clock, sys.Linux, sys.Processes } fails { GitFailed } {
+    provide { Git.In(r.root.clone()) } { touched()? }
+}
+
+priv fn Repository.replaces(r: Repository, number: i64, kind: str, before: str, after: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.write(number, kind, changed(sys.read_text(r.chain.file(number, kind))?, [(before.clone(), after.clone())]))?
+}
+
+@tag("slow")
+test "a changed schema without a migration fails" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            assert r.problems()?.is_empty()
+            r.changes(with_table("label"))?
+            let found = r.problems()?
+            assert found.len() == 1 && found[0].contains("run `just migration`")
+            r.adds(2, with_table("label"))?
+            assert r.problems()?.is_empty()
+            r.changes(changed(SMALL, [("role TEXT NOT NULL,", "role TEXT NOT NULL")]))? // SQLite can't read it
+            assert some_says(r.problems()?, ["SQLite can't read"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a changed comment doesnt" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.lands("")?
+            for path in [r.chain.schema.clone(), r.chain.file(1, "sql"), r.chain.file(2, "sql"), r.chain.file(2, "run.sql")] {
+                sys.write(path, std.bytes.of_str("-- new\n${sys.read_text(path)?.replace("-- where it comes from", "-- from where")}"))?
+            }
+            r.write(2, "yaml", "# a new table\n${sys.read_text(r.chain.file(2, "yaml"))?}")?
+            assert r.problems()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "a changed file after the proof fails" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            // none of them is in main yet
+            r.git(["rm", "--quiet", "--cached", "-r", "."])?
+            r.commit()?
+            r.lands("")?
+            for one in [
+                (1i64, "sql", "note-says-something", "note-says-nothing"), (2, "sql", "name TEXT", "title TEXT"), (2, "yaml", "label", "color")
+                (2, "run.sql", "name TEXT", "title TEXT"), (2, "proof.json", "\"from\": 1", "\"from\": 0")
+            ] {
+                r.write(1, "sql", SMALL)?
+                r.adds(2, with_table("label"))?
+                assert r.problems()?.is_empty()
+                r.replaces(one.0, one.1, one.2, one.3)?
+                assert !r.problems()?.is_empty()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a version in main that changed fails" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.lands("")?
+            r.adds(2, with_table("color"))? // with a proof of its own
+            let found = r.problems()?
+            assert found.len() == 1 && some_says(found, ["version 2 is in main", "new number"])
+        }?
+    }
+}
+
+@tag("slow")
+test "one that was released and is gone fails" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.lands("v2026.12.26.9")?
+            r.git(["tag", "tools-cql-20261207", "HEAD~1"])?
+            r.git(["tag", "v2026.12.25.41", "HEAD~1"])? // an older one, though its last number is higher
+            r.removes(2)?
+            r.adds(3, with_table("color"))?
+            let found = r.problems()?
+            assert found.len() == 1 && some_says(found, ["version 2 was released", "ask the owner"])
+        }?
+    }
+}
+
+@tag("slow")
+test "one that was released after the branch began cant go either" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.lands("")?
+            r.git(["branch", "feature"])?
+            r.commit()?
+            r.lands("v2026.12.26.9")?
+            r.git(["checkout", "--quiet", "feature"])?
+            r.removes(2)?
+            r.adds(3, with_table("color"))?
+            r.commit()?
+            assert some_says(r.problems()?, ["version 2 was released"])
+        }?
+    }
+}
+
+@tag("slow")
+test "one that wasnt released may be replaced under a new number" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.lands("v2026.12.26.9")?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.lands("")?
+            r.removes(2)?
+            r.adds(3, with_table("color"))?
+            assert r.problems()?.is_empty()
+            r.commit()?
+            r.lands("v2026.12.27.1")?
+            assert r.problems()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "a withdrawn number that is used again fails" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.removes(2)?
+            r.adds(3, with_table("color"))?
+            r.commit()?
+            r.lands("")?
+            r.removes(3)?
+            r.adds(2, with_table("size"))?
+            assert some_says(r.problems()?, ["version 2 was in main"])
+            r.adds(2, with_table("label"))? // what it was
+            assert !some_says(r.problems()?, ["version 2 was in main"])
+        }?
+    }
+}
+
+@tag("slow")
+test "the branch is compared with where it left main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            // a newer version in main, even a released one, is no change of the branch
+            let r = Repository.new(folder)?
+            r.git(["checkout", "--quiet", "-b", "feature"])?
+            r.git(["checkout", "--quiet", "main"])?
+            r.adds(2, with_table("label"))?
+            r.commit()?
+            r.lands("v2026.12.27.1")?
+            r.git(["checkout", "--quiet", "feature"])?
+            assert r.problems()?.is_empty() && !r.is_touched()?
+            r.adds(2, with_table("color"))? // it gets another number after the rebase
+            assert r.problems()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "without main it says what to do" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            r.git(["update-ref", "-d", "refs/remotes/origin/main"])?
+            let found = r.problems()?
+            assert found.len() == 1 && found[0].contains("git fetch origin")
+            assert r.is_touched()? // nothing shows that it isn't
+        }?
+    }
+}
+
+@tag("slow")
+test "a branch touches a migration when it adds changes or removes one or its tool" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("check") { folder =>
+            let r = Repository.new(folder)?
+            for one in [
+                ("${PROJECT.0}/0002.run.sql", true), ("${EXAMPLE.0}/0002.proof.json", true), ("src/migrations/prove.blood", true)
+                ("src/store/chain.blood", true) // the proof reads the SQL with it
+                ("src/store/migrate.blood", true), ("$RECORDED/0001/all-done.db.gz", true)
+                ("src/store/search.blood", true) // a migration fills the search index with it
+                ("src/chat/reading.blood", false) // the other code is only tried after the merge
+                ("src/store/save.blood", false), ("docs/architecture/data.md", false)
+            ] {
+                assert sys.exists(here().at(one.0))
+                let path = std.path.join(folder, one.0)
+                sys.make_folders(sys.parts(path).0)?
+                for text in ["1", "2", ""] {
+                    assert !r.is_touched()?
+                    if text == "" { sys.remove_file(path)? } else { sys.write(path, std.bytes.of_str(text))? }
+                    assert r.is_touched()? == one.1 // before it's committed
+                    r.commit()?
+                    assert r.is_touched()? == one.1
+                    r.lands("")?
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "git looks at our repository whatever its variables say" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("check") { folder =>
+            // Git sets them for its hooks, and they would lead to another repository
+            let r = Repository.new(folder)?
+            let ours = git_there(r.root, ["rev-parse", "HEAD"])?
+            sys.make_folders("$folder/other")?
+            provide { std.sys.Env.Overlay(patched([("GIT_DIR", "$folder/other")])?) } { assert git_there(r.root, ["rev-parse", "HEAD"])? == ours }
+        }?
+    }
+}
+
+@tag("slow")
+test "the command looks at our versions and the example" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, Notebook.Here } {
+        let p = here()
+        assert [one.folder.clone() for one in p.chains()] == [p.at(PROJECT.0), p.at(SHARED.0), p.at(EXAMPLE.0)]
+        std.r#test.with_temp_dir("check") { folder =>
+            let there = Places { root: folder.clone() }
+            sys.make_folders(there.at("migrations"))?
+            sys.make_link(p.at(FILES), there.at(FILES))?
+            provide { Says.Noted, Git.In(folder.clone()), lite.web.Web.Nobody } {
+                assert there.check(false, true) == 0
+                assert heard_so_far().contains("they have their proofs")
+                let example = there.example()
+                sys.make_folders(example.folder)?
+                for name in sys.names_in(p.example().folder)? { sys.write("${example.folder}/$name", sys.read("${p.example().folder}/$name")?)? }
+                sys.write(example.file(2, "proof.json"), std.bytes.of_str("{}"))?
+                assert there.check(false, true) == 1
+                assert heard_so_far().contains("${example.folder}: version 2 isn't proved. ")
+                sys.remove_file(there.at(FILES))?
+                provide { Seconds(std.sync.Atomic.new(0)) } { assert there.check(false, true) == 1 }
+                assert heard_so_far().contains("couldn't be downloaded")
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "our own versions have their proofs" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, lite.web.Web.Nobody } {
+        let p = here()
+        for c in p.chains() { assert p.unproved(c).is_empty() }
+        let example = p.example()
+        assert example.numbers() == [1, 2]
+        assert is_same(shape_of(example.snapshot(1)?)?, shape_of(p.project().snapshot(1)?)?)
+        assert is_same(shape_of(sys.read_text(example.schema)?)?, shape_of(example.snapshot(2)?)?)
+    }
+}
+
+test "the newest release is the one with the latest date" {
+    assert newest(["v2026.12.26.9", "tools-cql-20261207", "v2026.12.25.41", "v1.2", "v2026.12.26.10", "vnext"]) == .Some("v2026.12.26.10")
+    assert newest(["", "tools"]) == .None
+}

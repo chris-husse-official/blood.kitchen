@@ -1,0 +1,423 @@
+/// `just github-tests`: the connector's tests on the real GitHub, what the fake one (hub_fake.blood) claims about it, and
+/// small epics (src/manual/small_epics.blood). Only somebody who starts it by hand gets there: no test of the gates does.
+namespace tests.real_github
+
+const SHOP: str = tests.hub_suite.SHOP
+const EPIC: i64 = tests.hub_suite.EPIC
+const WORKFLOW: str = ".github/workflows/ci.yml"
+// Of two jobs in one run, `verify` only passes when it's run again
+const FAILS_ONCE: str = """
+    name: ci
+    on: pull_request
+    permissions:
+      contents: read
+    jobs:
+      check:
+        runs-on: ubuntu-24.04
+        steps:
+          - run: echo all is well
+      verify:
+        runs-on: ubuntu-24.04
+        steps:
+          - run: |
+              echo no space left on device
+              test "$$GITHUB_RUN_ATTEMPT" != 1
+    """
+/// The entries of a page, so that lists have more than one, with little in them.
+pub const PAGE: u64 = 2
+const LISTENS: str = "listen goes on where it stopped"
+
+/// Of the suite that every connector has to pass (hub_suite.blood).
+const SUITE: [str; 15] = [
+    "opening twice is one request", "opening with the same id updates it", "merging twice is one merge", "a merge that main has already is noted once"
+    "it doesnt merge onto another main", LISTENS, "news says which epic its about", "a reply is there once and is no news"
+    "what was never opened cant be merged", "landed says what main became", "closing twice is closing once", "a draft is no epics request"
+    "without a check there is none", "nothing is required by default", "no approvals can be renewed"
+]
+
+pub enum What { Suite(str), OwnListens, Interferes, Deletes, FullPage, Approves, RunsAgain, Epic(manual.small_epics.How) }
+
+pub struct Case { pub name: str, pub who: manual.github.Who, pub what: What }
+
+pub fn all() -> Vec<Case> {
+    let found = [Case { name: "the app: $name", who: .App, what: .Suite(name.clone()) } for name in SUITE]
+    // the swarm and the colleague are the same person there
+    for name in SUITE { found.push(Case { name: "your own account: $name", who: .Account, what: if name == LISTENS { .OwnListens } else { .Suite(name.clone()) } }) }
+    found.push(Case { name: "somebody pushes, closes and deletes", who: .App, what: .Interferes })
+    found.push(Case { name: "a branch is only deleted at its commit", who: .App, what: .Deletes })
+    found.push(Case { name: "a page that was full is read on", who: .App, what: .FullPage })
+    found.push(Case { name: "approvals and requested changes", who: .App, what: .Approves })
+    // with your own account, since the trial app may not start a job. One that `swarmcafe login github` makes may
+    found.push(Case { name: "a failed job says why and runs again", who: .Account, what: .RunsAgain })
+    for how in manual.small_epics.all() { found.push(Case { name: "a small epic: ${how.name}", who: how.who, what: .Epic(how.clone()) }) }
+    found
+}
+
+// ---- the suite's services, on the real one --------------------------------------------------------------------------
+
+/// What went wrong where nothing can be said about it.
+shareable service Slips {
+    fn note(why: str) -> ()
+    fn first() -> str
+}
+
+struct Noted { checks: u64 = 0, first: str = "" }
+
+layer Slips.Here: Slips, std.r#test.Asserts {
+    let noted: std.sync.Mutex<Noted> = std.sync.Mutex.new(Noted {})
+    fn note(why: str) -> () { noted.with { mut n => if n.first.is_empty() { n.first = why.clone() } } }
+    fn first() -> str { noted.with { mut n => n.first.clone() } }
+    fn check(_site: u64, ok: bool) -> () {
+        noted.with { mut n =>
+            n.checks += 1
+            if !ok && n.first.is_empty() { n.first = "its ${n.checks}. assertion doesn't hold" }
+        }
+    }
+}
+
+/// Main is a branch of its own there, and all others are looked for by whoever needs them.
+layer tests.hub_git.Git.OnGitHub(m: manual.github.Main, files: Vec<(str, str)>): tests.hub_git.Git needs { repo.Here, Slips } {
+    fn branches(_at: str) -> Vec<(str, str)> { if noted(try m.has(m.branch), .None) is .Some(at) { [(tests.hub_suite.MAIN.clone(), at)] } else { [] } }
+    fn set(_at: str, _branch: str, to: Option<str>) -> () { if to is .Some(commit) { noted(try m.moves(commit), ()) } }
+    fn commit(_at: str, its: Vec<(str, str)>, parents: Vec<str>, message: str) -> str {
+        if parents.is_empty() { noted(try m.first(files), "") } else { noted(try m.commits(its, parents, message), "") }
+    }
+    fn commit_tree(_at: str, _tree: str, _parents: Vec<str>, _message: str) -> str { "" }
+    fn commit_of(_at: str, name: str) -> Option<tests.hub_git.Commit> {
+        let (tree, parents, message) = noted(try m.about(name), ("", [], ""))
+        if tree.is_empty() { .None } else { .Some(tests.hub_git.Commit { tree, parents, author: "swarm", message: message.trim() }) }
+    }
+    fn both(_at: str, _ours: str, _theirs: str, _base: Option<str>) -> Option<str> { .None }
+}
+
+priv fn noted<T>(move done: Result<T, manual.Wrong>, move otherwise: T) -> T needs { Slips } {
+    match move done {
+        .Ok(it) => it
+        .Err(e) => {
+            Slips.note(e.why)
+            otherwise
+        }
+    }
+}
+
+layer hub.Remote.Real(m: view manual.github.Main): hub.Remote needs { repo.Here } {
+    fn land(_repository: str, _commit: str, _base: str) -> Option<hub.NotMoved> { .Some(hub.NotMoved { why: "GitHub does that" }) }
+    fn push(_repository: str, commit: str, branch: str, expected: Option<str>) -> () fails { hub.Failed } {
+        let done = repo.Remote.new(m.central).push(commit, branch, expected) catch { e => fail .Unreachable { why: e.why() } }
+        if !done { fail .SomebodyPushed { why: branch.clone() } }
+    }
+}
+
+priv fn refused(e: manual.Wrong) -> lite.Refused { lite.Refused { code: 0, why: e.why.clone(), name: "" } }
+
+layer tests.hub_suite.People.Real(g: view hub.github.GitHub, h: view hub.heard.Heard, m: view manual.github.Main): tests.hub_suite.People needs {
+    hub.github.There, repo.Here, manual.github.Asks
+} {
+    let name: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn colleague() -> str { name.with { mut n => n.clone() } }
+    fn comment(epic: i64, _author: str, text: str) -> () fails { lite.Refused } {
+        let its = commented(g, m, epic, text) catch { e => fail refused(e) }
+        name.with { mut n => n = its.clone() }
+    }
+    fn approve(epic: i64, _commit: str) -> () fails { lite.Refused } { let _ = reviewed(g, m, epic, "APPROVE", "", "") catch { e => fail refused(e) } }
+    fn number_of_requests() -> u64 fails { lite.Refused } { (m.trial.opened(m.repository, "${m.prefix}epic-") catch { e => fail refused(e) }).len() }
+    fn commit(epic: i64) -> str fails { lite.Refused } { (m.has(m.branch_of(epic)) catch { e => fail refused(e) }) ?? "" }
+    fn look() -> () fails { hub.Failed, lite.Refused } { hub.github.look(g, h, SHOP)? }
+}
+
+priv fn of_hub<T>(move done: Result<T, hub.Failed>) -> T fails { manual.Wrong } {
+    match move done {
+        .Ok(it) => it
+        .Err(e) => fail manual.no(e.why())
+    }
+}
+
+/// Once the swarm can see it. Gives back the colleague's name.
+priv fn commented(g: hub.github.GitHub, m: manual.github.Main, epic: i64, text: str) -> str needs { hub.github.There, manual.github.Asks } fails { manual.Wrong } {
+    let number = m.pull(epic)?.number
+    let its = m.trial.asks("POST", "/issues/$number/comments", "{\"body\": ${std.json.encode(text)}}")?
+    let id = hub.api.int(its, "id") ?? 0
+    manual.github.until("a comment", 30) { => try { of_hub(try g.api.comments(m.repository, number))?.any { one => one.id == id } } }?
+    hub.api.maybe_text(its, "user.login") ?? ""
+}
+
+priv fn reviewed(g: hub.github.GitHub, m: manual.github.Main, epic: i64, event: str, text: str, on_line: str) -> str needs { hub.github.There, manual.github.Asks } fails { manual.Wrong } {
+    let (id, name) = m.review(epic, event, text, on_line)?
+    let number = m.pull(epic)?.number
+    manual.github.until("a review", 30) { => try { of_hub(try g.api.reviews(m.repository, number))?.any { one => one.id == id } } }?
+    name
+}
+
+// ---- one case -------------------------------------------------------------------------------------------------------
+
+pub bundle Ground = { manual.Ground, hub.token.Shared, hub.token.SignIns, lite.sign.Openssl }
+
+/// With whoever the swarm is, which the services say.
+fn Case.goes(c: Case, t: manual.github.Trial, s: manual.small_epics.Setting) needs { Ground, lite.web.Web } fails { manual.Wrong } {
+    if c.what is .Epic(how) { return how.plays(t, s)? }
+    let m = t.main(c.name)?
+    let files: Vec<(str, str)> = if c.what is .RunsAgain { [(WORKFLOW, FAILS_ONCE)] } else { [] }
+    let g = hub.github.GitHub.new(t.where, [hub.github.Repository { name: SHOP, there: m.repository.clone(), main: m.branch.clone(), prefix: m.prefix.clone() }])
+    defer g.close()
+    provide { hub.api.SignIn.Shared, Slips.Here } {
+        let h = hub.heard.open(std.path.join(t.folder, "${m.name}/github.db"), SHOP) catch {
+            lite.Refused { why, .. } => fail manual.no(why)
+            std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+        }
+        defer h.close()
+        provide { tests.hub_git.Git.OnGitHub(m, files), hub.Remote.Real(m) } {
+            provide { hub.MergeRequests.GitHub(g, h), tests.hub_suite.People.Real(g, h, m) } {
+                tests.hub_suite.begin()
+                if c.what is .Approves || c.what is .Suite(name) && name == LISTENS { m.is_protected()? }
+                let how = try c.what.goes(g, h, m)
+                // what came first says why the rest went wrong
+                if !Slips.first().is_empty() { fail manual.no(Slips.first()) }
+                how?
+            }
+        }
+    }
+}
+
+bundle Uses = {
+    hub.MergeRequests, tests.hub_suite.People, tests.hub_git.Git, std.r#test.Asserts, hub.github.There, repo.Here, manual.github.Asks
+}
+
+fn What.goes(w: What, g: hub.github.GitHub, h: hub.heard.Heard, m: manual.github.Main) needs { Uses } fails { manual.Wrong } {
+    try {
+        match w {
+            .Suite(name) => tests.hub_suite.run(name)?
+            .OwnListens => own_listens()?
+            .Interferes => interferes(g, m)?
+            .Deletes => deletes(g, m)?
+            .FullPage => full_page()?
+            .Approves => approves(g, m)?
+            .RunsAgain => runs_again(g, h, m)?
+            .Epic(_) => {}
+        }
+    } catch {
+        lite.Refused { why, .. } => fail manual.no(why)
+        manual.Wrong { why } => fail manual.no(why)
+        e => fail manual.no(e.why())
+    }
+}
+
+/// GitHub lets nobody approve their own pull request. What they say there counts, though.
+priv fn own_listens() needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let _ = tests.hub_suite.open(EPIC)?
+    tests.hub_suite.People.comment(EPIC, "", "Why cents?")?
+    let there = tests.hub_suite.listen(0)?
+    manual.sure(there.len() == 1 && there[0].what == tests.hub_suite.said(tests.hub_suite.People.colleague(), "Why cents?"), "the comment is no news")?
+    manual.sure(tests.hub_suite.listen(there[0].number)?.is_empty(), "the comment is news twice")?
+    let why = try {
+        tests.hub_suite.People.approve(EPIC, tests.hub_suite.work(EPIC))?
+        "you could approve it"
+    } catch {
+        lite.Refused { why, .. } => why
+        _ => ?
+    }
+    manual.sure(why.contains("your own pull request"), why)?
+}
+
+/// The last news.
+priv fn last() -> hub.What needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let all = tests.hub_suite.news()?
+    if all.is_empty() { fail manual.no("there is no news") }
+    all[all.len() - 1].clone()
+}
+
+priv fn interferes(g: hub.github.GitHub, m: manual.github.Main) needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let number = tests.hub_suite.open(EPIC)?
+    let (id, branch, work) = (m.pull(EPIC)?.number, m.branch_of(EPIC), tests.hub_suite.work(EPIC))
+    let theirs = m.colleague_pushes(branch, [("b.txt", "b\n")], "One thing")?
+    manual.github.until("who pushed", 30) { => try { of_hub(try g.api.who_pushed(m.repository, branch, theirs))?.is_some() } }?
+    manual.github.until("the commit of the request", 30) { => try { of_hub(try g.api.pull(m.repository, id))?.commit == theirs } }?
+    let pushed = tests.hub_suite.news()?
+    manual.sure(pushed.len() == 1, "there are ${pushed.len()} news about what somebody pushed")?
+    let by = if pushed[0] is .Interfered(its) { its.by.clone() } else { fail manual.no("nobody hears that somebody pushed") }
+    manual.sure(pushed[0] == .Interfered(.{ what: .Commits, by: by.clone(), commit: .Some(theirs.clone()), commits: ["One thing"] }), "the news about their commit is wrong")?
+    let opened = try {
+        let _ = tests.hub_suite.open_with(EPIC, tests.hub_suite.fixed(EPIC))?
+        true
+    } catch {
+        hub.Failed.SomebodyPushed { .. } => false
+        _ => ?
+    }
+    manual.sure(!opened, "their commit was overwritten")?
+    manual.sure(hub.MergeRequests.put_back(SHOP, EPIC, theirs, .Some(work.clone()))? && m.has(branch)? == .Some(work.clone()), "the branch isn't back")?
+
+    // closed before it has seen the last push, a request could never be opened again
+    manual.github.until("the commit of the request", 30) { => try { of_hub(try g.api.pull(m.repository, id))?.commit == work } }?
+    let _ = m.trial.asks("PATCH", "/pulls/$id", "{\"state\": \"closed\"}")?
+    manual.github.until("it's closed", 30) { => try { !of_hub(try g.api.pull(m.repository, id))?.open } }?
+    manual.sure(last()? == .Interfered(.{ what: .Closed, by: by.clone() }), "nobody hears that somebody closed it")?
+    manual.sure(tests.hub_suite.open(EPIC)? == number, "it isn't opened again")?
+
+    let _ = m.trial.asks("DELETE", "/git/refs/heads/$branch")?
+    manual.github.until("it's closed", 30) { => try { !of_hub(try g.api.pull(m.repository, id))?.open } }?
+    manual.sure(last()? == .Interfered(.{ what: .BranchDeleted, by: by }), "nobody hears that somebody deleted the branch")?
+    let fixed = tests.hub_suite.fixed(EPIC)
+    manual.sure(tests.hub_suite.open_with(EPIC, fixed)? == number && m.has(branch)? == .Some(fixed.clone()), "it isn't opened again after its branch was gone")?
+}
+
+priv fn deletes(g: hub.github.GitHub, m: manual.github.Main) needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let work = tests.hub_suite.work(12)
+    let _ = hub.MergeRequests.draft(SHOP, "task-12-visit-3-draft", 12, "Not for merging: a task", work)?
+    let branch = "${m.prefix}ci-12"
+    let why = try {
+        g.api.remove_branch(m.repository, branch, tests.hub_suite.first())? // one that GitHub has
+        "it was removed at another commit"
+    } catch {
+        hub.Failed.Refused { why, .. } => why
+        _ => ?
+    }
+    manual.sure(why.contains("isn't at"), why)?
+    manual.sure(m.has(branch)? == .Some(work.clone()), "the branch isn't where it was")?
+    for _ in 0..2 {
+        g.api.remove_branch(m.repository, branch, work)?
+        manual.sure(m.has(branch)?.is_none(), "the branch is still there")?
+    }
+}
+
+/// GitHub answers "nothing new" for a full page also when another one follows by now.
+priv fn full_page() needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let _ = tests.hub_suite.open(EPIC)?
+    for text in ["1", "2"] { tests.hub_suite.People.comment(EPIC, "", text)? }
+    manual.sure(tests.hub_suite.listen(0)?.len() == 2, "two comments aren't two news")?
+    tests.hub_suite.People.comment(EPIC, "", "3")?
+    let who = tests.hub_suite.People.colleague()
+    manual.sure(tests.hub_suite.news()? == [tests.hub_suite.said(who, text) for text in ["1", "2", "3"]], "the page after a full one isn't read")?
+}
+
+priv fn approves(g: hub.github.GitHub, m: manual.github.Main) needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let _ = tests.hub_suite.open(EPIC)?
+    let (work, id) = (tests.hub_suite.work(EPIC), m.pull(EPIC)?.number)
+    let its = hub.MergeRequests.needs(SHOP)?
+    manual.sure(its.approvals == 1 && its.checks == ["check", "verify"] && its.up_to_date, "main requires something else")?
+    manual.sure(its.methods.len() == 2 && its.methods.contains(.Rebase) && its.methods.contains(.Merge), "main can be merged into in other ways")?
+    manual.sure(!its.known, "the trial app can read the older protection now")? // which it may not
+    let .Blocked { why, by_service } = tests.hub_suite.merge()? else { fail manual.no("it was merged without an approval") }
+    manual.sure(by_service && why.contains("At least 1 approving review is required") && why.contains("required status check"), "it isn't merged for another reason: $why")?
+    let who = reviewed(g, m, EPIC, "REQUEST_CHANGES", "Too short", "Say more")?
+    let expected: Vec<hub.What> = [
+        .ChangesRequested { author: who.clone(), text: "Too short\n\nepic-$EPIC.txt:1: Say more" }, .Approvals(.{ commit: work.clone(), ok: false })
+    ]
+    manual.sure(tests.hub_suite.news()? == expected, "the news about the requested change are wrong")?
+    let _ = reviewed(g, m, EPIC, "APPROVE", "", "")?
+    manual.sure(last()? == .Approvals(.{ commit: work.clone(), ok: true }), "nobody hears of the approval")?
+    hub.MergeRequests.renew_approvals(SHOP, EPIC, "CI has fixed something")?
+    let states = [one.state.clone() for one in g.api.reviews(m.repository, id)?]
+    manual.sure(!states.contains("APPROVED") && states.len() == 2, "the reviews are ${std.text.join(states, ", ")}")?
+    manual.sure(m.asked(EPIC)? == [who.clone()], "the colleague isn't asked again")?
+    manual.sure(last()? == .Approvals(.{ commit: work, ok: false }), "nobody hears that the approval is gone")?
+}
+
+priv fn runs_again(g: hub.github.GitHub, h: hub.heard.Heard, m: manual.github.Main) needs { Uses } fails { hub.Failed, lite.Refused, manual.Wrong } {
+    let _ = tests.hub_suite.open(EPIC)?
+    let commit = tests.hub_suite.work(EPIC)
+    until_ended(g, h, commit)?
+    let checks = hub.MergeRequests.checks(SHOP, commit)?
+    manual.sure(checks.state == .Failed && checks.failed == ["verify"], "something else failed: ${std.text.join(checks.failed, ", ")}")?
+    let log = hub.MergeRequests.log(SHOP, commit)?
+    manual.sure(log.starts_with("verify:\n") && log.contains("no space left on device") && !log.contains("all is well"), "the log is another one: $log")?
+    manual.github.until("the end of the run", 60) { => try { !of_hub(try g.api.goes_on(m.repository, commit))? } }?
+    hub.MergeRequests.run_again(SHOP, commit)?
+    until_ended(g, h, commit)?
+    manual.sure(hub.MergeRequests.checks(SHOP, commit)?.state == .Passed, "it failed again")?
+    manual.sure(tests.hub_suite.merge()? == .As(m.at()?), "it isn't merged")?
+}
+
+/// Its checks have.
+priv fn until_ended(g: hub.github.GitHub, h: hub.heard.Heard, commit: str) needs { Uses } fails { manual.Wrong } {
+    manual.github.until("its CI", 300) { => try {
+        try {
+            hub.github.look(g, h, SHOP)?
+            let state = hub.MergeRequests.checks(SHOP, commit)?.state
+            state == .Passed || state == .Failed
+        } catch {
+            lite.Refused { why, .. } => fail manual.no(why)
+            e => fail manual.no(e.why())
+        }
+    } }?
+}
+
+// ---- all of them ----------------------------------------------------------------------------------------------------
+
+/// `app`: the file with the trial app. `lock`: the same for every checkout.
+pub struct Setting { pub trial: manual.github.Trial, pub app: str, pub lock: str, pub epics: manual.small_epics.Setting }
+
+/// The stand-in for Docker has no image, so `just` is in this folder. Gives back the variables with it.
+pub fn with_just(folder: str, variables: Vec<(str, str)>) -> Vec<(str, str)> needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.make_folders("$folder/bin")?
+    sys.write_new("$folder/bin/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+    run.machine.with(variables, [("PATH", "$folder/bin:${sys.variable(variables, "PATH") ?? ""}")])
+}
+
+/// Those with this in their names, one after the other. 0: all were right.
+pub fn Setting.runs(s: Setting, part: str) -> u8 needs { Ground } {
+    let chosen = [one.clone() for one in all() if one.name.contains(part)]
+    if chosen.is_empty() {
+        std.sys.Stdio.eprintln("no case has $part in its name. These are there:\n${std.text.join([one.name.clone() for one in all()], "\n")}")
+        return 2
+    }
+    s.all_of(chosen) catch { manual.Wrong { why } => {
+        std.sys.Stdio.eprintln(why)
+        1
+    } }
+}
+
+/// What is done as somebody.
+priv enum Work { Begins, PutsBack, Goes(Case) }
+
+/// As the app or as you, and nothing but the test repositories can be asked. Gives back the run as it is known then.
+priv fn Setting.does(s: Setting, who: manual.github.Who, t: manual.github.Trial, work: Work) -> manual.github.Trial needs { Ground } fails { manual.Wrong } {
+    provide { hub.token.SignIns.InMemory(manual.github.sign_ins(who, s.app)?), lite.web.Wire.OnlyThere(t.where.address, t.second) } {
+        provide { hub.token.Shared.Live(t.where), lite.web.Web.OnWire } {
+            provide { repo.Tokens.OfGitHub } {
+                match work {
+                    .Begins => return t.begins()?
+                    .PutsBack => t.puts_back()?
+                    .Goes(one) => one.goes(t, s.epics)?
+                }
+                t.clone()
+            }
+        }
+    }
+}
+
+priv fn Setting.all_of(s: Setting, chosen: Vec<Case>) -> u8 needs { Ground } fails { manual.Wrong } {
+    let lock = manual.github.only_run(s.lock)?
+    defer lock.release()
+    let stop = sys.Stop.new()
+    app.Interrupts.sets(stop)
+    let trial = s.does(.App, s.trial, .Begins)?
+    let wrong = s.each(chosen, trial, stop)
+    let _ = s.does(.Account, trial, .PutsBack)?
+    run.Voice.say("${if wrong == 0 { "All were right" } else { "$wrong were wrong" }}. All that was said is in ${trial.folder}")
+    if wrong == 0 { 0 } else { 1 }
+}
+
+/// Gives back how many were wrong.
+priv fn Setting.each(s: Setting, chosen: Vec<Case>, trial: manual.github.Trial, stop: sys.Stop) -> u64 needs { Ground } {
+    let wrong: u64 = 0
+    for i in 0..chosen.len() {
+        let one = chosen[i].clone()
+        let at = "${i + 1} of ${chosen.len()}, ${one.name}"
+        if one.what is .Epic(how) && how.two && trial.second.is_none() {
+            run.Voice.say("$at: left out, since it needs ${manual.github.SECOND} beside ${manual.github.FIRST}, and that isn't there")
+            continue
+        }
+        let began = std.sys.Clock.now()
+        let how = try s.does(one.who, trial, .Goes(one.clone()))
+        let seconds = (std.sys.Clock.now() - began) / 1000000000
+        match how {
+            .Ok(_) => run.Voice.say("$at: right, after $seconds s")
+            .Err(manual.Wrong { why }) => {
+                run.Voice.say("$at: wrong, after $seconds s. $why")
+                wrong += 1
+                if why == manual.STOPPED { break }
+            }
+        }
+        if stop.is_set() { break }
+    }
+    wrong
+}

@@ -1,0 +1,180 @@
+/// A model says who has to wake up: when it's asked on a whole swarm, and what happens when there is no answer.
+namespace tests.wake_calls
+
+const LIMIT: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+
+/// How each ended. Empty: it's going on.
+priv fn calls(u: tests.under.Under) -> Vec<str> needs { tests.under.Needed } { u.all("SELECT coalesce(how, '') FROM run WHERE chat = 'call' ORDER BY id") }
+
+/// The first line of each message, and who had to wake up for it.
+priv fn woken(u: tests.under.Under) -> Vec<str> needs { tests.under.Needed } {
+    u.all("SELECT substr(m.text, 1, instr(m.text || char(10), char(10)) - 1), w.employee FROM chat_wake w JOIN chat_message m ON m.id = w.message ORDER BY w.message, w.employee")
+}
+
+priv fn general() -> core.Place { core.Place { channel: .Some("general") } }
+
+@tag("slow")
+test "a tag needs no call" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "@quinn is it tested?")
+            u.until_quiet()
+            assert woken(u) == ["@quinn is it tested?|Quinn"]
+            // the only call is about Quinn's answer, which has no tag
+            assert u.all("SELECT m.author, m.text FROM chat_called c JOIN chat_message m ON m.id = c.message") == ["Quinn|Fine"] && calls(u) == ["handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "one call for an untagged message of yours" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Is it slow?\nwakes: dev, quinn")
+            u.until_quiet()
+            assert calls(u) == ["handed_in"] && woken(u) == ["Is it slow?|Dev", "Is it slow?|Quinn"]
+            assert u.all("SELECT employee, role, provider, model, effort, cost, ticket FROM run WHERE chat = 'call'") == ["swarm|swarm|scripted|one|low|0.25|null"]
+            u.moves_clock(5)
+            u.until_quiet()
+            assert calls(u).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "one call for all that was collected" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Thanks!")
+            u.until_quiet()
+            let _ = u.posts("Ada", "The cache is in", general())
+            let _ = u.posts("Ada", "The import still reads the old table\nwakes: dev", general())
+            let _ = u.posts("Quinn", "All green", general())
+            u.until_quiet()
+            assert calls(u) == ["handed_in"] // the minute isn't over
+            u.moves_clock(1)
+            u.until_quiet()
+            assert calls(u) == ["handed_in", "handed_in"] && woken(u) == ["The import still reads the old table|Dev"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "after three wrong answers you are told" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Is it slow?\nwakes: quinn\n\n${tests.detours.says(["maybe", "maybe", "maybe", "{}"])}")
+            for tries in 1u64..4u64 {
+                u.until_quiet()
+                assert calls(u).len() == tries && calls(u).all({ one => one == "failed" })
+                assert tries == 3 || u.said("for you").filter({ line => line.contains("wake up") }).is_empty()
+                u.moves_clock(6)
+            }
+            u.until_quiet()
+            assert calls(u).len() == 3 && woken(u).is_empty()
+            let said = std.text.join(u.t.said(), "\n").split("for you: ")
+            assert said.len() == 2 && ["maybe", "Is it slow?", "swarmcafe chat --project shop write"].all({ one => said[1].contains(one) })
+            u.you("#general", "Hello?\nwakes: pam")
+            u.until_quiet()
+            assert calls(u) == ["failed", "failed", "failed", "handed_in"] && woken(u) == ["Is it slow?|Quinn", "Hello?|Pam"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the next start asks for a wake-up again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Is it slow?\nwakes: quinn\n\n${tests.detours.says(["maybe", "maybe", "maybe", "{}"])}")
+            u.tries_again()
+            u.starts_again()
+            u.until_quiet()
+            assert calls(u) == ["failed", "failed", "failed", "handed_in"] && woken(u) == ["Is it slow?|Quinn"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a usage limit is no try of a wake-up call" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Is it slow?\nwakes: quinn\n\n${tests.detours.says([LIMIT, "{}"])}")
+            u.until_quiet()
+            assert calls(u) == ["interrupted"]
+            assert u.t.told().len() == 1 && u.t.told()[0].contains("is used up")
+            u.moves_clock(14)
+            u.until_quiet()
+            assert calls(u) == ["interrupted"]
+            u.moves_clock(2) // a small request says that it can be used again
+            u.until() { calls(u) == ["interrupted", "handed_in"] }
+            assert woken(u) == ["Is it slow?|Quinn"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "no call when nobody could wake up" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            let _ = u.posts("Ada", "I have read it", core.Place { ticket: .Some(epic) }) // only its author follows the comments on the ticket
+            u.until_quiet()
+            assert calls(u).is_empty() && u.all("SELECT run FROM chat_called") == ["null"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a stopped swarm asks again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Is it slow?\nwakes: quinn\n\n${tests.detours.says(["wait"])}")
+            u.until_held()
+            u.closes()
+            u.lets_go()
+            u.opens()
+            u.until_quiet()
+            assert calls(u) == ["interrupted", "handed_in"] && woken(u) == ["Is it slow?|Quinn"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a call that is killed is made again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // before its answer is saved, and after
+            for (point, before) in [("call taken", 1u64), ("call saved", 0u64)] {
+                let many = calls(u).len()
+                u.you("#general", "Is it slow?\nwakes: quinn")
+                u.is_killed_at(point)
+                u.opens()
+                u.until_quiet()
+                let now = calls(u)
+                assert now.len() == many + before + 1 && now[now.len() - 1] == "handed_in" && (before == 0 || now[many] == "interrupted")
+                for file in u.all("SELECT file FROM run WHERE chat = 'call'") { assert (sys.read_text(file) ?? "").contains("\"ended\"") }
+                u.moves_clock(2)
+                u.until_quiet() // what Quinn said to it
+            }
+            assert woken(u) == ["Is it slow?|Quinn", "Is it slow?|Quinn"]
+        }
+        u.close()
+    }? } }
+}

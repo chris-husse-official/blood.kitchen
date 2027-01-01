@@ -1,0 +1,159 @@
+/// Threads, channels, the comments on tickets, and what is new for you.
+namespace tests.chat
+
+test "[R3.3-1] reading: a thread in order" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let first = t.you("#dev", "Is the cache in?")?
+        let other = t.you("#dev", "Something else")?
+        passes(1)
+        let answers: Vec<i64> = [t.says(ADA, "$first", "Yes")?]
+        passes(1)
+        answers.push(t.says(LEAD, "$first", "@ada, and tested?")?)
+        let there = t.messages("$first")?
+        assert numbers(there) == [first, answers[0], answers[1]]
+        assert [one.author.clone() for one in there] == [chat.HUMAN, ADA, LEAD]
+        for one in there { assert one.place == in_thread("dev", first) }
+        assert there[0].woken.is_empty() && there[1].woken.is_empty() && there[2].woken == [ADA]
+        assert there[0].at.ns < there[1].at.ns && there[1].at.ns < there[2].at.ns
+        assert numbers(t.messages("$other")?) == [other]
+        assert numbers(t.messages("#dev")?) == [first, other, answers[0], answers[1]]
+    }
+}
+
+test "reading: where a message is" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#dev", "Hello")?
+        let comment = t.you("ticket", "Hello")?
+        let answer = t.says(ADA, "$thread", "Hello")?
+        for one in [answer, thread] { assert chat.reading.place_of(t.c.store.db, one)? == .Some(in_thread("dev", thread)) }
+        assert chat.reading.place_of(t.c.store.db, comment)? == .Some(on_ticket(t.task))
+        assert chat.reading.place_of(t.c.store.db, 999)?.is_none()
+    }
+}
+
+test "reading: the latest threads of a channel" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let first = t.you("#dev", "one")?
+        let _ = t.you("#dev", "two")?
+        let third = t.you("#dev", "three")?
+        let _ = t.you("#general", "elsewhere")?
+        let last = t.says(ADA, "$first", "An answer")?
+        let there = chat.reading.threads(t.c.store.db, "dev", 2)?
+        assert [(one.first.id, one.last.id, one.answers) for one in there] == [(first, last, 1i64), (third, third, 0i64)]
+    }
+}
+
+test "reading: a replaced message knows its latest correction" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#dev", "Use Postgres")?
+        let _ = t.corrects(thread, "$thread", "Use MySQL")?
+        let last = t.corrects(thread, "$thread", "Use SQLite")?
+        let there = t.messages("$thread")?
+        assert there.len() == 3 && there[0].replaced_by == .Some(last)
+        assert there[1].replaced_by.is_none() && there[2].replaced_by.is_none()
+    }
+}
+
+/// Whichever version each correction names.
+test "reading: of a corrected instruction only the latest applies" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let first = t.you("#instructions", "Use Postgres")?
+        let second = t.corrects(first, "$first", "Use MySQL")?
+        let _ = t.you("#instructions", "Write tests")?
+        let third = t.corrects(second, "$first", "Use MariaDB")?
+        assert chat.reading.instructions(t.c.store.db)? == ["Write tests", "Use MariaDB"]
+        let _ = t.corrects(first, "$first", "Use SQLite")?
+        assert chat.reading.instructions(t.c.store.db)? == ["Write tests", "Use SQLite"]
+        let _ = t.corrects(third, "$first", "Use DuckDB")?
+        assert chat.reading.instructions(t.c.store.db)? == ["Write tests", "Use DuckDB"]
+    }
+}
+
+test "reading: what is new for you" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#dev", "Is the cache in?")?
+        let first = t.says(ADA, "$thread", "Yes")?
+        let second = t.says(QA, "$thread", "It's tested too")?
+        let other = t.says(LEAD, "#dev", "I have a plan")?
+        assert t.new_for_you()? == [first, second, other]
+        t.seen("$thread", first)?
+        assert t.new_for_you()? == [second, other]
+        t.seen("$thread", second)?
+        t.seen("$thread", first)? // what was read stays read
+        assert t.new_for_you()? == [other]
+        let third = t.says(ADA, "$thread", "And merged")?
+        assert t.new_for_you()? == [other, third]
+    }
+}
+
+test "reading: a comment on a ticket is new for you and in no channel" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let comment = t.says(PM, "ticket", "@human, what about old orders?")?
+        assert t.new_for_you()? == [comment]
+        assert numbers(t.messages("ticket")?) == [comment]
+        for channel in ["general", "product", "dev", "instructions"] { assert chat.reading.threads(t.c.store.db, channel, 10)?.is_empty() }
+        t.seen("ticket", comment)?
+        assert t.new_for_you()?.is_empty()
+    }
+}
+
+/// What others have written on a ticket, but for what you're told.
+test "reading: what was written on a ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let first = t.says(ADA, "ticket", "One")?
+        let _ = t.says(PM, "ticket", "Two")?
+        let last = t.you("ticket", "Three")?
+        let _ = t.you("#dev", "Elsewhere")?
+        t.ch.tell(mut t.c, core.Told { key: "one", text: "It's merged", place: .Some(on_ticket(t.task)) })?
+        assert numbers(chat.reading.written_on(t.c.store.db, t.task, first, PM)?) == [last]
+    }
+}
+
+/// Reading and searching.
+test "reading: it works beside the swarm" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("chat") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            let t = Talk.with(with_ada())?
+            defer t.close()
+            let message = t.says(ADA, "#dev", "The login page")?
+            t.c.store.db.copy_to(path)?
+            let open = store.Store.open(path, "")?
+            defer open.close()
+            let beside = store.reading(path, store.project())?
+            defer beside.close()
+            assert numbers(chat.reading.new_for_you(beside.db)?) == [message]
+            assert chat.search.find(beside.db, "login", 50)?.len() == 1
+        }?
+    }
+}
+
+/// What is said can be what a ticket waits for. It was quiet before, and nothing else came in.
+test "reading: the core looks again after a message" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let _ = t.c.run_until_quiet()?
+        assert t.c.questions()?.is_empty()
+        let _ = t.you("#$epic", "Yes")?
+        let _ = t.c.run_until_quiet()?
+        assert t.c.questions()?.len() == 1
+    }
+}

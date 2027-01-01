@@ -1,0 +1,361 @@
+/// Reads the machine files in `flow/spec/`. They look like YAML, and are read by the few forms that they need.
+namespace machines
+
+/// A question to the facts, and the answer that a line needs.
+@derive(Eq)
+pub struct Literal { pub fact: str, pub yes: bool }
+
+pub fn Literal.text(l: Literal) -> str { if l.yes { l.fact.clone() } else { "not ${l.fact}" } }
+
+pub struct Move {
+    pub name: str
+    /// None: the state the ticket came from.
+    pub to: Option<str>
+    pub effects: Vec<str>
+    pub new_visit: bool
+    /// Why it applies, with facts in braces. None: the last thing that it needs says it.
+    pub because: Option<str>
+}
+
+pub enum Then {
+    Move(Move)
+    /// The next group decides.
+    Next
+    /// Why, with facts in braces. None: what the transitions of the state wait for says it.
+    Stay(Option<str>)
+}
+
+pub struct Line {
+    pub row: u64
+    /// Empty: `otherwise`.
+    pub when: Vec<Literal>
+    pub then: Then
+}
+
+pub struct Group {
+    pub row: u64
+    pub states: Vec<str>
+    /// Why it comes before the groups after it.
+    pub why: str
+    pub lines: Vec<Line>
+}
+
+pub struct Sentence { pub name: str, pub says: str }
+
+pub struct State {
+    pub name: str
+    pub says: str
+    pub explains: str
+    /// What everyone may rely on in it.
+    pub always: Vec<Sentence>
+}
+
+/// What a model reads to decide a fact.
+@derive(Eq)
+pub struct Model {
+    pub applies: str
+    pub doesnt_apply: str
+    pub example_applies: str
+    pub example_doesnt: str
+}
+
+pub struct Fact { pub name: str, pub says: str, pub model: Option<Model> }
+
+pub struct Never { pub row: u64, pub when: Vec<Literal>, pub because: str }
+
+pub struct Machine {
+    pub level: str
+    pub begins: str
+    pub ends: Vec<str>
+    pub states: Vec<State>
+    pub facts: Vec<Fact>
+    pub nevers: Vec<Never>
+    /// In the order in which their answers are shown.
+    pub transitions: Vec<Sentence>
+    pub effects: Vec<Sentence>
+    pub groups: Vec<Group>
+}
+
+/// The first thing in a file that can't be read.
+pub struct Wrong { pub why: str }
+
+/// `qa-findings` and `qa_findings` are the same name, once as it's shown and once as Blood writes it.
+pub fn in_blood(name: str) -> str { name.replace("-", "_") }
+
+/// The facts that a sentence names in braces.
+pub fn named_in(sentence: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in sentence.split("{") {
+        if part.contains("}") { names.push(before(part, "}")) }
+    }
+    names
+}
+
+/// The transitions that several states of a machine have. They say nothing about what one of them waits for.
+pub fn Machine.shared(m: Machine) -> Vec<str> {
+    let names: Vec<str> = []
+    for g in m.groups {
+        if g.states.len() < 2 { continue }
+        for l in g.lines { if l.then is .Move(move_) { names.push(move_.name.clone()) } }
+    }
+    names
+}
+
+pub fn Machine.groups_of(m: Machine, state: str) -> Vec<Group> { [g.clone() for g in m.groups if g.states.contains(state)] }
+
+priv fn before(text: str, mark: str) -> str {
+    let at = text.find(mark) ?? text.len()
+    text[0..at].clone()
+}
+
+namespace machines.read
+
+/// One line of a file, or several when the text goes on in deeper ones.
+struct Entry {
+    row: u64
+    /// How far in it stands, after the dash of a list.
+    depth: u64
+    in_list: bool
+    /// Empty for a value alone.
+    key: str
+    value: str
+}
+
+pub fn machine(text: str) -> machines.Machine fails { machines.Wrong } {
+    let entries = entries(text)
+    let m = machines.Machine {
+        level: "", begins: "", ends: [], states: [], facts: [], nevers: [], transitions: [], effects: [], groups: []
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        let inside = entries.slice(i + 1, end_of(entries, i))
+        match e.key {
+            "machine" => m.level = e.value.clone()
+            "begins" => m.begins = e.value.clone()
+            "ends" => m.ends = names(e.value)
+            "states" => m.states = states(inside)?
+            "facts" => m.facts = facts(inside)?
+            "never" => m.nevers = nevers(inside)?
+            "transitions" => m.transitions = [machines.Sentence { name: s.key.clone(), says: s.value.clone() } for s in inside]
+            "effects" => m.effects = [machines.Sentence { name: s.key.clone(), says: s.value.clone() } for s in inside]
+            "groups" => m.groups = groups(inside)?
+            _ => unknown(e)?
+        }
+        if e.key == "machine" && !names("Epic, Story, Task").contains(e.value) {
+            fail wrong(e.row, "there is no level `${e.value}`")
+        }
+        i = end_of(entries, i)
+    }
+    m
+}
+
+priv fn wrong(row: u64, why: str) -> machines.Wrong { machines.Wrong { why: "line $row: $why" } }
+
+priv fn unknown(e: Entry) fails { machines.Wrong } {
+    let what = if e.key.is_empty() { e.value.clone() } else { e.key.clone() }
+    fail wrong(e.row, "`$what` isn't known here")
+}
+
+// ---- lines ----------------------------------------------------------------------------------------------------------
+
+priv fn entries(text: str) -> Vec<Entry> {
+    let found: Vec<Entry> = []
+    let row: u64 = 0
+    for line in text.lines() {
+        row += 1
+        let rest = line.trim()
+        if rest.is_empty() || rest.starts_with("#") { continue }
+        let depth = line.len() - line.trim_start().len()
+        let in_list = rest.starts_with("- ")
+        if in_list {
+            depth += 2
+            rest = rest[2..rest.len()].trim()
+        } else if found.len() > 0 {
+            let last = found.len() - 1
+            if depth > found[last].depth && !found[last].value.is_empty() {
+                found[last].value.push(" $rest")
+                continue
+            }
+        }
+        let at = if rest.starts_with("{") || rest.starts_with("\"") { rest.len() } else { rest.find(":") ?? rest.len() }
+        if at == rest.len() {
+            found.push(Entry { row, depth, in_list, key: "", value: rest })
+        } else {
+            let value = rest[at + 1..rest.len()].trim()
+            found.push(Entry { row, depth, in_list, key: rest[0..at].clone(), value })
+        }
+    }
+    found
+}
+
+/// Where the entries end that stand below this one.
+priv fn end_of(entries: [Entry], i: u64) -> u64 {
+    let end = i + 1
+    while end < entries.len() && entries[end].depth > entries[i].depth { end += 1 }
+    end
+}
+
+/// `[a, b]`, or `a, b`.
+priv fn names(text: str) -> Vec<str> {
+    let inner = text.replace("[", "").replace("]", "")
+    [name.trim() for name in inner.split(",") if !name.trim().is_empty()]
+}
+
+// ---- the parts ------------------------------------------------------------------------------------------------------
+
+priv fn states(entries: Vec<Entry>) -> Vec<machines.State> fails { machines.Wrong } {
+    let found: Vec<machines.State> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let state = machines.State { name: entries[i].key.clone(), says: "", explains: "", always: [] }
+        let end = end_of(entries, i)
+        for e in entries[i + 1..end] {
+            if e.in_list {
+                state.always.push(machines.Sentence { name: e.key.clone(), says: e.value.clone() })
+                continue
+            }
+            match e.key {
+                "says" => state.says = e.value.clone()
+                "explains" => state.explains = e.value.clone()
+                "always" => {}
+                _ => unknown(e)?
+            }
+        }
+        found.push(move state)
+        i = end
+    }
+    found
+}
+
+/// Several facts can share the texts of a model, with commas between their names.
+priv fn facts(entries: Vec<Entry>) -> Vec<machines.Fact> fails { machines.Wrong } {
+    let found: Vec<machines.Fact> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let says = entries[i].value.clone()
+        let end = end_of(entries, i)
+        let model = machines.Model { applies: "", doesnt_apply: "", example_applies: "", example_doesnt: "" }
+        for e in entries[i + 1..end] {
+            match e.key {
+                "model" => says = e.value.clone()
+                "applies when" => model.applies = e.value.clone()
+                "doesn't apply when" => model.doesnt_apply = e.value.clone()
+                "example, applies" => model.example_applies = e.value.clone()
+                "example, doesn't apply" => model.example_doesnt = e.value.clone()
+                _ => unknown(e)?
+            }
+        }
+        for name in names(entries[i].key) {
+            let its: Option<machines.Model> = if end > i + 1 { .Some(model.clone()) } else { .None }
+            found.push(machines.Fact { name: name.clone(), says: says.clone(), model: move its })
+        }
+        i = end
+    }
+    found
+}
+
+priv fn nevers(entries: Vec<Entry>) -> Vec<machines.Never> fails { machines.Wrong } {
+    let found: Vec<machines.Never> = []
+    for e in entries {
+        let never = machines.Never { row: e.row, when: [], because: "" }
+        for word in words(e)? {
+            match word.0 {
+                "when" => never.when = literals(e.row, word.1)?
+                "because" => never.because = word.1.clone()
+                _ => fail wrong(e.row, "`${word.0}` isn't known here")
+            }
+        }
+        found.push(move never)
+    }
+    found
+}
+
+priv fn groups(entries: Vec<Entry>) -> Vec<machines.Group> fails { machines.Wrong } {
+    let found: Vec<machines.Group> = []
+    for e in entries {
+        if e.key == "for" && e.in_list {
+            found.push(machines.Group { row: e.row, states: names(e.value), why: "", lines: [] })
+            continue
+        }
+        if found.is_empty() { unknown(e)? }
+        let last = found.len() - 1
+        match e.key {
+            "why" => found[last].why = e.value.clone()
+            "lines" => {}
+            "" => found[last].lines.push(line(e)?)
+            _ => unknown(e)?
+        }
+    }
+    found
+}
+
+/// `{ name: …, when: a and not b, to: State, do: [Effect], same_visit, because: … }`, or with `stay` or `next`.
+priv fn line(e: Entry) -> machines.Line fails { machines.Wrong } {
+    let when: Vec<machines.Literal> = []
+    let otherwise = false
+    let to: Option<str> = .None
+    let then: Option<machines.Then> = .None
+    let step = machines.Move { name: "", to: .None, effects: [], new_visit: true, because: .None }
+    for word in words(e)? {
+        match word.0 {
+            "name" => step.name = word.1.clone()
+            "when" => when = literals(e.row, word.1)?
+            "otherwise" => otherwise = true
+            "to" => to = .Some(word.1.clone())
+            "do" => step.effects = names(word.1)
+            "same_visit" => step.new_visit = false
+            "because" => step.because = .Some(word.1.clone())
+            "next" => then = .Some(.Next)
+            "stay" => then = .Some(.Stay(if word.1.is_empty() { .None } else { .Some(word.1.clone()) }))
+            _ => fail wrong(e.row, "`${word.0}` isn't known here")
+        }
+    }
+    if otherwise == !when.is_empty() { fail wrong(e.row, "it needs either `when` or `otherwise`") }
+    if to is .Some(target) {
+        if step.name.is_empty() { fail wrong(e.row, "a transition needs a name") }
+        if otherwise { fail wrong(e.row, "a transition has to say when it applies") }
+        if target != "back" { step.to = .Some(target.clone()) }
+        then = .Some(.Move(move step))
+    }
+    match move then {
+        .Some(what) => machines.Line { row: e.row, when, then: move what }
+        .None => fail wrong(e.row, "it says neither `to`, `stay` nor `next`")
+    }
+}
+
+/// `a and not b`
+priv fn literals(row: u64, text: str) -> Vec<machines.Literal> fails { machines.Wrong } {
+    let found: Vec<machines.Literal> = []
+    for part in text.split(" and ") {
+        let yes = !part.starts_with("not ")
+        let fact = if yes { part.clone() } else { part[4..part.len()].clone() }
+        if fact.is_empty() || fact.contains(" ") { fail wrong(row, "`$text` isn't facts with `and` between them") }
+        found.push(machines.Literal { fact, yes })
+    }
+    found
+}
+
+/// The parts between braces, each with its value or an empty one. Commas inside of brackets and quotes don't end one.
+priv fn words(e: Entry) -> Vec<(str, str)> fails { machines.Wrong } {
+    let text = e.value
+    if !text.starts_with("{") || !text.ends_with("}") { fail wrong(e.row, "it has to stand between `{` and `}`") }
+    let found: Vec<(str, str)> = []
+    let from: u64 = 1
+    let deep = false
+    let quoted = false
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c == '"' { quoted = !quoted }
+        if !quoted && c == '[' { deep = true }
+        if !quoted && c == ']' { deep = false }
+        if i < text.len() - 1 && (quoted || deep || c != ',') { continue }
+        let part = text[from..i].trim()
+        from = i + 1
+        let at = part.find(":") ?? part.len()
+        let value = if at == part.len() { "" } else { part[at + 1..part.len()].trim() }
+        if value.starts_with("\"") && value.ends_with("\"") && value.len() > 1 { value = value[1..value.len() - 1].clone() }
+        found.push((part[0..at].clone(), value))
+    }
+    found
+}

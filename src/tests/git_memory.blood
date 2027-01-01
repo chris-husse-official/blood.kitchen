@@ -1,0 +1,749 @@
+/// Git in the test's own program. It answers what the swarm asks for most, from the files of the repository, and leaves the
+/// rest to Git: what needs another repository, and whatever it doesn't know. `git_same.blood` compares both.
+namespace tests.git_memory
+
+/// In place of `repo.Programs`.
+pub layer Memory: repo.Commands needs { sys.Processes, Disk } {
+    let read: Read = Read.new()
+
+    fn ran(c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+        if answer(c, read) is .Some(done) { return done }
+        sys.run(c)?
+    }
+}
+
+/// In place of `repo.Usual`.
+pub layer Usual = { repo.NoTokens, repo.NoneHears, repo.InDatabase, Memory }
+
+/// None: Git has to do it. Something of it can be done already, and then it does the same once more.
+pub fn answer(c: sys.Command, read: Read) -> Option<sys.Done> needs { Disk } {
+    try { .Some(answered(c, read)?) } catch {
+        Unknown {} => Option<sys.Done>.None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn answered(c: sys.Command, read: Read) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if c.words[0] != "git" { fail Unknown {} }
+    let first = 1u64
+    while first < c.words.len() && c.words[first] == "-c" { first += 2 }
+    let words = [c.words[i].clone() for i in first + 1..c.words.len()]
+    if c.words[first] == "init" { return init(words, c.variables)? }
+    let a = at(c.variables, read)?
+    match c.words[first] {
+        "rev-parse" => a.rev_parse(words)?
+        "update-ref" => a.update_ref(words, c)?
+        "symbolic-ref" => a.symbolic_ref(words)?
+        "for-each-ref" => a.for_each_ref(words)?
+        "rev-list" => a.rev_list(words)?
+        "merge-base" => a.merge_base(words)?
+        "log" => a.log(words)?
+        "cat-file" => a.cat_file(words)?
+        "ls-tree" => a.ls_tree(words)?
+        "diff-tree" => a.diff_tree(words)?
+        "grep" => a.grep(words)?
+        "mktree" => a.mktree(words, c)?
+        "commit-tree" => a.commit_tree(words, c)?
+        "merge-tree" => a.merge_tree(words, c)?
+        "fetch" => a.fetch(words, c.variables)?
+        "checkout" => a.checkout(words)?
+        "read-tree" => a.read_tree(words)?
+        "reset" => a.reset(words)?
+        "clean" => a.clean(words)?
+        "add" => a.add(words)?
+        "write-tree" => a.write_tree(words)?
+        _ => fail Unknown {}
+    }
+}
+
+fn at(variables: Vec<(str, str)>, read: Read) -> At needs { Disk } fails { Unknown } {
+    let own = plain(known(sys.variable(variables, "GIT_DIR"))?)?
+    let all = own.clone()
+    let common: Option<Option<str>> = try sys.maybe_text("$own/commondir")
+    if known(common)? is .Some(said) {
+        if said.trim() != "../.." { fail Unknown {} }
+        all = sys.parts(sys.parts(own).0).0
+    }
+    if !sys.exists("$own/HEAD") || sys.exists("$own/config.worktree") || sys.exists("$all/objects/info/alternates") { fail Unknown {} }
+    let config: Option<str> = try sys.read_text("$all/config")
+    let said = known(config)?.ascii_lower_str()
+    for one in ["[extensions]", "filemode = false", "symlinks = false", "autocrlf", "eol", "[filter", "version = 4"] { if said.contains(one) { fail Unknown {} } }
+    let files = plain(sys.variable(variables, "GIT_WORK_TREE") ?? "")?
+    At { own: own.clone(), all, files, index: plain(sys.variable(variables, "GIT_INDEX_FILE") ?? "$own/index")?, read }
+}
+
+fn says(out: str) -> sys.Done { sys.Done { code: 0, out: sys.bytes_of(out), errors: [] } }
+
+fn no() -> sys.Done { sys.Done { code: 1, out: [], errors: [] } }
+
+/// The words have to be exactly these.
+fn only(words: Vec<str>, wanted: Vec<str>) fails { Unknown } { if words != wanted { fail Unknown {} } }
+
+fn input(c: sys.Command) -> Vec<u8> { if c.input is .Bytes(all) { all.clone() } else { [] } }
+
+// ---- refs -----------------------------------------------------------------------------------------------------------
+
+fn At.rev_parse(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    let quiet = words.len() == 3 && words[1] == "--quiet"
+    if words[0] != "--verify" || words.len() != 2 && !quiet { fail Unknown {} }
+    let name = words[words.len() - 1]
+    if a.named(name)? is .Some(id) { return says("$id\n") }
+    if !quiet || name.contains(":") && a.named(name.split(":")[0])?.is_none() { fail Unknown {} }
+    if name.contains(":") { sys.Done { code: 128, out: [], errors: [] } } else { no() }
+}
+
+fn At.update_ref(a: At, words: Vec<str>, c: sys.Command) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words == ["--stdin"] {
+        let asked = [line.split(" ") for line in sys.text_of(input(c)).split("\n") if !line.is_empty()]
+        let what: Vec<(str, Option<str>)> = []
+        for one in asked {
+            if one[0] == "update" && one.len() == 3 { what.push((one[1].clone(), .Some(a.can_be(one[1], one[2])?))) } else if one[0] == "delete" && one.len() == 2 && a.ref(one[1])?.is_some() { what.push((one[1].clone(), .None)) } else { fail Unknown {} }
+        }
+        for one in what { a.sets(one.0, one.1, .None)? }
+        return says("")
+    }
+    if words.len() == 2 && words[0] == "-d" {
+        if !words[1].starts_with("refs/") || a.ref(words[1])?.is_none() { fail Unknown {} }
+        a.sets(words[1], .None, .None)?
+        return says("")
+    }
+    if words.len() == 3 && words[0] == "--no-deref" && words[1] == "HEAD" {
+        a.sets("HEAD", .Some(a.can_be("HEAD", words[2])?), .None)?
+        return says("")
+    }
+    if words.len() < 2 || words.len() > 3 || !words[0].starts_with("refs/") || (a.written(words[0])? ?? "").starts_with("ref: ") { fail Unknown {} }
+    let was: Option<Option<str>> = if words.len() == 2 { .None } else if words[2] == "0000000000000000000000000000000000000000" { .Some(.None) } else { .Some(.Some(known(a.named(words[2])?)?)) }
+    a.sets(words[0], .Some(a.can_be(words[0], words[1])?), was)?
+    says("")
+}
+
+/// It's there, and a branch is a commit.
+fn At.can_be(a: At, ref: str, name: str) -> str needs { Disk } fails { Unknown } {
+    let id = known(a.named(name)?)?
+    if a.thing(id)?.kind != "commit" || ref.contains("..") || ref.ends_with(".lock") || ref.ends_with("/") { fail Unknown {} }
+    id
+}
+
+fn At.symbolic_ref(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words == ["--quiet", "HEAD"] {
+        return if after(known(a.written("HEAD")?)?, "ref: ") is .Some(ref) { says("$ref\n") } else { no() }
+    }
+    if words.len() != 2 || words[0] != "HEAD" || !words[1].starts_with("refs/") || words[1].contains(" ") || words[1].contains("..") { fail Unknown {} }
+    a.sets("HEAD", .Some("ref: ${words[1]}"), .None)?
+    says("")
+}
+
+fn At.for_each_ref(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    let names = words[0] == "--format=%(refname)"
+    if !names && words[0] != "--format=%(objectname)" || words.len() == 1 { fail Unknown {} }
+    let out = ""
+    for one in a.refs()? {
+        let wanted = false
+        for i in 1..words.len() { if is_under(one.0, words[i])? { wanted = true } }
+        if wanted { out.push("${if names { one.0 } else { one.1 }}\n") }
+    }
+    says(out)
+}
+
+/// `*` is for a part of a name between two slashes.
+fn is_under(ref: str, pattern: str) -> bool fails { Unknown } {
+    if pattern.starts_with("-") || pattern.contains("?") || pattern.contains("[") { fail Unknown {} }
+    if up_to(pattern, "*") is .Some(start) {
+        if start.contains("*") { fail Unknown {} }
+        return ref.starts_with(start) && !ref[start.len()..ref.len()].contains("/")
+    }
+    if pattern.contains("*") { fail Unknown {} }
+    ref == pattern || ref.starts_with(if pattern.ends_with("/") { pattern } else { "$pattern/" })
+}
+
+// ---- commits --------------------------------------------------------------------------------------------------------
+
+/// It and all before it.
+fn At.before(a: At, from: Vec<str>) -> Map<str, bool> needs { Disk } fails { Unknown } {
+    let out: Map<str, bool> = Map.new()
+    let left = from.clone()
+    while (try left.pop()) is .Ok(id) {
+        if out.contains(id) { continue }
+        left.append_cloned(a.commit(id)?.parents)
+        out.insert(id, true)
+    }
+    out
+}
+
+/// The newest first. Of two from the same second, the one that was found first. `first`: of a merge only its first side.
+fn At.walk(a: At, from: Vec<str>, without: Vec<str>, first: bool, most: u64) -> Vec<Commit> needs { Disk } fails { Unknown } {
+    let gone = a.before(without)?
+    let seen: Map<str, bool> = Map.new()
+    let waits: Vec<Commit> = []
+    let out: Vec<Commit> = []
+    for id in from { a.waits(id, mut seen, mut waits)? }
+    while out.len() < most && !waits.is_empty() {
+        let next = known<Commit>(try waits.remove(0))?
+        if gone.contains(next.id) { continue }
+        for i in 0..next.parents.len() { if i == 0 || !first { a.waits(next.parents[i], mut seen, mut waits)? } }
+        out.push(next)
+    }
+    out
+}
+
+fn At.waits(a: At, id: str, mut seen: Map<str, bool>, mut waits: Vec<Commit>) needs { Disk } fails { Unknown } {
+    if seen.contains(id) { return }
+    seen.insert(id.clone(), true)
+    let it = a.commit(id)?
+    let place = 0u64
+    while place < waits.len() && waits[place].at >= it.at { place += 1 }
+    let _ = try waits.insert(place, it)
+}
+
+/// Those with a `^` are the ones without which.
+fn At.sides(a: At, names: Vec<str>) -> (Vec<str>, Vec<str>) needs { Disk } fails { Unknown } {
+    let (with, without): (Vec<str>, Vec<str>) = ([], [])
+    for name in names {
+        let its = name.strip_prefix("^") ?? name.clone()
+        let id = known(a.named("$its^{commit}")?)?
+        if name.starts_with("^") { without.push(id) } else { with.push(id) }
+    }
+    if with.is_empty() { fail Unknown {} }
+    (with, without)
+}
+
+fn At.rev_list(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    if words.len() < 3 || words[0] != "--count" || words[1] != "--max-count=1" { fail Unknown {} }
+    let (with, without) = a.sides([words[i].clone() for i in 2..words.len()])?
+    says("${a.walk(with, without, false, 1)?.len()}\n")
+}
+
+/// The newest that both have. Git decides when there are several.
+fn At.shared(a: At, one: str, other: str) -> Option<str> needs { Disk } fails { Unknown } {
+    let (its, others) = (a.before([one.clone()])?, a.before([other.clone()])?)
+    let both = [id.clone() for id in its.keys() if others.contains(id)]
+    let older: Map<str, bool> = Map.new()
+    for id in both { for parent in a.commit(id)?.parents { older.insert(parent.clone(), true) } }
+    let newest = [id.clone() for id in both if !older.contains(id)]
+    if newest.len() > 1 { fail Unknown {} }
+    newest.get_cloned(0)
+}
+
+fn At.merge_base(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    if words.len() != 2 { fail Unknown {} }
+    let (two, _) = a.sides(words)?
+    if two.len() != 2 { fail Unknown {} }
+    if a.shared(two[0], two[1])? is .Some(id) { says("$id\n") } else { no() }
+}
+
+fn At.log(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    let (format, first, backwards, merges, most) = ("", false, false, true, 1000000u64)
+    let names: Vec<str> = []
+    for i in 0..words.len() {
+        let word = words[i]
+        if after(word, "--format=") is .Some(it) { format = it } else if word == "--first-parent" { first = true } else if word == "--reverse" { backwards = true } else if word == "--no-merges" { merges = false } else if word == "--max-count=1" || word == "-1" { most = 1 } else if word == "--" && i + 1 == words.len() { continue } else if word.starts_with("-") { fail Unknown {} } else { names.push(word.clone()) }
+    }
+    if format.is_empty() || most == 1 && !merges { fail Unknown {} }
+    let (with, without) = a.sides(names)?
+    let found = a.walk(with, without, first, most)?
+    if backwards { found.reverse() }
+    let out = ""
+    for one in found { if merges || one.parents.len() < 2 { out.push("${formatted(format, one)?}\n") } }
+    says(out)
+}
+
+fn formatted(format: str, c: Commit) -> str fails { Unknown } {
+    let out = ""
+    let at = 0u64
+    while at < format.len() {
+        let left = format[at..format.len()].clone()
+        if left.starts_with("%H") { out.push(c.id) } else if left.starts_with("%P") { out.push(std.text.join(c.parents, " ")) } else if left.starts_with("%B") { out.push(c.text) } else if left.starts_with("%s") { out.push(title(c.text)) } else if left.starts_with("%an") {
+            out.push(c.author)
+            at += 1
+        } else if left.starts_with("%x00") {
+            out.push("\0")
+            at += 2
+        } else if after(left, "%(trailers:key=") is .Some(rest) {
+            let end: Option<u64> = try rest.find(")")
+            let about = rest[0..known(end)?].clone().split(",")
+            if about.len() != 3 || about[1] != "valueonly" { fail Unknown {} }
+            let between = match about[2] { "separator=%x20" => " ", "separator=%x01" => "\x01", _ => fail Unknown {} }
+            out.push(std.text.join(trailers(c.text, about[0])?, between))
+            at += "%(trailers:key=".len() + known(end)? + 1
+            continue
+        } else { fail Unknown {} }
+        at += 2
+    }
+    out
+}
+
+/// Its first paragraph, in one line.
+fn title(text: str) -> str {
+    let all: Vec<str> = []
+    for line in text.split("\n") {
+        if line.trim().is_empty() && !all.is_empty() { break }
+        if !line.trim().is_empty() { all.push(line.trim_end()) }
+    }
+    std.text.join(all, " ")
+}
+
+/// Of a last paragraph that has nothing but lines such as `Key: value`.
+fn trailers(text: str, key: str) -> Vec<str> fails { Unknown } {
+    let lines = [line.trim_end() for line in text.split("\n")]
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let from = lines.len()
+    while from > 0 && !lines[from - 1].is_empty() { from -= 1 }
+    let is_title = true
+    for i in 0..from { if !lines[i].is_empty() { is_title = false } }
+    if is_title { return [] }
+    let out: Vec<str> = []
+    let others = 0u64
+    for i in from..lines.len() {
+        let line = lines[i]
+        if line.starts_with("#") || line.starts_with(" ") || line.starts_with("\t") || line.starts_with("Conflicts:") { fail Unknown {} }
+        let colon: Option<u64> = try line.find(":")
+        let end = colon ?? 0
+        let name = line[0..end].trim_end()
+        if end == 0 || !std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) {
+            others += 1
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(name, key) { out.push(line[end + 1..line.len()].trim()) }
+    }
+    if others == lines.len() - from { return [] }
+    if others > 0 { fail Unknown {} }
+    out
+}
+
+fn At.commit_tree(a: At, words: Vec<str>, c: sys.Command) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words.is_empty() || words.len() % 2 != 1 { fail Unknown {} }
+    let tree = known(a.named(words[0])?)?
+    if a.thing(tree)?.kind != "tree" { fail Unknown {} }
+    let parents: Vec<str> = []
+    for i in 0..words.len() / 2 {
+        if words[i * 2 + 1] != "-p" { fail Unknown {} }
+        let id = known(a.named("${words[i * 2 + 2]}^{commit}")?)?
+        if parents.contains(id) { fail Unknown {} }
+        parents.push(id)
+    }
+    let text: Option<str> = try std.bytes.to_str(input(c))
+    let said = known(text)?
+    if said.contains("\0") { fail Unknown {} }
+    let out = "tree $tree\n"
+    for id in parents { out.push("parent $id\n") }
+    for who in ["AUTHOR", "COMMITTER"] {
+        let (name, address) = (known(sys.variable(c.variables, "GIT_${who}_NAME"))?, known(sys.variable(c.variables, "GIT_${who}_EMAIL"))?)
+        for one in [name.clone(), address.clone()] { if one.is_empty() || cleaned(one) != one { fail Unknown {} } }
+        out.push("${who.ascii_lower_str()} $name <$address> ${moment(sys.variable(c.variables, "GIT_${who}_DATE"))?}\n")
+    }
+    says("${a.saves("commit", std.bytes.of_str("$out\n$said"))?}\n")
+}
+
+/// Git leaves out some signs in who it is from.
+fn cleaned(name: str) -> str { name.replace("<", "").replace(">", "").replace("\n", "").trim_matches(" .,:;\"'\\") }
+
+/// With the zone, as Git writes it.
+fn moment(said: Option<str>) -> str needs { std.sys.Clock } fails { Unknown, std.sys.IoError } {
+    if said is .Some(at) {
+        let parts = at.split(" ")
+        let seconds: Option<u64> = try parts[0].parse_u64()
+        if parts.len() != 2 || parts[1] != "+0000" || seconds.is_none() { fail Unknown {} }
+        return at.clone()
+    }
+    let now = std.sys.Clock.wall()
+    let minutes = std.sys.Clock.zone_offset(now)? / 60
+    let size = if minutes < 0 { 0 - minutes } else { minutes }
+    let digits = "${size / 60 * 100 + size % 60}"
+    "${now.ns / 1000000000} ${if minutes < 0 { "-" } else { "+" }}${"0".repeat(4 - digits.len())}$digits"
+}
+
+// ---- trees and files ------------------------------------------------------------------------------------------------
+
+fn At.cat_file(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    if words.len() != 2 || words[0] != "blob" { fail Unknown {} }
+    sys.Done { code: 0, out: a.of_kind(known(a.named(words[1])?)?, "blob")?, errors: [] }
+}
+
+fn listed(one: Entry) -> str {
+    let kind = if one.mode == FOLDER { "tree" } else if one.mode == 57344 { "commit" } else { "blob" }
+    "${octal(one.mode, 6)} $kind ${one.id}\t${one.name}\0"
+}
+
+fn At.ls_tree(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    let deep = words[0] == "-r"
+    let from = if deep { 1u64 } else { 0 }
+    if words.len() < from + 3 || words[from] != "-z" || words[from + 1] != "--full-tree" { fail Unknown {} }
+    let top = known(a.named("${words[from + 2]}^{tree}")?)?
+    let found = if words.len() == from + 3 { if deep { a.files_of(top)? } else { a.tree(top)? } } else {
+        if deep || words.len() != from + 5 || words[from + 3] != "--" { fail Unknown {} }
+        a.entry(top, known(after(words[from + 4], ":(top,literal)"))?)?
+    }
+    says(std.text.join([listed(one) for one in found], ""))
+}
+
+/// The paths of all that isn't the same.
+fn different(one: Vec<Entry>, other: Vec<Entry>) -> Vec<str> {
+    let was: Map<str, Entry> = Map.new()
+    for it in one { was.insert(it.name.clone(), it.clone()) }
+    let out: Vec<str> = []
+    for it in other {
+        let old = was.remove(it.name)
+        if old != .Some(it.clone()) { out.push(it.name.clone()) }
+    }
+    out.append_move(was.keys())
+    out.sort_by { x, y => before(x, y) }
+    out
+}
+
+fn At.diff_tree(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    if words.len() != 6 { fail Unknown {} }
+    only([words[i].clone() for i in 0..4], ["-r", "-z", "--no-renames", "--name-only"])?
+    let (one, other) = (known(a.named("${words[4]}^{tree}")?)?, known(a.named("${words[5]}^{tree}")?)?)
+    let names = different(a.files_of(one)?, a.files_of(other)?)
+    says(std.text.join(["$name\0" for name in names], ""))
+}
+
+/// Only whether there is nothing to find.
+fn At.grep(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown } {
+    if words.len() == 7 && words[0] == "-l" && words[5] == "--" && words[6] == ":(top,glob)**/.gitattributes" {
+        for one in a.files_of(known(a.named("${words[4]}^{tree}")?)?)? { if sys.parts(one.name).1 == ".gitattributes" { fail Unknown {} } }
+        return no()
+    }
+    if words.len() != 7 || words[0] != "-z" || words[1] != "-l" || words[2] != "-a" || !words[5].starts_with("^>{7,} (") { fail Unknown {} }
+    for one in a.files_of(known(a.named("${words[6]}^{tree}")?)?)? {
+        if std.bytes.rfind(a.of_kind(one.id, "blob")?, std.bytes.of_str(">>>>>>> ")).is_some() { fail Unknown {} }
+    }
+    no()
+}
+
+fn At.mktree(a: At, words: Vec<str>, c: sys.Command) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    let given = input(c)
+    if !words.is_empty() && words != ["-z"] || words.is_empty() && !given.is_empty() { fail Unknown {} }
+    let all: Vec<Entry> = []
+    for line in sys.text_of(given).split("\0") {
+        if line.is_empty() { continue }
+        let tab: Option<u64> = try line.find("\t")
+        let about = line[0..known(tab)?].clone().split(" ")
+        if about.len() != 3 || !a.has(about[2]) { fail Unknown {} }
+        let mode: Option<u64> = try std.num.parse_u64_radix(about[0], 8)
+        all.push(Entry { name: line[known(tab)? + 1..line.len()].clone(), mode: known(mode)?.to_u32(), id: about[2].clone() })
+    }
+    says("${a.saves_tree(all)?}\n")
+}
+
+/// Only where each file was changed on one side at most. Git also looks for files with another name, so it does all in which
+/// there could be one.
+fn At.merge_tree(a: At, words: Vec<str>, c: sys.Command) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words.len() < 6 || words.len() > 7 || sys.variable(c.variables, "GIT_ATTR_SOURCE").is_some() { fail Unknown {} }
+    only([words[i].clone() for i in 0..4], ["--write-tree", "-z", "--name-only", "--no-messages"])?
+    let (ours, theirs) = (known(a.named("${words[words.len() - 2]}^{commit}")?)?, known(a.named("${words[words.len() - 1]}^{commit}")?)?)
+    let base = if words.len() == 7 { known(a.named("${known(after(words[4], "--merge-base="))?}^{commit}")?)? } else { known(a.shared(ours, theirs)?)? }
+    let was: Map<str, Entry> = Map.new()
+    for one in a.files_of(a.commit(base)?.tree)? { was.insert(one.name.clone(), one.clone()) }
+    let sides: Vec<Map<str, Entry>> = []
+    for commit in [ours, theirs] {
+        let its: Map<str, Entry> = Map.new()
+        for one in a.files_of(a.commit(commit)?.tree)? { its.insert(one.name.clone(), one.clone()) }
+        if was.keys().any({ name => !its.contains(name) }) && its.keys().any({ name => !was.contains(name) }) { fail Unknown {} }
+        sides.push(its)
+    }
+    let names = was.clone()
+    for its in sides { for one in its.values() { names.insert(one.name.clone(), one.clone()) } }
+    let out: Vec<Entry> = []
+    for name in names.keys() {
+        let (old, one, other) = (was.get_cloned(name), sides[0].get_cloned(name), sides[1].get_cloned(name))
+        if one != other && old != one && old != other { fail Unknown {} }
+        if if old == one { other } else { one } is .Some(it) { out.push(it) }
+    }
+    out.sort_by { x, y => before(x.name, y.name) }
+    for one in out { for other in out { if other.name.starts_with("${one.name}/") { fail Unknown {} } } }
+    says("${a.saves_files(out)?}\0")
+}
+
+/// A new one, or nothing when it's there already.
+fn init(words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    only(words, ["--quiet", "--bare", "--template="])?
+    let all = plain(known(sys.variable(variables, "GIT_DIR"))?)?
+    if sys.exists("$all/HEAD") {
+        if !sys.is_folder("$all/objects") || !sys.is_folder("$all/refs") || sys.exists("$all/commondir") { fail Unknown {} }
+        return says("")
+    }
+    if !sys.names_in(all)?.is_empty() { fail Unknown {} }
+    for name in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] { sys.make_folders("$all/$name")? }
+    sys.write_new("$all/config", std.bytes.of_str("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"), 0o644)?
+    sys.write_new("$all/HEAD", std.bytes.of_str("ref: refs/heads/master\n"), 0o644)?
+    says("")
+}
+
+// ---- another repository ---------------------------------------------------------------------------------------------
+
+/// What `tests.project.ssh` runs on this machine, as long as it does nothing else before.
+const SSH: str = "ssh://git@example.com"
+
+/// One branch of a repository that is a folder here. Git also brings the tags of what it brings.
+fn At.fetch(a: At, words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    let newest = words.len() == 6 && words[0] == "--quiet" && words[1] == "--depth=1" && words[2] == "--no-tags"
+    if !newest && (words.len() != 4 || words[0] != "--quiet" && words[0] != "--progress") || words[words.len() - 3] != "--" { fail Unknown {} }
+    let folder = plain(known(after(words[words.len() - 2], SSH))?)?
+    let names = known(after(words[words.len() - 1], "+"))?.split(":")
+    if names.len() != 2 || newest && !a.refs()?.is_empty() { fail Unknown {} }
+    let ssh = known(sys.variable(variables, "PATH"))?.split(":")[0].clone()
+    let runs = sys.maybe_text("$ssh/ssh")? ?? ""
+    if !runs.contains("/ssh-log'\n:\nfor last; do") || sys.exists("$ssh/git") || sys.exists("$ssh/on-the-server") { fail Unknown {} }
+    let there = at([("GIT_DIR", if sys.is_folder("$folder/.git") { "$folder/.git" } else { folder.clone() })], a.read)?
+    if sys.exists("${there.all}/shallow") { fail Unknown {} }
+    let id = known(there.ref(names[0])?)?
+    run.append("$ssh/ssh-log", "${sys.variable(variables, "GIT_SSH_COMMAND") ?? "ssh"} git@example.com git-upload-pack '$folder'\n")?
+    if newest {
+        a.brings_tree(there, there.commit(id)?.tree)?
+        a.brings(there, id)?
+        sys.write_new("${a.all}/shallow", std.bytes.of_str("$id\n"), 0o644)?
+    } else {
+        // the oldest first: whoever has a commit has everything before it
+        let (new, left): (Vec<str>, Vec<str>) = ([], [id.clone()])
+        while (try left.pop()) is .Ok(one) {
+            if a.has(one) { continue }
+            new.push(one.clone())
+            left.append_cloned(there.commit(one)?.parents)
+        }
+        while !new.is_empty() {
+            let later: Vec<str> = []
+            for one in new {
+                if a.has(one) { continue }
+                let its = there.commit(one)?
+                if its.parents.any({ parent => !a.has(parent) }) {
+                    later.push(one.clone())
+                    continue
+                }
+                a.brings_tree(there, its.tree)?
+                a.brings(there, one)?
+            }
+            new = later
+        }
+    }
+    a.sets(names[1], .Some(id), .None)?
+    if !newest {
+        for one in there.refs()? {
+            if !one.0.starts_with("refs/tags/") || a.ref(one.0)?.is_some() { continue }
+            if there.thing(one.1)?.kind != "commit" { fail Unknown {} }
+            if a.has(one.1) { a.sets(one.0, .Some(one.1.clone()), .None)? }
+        }
+    }
+    says("")
+}
+
+/// With all that is in it, and it last.
+fn At.brings_tree(a: At, there: At, tree: str) needs { Disk } fails { Unknown, std.sys.IoError } {
+    if a.has(tree) { return }
+    for one in there.tree(tree)? { if one.mode == FOLDER { a.brings_tree(there, one.id)? } else { a.brings(there, one.id)? } }
+    a.brings(there, tree)?
+}
+
+fn At.brings(a: At, there: At, id: str) needs { Disk } fails { Unknown, std.sys.IoError } {
+    if a.has(id) { return }
+    if !there.has(id) { fail Unknown {} }
+    let (place, folder) = (a.place(id), sys.parts(a.place(id)).0)
+    sys.make_folders(folder)?
+    let new = sys.beside(folder, "new")
+    sys.write_new(new, sys.read(there.place(id))?, 0o444)?
+    std.sys.Fs.rename(new, place)?
+}
+
+// ---- the files of a worktree ----------------------------------------------------------------------------------------
+
+struct Found { name: str, kind: sys.Kind, runs: bool }
+
+/// One line of a `.gitignore`.
+struct Rule { folder: str, pattern: str, only_folders: bool, whole_path: bool }
+
+/// Everything in the worktree but its own `.git`, sorted.
+fn At.found(a: At) -> Vec<Found> needs { Disk } fails { Unknown, std.sys.IoError } {
+    if a.files.is_empty() || !sys.is_folder(a.files) || sys.exists("${a.all}/info/attributes") { fail Unknown {} }
+    let out: Vec<Found> = []
+    for name in sys.all_in(a.files) {
+        if name == ".git" || name.starts_with(".git/") { continue }
+        let it = sys.there("${a.files}/$name")?
+        if sys.parts(name).1 == ".gitattributes" { fail Unknown {} }
+        out.push(Found { name: name.clone(), kind: it.kind, runs: it.mode & 64 != 0 })
+    }
+    out.sort_by { x, y => before(x.name, y.name) }
+    out
+}
+
+fn At.rules(a: At, found: Vec<Found>) -> Vec<Rule> needs { Disk } fails { Unknown, std.sys.IoError } {
+    let out: Vec<Rule> = []
+    rules_in(sys.maybe_text("${a.all}/info/exclude")? ?? "", "", mut out)?
+    for one in found {
+        if sys.parts(one.name).1 != ".gitignore" { continue }
+        if one.kind != .File { fail Unknown {} }
+        rules_in(sys.read_text("${a.files}/${one.name}")?, one.name[0..one.name.len() - ".gitignore".len()].clone(), mut out)?
+    }
+    out
+}
+
+fn rules_in(text: str, folder: str, mut out: Vec<Rule>) fails { Unknown } {
+    for line in text.split("\n") {
+        if line.is_empty() || line.starts_with("#") { continue }
+        for sign in ["!", "[", "\\", "**", " ", "\t", "\r"] { if line.contains(sign) { fail Unknown {} } }
+        let pattern = line.strip_suffix("/") ?? line.clone()
+        let whole_path = pattern.contains("/")
+        out.push(Rule { folder: folder.clone(), pattern: pattern.strip_prefix("/") ?? pattern.clone(), only_folders: line.ends_with("/"), whole_path })
+    }
+}
+
+fn Rule.fits(r: Rule, name: str, is_folder: bool) -> bool {
+    if r.only_folders && !is_folder || !name.starts_with(r.folder) { return false }
+    let path = name[r.folder.len()..name.len()].clone()
+    matches(std.bytes.of_str(r.pattern), 0, std.bytes.of_str(if r.whole_path { path } else { sys.parts(path).1 }), 0)
+}
+
+/// `*` and `?` are for anything but a slash.
+fn matches(pattern: [u8], p: u64, name: [u8], n: u64) -> bool {
+    if p == pattern.len() { return n == name.len() }
+    if pattern[p] == '*' { return matches(pattern, p + 1, name, n) || n < name.len() && name[n] != '/' && matches(pattern, p, name, n + 1) }
+    n < name.len() && (pattern[p] == name[n] || pattern[p] == '?' && name[n] != '/') && matches(pattern, p + 1, name, n + 1)
+}
+
+/// What Git doesn't look at, and all that is in such a folder.
+fn ignored(found: Vec<Found>, rules: Vec<Rule>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for one in found {
+        if out.contains(sys.parts(one.name).0) || rules.any({ r => r.fits(one.name, one.kind == .Folder) }) { out.insert(one.name.clone(), true) }
+    }
+    out
+}
+
+/// What is in the file, as Git would save it.
+fn At.content(a: At, one: Found) -> Vec<u8> needs { Disk } fails { Unknown, std.sys.IoError } {
+    let place = "${a.files}/${one.name}"
+    match one.kind { .File => sys.read(place)?, .Link => sys.bytes_of(sys.read_link(place)?), _ => fail Unknown {} }
+}
+
+fn blob_id(content: [u8]) -> str {
+    let all = std.bytes.Bytes.with_capacity(content.len() + 24)
+    all.push_str("blob ${content.len()}\0")
+    all.push_bytes(content)
+    id_of(all.view_of())
+}
+
+fn Found.mode(f: Found) -> u32 { if f.kind == .Link { LINK } else if f.runs { PROGRAM } else { FILE } }
+
+/// All files of this tree are there afterwards, and those of the index that it doesn't have are gone.
+fn At.becomes(a: At, tree: str) needs { Disk } fails { Unknown, std.sys.IoError } {
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "index.lock"] { if sys.exists("${a.own}/$name") { fail Unknown {} } }
+    let (wanted, old) = (a.files_of(tree)?, a.indexed()?)
+    let here: Map<str, Found> = Map.new()
+    for one in a.found()? { here.insert(one.name.clone(), one.clone()) }
+    let new: Map<str, bool> = Map.new()
+    for one in wanted {
+        if one.mode != FILE && one.mode != PROGRAM && one.mode != LINK || sys.parts(one.name).1 == ".gitattributes" { fail Unknown {} }
+        new.insert(one.name.clone(), true)
+    }
+    for one in old {
+        if new.contains(one.name) { continue }
+        if here.get_cloned(one.name) is .Some(it) {
+            if it.kind == .Folder { fail Unknown {} }
+            sys.remove_file("${a.files}/${one.name}")?
+        }
+        let folder = sys.parts(one.name).0
+        while folder != "." && !folder.is_empty() {
+            if here.get_cloned(folder) is .Some(it) { if it.kind != .Folder { break } }
+            if (try sys.remove_empty_folder("${a.files}/$folder")).is_err() && sys.exists("${a.files}/$folder") { break }
+            folder = sys.parts(folder).0
+        }
+    }
+    for one in wanted {
+        let place = "${a.files}/${one.name}"
+        if here.get_cloned(one.name) is .Some(it) {
+            if it.kind == .Folder || it.kind == .Other { fail Unknown {} }
+            if it.mode() == one.mode && blob_id(a.content(it)?) == one.id { continue }
+            sys.remove_file(place)?
+        }
+        let folder = sys.parts(one.name).0
+        while folder != "." && !folder.is_empty() {
+            let kind = sys.kind("${a.files}/$folder")
+            if kind != .Folder && kind != .Nothing { fail Unknown {} }
+            folder = sys.parts(folder).0
+        }
+        sys.make_folders(sys.parts(place).0)?
+        let content = a.of_kind(one.id, "blob")?
+        if one.mode == LINK { sys.make_link(sys.text_of(content), place)? } else { sys.write_new(place, content, if one.mode == PROGRAM { 0o755 } else { 0o644 })? }
+    }
+    a.indexes(wanted)?
+}
+
+fn At.checkout(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words.len() != 4 { fail Unknown {} }
+    only([words[i].clone() for i in 0..3], ["--quiet", "--force", "--detach"])?
+    let id = known(a.named("${words[3]}^{commit}")?)?
+    a.becomes(a.commit(id)?.tree)?
+    if a.written("HEAD")? != .Some(id.clone()) { a.sets("HEAD", .Some(id), .None)? }
+    says("")
+}
+
+fn At.read_tree(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    let id = known(a.named("${words[words.len() - 1]}^{tree}")?)?
+    if words.len() == 1 { a.indexes(a.can_index(id)?)? } else {
+        only([words[i].clone() for i in 0..words.len() - 1], ["--reset", "-u"])?
+        a.becomes(id)?
+    }
+    says("")
+}
+
+fn At.can_index(a: At, tree: str) -> Vec<Entry> needs { Disk } fails { Unknown } {
+    let all = a.files_of(tree)?
+    if all.any({ one => one.mode != FILE && one.mode != PROGRAM && one.mode != LINK }) { fail Unknown {} }
+    all
+}
+
+fn At.reset(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    only(words, ["--quiet", "--mixed"])?
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] { if sys.exists("${a.own}/$name") { fail Unknown {} } }
+    a.indexes(a.can_index(known(a.named("HEAD^{tree}")?)?)?)?
+    says("")
+}
+
+fn At.clean(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words.len() != 2 || words[0] != "--quiet" || words[1] != "-ffd" && words[1] != "-ffdx" { fail Unknown {} }
+    let found = a.found()?
+    let spared: Map<str, bool> = if words[1] == "-ffdx" { Map.new() } else { ignored(found, a.rules(found)?) }
+    // with the folders around them
+    let stays: Map<str, bool> = Map.new()
+    for name in spared.keys() { stays_with_folders(name, mut stays) }
+    for one in a.indexed()? { stays_with_folders(one.name, mut stays) }
+    for one in found { if sys.parts(one.name).1 == ".git" && !spared.contains(one.name) { fail Unknown {} } }
+    // first all names: once `.gitignore` is gone, Git would do something else
+    let gone: Vec<(str, sys.Kind)> = []
+    let inside = ""
+    for one in found {
+        if stays.contains(one.name) || !inside.is_empty() && one.name.starts_with(inside) { continue }
+        gone.push((plain("${a.files}/${one.name}")?, one.kind))
+        if one.kind == .Folder { inside = "${one.name}/" }
+    }
+    for one in gone { if one.1 == .Folder { std.sys.Fs.remove_tree(one.0)? } else { sys.remove_file(one.0)? } }
+    says("")
+}
+
+fn stays_with_folders(name: str, mut stays: Map<str, bool>) {
+    let at = name.clone()
+    while at != "." && !at.is_empty() && !stays.contains(at) {
+        stays.insert(at.clone(), true)
+        at = sys.parts(at).0
+    }
+}
+
+fn At.add(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words != ["--all", "--", ":/"] && words != ["--all"] { fail Unknown {} }
+    let found = a.found()?
+    let hidden = ignored(found, a.rules(found)?)
+    let tracked: Map<str, bool> = Map.new()
+    for one in a.indexed()? { tracked.insert(one.name.clone(), true) }
+    let out: Vec<Entry> = []
+    for one in found {
+        if hidden.contains(one.name) && !tracked.contains(one.name) { continue }
+        if sys.parts(one.name).1 == ".git" { fail Unknown {} }
+        if one.kind != .Folder { out.push(Entry { name: one.name.clone(), mode: one.mode(), id: a.saves("blob", a.content(one)?)? }) }
+    }
+    a.indexes(out)?
+    says("")
+}
+
+fn At.write_tree(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    only(words, [])?
+    says("${a.saves_files(a.indexed()?)?}\n")
+}

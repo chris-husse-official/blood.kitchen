@@ -1,0 +1,91 @@
+/// Trying out a migration: wrong SQL behind a right list of operations is found by the fuzzed data.
+namespace migrations
+
+const KEPT: str = "CREATE TRIGGER note_d BEFORE DELETE ON note BEGIN SELECT RAISE (ABORT, 'notes-are-kept'); END"
+const NOTES: str = """
+    CREATE TABLE ticket (id INTEGER PRIMARY KEY, title TEXT NOT NULL) STRICT;
+    CREATE TABLE note (
+      ticket INTEGER REFERENCES ticket (id),
+      author TEXT,
+      text TEXT,
+      seconds REAL,
+      anything ANY
+    ) STRICT;
+    CREATE INDEX note_ticket ON note (ticket);
+    ${KEPT};
+
+    """
+
+priv fn new_notes() -> str {
+    "${changed(NOTES, [("  author TEXT,", "  writer TEXT,\n  size TEXT NOT NULL,\n  weight REAL NOT NULL,")])}CREATE TABLE example (id INTEGER PRIMARY KEY) STRICT;"
+}
+
+priv fn planned() -> Plan needs { lite.Sqlite } fails { Refused } {
+    plan(NOTES, new_notes(), [
+        .Rename("note", .Some("author"), "writer"), .AddColumn("note", "size", .Some(.Text("normal"))), .AddColumn("note", "weight", .Some(.Int(1))), .AddTable("example")
+    ])?
+}
+
+@tag("slow")
+test "wrong sql behind a right list is found" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let what = planned()?
+        let right = script(what, NOTES, new_notes())?
+        let at_nul = "iif(instr(\"text\", char(0)), substr(\"text\", 1, instr(\"text\", char(0)) - 1), \"text\")"
+        let twice = "FROM \"note\" UNION ALL SELECT rowid + 10000, \"ticket\", \"author\", 'normal', 1, \"text\", \"seconds\", \"anything\" FROM \"note\" WHERE rowid = (SELECT min(rowid) FROM \"note\")"
+        std.r#test.with_temp_dir("trial") { folder =>
+            for one in [
+                ("a row less", "FROM \"note\"", "FROM \"note\" LIMIT (SELECT count(*) - 1 FROM \"note\")"), ("a row twice", "FROM \"note\"", twice)
+                ("two columns swapped", "\"author\", 'normal', 1, \"text\"", "\"text\", 'normal', 1, \"author\"")
+                ("NULL becomes ''", "\"author\", 'normal'", "coalesce(\"author\", ''), 'normal'")
+                ("a number becomes a text", "\"anything\" FROM", "CAST(\"anything\" AS TEXT) FROM"), ("text cut at the NUL character", "1, \"text\"", "1, $at_nul")
+                ("another start value", "'normal'", "'small'"), ("an index missing", "CREATE INDEX note_ticket ON note (ticket);", "")
+                ("a trigger missing", "${KEPT};", "")
+                ("-0.0 becomes 0.0", "\"anything\" FROM", "iif(typeof(\"anything\") = 'real', \"anything\" + 0.0, \"anything\") FROM")
+                ("another number of the row", "SELECT rowid", "SELECT rowid + 1"), ("SQL that SQLite refuses", "'normal'", "NULL")
+            ] {
+                assert right.split(one.1).len() == 2
+                let found: Vec<str> = []
+                for seed in 1..4 { found.append_move(try_out(NOTES, new_notes(), what, right.replace(one.1, one.2), folder, seed)) }
+                if found.is_empty() { assert one.0 == "found" }
+                for problem in found { assert problem.starts_with("seed ") && problem.contains("note") }
+            }
+        }?
+    }
+}
+
+test "the right sql has no problem" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let what = planned()?
+        std.r#test.with_temp_dir("trial") { folder =>
+            for seed in 1..4 { assert try_out(NOTES, new_notes(), what, script(what, NOTES, new_notes())?, folder, seed).is_empty() }
+        }?
+    }
+}
+
+test "rows that get or lose their number are the same" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let numbered = "CREATE TABLE label (name TEXT NOT NULL PRIMARY KEY, color TEXT) STRICT;"
+        let unnumbered = changed(numbered, [("STRICT", "STRICT, WITHOUT ROWID")])
+        std.r#test.with_temp_dir("trial") { folder =>
+            for one in [(numbered.clone(), unnumbered.clone()), (unnumbered.clone(), numbered.clone())] {
+                let rebuild = plan(one.0, one.1, [.Rebuild("label")])?
+                let right = script(rebuild, one.0, one.1)?
+                let wrong = changed(right, [("FROM \"label\"", "FROM \"label\" LIMIT (SELECT count(*) - 1 FROM \"label\")")])
+                for seed in 1..4 {
+                    assert try_out(one.0, one.1, rebuild, right, folder, seed).is_empty()
+                    let found = try_out(one.0, one.1, rebuild, wrong, folder, seed)
+                    assert found.len() == 1 && found[0].starts_with("seed $seed: label: 1 rows are gone")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a database that cant be filled is a problem" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let old = "CREATE TABLE wish (id INTEGER PRIMARY KEY, size TEXT CHECK (size IS NULL)) STRICT;"
+        std.r#test.with_temp_dir("trial") { folder => assert try_out(old, old, plan(old, old, [])?, "", folder, 4) == ["seed 4: wish.size is always NULL"] }?
+    }
+}

@@ -1,0 +1,482 @@
+/// Fills a database with made-up rows that satisfy all rules of its schema, for trying out migrations.
+///
+/// It knows only what SQLite and the text of the schema say. The triggers don't see the rows, so there are also histories
+/// that the swarm could never write.
+namespace migrations
+
+const TEXTS: Vec<str> = [
+    "", " ", "'", "\"", "a'b\"c", "NULL", "ünï—😀", "\n\t\r\n", "%_\\", "0", "1e5", "-- ;", "a\0b", "\0", "\u{feff}", "{}", "[]"
+]
+const LONG: u64 = 5000 // of a text that is there too
+const NUMBERS: Vec<i64> = [0, 1, -1, 2, 7, 2147483648, 9007199254740993, 9223372036854775807, -9223372036854775807 - 1]
+const JSONS: Vec<str> = ["[]", "{}", "[\"a\"]", "[\"é'\\\"\", \"b\"]", "{\"a\": null}", " [ 1 ] ", "null", "1"]
+
+const ROUNDS: u64 = 20
+const TRIES: u64 = 300 // for one row
+pub const ROWS: i64 = 60 // of each table, more or less
+
+/// What stops a trial: some of what the rows should show never occurred, or SQLite refused something that it shouldn't.
+@derive(Eq, Show)
+pub struct NotReached { pub targets: Vec<str> }
+
+/// What some row has to show in this column.
+struct Target { column: str, value: Wanted }
+
+@derive(Eq)
+enum Wanted { Something, This(lite.Val) }
+
+/// What the generator knows about a table.
+struct Known {
+    table: Table
+    /// The columns that are written.
+    columns: Vec<Column>
+    /// What SQLite calls the number of a row, where no column has it.
+    number: Option<str>
+    /// The values in the lists of its rules.
+    listed: Map<str, Vec<lite.Val>> = Map.new()
+    /// All others that its rules name.
+    named: Map<str, Vec<lite.Val>> = Map.new()
+    json: Set<str> = Set.new()
+    /// What SQLite says, and what to draw again then.
+    refusals: Map<str, Vec<str>> = Map.new()
+    targets: Vec<Target> = []
+    /// The last reason.
+    refused: str = ""
+    /// Unusual values, by column and type.
+    left: Map<str, Vec<lite.Val>> = Map.new()
+}
+
+/// What tells its rows apart. SQLite takes three names for a number, so there is always one.
+fn Known.key(k: Known) -> Vec<str> { if k.table.key.is_empty() { [k.number.clone() ?? "rowid"] } else { k.table.key.clone() } }
+
+/// The names of all that is drawn.
+fn Known.names(k: Known) -> Vec<str> {
+    let out = [one.name.clone() for one in k.columns]
+    if k.number is .Some(name) { out.push(name.clone()) }
+    out
+}
+
+/// So many different ones that nobody has chosen.
+pub fn chance_seeds(count: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let chance = std.rand.seeded(std.sys.Clock.now())
+    let out: Vec<u64> = []
+    while out.len() < count {
+        let one = 1_000 + chance.below(999_999_000)
+        if !out.contains(one) { out.push(one) }
+    }
+    out
+}
+
+/// Creates the schema in an empty database, with at least about this many rows in each table.
+///
+/// It's `NotReached` unless every optional column is NULL and not NULL and every listed value occurs. The database is
+/// filled even then.
+pub fn fill(db: lite.Db, schema: str, seed: u64, rows: i64) needs { lite.Sqlite } fails { NotReached, lite.Refused, Refused } {
+    let found = tables(schema)?
+    let had = db.rows("PRAGMA foreign_keys", [])?[0].int(0)
+    db.script(schema)?
+    db.script("PRAGMA foreign_keys = OFF")?
+    let triggers = db.rows("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY rowid", [])?
+    let missed = db.transaction({ =>
+        for one in triggers { db.script("DROP TRIGGER ${store.in_quotes(one.text(0))}")? }
+        let there: Map<str, Vec<Vec<lite.Val>>> = Map.new()
+        for table in found.values_view() { for one in table.references { there.insert(place(one.table, one.to), []) } }
+        let g = Generator { db: db, chance: std.rand.seeded(seed), rows, known: [known(db, table) for table in found.values_view()], there }
+        let missed = g.fill()?
+        for one in triggers { db.script(one.text(1))? }
+        missed
+    })?
+    db.script("PRAGMA foreign_keys = $had")?
+    if !missed.is_empty() { fail NotReached { targets: missed } }
+}
+
+/// What a reference points to, as one text.
+priv fn place(table: str, columns: Vec<str>) -> str { "$table (${std.text.join([store.in_quotes(one) for one in columns], ", ")})" }
+
+struct Generator {
+    db: view lite.Db
+    chance: std.rand.Rng
+    rows: i64
+    known: Vec<Known>
+    /// The values that references can point to, by `place`.
+    there: Map<str, Vec<Vec<lite.Val>>>
+}
+
+/// What it never reached.
+fn Generator.fill(mut g: Generator) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let missed: Vec<Vec<Target>> = [[] for _ in g.known]
+    for _ in 0..ROUNDS {
+        for t in 0..g.known.len() {
+            g.add_rows(t)?
+            for target in missed[t] { for _ in 0..3 { g.insert(t, .Some(target.clone()), 0)? } }
+        }
+        g.mend()?
+        let is_done = true
+        for t in 0..g.known.len() {
+            missed[t] = g.missed(t)?
+            if !missed[t].is_empty() || g.count(t)? == 0 { is_done = false }
+        }
+        if is_done { return [] }
+    }
+    let said: Vec<str> = []
+    for t in 0..g.known.len() {
+        let name = g.known[t].table.name.clone()
+        if g.count(t)? == 0 {
+            said.push("$name has no rows. The last one was refused: ${g.known[t].refused}")
+            continue
+        }
+        for one in missed[t] {
+            said.push(match one.value {
+                .Something => "$name.${one.column} is always NULL"
+                .This(.Null) => "$name.${one.column} is never NULL"
+                .This(value) => "$name.${one.column} is never ${shown(value)}"
+            })
+        }
+    }
+    said
+}
+
+fn Generator.count(g: Generator, t: u64) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    g.db.rows("SELECT count(*) FROM ${store.in_quotes(g.known[t].table.name)}", [])?[0].int(0)
+}
+
+fn Generator.add_rows(mut g: Generator, t: u64) needs { lite.Sqlite } fails { lite.Refused } {
+    let failed: u64 = 0
+    for _ in g.count(t)?..g.rows {
+        failed = if g.insert(t, .None, 0)? { 0 } else { failed + 1 }
+        if failed == 3 { return } // the next round tries again, when there is more to point to
+    }
+}
+
+fn Generator.missed(g: Generator, t: u64) -> Vec<Target> needs { lite.Sqlite } fails { lite.Refused } {
+    let out: Vec<Target> = []
+    for one in g.known[t].targets {
+        let start = "SELECT 1 FROM ${store.in_quotes(g.known[t].table.name)} WHERE ${store.in_quotes(one.column)}"
+        let found = match one.value {
+            .Something => g.db.rows("$start IS NOT NULL LIMIT 1", [])?
+            .This(value) => g.db.rows("$start IS ? LIMIT 1", [value.clone()])?
+        }
+        if found.is_empty() { out.push(one.clone()) }
+    }
+    out
+}
+
+// ---- one row --------------------------------------------------------------------------------------------------------
+
+/// Draws a row, and what a refusal names again, until SQLite takes it.
+fn Generator.insert(mut g: Generator, t: u64, target: Option<Target>, depth: u64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let table = g.known[t].table.name.clone()
+    let names = g.known[t].names()
+    let row: Map<str, lite.Val> = Map.new()
+    g.draw(t, mut row, names, target)
+    let into = std.text.join([store.in_quotes(name) for name in names], ", ")
+    let sql = "INSERT INTO ${store.in_quotes(table)} ($into) VALUES (${std.text.join(["?" for _ in names], ", ")})"
+    let fixed = ""
+    if target is .Some(one) { if one.value is .This(_) { fixed = one.column.clone() } }
+    for _ in 0..TRIES {
+        let why = refusal(g.db, sql, [row.lookup(name) ?? .Null for name in names])?
+        if why is .Some(text) {
+            g.known[t].refused = text.clone()
+            let again = named_by(g.known[t], text).filter({ name => name != fixed })
+            if again.is_empty() { return false }
+            // when a column has to be unique, all that it could point to may be taken
+            if text.contains("UNIQUE") && depth < 2 && g.chance.unit() < 0.1 {
+                for other in 0..g.known.len() {
+                    if other == t { continue }
+                    for one in g.known[t].table.references.clone() {
+                        if one.table == g.known[other].table.name && again.all({ name => one.columns.contains(name) }) { g.insert(other, .None, depth + 1)? }
+                    }
+                }
+            }
+            let count = std.num.min(again.len(), if g.chance.below(3) == 2 { 2 } else { 1 })
+            g.draw(t, mut row, g.sample(again).view_of()[0..count].to_vec(), target)
+            continue
+        }
+        for other in 0..g.known.len() {
+            for one in g.known[other].table.references.clone() {
+                if one.table != table || !one.to.all({ name => row.contains(name) }) { continue }
+                g.points_to(one, [row.lookup(name) ?? .Null for name in one.to])
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn Generator.points_to(mut g: Generator, r: Reference, values: Vec<lite.Val>) {
+    let _ = g.there.modify(place(r.table, r.to), { mut all => all.push(values.clone()) })
+}
+
+/// Runs it, and says why the values are refused. A function in a rule can also fail on them, which is another error.
+priv fn refusal(db: lite.Db, sql: str, values: Vec<lite.Val>) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    try {
+        db.change(sql, values)?
+        .None
+    } catch {
+        lite.Refused { code, why, name } => {
+            if code & 0xFF != CONSTRAINT && code != ANY_ERROR { fail lite.Refused { code, why, name } }
+            .Some(why)
+        }
+    }
+}
+
+const ANY_ERROR: i32 = 1
+
+fn Generator.sample<T: std.Clone>(mut g: Generator, all: Vec<T>) -> Vec<T> {
+    let out = all.clone()
+    for i in 0..out.len() {
+        let j = i + g.chance.below(out.len() - i)
+        let one = out[i].clone()
+        out[i] = out[j].clone()
+        out[j] = one
+    }
+    out
+}
+
+fn Generator.draw(mut g: Generator, t: u64, mut row: Map<str, lite.Val>, names: Vec<str>, target: Option<Target>) {
+    let fixed = ""
+    for name in names {
+        let is_aimed = false
+        if target is .Some(one) {
+            if one.column == name {
+                is_aimed = true
+                if one.value is .This(value) {
+                    row.insert(name.clone(), value.clone())
+                    fixed = name.clone()
+                    continue
+                }
+            }
+        }
+        let value: lite.Val = if g.known[t].number == .Some(name.clone()) { .Int(1 + g.chance.below((g.rows * 40).to_u64()).to_i64()) } else { g.value(t, name, row, !is_aimed) }
+        row.insert(name.clone(), value)
+    }
+    for r in g.known[t].table.references.clone() { // several columns that together point to one row
+        if r.columns.len() == 1 || !names.any({ name => r.columns.contains(name) }) || r.columns.contains(fixed) { continue }
+        if r.columns.any({ name => (row.lookup(name) ?? .Null) == lite.Val.Null }) { continue }
+        if g.one_there(r) is .Some(values) { for i in 0..values.len() { row.insert(r.columns[i].clone(), values[i].clone()) } }
+    }
+}
+
+/// The values of any row that this reference can point to.
+fn Generator.one_there(mut g: Generator, r: Reference) -> Option<Vec<lite.Val>> {
+    let .Some(all) = g.there.get_view(place(r.table, r.to)) else { return .None }
+    if all.is_empty() { return .None }
+    .Some(all[g.chance.below(all.len())].clone())
+}
+
+fn Generator.value(mut g: Generator, t: u64, name: str, row: Map<str, lite.Val>, optional: bool) -> lite.Val {
+    let .Some(column) = g.known[t].table.column(name) else { return .Null }
+    let (kind, required) = (column.type_.clone(), column.required)
+    if optional && !required && g.chance.unit() < 0.45 { return .Null }
+    let points = false
+    for r in g.known[t].table.references.clone() {
+        if r.columns.contains(name) { points = true }
+        if r.columns != [name.clone()] { continue }
+        if r.table == g.known[t].table.name {
+            let own = row.lookup(r.to[0]) ?? .Null
+            if own != lite.Val.Null && g.chance.unit() < 0.4 { return own } // it points to itself
+        }
+        if g.one_there(r) is .Some(values) { return values[0].clone() }
+    }
+    let listed = g.known[t].listed.lookup(name) ?? []
+    if !listed.is_empty() && g.chance.unit() < 0.95 { return listed[g.chance.below(listed.len())].clone() }
+    let named = g.known[t].named.lookup(name) ?? []
+    if !named.is_empty() && g.chance.unit() < 0.3 { return named[g.chance.below(named.len())].clone() }
+    if g.known[t].json.contains(name) { return .Text(JSONS[g.chance.below(JSONS.len())].clone()) }
+    if kind == "ANY" { kind = ["TEXT", "INTEGER", "REAL", "BLOB"][g.chance.below(4)].clone() }
+    if kind is "INTEGER" | "INT" && (points || g.known[t].table.key.contains(name)) && g.chance.unit() < 0.95 {
+        return .Int(g.chance.below((g.rows * 40 + 5).to_u64()).to_i64() - 5)
+    }
+    if kind == "TEXT" && g.chance.unit() >= 0.6 {
+        let text = ""
+        for _ in 0..1 + g.chance.below(11) {
+            let c = if g.chance.below(2) == 0 { 32 + g.chance.below(95) } else { 0xA0 + g.chance.below(0x2FFF - 0xA0) }
+            text.push(std.text.from_scalar(c.to_u32()))
+        }
+        return .Text(text)
+    }
+    g.unusual(t, name, kind)
+}
+
+/// One after the other, so that each column gets all of them.
+fn Generator.unusual(mut g: Generator, t: u64, name: str, kind: str) -> lite.Val {
+    let what = "$name $kind"
+    let left = g.known[t].left.lookup(what) ?? []
+    if left.is_empty() { left = g.sample(unusual_of(kind)) }
+    let one = left.pop() ?? .Null
+    g.known[t].left.insert(what, left)
+    one
+}
+
+priv fn unusual_of(kind: str) -> Vec<lite.Val> {
+    match kind {
+        "INTEGER" | "INT" => [.Int(one) for one in NUMBERS]
+        "REAL" => [.Real(0.0), .Real(-0.0), .Real(1.0), .Real(1.5), .Real(0.1), .Real(1e308), .Real(-1e-308), .Real(std.f64.exp(1000.0))]
+        "BLOB" => [.Bytes([]), .Bytes([0]), .Bytes(b"text"), .Bytes([0xFF, 0xFE])]
+        _ => {
+            let all: Vec<lite.Val> = [.Text(one.clone()) for one in TEXTS]
+            all.push(.Text("x".repeat(LONG)))
+            all
+        }
+    }
+}
+
+// ---- references to missing rows -------------------------------------------------------------------------------------
+
+/// Points every reference to a row that exists. A row goes only when that isn't possible.
+fn Generator.mend(mut g: Generator) needs { lite.Sqlite } fails { lite.Refused } {
+    g.look_again("")?
+    let turn: u64 = 0
+    while !g.db.rows("SELECT 1 FROM pragma_foreign_key_check LIMIT 1", [])?.is_empty() {
+        for t in 0..g.known.len() {
+            for r in g.known[t].table.references.clone() { g.mend_reference(t, r, turn < 10)? } // so that it ends even when they go in circles
+        }
+        turn += 1
+    }
+}
+
+fn Generator.mend_reference(mut g: Generator, t: u64, r: Reference, points: bool) needs { lite.Sqlite } fails { lite.Refused } {
+    let name = g.known[t].table.name.clone()
+    let table = store.in_quotes(name)
+    let key = [store.in_quotes(one) for one in g.known[t].key()]
+    let where_ = std.text.join(["$one = ?" for one in key], " AND ")
+    let columns = [store.in_quotes(one) for one in r.columns]
+    let same = std.text.join(["o.${store.in_quotes(r.to[i])} = t.${columns[i]}" for i in 0..columns.len()], " AND ")
+    let there = std.text.join(["t.$one IS NOT NULL" for one in columns], " AND ")
+    let lost = g.db.rows("SELECT ${std.text.join(["t.$one" for one in key], ", ")} FROM $table t WHERE $there AND NOT EXISTS (SELECT 1 FROM ${store.in_quotes(r.table)} o WHERE $same)", [])?
+    let change = "UPDATE $table SET ${std.text.join(["$one = ?" for one in columns], ", ")} WHERE $where_"
+    for row in lost {
+        let is_mended = false
+        for values in if points { g.sample(g.there.lookup(place(r.table, r.to)) ?? []) } else { [] } {
+            let all = values.clone()
+            all.append_move(row.values.clone())
+            if refusal(g.db, change, all)?.is_none() {
+                is_mended = true
+                break
+            }
+        }
+        if !is_mended { g.db.change("DELETE FROM $table WHERE $where_", row.values.clone())? }
+    }
+    if !lost.is_empty() { g.look_again(name)? }
+}
+
+/// Which values references can point to in this table, or in all when it's empty.
+fn Generator.look_again(mut g: Generator, table: str) needs { lite.Sqlite } fails { lite.Refused } {
+    for t in 0..g.known.len() {
+        for r in g.known[t].table.references.clone() {
+            if table != "" && r.table != table { continue }
+            let names = std.text.join([store.in_quotes(one) for one in r.to], ", ")
+            let rows = g.db.rows("SELECT $names FROM ${store.in_quotes(r.table)}", [])?
+            g.there.insert(place(r.table, r.to), [row.values.clone() for row in rows])
+        }
+    }
+}
+
+// ---- what a schema says about its values ----------------------------------------------------------------------------
+
+/// The columns that a refusal is about, or all when it doesn't say.
+priv fn named_by(k: Known, message: str) -> Vec<str> {
+    let at = message.find("constraint failed: ") catch { NotFound { .. } => return [one.name.clone() for one in k.columns] }
+    let what = message[at + "constraint failed: ".len()..].clone()
+    let found = k.refusals.lookup(what) ?? k.refusals.lookup(store.joined(store.tokens(what))) ?? []
+    if found.is_empty() { [one.name.clone() for one in k.columns] } else { found }
+}
+
+/// Those that are written. A calculated one stands for what it's calculated from.
+priv fn columns_in(table: Table, words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in words {
+        if word.byte(0) == '\'' { continue }
+        for column in table.columns {
+            if !std.text.eq_ignore_ascii_case(column.name, store.name_in(word)) { continue }
+            let found: Vec<str> = if column.formula is .Some(formula) { columns_in(table, store.tokens(formula)) } else { [column.name.clone()] }
+            for one in found { if !out.contains(one) { out.push(one.clone()) } }
+        }
+    }
+    out
+}
+
+fn Known.is_refused(mut k: Known, message: str, columns: Vec<str>) {
+    let all = k.refusals.lookup(message) ?? []
+    for one in columns { if !all.contains(one) { all.push(one.clone()) } }
+    k.refusals.insert(message.clone(), all)
+}
+
+priv fn known(db: lite.Db, table: Table) -> Known needs { lite.Sqlite } {
+    let k = Known { table: table.clone(), columns: table.columns.filter({ one => !one.generated }), number: number_of(table) }
+    k.is_refused(together(table, table.key), table.key)
+    if k.number is .Some(number) { k.is_refused("${table.name}.rowid", [number.clone()]) }
+    for column in table.columns { if column.formula.is_some() { k.is_refused(together(table, [column.name.clone()]), columns_in(table, [column.name.clone()])) } }
+    for one in table.unique {
+        let words = [store.in_quotes(name) for name in one.columns]
+        if one.where_ is .Some(condition) { words.append_move(store.tokens(condition)) }
+        k.is_refused(together(table, one.columns), columns_in(table, words))
+    }
+    for rule in table.rules { k.learn(db, rule) }
+    for column in k.columns.clone() {
+        if k.listed.lookup(column.name) is .Some(all) {
+            let once: Vec<lite.Val> = []
+            for one in all { if !once.contains(one) { once.push(one.clone()) } }
+            for one in once { if one != lite.Val.Null { k.targets.push(Target { column: column.name.clone(), value: .This(one.clone()) }) } }
+            k.listed.insert(column.name.clone(), once)
+        }
+        if !column.required && !table.key.contains(column.name) {
+            k.targets.push(Target { column: column.name.clone(), value: .Something })
+            k.targets.push(Target { column: column.name.clone(), value: .This(.Null) })
+        }
+    }
+    k
+}
+
+/// As SQLite names columns in a refusal.
+priv fn together(table: Table, columns: Vec<str>) -> str { std.text.join(["${table.name}.$one" for one in columns], ", ") }
+
+fn Known.learn(mut k: Known, db: lite.Db, rule: Rule) needs { lite.Sqlite } {
+    let words = store.tokens(rule.text)
+    let about = columns_in(k.table, words)
+    k.is_refused(rule.name ?? rule.text, about)
+    for word in words {
+        if word.byte(0) != '\'' && !std.text.is_ascii_digit(word.byte(0)) { continue }
+        for value in constants(db, word) {
+            for column in k.columns { if about.contains(column.name) && can_have(column, value) { k.named.push_entry(column.name.clone(), value.clone()) } }
+        }
+    }
+    for at in 0..words.len() - 1 {
+        if words[at + 1] != "(" { continue }
+        let inside = words.view_of()[at + 2..closing_of(words, at + 1)]
+        if std.text.ascii_lower_str(words[at]).starts_with("json") { for name in columns_in(k.table, inside) { k.json.insert(name.clone()) } }
+        if at == 0 || !is_word(words[at], "IN") { continue }
+        for column in k.columns {
+            if std.text.eq_ignore_ascii_case(column.name, store.name_in(words[at - 1])) { for value in listed_in(db, inside) { k.listed.push_entry(column.name.clone(), value.clone()) } }
+        }
+    }
+}
+
+priv fn can_have(column: Column, value: lite.Val) -> bool {
+    match column.type_ {
+        "TEXT" => value is .Text(_)
+        "INTEGER" | "INT" => value is .Int(_)
+        "REAL" => value is .Real(_)
+        "BLOB" => value is .Bytes(_)
+        _ => true
+    }
+}
+
+/// The fixed values of a list. What is calculated from columns isn't one.
+priv fn listed_in(db: lite.Db, words: [str]) -> Vec<lite.Val> needs { lite.Sqlite } {
+    let out: Vec<lite.Val> = []
+    let (first, depth): (u64, i64) = (0, 0)
+    for at in 0..words.len() + 1 {
+        if at < words.len() && words[at] == "(" { depth += 1 }
+        if at < words.len() && words[at] == ")" { depth -= 1 }
+        if at < words.len() && (words[at] != "," || depth != 0) { continue }
+        out.append_move(constants(db, store.joined(words[first..at])))
+        first = at + 1
+    }
+    out
+}
+
+priv fn constants(db: lite.Db, sql: str) -> Vec<lite.Val> needs { lite.Sqlite } {
+    let rows = db.rows("SELECT $sql", []) catch { lite.Refused { .. } => return [] }
+    if rows.is_empty() { [] } else { rows[0].values.clone() }
+}

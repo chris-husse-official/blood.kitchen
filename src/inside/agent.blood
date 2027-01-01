@@ -1,0 +1,281 @@
+/// Starts an agent through ACPX and passes on everything it says: `agent <effort, or ''> <what ACPX needs for it>…`
+///
+/// The swarm says what the agent is asked. After each turn it says how it goes on: with another request, or not at all. With
+/// the variable SWARM_GOES_ON, its session was put back into the home of this container, and goes on. Meanwhile the
+/// commands `swarm` of the agent come in at a socket of this container, and their answers go back there.
+///
+/// Its input and output are the channel to the swarm. When that ends, nobody needs the agent any more.
+namespace inside.agent
+
+const SESSION: str = "run"
+const LIMIT: u64 = 8 << 20 // bytes of a request
+const AT_ONCE: u64 = 20 // requests of one run
+const PIECE: u64 = 65536
+
+/// Somebody who uses the command `swarm`. `asks`: the number of its question, or 0 as long as that isn't complete.
+struct Client { fd: i32, got: Vec<u8>, asks: i64 }
+
+struct State {
+    listener: i32
+    clients: Vec<Client>
+    /// The start of a line that the swarm sends.
+    heard: Vec<u8>
+    /// Of the last question.
+    number: i64
+    /// The answer to a question of this program itself.
+    answer: Option<(i64, std.json.Value)>
+}
+
+/// The swarm is gone.
+@derive(Copy)
+struct Gone {}
+
+pub fn run(words: Vec<str>) -> u8 needs { sys.Processes, sys.Linux, inside.Linux, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if words.is_empty() { return inside.says_wrong("usage: inside agent <effort> <agent>…") }
+    let path = std.sys.Env.var("SWARM_SOCKET") ?? ""
+    let listener = provide { std.mem.Arena } {
+        let place = std.ffi.CStr.from_bytes(sys.bytes_of(path)) catch { std.Malformed { .. } => return inside.says_wrong("it has no socket") }
+        inside.Linux.listen(place) catch { std.os.Errno { code } => return inside.says_wrong("$path: ${std.os.Errno { code }.message()}") }
+    }
+    let s = State { listener, clients: [], heard: [], number: 0, answer: .None }
+    let _ = sys.Linux.never_waits(0) ?? 0
+    try {
+        s.turns(words[0], words.slice(1, words.len()))?
+        0
+    } catch { Gone { .. } => 1 }
+}
+
+priv fn State.turns(mut s: State, effort: str, agent: Vec<str>) needs { sys.Processes, sys.Linux, inside.Linux, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Gone } {
+    let acpx: Vec<str> = ["acpx", "--approve-all", "--format", "json", "--json-strict"]
+    acpx.append_cloned(agent)
+    let is_new = (std.sys.Env.var("SWARM_GOES_ON") ?? "").is_empty()
+    let code = if is_new { s.runs(acpx, ["sessions", "new", "--name", SESSION.clone()], "")? } else { 0 }
+    if code == 0 && !effort.is_empty() && is_new { // one that goes on has it already
+        code = s.runs(acpx, ["set", "effort", effort.clone(), "-s", SESSION.clone()], "")?
+    }
+    let request = word(s.asks("\"verb\":\"request\"")?, "text")
+    while true {
+        if code == 0 { code = s.runs(acpx, ["prompt", "-s", SESSION.clone(), "-f", "-"], request)? }
+        let answer = s.asks("\"verb\":\"turn-ended\",\"code\":$code")?
+        if answer.get_view("ends") is .Some(ends) && (ends.as_bool() ?? false) { return }
+        request = word(answer, "text")
+    }
+}
+
+priv fn word(group: std.json.Value, name: str) -> str {
+    let .Some(found) = group.get_view(name) else { return "" }
+    (found.as_str() ?? "").clone()
+}
+
+/// A question of this program itself, which waits for the answer.
+priv fn State.asks(mut s: State, what: str) -> std.json.Value needs { sys.Linux, inside.Linux } fails { Gone } {
+    s.number += 1
+    let number = s.number
+    tell("{\"ask\":$number,$what}")?
+    while true {
+        if std.mem.take(mut s.answer) is .Some(got) && got.0 == number { return got.1.clone() }
+        let _ = s.waits(-1)?
+    }
+    .Null
+}
+
+/// Runs ACPX with this as its input, and gives back its exit code.
+priv fn State.runs(mut s: State, acpx: Vec<str>, more: Vec<str>, text: str) -> i32 needs {
+    sys.Processes
+    sys.Linux
+    inside.Linux
+    std.sys.Fs
+    std.sys.Env
+    std.sys.Process
+    std.sys.Clock
+} fails { Gone } {
+    let words = acpx.clone()
+    words.append_cloned(more)
+    let reads = -1i32
+    let writes = -1i32
+    let _ = sys.Linux.pipe(mut reads, mut writes) ?? return 127
+    defer sys.Linux.close(reads)
+    // from a file, so that nobody has to write it while its output is read
+    let given = in_file(text)
+    defer sys.Linux.close(given)
+    let c = sys.Command { words, variables: sys.all_variables(), input: if given < 0 { .Nothing } else { .From(given) }, output: .Into(writes), errors: .WithOutput }
+    let running = sys.Processes.start(c) catch {
+        sys.NotStarted { why, .. } => {
+            sys.Linux.close(writes)
+            tell("{\"line\":${std.json.encode(why)}}")?
+            return 127
+        }
+    }
+    sys.Linux.close(writes)
+    s.reads_all(reads) catch {
+        Gone { .. } => {
+            let _ = running.kill()
+            fail Gone {}
+        }
+    }
+    running.done().code
+}
+
+/// Passes on what the agent says, until its output ends.
+priv fn State.reads_all(mut s: State, output: i32) needs { sys.Linux, inside.Linux } fails { Gone } {
+    let begun: Vec<u8> = []
+    let piece: Vec<u8> = Vec.filled<u8>(PIECE, 0)
+    while true {
+        if !s.waits(output)? { continue }
+        let size = (sys.Linux.read(output, mut piece) ?? 0).to_u64()
+        if size == 0 { break }
+        let from = 0u64
+        for i in 0..size {
+            if piece[i] != '\n' { continue }
+            begun.append_copy(piece.slice(from, i))
+            line(begun)?
+            begun.clear()
+            from = i + 1
+        }
+        begun.append_copy(piece.slice(from, size))
+    }
+    if !begun.is_empty() { line(begun)? }
+}
+
+/// A file with this text that has no name any more, by its number. Below 0: there is none, and no text.
+priv fn in_file(text: str) -> i32 needs { sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if text.is_empty() { return -1 }
+    let path = sys.beside(sys.temporary(sys.all_variables()), "request")
+    try {
+        sys.write_new(path, std.bytes.of_str(text), 0o600)?
+        let file = std.os.into_raw(std.sys.Fs.open(path, .Read)?)
+        sys.remove_file(path) ?? ()
+        file
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+// ---- the channel ----------------------------------------------------------------------------------------------------
+
+/// What the agent said, without the end of the line. Bytes that are no text become a sign.
+priv fn line(said: Vec<u8>) needs { sys.Linux } fails { Gone } { tell("{\"line\":${std.json.encode(std.text.from_utf8_lossy(said))}}")? }
+
+/// A line for the swarm.
+priv fn tell(text: str) needs { sys.Linux } fails { Gone } {
+    let all = std.bytes.of_str("$text\n")
+    let at = 0u64
+    while at < all.len() {
+        at += try { sys.Linux.write(1, all.view_of()[at..all.len()])?.to_u64() } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail Gone {} }
+                let ready = 0u32
+                let _ = sys.Linux.wait([], 1, -1, mut ready) ?? 0
+                0
+            }
+        }
+    }
+}
+
+/// Waits until something happens, or so many milliseconds, and deals with what the swarm and the agent's commands said.
+/// Whether there is something to read at `also`, too.
+priv fn State.waits(mut s: State, also: i32) -> bool needs { sys.Linux, inside.Linux } fails { Gone } {
+    let reads: Vec<i32> = [0, if s.clients.len() < AT_ONCE { s.listener } else { -1 }, also]
+    for one in s.clients { reads.push(one.fd) }
+    let ready = 0u32
+    let _ = sys.Linux.wait(reads, -1, -1, mut ready) ?? 0
+    if ready & 1 != 0 { s.hears()? }
+    // one can have left the list just now, with its answer
+    for i in 3..reads.len() {
+        if ready >> i.to_u32() & 1 == 0 { continue }
+        if s.clients.find_index({ one => one.fd == reads[i] }) is .Some(at) { s.is_told(at)? }
+    }
+    if ready & 2 != 0 && (try inside.Linux.accept(s.listener)).ok() is .Some(fd) { s.clients.push(Client { fd, got: [], asks: 0 }) }
+    ready & 4 != 0
+}
+
+/// Answers of the swarm.
+priv fn State.hears(mut s: State) needs { sys.Linux } fails { Gone } {
+    let piece: Vec<u8> = Vec.filled<u8>(PIECE, 0)
+    let size = try { sys.Linux.read(0, mut piece)?.to_u64() } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return }
+            fail Gone {}
+        }
+    }
+    if size == 0 { fail Gone {} }
+    for i in 0..size {
+        if piece[i] != '\n' {
+            s.heard.push(piece[i])
+            continue
+        }
+        let line = s.heard_line()
+        let it = std.json.Value.parse(line) ?? continue
+        let to = if it.get_view("to") is .Some(number) { number.as_i64() ?? 0 } else { 0 }
+        let client = s.clients.find_index { one => one.asks == to && to > 0 }
+        if client is .Some(at) { s.answers(at, line) } else { s.answer = .Some((to, it)) }
+    }
+}
+
+/// The answer for a command, which ends its connection.
+priv fn State.answers(mut s: State, at: u64, line: str) needs { sys.Linux } {
+    let fd = s.clients[at].fd
+    let all = std.bytes.of_str("$line\n")
+    let from = 0u64
+    while from < all.len() {
+        from += try { sys.Linux.write(fd, all.view_of()[from..all.len()])?.to_u64() } catch {
+            std.os.Errno { code } => {
+                let ready = 0u32
+                if code != std.os.EAGAIN || (sys.Linux.wait([], fd, 1000, mut ready) ?? 0) == 0 { break } // it doesn't wait for it any more
+                0
+            }
+        }
+    }
+    s.leaves(at)
+}
+
+priv fn State.leaves(mut s: State, at: u64) needs { sys.Linux } {
+    sys.Linux.close(s.clients[at].fd)
+    let _ = s.clients.remove(at) ?? return
+}
+
+/// What a command `swarm` asks, a line of JSON.
+priv fn State.is_told(mut s: State, at: u64) needs { sys.Linux } fails { Gone } {
+    let piece: Vec<u8> = Vec.filled<u8>(PIECE, 0)
+    let size = try { sys.Linux.read(s.clients[at].fd, mut piece)?.to_u64() } catch { std.os.Errno { code } => if code == std.os.EAGAIN { return } else { 0 } }
+    if size == 0 || s.clients[at].asks > 0 { // it's gone, or says more than one line
+        if size == 0 { s.leaves(at) }
+        return
+    }
+    for i in 0..size {
+        if piece[i] == '\n' {
+            let line = s.clients[at].said()
+            return s.passes_on(at, line)?
+        }
+        s.clients[at].got.push(piece[i])
+    }
+    if s.clients[at].got.len() > LIMIT { s.answers(at, refusal("That's too long, ${LIMIT >> 20} MB are allowed")) }
+}
+
+priv fn State.passes_on(mut s: State, at: u64, line: str) needs { sys.Linux } fails { Gone } {
+    let it = std.json.Value.parse(line) catch { std.json.Bad { .. } => .Null }
+    let is_whole = (it.get_view("verb") is .Some(verb) && verb.is_str()) && (it.get_view("words") is .Some(words) && words.is_array())
+    if !is_whole {
+        s.answers(at, refusal("That isn't a request. Use the command `swarm`"))
+        return
+    }
+    s.number += 1
+    s.clients[at].asks = s.number
+    let files = if it.get_view("files") is .Some(files) { files.encode() } else { "{}" }
+    let verb = if it.get_view("verb") is .Some(one) { one.encode() } else { "" }
+    let words = if it.get_view("words") is .Some(one) { one.encode() } else { "" }
+    tell("{\"ask\":${s.number},\"verb\":$verb,\"words\":$words,\"files\":$files}")?
+}
+
+/// The line that is whole now.
+priv fn State.heard_line(mut s: State) -> str {
+    let line = std.text.from_utf8_lossy(s.heard)
+    s.heard = []
+    line
+}
+
+priv fn Client.said(mut c: Client) -> str {
+    let line = std.text.from_utf8_lossy(c.got)
+    c.got = []
+    line
+}
+
+priv fn refusal(text: str) -> str { "{\"ok\":false,\"text\":${std.json.encode(text)},\"ends\":false}" }

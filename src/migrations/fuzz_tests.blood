@@ -1,0 +1,110 @@
+/// The generator of fuzzed databases: what it reaches, and that it says so when it doesn't.
+namespace migrations
+
+priv fn made_with(schema: str, seed: u64) -> lite.Db needs { lite.Sqlite } fails { lite.Refused, NotReached, Refused } {
+    let db = lite.open(":memory:")?
+    errdefer db.close()
+    fill(db, schema, seed, ROWS)?
+    db
+}
+
+/// All values of all tables.
+priv fn all_values(db: lite.Db, schema: str) -> Vec<lite.Val> needs { lite.Sqlite } fails { lite.Refused, Refused } {
+    let out: Vec<lite.Val> = []
+    for name in tables(schema)?.keys() { for row in db.rows("SELECT * FROM ${store.in_quotes(name)}", [])? { out.append_move(row.values.clone()) } }
+    out
+}
+
+@tag("slow", "migrations")
+test "our schema is filled completely" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let schema = our_schema()?
+        for seed in 1..9 {
+            let db = made_with(schema, seed)?
+            defer db.close()
+            for name in tables(schema)?.keys() { assert !said(db, "SELECT 1 FROM ${store.in_quotes(name)} LIMIT 1")?.is_empty() }
+            assert said(db, "PRAGMA foreign_key_check")?.is_empty() && said(db, "PRAGMA integrity_check")? == ["ok"]
+            assert is_same(store.shape(db)?, shape_of(schema)?) // the triggers are back
+        }
+    }
+}
+
+@tag("slow")
+test "every target is named when it isnt reached" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let never = """
+            CREATE TABLE wish (id INTEGER PRIMARY KEY, size INTEGER NOT NULL CHECK (size > 5 AND size < 5)) STRICT;
+            CREATE TABLE plan (
+              id INTEGER PRIMARY KEY,
+              kind TEXT NOT NULL CHECK (kind IN ('a', 'b') AND kind <> 'b'),
+              color TEXT NOT NULL CHECK (color NOT IN ('red')),
+              gone TEXT CHECK (gone IS NULL),
+              there TEXT CHECK (there IS NOT NULL)
+            ) STRICT;
+            """
+        let db = lite.open(":memory:")?
+        defer db.close()
+        let missed: Vec<str> = try {
+            fill(db, never, 1, 5)?
+            []
+        } catch { NotReached { targets } => targets, _ => ? }
+        assert missed == [
+            "wish has no rows. The last one was refused: CHECK constraint failed: size > 5 AND size < 5"
+            "plan.kind is never 'b'", "plan.gone is always NULL", "plan.there is never NULL"
+        ]
+    }
+}
+
+test "the same seed gives the same database" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let all: Vec<Vec<lite.Val>> = []
+        for seed in [1u64, 1, 2] {
+            let db = made_with(SMALL, seed)?
+            defer db.close()
+            all.push(all_values(db, SMALL)?)
+        }
+        assert all[0] == all[1] && all[1] != all[2]
+    }
+}
+
+test "the generator knows no table of ours" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let source = sys.read_text(here().at("src/migrations/fuzz.blood"))?
+        for name in tables(our_schema()?)?.keys() { assert !(name.contains("_") && source.contains(name)) }
+    }
+}
+
+@tag("slow")
+test "unusual values occur" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let schema = our_schema()?
+        let db = made_with(schema, 1)?
+        defer db.close()
+        let (is_empty, has_nul, has_emoji, is_long, is_most, is_least) = (false, false, false, false, false, false)
+        for value in all_values(db, schema)? {
+            if value is .Text(text) {
+                if text == "" { is_empty = true }
+                if text.contains("\0") { has_nul = true }
+                if text.contains("😀") { has_emoji = true }
+                if text.len() > 4000 { is_long = true }
+            }
+            if value == .Int(9223372036854775807) { is_most = true }
+            if value == .Int(-9223372036854775807 - 1) { is_least = true }
+        }
+        assert is_empty && has_nul && has_emoji && is_long && is_most && is_least
+        let fact = made_with("CREATE TABLE fact (id INTEGER PRIMARY KEY, value ANY) STRICT;", 1)?
+        defer fact.close()
+        // a REAL column has none: SQLite saves it as 0 there
+        assert said(fact, "SELECT value FROM fact WHERE typeof(value) = 'real'")?.contains("-0.0")
+    }
+}
+
+test "new seeds are only used when asked for" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } { assert seeds() == [1, 2, 3] }
+        provide { std.sys.Env.Overlay(patched([("MIGRATION_SEEDS", "new")])?) } {
+            let (one, other) = (seeds(), seeds())
+            assert one.len() == 5 && one[..3] == [1, 2, 3] && one != other
+        }
+    }
+}

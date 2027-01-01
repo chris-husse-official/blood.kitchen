@@ -1,0 +1,210 @@
+/// The same as in `tests.github`, but over HTTP, with a server on this machine in a thread of its own.
+namespace tests.hub_http
+
+const SHOP: str = "shop"
+
+priv fn fake<T>(work: (mut tests.hub_fake.State) -> T from { work }) -> T needs { tests.hub_fake.Held } { tests.hub_fake.tell(work) }
+
+/// What is there for both sides.
+bundle Around = {
+    std.sys.SystemFs, std.sys.SystemEnv, lite.Sqlite, std.sys.Clock.Test, tests.hub_git.Git.Memory, tests.hub_fake.Held.Here, lite.sign.Openssl
+    lite.web.Curl, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks
+}
+
+bundle Both = {
+    std.sys.Fs, std.sys.Env, lite.Sqlite, std.sys.Clock, std.sys.Clock.TestControl, tests.hub_git.Git, tests.hub_fake.Held, lite.sign.Openssl
+    lite.web.Curl, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.r#test.Asserts
+}
+
+/// Does this with the server. Gives back what went wrong, or nothing.
+priv fn over_http(what: str) -> str needs { Both } fails { std.sys.IoError } {
+    let server = lite.serve.open()?
+    defer server.close()
+    let port = server.port
+    scope {
+        let serves = fork { tests.hub_there.serves_all(server) }
+        let wrong = said_of(what, port)
+        fake() { mut f => f.is_over = true }
+        std.tasks.Task.join_ok(move serves)
+        wrong
+    }
+}
+
+priv fn said_of(what: str, port: u16) -> str needs { Both } {
+    try {
+        provide { sys.NoPoints, lite.web.Web.At(port), hub.api.SignIn.Fixed, hub.Remote.Fake, hub.MergeRequests.Here, tests.hub_suite.People.There } {
+            tests.hub_suite.begin()
+            match what {
+                "headers" => headers()?
+                "news and logs" => news_and_logs()?
+                "half an answer" => half_an_answer()?
+                _ => tests.hub_suite.run(what)?
+            }
+        }
+        ""
+    } catch {
+        lite.Refused { why, .. } => why.clone()
+        std.sys.IoError { path, .. } => path.clone()
+        e => e.why()
+    }
+}
+
+@tag("slow")
+test "all that a service of merge requests has to do works over http" {
+    let all = [
+        "opening twice is one request"
+        "opening with the same id updates it"
+        "merging twice is one merge"
+        "a merge that main has already is noted once"
+        "it doesnt merge onto another main"
+        "listen goes on where it stopped"
+        "news says which epic its about"
+        "a reply is there once and is no news"
+        "what was never opened cant be merged"
+        "landed says what main became"
+        "closing twice is closing once"
+        "a draft is no epics request"
+        "without a check there is none"
+        "nothing is required by default"
+        "no approvals can be renewed"
+    ]
+    for name in all { provide { Around } { assert over_http(name)? == "" } }
+}
+
+@tag("slow")
+test "github is asked with these headers and no others" { provide { Around } { assert over_http("headers")? == "" } }
+
+priv fn headers() needs { tests.hub_there.Used } fails { hub.Failed, lite.Refused } {
+    let _ = tests.hub_suite.open(1)?
+    let its = fake() { mut f =>
+        for one in f.asked { if one.verb == "POST" { return ["${h.0}: ${h.1}" for h in one.headers if h.0 != "Host" && h.0 != "Content-Length"] } }
+        Vec.new<str>()
+    }
+    its.sort()
+    assert its == ["Accept: */*", "Authorization: token ${tests.hub_fake.TOKEN}", "Content-Type: application/json", "User-Agent: swarm.cafe"]
+}
+
+@tag("slow")
+test "pages, tags, logs and news come over http" { provide { Around } { assert over_http("news and logs")? == "" } }
+
+priv fn news_and_logs() needs { tests.hub_there.Used } fails { hub.Failed, lite.Refused } {
+    let _ = tests.hub_suite.open(1)?
+    for n in 0..5 { let _ = fake() { mut f => f.comment("bob", 1, "Number $n: ñ") } }
+    let log = ""
+    for n in 0..30000 { log.push("2026-12-27T10:00:00.1234567Z line $n\n") }
+    let commit = tests.hub_suite.work(1)
+    let _ = fake() { mut f => f.check("check", commit, "failure", log, true) }
+    assert tests.hub_suite.news()? == [tests.hub_suite.said("bob", "Number $n: ñ") for n in 0..5]
+    let text = hub.MergeRequests.log(SHOP, commit)?
+    assert text.contains("line 29999") // from another host, without our sign-in
+    assert fake() { mut f => f.went_wrong } == 0
+    fake() { mut f => f.asked = [] }
+    assert tests.hub_suite.news()?.len() == 5
+    let anew = fake() { mut f => ["${one.path} ${one.query} ${one.status}" for one in f.asked if one.path.ends_with("/comments") && one.status != 304] }
+    assert std.text.join(anew, ", ") == ""
+}
+
+@tag("slow")
+test "half an answer over http is none" { provide { Around } { assert over_http("half an answer")? == "" } }
+
+priv fn half_an_answer() needs { tests.hub_there.Used } fails { hub.Failed, lite.Refused } {
+    let _ = tests.hub_suite.open(1)?
+    let commit = tests.hub_suite.work(1)
+    let _ = fake() { mut f => f.check("check", commit, "failure", "line 1\n", true) }
+    tests.hub_there.Swarm.look()?
+    fake() { mut f => f.cuts_off_logs = true }
+    let said = tests.hub_there.tried(.Log)
+    assert tests.hub_there.is_away(said) && said.contains("log")
+    fake() { mut f => f.cuts_off_logs = false }
+    assert tests.hub_there.tried(.Log).contains("line 1")
+    fake() { mut f => f.cuts_off = true }
+    for what in [tests.hub_there.Do.Merge, tests.hub_there.Do.Look] { assert tests.hub_there.is_away(tests.hub_there.tried(what)) }
+    fake() { mut f => f.cuts_off = false }
+    assert tests.hub_there.tried(.Merge).starts_with("as ")
+}
+
+// ---- its thread -----------------------------------------------------------------------------------------------------
+
+priv fn keeps_looking(g: hub.github.GitHub, file: str) needs { lite.web.Web, lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused } {
+    let own = hub.heard.open(file, SHOP) catch { std.sys.IoError { .. } => return, _ => ? }
+    defer own.close()
+    provide { sys.NoPoints, hub.api.SignIn.Fixed } { hub.github.keep_looking(g, own, SHOP) }
+}
+
+/// That it waits for an approval, and whatever is said there, is news soon after the thread was woken.
+priv fn hears_from_it(g: hub.github.GitHub) -> str needs { hub.MergeRequests, tests.hub_fake.Held, tests.hub_git.Git, std.sys.Clock } {
+    try {
+        tests.hub_suite.begin()
+        fake() { mut f => f.required_approvals = 1 }
+        let given = hub.Opening { title: "An epic", text: "", commit: tests.hub_suite.work(1), base: tests.hub_suite.first() }
+        let _ = hub.MergeRequests.open(SHOP, "epic-1", 1, given)?
+        let until = std.sys.Clock.now() + 30000000000
+        for n in 1u64..4 { // opening it has woken the thread by itself
+            if n > 1 {
+                let _ = fake() { mut f => f.comment("bob", 1, "Number $n") }
+                g.wake(SHOP)
+            }
+            while hub.MergeRequests.listen("github", 0)?.len() < n && std.sys.Clock.now() < until { std.time.sleep(std.time.millis(5)) }
+        }
+        "${hub.MergeRequests.listen("github", 0)?.len()}"
+    } catch { lite.Refused { why, .. } => why.clone(), e => e.why() }
+}
+
+/// It has its own connection to the file, and it really waits.
+@tag("slow")
+test "its thread looks until it's stopped" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, lite.Sqlite, std.sys.Clock.Live, tests.hub_git.Git.Memory, tests.hub_fake.Held.Here, lite.sign.Openssl
+        std.tasks.PoolTasks, lite.web.Web.Fake, hub.api.SignIn.Fixed, hub.Remote.Fake
+    } {
+        std.r#test.with_temp_dir("hub") { folder =>
+            let file = std.path.join(folder, "github.db")
+            let g = hub.github.GitHub.new(tests.hub_there.where_it_is(), tests.hub_there.repositories())
+            defer g.close()
+            let h = hub.heard.open(file, SHOP)?
+            defer h.close()
+            scope {
+                let looks = fork { keeps_looking(g, file)? }
+                let heard = provide { sys.NoPoints, hub.MergeRequests.GitHub(g, h) } { hears_from_it(g) }
+                g.stop()
+                std.tasks.Task.join(move looks)?
+                assert heard == "3"
+            }
+        }?
+    }
+}
+
+/// Asks for it as a browser does, and gives back the whole answer.
+priv fn visits(what: str, given: hub.login.Page) -> str needs { hub.login.Browser, std.sys.Net } fails { std.sys.IoError } {
+    // a browser may open a connection beside it that it says nothing on
+    let silent = std.sys.Net.connect(std.sys.SocketAddr.localhost(hub.login.Browser.port()), .None)?
+    defer std.sys.Net.close_quiet(move silent)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(hub.login.Browser.port()), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$what HTTP/1.1\r\nHost: localhost\r\n\r\n"))?
+    let .Some(visit) = hub.login.Browser.next(30000000000)? else { return "nobody came" }
+    hub.login.Browser.answer(visit.id, given)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    "${visit.url}\n${std.text.from_utf8_lossy(got.view_of())}"
+}
+
+@tag("slow")
+test "the page of a sign-in is a real one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, hub.login.Browser.Live } {
+        let page = visits("GET /created?code=c&state=s", .{ text: "<p>All is well</p>" })?
+        assert page.starts_with("/created?code=c&state=s\nHTTP/1.1 200 ") && page.contains("Cache-Control: no-store\r\n")
+        assert page.contains("Content-Type: text/html; charset=utf-8\r\n") && page.ends_with("<p>All is well</p></html>")
+        let on = visits("GET /ready", .{ status: 302, to: "https://github.com/apps/x" })?
+        assert on.contains("HTTP/1.1 302 ") && on.contains("Location: https://github.com/apps/x\r\n")
+        assert visits("POST /created", .{ status: 404 })?.starts_with("\nHTTP/1.1 404 ") // only looking is allowed
+        assert hub.login.Browser.next(1000000)?.is_none()
+        // nobody gets it on another address of this machine
+        let other = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000002 }, port: hub.login.Browser.port() }
+        let is_there = try {
+            std.sys.Net.close_quiet(std.sys.Net.connect(other, .None)?)
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert !is_there
+    }
+}

@@ -1,0 +1,370 @@
+/// Processes, locks, files and places: what depends on the system.
+namespace tests.system
+
+priv fn sh(script: str) -> sys.Command needs { std.sys.Env } {
+    sys.Command { words: ["sh", "-c", script.clone()], variables: std.sys.Env.vars() }
+}
+
+/// Why this doesn't come to its end.
+priv fn refused(c: sys.Command) -> str needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    try {
+        let _ = sys.run(c)?
+        ""
+    } catch {
+        sys.NotStarted { why, at_folder, is_missing } => "$why, $at_folder, $is_missing"
+        sys.TookTooLong { .. } => "too long"
+        sys.Silent { .. } => "silent"
+        sys.Stopped { .. } => "stopped"
+    }
+}
+
+priv fn killed(move r: sys.Running) needs { sys.Linux } { let _ = r.kill() }
+
+priv fn ms_since(begun: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - begun) / 1000000 }
+
+@tag("slow")
+test "a program gets its words, its variables, its folder and its input, and nothing else" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let c = sys.Command {
+                words: ["sh", "-c", "printf '%s|' \"$$@\"; env; pwd; cat; echo wrong >&2; exit 3", "sh", "a b", "", "line\nbreak"]
+                variables: [("PATH", std.sys.Env.var("PATH") ?? ""), ("ONLY", "this")]
+                folder: folder.clone()
+                input: .Bytes(std.bytes.of_str("typed\n"))
+            }
+            let done = sys.run(c)?
+            assert done.code == 3 && done.said_wrong() == "wrong\n"
+            let said = done.said()
+            assert said.starts_with("a b||line\nbreak|") && said.contains("ONLY=this\n") && said.ends_with("typed\n")
+            assert said.contains("$folder\n") && !said.contains("HOME=")
+        }?
+    }
+}
+
+@tag("slow")
+test "a program that isn't there is no answer" {
+    provide { std.sys.Host, sys.Machine } {
+        let why = refused(sys.Command { words: ["no-such-program"], variables: std.sys.Env.vars() })
+        assert why == "No such file or directory: no-such-program, false, true"
+        let at = refused(sys.Command { words: ["true"], variables: std.sys.Env.vars(), folder: "/no/such/folder" })
+        assert at == "No such file or directory: /no/such/folder, true, true"
+        assert sys.which("sh", std.sys.Env.vars()).is_some() && sys.which("no-such-program", std.sys.Env.vars()).is_none()
+    }
+}
+
+@tag("slow")
+test "much goes in and out at the same time" {
+    provide { std.sys.Host, sys.Machine } {
+        let much = Vec.filled<u8>(3000000, 'x')
+        let done = sys.run(sys.Command { input: .Bytes(much.clone()), ..sh("cat") })?
+        assert done.code == 0 && done.out == much
+        // and it may stop to read
+        assert sys.run(sys.Command { input: .Bytes(much), ..sh("exit 4") })?.code == 4
+    }
+}
+
+@tag("slow")
+test "a program is ended at its limit, with all that it has started" {
+    provide { std.sys.Host, sys.Machine } {
+        let begun = std.sys.Clock.now()
+        assert refused(sys.Command { limit: .Some(100), ..sh("sleep 30 & sleep 30") }) == "too long" && ms_since(begun) < 5000
+        assert sys.run(sys.Command { limit: .Some(20000), ..sh("exit 0") })?.code == 0
+    }
+}
+
+@tag("slow")
+test "a program goes on as long as something comes from it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let writes = sh("for i in 1 2 3 4; do sleep 0.15; echo x >> '$folder/a'; done")
+            assert refused(sys.Command { silence: .Some(300), grows: [folder.clone()], ..writes.clone() }) == ""
+            assert refused(sys.Command { silence: .Some(300), ..sh("echo a; sleep 30") }) == "silent"
+        }?
+    }
+}
+
+@tag("slow")
+test "a program ends when nobody waits for it any more" {
+    provide { std.sys.Host, sys.Machine, std.tasks.PoolTasks } {
+        let stop = sys.Stop.new()
+        defer stop.close()
+        assert !stop.is_set()
+        let long = sys.Command { stop: .Some(stop), ..sh("sleep 30") }
+        let ended = scope {
+            let waits = fork { refused(long) == "stopped" }
+            assert !stop.waits(20)
+            stop.set()
+            waits.join_ok()
+        }
+        assert ended && stop.is_set()
+    }
+}
+
+@tag("slow")
+test "a program is heard line by line, and can be told something" {
+    provide { std.sys.Host, sys.Machine } {
+        let r = sys.Processes.start(sys.Command { input: .Open, ..sh("while read -r a; do echo \"got $$a\"; done; printf 'the rest'") })?
+        errdefer killed(move r)
+        for word in ["one", "two"] {
+            r.tells(std.bytes.of_str("$word\n"))?
+            assert r.line(5000) is .Line(line) && line == std.bytes.of_str("got $word")
+        }
+        assert r.line(20) is .Nothing
+        r.ends_input()
+        assert r.line(5000) is .Line(line) && line == std.bytes.of_str("the rest")
+        assert r.line(5000) is .End
+        assert r.done().code == 0
+    }
+}
+
+@tag("slow")
+test "a long line, and bytes that are no text, arrive as they are" {
+    provide { std.sys.Host, sys.Machine } {
+        let r = sys.Processes.start(sh("head -c 5000000 /dev/zero | tr '\\0' x; echo; printf '\\377\\n'"))?
+        assert r.line(20000) is .Line(line) && line.len() == 5000000
+        assert r.line(5000) is .Line(line) && line == [0xFFu8]
+        assert r.done().code == 0
+    }
+}
+
+@tag("slow")
+test "a program is asked to end, and made to when it doesn't" {
+    provide { std.sys.Host, sys.Machine } {
+        let polite = sys.Processes.start(sh("trap 'echo bye; exit 5' TERM; echo ready; while :; do sleep 0.01; done"))?
+        assert polite.line(5000) is .Line(_)
+        let done = polite.ends(5000)
+        assert done.code == 5 && done.said() == "bye\n"
+        let deaf = sys.Processes.start(sh("trap '' TERM; echo ready; while :; do sleep 0.01; done"))?
+        assert deaf.line(5000) is .Line(_)
+        assert deaf.ends(50).code == -9
+    }
+}
+
+@tag("slow")
+test "the output goes into a file, and both kinds of it into one place" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let file = std.sys.Fs.open("$folder/log", .Truncate)?
+            defer std.sys.Fs.close_quiet(move file)
+            let into = sys.Command { output: .Into(file.borrow().raw_fd()), errors: .WithOutput, ..sh("echo a; echo b >&2; echo c") }
+            assert sys.run(into)?.out.is_empty()
+            assert std.sys.Fs.read_text("$folder/log")? == "a\nb\nc\n"
+        }?
+        assert sys.run(sys.Command { errors: .WithOutput, ..sh("echo a; echo b >&2; echo c") })?.said() == "a\nb\nc\n"
+    }
+}
+
+@tag("slow")
+test "a lock is held by who has it and by the program that keeps it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let path = "$folder/slots/one"
+            let .Some(lock) = sys.Lock.take(path, false)? else {
+                assert "taken" == ""
+                return
+            }
+            errdefer lock.release()
+            lock.says("me")?
+            assert std.sys.Fs.read_text(path)? == "me" && is_taken(path)?
+            let other = sys.Processes.start(sys.Command { input: .Open, ..sh("cat") })? // it doesn't have it
+            errdefer killed(move other)
+            let keeps = sys.Processes.start(sys.Command { input: .Open, keeps: [lock.number()], ..sh("cat") })?
+            errdefer killed(move keeps)
+            lock.release()
+            let before = is_taken(path) ?? false
+            let _ = keeps.done()
+            let after = is_taken(path) ?? true
+            let _ = other.done()
+            assert before && !after
+        }?
+    }
+}
+
+priv fn is_taken(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if sys.Lock.take(path, false)? is .Some(lock) {
+        lock.release()
+        false
+    } else { true }
+}
+
+@tag("slow")
+test "a program has no open file but what it's given" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let file = std.sys.Fs.open("$folder/secret", .Truncate)?
+            defer std.sys.Fs.close_quiet(move file)
+            let running = sys.Processes.start(sys.Command { input: .Open, ..sh("cat") })?
+            errdefer killed(move running)
+            let said = sys.run(sh("ls /proc/self/fd | wc -l"))?.said()
+            let _ = running.done()
+            assert said.trim() == "4" // three, and the folder that `ls` reads
+        }?
+    }
+}
+
+test "a turn is for one thread at a time, which can take it again" {
+    provide { std.sys.Host, sys.Machine, std.tasks.PoolTasks } {
+        let turn = sys.Turn.new()
+        turn.take()
+        turn.take()
+        turn.give()
+        let stop = sys.Stop.new()
+        scope {
+            let other = fork {
+                turn.take()
+                stop.set()
+                turn.give()
+            }
+            assert !stop.waits(30)
+            turn.give()
+            assert stop.waits(5000)
+            other.join_ok()
+        }
+        stop.close()
+        assert sys.Turn.of_all(1) == sys.Turn.of_all(1) && sys.Turn.of_all(1) != sys.Turn.of_all(2)
+    }
+}
+
+// ---- texts and files ------------------------------------------------------------------------------------------------
+
+test "bytes that are no text come back as they were" (seed: u64, mut t: std.Tape) {
+    let parts: Vec<Vec<u8>> = [std.bytes.of_str("a/ü😀"), [0xFFu8], [0xC3u8], [0xEDu8, 0xB3, 0xBF], [0xF4u8, 0x8F, 0xBF, 0xBF], [0xE2u8, 0x82], [0xF4u8, 0x8F, 0xBE]]
+    let all: Vec<u8> = []
+    for _ in 0..8 { all.append_copy(parts[t.pick(parts.len())]) }
+    let text = sys.text_of(all)
+    assert sys.bytes_of(text) == all
+}
+
+test "a name is shown in quotes when a part of it can't be seen" {
+    assert sys.shown("with space.txt") == "with space.txt" && sys.shown("Grüße 😀") == "Grüße 😀"
+    assert sys.shown("line\nbreak") == "'line\\nbreak'" && sys.shown("it's\t") == "\"it's\\t\""
+    assert sys.shown(sys.text_of([0xFFu8, '.', 'a'])) == "'\\udcff.a'"
+    assert sys.shown("a\u{200b}b") == "'a\\u200bb'" && sys.shown("\u{1b}") == "'\\x1b'"
+}
+
+test "a file is written whole, and with its mode" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let name = "$folder/deep/${sys.text_of([0xFFu8, '\n'])}"
+            for text in ["one", "two"] {
+                sys.write_whole(name, std.bytes.of_str(text), 0o600)?
+                assert sys.read(name)? == std.bytes.of_str(text) && sys.there(name)? == sys.There { kind: .File, mode: 0o600 }
+            }
+            assert sys.names_in("$folder/deep")? == [sys.text_of([0xFFu8, '\n'])]
+            assert sys.names_in("$folder/nothing")?.is_empty() && sys.maybe_text("$folder/nothing")?.is_none()
+        }?
+    }
+}
+
+test "a folder goes with all that is in it, and nothing behind a link" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            sys.make_folders("$folder/yours")?
+            sys.write("$folder/yours/a", std.bytes.of_str("a"))?
+            sys.make_folders("$folder/its/deep/er/.git")?
+            sys.write("$folder/its/deep/er/x", std.bytes.of_str("xyz"))?
+            sys.make_link("$folder/yours", "$folder/its/deep/link")?
+            sys.make_link("nowhere", "$folder/its/broken")?
+            assert sys.read_link("$folder/its/broken")? == "nowhere" && sys.kind("$folder/its/broken") == .Link
+            assert sys.leads_to("$folder/its/deep/link") == .Folder && sys.leads_to("$folder/its/broken") == .Nothing
+            assert sys.folders_with("$folder/its", ".git") == ["deep/er"] && sys.size_of("$folder/its/deep/er") == 3
+            for one in ["its/deep/er", "its/deep"] { sys.change_mode("$folder/$one", 0o500)? }
+            sys.remove("$folder/its")?
+            assert sys.names_in(folder)? == ["yours"] && sys.names_in("$folder/yours")? == ["a"]
+            sys.make_link("$folder/yours", "$folder/link")?
+            sys.remove("$folder/link")?
+            sys.remove("$folder/link")?
+            assert sys.names_in(folder)? == ["yours"] && sys.exists("$folder/yours/a")
+        }?
+    }
+}
+
+// ---- places ---------------------------------------------------------------------------------------------------------
+
+test "a namespace has a name that can be a folder" {
+    for name in ["", ".a", "a b", "a/b", "slots", "ä"] {
+        let good = try { let _ = sys.Home.new("/r", name)?; true } catch { sys.BadName { .. } => false }
+        assert !good
+    }
+    let home = sys.Home.new("/r", "my-1.x")?
+    assert home.folder() == "/r/my-1.x" && home.option() == " --namespace my-1.x" && sys.Home.new("/r", "default")?.option() == ""
+    let shop = home.project("shop")
+    assert shop.repo() == "/r/my-1.x/projects/shop/repo.git" && shop.repository("api") == "/r/my-1.x/projects/shop/repo-api.git"
+    assert shop.importing().repo() == "/r/my-1.x/imports/shop/repo.git" && shop.importing().runs() == shop.runs()
+}
+
+test "sign-ins are kept where only you can read them" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            assert home.sign_ins()?.is_empty() && home.sign_ins_saved().is_none()
+            home.save_sign_in("claude", "a \"secret\" ü")?
+            home.save_sign_in("github", "another")?
+            home.save_sign_in("claude", "a newer one")?
+            let file = "${home.folder()}/sign-ins.json"
+            assert std.sys.Fs.read_text(file)? == "{\n  \"github\": \"another\",\n  \"claude\": \"a newer one\"\n}\n"
+            assert sys.there(file)?.mode == 0o600 && home.sign_in("claude")? == .Some("a newer one")
+            home.remove_sign_ins(["claude", "github"])?
+            assert std.sys.Fs.read_text(file)? == "{}\n" && home.sign_in("claude")?.is_none()
+            for text in ["{", "[]", "{\"a\": 1}"] {
+                std.sys.write_text(file, text)?
+                let why = try { let _ = home.sign_ins()?; "" } catch {
+                    sys.Damaged { why } => why
+                    std.sys.IoError { path, .. } => path
+                }
+                assert why == "$file is damaged. Remove it, and sign in again with `swarmcafe login <provider>`"
+            }
+        }?
+    }
+}
+
+test "certificates are where the machine has them, or where you say" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("system") { folder =>
+            sys.write("$folder/ca.pem", std.bytes.of_str("x"))?
+            provide { std.sys.Env.Empty } {
+                assert sys.certificates_in(["$folder/nothing", "$folder/ca.pem"])? == "$folder/ca.pem"
+                let why = try { sys.certificates_in(["$folder/nothing"])? } catch { sys.NoCertificates { why } => why }
+                assert why.contains("Install the package `ca-certificates`") && why.ends_with("$folder/nothing")
+            }
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("SSL_CERT_FILE", "$folder/no.pem")])?) } {
+                let why = try { sys.certificates_in(["$folder/ca.pem"])? } catch { sys.NoCertificates { why } => why }
+                assert why == "SSL_CERT_FILE names $folder/no.pem, and no file is there"
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a program can have a terminal that nobody sees" {
+    provide { std.sys.Host, sys.Machine } {
+        let t = sys.Terminal.new(24, 80)?
+        defer t.close()
+        let c = sys.Command { input: .From(t.its), output: .Into(t.its), errors: .Into(t.its), alone: .Session, ..sh("stty size; test -t 0 && read -r a && echo \"got $$a\"") }
+        let r = sys.Processes.start(c)?
+        errdefer killed(move r)
+        t.is_given()
+        t.types("word\n")?
+        let seen = ""
+        while !seen.contains("got word") {
+            let .Some(more) = t.shows(5000) else { break }
+            if more.is_empty() { break }
+            seen.push(std.text.from_utf8_lossy(more))
+        }
+        assert seen.contains("24 80") && seen.contains("got word")
+        assert r.done().code == 0 && !sys.is_terminal(-1)
+    }
+}
+
+/// All programs of the swarm are built the same way.
+test "[R1.2-7] a program needs Linux and an Intel or AMD processor, and nothing else of the machine" {
+    provide { std.sys.Host } {
+        let all = std.sys.Fs.read(tests.local.scripted())?
+        assert all[0..4] == [0x7f, 'E', 'L', 'F'] && all[4] == 2 // of 64 bits
+        assert all[18] == 62 && all[19] == 0 // x86-64
+        // no entry of the table names a loader, so no library of the machine is needed
+        let (table, size, count) = (all[32].to_u64(), all[54].to_u64(), all[56].to_u64())
+        assert count > 0
+        for i in 0..count { assert all[table + i * size] != 3 }
+    }
+}

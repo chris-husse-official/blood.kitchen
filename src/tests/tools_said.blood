@@ -1,0 +1,410 @@
+/// What was recorded of what the swarm says to the outside, and how two recordings are compared.
+namespace tests.tools_said
+
+const A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn quoted(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// `answer`: its fields, as JSON.
+priv fn line(to: str, what: str, run: str, answer: str) -> str {
+    "{\"run\": ${quoted(run)}, \"to\": ${quoted(to)}, \"what\": $what, \"answer\": {$answer}}"
+}
+
+priv fn git_of(words: Vec<str>, code: str) -> str {
+    let all = std.text.join([quoted(one) for one in words], ", ")
+    line("command", "{\"program\": \"git\", \"arguments\": [$all]}", "swarm", "\"code\": $code")
+}
+
+priv fn push(what: str) -> str { git_of(["push", what.clone()], "0") }
+
+priv fn tells(run: str, prompts: Vec<str>) -> Vec<str> {
+    [line("agent", "{\"method\": \"session/prompt\", \"params\": {\"text\": ${quoted(one)}}}", run, "") for one in prompts]
+}
+
+/// `headers` and `more`: JSON.
+priv fn asks(method: str, path: str, headers: str, more: str) -> str {
+    line("github", "{\"method\": \"$method\", \"path\": \"$path\", \"headers\": {$headers}$more}", "swarm", "\"status\": 200")
+}
+
+priv fn row(table: str, values: str) -> str {
+    line("database", "{\"table\": \"$table\", \"row\": {$values}}", "swarm.db, $table", "")
+}
+
+priv fn begun(event: u64) -> str { row("work", "\"id\": \"<event $event>\"") }
+priv fn ran(event: u64, how: str) -> str { row("run", "\"work\": \"<event $event>\", \"how\": \"$how\"") }
+
+bundle Tested = { std.sys.Fs, sys.Linux, std.sys.Env }
+
+struct There { folder: str }
+
+priv fn There.put(t: There, name: str, lines: Vec<str>) needs { Tested } fails { tools.Failed } {
+    let file = std.path.join(t.folder, name)
+    tools.make_folders(std.path.parent(file) ?? t.folder)?
+    tools.write(file, std.text.join(["$one\n" for one in lines], ""))?
+}
+
+priv fn There.between(t: There, old: str, new: str) -> Vec<str> needs { Tested } fails { tools.Failed } {
+    tools.said.differences(tools.said.Two {
+        old: std.path.join(t.folder, old), new: std.path.join(t.folder, new), known: std.path.join(t.folder, "allowed.toml"), root: "/somewhere"
+    })?
+}
+
+priv fn There.compares(t: There, old: Vec<str>, new: Vec<str>) -> Vec<str> needs { Tested } fails { tools.Failed } {
+    t.put("old", old)?
+    t.put("new", new)?
+    t.between("old", "new")?
+}
+
+priv fn There.one(t: There, old: Vec<str>, new: Vec<str>) -> str needs { Tested } fails { tools.Failed } {
+    let found = t.compares(old, new)?
+    if found.len() == 1 { found[0].clone() } else { "${found.len()} differences: ${std.text.join(found, "\n")}" }
+}
+
+priv fn There.allows(t: There, says: str) needs { Tested } fails { tools.Failed } {
+    tools.write(std.path.join(t.folder, "allowed.toml"), "[[allowed]]\nin = ''\nsays = '$says'\nreason = 'It is meant to be there'\n")?
+}
+
+priv fn patterns() -> tools.saying.Patterns fails { tools.Failed } { tools.saying.Patterns.of("/somewhere", "/home/ada")? }
+
+/// The second word of the command, with its names.
+priv fn named(line: str, mut names: tools.saying.Names) -> str fails { tools.Failed } {
+    let plain = tools.saying.plain(tools.saying.read(line)?, patterns()?, mut names)?
+    (plain.field("what") ?? .Other("")).texts("arguments")[1].clone()
+}
+
+test "the same value gets the same name" {
+    let names = tools.saying.Names.new()
+    assert named(push(A), mut names)? == "<commit 1>"
+    assert named(push(A), mut names)? == "<commit 1>"
+    assert named(push(B), mut names)? == "<commit 2>"
+}
+
+test "what is plain stays as it is" {
+    let given = push("$A http://127.0.0.1:4711/x 2026-12-30T10:00:00+00:00 /tmp/pytest-of-ada/pytest-3/test_x0/home")
+    let names = tools.saying.Names.new()
+    let plain = named(given, mut names)?
+    assert plain == "<commit 1> http://<server 1>/x <time> <folder 1>/home"
+    let others = tools.saying.Names.new()
+    assert named(push(plain), mut others)? == plain
+}
+
+test "a short name belongs to its commit" {
+    let names = tools.saying.Names.new()
+    assert named(push("0123abcddddddddddddddddddddddddddddddddd"), mut names)? == "<commit 1>"
+    assert named(push("it is 0123abcd"), mut names)? == "it is <commit 1, short>"
+}
+
+test "other ids are no difference, but another commit than before is one" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            assert t.compares([push(A), push(B)], [push(B), push(A)])?.is_empty()
+            // the names alone don't show it: the first commit is pushed twice, and not both
+            assert t.compares([push(A), push(B), push(A)], [push(A), push(B), push(B)])?.len() == 1
+        }?
+    }
+}
+
+test "a changed word in a prompt and another header are differences" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let one = t.one(tells("<run 1>", ["Build it", "Go on"]), tells("<run 1>", ["Build it", "Go ahead"]))?
+            assert one.contains("Go on") && one.contains("Go ahead")
+            for method in ["POST", "GET"] {
+                assert !t.compares([asks(method, "/x", "\"Accept\": \"a\"", "")], [asks(method, "/x", "\"Accept\": \"b\"", "")])?.is_empty()
+            }
+        }?
+    }
+}
+
+test "the order within a run is a difference, and the one of two runs isn't" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let both = tells("<run 1>", ["One", "Two"])
+            both.append_cloned(tells("<run 2>", ["Three", "Four"]))
+            let other = tells("<run 1>", ["Three"])
+            other.append_cloned(tells("<run 2>", ["One", "Two"]))
+            other.append_cloned(tells("<run 1>", ["Four"]))
+            assert t.compares(both, other)?.is_empty()
+            assert !t.compares(tells("<run 1>", ["One", "Two"]), tells("<run 1>", ["Two", "One"]))?.is_empty()
+        }?
+    }
+}
+
+test "how often something is looked at isn't a difference" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let once = asks("GET", "/x", "", "")
+            let push = asks("POST", "/x", "", "")
+            assert t.compares([once.clone(), push.clone()], [once.clone(), once.clone(), push.clone(), once.clone()])?.is_empty()
+            assert !t.compares([once.clone(), push.clone()], [push.clone()])?.is_empty()
+            assert !t.compares([push.clone()], [push.clone(), push.clone()])?.is_empty()
+        }?
+    }
+}
+
+test "a difference is allowed with its reason" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let allowed = std.path.join(t.folder, "allowed.toml")
+            tools.write(allowed, "[[allowed]]\nin = \"old\"\nsays = \"ahead\"\nreason = \"It is shorter\"\n")?
+            assert t.compares(tells("<run 1>", ["Go on"]), tells("<run 1>", ["Go ahead"]))?.is_empty()
+            assert !t.compares(tells("<run 1>", ["Go on"]), tells("<run 1>", ["Go away"]))?.is_empty()
+            tools.write(allowed, "[[allowed]]\nin = \"old\"\nsays = \"ahead\"\n")?
+            let why = try {
+                t.compares([], [])?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert why.contains("reason")
+        }?
+    }
+}
+
+test "a recording that is missing is a difference" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            t.put("old/one.jsonl", [push(A)])?
+            tools.make_folders(std.path.join(t.folder, "new"))?
+            assert t.between("old", "new")? == ["one.jsonl: it isn't recorded any more"]
+            assert t.between("new", "old")? == ["one.jsonl: nothing like it was recorded before"]
+        }?
+    }
+}
+
+test "what can happen in two ways is recorded in both" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let (first, second) = (tells("agent", ["One"])[0].clone(), tells("agent", ["Two"])[0].clone())
+            t.put("old/one.jsonl", [push("a"), push("b"), first])?
+            t.put("old/one~2.jsonl", [push("b"), push("a"), second.clone()])?
+            t.put("new/one.jsonl", [push("a"), push("b"), second.clone()])?
+            t.put("wrong/one.jsonl", [push("a"), push("c"), second])?
+            assert t.between("old", "new")?.is_empty()
+            let found = t.between("old", "wrong")?
+            assert found.len() == 1 && found[0].starts_with("one.jsonl: swarm")
+        }?
+    }
+}
+
+test "only what another recording doesn't have can be missing" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let request = asks("POST", "/x", "", "")
+            t.put("old/one.jsonl", [push("a"), request.clone(), tells("<run 1>", ["One"])[0].clone()])?
+            t.put("old/one~2.jsonl", [push("a"), request.clone()])?
+            t.put("new/one.jsonl", [push("a"), request.clone()])?
+            t.put("wrong/one.jsonl", [push("a")])?
+            assert t.between("old", "new")?.is_empty()
+            let found = t.between("old", "wrong")?
+            assert found.len() == 1 && found[0].contains("POST /x")
+        }?
+    }
+}
+
+test "an allowed difference hides no later one" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            t.allows("ahead")?
+            let old = tells("<run 1>", ["Go on", "Build it", "Stop"])
+            let one = t.one(old, tells("<run 1>", ["Go ahead", "Build it", "Wait"]))?
+            assert one.contains("Stop") && one.contains("Wait") && !one.contains("Go")
+            // also when something is only missing at the end
+            let missing = t.one(old, tells("<run 1>", ["Go ahead", "Build it"]))?
+            assert missing.contains("Stop") && missing.contains("isn't there any more")
+        }?
+    }
+}
+
+test "an allowed difference hides no other one in the same request or the same text" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            t.allows("User-Agent")?
+            for method in ["POST", "GET"] {
+                let old = asks(method, "/x", "\"Accept\": \"a\", \"User-Agent\": \"python\"", "")
+                let one = t.one([old.clone()], [asks(method, "/x", "\"User-Agent\": \"b\"", "")])?
+                assert one.contains("Accept") && !one.contains("python")
+                assert !t.compares([old], [])?.is_empty() // and not that it's never sent
+            }
+            t.allows("clash")?
+            let one = t.one(tells("<run 1>", ["No clash and no question here"]), tells("<run 1>", ["No clashes and no answer here"]))?
+            assert one.contains("question") && !one.contains("clash")
+        }?
+    }
+}
+
+/// Only what has changed can be allowed. What is shown around it is only there to find it.
+test "an allowed difference hides no other one that is near it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            t.allows("clash|User-Agent")?
+            let one = t.one(tells("<run 1>", ["A clash is new"]), tells("<run 1>", ["A clash is old"]))?
+            assert one.contains("A clash is new") && one.contains("A clash is old")
+            let named = t.one([push(A), git_of(["push", B, "clash"], "0")], [push(A), git_of(["push", A, "clash"], "0")])?
+            assert named.contains("clash")
+            assert !t.compares([git_of(["push", "clash"], "0")], [git_of(["push", "clash"], "\"0\"")])?.is_empty()
+            t.put("old.json", ["{\"a\": \"clash\", \"code\": 0}"])?
+            t.put("new.json", ["{\"a\": \"clash\", \"code\": \"0\"}"])?
+            assert !t.between("old.json", "new.json")?.is_empty()
+        }?
+    }
+}
+
+test "an allowed difference hides no wrong commit" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            t.allows("User-Agent")?
+            let old = asks("POST", "/x", "\"User-Agent\": \"a\"", ", \"body\": {\"sha\": \"$A\"}")
+            let new = asks("POST", "/x", "\"User-Agent\": \"b\"", ", \"body\": {\"sha\": \"$B\"}")
+            let one = t.one([push(A), push(B), old], [push(A), push(B), new])?
+            assert one.contains("<commit 1> was <commit 1> before, and is <commit 2>")
+        }?
+    }
+}
+
+/// How the core decides, where `clash` is asked last in each step.
+test "an allowed difference hides no later one in what is compared as it is" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            for one in [("old", "{\"ask\": {\"applies\": false}, \"clash\": {}}", "1"), ("new", "{\"ask\": {}}", "2")] {
+                let text = "{\"asked\": ${one.1}, \"ticket\": 1}\n{\"asked\": {}, \"ticket\": ${one.2}}\n"
+                tools.make_folders(std.path.join(t.folder, one.0))?
+                std.sys.Fs.write(std.path.join(t.folder, "${one.0}/one.jsonl.gz"), std.compress.gzip.compress(std.bytes.of_str(text)))?
+            }
+            t.allows("clash")?
+            let found = t.between("old", "new")?
+            let firsts: Vec<str> = [one.split("\n")[0].clone() for one in found]
+            assert firsts == ["one.jsonl.gz: line 1", "one.jsonl.gz: line 1", "one.jsonl.gz: line 2"]
+            for one in found { assert !one.contains("clash") }
+        }?
+    }
+}
+
+/// However late it was: only another recording can show that it isn't always there.
+test "what is missing at the end of a run is a difference" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            for last in [
+                asks("POST", "/repos/acme/shop/pulls", "", ""), asks("PUT", "/repos/acme/shop/pulls/1/merge", "", ""),
+                tells("<run 1>", ["Go on"])[0].clone(),
+            ] {
+                for one in [last.clone(), last.replace("{\"run\"", "{\"late\": true, \"run\"")] {
+                    assert t.compares([push("a"), one.clone()], [push("a")])?.len() == 1
+                    assert t.compares([push("a")], [push("a"), one.clone()])?.len() == 1
+                }
+            }
+        }?
+    }
+}
+
+test "what changes the repository is no look" {
+    let all = [
+        ("fetch origin", "chore"), ("read-tree HEAD", "chore"), ("update-index --add x", "chore"), ("mktree", "chore"),
+        ("hash-object -t blob -w x", "chore"), ("hash-object -w x", "chore"), ("write-tree", "chore"), ("lfs fetch", "chore"),
+        ("symbolic-ref HEAD refs/heads/main", "chore"), ("symbolic-ref --quiet HEAD", "look"), ("hash-object -t blob x", "look"),
+        ("rev-parse HEAD", "look"), ("push origin main", "neither"),
+    ]
+    for one in all {
+        let what = tools.saying.read(git_of([word.clone() for word in one.0.split(" ")], "0"))?.field("what") ?? .Other("")
+        let how = match tools.saying.does("command", what) {
+            .Look => "look"
+            .Chore => "chore"
+            .Does => "neither"
+        }
+        assert "${one.0}: $how" == "${one.0}: ${one.1}"
+    }
+}
+
+/// Which number an event has is chance, but not what points to it.
+test "other content of a database is a difference" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("said") { folder =>
+            let t = There { folder: folder.clone() }
+            let old: Vec<str> = [begun(1), begun(2), ran(1, "failed")]
+            assert t.compares(old, [begun(7), begun(8), ran(7, "failed")])?.is_empty()
+            let other = t.one(old, [begun(7), begun(8), ran(8, "failed")])?
+            assert other.contains("<event 1> was <event 7> before, and is <event 8> here")
+            assert t.one(old, [begun(7), begun(8), ran(7, "asked")])?.contains("what.row.how")
+            assert t.compares(old, [begun(7), begun(8)])?.len() == 1
+        }?
+    }
+}
+
+/// Not in what is recorded: a key, a token, a folder of somebody, or an address.
+const SECRET: str = "gh[pousr]_|github_pat_|sk-ant-|BEGIN .*PRIVATE KEY|eyJ[A-Za-z0-9_-]{10,}\\."
+/// Neither the swarm's own folder, which comes after another name, nor the one of the agent in its container.
+const HOME: str = "(?<!>)/(?:home|Users)/(?!agent\\b)\\w|/root/|pytest-of-"
+const ADDRESS: str = "[\\w.+-]+@(?!example\\.com\\b)[\\w-]+(?:\\.[\\w-]+)+"
+/// What isn't one: how Git calls whoever signs in over SSH, and the address that the swarm gives Git for commits that only
+/// itself sees. Nobody can ever have a domain that ends with `.invalid` (RFC 2606).
+const NOBODY: str = "git@github\\.com|[\\w.+-]+@swarm\\.cafe\\.invalid"
+
+priv fn said() -> str needs { std.sys.Env } { std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/said") }
+
+/// A line of any recording that has one of these. Cheap ones first, since the recordings are large.
+priv fn suspicious(line: str, all: Vec<tools.Pattern>, address: tools.Pattern, nobody: tools.Pattern) -> bool fails { tools.Failed } {
+    for one in all { if one.fits(line)? { return true } }
+    line.contains("@") && address.fits(nobody.replace(line, "")?)?
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "nothing recorded looks like a secret" {
+    provide { std.sys.Host, sys.Machine } {
+        let all: Vec<tools.Pattern> = [tools.Pattern.of(SECRET)?, tools.Pattern.of(HOME)?]
+        let address = tools.Pattern.of(ADDRESS)?
+        let nobody = tools.Pattern.of(NOBODY)?
+        for bad in ["ghp_x", "a /home/ada/x", "/root/x", "ada@example.org"] { assert suspicious(bad, all, address, nobody)? }
+        for good in ["<home>/home/agent", "/home/agent/x", "ada@example.com", "git@github.com:acme/shop", "x@swarm.cafe.invalid"] {
+            assert !suspicious(good, all, address, nobody)?
+        }
+        let files = tools.said.recorded(said())?
+        assert files.len() > 800
+        for file in files {
+            if file == "python/tests.txt.gz" { continue } // only the names of the tests in Python, and some have a made-up secret in them
+            let number = 0u64
+            for line in tools.said.text_of(std.path.join(said(), file))?.lines() {
+                number += 1
+                if suspicious(line, all, address, nobody)? { assert "$file, line $number" == "without a secret, a home folder or an address" }
+            }
+        }
+    }
+}
+
+/// So that another program can be compared in what it asks a model about each of them.
+@tag("slow")
+test "every question about a transition is recorded" {
+    provide { std.sys.Host, sys.Machine } {
+        let asked: std.BTreeMap<str, bool> = std.BTreeMap.new()
+        let name = tools.Pattern.of("## `([a-z-]+)`")?
+        for file in tools.said.recorded(said())? {
+            if !file.ends_with(".jsonl") { continue }
+            for line in tools.said.text_of(std.path.join(said(), file))?.lines() {
+                if !line.contains("\"model\"") || !line.contains("## `") { continue }
+                for one in name.all(line)? { asked.insert(one[1].clone(), true) }
+            }
+        }
+        let there: std.BTreeSet<str> = std.BTreeSet.new()
+        let all = tools.json.parse(tools.text_in(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/flow/made/workflow.json"))?)?
+        for level in tools.json.names(all) {
+            for one in tools.json.list(tools.json.field(all, level), "transitions") {
+                if tools.json.maybe(one, "applies_when").is_some() { there.insert(tools.json.text(one, "name")) }
+            }
+        }
+        assert there.len() == 15
+        for one in there.to_vec_cloned() { assert asked.contains(one) }
+    }
+}

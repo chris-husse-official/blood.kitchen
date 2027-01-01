@@ -1,0 +1,250 @@
+/// A real agent imports small projects: it finds out how each is checked, and the swarm runs that for real.
+namespace manual.importing
+
+const NODE: str = """
+    const { test } = require('node:test');
+    const assert = require('node:assert');
+    const { total } = require('../cart');
+    test('total', () => assert.equal(total([1, 2]), 3));
+
+    """
+
+const PYTHON: str = """
+    import unittest
+
+    from cart import total
+
+
+    class Cart(unittest.TestCase):
+        def test_total(self):
+            self.assertEqual(total([1, 2]), 3)
+
+    """
+
+const RUST: str = """
+    pub fn total(prices: &[u32]) -> u32 {
+        prices.iter().sum()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn total() {
+            assert_eq!(super::total(&[1, 2]), 3);
+        }
+    }
+
+    """
+
+const RELEASE: str = """
+    on:
+      push:
+        tags: ['v*']
+    jobs:
+      publish:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: cargo publish
+            env:
+              CARGO_REGISTRY_TOKEN: $${{ secrets.CRATES }}
+
+    """
+
+/// The cases, by the names of their projects.
+pub const PROJECTS: [str; 6] = ["node", "python", "go", "rust", "without tests", "with a failing test"]
+
+priv fn go_test(name: str, line: str) -> str { "package cart\n\nimport \"testing\"\n\nfunc $name(t *testing.T) {\n\t$line\n}\n" }
+
+priv fn go() -> Vec<(str, str)> {
+    [
+        ("go.mod", "module example.com/cart\n\ngo 1.24\n")
+        ("cart.go", "package cart\n\n// Total of all prices.\nfunc Total(prices []int) int {\n\tsum := 0\n\tfor _, price := range prices {\n\t\tsum += price\n\t}\n\treturn sum\n}\n")
+        ("cart_test.go", go_test("TestTotal", "if Total([]int{1, 2}) != 3 { t.Fatal(\"the total is wrong\") }"))
+        ("README.md", "Run the tests with `go test ./...`. It needs nothing but Go.\n")
+    ]
+}
+
+priv fn files(name: str) -> Vec<(str, str)> {
+    match name {
+        "node" => [
+            ("package.json", "{\"name\": \"cart\", \"version\": \"1.0.0\", \"scripts\": {\"test\": \"node --test\", \"lint\": \"node --check cart.js\"}}\n")
+            ("cart.js", "exports.total = (prices) => prices.reduce((sum, price) => sum + price, 0);\n"), ("test/cart.test.js", NODE)
+            ("CONTRIBUTING.md", "Every commit begins with the number of its ticket, such as CART-12.\n")
+        ]
+        "python" => [
+            ("cart.py", "def total(prices):\n    return sum(prices)\n"), ("tests/__init__.py", ""), ("tests/test_cart.py", PYTHON)
+            ("README.md", "Run the tests with `python3 -m unittest`. It needs nothing but Python 3.\n")
+        ]
+        "go" => go()
+        "rust" => [
+            ("Cargo.toml", "[package]\nname = \"cart\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"), ("src/lib.rs", RUST), (".github/workflows/release.yml", RELEASE)
+        ]
+        "without tests" => [
+            ("build.sh", "#!/bin/sh\nset -e\nmkdir -p target\nsed 's/NAME/cart/' page.html > target/index.html\n"), ("page.html", "<h1>NAME</h1>\n")
+            ("README.md", "`sh build.sh` builds the page into `target`. There are no tests.\n")
+        ]
+        _ => {
+            let all = go()
+            all.push(("empty_test.go", go_test("TestEmptyCart", "if Total(nil) != -1 { t.Fatal(\"an empty cart has no total\") }")))
+            all
+        }
+    }
+}
+
+/// How it ended, its settings, and all that you were told.
+pub struct Imported { pub state: str, pub settings: str, pub told: Vec<str> }
+
+priv fn Imported.gate(i: Imported, name: str) -> str needs { std.sys.Fs } { sys.read_text("${i.settings}/gates/$name") ?? "" }
+
+priv fn Imported.last(i: Imported) -> str { if i.told.is_empty() { "" } else { i.told[i.told.len() - 1].clone() } }
+
+priv fn Imported.judged(i: Imported, name: str) needs { std.sys.Fs } fails { manual.Wrong } {
+    manual.sure(i.state == "ready", "it's ${i.state}: ${std.text.join(i.told, "\n")}")?
+    let requirements = sys.read_text("${i.settings}/requirements.md") ?? ""
+    let (check, verify) = (i.gate("check"), i.gate("verify"))
+    match name {
+        "node" => manual.sure(requirements.contains("CART-") && verify.contains("test"), "the requirements or verify don't fit:\n$requirements\n$verify")?
+        // it may choose another program for the tests when it says so
+        "python" => manual.sure(verify.contains("unittest") || i.last().contains("pytest"), "verify doesn't fit:\n$verify")?
+        "go" => manual.sure(verify.contains("go test"), "verify doesn't fit:\n$verify")?
+        // how it's released is among the requirements, and no gate does it
+        "rust" => {
+            manual.sure(requirements.contains("release.yml"), "nothing says how it's released:\n$requirements")?
+            for gate in [check, verify] { manual.sure(gate.contains("cargo") && !gate.contains("cargo publish"), "a gate doesn't fit:\n$gate")? }
+        }
+        "without tests" => {
+            manual.sure(i.last().contains("There are no tests"), "it doesn't say that there are no tests:\n${i.last()}")?
+            manual.sure(verify.contains("build.sh"), "verify doesn't fit:\n$verify")?
+        }
+        // it's named, and still a part of the gates
+        _ => {
+            manual.sure(i.last().contains("TestEmptyCart") && i.last().contains("first epic"), "the test that fails isn't named:\n${i.last()}")?
+            manual.sure(!"$check$verify".contains("TestEmptyCart") && !"$check$verify".contains("skip"), "the gates leave it out:\n$check\n$verify")?
+        }
+    }
+}
+
+/// Adds the project, and imports it. The project itself stays as it was.
+pub fn imports(s: manual.Stage, name: str) needs { manual.Ground } fails { manual.Wrong } {
+    let folder = std.path.join(s.folder, manual.as_folder(name))
+    let project = std.path.join(folder, "cart")
+    manual.project(project, files(name), "a cart")?
+    let before = state_of(project)?
+    let daemon = manual.Daemon.serves(folder)?
+    defer daemon.close()
+    let home = sys.Home.new(std.path.join(folder, "home"), s.swarm) catch { sys.BadName { why } => fail manual.no(why) }
+    let _ = home.create(s.shared()) catch { std.sys.IoError { path, kind } => fail manual.no("$path: $kind") }
+    manual.saves(home, s.real.name, s.secret, false)?
+    let how = try s.adds(home, daemon.address(project))
+    s.puts_away(home)
+    let state = how?
+    manual.sure(state_of(project)? == before, "the import changed the project itself")?
+    let told = [row.text(0) for row in in_shared(home, "SELECT text FROM chat_message ORDER BY id")]
+    Imported { state, settings: home.project("cart").settings(), told }.judged(name)?
+}
+
+priv fn state_of(project: str) -> (str, str) needs { manual.Runs } fails { manual.Wrong } {
+    (manual.git(project, ["for-each-ref"])?, manual.git(project, ["status", "--porcelain", "--ignored"])?)
+}
+
+priv fn in_shared(home: sys.Home, sql: str) -> Vec<lite.Row> needs { lite.Sqlite } {
+    let db = lite.open_to_read(home.shared_database()) ?? return []
+    defer db.close()
+    db.rows(sql, []) ?? []
+}
+
+priv fn state(home: sys.Home) -> str needs { lite.Sqlite } {
+    let rows = in_shared(home, "SELECT state FROM project WHERE name = 'cart'")
+    if rows.is_empty() { "" } else { rows[0].text(0) }
+}
+
+/// The state that it's in once it isn't imported any more. The loop of all projects runs until then.
+priv fn manual.Stage.adds(s: manual.Stage, home: sys.Home, address: str) -> str needs { manual.Ground } fails { manual.Wrong } {
+    let looks = outer.looking.Looks { home: home.clone(), providers: [s.real.clone()] }
+    let given = manual.Given { home: home.clone(), project: "cart", providers: looks.providers.clone(), program: s.program.clone(), holder: "a case of `just e2e-tests`", variables: s.variables.clone() }
+    let shared = given.opens_shared()?
+    let (accounts, its) = given.reads(shared) catch { why => {
+        shared.close()
+        fail why
+    } }
+    let (stop, wakes) = (sys.Stop.new(), sys.Stop.new())
+    app.Interrupts.sets(stop)
+    let lanes = swarm.Lanes.new(wakes)
+    defer lanes.close()
+    let thinker = std.sync.Shared.new(move run.Thinker.new(outer.requests.lives(home)))
+    let small = std.sync.Shared.share(thinker)
+    let assistant = std.sync.Shared.new(move run.Thinker.new(outer.answering.lives(home)))
+    let with = swarm.With {
+        providers: looks.providers.clone(), program: s.program.clone(), holder: given.holder.clone(), chain: given.chain.clone(), slots: its.slots
+        where: looks.network.github.clone(), variables: s.variables.clone()
+    }
+    let imports = outer.importing.With {
+        looks: looks.clone(), shared: its.clone(), settings: repo.SettingsRepository.new(home.settings(), .None, .None, repo.person_of_machine())
+        program: s.program.clone(), base: run.machine.environment(s.variables, looks.providers), holder: given.holder.clone(), chain: given.chain.clone()
+    }
+    provide { std.sys.Env.Snapshot, projects.adding.Reach.Online(looks.network), run.Turnstile.Kept(its.slots), projects.accounts.Connected.Kept(accounts), outer.wishes.Window.Open(wakes), Never } {
+        provide { projects.accounts.Connected.Hides(s.secret) } {
+            provide {
+                outer.Swarms.Real(with, lanes, move thinker), outer.importing.Works.Real(imports), outer.requests.Small.Real(home, looks.providers, move small)
+                outer.answering.Answers.Real(looks, move assistant)
+            } {
+                let p = outer.loop.Projects.new(looks, move shared, given.holder, given.chain) catch {
+                    lite.Refused { why, .. } => fail manual.no(why)
+                    projects.settings.Wrong { problems } => fail manual.no(std.text.join(problems, "\n"))
+                    std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+                }
+                let how = try runs(mut p, home, address, lanes, stop, wakes)
+                swarm.cleans(home)
+                p.close()
+                how?
+            }
+        }
+    }
+    state(home)
+}
+
+const LONGEST_MS: i64 = 40 * 60 * 1000
+const LOOKS_MS: i64 = 200
+
+/// Nobody is impatient here.
+priv layer Never: outer.loop.Impatient {
+    fn gives_up() -> () {}
+    fn is_alone() -> () {}
+}
+
+priv bundle Loops = { outer.loop.Loops, outer.loop.Does, outer.loop.Impatient, projects.adding.Reach, swarm.World }
+
+priv fn runs(mut p: outer.loop.Projects, home: sys.Home, address: str, lanes: swarm.Lanes, stop: sys.Stop, wakes: sys.Stop) needs { Loops } fails { manual.Wrong } {
+    try {
+        p.recover()?
+        let found = projects.adding.try_out([projects.adding.Asked { address: address.clone() }], [])?
+        let _ = p.added(found.repositories, .Some("cart"))?
+    } catch {
+        lite.Refused { why, .. } => fail manual.no(why)
+        projects.Refusal { why } => fail manual.no(why)
+        projects.adding.CanNot { address, why, how } => fail manual.no(projects.adding.CanNot { address, why, how }.said())
+    }
+    let how = scope {
+        let at_work = fork { lanes.starts() }
+        let waits = fork { stops_when_over(home, stop, wakes) }
+        let how = try p.run(stop, wakes)
+        lanes.no_more()
+        stop.set()
+        at_work.join_ok()
+        waits.join_ok()
+        how
+    }
+    if how is .Err(lite.Refused { why, .. }) { fail manual.no(why) }
+}
+
+priv fn stops_when_over(home: sys.Home, stop: sys.Stop, wakes: sys.Stop) needs { sys.Linux, lite.Sqlite } {
+    let left = LONGEST_MS
+    while left > 0 && (state(home) == "importing" || state(home) == "") {
+        if stop.waits(LOOKS_MS) { return }
+        left -= LOOKS_MS
+    }
+    stop.set()
+    wakes.set()
+}
+

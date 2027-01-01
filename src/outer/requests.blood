@@ -1,0 +1,73 @@
+/// A small request with a sign-in, to find out whether it works.
+namespace outer.requests
+
+pub shareable service Small {
+    /// Whether an account that was used up can be used again.
+    fn ask(small: projects.accounts.Small, stop: sys.Stop) -> projects.accounts.Answer
+}
+
+/// 32 letters that nothing else has.
+pub fn random() -> str needs { std.sys.Random } { std.enc.hex_str(std.sys.Random.bytes(16) ?? Vec<u8>.new()) }
+
+pub bundle Asks = { run.ask.Asks, std.sys.Random }
+
+/// The container that answers questions, for all projects.
+pub fn lives(home: sys.Home) -> run.ThinkerAt {
+    run.ThinkerAt {
+        whose: run.Whose { swarm: home.name.clone() }, folder: home.thinker(), caches: std.path.join(home.trials(), "cache"), tools: projects.settings.usual_tools()
+    }
+}
+
+/// Gives back a share of a container. The last one ends it.
+pub fn let_go(move lives: std.sync.Shared<run.Thinker>) needs { run.Docker, sys.Linux } {
+    std.sync.Shared.release_with(move lives) { move one =>
+        one.stop()
+        one.close()
+    }
+}
+
+/// `at`: its container.
+pub layer Small.Real(home: sys.Home, providers: Vec<projects.providers.Provider>, move at: std.sync.Shared<run.Thinker>): Small needs { Asks } {
+    let there: std.sync.Shared<run.Thinker> = move at
+    defer let_go(move there)
+    fn ask(small: projects.accounts.Small, stop: sys.Stop) -> projects.accounts.Answer { std.sync.Shared.with(there) { lives => asked(home, providers, lives, small, stop) } }
+}
+
+priv fn asked(home: sys.Home, providers: Vec<projects.providers.Provider>, at: run.Thinker, small: projects.accounts.Small, stop: sys.Stop) -> projects.accounts.Answer needs { Asks } {
+    let .Some(provider) = projects.providers.named(providers, small.model.provider) else { return .Nobody }
+    let name = "account-${random()[0..8]}"
+    let question = run.ask.Question {
+        request: run.ask.TRY, name: name.clone(), account: run.Account { provider, model: small.model.clone(), secret: small.secret.clone() }
+        file: std.path.join(home.trials(), "$name.ndjson"), caches: at.at.caches.clone()
+    }
+    let said = at.lent({ container => run.ask.model(question, container, stop)? }) catch { // the next one says more
+        run.BuildFailed { .. } | run.ContainersFailed { .. } | std.sys.IoError { .. } => return .Nobody
+    }
+    match said {
+        .Said(_) => .Fine
+        .Trouble(why) => .Refused(why.clone())
+    }
+}
+
+/// Tries a sign-in with one short request, in a container of its own. No swarm has to run for that. None: it works.
+pub fn trial(
+    home: sys.Home
+    provider: projects.providers.Provider
+    secret: str
+) -> Option<projects.providers.Trouble> needs { Asks } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    let (name, tools, whose) = ("auth-${random()[0..8]}", projects.settings.usual_tools(), run.Whose { swarm: home.name.clone() })
+    let caches = std.path.join(home.trials(), "cache")
+    let question = run.ask.Question {
+        request: run.ask.TRY, name: name.clone(), account: run.Account { provider: provider.clone(), model: provider.cheapest.clone(), secret: secret.clone() }
+        file: std.path.join(home.trials(), "$name.ndjson"), caches: caches.clone()
+    }
+    let mounts = run.package_folders(caches, tools)?.0
+    let container = run.Docker.begin(whose, name, std.path.join(home.trials(), name), mounts, run.Docker.build(whose, tools)?)?
+    defer run.Docker.stop(container)
+    let stop = sys.Stop.new()
+    defer stop.close()
+    match run.ask.model(question, container, stop)? {
+        .Said(_) => .None
+        .Trouble(why) => .Some(why.clone())
+    }
+}

@@ -1,0 +1,215 @@
+/// A result belongs to the piece of work it was started for. Once that has ended, it's kept and moves nothing.
+namespace tests.late
+
+const DEV: str = tests.play.DEV
+const QA: str = tests.play.QA
+const SHA: str = tests.play.SHA
+
+fn a_task(state: str) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } {
+    tests.play.with(tests.play.a_task(tests.play.at(state)))?
+}
+
+/// Somebody takes the ticket. Gives back the ID of the work.
+fn takes(mut r: tests.play.Running, ticket: i64, role: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.takes(ticket, role, "Ada")?
+    let _ = r.run()?
+    work(r, ticket)?
+}
+
+/// 0: nobody works on it.
+fn work(r: tests.play.Running, ticket: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused } { if r.c.work(ticket)? is .Some(there) { there.id } else { 0 } }
+
+fn failed(id: str, ticket: i64, role: str, work: i64) -> core.Input {
+    .FailedTry(core.FailedTry { id: id.clone(), ticket, role: role.clone(), work: .Some(work), text: "Lost the connection" })
+}
+
+fn fails_in(mut r: tests.play.Running, ticket: i64, role: str, work: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => failed(id, ticket, role, work) }?
+    let _ = r.run()?
+}
+
+/// With check, so that it's finished.
+fn commit(id: str, work: i64, sha: str) -> core.Input {
+    .Commit(
+        core.Commit {
+            id: id.clone()
+            ticket: 3
+            work: .Some(work)
+            sha: sha.clone()
+            branch: "b"
+            tests: [(1, ["test_1"])]
+            check: .Some(core.Checked { tree: "t1" })
+        }
+    )
+}
+
+fn stopped(id: str, work: i64) -> core.Input { .Interrupted(core.Interrupted { id: id.clone(), ticket: 3, role: "coder", work: .Some(work), reason: .Stopped }) }
+
+/// The run failed, the same employee took the task again, and then the first run hands in after all.
+test "a result of ended work moves nothing in the same visit" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let visit = r.facts(3)?.ticket.visit
+        let first = takes(mut r, 3, "coder")?
+        fails_in(mut r, 3, "coder", first)?
+        let second = takes(mut r, 3, "coder")?
+        let _ = r.hand { move id => commit(id, first, "c1") }?
+        assert r.run()?.is_empty()
+        assert r.state(3)? == "in_progress"
+        assert r.all("SELECT kind, visit, version, late FROM result WHERE sha = 'c1' ORDER BY kind DESC")? == ["commit $visit 1 1", "check $visit 1 1"]
+        assert work(r, 3)? == second
+        r.refused("no test is named for rule 1") {
+            move id => .Commit(core.Commit { id, ticket: 3, work: .Some(second), sha: "c2", branch: "b" })
+        }?
+        let _ = r.hand { move id => commit(id, second, "c2") }?
+        assert r.run()? == ["3 built"]
+    }
+}
+
+test "the work after take is the one a run belongs to" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("ready")?
+        defer r.close()
+        assert work(r, 3)? == 0
+        let before = r.takes(3, "coder", "Ada")?
+        assert work(r, 3)? == before
+        let _ = r.run()?
+        let after = work(r, 3)?
+        assert after != before
+        fails_in(mut r, 3, "coder", before)? // that one ended with `take`
+        assert r.facts(3)?.counts.tries == 0
+        assert work(r, 3)? == after
+    }
+}
+
+test "work that never existed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.play.a_task(tests.play.at("in_progress"))
+        let other = w.task(2, tests.play.at("ready"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let its = takes(mut r, 3, "coder")?
+        r.refused("there is no work 999 on task 3") { move id => failed(id, 3, "coder", 999) }?
+        r.refused("there is no work $its on task $other") { move id => failed(id, other, "coder", its) }?
+    }
+}
+
+test "a late failed try isnt counted" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let first = takes(mut r, 3, "coder")?
+        let _ = r.hand { move id => stopped(id, first) }?
+        let second = takes(mut r, 3, "coder")?
+        fails_in(mut r, 3, "coder", first)?
+        assert r.facts(3)?.counts.tries == 0
+        assert r.all("SELECT * FROM pause")?.is_empty()
+        fails_in(mut r, 3, "coder", second)?
+        assert r.facts(3)?.counts.tries == 1
+    }
+}
+
+test "a late question and a late failed check change nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let first = takes(mut r, 3, "coder")?
+        fails_in(mut r, 3, "coder", first)?
+        let _ = takes(mut r, 3, "coder")?
+        let _ = r.hand { move id => .Ask(core.Ask { id, ticket: 3, role: "coder", work: .Some(first), asked: DEV.clone(), text: "Which table?" }) }?
+        let _ = r.hand { move id => .CheckResult(core.CheckResult { id, ticket: 3, work: .Some(first), ok: false, tree: .Some("t1") }) }?
+        assert r.run()?.is_empty()
+        assert r.facts(3)?.counts.checks == 0
+        assert r.all("SELECT kind FROM result WHERE late = 0 ORDER BY id DESC LIMIT 1")? == ["failure"]
+    }
+}
+
+test "a late interruption leaves the new work alone" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let first = takes(mut r, 3, "coder")?
+        fails_in(mut r, 3, "coder", first)?
+        let second = takes(mut r, 3, "coder")?
+        let _ = r.hand { move id => stopped(id, first) }?
+        assert work(r, 3)? == second
+    }
+}
+
+test "a late review in the same visit drops its findings" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("code_review")?
+        defer r.close()
+        let first = takes(mut r, 3, DEV)?
+        fails_in(mut r, 3, DEV, first)?
+        let second = takes(mut r, 3, DEV)?
+        let its = core.Review { id: "", ticket: 3, role: DEV.clone(), sha: SHA.clone() }
+        let late = r.hand { move id => .Review(core.Review { id, work: .Some(first), findings: [tests.play.wrong()], ..its.clone() }) }?
+        assert r.run()?.is_empty()
+        assert r.all("SELECT settled FROM finding WHERE event = $late")? == ["dropped"]
+        r.refused("but for the dev_lead or the swarm") { move id => .Review(core.Review { id, role: QA.clone(), work: .Some(first), ..its.clone() }) }?
+        let _ = r.hand { move id => .Review(core.Review { id, work: .Some(second), ..its.clone() }) }?
+        assert r.run()? == ["3 code-approved"]
+    }
+}
+
+test "a late merge is kept and merges nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("release")?
+        defer r.close()
+        let first = takes(mut r, 3, "swarm")?
+        fails_in(mut r, 3, "swarm", first)?
+        let its = core.MergeResult { id: "", ticket: 3, role: "swarm", work: .Some(first), ok: true, sha: .Some("c9") }
+        r.refused("what it became") { move id => .MergeResult(core.MergeResult { id, ..its.clone() }) }?
+        let _ = r.hand { move id => .MergeResult(core.MergeResult { id, merged: .Some("m9"), ..its.clone() }) }?
+        assert r.run()?.is_empty()
+        let _ = r.merges(3)?
+        assert r.run()?[0] == "3 merged"
+    }
+}
+
+test "a late plan in the same visit creates nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let _ = w.story(w.epic(tests.play.at("")), tests.play.at(""))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let first = takes(mut r, 2, DEV)?
+        fails_in(mut r, 2, DEV, first)?
+        r.refused("has moved on since this was planned") {
+            move id => .Plan(core.Plan { id, ticket: 2, work: .Some(first), tasks: [core.TaskPlan { title: "More", text: "", covers: [1] }] })
+        }?
+    }
+}
+
+test "a late result names the version its work was for" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("in_progress")?
+        defer r.close()
+        let first = takes(mut r, 3, "coder")?
+        let _ = r.asks(3, "coder", DEV)?
+        let _ = r.run()?
+        let _ = r.hand {
+            move id => .Reply(
+                core.Reply { id, ticket: 3, role: DEV.clone(), text: "So", plan: .Some(core.TaskPlan { title: "Better", text: "In another way", covers: [1] }) }
+            )
+        }?
+        let _ = r.run()? // the same visit goes on with the new plan
+        assert r.facts(3)?.ticket.version == 2
+        let late = r.hand { move id => .Commit(core.Commit { id, ticket: 3, work: .Some(first), sha: "c1", branch: "b", tests: [(1, ["test_1"])] }) }?
+        assert r.all("SELECT version, late FROM result WHERE id = $late")? == ["1 1"]
+    }
+}
+
+test "a late result for an old visit is marked too" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = a_task("code_review")?
+        defer r.close()
+        let old = r.facts(3)?.ticket.visit
+        let _ = r.reviews(3, DEV, [])?
+        let _ = r.run()?
+        let late = r.hand { move id => .Review(core.Review { id, ticket: 3, role: DEV.clone(), sha: SHA.clone(), visit: .Some(old) }) }?
+        assert r.one("SELECT late FROM result WHERE id = $late")? == "1"
+    }
+}

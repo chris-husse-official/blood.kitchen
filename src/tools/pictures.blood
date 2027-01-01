@@ -1,0 +1,101 @@
+/// Draws every story and compares it with its committed picture, web/pictures/<story id>.png.
+namespace tools.pictures
+
+/// What a picture starts with that Git LFS hasn't fetched.
+const POINTER: str = "version https://git-lfs"
+
+@derive(Eq, Show)
+pub struct Result {
+    pub different: Vec<str> = []
+    pub missing: Vec<str> = []
+    /// Pictures without a story.
+    pub left_over: Vec<str> = []
+}
+
+pub struct Drawing {
+    pub storybook: str
+    /// The committed ones.
+    pub pictures: str
+    /// Where the stories go whose picture is missing or has other pixels.
+    pub into: str
+    pub workers: u64 = 4
+}
+
+/// Compares, and leaves the pictures as they are. The new look of what is different is in `into` afterwards.
+pub fn check(w: tools.website.Website, d: Drawing) -> Result needs { tools.Machine } fails { tools.Failed } {
+    let lock = w.locked("draw-${tools.first(tools.stamp.hash(std.bytes.of_str(d.into)), 16)}")?
+    defer lock.release()
+    tools.remove(d.into)?
+    tools.make_folders(d.into)?
+    compared(w, d)?
+}
+
+/// Brings the pictures up to date. A file whose pixels are still right stays as it is. Nothing of `into` is left.
+pub fn update(w: tools.website.Website, d: Drawing) -> Result needs { tools.Machine } fails { tools.Failed } {
+    tools.make_folders(d.pictures)?
+    let result = check(w, d)?
+    let new = result.different.clone()
+    new.append_cloned(result.missing)
+    for story in new {
+        let bytes = sys.read(std.path.join(d.into, "$story.png")) catch { e => fail tools.failed(e) }
+        sys.write(std.path.join(d.pictures, "$story.png"), bytes) catch { e => fail tools.failed(e) }
+    }
+    for story in result.left_over { tools.remove(std.path.join(d.pictures, "$story.png"))? }
+    tools.remove(d.into)?
+    result
+}
+
+pub fn message(r: Result) -> str {
+    let lines: Vec<str> = []
+    let kinds: Vec<(str, Vec<str>)> = [
+        ("These stories look different from their picture", r.different.clone()), ("These stories have no picture", r.missing.clone())
+        ("These pictures have no story", r.left_over.clone())
+    ]
+    for one in kinds {
+        if one.1.is_empty() { continue }
+        lines.push("${one.0}:")
+        for story in one.1 { lines.push("  $story") }
+    }
+    lines.push("If that's intended, run: just pictures")
+    std.text.join(lines, "\n")
+}
+
+/// The stories that have a picture in this folder, sorted.
+priv fn stories_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { tools.Failed } {
+    let out = [tools.cut(name, 0, name.len() - 4) for name in tools.names_in(folder)? if name.ends_with(".png") && !name.starts_with(".")]
+    out.sort()
+    out
+}
+
+priv fn compared(w: tools.website.Website, d: Drawing) -> Result needs { tools.Machine } fails { tools.Failed } {
+    let committed = stories_in(d.pictures)?
+    for story in committed {
+        let bytes = sys.read(std.path.join(d.pictures, "$story.png")) catch { e => fail tools.failed(e) }
+        if std.text.from_utf8_lossy(bytes).starts_with(POINTER) { fail tools.Failed { why: "Git LFS hasn't fetched the pictures. Run: git lfs pull" } }
+    }
+    let entries = tools.json.field(tools.json.parse(tools.text_in(std.path.join(d.storybook, "index.json"))?)?, "entries")
+    let stories: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in tools.json.names(entries) {
+        let one = tools.json.field(entries, name)
+        if tools.json.text(one, "type") == "story" { stories.insert(tools.json.text(one, "id")) }
+    }
+    draw(w, d)?
+    let out = Result {}
+    for story in stories_in(d.into)? { if committed.contains(story) { out.different.push(story.clone()) } else { out.missing.push(story.clone()) } }
+    for story in committed { if !stories.contains(story) { out.left_over.push(story.clone()) } }
+    out
+}
+
+/// Puts a new picture into `into` for every story whose picture is missing or has other pixels. Only these are drawn
+/// several times, and one that doesn't look the same every time is refused.
+priv fn draw(w: tools.website.Website, d: Drawing) needs { tools.Machine } fails { tools.Failed } {
+    let browser = w.browser()?
+    let output = "${d.into}.output" // Playwright empties this folder first, so each run has its own
+    let settings: Vec<(str, str)> = [
+        ("STORYBOOK", d.storybook.clone()), ("PICTURES", d.pictures.clone()), ("DRAWN", d.into.clone()), ("CHROMIUM", browser.chromium.clone())
+        ("FONTCONFIG_FILE", browser.fonts.clone())
+    ]
+    let code = w.script("draw", ["--workers", "${d.workers}", "--output", output.clone()], settings)?
+    tools.remove(output)?
+    if code != 0 { fail tools.Failed { why: "Some stories couldn't be drawn, see above" } }
+}

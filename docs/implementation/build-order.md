@@ -61,7 +61,7 @@ just verify
 ```yaml
 tools:
   setup:
-    - apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git git-lfs just libatomic1 nix-bin unzip xz-utils
+    - apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git git-lfs just libatomic1 make nix-bin perl unzip xz-utils
     # the swarm's own copy of the files can't be written in a container, so what Git compares there goes elsewhere
     - git lfs install --system && git config --system lfs.storage /tmp/git-lfs
     - curl -fsSL https://nodejs.org/dist/v26.7.0/node-v26.7.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
@@ -83,15 +83,17 @@ tools:
     /nix: nix
 ```
 
+- Clang, make and perl build the program in Blood and its C libraries. Clang has to be 16 or newer. `check` downloads Blood
+  itself and builds the libraries once for each worktree, which takes about a minute.
 - Node, uv, just and Dart are for `check`, and Nix is for the browser that draws the pictures. The first
   check downloads it into a package folder, which takes about a minute, and it stays there for all containers. The CI agent
   has package folders of its own, so its first check downloads it once more.
 - The whole suite runs on the machine itself, so that needs what [Testing](../architecture/testing.md) names. It brings
-  `dvc.lock` up to date, so its first run on an epic changes a file and counts as failed. The CI agent runs it once more and
-  hands in the new `dvc.lock` as a small fix. The run after that changes nothing, and passes.
-- For a task that asks for CI, a run that only changes `dvc.lock` has passed. The change is left out, and the file comes with
+  `passed.lock` up to date, so its first run on an epic changes a file and counts as failed. The CI agent runs it once more and
+  hands in the new `passed.lock` as a small fix. The run after that changes nothing, and passes.
+- For a task that asks for CI, a run that only changes `passed.lock` has passed. The change is left out, and the file comes with
   the epic's own run.
-- When an epic and a newer `main` have both changed `dvc.lock`, that is a conflict like any other. A coder takes either side,
+- When an epic and a newer `main` have both changed `passed.lock`, that is a conflict like any other. A coder takes either side,
   and the suite brings the file up to date in CI.
 - An epic that changes pictures can't be finished yet: `verify` fails until you have approved them, and the swarm only asks
   you for that from step 5b on.

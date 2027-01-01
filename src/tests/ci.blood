@@ -1,0 +1,453 @@
+/// The way of an epic through CI and Release: the whole suite on the machine, and the merge into main.
+namespace tests.shops
+
+@tag("slow")
+test "[R7.3-1] an epic that passes is merged without an agent" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            let before = t.main()
+            t.until_done(1)?
+            assert t.state(1) == "done"
+            same("verify", t.gates(1, "verify"), ["1"])
+            let passed = t.results(1, "ci", "sha")
+            same("main", passed, [t.main()])
+            assert t.project.git(["log", "-1", "--format=%P", "main"]) == before
+            assert t.landed() == ["1"]
+            same("results", t.results(1, "ci", "ok || small_fixes"), ["1[]"])
+            assert sys.exists("${t.project.path}/b.txt") && t.project.git(["status", "--porcelain"]) == ""
+            same("what was sent", t.all("SELECT kind, sent_at IS NOT NULL FROM outbox WHERE kind IN ('open', 'merge') ORDER BY event"), ["open|1", "merge|1"])
+            same("their names", t.all("SELECT id FROM outbox WHERE kind IN ('open', 'merge') ORDER BY event"), ["epic-1-visit-${t.results(1, "ci", "visit")[0]}-open", "epic-1-visit-${t.results(1, "merge", "visit")[0]}-merge"])
+            same("its merge request", t.here("SELECT epic, title, \"commit\", merged FROM request"), ["1|Ticket|${passed[0]}|${t.main()}"])
+        }?
+    }
+}
+
+@tag("slow")
+test "main has one commit for an epic" {
+    provide { Ground } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.constraints.Ticket { state: "ci", turn: .Some(true) })
+        let story = w.story(epic, tests.play.at("done"))
+        for _ in 0..2 { let _ = w.task(story, tests.play.at("done")) }
+        opened(How {}, w) { mut t =>
+            let before = t.main()
+            for task in [3i64, 4] {
+                let _ = t.m.builds(1, task, task * 10, [("$task.txt", "b\n")])?
+                let _ = t.m.finishes(1, task)?
+            }
+            t.until_done(1)?
+            assert t.landed() == ["1"] && t.project.git(["log", "-1", "--format=%P", "main"]) == before
+            let lines = t.project.git(["log", "-1", "--format=%B", "main"]).lines()
+            same("the message", lines.slice(0, 4), ["Ticket", "", "- Ticket", "- Ticket"])
+        }?
+    }
+}
+
+@tag("slow")
+test "with merge commit main has both" {
+    provide { Ground } {
+        opened(How { merge: "commit" }, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            let before = t.main()
+            t.until_done(1)?
+            let passed = t.results(1, "ci", "sha")[0].clone()
+            assert t.project.git(["log", "-1", "--format=%P", "main"]) == "$before $passed"
+            assert t.project.git(["log", "-1", "--format=%P", passed.clone()]) == before && t.project.git(["diff", "main", passed]) == ""
+        }?
+    }
+}
+
+/// The suite fails first.
+@tag("slow")
+test "[R7.3-1] the request is opened after the pass" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("broken", "no\n")])?
+            t.does(1, .Test)?
+            same("verify", t.gates(1, "verify"), ["0"])
+            assert t.here("SELECT epic FROM request") == [] && t.state(1) == "ci"
+            same("said", t.said(), ["epic 1: it failed on this machine, so a CI agent looks at it"])
+            assert t.all("SELECT role FROM work WHERE ended IS NULL") == []
+        }?
+    }
+}
+
+/// You commit while the suite runs on the epic.
+@tag("slow")
+test "main that moved meanwhile is tested too" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.happens = [("suite passed", yours("yours"))]
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.landed() == ["1"]
+            same("verify", t.gates(1, "verify"), ["1", "1"])
+            assert t.moves(1).contains("main-moved") && sys.exists("${t.project.path}/yours") && sys.exists("${t.project.path}/b.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "your commit in the moment of the merge stays" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.happens = [("merge begins", yours("yours"))]
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.moves(1).contains("main-moved")
+            same("the one before", [t.project.git(["log", "-1", "--format=%s", "main^"])], ["Yours"])
+            same("merges", t.merges(), ["0|1", "1|0"]) // the first one was given up
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict with main in CI goes back" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("one", "mine\n")])?
+            t.happens = [("merge begins", yours("one"))]
+            t.until_done(1)?
+            assert t.moves(1).contains("ci-failed") && t.state(1) == "in_progress"
+            same("found", t.all("SELECT what, conflicts FROM finding"), ["There is a conflict with main in one|[\"one\"]"])
+            assert t.project.git(["show", "main:one"]) == "yours"
+        }?
+    }
+}
+
+/// What you commit in your clone, as a shell command.
+fn yours(file: str) -> str { "echo yours > $file; git add --all; git -c user.name=Owner -c user.email=owner@example.com commit --quiet -m Yours" }
+
+priv fn points() -> Vec<str> { ["epic is open", "suite passed", "merge begins", "main has it", "merge handed in"] }
+
+/// It's done once, and that isn't a try.
+@tag("slow")
+test "an epic in CI is killed at" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let how = How { copies: points() }
+            let before = ""
+            first_start(root, how, tests.play.in_ci(1)) { mut t =>
+                t.built(1, [("b.txt", "b\n")])?
+                before = t.main()
+                t.until_done(1)?
+            }?
+            for point in points() {
+                next_start(root, how, point) { mut after =>
+                    after.until_done(1)?
+                    same(point, [after.state(1), after.project.git(["log", "-1", "--format=%P", "main"])], ["done", before.clone()])
+                    same(point, after.landed(), ["1"])
+                    same(point, after.here("SELECT count(*) FROM request"), ["1"])
+                    same(point, after.all("SELECT id FROM result WHERE kind = 'failure'"), [])
+                    same(point, after.all("SELECT kind FROM outbox WHERE kind IN ('open', 'merge') AND sent_at IS NULL AND given_up IS NULL"), [])
+                }?
+            }
+        }?
+    }
+}
+
+/// It was killed right after the merge, and then you committed. Whether you cancel it doesn't matter any more.
+@tag("slow")
+test "a merge that was done counts first" {
+    provide { Ground } {
+        for cancelled in ["never", "before", "after"] {
+            std.r#test.with_temp_dir("shops") { root =>
+                let how = How { copies: ["main has it"] }
+                first_start(root, how, tests.play.in_ci(1)) { mut t =>
+                    t.built(1, [("b.txt", "b\n")])?
+                    t.until_done(1)?
+                }?
+                let project = tests.project.Project { path: "$root/copy main has it/project" }
+                let merged = project.git(["rev-parse", "main"])
+                project.save([("yours", "yours\n")], "Yours")?
+                // before it was killed, you had cancelled it
+                if cancelled == "before" { cancelled_in("$root/copy main has it/core.db")? }
+                next_start(root, how, "main has it") { mut after =>
+                    if cancelled == "after" {
+                        let known: Option<()> = try after.hands(.Cancel(core.Cancel { id: "cancel", ticket: 1 }))
+                        assert known.is_none() // it's done already
+                    }
+                    assert after.state(1) == "done" && !after.moves(1).contains("main-moved")
+                    same("main", after.all("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1"), [merged.clone()])
+                    same("its merge request", after.here("SELECT merged FROM request"), [merged.clone()])
+                    same("left", after.all("SELECT id FROM outbox WHERE kind = 'merge' AND sent_at IS NULL"), [])
+                }?
+            }?
+        }
+    }
+}
+
+priv fn cancelled_in(database: str) needs { Needed } fails { lite.Refused, core.NotAllowed } {
+    let c = core.Core.new(store.Store.open(database, "a test") catch { _ => fail lite.Refused { code: 0, why: "the store can't be opened", name: "" } }, flow.order.Repositories { names: [], needs: [] })?
+    defer c.close()
+    let _ = c.hand_in(.Cancel(core.Cancel { id: "cancel", ticket: 1 }))?
+}
+
+/// Git removes what no branch has.
+@tag("slow")
+test "a merge that waits for weeks is still there" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let how = How { copies: ["merge begins"], merge: "commit" }
+            first_start(root, how, tests.play.in_ci(1)) { mut t =>
+                t.built(1, [("b.txt", "b\n")])?
+                t.until_done(1)?
+            }?
+            next_start(root, how, "merge begins") { mut there =>
+                there.m.clean_up()
+                there.until_done(1)?
+                assert there.state(1) == "done" && there.results(1, "failure", "text") == []
+            }?
+        }?
+    }
+}
+
+/// Such as for a protected branch. You're asked with what it said, and after your answer it's tried again.
+@tag("slow")
+test "[R7.4-13] a remote that refuses the push" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            let hook = "${t.project.path}/.git/hooks/pre-receive"
+            sys.make_folders("${t.project.path}/.git/hooks")?
+            sys.write_new(hook, std.bytes.of_str("#!/bin/sh\necho 'only the release team may push to main' >&2; exit 1\n"), 0o755)?
+            t.until_done(1)?
+            assert t.state(1) == "blocked" && t.landed() != ["1"] && t.results(1, "failure", "text") == []
+            let asked = t.results(1, "question", "text")
+            assert asked.len() == 1 && asked[0].contains("only the release team may push to main") && asked[0].contains("into main")
+            sys.remove_file(hook)?
+            t.answers(1, "It may push now")?
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.landed() == ["1"]
+        }?
+    }
+}
+
+/// It's tried again first. The suite has passed on exactly this before, so it doesn't run again.
+@tag("slow")
+test "a merge that fails three times goes back to CI" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.fails_before = 3
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.landed() == ["1"]
+            same("failures", t.results(1, "failure", "text"), ["no space left", "no space left", "no space left"])
+            same("verify", t.gates(1, "verify"), ["1"])
+            assert t.moves(1).contains("main-moved")
+            same("merges", t.merges(), ["0|1", "1|0"])
+            let tried = (sys.read_text("${t.root}/lands") ?? "").lines()
+            assert tried.len() == 4 && tried[0] == tried[2]
+        }?
+    }
+}
+
+@tag("slow")
+test "no merge is left unsent after Release" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.fails_before = 1
+            t.does(1, .Test)?
+            t.does(1, .Release { part: .None })?
+            same("it's tried again", t.merges(), ["0|0"])
+            t.hands(.Cancel(core.Cancel { id: "cancel", ticket: 1 }))?
+            assert t.state(1) == "cancelled"
+            same("cancelled", t.merges(), ["0|1"])
+        }?
+    }
+}
+
+/// Main has it, whatever error was reported.
+@tag("slow")
+test "a merge that is done counts whatever error it reported" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.fails_after = 1
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.landed() == ["1"] && t.results(1, "failure", "text") == []
+            same("merges", t.merges(), ["1|0"])
+            assert t.said().contains("epic 1: main has it, although there was an error. no space left")
+        }?
+    }
+}
+
+/// You cancel the epic before it's tried again, but main has it.
+@tag("slow")
+test "a merge that is done counts although its merge request can't be written" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.does(1, .Test)?
+            t.requests.here.script("CREATE TRIGGER full BEFORE UPDATE ON request BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END")?
+            t.does(1, .Release { part: .None })?
+            t.requests.here.script("DROP TRIGGER full")?
+            let _: Option<()> = try t.hands(.Cancel(core.Cancel { id: "cancel", ticket: 1 }))
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.landed() == ["1"] && t.results(1, "failure", "text") == [] && t.points().contains("main has it")
+            same("merges", t.merges(), ["1|0"])
+        }?
+    }
+}
+
+/// The merge arrives, but there is an error, and from then on nobody can fetch main. The swarm ends then.
+priv fn There.is_unknown(mut t: There) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.does(1, .Test)?
+    t.fails_after = 1
+    t.stops_at = "landed"
+    t.happens = [("landed", "git config uploadpack.hideRefs refs/heads/main")]
+    t.does(1, .Release { part: .None })?
+    let _ = t.project.git(["config", "--unset", "uploadpack.hideRefs"])
+    t.fails_after = 0
+    assert t.said().filter({ line => line.starts_with("epic 1: whether it's merged isn't known yet, since main can't be fetched: ") && line.ends_with("It's tried again") }).len() == 1
+    assert t.state(1) == "release" && t.landed() == ["1"]
+}
+
+/// You cancel the epic before it's tried again, but main has it.
+@tag("slow")
+test "a merge that is done counts although main can't be read" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.is_unknown()?
+            t.hands(.Cancel(core.Cancel { id: "cancel", ticket: 1 }))?
+            assert t.state(1) == "release"
+            t.goes_on_after_a_kill()?
+            assert t.state(1) == "done" && t.results(1, "failure", "text") == []
+            same("merges", t.merges(), ["1|0"])
+        }?
+    }
+}
+
+/// Then you committed, and another epic sees that.
+@tag("slow")
+test "a merge that was done counts before another epic sees it" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.is_unknown()?
+            let merged = t.main()
+            t.project.save([("yours", "yours\n")], "Yours")?
+            let _ = t.acts(.NeedsMain)?
+            assert t.state(1) == "done" && !t.moves(1).contains("main-moved")
+            same("main", t.all("SELECT sha FROM main_version ORDER BY id DESC LIMIT 2"), [t.main(), merged.clone()])
+            same("its merge request", t.here("SELECT merged FROM request WHERE epic = 1"), [merged])
+        }?
+    }
+}
+
+/// Main moves in the last moment before the merge is saved, so nobody would give it up afterwards.
+@tag("slow")
+test "a merge doesn't begin once the epic has left" {
+    provide { Ground } {
+        opened(How {}, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.does(1, .Test)?
+            let work = t.takes(1)?
+            t.project.save([("yours", "yours\n")], "Yours")?
+            t.hands(.MainMoved(core.MainMoved { id: "yours", sha: t.main() }))?
+            t.goes_on(work, .Release { part: .None })?
+            assert t.merges() == [] && t.state(1) == "ci"
+            t.until_done(1)?
+            same("merges", t.merges(), ["1|0"])
+            assert t.state(1) == "done"
+        }?
+    }
+}
+
+/// Neither a start nor CI fails on it, also not for another epic.
+@tag("slow")
+test "an unsent merge whose commit is gone" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let how = How { copies: ["gone"] }
+            first_start(root, how, tests.play.in_ci(2)) { mut t =>
+                t.built(1, [("b.txt", "b\n")])?
+                t.built(4, [("c.txt", "c\n")])?
+                t.shop.desk.ask({ mut o => let _ = o.core.send("epic-1-visit-1-merge", "merge", 1, [("commit", .Text("1".repeat(40))), ("base", .Text("2".repeat(40)))])? })?
+                let _ = tests.project.ran(sys.Command { words: ["cp", "-a", "$root/all", "$root/copy gone"], variables: tests.local.variables() })
+            }?
+            next_start(root, how, "gone") { mut t =>
+                same("it's still there", t.merges(), ["0|0"])
+                for epic in [1i64, 4] {
+                    t.until_done(epic)?
+                    assert t.state(epic) == "done" && t.results(epic, "failure", "text") == []
+                }
+            }?
+        }?
+    }
+}
+
+/// Its merge request is there before CI has tested it.
+priv fn There.is_open(t: There) needs { Needed } fails { lite.Refused } {
+    let query = "INSERT INTO request (repository, epic, title, text, \"commit\", base) VALUES ('shop', 1, 'An epic', '', ?, ?)"
+    t.requests.here.change(query, [.Text("1".repeat(40)), .Text("2".repeat(40))])?
+}
+
+@tag("slow")
+test "news is taken once, also when killed in between" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let how = How { copies: ["news saved"] }
+            let comments = "SELECT text FROM change_request ORDER BY id"
+            first_start(root, how, tests.play.in_ci(1)) { mut t =>
+                t.is_open()?
+                for text in ["Why one?", "Why two?"] { hub.stand_in.comment(t.requests.here, "shop", 1, "bob", text)? }
+                t.hears()?
+            }?
+            next_start(root, how, "news saved") { mut t =>
+                same("the first one is there", t.all(comments), ["Why one?"])
+                same("read", t.all("SELECT number FROM connector_position"), ["1"])
+                for _ in 0..2 {
+                    t.hears()?
+                    same("both", t.all(comments), ["Why one?", "Why two?"])
+                }
+                same("read", t.all("SELECT number FROM connector_position"), ["2"])
+            }?
+        }?
+    }
+}
+
+/// An approval that came too early would count later otherwise.
+@tag("slow")
+test "refused news isn't repeated after a restart" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let how = How { copies: ["news saved"] }
+            let refused = "epic 1: what came from its merge request doesn't count now. the epic has no merge request that can be approved"
+            let w = tests.constraints.World.new()
+            let _ = w.task(w.story(w.epic(tests.constraints.Ticket { state: "in_progress", approval: "merge_request" }), tests.play.at("in_progress")), tests.play.at("in_progress"))
+            first_start(root, how, w) { mut t =>
+                t.is_open()?
+                hub.stand_in.approve(t.requests.here, "shop", 1, "1".repeat(40))?
+                t.hears()?
+                assert t.said().len() == 1 && t.said()[0].contains(refused)
+            }?
+            next_start(root, how, "news saved") { mut t =>
+                t.hears()?
+                assert t.said().is_empty() && t.results(1, "approval", "ok").is_empty() && t.state(1) == "in_progress"
+            }?
+        }?
+    }
+}
+
+@tag("slow")
+test "a tagged task is tested without an agent" {
+    provide { Ground } {
+        for passes in [true, false] {
+            let w = tests.play.a_task(tests.constraints.Ticket { state: "in_progress", requires_ci: true })
+            opened(How {}, w) { mut t =>
+                let _ = t.m.builds(1, 3, 30, [(if passes { "b.txt" } else { "broken" }, "b\n")])?
+                let sha = t.m.w.newest(1, .Some(3))?
+                t.reviewed(3, sha)?
+                t.does(3, .TestTask)?
+                assert t.state(3) != "ci"
+                same("verify", t.gates(3, "verify"), [if passes { "1" } else { "0" }])
+                same("result", t.results(3, "ci", "ok || '|' || sha"), ["${if passes { "1" } else { "0" }}|$sha"])
+                assert t.state(3) != "ci"
+            }?
+        }
+    }
+}

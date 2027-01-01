@@ -1,0 +1,451 @@
+/// What has a thread of its own: an agent, a question for a model, a gate, a merge, or what is told to a service.
+namespace swarm
+
+/// With `course`, an agent does it.
+enum What {
+    OnTicket(roles.Job)
+    InChat(roles.InSession)
+    /// Plain code does this for an epic, or for a task in CI.
+    Does { work: core.Work, what: run.Does, order: (i64, i64, i64) }
+    /// Of a task into its epic's branch.
+    Merges { task: core.Task, order: (i64, i64, i64) }
+    Asks(Question)
+    /// What you've decided about somebody else's commits.
+    DealsWith(core.Sending)
+    /// On a merge request. `text`: with what you said there too.
+    Replies { one: core.Sending, text: str }
+    EndsDraft(i64)
+    Leaves { epic: i64, merged: bool }
+    LooksAtItsCi { merge: core.Task, commit: str }
+    LooksWhetherItsThere(core.Task)
+    /// Asks GitHub what is new in this repository, as long as the loop is there.
+    KeepsLooking(str)
+    /// Agents that nobody needs any more.
+    Ends(Vec<run.Container>)
+    /// Nothing else of the project runs. Its containers end.
+    Closes
+}
+
+/// Has a thread of its own. `course`: that of its agent, which this gives back at the end.
+linear struct Job {
+    project: str
+    /// Of this one in its project.
+    number: u64
+    several: bool
+    shop: std.sync.Shared<run.Shop>
+    its: std.sync.Shared<Its>
+    stop: sys.Stop
+    what: What
+    course: Option<std.sync.Shared<run.agent.Course>>
+}
+
+fn Job.let_go(move j: Job) needs { sys.Linux, lite.Sqlite, std.sys.Fs, run.Docker } {
+    let Job { shop, its, course, .. } = move j
+    match move course {
+        .Some(one) => run.agent.let_go(move one)
+        .None => {}
+    }
+    run.let_go(move shop)
+    let_go(move its)
+}
+
+/// The loop hears of its end when nothing of it has a share of the project any more.
+fn Job.done(move j: Job, l: Lanes) needs { World } {
+    let (project, number) = (j.project.clone(), j.number)
+    sys.works_for(project)
+    provide { run.Voice.Of(j.project.clone(), j.several), sys.Points.For(project.clone()) } {
+        std.sync.Shared.with(j.shop) { s => std.sync.Shared.with(j.its) { i => with_services(s, i, j) } }
+    }
+    j.let_go()
+    sys.works_for("")
+    let _ = l.ended.send((project, number))
+    l.wakes.set()
+}
+
+fn with_services(s: run.Shop, i: Its, j: Job) needs { World } {
+    provide { lite.web.Web.OnWire, run.Contact.Of(std.sync.Shared.share(j.its)), repo.Tokens.OfGitHub, repo.Heard.OfProject(s.service.ways(s.w())), run.NoNews } {
+        let r = s.service.open(s.home) catch { // what has it open next says so too
+            lite.Refused { why, .. } => return run.Voice.say(run.bug(why))
+            std.sys.IoError { path, kind } => return run.Voice.say("$path: $kind")
+        }
+        defer r.close()
+        provide { hub.api.SignIn.OfProject(s.service), hub.Remote.OfProject(s.service, s.w()) } {
+            provide { hub.MergeRequests.OfProject(s.service, s.w(), i.g, r) } { j.does(s, i, r) }
+        }
+    }
+}
+
+bundle Does = { World, run.Works, run.Contact, lite.web.Web, hub.api.SignIn, hub.Remote }
+
+/// What its lines begin with.
+fn Job.called(j: Job) -> str {
+    match j.what {
+        .OnTicket(one) => "${one.ticket.level.word()} ${one.ticket.id}"
+        .InChat(_) => "chat"
+        .Does { work, .. } => "epic ${work.ticket}"
+        .Merges { task, .. } | .LooksWhetherItsThere(task) => "task ${task.id}"
+        .Asks(q) => q.what.clone()
+        .DealsWith(one) => "ticket ${one.ticket}"
+        .Replies { one, .. } => "epic ${one.ticket}"
+        .EndsDraft(task) => "task $task"
+        .Leaves { epic, .. } => "epic $epic"
+        .LooksAtItsCi { merge, .. } => "epic ${merge.epic}"
+        .KeepsLooking(_) | .Ends(_) | .Closes => "the swarm"
+    }
+}
+
+/// Whatever goes wrong here, only this one ends with it.
+fn Job.does(j: Job, s: run.Shop, i: Its, r: run.Requests) needs { Does } {
+    let why = try {
+        match j.what {
+            .OnTicket(one) => return j.agent(s, i)?
+            .InChat(_) => return j.agent(s, i)?
+            .Does { work, what, order } => s.does(work, what, order, j.stop)?
+            .Merges { task, order } => merges(s, task, order, j.stop)?
+            .Asks(q) => q.asks(s, i, j.stop)?
+            .DealsWith(one) => s.deal_with(one, j.stop)?
+            .Replies { one, text } => replies(s, i, one, text, j.stop)?
+            .EndsDraft(task) => ends_draft(s, i, task, j.stop)?
+            .Leaves { epic, merged } => leaves(s, epic, merged, j.stop)
+            .LooksAtItsCi { merge, commit } => s.look_at_its_ci(merge, commit, j.stop)?
+            .LooksWhetherItsThere(task) => s.look_whether_its_there(task, j.stop)?
+            .KeepsLooking(name) => hub.github.keep_looking(i.g, r.heard, name)
+            .Ends(all) => for one in all { run.Docker.stop(one) }
+            .Closes => s.crew.stop()
+        }
+        return
+    } catch {
+        lite.Refused { why, .. } => why
+        core.NotAllowed { problems } => std.text.join(problems, ", and ")
+        store.facts.NoTicket { ticket } => "there is no ticket $ticket"
+        repo.Failed.Git { why } | repo.Failed.TookTooLong { why } | repo.Failed.Stopped { why } | repo.Failed.LedAway { why } | repo.Failed.NotCheckedOut { why } | repo.Failed.Files { why } => why
+        repo.Failed.Unreachable { why } | repo.Failed.SignInRefused { why, .. } | hub.Failed.Unreachable { why } | hub.Failed.SignInRefused { why, .. } => why
+        hub.Failed.Refused { why, .. } | hub.Failed.NotYet { why } | hub.Failed.SomebodyPushed { why } | hub.Failed.NeverOpened { why } => why
+        e => e.why()
+    }
+    run.Voice.say("${j.called()}: ${run.bug(why)}")
+}
+
+// ---- agents ---------------------------------------------------------------------------------------------------------
+
+fn Job.agent(j: Job, s: run.Shop, i: Its) needs { Does } fails { run.agent.Broken } {
+    let .Some(course) = j.course else { return }
+    let settings = i.settings.clone()
+    provide { run.agent.Phrases.OfRoles } { provide { run.Run.Of(std.sync.Shared.share(course)) } {
+        match j.what {
+            .OnTicket(one) => if one.does == .Fixes {
+                provide { roles.ci_agent.Requests.OfProject(std.sync.Shared.share(j.shop), std.sync.Shared.share(j.its)) } {
+                    provide { run.Part.InCi(std.sync.Shared.share(j.shop), one.clone()) } { run.agent.works(course)? }
+                }
+            } else {
+                provide { run.Part.OnTicket(std.sync.Shared.share(j.shop), settings, one.clone()) } { run.agent.works(course)? }
+            }
+            .InChat(session) => provide { roles.Beside.Of(std.sync.Shared.share(j.its), session.employee.name.clone()) } {
+                provide { run.Part.InChat(std.sync.Shared.share(j.shop), settings, session.clone()) } { run.agent.works(course)? }
+            }
+            _ => {}
+        }
+    } }
+}
+
+/// What a CI agent wants of the merge requests.
+enum Wish { Open { epic: i64, commit: str, base: str }, RunAgain { commit: str, names: Vec<str> } }
+
+fn asks_there(shop: std.sync.Shared<run.Shop>, its: std.sync.Shared<Its>, wish: Wish) needs { World, repo.Here, run.Contact } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let went = std.sync.Shared.with(shop) { s => std.sync.Shared.with(its) { i => how_it_went(s, i, wish) } }
+    match went {
+        .None => {}
+        .Some(.Hub(why)) => fail why.clone()
+        .Some(.Repo(why)) => fail why.clone()
+        .Some(.Refused(why)) => fail why.clone()
+        .Some(.NoTicket(ticket)) => fail store.facts.NoTicket { ticket }
+    }
+}
+
+/// A shared value passes on only one kind of failure.
+enum Went { Hub(hub.Failed), Repo(repo.Failed), Refused(lite.Refused), NoTicket(i64) }
+
+fn how_it_went(s: run.Shop, i: Its, wish: Wish) -> Option<Went> needs { World, repo.Here, run.Contact } {
+    try {
+        asks(s, i, wish)?
+        Option<Went>.None
+    } catch {
+        lite.Refused { code, why, name } => .Some(.Refused(lite.Refused { code, why, name }))
+        store.facts.NoTicket { ticket } => .Some(.NoTicket(ticket))
+        hub.Failed.Unreachable { why } => .Some(.Hub(.Unreachable { why }))
+        hub.Failed.SignInRefused { why, fix, how } => .Some(.Hub(.SignInRefused { why, fix, how }))
+        hub.Failed.Refused { why, status, said } => .Some(.Hub(.Refused { why, status, said }))
+        hub.Failed.NotYet { why } => .Some(.Hub(.NotYet { why }))
+        hub.Failed.SomebodyPushed { why } => .Some(.Hub(.SomebodyPushed { why }))
+        hub.Failed.NeverOpened { why } => .Some(.Hub(.NeverOpened { why }))
+        e => .Some(.Repo(e))
+    }
+}
+
+fn asks(s: run.Shop, i: Its, wish: Wish) needs { World, repo.Here, run.Contact } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let r = s.service.open(s.home) catch {
+        std.sys.IoError { path, kind } => fail repo.Failed.Files { why: "$path: $kind" }
+        lite.Refused { code, why, name } => fail lite.Refused { code, why, name }
+    }
+    defer r.close()
+    provide { lite.web.Web.OnWire, hub.api.SignIn.OfProject(s.service), hub.Remote.OfProject(s.service, s.w()), run.NoNews } {
+        provide { hub.MergeRequests.OfProject(s.service, s.w(), i.g, r) } {
+            match wish {
+                .Open { epic, commit, base } => s.open_request(epic, commit, base)?
+                .RunAgain { commit, names } => run.run_again(commit, names)?
+            }
+        }
+    }
+}
+
+// ---- questions for a model ------------------------------------------------------------------------------------------
+
+enum AskedAbout { Decision(core.LlmQuestion), Wake(Vec<roles.wake.Asked>) }
+
+/// `what`: how its lines begin. `number`: of its run.
+struct Question { what: str, name: str, number: i64, request: str, account: run.Account, file: str, about: AskedAbout }
+
+const SHORT: u64 = 200 // characters of an answer that nobody could read
+
+enum Read { Decided(core.LlmAnswer), Chosen(Vec<(i64, Vec<str>)>), Nothing }
+
+/// Whatever happens, the end of its run is saved.
+fn Question.asks(q: Question, s: run.Shop, i: Its, stop: sys.Stop) needs { Does } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let (read, ending) = q.answered(i, stop)
+    let cost = if sys.exists(q.file) { run.record.cost(q.file) ?? Option<f64>.None } else { Option<f64>.None }
+    let number = q.number
+    match q.about {
+        .Decision(question) => {
+            // the answer first: when it's saved and the end isn't, the next start ends the run
+            if read is .Decided(given) {
+                let late = s.desk.ask({ mut o =>
+                    let _ = o.hand_in(.LlmAnswer(given.clone())) catch {
+                        core.NotAllowed { problems } => return Option<str>.Some(std.text.join(problems, ", and "))
+                        e => fail e
+                    }
+                    Option<str>.None
+                })?
+                if late is .Some(why) { run.Voice.say("${q.what}: its answer came too late. $why") }
+                sys.Points.reached("decision saved")
+            }
+            let _ = s.desk.ask({ mut o => o.hand_in(.RunEnded(run.agent.ended_without_work(number, .Some(question.ticket), ending, cost)))? })?
+        }
+        .Wake(_) => {
+            let chosen: Option<Vec<(i64, Vec<str>)>> = if read is .Chosen(all) { .Some(all.clone()) } else { .None }
+            s.desk.ask({ mut o => o.chat.end_call(mut o.core, number, run.agent.ended_without_work(number, .None, ending, cost), chosen)? })?
+            sys.Points.reached("call saved")
+        }
+    }
+    run.Voice.say("${q.what}: ${ending.why}")
+}
+
+fn Question.answered(q: Question, i: Its, stop: sys.Stop) -> (Read, run.Ending) needs { Does } {
+    let said = std.sync.Shared.with(i.lives) { lives =>
+        let its = run.ask.Question { request: q.request.clone(), name: q.name.clone(), account: q.account.clone(), file: q.file.clone(), caches: lives.at.caches.clone() }
+        try { Result<run.ask.Answer, run.Ending>.Ok(lives.lent({ container => run.ask.model(its, container, stop)? })?) } catch {
+            run.BuildFailed { said } => Result<run.ask.Answer, run.Ending>.Err(run.failed("the image of the agents can't be built: $said"))
+            run.ContainersFailed { why } => Result<run.ask.Answer, run.Ending>.Err(run.failed(why))
+            std.sys.IoError { path, kind } => Result<run.ask.Answer, run.Ending>.Err(run.failed("$path: $kind"))
+        }
+    }
+    match said {
+        .Err(ending) => (.Nothing, ending.clone())
+        .Ok(.Trouble(why)) => (.Nothing, q.troubled(why, stop))
+        .Ok(.Said(text)) => q.read(text)
+    }
+}
+
+fn Question.troubled(q: Question, why: projects.providers.Trouble, stop: sys.Stop) -> run.Ending needs { Does } {
+    let provider = q.account.provider.name.clone()
+    if stop.is_set() {
+        return match projects.accounts.Connected.refuses(provider, q.account.secret) {
+            .Some(.UsedUp) => run.halted()
+            .Some(.SignInRefused) => run.sign_in_refused()
+            .None => run.Ending { how: .Interrupted, why: if q.about is .Wake(_) { "the swarm was stopped" } else { "it was stopped, or something newer was said" } }
+        }
+    }
+    projects.accounts.Connected.was_refused(provider, why, .Some(q.account.model.clone()), .Some(q.account.secret.clone()))
+    run.because_of(why)
+}
+
+/// What its answer means, and that in words.
+fn Question.read(q: Question, text: str) -> (Read, run.Ending) {
+    match q.about {
+        .Decision(question) => if roles.decide.read(text, question) is .Some(there) {
+            return (.Decided(there.answer("run-${q.number}-answer", question)), run.Ending { how: .HandedIn, why: "a model decided ${run.commands.listed(decided_words(there, question))}" })
+        }
+        .Wake(asked) => if roles.wake.answers(text, asked) is .Some(chosen) {
+            let names: Vec<str> = []
+            for one in chosen { for name in one.1 { if !names.contains(name) { names.push(name.clone()) } } }
+            let who = if names.is_empty() { "nobody has" } else { "${run.commands.listed(names)} ${if names.len() == 1 { "has" } else { "have" }}" }
+            return (.Chosen(chosen.clone()), run.Ending { how: .HandedIn, why: "$who to wake up for ${count(chosen.len(), "new message")}" })
+        }
+    }
+    (.Nothing, run.failed("its answer isn't what was asked for: ${short(text)}"))
+}
+
+fn decided_words(there: roles.decide.Decided, question: core.LlmQuestion) -> Vec<str> {
+    let words = ["${one.0}: ${if one.1 { "yes" } else { "no" }}" for one in there.answers]
+    let wanted = there.answers.any { one => one.1 && board.facts.ON_MERGE_REQUEST.any({ name => name == one.0 }) }
+    if there.size is .Some(size) && (question.review || wanted) {
+        if there.sizes.is_empty() { words.push("size: ${core.size_word(size)}") }
+        for one in there.sizes { words.push("size: ${if one.1 is .Some(its) { core.size_word(its) } else { "none" }}") }
+    }
+    words
+}
+
+fn count(number: u64, what: str) -> str { if number == 1 { "1 $what" } else { "$number ${what}s" } }
+
+/// Enough of it to know what it was.
+fn short(text: str) -> str {
+    let line = std.text.join(chat.text.words(text), " ")
+    let (first, at) = ("", 0u64)
+    for one in std.text.chars(line) {
+        if at == SHORT { return "$first …" }
+        std.text.push_char(mut first, one)
+        at += 1
+    }
+    line
+}
+
+// ---- merging a task into its epic -----------------------------------------------------------------------------------
+
+/// Of a merge, which has no work of its own: a task that is being cancelled can't be taken, but it's merged first.
+fn merge_id(task: core.Task) -> str { "visit-${task.visit}-merge-${task.tries + 1}" }
+
+/// Every try begins again. What was already done is found in the repository.
+fn merges(s: run.Shop, task: core.Task, order: (i64, i64, i64), stop: sys.Stop) needs { Does } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let merged = merges_it(s, task, order, stop) catch {
+        lite.Refused { why, .. } => return broke(s, task, run.bug(why))?
+        core.NotAllowed { problems } => return broke(s, task, run.bug(std.text.join(problems, ", and ")))?
+        store.facts.NoTicket { ticket } => return broke(s, task, run.bug("there is no ticket $ticket"))?
+        e => return broke(s, task, e.why())?
+    }
+    if !merged { return }
+    // what it leaves behind. It stays merged, also when this fails
+    let left = try {
+        s.w().drop_task(task.id)?
+        ""
+    } catch { e => ", but its branch couldn't be removed. The next start tries it again. ${e.why()}" }
+    run.Voice.say("task ${task.id}: merged$left")
+}
+
+/// Whether it's merged, and the core knows it.
+fn merges_it(s: run.Shop, task: core.Task, order: (i64, i64, i64), stop: sys.Stop) -> bool needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let w = s.w()
+    let commit = w.merged(task.epic, task.id)?
+    while commit.is_none() {
+        let merge = w.merge(task.epic, task.id, task.title)?
+        let .Some(new) = merge.commit else {
+            not_merged(s, task, "The merge into the epic's branch has conflicts in ${std.text.join(merge.conflicts, ", ")}")?
+            return false
+        }
+        let tree = merge.tree ?? ""
+        sys.Points.reached("merge computed")
+        let result = s.gate(run.GateFor { gate: run.CHECK.clone(), ticket: task.id, tree: tree.clone(), files: .Epic { epic: task.epic, commit: new.clone() }, order }, stop)?
+        if stop.is_set() { return false }
+        if result is .Some(its) {
+            if its.why == run.STOPPED { return false }
+            if its.why == run.BROKE {
+                broke(s, task, "check on the merged code couldn't run to its end. ${run.output(its)}")?
+                return false
+            }
+            if !its.ok {
+                not_merged(s, task, "Check failed on the merged code\n\n${run.output(its)}")?
+                return false
+            }
+            let now = w.tree(task.epic)?
+            if now != tree {
+                not_merged(s, task, "These files changed while check ran on the merged code, so its pass doesn't count: ${std.text.join(w.changed(tree, now)?, ", ")}")?
+                return false
+            }
+        }
+        sys.Points.reached("merge checked")
+        if w.advance(task.epic, merge.onto, new, false)? { commit = .Some(new.clone()) }
+    }
+    sys.Points.reached("branch moved")
+    let given = core.MergeResult { id: merge_id(task), ticket: task.id, role: core.SWARM.clone(), ok: true, sha: task.passed.clone(), merged: commit.clone() }
+    let _ = s.desk.ask({ mut o => o.hand_in(.MergeResult(given.clone()))? })?
+    sys.Points.reached("result handed in")
+    true
+}
+
+/// It goes back to a coder.
+fn not_merged(s: run.Shop, task: core.Task, why: str) needs { Does } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let given = core.MergeResult { id: merge_id(task), ticket: task.id, role: core.SWARM.clone(), ok: false, text: .Some(why.clone()) }
+    let _ = s.desk.ask({ mut o => o.hand_in(.MergeResult(given.clone()))? })?
+    run.Voice.say("task ${task.id}: not merged. ${why.split("\n")[0]}")
+}
+
+/// It says nothing about the task, so it's tried again.
+fn broke(s: run.Shop, task: core.Task, why: str) needs { Does } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let given = core.FailedTry { id: merge_id(task), ticket: task.id, role: core.SWARM.clone(), text: why.clone() }
+    let _ = s.desk.ask({ mut o => o.hand_in(.FailedTry(given.clone()))? })?
+    run.Voice.say("task ${task.id}: the merge failed, $why")
+}
+
+// ---- what the services are told -------------------------------------------------------------------------------------
+
+/// While the service is away, it waits.
+fn replies(s: run.Shop, i: Its, one: core.Sending, text: str, stop: sys.Stop) needs { Does } fails { lite.Refused } {
+    let where = one.payload.maybe_text("repository") ?? s.service.repository()
+    let p = s.service.patience(stop)
+    while p.goes_on() {
+        hub.MergeRequests.reply(where, one.id, one.ticket, one.payload.int("to"), text) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            lite.Refused { code, why, name } => fail lite.Refused { code, why, name }
+            e => {
+                i.gives_up(one.id)
+                return run.Voice.say("epic ${one.ticket}: an answer couldn't be written on its merge request. The next start tries it again. ${e.why()}")
+            }
+        }
+        sys.Points.reached("reply sent")
+        return s.desk.ask({ mut o => o.core.sent(one.id)? })?
+    }
+}
+
+/// The task can go on meanwhile.
+fn ends_draft(s: run.Shop, i: Its, task: i64, stop: sys.Stop) needs { Does } fails { lite.Refused } {
+    let p = s.service.patience(stop)
+    while p.goes_on() {
+        hub.MergeRequests.end_draft(s.service.repository(), task) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            lite.Refused { code, why, name } => fail lite.Refused { code, why, name }
+            e => {
+                i.gives_up("draft-$task")
+                return run.Voice.say("task $task: its draft couldn't be closed. The next start tries it again. ${e.why()}")
+            }
+        }
+        return
+    }
+}
+
+/// Closes the merge requests of an epic that is over, and removes its branch there and then here.
+fn leaves(s: run.Shop, epic: i64, merged: bool, stop: sys.Stop) needs { Does } {
+    let p = s.service.patience(stop)
+    while p.goes_on() {
+        try {
+            let theirs = s.service.leave(s.w(), epic, merged)?
+            if !theirs.is_empty() {
+                let where = if s.w().has_one() { "on the service" } else { "in ${run.commands.listed(theirs)}" }
+                run.Voice.say("epic $epic: its branch has commits of somebody else, so it stays $where")
+            }
+            s.epics.end(epic, [])?
+        } catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } | repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => continue
+            lite.Refused { why, .. } => not_cleared_away("epic $epic", why)
+            hub.Failed.Refused { why, .. } | hub.Failed.NotYet { why } | hub.Failed.SomebodyPushed { why } | hub.Failed.NeverOpened { why } => not_cleared_away("epic $epic", why)
+            e => not_cleared_away("epic $epic", e.why())
+        }
+        return
+    }
+}
+
+fn not_cleared_away(what: str, why: str) needs { run.Voice } {
+    run.Voice.say("$what: it's over, but what it leaves in the repository couldn't be removed. The next start tries it again. $why")
+}

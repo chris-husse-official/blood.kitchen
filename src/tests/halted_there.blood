@@ -1,0 +1,387 @@
+/// Agents whose account is used up or refused, in a whole swarm: they're halted, and go on later as if nothing had
+/// happened. More of it, on one agent alone, is in src/tests/agent.blood, and on several projects below.
+namespace tests.halted_there
+
+const HAND_IN: str = tests.under.HAND_IN
+const APPROVE: str = tests.under.APPROVE
+const HOLD: str = tests.under.HOLD
+const USED_UP: str = tests.together.USED_UP
+const HALF: str = "echo half > half\n$USED_UP\n$HAND_IN"
+
+/// A line of a script: the limit is reached, and it resets after so many hours.
+priv fn until_reset(hours: i64) -> str needs { std.sys.Clock } {
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: (std.sys.Clock.wall().ns / 1000000000 + hours * 3600) * 1000000000 })
+    "fail {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"resetsAt\": \"$at\"}}"
+}
+
+priv fn signs_in(u: tests.under.Under, secret: str = "of another account") needs { tests.under.Needed } { u.t.home.of.save_sign_in("scripted", secret) catch { _ => assert false } }
+
+/// The coder of this task is halted, and nothing runs.
+priv fn halts(u: tests.under.Under, task: i64, role: str = "coder") needs { tests.under.Needed } {
+    u.until() { tests.under.last(u.ends(task, role)) == "interrupted" }
+    u.until_quiet()
+}
+
+/// What is kept of those that are halted: their folders.
+priv fn kept(u: tests.under.Under) -> Vec<str> needs { tests.under.Needed } { sys.names_in(u.t.home.halted()) ?? [] }
+
+/// It ended with its first session, and did nothing twice.
+priv fn went_on(u: tests.under.Under, task: i64) -> bool needs { tests.under.Needed } {
+    u.ends(task) == ["interrupted", "handed_in"] && u.heard(task).split("$$ echo half").len() == 2
+}
+
+/// How many small requests there were.
+priv fn asked(u: tests.under.Under) -> u64 needs { tests.under.Needed } { (sys.names_in(u.t.home.of.trials()) ?? []).filter({ one => one.starts_with("account-") }).len() }
+
+priv fn tries(u: tests.under.Under, task: i64) -> u64 needs { tests.under.Needed } { u.results(task, "failure").len() }
+
+@tag("slow")
+test "[R11.2-2] no try is used up, however often it happens" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let lines = std.text.join([until_reset(hours) for hours in [1i64, 2, 3, 4]], "\n")
+            let task = u.task("echo half > half\n$lines\n$HAND_IN")
+            for times in 1..5 {
+                u.until() { u.ends(task).len() == times && u.ends(task).all { one => one == "interrupted" } }
+                u.until_quiet()
+                u.moves_clock(61)
+            }
+            u.until_done([task])
+            assert u.ends(task) == ["interrupted", "interrupted", "interrupted", "interrupted", "handed_in"]
+            assert tries(u, task) == 0 && u.heard(task).split("$$ echo half").len() == 2
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the pause doesn't count as time, but what it had worked before does" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("$HOLD\n${until_reset(30)}\nsleep 600")
+            u.until_held()
+            u.moves_clock(40)
+            u.lets_go()
+            halts(u, task)
+            u.moves_clock(30 * 60)
+            u.until() { u.ends(task) == ["interrupted", ""] && u.requests(task).len() == 2 }
+            for _ in 0..5 { let _ = u.looks() }
+            assert u.ends(task) == ["interrupted", ""]
+            u.moves_clock(21)
+            u.until() { u.ends(task).get_cloned(1) == .Some("failed") }
+            assert std.text.join(u.results(task, "failure"), "; ") == "null|the time was up after 60 minutes"
+            u.cancels(tests.under.number(u.one("SELECT epic FROM ticket WHERE id = $task")))
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a halted coder takes no place, but keeps its worktree" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Bob other"], provider: "other", limits: "{coders: 1}" })?
+        u.runs() {
+            let build = "echo 1 > one\n$HAND_IN"
+            let epic = u.epic([HALF, build.clone()])
+            let tasks = u.tasks(epic)
+            halts(u, tasks[0])
+            let other = u.task(build)
+            u.until_done([other]) // with the only place
+            assert u.ends(tasks[1]).is_empty() && u.ends(tasks[0]) == ["interrupted"]
+            assert u.begun("half") == 1
+            signs_in(u)
+            u.until_done(tasks)
+            assert went_on(u, tasks[0])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.2-2] it goes on after loading up, which a small request notices" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            signs_in(u, "used-up")
+            let task = u.task(HALF)
+            halts(u, task)
+            u.moves_clock(13)
+            u.until_quiet()
+            assert asked(u) == 0
+            u.moves_clock(3)
+            u.until() { asked(u) == 1 }
+            u.until_quiet()
+            assert asked(u) == 1 && u.ends(task) == ["interrupted"]
+            for one in u.beside("loaded-up") { sys.write(one, []) ?? () }
+            u.moves_clock(16)
+            u.until_done([task])
+            assert asked(u) == 2 && went_on(u, task) && u.t.told().len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "halted ones come first, before an epic that you put first" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            let epic = u.epic([HALF])
+            let task = u.tasks(epic)[0]
+            halts(u, task)
+            let first = u.epic(["echo 1 > one\n$HAND_IN"])
+            u.reorders([first, epic])
+            u.until_quiet()
+            signs_in(u)
+            let other = u.tasks(first)[0]
+            u.until_done([task, other])
+            assert u.coders() == [task, task, other]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "no sign-in is kept, also when the agent has written it into its session" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            halts(u, u.task("echo \"it is $$SCRIPTED_SIGN_IN\"\n$USED_UP\n$HAND_IN"))
+            let files = [sys.read_text(std.path.join(u.t.home.halted(), one)) ?? "" for one in sys.all_in(u.t.home.halted())]
+            assert files.any { text => text.contains("it is ") }
+            for text in files { assert !text.contains("a \"secret\" of Ada") && !text.contains("a \\\"secret\\\" of Ada") }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "it survives a restart while it's halted" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo half > half\n${until_reset(2)}\n$HAND_IN")
+            halts(u, task)
+            u.starts_again()
+            u.until_quiet()
+            assert u.ends(task) == ["interrupted"]
+            u.moves_clock(121)
+            u.until_done([task])
+            assert went_on(u, task) && kept(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+@timeout(ms: 180000)
+test "a session that is lost starts over from the worktree" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            for what in ["all", "state", "session", "home", "worktree"] {
+                let task = u.task("echo half >> $what\n$USED_UP\nsleep 600\nnext run\n[ -e $what ] || echo lost > $what; echo more >> $what\n$HAND_IN")
+                halts(u, task)
+                assert kept(u).len() == 1
+                let folder = std.path.join(u.t.home.halted(), kept(u)[0])
+                match what {
+                    "all" => { for one in sys.all_in(folder) { if !sys.is_folder(std.path.join(folder, one)) { sys.remove_file(std.path.join(folder, one)) ?? () } } }
+                    "state" => sys.remove_file(std.path.join(folder, "state.json")) ?? ()
+                    "session" => sys.remove_folder(std.path.join(folder, "home/.claude/projects")) ?? ()
+                    "home" => sys.remove_folder(std.path.join(folder, "home")) ?? () // it can't be put back
+                    _ => for one in sys.names_in(u.t.home.worktrees()) ?? [] { if sys.exists(std.path.join(u.t.home.worktrees(), "$one/shop/worktree")) { sys.remove_folder(std.path.join(u.t.home.worktrees(), "$one/shop")) ?? () } }
+                }
+                signs_in(u, "of another account, without $what")
+                u.until_done([task])
+                let said = std.text.join([sys.read_text(one) ?? "" for one in u.files_of(task)], "\n")
+                if !said.contains("its session couldn't be continued, so the work starts over") { u.t.has_failed("$what: $said") }
+                assert tests.under.last(u.ends(task)) == "handed_in" && tries(u, task) == 0 && kept(u).is_empty()
+                let half = u.git(["show", "${u.commit_of(task)}:$what"]).trim()
+                u.until_quiet() // or somebody of this epic is halted next
+                assert "$what: $half" == "$what: ${if what == "worktree" { "lost" } else { "half" }}\nmore"
+            }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a lost session leaves the worktree to who has it" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // nothing says any more that it only answered a question, while a review in the same epic is halted in there
+            let asks = "swarm ask qa_lead 'Which colour?'\nnext run\necho blue > colour\n$HAND_IN"
+            let answers = "sleep 600\nnext run\nswarm answer Blue\nnext run\nas usual"
+            let reviews = "echo half > half\n$HOLD\n$USED_UP\ncat half && $APPROVE"
+            let epic = u.epic_of([[("coder", asks), ("qa_lead", answers)], [("coder", "echo 1 > one\n$HAND_IN"), ("dev_lead", reviews)]])
+            let (first, second) = (u.tasks(epic)[0], u.tasks(epic)[1])
+            u.until_held()
+            u.until() { u.ends(first, "qa_lead") == [""] && !u.requests(first, "qa_lead").is_empty() }
+            u.lets_go()
+            u.until() { u.ends(second, "dev_lead") == ["interrupted"] && u.ends(first, "qa_lead") == ["interrupted"] }
+            u.until_quiet()
+            let its = u.one("SELECT id FROM run WHERE role = 'qa_lead' AND ticket = $first")
+            sys.remove_file(std.path.join(u.t.home.halted(), "$its/state.json")) ?? ()
+            signs_in(u)
+            u.until_done([first, second])
+            assert u.ends(second, "dev_lead") == ["interrupted", "handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "its task is cancelled while it's halted" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic([HALF])
+            let task = u.tasks(epic)[0]
+            halts(u, task)
+            assert kept(u).len() == 1
+            u.cancels(epic)
+            u.until_quiet()
+            assert u.state(task) == "cancelled" && kept(u).is_empty()
+            signs_in(u)
+            u.until_quiet()
+            assert u.ends(task) == ["interrupted"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.2-2] an employee in the chat goes on, and what came meanwhile is a session of its own" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "@ada\n${tests.detours.does("swarm message {here} One\n$USED_UP\nswarm message {here} Two")}")
+            u.until() { u.all("SELECT how FROM run WHERE chat = 'session'") == ["interrupted"] }
+            u.until_quiet()
+            u.you("#general", "@ada\n${tests.detours.does("swarm message {here} Three")}")
+            u.until_quiet()
+            let hers = "SELECT text FROM chat_message WHERE author = 'Ada' ORDER BY id"
+            assert u.all(hers) == ["One"]
+            signs_in(u)
+            u.until() { u.all(hers).contains("Three") }
+            u.until_quiet()
+            assert u.all(hers) == ["One", "Two", "Three"] && u.sessions("Ada").len() == 3
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+@timeout(ms: 180000)
+test "killed while it halts or goes on" {
+    for point in ["session kept", "halted", "goes on"] {
+        provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+            let u = tests.under.there(root, tests.swarms.How {})?
+            u.runs() {
+                let task = u.task("echo half >> half\n$USED_UP\n$HAND_IN\nnext run\n$HAND_IN")
+                if point == "goes on" {
+                    halts(u, task)
+                    signs_in(u)
+                }
+                u.is_killed_at(point)
+                u.opens()
+                signs_in(u, "of a third account")
+                u.until_done([task])
+                assert tries(u, task) == 0 && u.git(["show", "${u.commit_of(task)}:half"]).trim() == "half"
+                if point == "halted" { assert went_on(u, task) }
+                u.until_quiet()
+                assert kept(u).is_empty() && u.left().is_empty()
+            }
+            u.close()
+        }? } }
+    }
+}
+
+// ---- in several projects --------------------------------------------------------------------------------------------
+
+/// The only task of an epic there.
+priv fn task_of(g: tests.together.Together, name: str, epic: i64) -> i64 needs { tests.together.Needed } {
+    let sql = "SELECT id FROM ticket WHERE epic = $epic AND level = 'task'"
+    g.until("the plan of $epic") { !g.one(name).all(sql).is_empty() }
+    tests.under.number(g.one(name).one(sql))
+}
+
+priv fn ends_of(g: tests.together.Together, name: str, ticket: i64) -> Vec<str> needs { tests.together.Needed } {
+    g.one(name).all("SELECT coalesce(how, '') FROM run WHERE ticket = $ticket AND role = 'coder' ORDER BY id")
+}
+
+@tag("slow")
+test "[R11.2-2] all agents of the account halt in all projects, and you're told once" {
+    provide { tests.together.Ground } { std.r#test.with_temp_dir("halted") { root =>
+        let g = tests.together.there(root, ["api", "shop"])?
+        let (api, shop) = (g.one("api"), g.one("shop"))
+        let docker = "$root/docker"
+        let folder = g.t.home.of.folder()
+        let epics: Vec<(str, i64)> = []
+        g.runs() {
+            for name in ["api", "shop"] { g.until_is(name, "ready") }
+            // also those that wait for nothing, and a question for a model
+            let first = g.epic("api", "First", "echo half > half\n$HOLD\n$HAND_IN")
+            g.until_held("api")
+            let held = task_of(g, "api", first)
+            api.you("#general", "Who knows it?\n\n${tests.detours.says(["wait"])}")
+            let calls = "SELECT coalesce(how, '') FROM run WHERE chat = 'call' ORDER BY id DESC LIMIT 1"
+            g.until("a model is asked") { api.all(calls) == [""] }
+            let second = g.epic("shop", "Second", HALF)
+            g.until("all are halted") { ends_of(g, "api", held) == ["interrupted"] && api.all(calls) == ["interrupted"] }
+            g.until("nothing runs") { run.machine.marked(folder, true).is_empty() }
+            assert ends_of(g, "shop", task_of(g, "shop", second)) == ["interrupted"]
+            g.until_told("The account for scripted is used up since ")
+            assert g.told().len() == 1 && g.told()[0].contains("in all projects") && g.told()[0].contains("load it up") && g.told()[0].contains("`swarmcafe login scripted`")
+            let jobs = tests.local.jobs(docker).len()
+            shop.you("#product", tests.detours.wish("Third", [("story coder", "echo 1 > one\n$HAND_IN")]))
+            run.rests(700)
+            assert tests.local.jobs(docker).len() == jobs // nothing new begins with it either
+            epics.append_cloned([("api", first), ("shop", second)])
+        }
+        let told = g.told()
+        g.runs() {
+            for name in ["api", "shop"] { g.until_is(name, "ready") }
+            run.rests(500)
+            assert g.told() == told && run.machine.marked(folder, true).is_empty()
+            tests.together.signs_in(g.t.home.of, "scripted", "of another account")
+            g.lets_go("api")
+            for (name, epic) in epics {
+                g.until_done(name, epic)
+                assert ends_of(g, name, task_of(g, name, epic)) == ["interrupted", "handed_in"]
+            }
+            g.until("the third one is there") { shop.all("SELECT title FROM version WHERE title = 'Third'").len() > 0 }
+            assert g.told() == told
+        }
+    }? }
+}
+
+@tag("slow")
+test "a gate goes on while its account is used up, and isn't run again" {
+    provide { tests.together.Ground } { std.r#test.with_temp_dir("halted") { root =>
+        let g = tests.together.there(root, ["api", "shop"])?
+        let shop = g.one("shop")
+        shop.project.save([("check.sh", "$HOLD\n")], "a check that waits")?
+        g.runs() {
+            for name in ["api", "shop"] { g.until_is(name, "ready") }
+            let epic = g.epic("shop", "First", "echo half > half\nswarm check\n$HAND_IN")
+            g.until_held("shop")
+            let task = task_of(g, "shop", epic)
+            let refused = task_of(g, "api", g.epic("api", "Second", USED_UP))
+            g.until("the other one is halted") { ends_of(g, "api", refused) == ["interrupted"] }
+            run.rests(500)
+            assert ends_of(g, "shop", task) == [""] && !tests.local.there("$root/docker").is_empty() // only its gate runs
+            g.lets_go("shop")
+            g.until("it's halted") { ends_of(g, "shop", task) == ["interrupted"] }
+            let gates = "SELECT ok FROM gate_run WHERE ticket = $task AND gate = 'check'"
+            assert shop.all(gates) == ["1"]
+            tests.together.signs_in(g.t.home.of, "scripted", "of another account")
+            g.until("it goes on") { ends_of(g, "shop", task) == ["interrupted", "handed_in"] }
+            let asked = tests.under.asked_in(shop.one("SELECT file FROM run WHERE ticket = $task AND role = 'coder'"))
+            assert asked[1].contains("What ran on meanwhile has ended") && asked[1].contains("`check` passed") && shop.all(gates) == ["1"]
+        }
+    }? }
+}

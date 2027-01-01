@@ -1,0 +1,254 @@
+/// The agent that imports a project: it finds out how the project is checked and what it requires.
+///
+/// It hands that in, the swarm tries it, and it can correct it. Nothing else that it does leaves its container.
+namespace roles.importer
+
+const CORRECTIONS: i64 = 5
+pub const IMPORTER: str = "importer"
+const TRY: str = "Use `swarm try <file>`."
+const FAILING: str = "Use `swarm failing <file>`, with the tests that fail."
+const NEEDS: str = "Use `swarm needs \"<what has to be installed, and from where>\"`."
+const GIVE_UP: str = "Use `swarm give-up \"<what you tried, and what is missing>\"`."
+const LEFT: str = "If tests fail that the project has, name them with `swarm failing`. If something is missing on the machine, use `swarm needs`. Otherwise say with `swarm give-up` what you tried and what is missing."
+const CHANGED: str = "Nothing is handed in: a gate changed files of the project in what you tried last, and neither may do that. Let it work on a copy, and try it again. If you can't, say so with `swarm give-up`."
+
+/// What it hands in, for the whole project.
+@derive(Eq, Show)
+pub struct Imported {
+    /// A script. Empty: all of its repositories have their own.
+    pub check: str
+    pub verify: str
+    /// Files beside the two, by their names in `gates/support`.
+    pub support: Vec<(str, str)> = []
+    pub tools: projects.settings.Tools
+    /// Minutes that a gate may print nothing.
+    pub silence: Vec<(str, i64)> = []
+    pub requirements: str
+    /// Requirements that it couldn't find, as questions.
+    pub missing: Vec<str> = []
+    /// None: the usual one fits.
+    pub branch_prefix: Option<str> = .None
+    pub has_tests: bool = true
+    /// Of each repository.
+    pub needs: Vec<(str, Vec<str>)> = []
+}
+
+/// The same as it's in its file. What the tools and the times mean, the settings know.
+pub struct Raw {
+    pub check: str
+    pub verify: str
+    pub support: Vec<(str, str)>
+    pub requirements: str
+    pub missing: Vec<str>
+    pub branch_prefix: Option<str>
+    pub has_tests: bool
+    /// What is in `gates.yaml`.
+    pub gates: std.json.Value
+    pub needs: Vec<(str, Vec<str>)>
+}
+
+/// What came of the two gates.
+@derive(Eq, Show)
+pub struct Tried {
+    pub ok: bool
+    /// For the agent.
+    pub said: str
+    /// One of them has a result of its own, and that isn't a pass.
+    pub failed: bool = false
+    /// One of them has changed files of the project, which neither may do.
+    pub changed: bool = false
+}
+
+/// What the swarm does for it. Each can take long.
+pub service Tries {
+    /// Refuses it with all that is wrong.
+    fn read(raw: Raw) -> Imported fails { run.Refused }
+    fn tried(given: Imported) -> Tried
+    /// Of what was tried last, when that never got so far. None: it did.
+    fn whole_suite() -> Option<Tried>
+    /// What the owner is told. Refused when there is a secret in it.
+    fn look_through(texts: Vec<str>) -> () fails { run.Refused }
+}
+
+/// What was found before and not saved, since somebody changed the settings meanwhile. `file`: as it was handed in.
+/// `changed`: what else the gates have now. Empty: only the repositories were changed.
+pub struct Last { pub file: str, pub changed: Vec<str> }
+
+/// What it's told about the project.
+pub struct About {
+    pub project: str
+    /// Whether each is adopted.
+    pub repositories: Vec<(str, bool)>
+    pub folder: str
+    /// As they're known until now.
+    pub requirements: str = ""
+    /// Who said what about imports before that failed.
+    pub talked: Vec<(str, str)> = []
+    /// The folder with those that the settings have. None: there are none.
+    pub gates: Option<str> = .None
+    pub last: Option<Last> = .None
+    /// As far as it's known.
+    pub needs: Map<str, Vec<str>> = Map.new()
+    /// What GitHub says that the branches require before a merge. Empty: nobody can say.
+    pub required: str = ""
+}
+
+/// One session, and what came of it.
+pub struct Imports {
+    about: About
+    tries: i64 = 0
+    given: Option<Imported> = .None
+    last: Option<Tried> = .None
+    /// Of the whole suite, when that only ran after what was tried last.
+    whole: Option<Tried> = .None
+    is_reminded: bool = false
+    /// What was tried last, when that counts.
+    pub ready: Option<Imported> = .None
+    /// Tests that already fail.
+    pub failing: Vec<str> = []
+    /// What has to be installed on the machine.
+    pub needs: Option<str> = .None
+    pub gave_up: Option<str> = .None
+}
+
+pub fn Imports.new(about: About) -> Imports { Imports { about: about.clone() } }
+
+pub fn commands() -> Vec<str> { ["try", "failing", "needs", "give-up"] }
+
+pub fn Imports.is_done(i: Imports) -> bool { i.ready.is_some() || i.needs.is_some() || i.gave_up.is_some() }
+
+pub fn Imports.request(i: Imports) -> str {
+    let about: view About = i.about
+    let names = std.text.join(["- `${one.0}`, ${if one.1 { "which is adopted: it has its own gates" } else { "which isn't adopted" }}" for one in about.repositories], "\n")
+    let parts: Vec<str> = [
+        roles.texts.of("import")
+        "# The project ${about.project}"
+        "Its repositories are beside each other in `${about.folder}`, each in the folder with its name:\n\n$names"
+    ]
+    if !about.needs.is_empty() {
+        let known = flow.order.in_words(about.needs, [one.0.clone() for one in about.repositories])
+        parts.push("## What is known about what they need of each other\n\nHand in what still holds: people can have changed it.\n\n$known")
+    }
+    if !roles.texts.stripped(about.requirements).is_empty() {
+        parts.push("## What is known about its requirements\n\nKeep what still holds, also what you can't find: people have added to it.\n\n${roles.texts.block(about.requirements)}")
+    }
+    if !about.required.is_empty() {
+        parts.push("## What GitHub requires\n\nIt belongs into the requirements too, with GitHub as its source.\n\n${roles.texts.block(about.required)}")
+    }
+    if about.gates is .Some(folder) {
+        parts.push("## How it's checked now\n\nIts gates, their support files and the tools in `gates.yaml` are in `$folder`. Keep what still holds, also when you can't see why it's there: epics and people have changed them.")
+    }
+    if about.last is .Some(last) {
+        let changed = std.text.join(["- `$name`" for name in last.changed], "\n")
+        let what = if changed.is_empty() { "Its repositories were changed." } else { "These files of its gates were changed:\n\n$changed" }
+        parts.push("## What was found before\n\n`${last.file}` was handed in before, but the settings were changed while that was tried, so it wasn't saved. $what\n\nStart from that file, bring these changes into it, and try it again.")
+    }
+    if !about.talked.is_empty() {
+        let said = std.text.join(["${if one.0 == "human" { "The owner" } else { "The swarm" }}:\n\n${roles.texts.block(one.1)}" for one in about.talked], "\n\n")
+        parts.push("## What was said about it before\n\nIt was tried already, and that failed.\n\n$said")
+    }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+pub fn Imports.stopped(mut i: Imports) -> roles.Stops {
+    if i.is_done() { return .Ends(roles.shared.handed_in("it's imported")) }
+    if i.is_reminded { return .Ends(run.failed("it stopped without handing anything in, also after a reminder")) }
+    i.is_reminded = true
+    .Reminded("You stopped, but the import isn't done. Go on with `swarm try`. If you can't get the two gates to run, say with `swarm give-up` what you tried and what is missing. If you stop again without it, this has failed.")
+}
+
+// ---- its commands ---------------------------------------------------------------------------------------------------
+
+/// One of `commands`.
+pub fn Imports.command(mut i: Imports, verb: str, words: Vec<str>) -> run.channel.Reply needs { Tries, roles.Files } fails { run.Refused, run.Misused } {
+    match verb {
+        "try" => i.tries_it(words)?
+        "failing" => i.fails_already(words)?
+        "needs" => i.lacks(words)?
+        _ => {
+            let text = roles.shared.together(words[..])
+            if text.is_empty() { fail run.Misused { usage: GIVE_UP } }
+            Tries.look_through([text.clone()])?
+            i.gave_up = .Some(text)
+            roles.shared.finished("The owner is told.")
+        }
+    }
+}
+
+priv fn Imports.tries_it(mut i: Imports, words: Vec<str>) -> run.channel.Reply needs { Tries, roles.Files } fails { run.Refused, run.Misused } {
+    let text = roles.Files.file(roles.shared.only_file(words, TRY)?)?
+    let left = CORRECTIONS + 1 - i.tries
+    if left <= 0 { return roles.shared.no("Nothing is tried, since no corrections are left. $LEFT") }
+    let given = Tries.read(raw(text)?)?
+    i.tries += 1
+    i.whole = .None
+    i.last = .None
+    i.given = .Some(given.clone())
+    let tried = Tries.tried(given)
+    i.last = .Some(tried.clone())
+    if tried.ok {
+        i.ready = .Some(given)
+        return roles.shared.finished("${tried.said}\n\nThe project is imported.")
+    }
+    let more = if left > 2 { "You can correct it ${left - 1} more times." } else if left > 1 { "You can correct it once more." } else { "Now no corrections are left. $LEFT" }
+    roles.shared.no("${tried.said}\n\n$more")
+}
+
+priv fn Imports.fails_already(mut i: Imports, words: Vec<str>) -> run.channel.Reply needs { Tries, roles.Files } fails { run.Refused, run.Misused } {
+    let tests = failing(roles.Files.file(roles.shared.only_file(words, FAILING)?)?)?
+    Tries.look_through(tests)?
+    let last = i.last.clone() ?? Tried { ok: true, said: "" }
+    if i.given.is_none() || !(last.failed || last.changed) { return roles.shared.no("Nothing is handed in: nothing has failed yet in what you tried last. Try it first.") }
+    if last.changed { return roles.shared.no(CHANGED) }
+    if i.whole_suite("Hand in all tests that fail in one of the two with `swarm failing`") is .Some(its) { return its }
+    if i.whole is .Some(its) && its.changed { return roles.shared.no(CHANGED) }
+    i.ready = i.given.clone()
+    i.failing = tests
+    roles.shared.finished("Fixing them becomes the project's first epic.")
+}
+
+priv fn Imports.lacks(mut i: Imports, words: Vec<str>) -> run.channel.Reply needs { Tries } fails { run.Refused, run.Misused } {
+    let text = roles.shared.together(words[..])
+    if text.is_empty() { fail run.Misused { usage: NEEDS } }
+    Tries.look_through([text.clone()])?
+    let no = "Nothing is handed in: verify hasn't failed in what you tried last. Try it first."
+    let .Some(last) = i.last.clone() else { return roles.shared.no(no) }
+    if !last.failed { return roles.shared.no(no) }
+    if i.whole_suite("If the machine lacks something for it, say so again with `swarm needs`") is .Some(its) { return its }
+    if !(i.whole.clone() ?? last).failed { return roles.shared.no(no) }
+    i.needs = .Some(text)
+    roles.shared.finished("The owner is told what to install.")
+}
+
+/// Runs it when check failed before it. `again`: what to do then. None: it ran already.
+priv fn Imports.whole_suite(mut i: Imports, again: str) -> Option<run.channel.Reply> needs { Tries } {
+    let .Some(whole) = Tries.whole_suite() else { return .None }
+    i.whole = .Some(whole.clone())
+    .Some(roles.shared.no("Check failed, so verify wasn't tried yet. Now it was.\n\n${whole.said}\n\n$again."))
+}
+
+// ---- its files ------------------------------------------------------------------------------------------------------
+
+pub fn raw(text: str) -> Raw fails { run.Refused } { roles.forms.imported(text)? }
+
+pub fn failing(text: str) -> Vec<str> fails { run.Refused } { roles.forms.failing(text)? }
+
+/// The file that `raw` reads, for whoever goes on with it.
+pub fn handed_in(found: Imported) -> str {
+    let given: Vec<(str, std.json.Value)> = [
+        ("check", run.json.text(found.check))
+        ("verify", run.json.text(found.verify))
+        ("support", texts_by_name(found.support))
+        ("tools", run.json.object([("base", run.json.text(found.tools.base)), ("setup", run.json.texts(found.tools.setup)), ("caches", texts_by_name(found.tools.caches))]))
+        ("silence_minutes", run.json.object([(one.0.clone(), std.json.Value.from_i64(one.1)) for one in found.silence]))
+        ("requirements", run.json.text(found.requirements))
+        ("missing", run.json.texts(found.missing))
+        ("tests", run.json.flag(found.has_tests))
+    ]
+    if !found.needs.is_empty() { given.push(("needs", run.json.object([(one.0.clone(), run.json.texts(one.1)) for one in found.needs]))) }
+    if found.branch_prefix is .Some(prefix) { given.push(("branch_prefix", run.json.text(prefix))) }
+    let all = run.json.object(given).encode()
+    "${std.json.format_pretty(all) ?? all}\n"
+}
+
+priv fn texts_by_name(all: Vec<(str, str)>) -> std.json.Value { run.json.object([(one.0.clone(), run.json.text(one.1)) for one in all]) }

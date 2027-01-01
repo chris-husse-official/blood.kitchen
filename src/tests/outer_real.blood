@@ -1,0 +1,331 @@
+/// The outer loop with real remotes, which are repositories on this machine behind a stand-in for SSH, with threads, and
+/// with a swarm that is killed.
+namespace tests.outer_real
+
+bundle Stand = { tests.outer_stage.Stand }
+
+bundle Plays = { tests.outer_stage.Plays, std.sys.Random }
+
+/// Each has a remote, and all that a project needs. The address of a remote is that of its folder.
+priv fn has(home: sys.Home, folder: str, name: str) needs { Plays } fails { std.sys.IoError, repo.Failed } {
+    let _ = tests.project.Project.new("$folder/$name")?
+    let its = projects.settings.Repository { address: "ssh://git@example.com$folder/$name", ..tests.outer_stage.repository(name) }
+    let words: Vec<str> = ["coder", "dev_lead", "qa_lead", "product_manager", "ci_agent"]
+    let employees = std.text.join(["  - name: Its $role\n    role: $role\n    difficulty: medium\n" for role in words], "")
+    let text = "${projects.settings.project_text([its], .None)}\nemployees:\n$employees"
+    projects.settings.write_project(home.project(name), text, .None, [("check", "true\n"), ("verify", "true\n")])?
+    home.save_sign_in("claude", "secret") ?? ()
+}
+
+priv fn starts(home: sys.Home, names: Vec<str>) -> tests.outer_stage.There needs { Plays } fails { projects.Refusal, store.InUse, std.sys.IoError, projects.settings.Wrong, lite.Refused } {
+    let t = tests.outer_stage.There.new(home)?
+    t.really = names.clone()
+    let _ = t.settles() catch { e => {
+        t.close()
+        fail e
+    } }
+    t
+}
+
+@tag("slow")
+test "a project gets ready with its remote" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            provide { sys.Machine } { tests.project.ssh("$folder/ssh", ":")? }
+            let variables = tests.project.before_others("$folder/ssh")
+            provide { Stand, std.sys.Env.Overlay(move variables) } {
+                let home = tests.outer_stage.home_in(folder)?
+                has(home, folder, "shop")?
+                let t = starts(home, ["shop"])?
+                defer t.close()
+                assert t.states()? == ["shop ready"] && t.told()?.is_empty()
+                assert sys.is_folder(home.project("shop").repo())
+            }
+        }?
+    }
+}
+
+// ---- with threads ---------------------------------------------------------------------------------------------------
+
+layer outer.loop.Impatient.Never: outer.loop.Impatient {
+    fn gives_up() -> () {}
+    fn is_alone() -> () {}
+}
+
+struct You { home: sys.Home, stop: sys.Stop, wakes: sys.Stop }
+
+priv fn asks(desk: std.sync.Shared<run.Desk>, sql: str) -> Vec<str> needs { sys.Linux, lite.Sqlite } {
+    match std.sync.Shared.with(desk, { d => d.ask { mut o => try o.core.store.db.rows(sql, []) } }) {
+        .Ok(rows) => [one.text(0) for one in rows]
+        .Err(_) => []
+    }
+}
+
+/// `is_so`: rows that have to be there.
+priv fn until(desk: std.sync.Shared<run.Desk>, sql: str) -> bool needs { sys.Linux, lite.Sqlite } {
+    for _ in 0..400 {
+        if !asks(desk, sql).is_empty() { return true }
+        run.rests(50)
+    }
+    false
+}
+
+priv fn You.writes(y: You, text: str) needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let post = chat.Post { id: outer.requests.random(), author: core.HUMAN.clone(), place: core.Place { channel: .Some(chat.HELP.clone()) }, text: text.clone() }
+    projects.help.leave(y.home, .Post(post)) ?? ()
+    y.wakes.set()
+}
+
+/// What you see of it: whether each came.
+/// `at`: where the repositories to add are.
+priv fn talks(y: You, at: str, desk: std.sync.Shared<run.Desk>) -> Vec<bool> needs { sys.Linux, sys.Points, lite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    defer {
+        y.stop.set()
+        y.wakes.set()
+    }
+    let all: Vec<bool> = []
+    y.writes("How are they?\n```sh\nswarm projects\nswarm accounts\nswarm docs epic merged\nswarm archive shop\nswarm reply {here} So\n```")
+    all.push(until(desk, "SELECT text FROM chat_message WHERE author = 'assistant' AND text = 'So'"))
+    y.writes("Add it\n```sh\nswarm add /nowhere/api\nswarm add $at/api\nswarm add $at/else/api\nswarm add --name best $at/third\nswarm add $at/third x --name best\nswarm add $at/third --to velvet\nswarm add $at/third --to best --name x\nswarm archive api\nswarm reply {here} Done\n```")
+    all.push(until(desk, "SELECT text FROM chat_message WHERE author = 'assistant' AND text = 'Done'"))
+    y.writes("Slowly\n```sh\ntouch begun\nsleep 60\n```")
+    all.push(until(desk, "SELECT 'yes' WHERE (SELECT count(*) FROM run) = 3"))
+    for _ in 0..400 { if !sys.exists(std.path.join(outer.answering.docs(y.home), "begun")) { run.rests(50) } }
+    all
+}
+
+@tag("slow")
+test "the assistant knows the projects and the accounts, and its loop ends with the swarm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("help") { folder =>
+            let (stop, wakes) = provide { sys.Machine } { (sys.Stop.new(), sys.Stop.new()) }
+            let docker = "$folder/docker"
+            let caches = "$folder/home/default/trials/cache"
+            provide { sys.Machine, repo.Usual, lite.Sqlite } {
+                tests.project.ssh("$folder/ssh", ":")?
+                for name in ["api", "else/api", "third"] { let _ = tests.project.Project.new("$folder/$name")? }
+            }
+            let at = "ssh://git@example.com$folder"
+            let variables = tests.local.variables()
+            variables.push(("PATH", "$folder/ssh:${std.sys.Env.var("PATH") ?? ""}"))
+            provide { tests.outer_stage.Set_up, tests.outer_stage.Beside, tests.local.Local(docker, variables), outer.wishes.Window.Open(wakes), outer.loop.Impatient.Never, std.sys.Env.Given(variables) } {
+                let home = tests.outer_stage.home_in(folder)?
+                tests.agents.put(caches)?
+                outer.answering.writes_docs(home)?
+                let looks = outer.looking.Looks { home: home.clone(), providers: [tests.agents.scripted("scripted", caches)] }
+                let shared = projects.stores.shared(home, store.Lock.take(home.shared_database(), "")?) { line => run.Voice.say(line) }?
+                let lives = std.sync.Shared.new(move run.Thinker.new(outer.answering.lives(home)))
+                provide { outer.answering.Answers.Real(looks, move lives) } {
+                    let p = outer.loop.Projects.new(looks, move shared, "", store.project())?
+                    defer p.close()
+                    p.recover()?
+                    let you = You { home: home.clone(), stop, wakes }
+                    let desk = std.sync.Shared.share(p.desk)
+                    defer outer.loop.let_go(move desk)
+                    let came: Vec<bool> = []
+                    scope {
+                        let talk = fork { talks(you, at, desk) }
+                        let how = try p.run(stop, wakes)
+                        came = talk.join_ok()
+                        how?
+                    }
+                    assert asks(desk, "SELECT name FROM project ORDER BY name") == ["api", "api-2", "best"]
+                    assert asks(desk, "SELECT how FROM run ORDER BY id") == ["handed_in", "handed_in", "interrupted"]
+                    let said = std.text.join([sys.read_text(std.path.join(home.help(), "runs/$name")) ?? "" for name in sys.names_in(std.path.join(home.help(), "runs"))?], "")
+                    assert came == [true, true, true]
+                    for one in ["There are no projects yet.", "- scripted: connected", "docs/design/", "There is no command 'archive'", "a local folder can't be a project", "the swarm was stopped"
+                        "The project api is added.", "The project api-2 is added.", "The project best is added.", "there is no project velvet", "--name is only for a new project"] {
+                        assert (if said.contains(one) { "" } else { "it doesn't say: $one" }) == ""
+                    }
+                    assert !said.contains("secret\"") && !said.contains("couldn't do that")
+                }
+                assert tests.local.there(docker).is_empty()
+            }
+            provide { sys.Machine } {
+                stop.close()
+                wakes.close()
+            }
+        }?
+    }
+}
+
+/// Its saved state without this field, which nothing else has.
+priv fn lacks(file: str, field: str) needs { std.sys.Fs } {
+    let text = sys.read_text(file) ?? ""
+    let changed = text.replace("\"$field\":", "\"no-$field\":")
+    assert changed != text
+    sys.write(file, std.bytes.of_str(changed)) ?? ()
+}
+
+/// What you see of an assistant whose account is used up: it halts each time, and what is kept of its session is broken but
+/// for the last time.
+priv fn halts(y: You, desk: std.sync.Shared<run.Desk>) -> Vec<bool> needs { sys.Linux, sys.Points, lite.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    defer {
+        y.stop.set()
+        y.wakes.set()
+    }
+    let all: Vec<bool> = []
+    let used_up = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+    for (lost, answer) in [("all", "Anew"), ("home", "Without a home"), ("used", "Without its time"), ("worked", "Without its work"), ("nothing", "Back")] {
+        let script = if lost == "nothing" { "swarm reply {here} '$answer'" } else { "sleep 600\nnext run\nswarm reply {here} '$answer'" }
+        y.writes("What is it?\n```sh\nswarm projects\n$used_up\n$script\n```")
+        let waits = "${y.home.help_halted()}/state.json"
+        for _ in 0..400 { if !sys.exists(waits) { run.rests(50) } }
+        all.push(sys.exists(waits))
+        all.push(asks(desk, "SELECT text FROM chat_message WHERE author = 'assistant' AND text = '$answer'").is_empty())
+        match lost {
+            "all" => sys.write(waits, std.bytes.of_str("{}")) ?? ()
+            "home" => sys.remove_folder("${y.home.help_halted()}/home") ?? ()
+            "nothing" => {}
+            _ => lacks(waits, lost)
+        }
+        y.home.save_sign_in("scripted", "another $answer") ?? ()
+        y.wakes.set()
+        all.push(until(desk, "SELECT text FROM chat_message WHERE author = 'assistant' AND text = '$answer'"))
+        let _ = until(desk, "SELECT 'yes' WHERE NOT EXISTS (SELECT 1 FROM run WHERE how IS NULL)") // or it hears of the next question too
+    }
+    all
+}
+
+@tag("slow")
+test "[R11.2-2] the assistant halts too, and starts over when its session can't be put back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("help") { folder =>
+            let (stop, wakes) = provide { sys.Machine } { (sys.Stop.new(), sys.Stop.new()) }
+            let caches = "$folder/home/default/trials/cache"
+            let variables = tests.local.variables()
+            variables.push(("SCRIPTED", caches.clone())) // it counts its runs there
+            provide { tests.outer_stage.Set_up, outer.requests.Small.Played, tests.local.Local("$folder/docker", variables), outer.wishes.Window.Open(wakes), outer.loop.Impatient.Never, std.sys.Env.Given(variables) } {
+                let home = tests.outer_stage.home_in(folder)?
+                tests.agents.put(caches)?
+                outer.answering.writes_docs(home)?
+                let looks = outer.looking.Looks { home: home.clone(), providers: [tests.agents.scripted("scripted", caches)] }
+                let shared = projects.stores.shared(home, store.Lock.take(home.shared_database(), "")?) { line => run.Voice.say(line) }?
+                let accounts = projects.accounts.Accounts.of(home, looks.providers, shared) catch { e => {
+                    shared.close()
+                    fail e
+                } }
+                let lives = std.sync.Shared.new(move run.Thinker.new(outer.answering.lives(home)))
+                provide { projects.accounts.Connected.Kept(accounts), outer.answering.Answers.Real(looks, move lives) } {
+                    let p = outer.loop.Projects.new(looks, move shared, "", store.project())?
+                    defer p.close()
+                    p.recover()?
+                    let you = You { home: home.clone(), stop, wakes }
+                    let desk = std.sync.Shared.share(p.desk)
+                    defer outer.loop.let_go(move desk)
+                    let came: Vec<bool> = []
+                    scope {
+                        let talk = fork { halts(you, desk) }
+                        let how = try p.run(stop, wakes)
+                        came = talk.join_ok()
+                        how?
+                    }
+                    assert came.len() == 15 && came.all { one => one }
+                    assert !sys.exists(home.help_halted())
+                    assert asks(desk, "SELECT 'one' FROM run WHERE how = 'failed'").is_empty() // or it would be a failed try
+                }
+            }
+            provide { sys.Machine } {
+                stop.close()
+                wakes.close()
+            }
+        }?
+    }
+}
+
+// ---- the backup of the settings -------------------------------------------------------------------------------------
+
+/// The titles of the commits in main.
+priv fn log(folder: str) -> Vec<str> needs { Plays } { tests.project.lines(tests.project.git_in(folder, ["log", "--format=%s", "main"])) }
+
+@tag("slow")
+test "the settings are pushed to the remote that you name, and nothing in it is overwritten" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            provide { sys.Machine } { tests.project.ssh("$folder/ssh", ":")? }
+            let variables = tests.project.before_others("$folder/ssh")
+            provide { Stand, std.sys.Env.Overlay(move variables) } {
+                let home = tests.outer_stage.home_in(folder)?
+                tests.outer_stage.has(home, "shop")?
+                let (backup, mine) = ("$folder/backup.git", home.settings())
+                sys.make_folders(backup)?
+                let _ = tests.project.git_in(backup, ["init", "--quiet", "--bare", "--initial-branch=main"])
+                sys.write(home.shared(), std.bytes.of_str("limits: {}\n"))?
+                let t = tests.outer_stage.There.new(home)?
+                defer t.close()
+                let _ = t.settles()?
+                t.asks(projects.orders.Order { what: .Backup, project: "", address: "ssh://git@example.com$backup" })?
+                for _ in 0..3 { let _ = t.settles()? }
+                assert sys.read_text(home.shared())?.lines().contains("backup: ssh://git@example.com$backup")
+                assert log(backup) == log(mine) && log(mine).len() > 0 && t.told()?.is_empty()
+
+                let script = std.path.join(mine, "shop/gates/check") // as an epic changes it
+                sys.write(script, std.bytes.of_str("cd shop && true\n"))?
+                t.restart()?
+                assert log(backup) == log(mine) && log(mine).len() >= 2
+
+                let hidden = repo.SettingsRepository.new(mine, .Some("$folder/none.git?private_token=verysecret"), .None, .None)
+                let why = outer.backup.push(hidden) ?? ""
+                assert why.contains("couldn't be pushed") && why.contains("none.git?***") && !why.contains("verysecret")
+
+                sys.move_to(backup, "$folder/away.git")?
+                sys.write(script, std.bytes.of_str("true\n"))?
+                t.restart()?
+                let told = t.told()?
+                assert told.len() == 1 && told[0].starts_with("The settings couldn't be pushed")
+                t.restart()?
+                assert t.told()? == told
+                sys.move_to("$folder/away.git", backup)?
+                t.restart()?
+                assert log(backup) == log(mine) && t.told()? == told
+
+                // somebody else's commits are in the remote, and here the file of the project is broken
+                let _ = tests.project.git_in(folder, ["clone", "--quiet", backup.clone(), "theirs"])
+                let _ = tests.project.git_in("$folder/theirs", ["commit", "--quiet", "--allow-empty", "-m", "Bob's"])
+                let _ = tests.project.git_in("$folder/theirs", ["push", "--quiet"])
+                let file = std.path.join(mine, "shop/project.yaml")
+                let right = sys.read_text(file)?
+                let broken = "$right\nrepositories: [\n"
+                sys.write(file, std.bytes.of_str(broken))?
+                t.restart()?
+                let all = std.text.join(t.told()?, "\n")
+                assert t.told()?.len() == 3 && all.contains("shop/project.yaml: the file isn't valid YAML in line ")
+                assert all.contains("nothing was pushed or overwritten") && all.contains("git pull --rebase")
+                assert sys.read_text(file)? == broken && log(backup)[0] == "Bob's"
+                assert tests.project.git_in(mine, ["show", "HEAD^:shop/project.yaml"]) == std.text.trim(right)
+            }
+        }?
+    }
+}
+
+// ---- what passes by itself ------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "what is wrong with a remote is told once, and tried again, and a project with its code needs none" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("outer") { folder =>
+            provide { sys.Machine } { tests.project.ssh("$folder/ssh", ":")? }
+            let variables = tests.project.before_others("$folder/ssh")
+            provide { Stand, std.sys.Env.Overlay(move variables) } {
+                let home = tests.outer_stage.home_in(folder)?
+                has(home, folder, "shop")?
+                let _ = tests.project.git_in("$folder/shop", ["branch", "-m", "main", "next"])
+                let t = starts(home, ["shop"])?
+                defer t.close()
+                let told = t.told()?
+                assert t.states()? == ["shop wrong"] && told.len() == 1 && told[0].contains("main")
+                tests.outer_stage.passes(6 * 60)
+                let _ = t.settles()?
+                assert t.states()? == ["shop wrong"] && t.told()? == told
+                let _ = tests.project.git_in("$folder/shop", ["branch", "-m", "next", "main"])
+                tests.outer_stage.passes(60 * 60)
+                let _ = t.settles()?
+                assert t.states()? == ["shop ready"] && t.told()? == told
+                // it has its code, so it starts while its remote is away
+                tests.project.ssh("$folder/ssh", "echo 'ssh: connect to host example.com port 22: Connection refused' >&2; exit 255")?
+                t.restart()?
+                assert t.states()? == ["shop ready"]
+            }
+        }?
+    }
+}

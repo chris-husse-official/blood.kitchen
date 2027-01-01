@@ -1,0 +1,473 @@
+/// What the database refuses, whoever writes to it: data that breaks an assumption, and the nearest change that's right.
+namespace tests.constraints
+
+/// Tries one after the other on this world: SQL, and the name of what refuses it. Without a name it's right, and stays.
+/// Where the database has no name for it, it's what SQLite says, which has a space. Nothing is left of what was refused.
+priv fn tries(w: World, cases: Vec<(str, str)>) needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } {
+    let s = store.Store.empty()?
+    defer s.close()
+    s.allow(flow.made.moves.all())?
+    std.test.assert_eq_str("the world", why_refused(s, w.sql(), ""), "")
+    tries_in(s, cases)?
+}
+
+priv fn tries_in(s: store.Store, cases: Vec<(str, str)>) needs { lite.Sqlite, std.test.Asserts } fails { lite.Refused } {
+    for i in 0..cases.len() {
+        let (wanted, sql) = cases[i]
+        let before = tests.outside.rows_of(s.db)?
+        let got = why_refused(s, sql, wanted)
+        std.test.assert_eq_str("case ${i + 1}", got, wanted)
+        if !wanted.is_empty() { assert tests.outside.rows_of(s.db)? == before }
+    }
+}
+
+/// `wanted` when that is what it says.
+priv fn why_refused(s: store.Store, sql: str, wanted: str) -> str needs { lite.Sqlite } {
+    try {
+        s.transaction() { db => db.script(sql)? }?
+        ""
+    } catch {
+        lite.Refused { name, why, .. } => if !name.is_empty() { name } else if wanted.contains(" ") && why.contains(wanted) { wanted.clone() } else { why }
+    }
+}
+
+priv fn at(state: str) -> Ticket { Ticket { state: state.clone() } }
+/// Blocked, and it was in this state before.
+priv fn from(state: str) -> Ticket { Ticket { state: "blocked", came_from: .Some(state.clone()) } }
+
+priv fn sets(ticket: i64, what: str) -> str { "UPDATE ticket SET $what WHERE id = $ticket;\n" }
+
+/// It gives up its turn as it moves.
+priv fn no_turn() -> Vec<(str, str)> { [("turn", "0")] }
+
+priv fn asks_from(ticket: i64, name: str, came_from: str) -> str {
+    let more: Vec<(str, str)> = [("came_from", "'$came_from'"), ("question", asked(ticket))]
+    "${question(ticket, DEV)}${take(ticket, name, "blocked", more)}"
+}
+
+priv fn merge(ticket: i64, more: Vec<(str, str)>) -> str {
+    let values: Vec<(str, str)> = [("ok", "1"), ("sha", SHA.clone())]
+    result(ticket, "merge", over(values, more))
+}
+
+// ---- a single row, and at most one ----------------------------------------------------------------------------------
+
+test "BlockedKnowsTheWayBack is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("in_progress"))
+        tries(w, [
+            ("BlockedKnowsTheWayBack", "${question(task, DEV)}${take(task, "ask", "blocked", [("question", asked(task))])}")
+            ("", ask(task))
+            ("BlockedKnowsTheWayBack", take(task, "answered", "code_review", [])) // it only goes back to there
+            ("", take(task, "answered", "in_progress", []))
+        ])?
+    }
+}
+
+test "BlockedKnowsTheWayBack is the state it really left" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let (task, waiting) = (w.task(story, at("qa_review")), w.task(story, Ticket {}))
+        tries(w, [
+            ("BlockedKnowsTheWayBack", asks_from(waiting, "ask", "in_progress"))
+            // findings for the dev lead lead back to In Progress
+            ("BlockedKnowsTheWayBack", asks_from(task, "qa-findings-to-lead", "qa_review"))
+            ("", "${loses(task, "%")}${asks_from(task, "qa-findings-to-lead", "in_progress")}")
+        ])?
+    }
+}
+
+test "[R6.4-1] OneTaskPerWorktree is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let (first, second) = (w.task(story, at("in_progress")), w.task(story, Ticket {}))
+        tries(w, [
+            ("OneTaskPerWorktree", take(second, "take", "in_progress", []))
+            ("", "${ask(first)}${take(second, "take", "in_progress", [])}")
+        ])?
+    }
+}
+
+test "OneEpicAtATime is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (first, second) = (w.epic(Ticket { state: "ci", turn: .Some(true) }), w.epic(at("ci")))
+        let goes_on = "${passes(second, "ci", [])}${take(second, "ci-passed", "release", [])}"
+        tries(w, [
+            ("OneEpicAtATime", sets(second, "turn = 1"))
+            ("OneEpicAtATime", goes_on.clone()) // Release needs the turn
+            ("OneEpicAtATime", "${loses(first, "%")}${take(first, "ci-failed", "in_progress", [])}") // In Progress gives it up
+            ("", "${sets(first, "turn = 0")}${sets(second, "turn = 1")}$goes_on")
+        ])?
+    }
+}
+
+test "OneAgentAtATime is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("in_progress"))
+        tries(w, [
+            ("", works(task, "Ada"))
+            ("OneAgentAtATime", works(task, "Bob"))
+            ("", "${event()}UPDATE work SET ended = $NOW;\n${works(task, "Bob")}")
+        ])?
+    }
+}
+
+priv fn works(ticket: i64, employee: str) -> str {
+    let its: Vec<(str, str)> = [("id", NOW.clone()), ("ticket", "$ticket"), ("visit", of(ticket, "visit")), ("role", "'coder'"), ("employee", "'$employee'")]
+    "${event()}${insert("work", its)}"
+}
+
+// ---- moves ----------------------------------------------------------------------------------------------------------
+
+test "FinalStaysFinal is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let (done, open) = (w.task(story, at("done")), w.task(story, Ticket {}))
+        tries(w, [
+            ("FinalStaysFinal", "${loses(done, "%")}${take(done, "take", "in_progress", [])}")
+            ("", take(open, "take", "in_progress", []))
+        ])?
+    }
+}
+
+test "EpicReleaseIsUndisturbed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        tries(w, [
+            ("EpicReleaseIsUndisturbed", take(epic, "cancel", "cancelled", no_turn()))
+            ("", "${loses(epic, "ci")}${take(epic, "main-moved", "ci", [])}")
+        ])?
+    }
+}
+
+test "TaskReleaseIsUndisturbed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("release"))
+        tries(w, [
+            ("TaskReleaseIsUndisturbed", take(task, "cancel", "cancelled", []))
+            ("", "${loses(task, "%")}${take(task, "merge-failed", "in_progress", [])}")
+        ])?
+    }
+}
+
+// ---- several tickets ------------------------------------------------------------------------------------------------
+
+/// One step that cancels these, by the name of the first one.
+priv fn cancels(tickets: Vec<i64>) -> str { "${event()}${cancelled(tickets)}${end_step(tickets[0], "cancel")}" }
+
+priv fn cancelled(tickets: Vec<i64>) -> str { std.text.join([move_to(one, "cancel", "cancelled", []) for one in tickets], "") }
+
+test "CancelledIsClosed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket {})
+        let task = w.task(story, Ticket {})
+        tries(w, [
+            ("CancelledIsClosed", cancels([story]))
+            ("CancelledIsClosed", cancels([epic, story])) // nothing below an epic stays open, however deep
+            ("", cancels([story, task]))
+        ])?
+    }
+}
+
+test "a whole epic is cancelled in one step" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let (first, second) = (w.story(epic, Ticket {}), w.story(epic, Ticket {}))
+        let _ = w.task(first, at("done"))
+        let (one, two, three) = (w.task(first, at("in_progress")), w.task(second, Ticket {}), w.task(epic, from("ready")))
+        tries(w, [("", cancels([epic, first, second, one, two, three]))])?
+    }
+}
+
+test "EpicNotStarted is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ready"))
+        let story = w.story(epic, at("ready"))
+        tries(w, [
+            ("EpicNotStarted", take(story, "started", "in_progress", []))
+            ("EpicNotStarted", create(w.next(), "task", epic, epic, .Some(Content {})))
+            ("", "${take(epic, "started", "in_progress", [])}${take(story, "started", "in_progress", [])}")
+        ])?
+    }
+}
+
+test "NothingOpenInReview is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let follow_up = w.task(epic, Ticket {})
+        tries(w, [
+            ("NothingOpenInReview", take(epic, "built", "product_review", []))
+            ("", "${cancels([follow_up])}${take(epic, "built", "product_review", [])}")
+        ])?
+    }
+}
+
+test "StoriesBuiltForReview is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket {})
+        tries(w, [
+            ("StoriesBuiltForReview", take(epic, "built", "product_review", []))
+            ("", "${cancels([story])}${take(epic, "built", "product_review", [])}")
+        ])?
+    }
+}
+
+priv fn product_approves(epic: i64) -> str { "${passes(epic, PM, [])}${take(epic, "product-approved", "code_review", [])}" }
+
+test "StoriesSettledAfterReview is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let story = w.story(epic, at("product_review"))
+        let _ = w.task(story, at("done"))
+        tries(w, [
+            ("StoriesSettledAfterReview", product_approves(epic))
+            ("", "${take(story, "product-approved", "done", [])}${product_approves(epic)}")
+        ])?
+    }
+}
+
+test "StoriesSettledAfterReview counts findings" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (fixed, name) in [("cancelled", "StoriesSettledAfterReview"), ("done", "")] {
+            let w = World.new()
+            let epic = w.epic(at("product_review"))
+            let task = w.task(epic, at(fixed))
+            w.finding(epic, [task])
+            tries(w, [(name.clone(), product_approves(epic))])?
+        }
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        w.finding(epic, [])
+        tries(w, [
+            ("StoriesSettledAfterReview", product_approves(epic))
+            ("", "${event()}UPDATE finding SET settled = 'accepted', settled_by = $NOW;\n${product_approves(epic)}")
+        ])?
+    }
+}
+
+test "StoryNotStarted is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, at("ready"))
+        let task = create(w.next(), "task", story, epic, .Some(Content { covers: [1] }))
+        tries(w, [("StoryNotStarted", task.clone()), ("", "${take(story, "started", "in_progress", [])}$task")])?
+    }
+}
+
+test "StoryBuildsInItsEpic is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let story = w.story(epic, at("product_review"))
+        let _ = w.task(story, at("done"))
+        let back = take(story, "product-findings", "in_progress", [])
+        tries(w, [("StoryBuildsInItsEpic", back.clone()), ("", "${take(epic, "product-findings", "in_progress", [])}$back")])?
+    }
+}
+
+test "StoryBuiltIsClosed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let _ = w.task(story, at("done"))
+        let task = w.task(story, Ticket {})
+        tries(w, [
+            ("StoryBuiltIsClosed", take(story, "built", "product_review", []))
+            ("", "${cancels([task])}${take(story, "built", "product_review", [])}")
+        ])?
+    }
+}
+
+test "TaskBuildsInItsStory is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let (built, building) = (w.story(epic, at("product_review")), w.story(epic, Ticket {}))
+        let _ = w.task(built, at("done"))
+        tries(w, [
+            ("TaskBuildsInItsStory", create(w.next(), "task", built, epic, .Some(Content { covers: [1] })))
+            ("", create(w.next(), "task", building, epic, .Some(Content { covers: [1] })))
+        ])?
+    }
+}
+
+test "DependencyIsMerged is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let first = w.task(story, Ticket {})
+        let second = w.task(story, Ticket { builds_on: [first] })
+        tries(w, [
+            ("DependencyIsMerged", take(second, "take", "in_progress", []))
+            ("", take(first, "take", "in_progress", []))
+        ])?
+    }
+}
+
+test "a task can be taken once what it builds on is done" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let first = w.task(story, at("done"))
+        let second = w.task(story, Ticket { builds_on: [first] })
+        tries(w, [("", take(second, "take", "in_progress", []))])?
+    }
+}
+
+test "[R7.1-3] EpicReviewedInOrder is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("code_review"))
+        let goes_on = take(epic, "code-approved", "qa_review", [])
+        tries(w, [("EpicReviewedInOrder", goes_on.clone()), ("", "${passes(epic, DEV, [])}$goes_on")])?
+    }
+}
+
+test "TaskReviewedInOrder is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("code_review"))
+        let goes_on = take(task, "code-approved", "qa_review", [])
+        tries(w, [("TaskReviewedInOrder", goes_on.clone()), ("", "${passes(task, DEV, [])}$goes_on")])?
+    }
+}
+
+test "[R6.5-2] TaskReviewedInOrder includes CI where it is required" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket { state: "ci", requires_ci: true })
+        let goes_on = take(task, "ci-passed", "release", [])
+        tries(w, [("TaskReviewedInOrder", goes_on.clone()), ("", "${passes(task, "ci", [])}$goes_on")])?
+    }
+}
+
+test "[R7.4-3] OldApprovalsAreGone is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("code_review"))
+        let back = take(epic, "code-findings", "in_progress", [])
+        tries(w, [("OldApprovalsAreGone", back.clone()), ("", "${loses(epic, "%")}$back")])?
+    }
+}
+
+test "[R7.4-4] ManualNeedsApproval is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket { state: "release", approval: "owner" })
+        let merged = "${merge(epic, [("base", MAIN.clone())])}${take(epic, "merged", "done", no_turn())}"
+        tries(w, [("ManualNeedsApproval", merged.clone()), ("", "${passes(epic, "approval", [])}$merged")])?
+    }
+}
+
+test "PlanCoversTheStory is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket { rules: 2 })
+        let task = w.task(story, Ticket { covers: .Some([1]) })
+        let taken = take(task, "take", "in_progress", [])
+        tries(w, [
+            ("PlanCoversTheStory", taken.clone())
+            ("", "${create(w.next(), "task", story, epic, .Some(Content { covers: [2] }))}$taken")
+        ])?
+    }
+}
+
+/// A commit of the task, with a test for each of these rules.
+priv fn tested(task: i64, story: i64, rules: Vec<i64>) -> str {
+    let all = result(task, "commit", [("sha", SHA.clone()), ("branch", "'task'")])
+    for rule in rules { all.push("INSERT INTO rule_test (result, story, rule, test) VALUES ($NOW, $story, $rule, 'test_$rule');\n") }
+    all
+}
+
+test "EveryRuleHasATest is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket { rules: 2 })
+        let task = w.task(story, Ticket { state: "done", tested: false })
+        let built = take(story, "built", "product_review", [])
+        tries(w, [
+            ("EveryRuleHasATest", "${tested(task, story, [1])}$built")
+            ("", "${tested(task, story, [1, 2])}$built")
+        ])?
+    }
+}
+
+test "EveryRuleHasATest waits for a rule that came in the review" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let story = w.story(epic, at("product_review"))
+        let _ = w.task(story, at("done"))
+        let new_rule = "${version(story, Content { rules: [1, 2] })}${agree(story)}"
+        let back = "${take(epic, "product-findings", "in_progress", [])}${take(story, "product-findings", "in_progress", [])}"
+        tries(w, [("", "$new_rule$back"), ("EveryRuleHasATest", take(story, "built", "product_review", []))])?
+    }
+}
+
+test "EveryRuleHasATest holds back a story that got a rule in the review" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(at("product_review")), at("product_review"))
+        let _ = w.task(story, at("done"))
+        let approved = take(story, "product-approved", "done", [])
+        tries(w, [
+            ("", "${version(story, Content { rules: [1, 2] })}${agree(story)}")
+            ("EveryRuleHasATest", approved.clone())
+            ("", "${version(story, Content { rules: [1] })}${agree(story)}$approved")
+        ])?
+    }
+}
+
+test "YouAgreedToThisVersion is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket { state: "ready", agreed: false })
+        let started = take(story, "started", "in_progress", [])
+        tries(w, [("YouAgreedToThisVersion", started.clone()), ("", "${agree(story)}$started")])?
+    }
+}
+
+test "YouAgreedToThisVersion needs a new yes for a new version" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ready"))
+        let started = take(epic, "started", "in_progress", [])
+        tries(w, [
+            ("YouAgreedToThisVersion", "${version(epic, Content {})}$started")
+            ("", "${version(epic, Content {})}${agree(epic)}$started")
+        ])?
+    }
+}
+
+test "[R4.4-6] EveryWaitHasAReason is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        let waits: Vec<(str, str)> = [("waits_for", "NULL"), ("waits_since", "NULL")]
+        let moved = "${event()}${move_to(task, "take", "in_progress", waits)}"
+        let somebody = "INSERT INTO work (id, ticket, visit, role, employee) VALUES ($NOW, $task, $NOW, 'coder', 'Ada');\n"
+        tries(w, [
+            ("EveryWaitHasAReason", "$moved${end_step(task, "take")}")
+            ("EveryWaitHasAReason", take(task, "ask", "blocked", [("came_from", "'ready'")])) // Blocked waits for a question
+            ("", "$moved$somebody${end_step(task, "take")}") // or somebody is working on it
+        ])?
+    }
+}

@@ -1,0 +1,90 @@
+/// What comes too late: the ticket has moved on, or somebody else has. It's kept for its old visit and moves nothing.
+namespace core.late
+
+/// The work that something was handed in for too late.
+pub struct Late {
+    pub visit: i64
+    /// Of the ticket, when it was done.
+    pub version: Option<i64>
+    /// Who can have done it, in the order of the alphabet.
+    pub roles: Vec<str>
+}
+
+/// None: what is handed in belongs to the current visit, and to work that hasn't ended.
+pub fn find(rows: board.Rows, f: flow.Facts, visit: Option<i64>, work: Option<i64>) -> Option<Late> fails { core.NotAllowed } {
+    let me = f.ticket
+    if work is .Some(number) {
+        let there = [one.clone() for one in rows.work if one.id == number && one.ticket == me.id]
+        core.need(!there.is_empty(), "there is no work $number on ${core.called(me)}")?
+        let .Some(ended) = there[0].ended else { return .None } // a ticket that moves on ends it
+        let roles: Vec<str> = [there[0].role.clone(), core.SWARM.clone()]
+        roles.sort()
+        return .Some(Late { visit: there[0].visit, version: version_before(rows, me.id, ended), roles })
+    }
+    let .Some(then) = visit else { return .None }
+    if then == me.visit { return .None }
+    let was_there = rows.moves.any { one => one.ticket == me.id && one.step == then }
+    core.need(was_there && then < me.visit, "${core.called(me)} has no visit $then")?
+    // Blocked after a question belongs to the visit, also when the answer changed the plan
+    let version: Option<i64> = .None
+    for one in rows.moves { // from the first one on
+        if one.ticket != me.id || one.step <= then || one.name == "ask" || one.name == "answered" { continue }
+        version = version_before(rows, me.id, one.step)
+        break
+    }
+    .Some(Late { visit: then, version, roles: everybody(me.level) })
+}
+
+/// What the ticket said last before this event.
+priv fn version_before(rows: board.Rows, ticket: i64, event: i64) -> Option<i64> {
+    let last: Option<i64> = .None
+    for one in rows.versions { if one.ticket == ticket && one.event < event { last = .Some(one.number) } }
+    last
+}
+
+/// Who ever works on such tickets.
+priv fn everybody(level: flow.Level) -> Vec<str> {
+    match level {
+        .Epic => ["ci_agent", "dev_lead", "product_manager", "qa_lead", "swarm"]
+        .Story => ["dev_lead", "product_manager", "swarm"]
+        .Task => ["ci_agent", "coder", "dev_lead", "product_manager", "qa_lead", "swarm"]
+    }
+}
+
+pub fn save(mut w: board.step.Writer, f: flow.Facts, given: core.Input, late: Late) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    core.need(!(given is .Plan(_)), "${core.called(me)} has moved on since this was planned")?
+    core.need(!(given is .ConflictSolved(_)), "${core.called(me)} has moved on since this was solved")?
+    let .Some(by) = core.work.by_whom(given) else { return }
+    core.need_role(by.role, late.roles)?
+    match given {
+        .Interrupted(_) => return
+        .MergeResult(one) => core.work.says_what_it_became(me, one)?
+        .MainBroughtIn(one) => core.work.main_in(one)?
+        .CiResult(one) => { if f.is_half_way() { core.work.fixes_what_is_left(f, one)? } }
+        _ => {}
+    }
+    add(mut w, w.id, me, given, late)?
+    match given {
+        .Commit(one) => {
+            if one.check is .Some(check) {
+                add(mut w, w.right_after()?, me, core.work.checked(one, check), late)?
+            }
+        }
+        .Review(one) => drop_findings(mut w, me, one.findings)?
+        .CiResult(one) => drop_findings(mut w, me, one.findings)?
+        _ => {}
+    }
+}
+
+priv fn add(mut w: board.step.Writer, event: i64, me: flow.Ticket, given: core.Input, late: Late) fails { board.Refused } {
+    let (kind, more, kept) = core.work.as_result(given)
+    w.does(.Handed(board.Result { id: event, ticket: me.id, visit: late.visit, version: late.version, kind, late: true, ..more }, move kept))?
+}
+
+priv fn drop_findings(mut w: board.step.Writer, me: flow.Ticket, findings: Vec<core.Problem>) fails { board.Refused, core.NotAllowed } {
+    let wrong: Vec<str> = []
+    for at in 0..findings.len() { wrong.append_move(core.work.incomplete(at, findings[at])) }
+    core.none_of(move wrong)?
+    for one in findings { core.work.add_problem(mut w, me, one, true)? }
+}

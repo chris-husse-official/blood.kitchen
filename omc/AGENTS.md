@@ -3,7 +3,7 @@
 - **A new feature starts with `just design <brief-or-sentence>`**, typed by the owner. It opens a worktree on a branch
   of its own and starts the brainstorm there; from the owner's `/design` on, the run goes by itself until it's in `main`.
 - `just check`: the fast gate, lint and unit tests. Run it constantly. `just check --full` adds the heavy parts.
-- `dvc.lock` records with which files the heavy parts passed. `just check --full` updates those of `check`,
+- `passed.lock` records with which files the heavy parts passed. `just check --full` updates those of `check`,
   `just verify` all. Run `just verify` before a push and commit the file, or the pull request fails.
 - **After the push, `/audit` goes on by itself until the branch is in `main`.** The owner has authorized this for every
   branch, so don't ask, and don't tell them to open the pull request, whatever the skill says. Run `just merge` in the
@@ -18,13 +18,13 @@
     pull request, closed it or stopped the merge, ask the owner.
 - A failed full run on `main` means no release. Fix it on a new branch from `main` when the owner asks for it.
 - A branch without a design, such as a small fix, goes the same way without `/audit`: `git fetch`, rebase onto `origin/main`,
-  `just verify`, commit `dvc.lock` if it changed, `git push --force-with-lease`, `just merge`.
+  `just verify`, commit `passed.lock` if it changed, `git push --force-with-lease`, `just merge`.
 - Ask the owner only when the same failure is back after three fixes, or when only they can decide, such as an approval of
   changed screens. Never get around a gate: no merge past a red one, and no weaker protection of `main`.
 - `just build`: the build, no tests.
 - `just verify`: everything slow but the proofs of the migrations, once at the end of each feature. Like `just check`, it
   never asks a model.
-- `just migration`: run it yourself after every change of `src/swarm_cafe/store/schema.sql`, and commit what it makes. It makes
+- `just migration`: run it yourself after every change of `src/store/sql/schema.sql`, and commit what it makes. It makes
   the migration, proves it and tries it. `just verify` proves and tries no migration. When you forget it, `check` fails, on the
   pull request too. A wrong proof makes the job `migrations` fail there.
 - `just prove-all-migrations`: what that job runs. It makes no migration. You only need it to repeat a failure of the job.

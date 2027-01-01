@@ -1,0 +1,391 @@
+/// `just github-tests`: `swarm-cafe/test-project` on the real GitHub, which was made for these tests, and
+/// `swarm-cafe/test-project-2` once somebody has made that one. Nothing else is ever asked or changed.
+///
+/// The swarm signs in there as the trial app, or with your own account like a swarm without an app. The colleague is always
+/// your own account. Everything is on branches whose names begin with the prefix of this run, also each case's main.
+///
+/// What a run changes is written down before (`begun.json`). Its end puts everything back. When a run was killed, the next
+/// one does that first. So only one run at a time may go on, and a lock on this machine sees to that.
+namespace manual.github
+
+pub const FIRST: str = "swarm-cafe/test-project"
+/// For an epic over two repositories.
+pub const SECOND: str = "swarm-cafe/test-project-2"
+pub const OWNER: str = "swarm-cafe"
+/// The file with the trial app and its key, as GitHub gave it when the app was made.
+pub const APP: str = "SWARM_GITHUB_APP"
+/// GitHub gives a commit to whoever has its address. This one can't be anybody's.
+pub const ADDRESS: str = "noreply@swarm.cafe.invalid"
+
+const FIRST_ID: i64 = 1514078482 // which the addresses of further pages have
+const RULESET: str = "/rulesets/30642947"
+const RULES: [str; 6] = ["name", "target", "enforcement", "bypass_actors", "conditions", "rules"]
+const TRIAL: str = "trial-"
+const HEX: u64 = 8 // digits after it
+const MADE_AT: i64 = 1767225600 // when every commit is made, so the same files are the same commit
+const ALL: u64 = 100 // entries of a full page, when somebody only looks
+
+// ---- nothing else is asked ------------------------------------------------------------------------------------------
+
+/// Whether this is about the test repositories. `address`: GitHub's. `second`: the ID of the second one, once it's known.
+pub fn is_there(address: str, second: Option<i64>, url: str) -> bool {
+    if url.contains("/..") { return false }
+    let path = url.strip_prefix(address) ?? url.clone()
+    if path == "/graphql" { return true }
+    let ours: Vec<str> = ["/repos/$FIRST", "/repos/$SECOND", "/repositories/$FIRST_ID"]
+    if second is .Some(id) { ours.push("/repositories/$id") }
+    ours.any { one => path == one || path.starts_with("$one/") || path.starts_with("$one?") }
+}
+
+/// Everything that the swarm or the colleague asks goes this way. Only the tokens of the app don't.
+pub layer lite.web.Wire.OnlyThere(address: str, second: Option<i64>): lite.web.Wire needs { lite.web.Wire } {
+    fn carry(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } {
+        if !is_there(address, second, r.url) { fail lite.web.NoAnswer { code: 0, why: "these tests may not ask for ${r.url}" } }
+        lite.web.Wire.carry(r)?
+    }
+}
+
+// ---- the sign-ins ---------------------------------------------------------------------------------------------------
+
+/// Who the swarm is there.
+@derive(Copy, Eq, Show)
+pub enum Who { App, Account }
+
+/// Only in memory: the key of the app stays in the one file where it is.
+pub layer hub.token.SignIns.InMemory(all: Vec<(str, str)>): hub.token.SignIns {
+    fn all() -> Vec<(str, str)> { all.clone() }
+    fn save(_name: str, _secret: str) -> () {}
+    fn option() -> str { "" }
+}
+
+/// `file`: of the trial app.
+pub fn sign_ins(who: Who, file: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { manual.Wrong } {
+    if who == .Account { return [(hub.token.GITHUB.clone(), "{\"way\": \"account\"}")] }
+    let given = std.json.Value.parse(sys.read_text(file) ?? "") ?? std.json.Value.Null
+    let .Some(app) = hub.token.app_in(given) else { fail manual.no("$APP has to name the file with the trial app") }
+    [(hub.token.name_for(OWNER), app.saved())]
+}
+
+/// Your own account, whoever the swarm is.
+pub fn yours() -> str needs { hub.token.Gh } fails { manual.Wrong } {
+    let token = hub.token.Gh.token() catch { hub.token.NoGh => fail manual.no(hub.token.INSTALL_GH) }
+    manual.sure(!token.is_empty(), "`gh` isn't signed in to GitHub. Run `gh auth login`")?
+    token
+}
+
+pub layer repo.Tokens.OfYou: repo.Tokens needs { hub.token.Gh } {
+    fn token(_access: repo.Access) -> str fails { repo.Failed } { yours() catch { manual.Wrong { why } => fail .SignInRefused { why, fix: .None } } }
+    fn forget(_access: repo.Access, _token: str) -> () {}
+}
+
+pub layer hub.api.SignIn.OfYou: hub.api.SignIn needs { hub.token.Gh } {
+    fn token(_there: str) -> str fails { hub.Failed } { yours() catch { manual.Wrong { why } => fail .SignInRefused { why, fix: .None, how: .Wrong } } }
+    fn forget(_token: str) -> () {}
+    fn noted(_there: str, _wrong: Option<hub.Failed>) -> () {}
+}
+
+// ---- a run ----------------------------------------------------------------------------------------------------------
+
+/// What the cases of one run have there. `folder`: where all of it is on this machine. `begun`: the file about what was
+/// there before.
+pub struct Trial {
+    pub prefix: str
+    pub folder: str
+    pub begun: str
+    pub where: hub.api.Where
+    /// Where Git finds the repositories.
+    pub git: str = "https://github.com"
+    /// The ID of the second repository, when it's there.
+    pub second: Option<i64> = .None
+}
+
+pub bundle Asks = { lite.web.Web, hub.token.Gh }
+pub bundle Begins = { Asks, hub.token.Shared, repo.Here, std.sys.Env }
+
+pub fn prefix() -> str needs { std.sys.Random } { "$TRIAL${outer.requests.random()[0..HEX]}/" }
+
+/// Whether a run named its branches like this. Only those are ever removed.
+priv fn is_ours(prefix: str) -> bool {
+    if prefix.len() != TRIAL.len() + HEX + 1 || !prefix.starts_with(TRIAL) || !prefix.ends_with("/") { return false }
+    for i in TRIAL.len()..TRIAL.len() + HEX { if !std.bytes.of_str("0123456789abcdef").contains(prefix.byte(i)) { return false } }
+    true
+}
+
+/// It holds until it's given back, or this process ends. `file`: the same one for every checkout, without its `.lock`.
+pub fn only_run(file: str) -> store.Lock needs { std.sys.Fs, std.sys.Clock } fails { manual.Wrong } {
+    store.Lock.take(file, "`just github-tests`") catch {
+        store.InUse { .. } => fail manual.no("another run of `just github-tests` is going on on this machine. Wait until it's over")
+        std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+    }
+}
+
+/// The colleague asks. `path` begins with that of the repository.
+priv fn Trial.call(t: Trial, method: str, path: str, given: str) -> std.json.Value needs { Asks } fails { hub.Failed, manual.Wrong } {
+    let token = yours()?
+    hub.api.value_in(hub.api.ask(t.where, "token $token", hub.api.Asked { method: method.clone(), path: path.clone(), given: given.clone() })?.body)?
+}
+
+/// As the colleague, in the first repository.
+pub fn Trial.asks(t: Trial, method: str, path: str, given: str = "") -> std.json.Value needs { Asks } fails { manual.Wrong } { t.asks_at(FIRST, method, path, given)? }
+
+pub fn Trial.asks_at(t: Trial, repository: str, method: str, path: str, given: str = "") -> std.json.Value needs { Asks } fails { manual.Wrong } {
+    t.call(method, "/repos/$repository$path", given) catch {
+        manual.Wrong { why } => fail manual.no(why)
+        e => fail manual.no("$method $path: ${e.why()}")
+    }
+}
+
+/// All pages of a list.
+priv fn Trial.listed(t: Trial, repository: str, path: str) -> Vec<std.json.Value> needs { Asks } fails { manual.Wrong } {
+    let out: Vec<std.json.Value> = []
+    let page: u64 = 1
+    while true {
+        let sign = if path.contains("?") { "&" } else { "?" }
+        let its = t.asks_at(repository, "GET", "$path${sign}per_page=$ALL&page=$page")?
+        manual.sure(its.is_array(), "GitHub's answer about $path is no list")?
+        for i in 0..its.len() { if its.at_view(i) is .Some(one) { out.push(one.to_owned()) } }
+        if its.len() < ALL { return out }
+        page += 1
+    }
+    out
+}
+
+/// The numbers of the open pull requests of branches that begin so.
+pub fn Trial.opened(t: Trial, repository: str, start: str) -> Vec<i64> needs { Asks } fails { manual.Wrong } {
+    [hub.api.int(one, "number") ?? 0 for one in t.listed(repository, "/pulls?state=open")? if (hub.api.maybe_text(one, "head.ref") ?? "").starts_with(start)]
+}
+
+/// GitHub shows some things a moment after they were done.
+pub fn until(what: str, seconds: i64, is_so: () -> Result<bool, manual.Wrong> from { is_so }) needs { std.sys.Clock } fails { manual.Wrong } {
+    let end = std.sys.Clock.now() + seconds.to_u64() * 1000000000
+    while !(is_so()?) {
+        if std.sys.Clock.now() >= end { fail manual.no("$what: it didn't happen within $seconds seconds") }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+priv fn Trial.ruleset(t: Trial) -> std.json.Value needs { Asks } fails { manual.Wrong } { t.asks("GET", RULESET)? }
+
+/// What can be put there, as text.
+pub fn rules_of(ruleset: std.json.Value) -> str fails { manual.Wrong } {
+    let fields: Vec<str> = []
+    for name in RULES {
+        let .Some(its) = ruleset.get_view(name) else { fail manual.no("the ruleset has no $name, so nothing could put it back") }
+        fields.push("\"$name\":${its.to_owned().encode()}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// These rules count for this branch too, and want one approval.
+pub fn with_branch(rules: str, branch: str) -> str {
+    let start = "\"include\":["
+    let next = if rules.contains("$start]") { "" } else { "," }
+    let out = rules.replace(start, "$start${std.json.encode("refs/heads/$branch")}$next")
+    for i in 0..10 { out = out.replace("\"required_approving_review_count\":$i", "\"required_approving_review_count\":1") }
+    out
+}
+
+/// Nothing is asked of GitHub before both sign-ins are there. Gives back the run, which knows then whether the second
+/// repository is there.
+pub fn Trial.begins(t: Trial) -> Trial needs { Begins } fails { manual.Wrong } {
+    manual.sure(is_ours(t.prefix), "${t.prefix} is no prefix of a run")?
+    let _ = yours()?
+    let _ = hub.token.Shared.token(FIRST) catch { e => fail manual.no(e.why()) }
+    if sys.exists(t.begun) { t.puts_back()? } // a run was killed
+    let rules = t.ruleset()?
+    let named = (hub.api.in_it(rules, "conditions.ref_name.include") ?? std.json.Value.Null).encode()
+    let _ = rules_of(rules)?
+    manual.sure(!named.contains(TRIAL), "a run goes on on another machine, or was killed there or in another checkout: see the ruleset")?
+    let its = Trial { second: t.finds_second()?, ..t.clone() }
+    let second = if its.second is .Some(id) { ", \"second\": $id" } else { "" }
+    try {
+        sys.make_folders(std.path.parent(t.begun) ?? ".")?
+        sys.write(t.begun, std.bytes.of_str("{\"prefix\": ${std.json.encode(t.prefix)}, \"ruleset\": ${rules.encode()}$second}"))?
+    } catch { std.sys.IoError { path, kind } => fail manual.no("$path: $kind") }
+    its
+}
+
+priv fn Trial.finds_second(t: Trial) -> Option<i64> needs { Asks } fails { manual.Wrong } {
+    let there = t.call("GET", "/repos/$SECOND", "") catch {
+        hub.Failed.Refused { status: 404, .. } => return .None
+        manual.Wrong { why } => fail manual.no(why)
+        e => fail manual.no(e.why())
+    }
+    .Some(hub.api.int(there, "id") catch { e => fail manual.no(e.why()) })
+}
+
+/// The end of the whole run, also when it failed, and the beginning of the next one when nobody ended it. Nothing of it is
+/// left there then.
+pub fn Trial.puts_back(t: Trial) needs { Begins } fails { manual.Wrong } {
+    if !sys.exists(t.begun) { return }
+    let begun = std.json.Value.parse(sys.read_text(t.begun) ?? "") catch { std.json.Bad { .. } => fail manual.no("${t.begun} can't be read. It says what a run has to put back") }
+    let prefix = hub.api.maybe_text(begun, "prefix") ?? ""
+    manual.sure(is_ours(prefix), "${t.begun} names no prefix of a run")?
+    let before = rules_of(hub.api.in_it(begun, "ruleset") ?? std.json.Value.Null)?
+    if rules_of(t.ruleset()?)? != before { let _ = t.asks("PUT", RULESET, before)? }
+    manual.sure(rules_of(t.ruleset()?)? == before, "the ruleset isn't as it was. ${t.begun} has what it was")?
+    t.removes_branches(FIRST, prefix)?
+    if begun.get_view("second").is_some() { t.removes_branches(SECOND, prefix)? }
+    sys.remove_file(t.begun) catch { std.sys.IoError { path, kind } => fail manual.no("$path: $kind") }
+}
+
+/// Those of this run at once, and GitHub closes their requests by itself.
+priv fn Trial.removes_branches(t: Trial, repository: str, prefix: str) needs { Begins } fails { manual.Wrong } {
+    let there = t.branches(repository, prefix)?
+    if !there.is_empty() {
+        manual.sure(there.all({ one => one.starts_with("refs/heads/$prefix") }), "GitHub names branches that aren't of the run")?
+        let central = t.central("${t.folder}/removes/${std.path.file_name(repository) ?? ""}", repository, "main", prefix)
+        let words: Vec<str> = ["push", "--quiet", "--", central.project.clone()]
+        for one in there { words.push(":$one") }
+        provide { repo.Tokens.OfYou } {
+            try {
+                central.make_ready()?
+                let _ = central.reach(words)?
+            } catch { e => fail manual.no(e.why()) }
+        }
+    }
+    until("everything of the run in $repository is gone", 60) { => try { t.branches(repository, prefix)?.is_empty() && t.opened(repository, prefix)?.is_empty() } }?
+}
+
+priv fn Trial.branches(t: Trial, repository: str, prefix: str) -> Vec<str> needs { Asks } fails { manual.Wrong } {
+    [hub.api.maybe_text(one, "ref") ?? "" for one in t.listed(repository, "/git/matching-refs/heads/$prefix")?]
+}
+
+// ---- a main of its own ----------------------------------------------------------------------------------------------
+
+fn Trial.central(t: Trial, folder: str, repository: str, main: str, prefix: str) -> repo.Central needs { sys.Linux, std.sys.Env } {
+    let url = "${t.git}/$repository"
+    let access = if t.git.starts_with("https://") { Option.Some(repo.Access { url: "$url.git", service: t.git.clone(), sign_in: "swarmcafe login github" }) } else { Option<repo.Access>.None }
+    let its = repo.GitOptions { access, person: .Some(repo.Person { name: "swarm", address: ADDRESS }) }
+    repo.Central.new(folder, url, main, prefix, its, sys.Turn.new(), repo.Memory.new())
+}
+
+/// A branch of its own there, that stands for main. Its commits are made here, and are there once it moves.
+pub struct Main {
+    pub trial: Trial
+    pub repository: str
+    /// The name of the case. No two have the same commits, since checks belong to a commit.
+    pub name: str
+    pub branch: str
+    /// Of the swarm's branches.
+    pub prefix: str
+    pub central: repo.Central
+}
+
+/// `part`: of a case with several.
+pub fn Trial.main(t: Trial, name: str, part: str = "", repository: str = FIRST) -> Main needs { repo.Here, std.sys.Env } fails { manual.Wrong } {
+    let of_case = manual.as_folder(name)
+    let own = if part.is_empty() { of_case.clone() } else { "$of_case-$part" }
+    let (branch, prefix) = ("${t.prefix}$own/main", "${t.prefix}$of_case/swarm/")
+    let central = t.central("${t.folder}/$own/main.git", repository, branch, prefix)
+    central.make_ready() catch { e => fail manual.no(e.why()) }
+    Main { trial: t.clone(), repository: repository.clone(), name: own, branch, prefix, central }
+}
+
+priv fn of_git<T>(move done: Result<T, repo.Failed>) -> T fails { manual.Wrong } {
+    match done {
+        .Ok(it) => it
+        .Err(e) => fail manual.no(e.why())
+    }
+}
+
+/// These files on top of what is in the first parent. No branch has it yet.
+pub fn Main.commits(m: Main, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str needs { repo.Here } fails { manual.Wrong } {
+    of_git(try m.made(files, parents, message))?
+}
+
+priv fn Main.made(m: Main, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str needs { repo.Here } fails { repo.Failed } {
+    let git = m.central.git
+    let index = "${git.repo}/index-of-a-case"
+    if parents.is_empty() { let _ = git.with(["read-tree", "--empty"], index: index.clone())? } else {
+        repo.Remote.new(m.central).fetch(parents[0])?
+        let _ = git.with(["read-tree", parents[0].clone()], index: index.clone())?
+    }
+    for (name, text) in files {
+        let blob = std.text.from_utf8_lossy(git.with(["hash-object", "-w", "--stdin"], input: std.bytes.of_str(text))?).trim()
+        let _ = git.with(["update-index", "--add", "--cacheinfo", "100644,$blob,$name"], index: index.clone())?
+    }
+    let tree = std.text.from_utf8_lossy(git.with(["write-tree"], index: index)?).trim()
+    m.central.commit_tree(tree, parents, message, "swarm", .Some(MADE_AT))?
+}
+
+/// The first commit of this case.
+pub fn Main.first(m: Main, files: Vec<(str, str)>) -> str needs { repo.Here } fails { manual.Wrong } {
+    let all = files.clone()
+    all.push(("README.md", "A shop for ${m.name}\n"))
+    m.commits(all, [], "A change")?
+}
+
+/// None: it isn't there.
+pub fn Main.has(m: Main, branch: str) -> Option<str> needs { repo.Here } fails { manual.Wrong } { of_git(try repo.Remote.new(m.central).at(branch))? }
+
+pub fn Main.at(m: Main) -> str needs { repo.Here } fails { manual.Wrong } { m.has(m.branch)? ?? "" }
+
+pub fn Main.moves(m: Main, to: str) needs { repo.Here } fails { manual.Wrong } {
+    let now = m.has(m.branch)?
+    manual.sure(of_git(try repo.Remote.new(m.central).push(to, m.branch, now))?, "somebody else pushed to ${m.branch}")?
+}
+
+pub fn Main.about(m: Main, commit: str) -> (str, Vec<str>, str) needs { repo.Here } fails { manual.Wrong } {
+    of_git(try repo.Remote.new(m.central).fetch(commit))?
+    (of_git(try m.central.tree(commit))?, of_git(try m.central.parents(commit))?, of_git(try m.central.message(commit))?)
+}
+
+/// The commits of main, the first one first.
+pub fn Main.versions(m: Main) -> Vec<str> needs { repo.Here } fails { manual.Wrong } {
+    let at = m.at()?
+    let _ = m.about(at)?
+    of_git(try m.central.git.says(["rev-list", "--first-parent", "--reverse", at]))?.lines()
+}
+
+/// The colleague's commit on top of a branch.
+pub fn Main.colleague_pushes(m: Main, branch: str, files: Vec<(str, str)>, title: str) -> str needs { repo.Here, hub.token.Gh } fails { manual.Wrong } {
+    let before = m.has(branch)? ?? fail manual.no("$branch isn't there")
+    let commit = m.commits(files, [before.clone()], title)?
+    provide { repo.Tokens.OfYou } { of_git(try m.central.reach(["push", "--quiet", "--", m.central.project.clone(), "$commit:refs/heads/$branch"]))? }
+    commit
+}
+
+/// From now on, this main requires what main there does: the checks `check` and `verify`, up to date. And one approval,
+/// which main requires too until the run is over.
+pub fn Main.is_protected(m: Main) needs { Asks, std.sys.Clock } fails { manual.Wrong } {
+    let t = m.trial
+    let _ = t.asks("PUT", RULESET, with_branch(rules_of(t.ruleset()?)?, m.branch))?
+    let api = hub.api.Api.new(t.where)
+    defer api.close()
+    until("the rules of ${m.branch}", 30) { =>
+        provide { hub.api.SignIn.OfYou } { try { (api.needs(FIRST, m.branch) catch { e => fail manual.no(e.why()) }).approvals == 1 } }
+    }?
+}
+
+// ---- pull requests --------------------------------------------------------------------------------------------------
+
+pub fn Main.branch_of(m: Main, epic: i64) -> str { "${m.prefix}epic-$epic" }
+
+/// The pull request of an epic, also when it's closed.
+pub fn Main.pull(m: Main, epic: i64) -> hub.api.Pull needs { Asks, std.sys.Clock } fails { manual.Wrong } {
+    let api = hub.api.Api.new(m.trial.where)
+    defer api.close()
+    provide { hub.api.SignIn.OfYou } {
+        let found = api.find(m.repository, m.branch_of(epic)) catch { e => fail manual.no(e.why()) }
+        let number = found ?? fail manual.no("epic $epic has no pull request")
+        api.pull(m.repository, number) catch { e => fail manual.no(e.why()) }
+    }
+}
+
+/// The colleague's review. Gives back its ID, and the colleague's name.
+pub fn Main.review(m: Main, epic: i64, event: str, text: str = "", on_line: str = "") -> (i64, str) needs { Asks, std.sys.Clock } fails { manual.Wrong } {
+    let number = m.pull(epic)?.number
+    let lines = if on_line.is_empty() { "" } else { ", \"comments\": [{\"path\": \"epic-$epic.txt\", \"line\": 1, \"body\": ${std.json.encode(on_line)}}]" }
+    let its = m.trial.asks_at(m.repository, "POST", "/pulls/$number/reviews", "{\"event\": \"$event\", \"body\": ${std.json.encode(text)}$lines}")?
+    (hub.api.int(its, "id") ?? 0, hub.api.maybe_text(its, "user.login") ?? "")
+}
+
+/// Who is asked for a review.
+pub fn Main.asked(m: Main, epic: i64) -> Vec<str> needs { Asks, std.sys.Clock } fails { manual.Wrong } {
+    let its = m.trial.asks_at(m.repository, "GET", "/pulls/${m.pull(epic)?.number}/requested_reviewers")?
+    let users = hub.api.in_it(its, "users") ?? fail manual.no("GitHub doesn't say who is asked for a review")
+    let out: Vec<str> = []
+    for i in 0..users.len() { if users.at_view(i) is .Some(one) { out.push(hub.api.maybe_text(one.to_owned(), "login") ?? "") } }
+    out
+}

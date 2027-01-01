@@ -1,0 +1,388 @@
+/// `just try-task` from its first check to the end of its task.
+namespace tests.try_task
+
+@tag("slow")
+test "a question is printed, and without an answer it waits" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let text = tests.trying.task("A title", "echo one > one\nswarm ask dev_lead 'Which colour?'\nnext run\n${tests.trying.HAND_IN}")
+            let said = t.runs(t.project.path, text)
+            tests.trying.has(said.out, ["Which colour?", "it waits for your answer"])
+            assert said.code == 1 && !said.out.contains("git -C")
+        }?
+    }
+}
+
+@tag("slow")
+test "a task needs a title, and a folder with a repository" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            for text in ["", "\n\nOnly a description\n"] {
+                let said = t.runs(t.project.path, text)
+                tests.trying.has(said.out, ["task.md", "first line"])
+                assert said.code == 1
+            }
+            let said = t.runs("$root/nothing", "A title")
+            tests.trying.has(said.out, ["$root/nothing is no Git repository"])
+            assert said.code == 1 && !sys.exists("$root/home")
+        }?
+    }
+}
+
+/// A coder that does its task.
+priv fn does(title: str, script: str) -> str { tests.trying.task(title, "$script\n${tests.trying.HAND_IN}") }
+
+const ONE: str = "echo one > one"
+
+/// What a repository is, so far as somebody sees it.
+priv fn state(t: tests.trying.Trying) -> Vec<str> needs { tests.trying.Needed } {
+    [t.project.git(["for-each-ref"]), t.project.git(["status", "--porcelain"]), t.project.git(["count-objects", "-v"])]
+}
+
+/// It has to work. What it says.
+priv fn works(t: tests.trying.Trying, text: str) -> str needs { tests.trying.Needed } {
+    let said = t.runs(t.project.path, text)
+    if said.code != 0 { t.keeps(said.out) }
+    std.test.assert_eq_str("the exit code", if said.code == 0 { "" } else { "${said.code}: ${said.out}" }, "")
+    said.out
+}
+
+/// It doesn't, and no coder was started. These parts say why.
+priv fn refused(t: tests.trying.Trying, repository: str, parts: Vec<str>) -> str needs { tests.trying.Needed } {
+    let before = tests.local.jobs("${t.root}/docker").len()
+    let said = t.runs(repository, "A title")
+    tests.trying.has(said.out, parts)
+    assert said.code == 1 && tests.local.jobs("${t.root}/docker").len() == before
+    said.out
+}
+
+@tag("slow")
+test "a task is built and the repository stays as it was" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let before = state(t)
+            let said = works(t, does("Carts can be empty\n", ONE))
+            assert state(t) == before
+            tests.trying.has(said, ["Task 3 is built and merged into its epic's branch: Carts can be empty", t.home().runs(), "$$0.25"])
+            let fetch = [line.trim() for line in said.lines() if line.trim().starts_with("git ")]
+            let done = manual.ran("", ["sh", "-c", fetch[0].clone()]) catch { manual.Wrong { why } => fail std.sys.IoError { path: why, kind: .NotFound } }
+            assert done.code == 0
+            assert t.project.git(["log", "-1", "--format=%s", "swarm/epic-1"]) == "Carts can be empty"
+            assert t.project.git(["show", "swarm/epic-1:one"]) == "one"
+            assert t.home().of.sign_in("scripted")? == .Some("from a variable")
+            assert tests.local.there("$root/docker").is_empty()
+        }?
+    }
+}
+
+/// Each time as the repository is then, and nothing of the swarm asks the repository itself.
+@tag("slow")
+test "only a copy is served" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let _ = works(t, does("One", ONE))
+            t.project.save([("later", "later\n")], "later")?
+            let _ = works(t, does("Two", "cat later && echo two > two"))
+            let settings = sys.read_text("${t.home().settings()}/project.yaml")?
+            let copy = "${t.home().of.folder()}/repository.git"
+            assert settings.contains(copy) && !settings.contains(t.project.path)
+            // and Git's server has nothing else, whoever asks it
+            let daemon = manual.Daemon.serves(copy) catch { manual.Wrong { why } => fail std.sys.IoError { path: why, kind: .NotFound } }
+            defer daemon.close()
+            for (path, code) in [(copy.clone(), 0i32), (t.project.path.clone(), 128)] {
+                let done = manual.ran("", ["git", "ls-remote", daemon.address(path)]) catch { manual.Wrong { why } => fail std.sys.IoError { path: why, kind: .NotFound } }
+                assert done.code == code
+            }
+        }?
+    }
+}
+
+/// Where you are when you start it may have files of the same names.
+@tag("slow")
+test "it starts from any folder" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { folder =>
+            sys.make_folders("$folder/src/tools")?
+            for name in ["tools.sh", "justfile", "src/workspace.blood", "src/tools/package.blood"] { std.sys.write_text("$folder/$name", "exit 7\n")? }
+            let root = tests.outside.setting("SWARM_TEST_ROOT")
+            let done = manual.ran(folder, ["$root/tools.sh", "try-task", "--help", "x"]) catch { manual.Wrong { why } => fail std.sys.IoError { path: why, kind: .NotFound } }
+            tests.trying.has("${done.said()}${done.said_wrong()}", ["just try-task"])
+            assert done.code == 0
+        }?
+    }
+}
+
+/// The project's chain, and two more versions.
+priv fn later() -> store.Chain {
+    let its = store.project()
+    let last = its.last()
+    let (first, second) = ("CREATE TABLE shelf (id INTEGER PRIMARY KEY) STRICT;\n", "CREATE TABLE drawer (id INTEGER PRIMARY KEY) STRICT;\n")
+    its.versions.push(store.Version { number: last + 1, from: last, snapshot: "${its.schema}\n$first", run: first.clone() })
+    its.schema = "${its.schema}\n$first$second"
+    its.versions.push(store.Version { number: last + 2, from: last + 1, snapshot: its.schema.clone(), run: second })
+    its
+}
+
+/// Its own checks come first.
+@tag("slow")
+test "an older database is migrated first" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            sys.make_folders(t.home().folder())?
+            store.Store.open(t.home().database(), "")?.close()
+            t.chain = later()
+            sys.make_folders("$root/docker")?
+            tests.local.breaks("$root/docker", true)
+            let _ = refused(t, t.project.path, ["Start Docker"])
+            assert !sys.exists(t.home().copies())
+            tests.local.breaks("$root/docker", false)
+            let last = store.project().last()
+            tests.trying.has(works(t, does("A title", ONE)), ["from version $last to ${last + 2}", t.home().copies()])
+        }?
+    }
+}
+
+@tag("slow")
+test "a newer database is refused" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            sys.make_folders(t.home().folder())?
+            let db = lite.open(t.home().database())?
+            let done = try { db.script("PRAGMA user_version = 700; CREATE TABLE some (id INTEGER)")? }
+            db.close()
+            assert done.is_ok()
+            let _ = refused(t, t.project.path, ["Update swarm.cafe"])
+        }?
+    }
+}
+
+@tag("slow")
+test "another repository with the same folder name" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            sys.make_folders("$root/elsewhere")?
+            let other = tests.project.Project.new("$root/elsewhere/shop")?
+            let parts: Vec<str> = ["try-shop belongs to ${t.project.path} already"]
+            let _ = refused(t, other.path, parts)
+            let _ = works(t, does("A title", ONE))
+            let _ = refused(t, other.path, parts) // also when a copy is there
+        }?
+    }
+}
+
+/// It was changed by hand, and there is no copy that says whose namespace it is.
+@tag("slow")
+test "an address that isn't served" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let file = "${t.home().settings()}/project.yaml"
+            let served = "git://127.0.0.1:1${t.project.path}"
+            let by_hand = "https://me:a-password@example.com/shop.git"
+            std.sys.write_text(file, sys.read_text(file)?.replace(served, by_hand))?
+            let said = refused(t, t.project.path, ["the address https://example.com/shop.git", file.clone()])
+            assert !said.contains("a-password")
+            std.sys.write_text(file, sys.read_text(file)?.replace(by_hand, served))?
+            let _ = works(t, does("A title", ONE))
+        }?
+    }
+}
+
+priv fn without_gates(p: tests.project.Project) needs { tests.trying.Needed } {
+    let _ = p.git(["rm", "--quiet", "justfile", "swarm.yaml"])
+    let _ = p.git(["commit", "--quiet", "-m", "No gates"])
+}
+
+/// The project has no `just check`, which is what runs without settings.
+@tag("slow")
+test "the first time it says where the settings are" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            without_gates(t.project)
+            t.providers = projects.providers.real()
+            let home = t.home().of.project("project")
+            let _ = refused(t, t.project.path, ["just check", "justfile", "Its settings are in ${home.of.settings()}."])
+            let text = sys.read_text("${home.settings()}/project.yaml")?
+            tests.trying.has(text, ["# any text", "${home.of.folder()}/repository.git"]) // with all explanations
+            assert sys.exists("${home.settings()}/gates/gates.yaml")
+        }?
+    }
+}
+
+@tag("slow")
+test "whether check's command is in the project" {
+    let cases: Vec<(str, str, str, bool)> = [
+        ("just check", "", "", true)
+        ("just check", "justfile", "test:\n    true\n", true)
+        ("just check", "justfile", "check *args: build\n    true\n", false)
+        ("just check", "Justfile", "@check:\n    true\n", false)
+        ("just check", "justfile", "import 'more.just'\n", false)
+        ("just check", "justfile", "alias check := test\ntest:\n    true\n", false)
+        ("just check", "justfile", "check := 'a'\n", true)
+        ("sh check.sh", "", "", false)
+        ("sh tests.sh", "", "", true)
+        ("./run/tests --all", "", "", true)
+        ("./run/tests --all", "run/tests", "true\n", false)
+        ("cargo test", "", "", false)
+        ("sh check.sh; echo done", "", "", false)
+        ("sh tests.sh||true", "", "", false)
+        ("(./run/tests)", "", "", false)
+        ("just check && echo done", "", "", false)
+        ("CARGO_TARGET_DIR=out/x cargo test", "", "", false)
+    ]
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            without_gates(t.project)
+            for (command, name, text, is_missing) in cases {
+                if !name.is_empty() { t.project.save([(name.clone(), text.clone())], "more")? }
+                let missing = manual.try_task.missing(command, t.project.path, "main") catch { manual.Wrong { why } => .Some("it failed: $why") }
+                std.test.assert_eq_str("$command with $name", "${missing.is_some()}", "$is_missing")
+                if !name.is_empty() {
+                    let _ = t.project.git(["rm", "--quiet", name.clone()])
+                    let _ = t.project.git(["commit", "--quiet", "-m", "less"])
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "damaged sign-ins are refused" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let file = "${t.home().of.folder()}/sign-ins.json"
+            std.sys.write_text(file, "{")?
+            let _ = refused(t, t.project.path, [file, "Remove it"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a question is printed and its answer reaches the coder" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let text = does("A title", "$ONE\nswarm ask dev_lead 'Which colour?'\nnext run\nswarm ticket")
+            let said = t.typing(t.project.path, text, ["", "Dark green"], "")
+            tests.trying.has(said.out, ["The coder asks the dev lead: Which colour?"])
+            assert said.code == 0
+            let runs = t.home().runs()
+            let with_answer: i64 = 0
+            for name in sys.names_in(runs)? { if name.ends_with(".ndjson") && sys.read_text("$runs/$name")?.contains("The owner answered: Dark green") { with_answer += 1 } }
+            assert with_answer == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "the coder can write and react" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let react = "swarm react $$(swarm message '#general' Hello | tr -dc 0-9) 👍"
+            let _ = works(t, does("A title", "swarm message '#3' 'It is nearly done'\n$react\n$ONE"))
+            let file = t.home().database()
+            assert tests.swarms.rows(file, "SELECT author, text FROM chat_message WHERE told IS NULL ORDER BY id") == ["Ada|It is nearly done", "Ada|Hello"]
+            assert tests.swarms.rows(file, "SELECT author, emoji FROM chat_reaction") == ["Ada|👍"]
+        }?
+    }
+}
+
+@tag("slow")
+test "without an answer it goes on the next time" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let text = does("A title", "$ONE\nswarm ask dev_lead 'Which colour?'\nnext run")
+            let said = t.runs(t.project.path, text)
+            assert said.code == 1
+            said = t.typing(t.project.path, text, ["Dark green"], "")
+            tests.trying.has(said.out, ["Going on with task 3, which was begun before.", "Which colour?", "swarm/epic-1"])
+            assert said.code == 0
+        }?
+    }
+}
+
+@tag("slow")
+test "after Ctrl-C it goes on and an older task does not" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let said = t.typing(t.project.path, tests.trying.task("Older", "touch older; sleep 1000"), [], "older")
+            tests.trying.has(said.out, ["because you stopped it. The same command goes on with it"])
+            assert said.code == 1
+            let text = does("Newer", "echo half > half; touch newer; sleep 1000\nnext run\ncat half")
+            assert t.typing(t.project.path, text, [], "newer").code == 1
+            let _ = works(t, text)
+            let titles = "SELECT v.title, t.state FROM ticket t JOIN version v ON v.ticket = t.id WHERE t.level = 'task' ORDER BY v.title"
+            assert tests.swarms.rows(t.home().database(), titles) == ["Newer|done", "Older|cancelled"]
+        }?
+    }
+}
+
+@tag("slow")
+test "the sign-in comes from the namespace default" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            t.variables = [one.clone() for one in t.variables if one.0 != "SCRIPTED_SIGN_IN"]
+            let _ = refused(t, t.project.path, ["Set SCRIPTED_SIGN_IN, or run `swarmcafe login scripted`"])
+            sys.Home { root: "$root/home", name: "default" }.save_sign_in("scripted", "yours")?
+            let _ = works(t, does("A title", ONE))
+            assert t.home().of.sign_in("scripted")? == .Some("yours")
+        }?
+    }
+}
+
+@tag("slow")
+test "a refused sign-in ends it" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            let said = t.runs(t.project.path, tests.trying.task("A title", "fail {\"code\": -32000, \"message\": \"Authentication required\"}"))
+            tests.trying.has(said.out, ["scripted refused the sign-in. Set SCRIPTED_SIGN_IN"])
+            assert said.code == 1
+        }?
+    }
+}
+
+/// Nobody knows when its limit resets, so a small request finds out.
+@tag("slow")
+test "it goes on after the account was loaded up" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("try") { root =>
+            let t = tests.trying.trying(root)?
+            t.configured()?
+            t.variables = run.machine.with(t.variables, [("SCRIPTED_SIGN_IN", "used-up"), ("SCRIPTED", "${t.home().caches()}/scripted")])
+            t.is_loaded_up = true
+            let used_up = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+            tests.trying.has(works(t, does("A title", "echo half > half\n$used_up")), ["is used up since", "can be used again"])
+            assert [name.clone() for name in sys.names_in(t.home().of.trials())? if name.starts_with("account-")].len() == 1
+            assert tests.local.there("$root/docker").is_empty()
+        }?
+    }
+}

@@ -1,0 +1,328 @@
+/// Whether repositories can become a project. Plain code asks each remote, and nothing is saved here or changed there.
+///
+/// What is asked over the network is in `Reach`, and `Reach.Network` is the real one.
+namespace projects.adding
+
+const LIMIT: u64 = 30000 // milliseconds for each check
+pub const HEAD: str = "HEAD"
+
+/// `branch`: none is the remote's default one.
+@derive(Eq, Show)
+pub struct Asked { pub address: str, pub branch: Option<str> = .None }
+
+/// A project that is there already. `repositories`: the address and the branch of each.
+@derive(Eq, Show)
+pub struct Known { pub project: str, pub archived: bool = false, pub repositories: Vec<(str, str)>, pub deleting: bool = false }
+
+/// What is asked over the network. What a service like GitHub refuses fails as `Git`.
+pub service Reach {
+    /// The commit of each branch, and as `HEAD` the name of the default one.
+    fn branches(address: str) -> Vec<(str, str)> fails { repo.Failed }
+    /// None, or why not.
+    fn may_push(address: str) -> Option<str> fails { repo.Failed }
+    /// What the branch requires. None: it isn't on GitHub, so nobody can say.
+    fn needs(address: str, branch: str) -> Option<hub.Needs> fails { repo.Failed }
+}
+
+/// `required`: for each repository. None: it's not on GitHub.
+@derive(Eq, Show)
+pub struct CanBeAdded { pub repositories: Vec<projects.settings.Repository>, pub required: Vec<Option<hub.Needs>> }
+
+/// `how`: the command or the link that puts it right.
+@derive(Eq, Show)
+pub struct CanNot { pub address: str, pub why: str, pub how: Option<str> = .None }
+
+pub fn CanNot.said(c: CanNot) -> str {
+    let more = if c.how is .Some(how) && !c.why.contains(how) { ". $how" } else { "" }
+    "${c.address}: ${c.why}$more"
+}
+
+/// What the branches require before something is merged into them, in words. Empty: nobody can say.
+pub fn CanBeAdded.requirements(c: CanBeAdded) -> str {
+    let all: Vec<str> = []
+    for i in 0..c.repositories.len() { if c.required[i] is .Some(needs) { all.push(required(c.repositories[i], needs)) } }
+    std.text.join(all, " ")
+}
+
+priv fn required(repository: projects.settings.Repository, needs: hub.Needs) -> str {
+    let what: Vec<str> = []
+    if needs.approvals != 0 { what.push("${needs.approvals} approval${if needs.approvals == 1 { "" } else { "s" }}") }
+    if !needs.checks.is_empty() { what.push("the check${if needs.checks.len() == 1 { "" } else { "s" }} ${projects.listed(needs.checks)}") }
+    if needs.up_to_date { what.push("that it's up to date with the branch") }
+    let place = "${repository.branch} of ${repository.address}"
+    if !needs.known {
+        let seen = if what.is_empty() { "" } else { " It sees: ${projects.listed(what)}." }
+        return "This sign-in can't see all that $place requires before a merge.$seen"
+    }
+    "Before a merge, $place requires ${if what.is_empty() { "neither approvals nor checks" } else { projects.listed(what) }}."
+}
+
+/// One repository that is refused refuses all.
+pub fn try_out(asked: Vec<Asked>, known: Vec<Known>) -> CanBeAdded needs { Reach } fails { CanNot } {
+    refused_at_once(asked, known)?
+    let found = CanBeAdded { repositories: [], required: [] }
+    for one in asked {
+        let (branch, needs) = look_at(one)?
+        if found.repositories.any({ other => same(one.address, branch) == same(other.address, other.branch) }) {
+            fail no(one.address, "the branch $branch of it was given twice. Give it once")
+        }
+        let name = name_of(one.address, [other.name.clone() for other in found.repositories])
+        found.repositories.push(projects.settings.Repository { name, address: one.address.clone(), branch, merge: .Rebase })
+        found.required.push(needs)
+    }
+    not_there([(one.address.clone(), one.branch.clone()) for one in found.repositories], known)?
+    found
+}
+
+priv fn no(address: str, why: str) -> CanNot { CanNot { address: address.clone(), why: why.clone() } }
+
+/// What can be said before anybody is asked over the network.
+pub fn refused_at_once(asked: Vec<Asked>, known: Vec<Known>) fails { CanNot } {
+    for one in asked { can_be_one(one.address)? }
+    let given: Vec<(str, str)> = []
+    for one in asked { if one.branch is .Some(branch) { given.push((one.address.clone(), branch.clone())) } }
+    if given.len() == asked.len() { not_there(given, known)? }
+}
+
+priv fn can_be_one(address: str) fails { CanNot } {
+    if projects.address.wrong(address) is .Some(no) { fail CanNot { address: hidden(address), why: no.why.clone(), how: .Some(no.how.clone()) } }
+}
+
+/// Whether a remote can get something that isn't a project, which can still be empty.
+pub fn can_be_pushed(address: str) needs { Reach } fails { CanNot, repo.Failed } {
+    can_be_one(address)?
+    let _ = Reach.branches(address)?
+    if Reach.may_push(address)? is .Some(why) { fail no(address, why) }
+}
+
+/// The branch, and what it requires.
+pub fn look_at(one: Asked) -> (str, Option<hub.Needs>) needs { Reach } fails { CanNot } {
+    try { looked_at(one)? } catch {
+        repo.Failed.SignInRefused { why, fix } => {
+            fail CanNot { address: one.address.clone(), why: repo.in_one_line(why), how: fix.clone() }
+        }
+        CanNot { address, why, how } => fail CanNot { address, why, how }
+        e => fail no(one.address, repo.in_one_line(e.why()))
+    }
+}
+
+pub fn looked_at(one: Asked) -> (str, Option<hub.Needs>) needs { Reach } fails { CanNot, repo.Failed } {
+    let address = one.address.clone()
+    let branches = Reach.branches(address)?
+    if !branches.any({ it => it.0 != HEAD }) { fail no(address, "it has no commit yet. Push one first") }
+    let branch = one.branch.clone() ?? value_of(branches, HEAD) ?? fail no(address, "it names no default branch. Say which one the swarm works for")
+    if value_of(branches, branch).is_none() { fail no(address, "there is no branch $branch. Give one that is there") }
+    if Reach.may_push(address)? is .Some(wrong) { fail no(address, wrong) }
+    let needs = Reach.needs(address, branch)?
+    if needs is .Some(its) && !its.methods.contains(.Rebase) && !its.methods.contains(.Squash) {
+        let place = "https://github.com/${repo.github_repository(address) ?? ""}/settings"
+        let why = "GitHub allows neither rebase nor squash merging for $branch, and an epic is merged as one commit"
+        let how = "Turn on \"Allow rebase merging\" at $place, and in the rules of $branch"
+        fail CanNot { address, why: "$why. $how", how: .Some(place) }
+    }
+    (branch, needs)
+}
+
+priv fn value_of(all: Vec<(str, str)>, name: str) -> Option<str> {
+    for one in all { if one.0 == name { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Only exactly the same ones are there. One of them can be in several projects, such as a shared library.
+pub fn not_there(asked: Vec<(str, str)>, known: Vec<Known>) fails { CanNot } {
+    let these = all_same(asked)
+    for project in known {
+        if these != all_same(project.repositories) { continue }
+        let name = project.project.clone()
+        let why = if project.deleting { "it's there as $name, which is being deleted. Add it again once that is done" }
+            else if project.archived { "$name is archived, unarchive it" }
+            else { "it's there already as $name" }
+        fail no(asked[0].0, why)
+    }
+}
+
+priv fn all_same(all: Vec<(str, str)>) -> Vec<str> {
+    let found: Vec<str> = []
+    for one in all {
+        let it = same(one.0, one.1)
+        if !found.contains(it) { found.push(it) }
+    }
+    found.sort()
+    found
+}
+
+/// An address can be written in several ways.
+pub fn same(address: str, branch: str) -> str {
+    if repo.github_repository(address) is .Some(it) { "github.com/${std.text.lower(it)}\n$branch" } else { "${without_end(address)}\n$branch" }
+}
+
+/// Without slashes and `.git` at the end.
+priv fn without_end(address: str) -> str {
+    let its = without_slashes(address)
+    its.strip_suffix(".git") ?? its
+}
+
+priv fn without_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[0..end].clone()
+}
+
+/// Of a repository or a project in the settings, after the last part of its address.
+pub fn name_of(address: str, taken: Vec<str>) -> str {
+    let its = without_slashes(without_end(address))
+    let from = its.len()
+    while from > 0 && its.byte(from - 1) != '/' && its.byte(from - 1) != ':' { from -= 1 }
+    let last = its[from..its.len()].clone()
+    let plain = std.text.lower(unquoted(last))
+    let name = ""
+    for b in std.bytes.of_str(plain) {
+        if b >= 'a' && b <= 'z' || std.text.is_ascii_digit(b) { name.push(std.text.from_scalar(b.to_u32())) } else if !name.is_empty() && !name.ends_with("-") { name.push("-") }
+    }
+    name = name.strip_suffix("-") ?? name
+    if name.is_empty() { name = "repository" }
+    let (number, found) = (1u64, name.clone())
+    while taken.contains(found) || found == repo.GATES {
+        number += 1
+        found = "$name-$number"
+    }
+    found
+}
+
+priv fn unquoted(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}
+
+/// Without what stands before the machine's name, since that can be a password.
+pub fn hidden(address: str) -> str {
+    let out = ""
+    let rest = address.clone()
+    while (try rest.find("//")) is .Ok(at) {
+        out.push(rest[0..at + 2])
+        rest = rest[at + 2..rest.len()].clone()
+        let end = rest.find("/") ?? rest.len()
+        let i = end
+        while i > 0 && rest.byte(i - 1) != '@' { i -= 1 }
+        rest = rest[i..rest.len()].clone()
+    }
+    "$out$rest"
+}
+
+// ---- over the network -----------------------------------------------------------------------------------------------
+
+/// `repo.Tokens` has to know the way to GitHub, as `run.tokens` has it.
+pub bundle Online = { projects.Here, lite.web.Web, hub.token.Shared, hub.token.SignIns }
+
+/// What it needs on this machine is in a folder that is gone afterwards.
+///
+/// `github`: how it's asked. `git`: where its repositories are. `limit`: the milliseconds for each check. `stop`: ends what
+/// waits for a remote.
+pub struct Network { pub github: hub.api.Where = hub.api.Where {}, pub git: str = GIT, pub limit: u64 = LIMIT, pub stop: Option<sys.Stop> = .None }
+
+pub const GIT: str = "https://github.com"
+
+pub layer Reach.Online(there: Network): Reach needs { Online } {
+    fn branches(address: str) -> Vec<(str, str)> fails { repo.Failed } { there.branches(address)? }
+    fn may_push(address: str) -> Option<str> fails { repo.Failed } { there.may_push(address)? }
+    fn needs(address: str, branch: str) -> Option<hub.Needs> fails { repo.Failed } { there.needs(address, branch)? }
+}
+
+/// What a service says about it, as Git would.
+priv fn as_of_git(f: hub.Failed) -> repo.Failed {
+    match f {
+        .SignInRefused { why, fix, .. } => .SignInRefused { why: why.clone(), fix: fix.clone() }
+        .Unreachable { why } => .Unreachable { why: why.clone() }
+        _ => .Git { why: f.why() }
+    }
+}
+
+/// How the swarm's own Git gets there. `git`: where the repositories of GitHub are. None: as yours would.
+pub fn access_to(address: str, git: str) -> Option<repo.Access> needs { hub.token.SignIns } {
+    let .Some(there) = repo.github_repository(address) else { return .None }
+    .Some(repo.Access { url: "$git/$there.git", service: git.clone(), sign_in: hub.token.command() })
+}
+
+priv fn Network.branches(n: Network, address: str) -> Vec<(str, str)> needs { Online } fails { repo.Failed } {
+    let until = n.until()
+    let asked = try n.with_central(address, until) { c =>
+        sys.text_of(c.reach(["ls-remote", "--symref", "--", c.project.clone(), HEAD, "refs/heads/*"])?)
+    }
+    let found: Vec<(str, str)> = []
+    for line in n.in_time(until, move asked)?.lines() {
+        let cut = std.text.split_once(line, "\t") ?? continue
+        if cut.after == HEAD && cut.before.starts_with("ref: refs/heads/") {
+            found.push((HEAD, cut.before.strip_prefix("ref: refs/heads/") ?? ""))
+        } else if cut.after.starts_with("refs/heads/") { found.push((cut.after.strip_prefix("refs/heads/") ?? "", cut.before.clone())) }
+    }
+    found
+}
+
+pub fn Network.may_push(n: Network, address: str) -> Option<str> needs { Online } fails { repo.Failed } {
+    if repo.github_repository(address) is .Some(there) {
+        n.try_sign_in(there) catch { f => fail as_of_git(f) }
+        return .None
+    }
+    let until = n.until()
+    let tried = try n.with_central(address, until) { c =>
+        let commit = c.commit_tree(c.git.says(["mktree"])?, [], "Try it out\n", "swarm", .None)?
+        let part = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$commit ${c.git.repo}")))[0..8].clone()
+        let branch = "refs/heads/swarm-cafe-$part" // a new one, and it never gets there
+        try {
+            let _ = c.reach(["push", "--dry-run", "--", c.project.clone(), "$commit:$branch"])?
+            Option<str>.None
+        } catch {
+            repo.Failed.Git { why } | repo.Failed.SignInRefused { why, .. } => .Some("you can read it, but not push: ${repo.in_one_line(why)}")
+            _ => ?
+        }
+    }
+    n.in_time(until, move tried)?
+}
+
+/// An app has its rights since it was made. Your own account can lack them.
+pub fn Network.try_sign_in(n: Network, there: str) needs { Online } fails { hub.Failed } {
+    let _ = hub.token.Shared.token(there)?
+    if hub.token.bot(hub.token.owner_of(there)).is_some() { return }
+    provide { hub.api.SignIn.Shared } { hub.token.account_may(n.asks(), there)? }
+}
+
+pub fn Network.asks(n: Network) -> hub.api.Where needs { hub.token.SignIns } { hub.api.Where { sign_in: hub.token.command(), ..n.github.clone() } }
+
+pub fn Network.needs(n: Network, address: str, branch: str) -> Option<hub.Needs> needs { Online } fails { repo.Failed } {
+    let .Some(there) = repo.github_repository(address) else { return .None }
+    let api = hub.api.Api.new(n.asks())
+    defer api.close()
+    provide { hub.api.SignIn.Shared } { .Some(api.needs(there, branch) catch { f => fail as_of_git(f) }) }
+}
+
+/// For one check: all of its commands end when its time is up.
+priv fn Network.with_central<T>(n: Network, address: str, until: u64, work: repo.Central -> T from {} fails E) -> T needs { Online } fails { repo.Failed, E } {
+    let its = repo.GitOptions { access: access_to(address, n.git), limit: .Some(n.limit), stop: n.stop, until: .Some(until) }
+    try {
+        sys.in_temporary(sys.temporary(std.sys.Env.vars())) { folder =>
+            let at = "$folder/repo.git"
+            sys.make_folders(at)?
+            let c = repo.Central.new(at, address, "main", "swarm/", its, sys.Turn.new(), repo.Memory.new())
+            let _ = c.git.run(["init", "--quiet", "--bare", "--template="])?
+            work(c)?
+        }?
+    } catch {
+        std.sys.IoError { path, kind } => fail repo.Failed.Files { why: "$path: $kind" }
+        _ => ?
+    }
+}
+
+priv fn Network.until(n: Network) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + n.limit * 1000000 }
+
+/// Git only says that it was ended.
+priv fn Network.in_time<T>(n: Network, until: u64, move done: Result<T, repo.Failed>) -> T needs { std.sys.Clock } fails { repo.Failed } {
+    match move done {
+        .Ok(it) => it
+        .Err(f) => {
+            if std.sys.Clock.now() < until || !(f.is_of_git() || f is .Unreachable { .. }) { fail f }
+            let seconds = if n.limit % 1000 == 0 { "${n.limit / 1000}" } else { "${n.limit / 1000}.${n.limit % 1000 / 100}" }
+            fail .Unreachable { why: "it didn't answer within $seconds seconds. Try it again later" }
+        }
+    }
+}

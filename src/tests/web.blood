@@ -1,0 +1,141 @@
+namespace tests.web
+
+const TOKEN: str = "Bearer not-a-real-one"
+
+/// What `/echo` was asked.
+priv fn told(r: lite.web.Response) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse_bytes(r.body)? }
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    let .Some(there) = v.get_view(name) else { return "(none)" }
+    there.as_str() ?? "(no text)"
+}
+
+priv fn header(v: std.json.Value, name: str) -> str {
+    let .Some(headers) = v.get_view("headers") else { return "(no headers)" }
+    field(headers, name)
+}
+
+priv fn refused(r: lite.web.Request) -> i32 needs { lite.web.Curl } {
+    try { let _ = lite.web.ask(r)?; 0 } catch { lite.web.NoAnswer { code, .. } => code }
+}
+
+@tag("slow")
+test "a request arrives as it was said, and nothing else with it" {
+    provide { std.sys.Host, std.mem.Arena, lite.web.Curl, tests.outside.Https } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let servers = tests.outside.Servers.start(folder)?
+            let at = servers.at("right")
+            let answer = lite.web.ask(.{
+                method: "PATCH", url: "$at/echo?a=1", authorities: servers.authorities()
+                headers: [("Authorization", TOKEN), ("X-Empty", ""), ("Content-Type", "application/json")]
+                body: std.bytes.of_str("{\"a\": \"b\0\"}")
+            })?
+            assert answer.status == 200
+            let there = told(answer)?
+            assert field(there, "method") == "PATCH" && field(there, "path") == "/echo?a=1"
+            assert field(there, "body") == "{\"a\": \"b\0\"}"
+            assert header(there, "authorization") == TOKEN && header(there, "x-empty") == ""
+            assert header(there, "content-type") == "application/json"
+            for name in ["accept", "user-agent", "expect"] { assert header(there, name) == "(none)" }
+            let twice = answer.headers.filter { h => h.0 == "X-Twice" }
+            assert twice.map { h => h.1.clone() } == ["one", "two"]
+            assert answer.header("content-length") == .Some("${answer.body.len()}")
+
+            let empty = told(lite.web.ask(.{ method: "POST", url: "$at/echo", authorities: servers.authorities() })?)?
+            assert header(empty, "content-length") == "0" && header(empty, "content-type") == "(none)"
+            let head = lite.web.ask(.{ method: "HEAD", url: "$at/echo", authorities: servers.authorities() })?
+            assert head.status == 200 && head.body.len() == 0
+            for status in [404u64, 500] {
+                let page = lite.web.ask(.{ url: "$at/status/$status", authorities: servers.authorities() })?
+                assert page.status == status && page.body == std.bytes.of_str("a page")
+            }
+            let plain = lite.web.ask(.{ url: "${servers.at("plain")}/echo", authorities: servers.authorities() })?
+            assert plain.status == 200
+        }?
+    }
+}
+
+@tag("slow")
+test "only the right host with a certificate that is trusted gets a request" {
+    provide { std.sys.Host, std.mem.Arena, lite.web.Curl, tests.outside.Https } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let servers = tests.outside.Servers.start(folder)?
+            let wrong: i32 = 60 // curl's code for a certificate that isn't good
+            assert refused(.{ url: "${servers.at("right")}/echo", authorities: servers.authorities() }) == 0
+            for name in ["expired", "stranger", "unknown"] {
+                assert refused(.{ url: "${servers.at(name)}/echo", authorities: servers.authorities() }) == wrong
+            }
+            // and nobody is trusted when there are no authorities
+            assert refused(.{ url: "${servers.at("right")}/echo", authorities: "" }) != 0
+            assert refused(.{ url: "${servers.at("right")}/echo", authorities: std.path.join(folder, "nothing") }) == 77
+        }?
+    }
+}
+
+/// What the last server gets to see of the token, when the first one sends there.
+priv fn token_after(from: str, ca: str, to: str) -> str needs { lite.web.Curl } fails { lite.web.NoAnswer, std.json.Bad } {
+    let headers: Vec<(str, str)> = [("Authorization", TOKEN), ("X-Else", "yes")]
+    let last = told(lite.web.ask(.{ url: "$from?$to", authorities: ca.clone(), headers })?)?
+    assert header(last, "x-else") == "yes"
+    header(last, "authorization")
+}
+
+@tag("slow")
+test "a redirect to another host doesn't take the token along" {
+    provide { std.sys.Host, std.mem.Arena, lite.web.Curl, tests.outside.Https } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let servers = tests.outside.Servers.start(folder)?
+            let from = "${servers.at("right")}/to"
+            assert token_after(from, servers.authorities(), "${servers.at("right")}/echo")? == TOKEN
+            assert token_after(from, servers.authorities(), "${servers.at("other")}/echo")? == "(none)" // another port is another server
+            assert token_after(from, servers.authorities(), "${servers.at("right").replace("localhost", "127.0.0.1")}/echo")? == "(none)"
+            // nor does a request go on without encryption, or for ever
+            assert refused(.{ url: "$from?${servers.at("plain")}/echo", authorities: servers.authorities() }) == 1
+            assert refused(.{ url: "${servers.at("right")}/around", authorities: servers.authorities() }) == 47
+            // after a form was sent, the page is only looked at
+            let after = told(lite.web.ask(.{ method: "POST", url: "$from?${servers.at("right")}/echo", authorities: servers.authorities(), body: [65] })?)?
+            assert field(after, "method") == "GET" && field(after, "body") == ""
+        }?
+    }
+}
+
+@tag("slow")
+test "half an answer is none, and neither is one that takes too long" {
+    provide { std.sys.Host, std.mem.Arena, lite.web.Curl, tests.outside.Https } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let servers = tests.outside.Servers.start(folder)?
+            assert refused(.{ url: "${servers.at("plain")}/half", authorities: servers.authorities() }) == 18
+            assert refused(.{ url: "${servers.at("right")}/half", authorities: servers.authorities() }) == 56
+            assert refused(.{ url: "${servers.at("plain")}/chunk", authorities: servers.authorities() }) == 18
+            assert refused(.{ url: "${servers.at("right")}/chunk", authorities: servers.authorities() }) == 56
+            assert refused(.{ url: "${servers.at("right")}/slow", authorities: servers.authorities(), seconds: 1 }) == 28
+        }?
+        assert refused(.{ url: "http://127.0.0.1:1/", authorities: "" }) == 7 // nobody is there
+    }
+}
+
+/// Writing to one that is gone could raise SIGPIPE, which would end the whole swarm.
+@tag("slow")
+test "a server that is gone in the middle of a request is an error like others" {
+    provide { std.sys.Host, std.mem.Arena, lite.web.Curl, tests.outside.Https } {
+        std.r#test.with_temp_dir("web") { folder =>
+            let servers = tests.outside.Servers.start(folder)?
+            let large = Vec.filled<u8>(8000000, 65)
+            for name in ["right", "plain"] {
+                for _ in 0..20 { assert refused(.{ method: "POST", url: "${servers.at(name)}/gone", authorities: servers.authorities(), body: large.clone() }) != 0 }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a request can't smuggle in another header, method or protocol" {
+    provide { lite.web.Curl } {
+        let url = "http://127.0.0.1:1/"
+        let wrong: i32 = 43
+        assert refused(.{ url: url.clone(), authorities: "", headers: [("X", "a\r\nAuthorization: b")] }) == wrong
+        assert refused(.{ url: url.clone(), authorities: "", headers: [("X: a\r\nY", "b")] }) == wrong
+        assert refused(.{ url: url.clone(), authorities: "", method: "GET / HTTP/1.1\r\nX: y" }) == wrong
+        assert refused(.{ url: "file:///etc/hostname", authorities: "" }) == 1
+    }
+}

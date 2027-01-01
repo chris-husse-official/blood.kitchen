@@ -1,0 +1,149 @@
+/// The rows of runs, of the work they're for, of gates, and of sessions that are halted.
+namespace store.runs
+
+priv fn number(given: Option<i64>) -> lite.Val { if given is .Some(n) { .Int(n) } else { .Null } }
+
+priv fn maybe(given: Option<str>) -> lite.Val { if given is .Some(text) { .Text(text.clone()) } else { .Null } }
+
+/// The columns of a run, of which only one of `work`, `question` and `chat` is there.
+pub struct NewRun {
+    pub work: Option<i64> = .None
+    pub question: Option<i64> = .None
+    pub chat: Option<str> = .None
+    pub ticket: Option<i64> = .None
+    pub role: str
+    pub employee: str
+    pub provider: str
+    pub model: str
+    pub effort: Option<str> = .None
+    pub file: str
+}
+
+pub fn begins(db: lite.Db, event: i64, r: NewRun) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("""
+        INSERT INTO run (id, work, question, chat, ticket, role, employee, provider, model, effort, file, started)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, (SELECT at FROM event WHERE id = ?1))
+        """, [
+        .Int(event)
+        number(r.work)
+        number(r.question)
+        maybe(r.chat)
+        number(r.ticket)
+        .Text(r.role.clone())
+        .Text(r.employee.clone())
+        .Text(r.provider.clone())
+        .Text(r.model.clone())
+        maybe(r.effort)
+        .Text(r.file.clone())
+    ])?
+}
+
+/// `event`: when it was.
+pub fn ends(
+    db: lite.Db
+    event: i64
+    run: i64
+    how: str
+    why: Option<str>
+    cost: Option<f64>
+) needs { lite.Sqlite } fails { lite.Refused } {
+    let values: Vec<lite.Val> = [.Int(event), .Text(how.clone()), maybe(why), if cost is .Some(c) { .Real(c) } else { .Null }, .Int(run)]
+    db.change("UPDATE run SET ended = (SELECT at FROM event WHERE id = ?), how = ?, why = ?, cost = ? WHERE id = ?", values)?
+}
+
+pub fn halts(db: lite.Db, run: i64, account: str, folder: str) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("INSERT INTO halted (run, account, folder) VALUES (?, ?, ?)", [.Int(run), .Text(account.clone()), .Text(folder.clone())])?
+}
+
+/// Whether it was halted, and nobody has gone on with it yet.
+pub fn goes_on(db: lite.Db, event: i64, run: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("UPDATE halted SET ended = ? WHERE run = ? AND ended IS NULL", [.Int(event), .Int(run)])?
+    db.changes() == 1
+}
+
+/// One row of a gate that ran.
+pub struct GateRun {
+    pub ticket: i64
+    pub run: Option<i64> = .None
+    pub gate: str
+    pub command: str
+    pub tree: str
+    pub ok: bool
+    pub waited: f64
+    pub seconds: f64
+    pub file: str
+}
+
+pub fn gate_ended(db: lite.Db, event: i64, g: GateRun) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("""
+        INSERT INTO gate_run (id, ticket, run, gate, command, tree, ok, waited, seconds, file) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+        .Int(event)
+        .Int(g.ticket)
+        number(g.run)
+        .Text(g.gate.clone())
+        .Text(g.command.clone())
+        .Text(g.tree.clone())
+        .Int(if g.ok { 1 } else { 0 })
+        .Real(g.waited)
+        .Real(g.seconds)
+        .Text(g.file.clone())
+    ])?
+}
+
+pub fn has_passed(db: lite.Db, gate: str, command: str, tree: str) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let values: Vec<lite.Val> = [.Text(gate.clone()), .Text(command.clone()), .Text(tree.clone())]
+    !db.rows("SELECT 1 FROM gate_run WHERE gate = ? AND command = ? AND tree = ? AND ok = 1", values)?.is_empty()
+}
+
+/// Its ID, ticket, role and employee. `ticket`: None: all of them.
+pub fn open_work(db: lite.Db, ticket: Option<i64>) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT id, ticket, role, employee FROM work WHERE ended IS NULL AND (?1 IS NULL OR ticket = ?1) ORDER BY id"
+    db.rows(query, [number(ticket)])?
+}
+
+/// The ID, work, question, kind of chat, ticket, role, employee, provider and file of each.
+pub fn open(db: lite.Db) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT id, work, question, chat, ticket, role, employee, provider, file FROM run WHERE ended IS NULL ORDER BY id", [])?
+}
+
+/// The run, work, ticket, role, employee, account, file and folder of each.
+pub fn halted(db: lite.Db) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("""
+        SELECT h.run, r.work, r.ticket, r.role, r.employee, h.account, r.file, h.folder
+        FROM halted h JOIN run r ON r.id = h.run WHERE h.ended IS NULL ORDER BY h.run
+        """, [])?
+}
+
+/// When those about this question that failed ended, and why. `since`: only those that began after this event.
+pub fn failed(db: lite.Db, question: i64, since: i64) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT ended, why FROM run WHERE question = ? AND how = 'failed' AND id > ? ORDER BY id", [.Int(question), .Int(since)])?
+}
+
+/// The work, kind of chat, provider and end of this run. `ticket`: that it has to be about.
+pub fn one(db: lite.Db, run: i64, ticket: Option<i64>) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT work, chat, provider, ended FROM run WHERE id = ? AND ticket IS ?", [.Int(run), number(ticket)])?
+}
+
+/// The role, employee and end of this work, and its visit.
+pub fn work(db: lite.Db, work: i64, ticket: i64) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT role, employee, ended, visit FROM work WHERE id = ? AND ticket = ?", [.Int(work), .Int(ticket)])?
+}
+
+/// The run that is still going on for this work. None: there is none.
+pub fn of_work(db: lite.Db, work: i64) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT id FROM run WHERE work = ? AND ended IS NULL", [.Int(work)])?
+    if rows.is_empty() { .None } else { rows[0].maybe_int(0) }
+}
+
+/// The run that is still going on about this question for a model. None: there is none.
+pub fn of_question(db: lite.Db, question: i64) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT id FROM run WHERE question = ? AND ended IS NULL", [.Int(question)])?
+    if rows.is_empty() { .None } else { rows[0].maybe_int(0) }
+}
+
+/// The work that a run was for. The outer one is None when there is no such run.
+pub fn work_of(db: lite.Db, run: i64) -> Option<Option<i64>> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT work FROM run WHERE id = ?", [.Int(run)])?
+    if rows.is_empty() { .None } else { .Some(rows[0].maybe_int(0)) }
+}

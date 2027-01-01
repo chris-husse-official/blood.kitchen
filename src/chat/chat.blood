@@ -1,0 +1,302 @@
+/// The chat's way in, and what the loop asks. All that is saved is numbered in one row with what the core saves.
+namespace chat
+
+/// Its messages are in the core's database, so each of these gets the core too.
+pub struct Chat { pub team: Team, pub pauses: chat.waking.Pauses }
+
+/// A new one tries again what was given up.
+pub fn Chat.new(c: core.Core, team: Team) -> Chat needs { lite.Sqlite } fails { lite.Refused } {
+    Chat { team: team.clone(), pauses: chat.waking.Pauses { since: c.last_event()? } }
+}
+
+/// What a model has to decide about tickets. It holds up whoever answers the message that it's about.
+/// Nothing in `#help` is about one.
+priv fn deciding(ch: Chat, c: core.Core, db: lite.Db) -> Vec<core.LlmQuestion> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    if ch.team.of_help { return [] }
+    core.waiting.questions(db, c.refused)?
+}
+
+/// Saves it and gives back its number, the first one when it's known already. `NotAllowed` says why not.
+///
+/// `Newer` when a session doesn't know yet what others wrote there. It counts as shown to it from then on.
+pub fn Chat.hand_in(ch: Chat, mut c: core.Core, given: Given) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    Newer
+} {
+    let id = match given {
+        .Post(one) => one.id.clone()
+        .React(one) => one.id.clone()
+        .Seen(one) => one.id.clone()
+    }
+    let unseen: Vec<Message> = []
+    let now = store.times.text(std.sys.Clock.wall())
+    let (event, is_new): (i64, bool) = try {
+        c.store.transaction() { db =>
+            if known(db, id)? is .Some(first) {
+                (first, false)
+            } else {
+                let tagged = chat.saving.check(db, ch.team, given)?
+                if given is .Post(post) && post.run is .Some(run) && chat.waking.is_session(db, run)? {
+                    unseen = chat.waking.newer(db, run, post.place, deciding(ch, c, db)?, ch.pauses.since)?
+                }
+                if unseen.is_empty() {
+                    let event = store.save.new_event(db, now, .Some(id.clone()))?
+                    chat.saving.save(db, event, ch.team, given, tagged)?
+                    (event, true)
+                } else {
+                    (0, false)
+                }
+            }
+        }?
+    } catch {
+        lite.Refused { code, why, name } => {
+            let refused = lite.Refused { code, why, name }
+            let (kind, facts) = described(given)
+            if core.is_bug(refused) { c.record(about(c.store.db, given)?, refused, kind, facts)? }
+            fail refused
+        }
+        _ => ?
+    }
+    if !unseen.is_empty() { fail Newer { messages: unseen } }
+    if is_new { c.has_news() }
+    event
+}
+
+/// Writes what you have to know where it belongs, once. It wakes nobody but who it says.
+pub fn Chat.tell(ch: Chat, mut c: core.Core, one: core.Told) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    let .Some(asked) = one.place else { fail core.not_allowed("it isn't written in the chat") }
+    let place = asked.clone()
+    if place.channel is .Some(name) && ch.team.channel(name).is_none() { // nobody can write there any more
+        place = core.Place { channel: .Some(GENERAL.clone()) }
+    }
+    // until there is an employee who is that, the engineering manager is only a name
+    let author = MANAGER.clone()
+    if ch.team.members.find({ member => member.role == one.author }) is .Some(member) { author = member.name }
+    try {
+        let _ = once(mut c, "${core.TOLD}${one.key}") { db, event =>
+            chat.saving.add(db, event, chat.saving.New { author: author.clone(), place: place.clone(), text: one.text.clone(), told: .Some(one.key.clone()) })?
+            if one.wakes is .Some(role) { chat.waking.wakes_always(db, event, chat.waking.with_fewest_runs(db, ch.team, role)?)? }
+        }?
+    } catch {
+        lite.Refused { code, why, name } => {
+            let refused = lite.Refused { code, why, name }
+            if core.is_bug(refused) { c.record(place.ticket, refused, "Told", told(one))? }
+            fail refused
+        }
+    }
+}
+
+/// Like `Core.hand_in`, and a question about a ticket or an answer to one also becomes a message on it. Whoever has a
+/// chat beside the core uses this one.
+pub fn Chat.hand_in_work(ch: Chat, mut c: core.Core, given: core.Input) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} { c.hand_in_with(given) { db, event => chat.questions.write(db, event, ch.team, given)? }? }
+
+/// What you have to know now, as `Core.told` says it with this team. `option`: what a command needs to be about this
+/// project.
+pub fn Chat.told(ch: Chat, c: core.Core, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    c.told(option, ch.team.staff(), chat.waking.stopped(c.store.db, ch.team)?)?
+}
+
+/// Who was tagged to answer the question of this ticket. None: anybody with the role that is asked.
+pub fn Chat.asked(ch: Chat, c: core.Core, ticket: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    chat.questions.asked(c.store.db, ch.team, ticket)?
+}
+
+// ---- calls: a model says who has to wake up -------------------------------------------------------------------------
+
+/// What the next one would be about. None: there is no reason for one now.
+pub fn Chat.call(mut ch: Chat, c: core.Core) -> Option<Call> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    chat.waking.next_call(c.store.db, ch.team, mut ch.pauses, std.sys.Clock.wall())?
+}
+
+/// About everything that waits. Gives back the number of the run.
+pub fn Chat.start_call(
+    ch: Chat
+    mut c: core.Core
+    id: str
+    run: core.RunFacts
+) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    once(mut c, id) { db, event => chat.waking.start_call(db, event, ch.team, run)? }?
+}
+
+/// `chosen`: the names for each message it was about. None when it failed or broke off.
+pub fn Chat.end_call(
+    ch: Chat
+    mut c: core.Core
+    run: i64
+    ending: core.RunEnded
+    chosen: Option<Vec<(i64, Vec<str>)>>
+) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    is_its_end(run, ending)?
+    let _ = once(mut c, ending.id) { db, event => chat.waking.end_call(db, event, ch.team, ending, chosen)? }?
+}
+
+/// Instead of a call: nobody could wake up for these messages, so they wait no longer.
+pub fn Chat.pass_over(
+    ch: Chat
+    mut c: core.Core
+    id: str
+    messages: Vec<i64>
+) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    let _ = once(mut c, id) { db, _ => chat.waking.pass_over(db, ch.team, messages)? }?
+}
+
+pub fn Chat.followers(ch: Chat, c: core.Core, place: core.Place) -> Vec<Member> needs { lite.Sqlite } fails { lite.Refused } {
+    chat.waking.followers(c.store.db, ch.team, place)?
+}
+
+// What only reads is in `chat.reading`, `chat.search` and `chat.settling`, and only needs the database
+
+// ---- sessions: an employee was woken up -----------------------------------------------------------------------------
+
+/// Who has a reason to wake up now, or at `not_before`. Nobody does for what a model still has to decide.
+pub fn Chat.sessions(mut ch: Chat, c: core.Core) -> Vec<SessionWait> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    let now = std.sys.Clock.wall()
+    c.store.transaction() { db =>
+        let questions = deciding(ch, c, db)?
+        chat.waking.wake_who_answers(db, ch.team, questions, ch.pauses.since)?
+        chat.waking.sessions(db, ch.team, questions, mut ch.pauses, now)?
+    }?
+}
+
+/// `messages`: those of its `SessionWait`. `continues`: the halted session that goes on in this one, with all that was
+/// shown to it. Gives back the number of the run.
+pub fn Chat.start_session(
+    ch: Chat
+    mut c: core.Core
+    id: str
+    run: core.RunFacts
+    employee: str
+    messages: Vec<i64>
+    continues: Option<i64>
+) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    once(mut c, id) { db, event => chat.waking.start_session(db, event, ch.team, run, employee, messages, continues)? }?
+}
+
+/// What others wrote there and this session doesn't know yet. It counts as shown to it from now on.
+///
+/// What a model still has to decide isn't among it. That is for the next session.
+pub fn Chat.newer(ch: Chat, c: core.Core, run: i64, place: core.Place) -> Vec<Message> needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} { c.store.transaction() { db => chat.waking.newer(db, run, place, deciding(ch, c, db)?, ch.pauses.since)? }? }
+
+/// All that was written there, but for what `newer` leaves out. It counts as shown to it from now on.
+pub fn Chat.read(ch: Chat, c: core.Core, run: i64, place: core.Place) -> Vec<Message> needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} { c.store.transaction() { db => chat.waking.read(db, run, place, deciding(ch, c, db)?, ch.pauses.since)? }? }
+
+/// What this session has seen and has to answer, and its employee hasn't answered in any session.
+pub fn Chat.unanswered(_: Chat, c: core.Core, run: i64) -> Vec<Message> needs { lite.Sqlite } fails { lite.Refused } {
+    chat.waking.unanswered(c.store.db, run)?
+}
+
+/// What was done about the messages of this session in others that failed or broke off.
+pub fn Chat.begun(_: Chat, c: core.Core, run: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    chat.waking.begun(c.store.db, run)?
+}
+
+pub fn Chat.end_session(
+    _: Chat
+    mut c: core.Core
+    run: i64
+    ending: core.RunEnded
+) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    is_its_end(run, ending)?
+    let _ = once(mut c, ending.id) { db, event => chat.waking.end_session(db, event, ending)? }?
+}
+
+priv fn is_its_end(run: i64, ending: core.RunEnded) fails { core.NotAllowed } {
+    if ending.run != run { fail core.not_allowed("this is the end of another run, ${ending.run}") }
+}
+
+/// Like `hand_in`, for what the loop saves.
+priv fn once(
+    mut c: core.Core
+    id: str
+    work: (lite.Db, i64) -> () from {} fails E
+) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, E } {
+    let now = store.times.text(std.sys.Clock.wall())
+    let (event, is_new) = c.store.transaction() { db =>
+        if known(db, id)? is .Some(first) {
+            (first, false)
+        } else {
+            let event = store.save.new_event(db, now, .Some(id.clone()))?
+            work(db, event)?
+            (event, true)
+        }
+    }?
+    if is_new { c.has_news() }
+    event
+}
+
+/// The event of an input that came before.
+priv fn known(db: lite.Db, id: str) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT id FROM event WHERE input = ?", [.Text(id.clone())])?
+    if rows.is_empty() { .None } else { .Some(rows[0].int(0)) }
+}
+
+// ---- what the database refuses --------------------------------------------------------------------------------------
+
+/// The ticket it's on, or the one that it settles something for.
+priv fn about(db: lite.Db, given: Given) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    match given {
+        .Post(one) => if one.author == HUMAN { chat.settling.about(db, one.place)? } else { one.place.ticket }
+        .React(one) => if chat.reading.place_of(db, one.message)? is .Some(place) { place.ticket } else { .None }
+        .Seen(one) => one.place.ticket
+    }
+}
+
+/// What it is, and all its values as JSON.
+priv fn described(given: Given) -> (str, str) {
+    match given {
+        .Post(one) => ("Post", object([
+            ("id", text(one.id))
+            ("author", text(one.author))
+            ("place", where_(one.place))
+            ("text", text(one.text))
+            ("replaces", number(one.replaces))
+            ("run", number(one.run))
+            ("answers", number(one.answers))
+        ]))
+        .React(one) => ("React", object([
+            ("id", text(one.id))
+            ("author", text(one.author))
+            ("message", "${one.message}")
+            ("emoji", text(one.emoji))
+        ]))
+        .Seen(one) => ("Seen", object([("id", text(one.id)), ("place", where_(one.place)), ("until", "${one.until}")]))
+    }
+}
+
+priv fn told(one: core.Told) -> str {
+    object([
+        ("key", text(one.key))
+        ("text", text(one.text))
+        ("line", maybe(one.line))
+        ("said", "${one.said}")
+        ("place", if one.place is .Some(place) { where_(place) } else { "null" })
+        ("author", text(one.author))
+        ("wakes", maybe(one.wakes))
+    ])
+}
+
+priv fn where_(place: core.Place) -> str {
+    object([("channel", maybe(place.channel)), ("thread", number(place.thread)), ("ticket", number(place.ticket))])
+}
+
+priv fn object(fields: Vec<(str, str)>) -> str { "{${std.text.join(["\"${one.0}\": ${one.1}" for one in fields], ", ")}}" }
+
+priv fn text(its: str) -> str { store.json.text(its) }
+
+priv fn maybe(its: Option<str>) -> str { if its is .Some(one) { text(one) } else { "null" } }
+
+priv fn number(its: Option<i64>) -> str { if its is .Some(one) { "$one" } else { "null" } }

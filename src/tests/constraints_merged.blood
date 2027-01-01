@@ -1,0 +1,756 @@
+/// What the database refuses of what a ticket says, of merges, and of what somebody else does to a merge request.
+namespace tests.constraints
+
+/// Somebody passes the question of a ticket on.
+priv fn pass_on(ticket: i64, by: str, to: str) -> str { passes_on(of(ticket, "question"), by, to) }
+
+priv fn passes_on(question: str, by: str, to: str) -> str {
+    "${event()}${insert("passed_on", [("id", NOW.clone()), ("question", question.clone()), ("by_role", "'$by'"), ("to_role", "'$to'"), ("text", "'Not mine'")])}"
+}
+
+priv fn change_request(epic: i64, size: str) -> str {
+    let its: Vec<(str, str)> = [("id", NOW.clone()), ("epic", "$epic"), ("author", "'Eve'"), ("text", "'Use a database'"), ("size", size.clone())]
+    "${event()}${insert("change_request", its)}"
+}
+
+// ---- findings and questions -----------------------------------------------------------------------------------------
+
+test "a finding can be settled by a task that is done" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (epic, other) = (w.epic(at("product_review")), w.epic(Ticket {}))
+        let (done, cancelled) = (w.task(epic, at("done")), w.task(epic, at("cancelled")))
+        let (elsewhere, building) = (w.task(other, at("done")), w.task(other, Ticket {}))
+        w.finding(epic, [])
+        let cases: Vec<(str, str)> = []
+        for task in [cancelled, elsewhere, building] {
+            cases.push(("finding-is-covered-by-a-done-task", settles("covered", "$task")))
+            cases.push(("finding-is-covered-by-a-done-task", comes_in_settled(epic, task)))
+        }
+        // it names the task, and nothing else does
+        cases.push(("CHECK constraint failed: ", settles("covered", "NULL")))
+        cases.push(("CHECK constraint failed: ", settles("accepted", "$done")))
+        cases.push(("", comes_in_settled(epic, done)))
+        cases.push(("", "${settles("covered", "$done")}${product_approves(epic)}"))
+        tries(w, cases)?
+    }
+}
+
+priv fn settles(how: str, task: str) -> str {
+    "${event()}UPDATE finding SET settled = '$how', covered_by = $task, settled_by = $NOW;\n"
+}
+
+priv fn comes_in_settled(epic: i64, task: i64) -> str {
+    "${event()}${finding(epic, NOW, [("settled", "'covered'"), ("covered_by", "$task"), ("settled_by", NOW.clone())])}"
+}
+
+test "only protected files are solved and only once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let came_in = result(epic, "main_in", [("ok", "0"), ("base", MAIN.clone())])
+        let plain = finding(epic, NOW, [("id", "1"), ("conflicts", "'[\"a\"]'")])
+        let guarded = finding(epic, NOW, [("id", "2"), ("conflicts", "'[\"a\", \"b\"]'"), ("protected", "'[\"b\"]'")])
+        let settle = "UPDATE finding SET settled = 'solved', settled_by = event WHERE id = 2;"
+        tries(w, [
+            ("", "$came_in$plain$guarded")
+            ("CHECK constraint failed: solution IS NULL", "UPDATE finding SET solution = 's1' WHERE id = 1;")
+            ("settled IS NOT 'solved' OR solution IS NOT NULL", settle.clone())
+            ("", "UPDATE finding SET solution = 's1' WHERE id = 2;\n$settle")
+            ("what-was-handed-in-stays", "UPDATE finding SET solution = 's2' WHERE id = 2;")
+        ])?
+    }
+}
+
+test "main that came in has a commit" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let its: Vec<(str, str)> = [("ok", "1"), ("base", MAIN.clone())]
+        tries(w, [
+            ("CHECK constraint failed: ", result(epic, "main_in", its))
+            ("", result(epic, "main_in", [("ok", "1"), ("base", MAIN.clone()), ("sha", SHA.clone())]))
+        ])?
+    }
+}
+
+test "a question is passed on and never comes back" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), from("in_progress"))
+        let failure = "(SELECT id FROM result WHERE kind = 'failure')"
+        tries(w, [
+            ("only-a-question-is-passed-on", "${result(task, "failure", [("text", "'No connection'")])}${passes_on(failure, DEV, PM)}")
+            ("", "${pass_on(task, "owner", DEV)}${pass_on(task, DEV, PM)}")
+            ("a-question-never-comes-back", pass_on(task, PM, DEV))
+            ("", pass_on(task, PM, "owner")) // but you can always be asked
+            ("", pass_on(task, "owner", DEV)) // and ask anybody
+            ("", pass_on(task, DEV, "owner"))
+        ])?
+    }
+}
+
+test "what is noted, passed on or changed says what" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), from("in_progress"))
+        let note = "INSERT INTO note (id, ticket, role, text) VALUES ($NOW, $epic, '$PM', "
+        let changed = "INSERT INTO protected_change (id, ticket, work, sha, files) VALUES ($NOW, $epic, (SELECT id FROM work), 'c1', "
+        tries(w, [
+            ("", works(epic, "Pia"))
+            ("CHECK constraint failed: text <> ''", "${event()}$note'');")
+            ("CHECK constraint failed: text <> ''", pass_on(task, DEV, PM).replace("Not mine", ""))
+            ("CHECK constraint failed: by_role <> to_role", pass_on(task, DEV, DEV))
+            ("AND files <> '[]'", "${event()}$changed'[]');")
+            ("", "${event()}$note'It''s slow');\n${pass_on(task, DEV, PM)}${event()}$changed'[\"a\"]');")
+        ])?
+    }
+}
+
+test "[R7.1-4] FindingsAreComplete is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("code_review"))
+        let review = result(epic, "review", [("role", "'$DEV'"), ("ok", "0"), ("sha", SHA.clone()), ("changed_tests", "'[]'")])
+        let back = "${loses(epic, "%")}${take(epic, "code-findings", "in_progress", [])}"
+        let one = finding(epic, NOW, [])
+        tries(w, [
+            ("FindingsAreComplete", "$review$back") // it has findings, and doesn't say which
+            ("FindingsAreComplete", "${passes(epic, DEV, [])}$one$back") // or it was approved and has some
+            ("", "$review$one$one$back")
+            ("FindingsAreComplete", finding(epic, "(SELECT event FROM finding)", [])) // and none comes later
+        ])?
+    }
+}
+
+// ---- content --------------------------------------------------------------------------------------------------------
+
+test "StoryChangesOnlyInReview is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (building, reviewed) = (w.epic(Ticket {}), w.epic(at("product_review")))
+        let (story, in_review) = (w.story(building, Ticket {}), w.story(reviewed, at("product_review")))
+        let done = w.story(reviewed, at("done"))
+        for built in [in_review, done] { let _ = w.task(built, at("done")) }
+        let cases = [("StoryChangesOnlyInReview", version(one, Content { rules: [1] })) for one in [building, story, done]]
+        // a new story is a change too
+        cases.push(("StoryChangesOnlyInReview", create(w.next(), "story", building, building, .Some(Content { rules: [1] }))))
+        cases.push(("", version(in_review, Content { rules: [1] })))
+        tries(w, cases)?
+    }
+}
+
+test "[R4.2-7] StoryChangesOnlyInReview but after a large change that you agreed to" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let (building, done) = (w.story(epic, Ticket {}), w.story(epic, at("done")))
+        let _ = w.task(done, at("done"))
+        let changes = "${version(done, Content { rules: [1] })}${agree(done)}"
+        let story = create(w.next(), "story", epic, epic, .Some(Content { rules: [1] }))
+        tries(w, [
+            ("", change_request(epic, "'large'"))
+            ("StoryChangesOnlyInReview", changes.clone()) // you haven't agreed to it
+            ("", "${event()}UPDATE change_request SET answered = $NOW;\n$changes${version(epic, Content {})}${agree(epic)}$story")
+            ("StoryChangesOnlyInReview", version(building, Content { rules: [1] })) // what is being built has its plan
+        ])?
+    }
+}
+
+test "StoryChangesOnlyInReview whatever is done during the release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let story = w.story(epic, at("product_review"))
+        for one in ["api", "web"] { let _ = w.task(story, Ticket { state: "done", repository: .Some(one.clone()) }) }
+        let _ = w.task(epic, Ticket { kind: "merge", repository: .Some("api") })
+        tries(w, [
+            ("", version(story, Content { rules: [1] }))
+            ("StoryChangesOnlyInReview", create(w.next(), "story", epic, epic, .Some(Content { rules: [1] })))
+        ])?
+    }
+}
+
+test "you are only asked about what isn't small" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        tries(w, [
+            ("", "${question(epic, "owner")}${change_request(epic, "'small'")}")
+            ("CHECK constraint failed: ", "UPDATE change_request SET question = ${asked(epic)};")
+            ("CHECK constraint failed: ", "UPDATE change_request SET state = 'declined', size = 'large';")
+            ("CHECK constraint failed: ", "UPDATE change_request SET state = 'stories', size = 'large';")
+            ("", "UPDATE change_request SET question = ${asked(epic)}, size = 'large';")
+        ])?
+    }
+}
+
+test "PlanIsFixed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let task = w.task(story, at("in_progress"))
+        let asks_owner = w.task(story, Ticket { state: "blocked", came_from: .Some("in_progress"), asked: .Some("owner") })
+        let waiting = w.task(story, Ticket {})
+        let cases = [("PlanIsFixed", version(one, Content { covers: [1] })) for one in [task, asks_owner, waiting]]
+        cases.push(("", "${ask(task)}${version(task, Content { covers: [1] })}"))
+        tries(w, cases)?
+    }
+}
+
+test "PlanIsFixed looks at who has the question now" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let task = w.task(story, Ticket { state: "blocked", came_from: .Some("in_progress"), asked: .Some("owner") })
+        let plan = version(task, Content { covers: [1] })
+        tries(w, [("", "${pass_on(task, "owner", DEV)}$plan"), ("PlanIsFixed", "${pass_on(task, DEV, PM)}$plan")])?
+    }
+}
+
+test "PlanIsFixed from the step that creates the task" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let bare = w.next()
+        tries(w, [
+            ("", create(bare, "task", epic, epic, .None))
+            ("PlanIsFixed", version(bare, Content {}))
+            ("", create(bare + 1, "task", epic, epic, .Some(Content {})))
+        ])?
+    }
+}
+
+test "[R7.4-12] PlanIsFixed during a release until you have a say" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), true, []).epic
+        let task = w.task(epic, Ticket { state: "blocked", came_from: .Some("in_progress"), kind: "change", repository: .Some("web") })
+        let plan = version(task, placed("change", "web"))
+        let cases: Vec<(str, str)> = [("PlanIsFixed", plan.clone()), ("", "${pass_on(task, DEV, "owner")}${pass_on(task, "owner", DEV)}")]
+        for (kind, repository) in [("change", "api"), ("merge", "web"), ("work", "web")] {
+            cases.push(("PlanIsFixed", version(task, placed(kind, repository))))
+        }
+        cases.push(("", plan.clone()))
+        cases.push(("PlanIsFixed", plan)) // you had a say about that one plan
+        tries(w, cases)?
+    }
+}
+
+test "PlanHasNoCycle is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(Ticket {}), Ticket {})
+        let first = w.task(story, from("in_progress"))
+        let second = w.task(story, Ticket { builds_on: [first] })
+        let third = w.task(story, Ticket { builds_on: [second] })
+        let other = w.task(story, at("done"))
+        let cases = [("PlanHasNoCycle", version(first, Content { covers: [1], builds_on: [one] })) for one in [first, second, third]]
+        cases.push(("", version(first, Content { covers: [1], builds_on: [other] })))
+        tries(w, cases)?
+    }
+}
+
+// ---- merges ---------------------------------------------------------------------------------------------------------
+
+test "MergedIsWhatPassed is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("release"))
+        let done = take(task, "merged", "done", [])
+        tries(w, [
+            ("MergedIsWhatPassed", merge(task, []).replace(SHA, "'another'"))
+            ("MergedIsWhatPassed", done.clone()) // nothing is done without its merge
+            ("", "${merge(task, [])}$done")
+        ])?
+    }
+}
+
+test "MergedOnLatestMain is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        tries(w, [
+            ("MergedOnLatestMain", merge(epic, [("base", "'m2'")]))
+            ("", merge(epic, [("base", MAIN.clone())]))
+        ])?
+    }
+}
+
+test "MergedOnLatestMain also counts for a merge of another visit" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        let done = take(epic, "merged", "done", no_turn())
+        tries(w, [
+            ("", merge(epic, [("base", "'m2'"), ("visit", "(SELECT min(id) FROM step)")])) // it's only kept
+            ("MergedOnLatestMain", done.clone())
+            ("", "${merge(epic, [("base", MAIN.clone())])}$done")
+        ])?
+    }
+}
+
+test "[R7.4-2] MergedOnLatestMain lets main move in the moment of the merge" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        let moved = merge(epic, [("base", "'m2'"), ("other_main", "1")])
+        tries(w, [
+            ("MergedOnLatestMain", merge(epic, [("base", "'m2'"), ("other_main", "0")]))
+            ("MergedIsWhatPassed", moved.replace(SHA, "'another'")) // it's still the commit that passed
+            ("", "$moved${take(epic, "merged", "done", no_turn())}")
+        ])?
+    }
+}
+
+// ---- what somebody else does to a merge request ---------------------------------------------------------------------
+
+priv fn somebody_merged(epic: i64) -> str {
+    "${event()}INSERT INTO merged_by_hand (id, epic, who, sha, passed_ci) VALUES ($NOW, $epic, 'Ben', 'm2', 0);\n"
+}
+
+/// The step in which an epic is done, and what is open below it is cancelled.
+priv fn finishes(epic: i64, name: str, below: Vec<i64>) -> str {
+    "${event()}${cancelled(below)}${move_to(epic, name, "done", no_turn())}${end_step(epic, name)}"
+}
+
+priv fn by_hand(epic: i64, below: Vec<i64>) -> str { "${somebody_merged(epic)}${finishes(epic, "merged-by-hand", below)}" }
+
+test "[R9.1-2] an epic is only merged by hand when somebody did it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        tries(w, [
+            ("somebody-merged-it", finishes(epic, "merged-by-hand", []))
+            ("", by_hand(epic, []))
+            ("FinalStaysFinal", asks_from(epic, "ask", "done"))
+        ])?
+    }
+}
+
+test "what somebody else merged is done as it was" {
+    provide { std.sys.Host, lite.Sqlite } {
+        // from the state in which the swarm's own merge breaks this and nothing else
+        let own = "ok"
+        for name in ["EpicReviewedInOrder", "ManualNeedsApproval", "MergedOnLatestMain", "MergedIsWhatPassed", "StoriesSettledAfterReview"] {
+            let w = World.new()
+            let epic = w.epic(Ticket { state: "release", approval: if name == "ManualNeedsApproval" { "owner" } else { "none" } })
+            let _ = w.task(w.story(epic, at("done")), at("done"))
+            let old: Vec<(str, str)> = [("visit", "(SELECT min(id) FROM step)"), ("role", "'$PM'"), ("ok", "0"), ("sha", SHA.clone()), ("changed_tests", "'[]'")]
+            let breaks = match name {
+                "EpicReviewedInOrder" => loses(epic, QA)
+                "StoriesSettledAfterReview" => "${result(epic, "review", old)}${finding(epic, NOW, [])}"
+                _ => ""
+            }
+            own = match name {
+                "MergedIsWhatPassed" => ""
+                "MergedOnLatestMain" => merge(epic, [("base", "'m2'")])
+                _ => merge(epic, [("base", MAIN.clone())])
+            }
+            tries(w, [(name.clone(), "$breaks$own${finishes(epic, "merged", [])}"), ("", "$breaks${by_hand(epic, [])}")])?
+        }
+    }
+}
+
+test "an epic that you never agreed to can be merged by hand" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket { state: "backlog", agreed: false })
+        let story = w.story(epic, Ticket { state: "backlog", agreed: false })
+        tries(w, [
+            ("YouAgreedToThisVersion", "${take(epic, "agreed", "ready", [])}${take(epic, "started", "in_progress", [])}")
+            ("", by_hand(epic, [story]))
+        ])?
+    }
+}
+
+test "[R4.8-1] what is open below an epic that is merged by hand is closed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket {})
+        let task = w.task(story, Ticket {})
+        tries(w, [
+            ("NothingOpenInReview", by_hand(epic, []))
+            ("CancelledIsClosed", by_hand(epic, [story]))
+            ("StoriesSettledAfterReview", by_hand(epic, [task]))
+            ("", by_hand(epic, [task, story]))
+        ])?
+    }
+}
+
+test "a merge of a task is finished before its epic is merged by hand" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket {})
+        let task = w.task(story, at("release"))
+        tries(w, [("TaskReleaseIsUndisturbed", by_hand(epic, [task, story]))])?
+    }
+}
+
+/// Somebody else did something to it, and it waits for you.
+priv fn interfered(epic: i64, came_from: str) -> str {
+    let more: Vec<(str, str)> = [("came_from", "'$came_from'"), ("question", asked(epic)), ("turn", "0")]
+    "${question(epic, "owner")}${loses(epic, "ci")}${take(epic, "interfered", "blocked", more)}"
+}
+
+test "[R9.1-7] an epic that somebody interfered with goes on where it was" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("qa_review"))
+        tries(w, [
+            ("BlockedKnowsTheWayBack", interfered(epic, "ci"))
+            ("", interfered(epic, "qa_review"))
+            ("BlockedKnowsTheWayBack", interfered(epic, "blocked")) // also when it was blocked already
+            ("BlockedKnowsTheWayBack", interfered(epic, "ci"))
+            ("", interfered(epic, "qa_review"))
+            ("BlockedKnowsTheWayBack", take(epic, "drop-wanted", "ci", []))
+            ("", take(epic, "drop-wanted", "qa_review", []))
+        ])?
+    }
+}
+
+test "an epic that was to be merged goes through CI again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for was in ["release", "blocked"] {
+            let w = World.new()
+            let its = if was == "blocked" { from("release") } else { at("release") }
+            its.approval = "owner"
+            let epic = w.epic(its)
+            tries(w, [
+                ("BlockedKnowsTheWayBack", interfered(epic, "release"))
+                ("", "${interfered(epic, "ci")}${take(epic, "drop-wanted", "ci", [])}")
+            ])?
+        }
+    }
+}
+
+test "a blocked ticket is only blocked again when somebody interferes" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (epic, other) = (w.epic(from("ci")), w.epic(at("qa_review")))
+        tries(w, [
+            ("a-move-changes-the-state", asks_from(epic, "ask", "ci"))
+            ("a-move-changes-the-state", take(other, "interfered", "qa_review", [])) // no other state is entered again
+            ("", interfered(epic, "ci"))
+        ])?
+    }
+}
+
+test "what is known of the merge request stays, but not how it ended" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let commits = "INSERT INTO interference (id, ticket, what, who, sha, commits) VALUES ($NOW, $epic, 'commits', 'Ben', 'b1', '[\"Fix\"]');\n"
+        let review = "INSERT INTO change_request (id, epic, kind, author, text) VALUES ($NOW, $epic, 'review', 'Eve', '');\n"
+        tries(w, [
+            ("", "${event()}$commits${event()}$review")
+            ("", "${question(epic, "owner")}UPDATE interference SET question = $NOW;\nUPDATE change_request SET state = 'withdrawn';")
+            ("CHECK constraint failed: ", "UPDATE change_request SET state = 'no_change';")
+            ("what-was-handed-in-stays", "UPDATE interference SET sha = NULL;")
+        ])?
+    }
+}
+
+// ---- an epic that changes several repositories ----------------------------------------------------------------------
+
+/// The numbers of its tickets. `first` merges `api`, and `last` merges `web`.
+struct ChangesTwo { epic: i64, first: i64, last: i64, more: Vec<i64> }
+
+/// `half_way`: it has merged the first one. `more`: the kinds of what else is open.
+fn World.changes_two(mut w: World, move its: Ticket, half_way: bool, more: Vec<str>) -> ChangesTwo {
+    let epic = w.epic(its)
+    let story = w.story(epic, at("done"))
+    for one in ["api", "web"] { let _ = w.task(story, Ticket { state: "done", repository: .Some(one.clone()) }) }
+    let first = w.task(epic, Ticket { state: if half_way { "done" } else { "ready" }, kind: "merge", repository: .Some("api") })
+    let others: Vec<i64> = []
+    for kind in more {
+        let repository: Option<str> = if kind == "wait" { .None } else { .Some("web") }
+        others.push(w.task(epic, Ticket { kind: kind.clone(), repository, builds_on: [first] }))
+    }
+    let last = w.task(epic, Ticket { kind: "merge", repository: .Some("web"), builds_on: [first] })
+    ChangesTwo { epic, first, last, more: others }
+}
+
+priv fn placed(kind: str, repository: str) -> Content {
+    let its: Option<str> = if repository.is_empty() { .None } else { .Some(repository.clone()) }
+    Content { place: .Some((kind.clone(), its)) }
+}
+
+/// This repository of the epic comes into `main`.
+priv fn in_main(epic: i64, repository: str, by_hand: bool) -> str {
+    let its: Vec<(str, str)> = [("id", NOW.clone()), ("epic", "$epic"), ("repository", "'$repository'"), ("sha", "'$repository-merged'"), ("by_hand", if by_hand { "1" } else { "0" })]
+    "${event()}${insert("repository_merged", its)}"
+}
+
+test "[R7.4-11] NothingMergedBeforeReady is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(Ticket { state: "release", approval: "owner" }, false, []).epic
+        let approved = passes(epic, "approval", [])
+        let cases: Vec<(str, str)> = [("NothingMergedBeforeReady", in_main(epic, "api", false))]
+        for who in [PM, DEV, QA, "ci"] {
+            cases.push(("NothingMergedBeforeReady", "$approved${loses(epic, who)}${in_main(epic, "api", false)}"))
+        }
+        cases.push(("", "$approved${in_main(epic, "api", false)}"))
+        tries(w, cases)?
+    }
+}
+
+test "NothingMergedBeforeReady only writes down what somebody else merged" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("qa_review"), false, []).epic
+        tries(w, [("NothingMergedBeforeReady", in_main(epic, "api", false)), ("", in_main(epic, "api", true))])?
+    }
+}
+
+test "NothingMergedBeforeReady for one of several repositories without the epic's turn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        // half way it can give up its turn and still be in Release, with everything that a merge needs
+        let w = World.new()
+        let epic = w.changes_two(Ticket { state: "release", turn: .Some(false) }, true, []).epic
+        tries(w, [
+            ("NothingMergedBeforeReady", in_main(epic, "web", false))
+            ("", "${sets(epic, "turn = 1")}${in_main(epic, "web", false)}")
+        ])?
+        // nor does the turn of another one help
+        let w = World.new()
+        let epic = w.changes_two(Ticket { state: "release", turn: .Some(false) }, true, []).epic
+        let _ = w.epic(Ticket { state: "ci", turn: .Some(true) })
+        tries(w, [("NothingMergedBeforeReady", in_main(epic, "web", false)), ("", in_main(epic, "web", true))])?
+    }
+}
+
+test "[R7.4-11, R7.4-12] NothingMergedBeforeReady with a change that the suite did not see" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), true, []).epic
+        let change = w.task(epic, Ticket { state: "release", kind: "change", repository: .Some("web") })
+        tries(w, [
+            ("NothingMergedBeforeReady", in_main(epic, "web", false)) // it's still open
+            ("", "${merge(change, [])}${take(change, "merged", "done", [])}")
+            ("NothingMergedBeforeReady", in_main(epic, "web", false))
+            ("", "${loses(epic, "ci")}${passes(epic, "ci", [])}${in_main(epic, "web", false)}")
+        ])?
+    }
+}
+
+test "[R4.1-6] TaskWorksInOneRepository is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket {})
+        let id = w.next()
+        let nowhere = Content { covers: [1], ..placed("work", "") }
+        tries(w, [
+            ("TaskWorksInOneRepository", create(id, "task", story, epic, .Some(nowhere)))
+            ("TaskWorksInOneRepository", create(id, "task", epic, epic, .Some(placed("wait", "api")))) // what only waits works in none
+            ("", create(id, "task", story, epic, .Some(Content { covers: [1], ..placed("work", "api") })))
+            ("", create(id + 1, "task", epic, epic, .Some(placed("wait", ""))))
+        ])?
+    }
+}
+
+test "[R4.1-6] TaskWorksInOneRepository and epics and stories name none" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("backlog"))
+        let story = w.story(epic, at("backlog"))
+        tries(w, [
+            ("TaskWorksInOneRepository", version(epic, placed("work", "api")))
+            ("TaskWorksInOneRepository", version(story, Content { rules: [1], ..placed("work", "api") }))
+            ("", version(story, Content { rules: [1] }))
+        ])?
+    }
+}
+
+test "[R7.4-6] OneEpicAtATime lets an epic that waits half way give up its turn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let waits = w.changes_two(at("release"), true, []).epic
+        let other = w.epic(at("ci"))
+        let before = w.changes_two(at("ci"), false, []).epic
+        tries(w, [
+            ("", "${sets(waits, "turn = 0")}${sets(other, "turn = 1")}")
+            ("OneEpicAtATime", sets(waits, "turn = 1")) // but there's still only one turn
+            // and before its first merge it needs that
+            ("OneEpicAtATime", "${passes(before, "ci", [])}${take(before, "ci-passed", "release", [])}")
+        ])?
+    }
+}
+
+test "OneEpicAtATime keeps an epic without release tasks to its turn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        tries(w, [("OneEpicAtATime", sets(epic, "turn = 0"))])?
+    }
+}
+
+test "[R7.4-14] EpicReleaseIsUndisturbed keeps an epic there half way" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let its = w.changes_two(at("release"), true, [])
+        let epic = its.epic
+        tries(w, [
+            ("EpicReleaseIsUndisturbed", "${loses(epic, "ci")}${take(epic, "main-moved", "ci", [])}")
+            ("", "${loses(epic, "ci")}${take(epic, "ci-failed-half-way", "release", [])}")
+            // it can still be cancelled
+            ("", "${event()}${cancelled([its.last])}${move_to(epic, "cancel", "cancelled", no_turn())}${end_step(epic, "cancel")}")
+        ])?
+    }
+}
+
+test "BlockedKnowsTheWayBack of an epic in Release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let before = w.epic(at("release"))
+        let half_way = w.changes_two(Ticket { state: "release", turn: .Some(false) }, true, []).epic
+        tries(w, [
+            ("BlockedKnowsTheWayBack", asks_in_release(before, "release"))
+            ("", asks_in_release(before, "ci"))
+            ("EpicReleaseIsUndisturbed", asks_in_release(half_way, "ci"))
+            ("", asks_in_release(half_way, "release"))
+        ])?
+    }
+}
+
+priv fn asks_in_release(epic: i64, came_from: str) -> str {
+    let more: Vec<(str, str)> = [("came_from", "'$came_from'"), ("question", asked(epic)), ("turn", "0")]
+    "${loses(epic, "ci")}${question(epic, DEV)}${take(epic, "ask", "blocked", more)}"
+}
+
+test "[R4.4-2] NothingOpenInReview but what is done during the release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let _ = w.task(epic, Ticket { kind: "merge", repository: .Some("api") })
+        let follow_up = w.task(epic, Ticket { repository: .Some("api") })
+        let built = take(epic, "built", "product_review", [])
+        tries(w, [("NothingOpenInReview", built.clone()), ("", "${cancels([follow_up])}$built")])?
+    }
+}
+
+test "NothingOpenInReview when an epic is done" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), true, []).epic
+        tries(w, [("NothingOpenInReview", take(epic, "merged", "done", no_turn()))])?
+    }
+}
+
+test "[R7.4-12] TaskBuildsInItsStory or during the release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let early = w.changes_two(at("ci"), false, ["change"])
+        let there = w.changes_two(at("release"), true, ["change", "wait"])
+        tries(w, [
+            ("TaskBuildsInItsStory", "UPDATE ticket SET turn = 0;\n${take(early.more[0], "take", "in_progress", [])}")
+            ("TaskBuildsInItsStory", take(there.last, "take", "in_progress", [])) // no agent works on those
+            ("TaskBuildsInItsStory", take(there.more[1], "take", "in_progress", []))
+            ("", take(there.more[0], "take", "in_progress", []))
+        ])?
+    }
+}
+
+test "EpicReviewedInOrder lets the suite run again half way" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), true, []).epic
+        let again = "${loses(epic, "ci")}${take(epic, "ci-failed-half-way", "release", [])}"
+        tries(w, [("EpicReviewedInOrder", "${loses(epic, QA)}$again"), ("", again)])?
+    }
+}
+
+test "TaskReviewedInOrder but nobody reviews a merge or a wait" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let there = w.changes_two(at("release"), true, ["wait"])
+        let change = w.task(there.epic, Ticket { state: "code_review", kind: "change", repository: .Some("web") })
+        let wait = there.more[0]
+        tries(w, [
+            ("TaskReviewedInOrder", take(change, "code-approved", "qa_review", []))
+            ("nothing-is-over-by-itself", take(wait, "wait-over", "done", []))
+            ("", "${result(wait, "waited", [])}${take(wait, "wait-over", "done", [])}")
+        ])?
+    }
+}
+
+test "MergedIsWhatPassed for each repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let there = w.changes_two(at("release"), true, [])
+        let done = take(there.epic, "merged", "done", no_turn())
+        let last = take(there.last, "repository-merged", "done", [])
+        tries(w, [
+            ("MergedIsWhatPassed", last.clone())
+            ("MergedIsWhatPassed", "${cancels([there.last])}$done") // an epic is done with all of them
+            ("", "${in_main(there.epic, "web", false)}$last$done")
+        ])?
+    }
+}
+
+test "[R7.4-14] MergedIsWhatPassed with the last change of each repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let there = w.changes_two(at("release"), true, [])
+        let change = w.task(there.epic, Ticket { state: "release", kind: "change", repository: .Some("web") })
+        let last = take(there.last, "repository-merged", "done", [])
+        tries(w, [
+            ("", "${in_main(there.epic, "web", true)}${merge(change, [])}${take(change, "merged", "done", [])}")
+            ("MergedIsWhatPassed", last.clone()) // what was merged before that isn't all of it
+            ("", "${in_main(there.epic, "web", true)}$last")
+        ])?
+    }
+}
+
+test "[R7.4-14] MergedIsWhatPassed when an epic is done" {
+    provide { std.sys.Host, lite.Sqlite } {
+        // `api` changed again after its merge. That `web` was merged by somebody else says nothing about it
+        for name in ["merged", "merged-by-hand"] {
+            let w = World.new()
+            let there = w.changes_two(at("release"), true, [])
+            let epic = there.epic
+            let change = w.task(epic, Ticket { state: "release", kind: "change", repository: .Some("api") })
+            let all = "${merge(change, [])}${take(change, "merged", "done", [])}${in_main(epic, "web", true)}${take(there.last, "repository-merged", "done", [])}"
+            if name == "merged-by-hand" {
+                all.push("INSERT INTO merged_by_hand (id, epic, who, sha, passed_ci) SELECT max(id), $epic, 'Ben', 'c1', 1 FROM repository_merged;\n")
+            }
+            let done = finishes(epic, name, [])
+            tries(w, [("", all), ("MergedIsWhatPassed", done.clone()), ("", "${in_main(epic, "api", true)}$done")])?
+        }
+    }
+}
+
+test "[R7.4-14] MergedIsWhatPassed with a task that does not say where it works" {
+    provide { std.sys.Host, lite.Sqlite } {
+        // it's from before there were several repositories, and only the code knows the first one. One was merged since
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        let _ = w.task(w.story(epic, at("done")), at("done"))
+        let _ = w.task(epic, Ticket { state: "done", kind: "merge", repository: .Some("web") })
+        let done = finishes(epic, "merged", [])
+        tries(w, [
+            ("", "DROP TRIGGER repository_merged_d;\nDELETE FROM repository_merged;") // as if that merge had come before
+            ("MergedIsWhatPassed", done.clone())
+            ("", "${in_main(epic, "api", true)}$done")
+        ])?
+    }
+}
+
+test "[R7.4-14] MergedOnLatestMain but for what the epic merged itself" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), false, []).epic
+        tries(w, [
+            ("", "${event()}${is_main("m1")}${in_main(epic, "api", false)}${is_main("api-merged")}")
+            ("MergedOnLatestMain", "${event()}${is_main("theirs")}${in_main(epic, "web", false)}")
+            ("", in_main(epic, "web", false))
+        ])?
+    }
+}
+
+priv fn is_main(sha: str) -> str { "INSERT INTO main_version (id, sha) VALUES ($NOW, '$sha');\n" }

@@ -1,0 +1,442 @@
+/// What is made from the machine files: the functions that decide, and what people, the website and models read.
+namespace machines.write
+
+const FROM: str = "Made from src/flow/spec by `./tools.sh machines`. Change the machine files, never this one"
+const STATES: u64 = 11 // of all levels together, in `flow.State`
+
+// ---- Blood ----------------------------------------------------------------------------------------------------------
+
+pub fn blood(m: machines.Machine) -> str {
+    let out = "/// $FROM.\nnamespace flow.made.${small(m.level)}\n\n"
+    out.push("pub fn choose(f: flow.Facts) -> flow.Choice {\n    match f.ticket.state {\n")
+    for s in m.states {
+        if !m.ends.contains(s.name) { out.push("        .${s.name} => ${snake(s.name)}(f)\n") }
+    }
+    for end in m.ends { out.push("        .$end => flow.ask.stays([], [])\n") }
+    if m.states.len() < STATES {
+        out.push("        _ => flow.ask.impossible([], \"no ${small(m.level)} is ever in this state\")\n")
+    }
+    out.push("    }\n}\n")
+    for s in m.states { if !m.ends.contains(s.name) { out.push(state(m, s.name)) } }
+    out
+}
+
+/// It looks at every fact of the state once, then answers all its transitions, then asks its groups.
+priv fn state(m: machines.Machine, name: str) -> str {
+    let groups = m.groups_of(name)
+    let out = "\npriv fn ${snake(name)}(f: flow.Facts) -> flow.Choice {\n"
+    for fact in facts_of(m, groups) { out.push("    let $fact = flow.facts.$fact(f)\n") }
+    out.push("    let asked: Vec<(str, flow.Answer)> = [\n")
+    for t in m.transitions {
+        for g in groups {
+            for l in g.lines { if l.then is .Move(step) { if step.name == t.name { out.push(answer(l, step)) } } }
+        }
+    }
+    out.push("    ]\n")
+    let shared = std.text.join([quoted(one) for one in m.shared()], ", ")
+    for i in 0..groups.len() { out.push(group(m, name, groups[i], i + 1 == groups.len(), shared)) }
+    out.push("}\n")
+    out
+}
+
+priv fn facts_of(m: machines.Machine, groups: Vec<machines.Group>) -> Vec<str> {
+    let used: Set<str> = Set.new()
+    for g in groups { for l in g.lines { for one in machines.cases.facts_of(l) { used.insert(one.clone()) } } }
+    [f.name.clone() for f in m.facts if used.contains(f.name)]
+}
+
+/// The first thing that isn't as it has to be says why a transition doesn't apply.
+priv fn answer(l: machines.Line, step: machines.Move) -> str {
+    let out = "        (${quoted(step.name)}, "
+    for one in l.when {
+        out.push("if !${one.fact}.${if one.yes { "is_yes" } else { "is_no" }}() { flow.ask.unmet(${one.fact}) } else ")
+    }
+    let last = l.when[l.when.len() - 1].fact.clone()
+    out.push("{ flow.ask.applies(${filled(step.because.clone() ?? "{$last}")}) })\n")
+    out
+}
+
+priv fn group(m: machines.Machine, name: str, g: machines.Group, last: bool, shared: str) -> str {
+    let out = "\n"
+    if !g.why.is_empty() { out.push(wrapped("// ${g.why}", "    ", "// ")) }
+    let facts = machines.cases.facts_in(g)
+    for n in m.nevers {
+        if !machines.cases.is_about(n, facts) { continue }
+        let all = std.text.join(["${one.fact}.${if one.yes { "is_yes" } else { "is_no" }}()" for one in n.when], " && ")
+        out.push("    if $all { return flow.ask.impossible(move asked, ${quoted(n.because)}) }\n")
+    }
+    let may = std.text.join([can(g, l) for l in g.lines], ", ")
+    out.push("    match flow.ask.line([$may]) {\n")
+    let back = if last { "" } else { "return " }
+    for i in 0..g.lines.len() {
+        let number = if i + 1 == g.lines.len() { "_" } else { "$i" }
+        let then = match g.lines[i].then {
+            .Next => "{}"
+            .Stay(.None) => "${back}flow.ask.stays(move asked, [$shared])"
+            .Stay(.Some(why)) => "${back}flow.ask.stays_for(move asked, ${filled(why)})"
+            .Move(step) => {
+                let to = if step.to is .Some(target) { ".To(.$target)" } else { ".WhereItWas" }
+                let effects = std.text.join([".$effect" for effect in step.effects], ", ")
+                "${back}flow.ask.moves(move asked, ${quoted(step.name)}, .$name, $to, [$effects], ${step.new_visit})"
+            }
+        }
+        out.push("        .One($number) => $then\n")
+    }
+    out.push("        .Open => ${back}flow.ask.waits(move asked)\n")
+    out.push("        .Nothing => ${back}flow.ask.impossible(move asked, \"no line of the machine applies\")\n    }\n")
+    out
+}
+
+/// Whether the line applies or could, after a model has decided.
+priv fn can(g: machines.Group, l: machines.Line) -> str {
+    if !l.when.is_empty() {
+        return std.text.join(["${one.fact}.${if one.yes { "can_be_yes" } else { "can_be_no" }}()" for one in l.when], " && ")
+    }
+    let unmet: Vec<str> = []
+    for other in g.lines {
+        for one in other.when { unmet.push("${one.fact}.${if one.yes { "can_be_no" } else { "can_be_yes" }}()") }
+    }
+    std.text.join(unmet, " || ")
+}
+
+/// Text as Blood writes it.
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "$$$$")}\"" }
+
+/// The reasons of the facts take the place of their names in braces.
+priv fn filled(sentence: str) -> str {
+    let alone = machines.named_in(sentence)
+    if alone.len() == 1 && sentence == "{${alone[0]}}" { return "${alone[0]}.why.clone()" }
+    let text = quoted(sentence)
+    for name in alone { text = text.replace("{$name}", "$${$name.why}") }
+    text
+}
+
+/// Every move that a transition of these machines can be, for the store, which refuses all others.
+pub fn table(all: Vec<machines.Machine>) -> str {
+    let out = "/// $FROM.\nnamespace flow.made.moves\n\n"
+    out.push("/// The level, the state that is left, the name of the transition and the state it leads to.\n")
+    out.push("pub fn all() -> Vec<(str, str, str, str)> { [\n")
+    for m in all {
+        // one that leads back can lead to every state in which something is done
+        let back = [s.name.clone() for s in m.states if s.name != "Blocked" && !m.ends.contains(s.name)]
+        for s in m.states {
+            for step in moves(m, s.name) {
+                let start = "    (\"${small(m.level)}\", \"${snake(s.name)}\", ${quoted(step.name)}"
+                if step.to is .Some(to) {
+                    out.push("$start, \"${snake(to)}\")\n")
+                } else {
+                    for to in back { out.push("$start, \"${snake(to)}\")\n") }
+                }
+            }
+        }
+    }
+    out.push("] }\n")
+    out
+}
+
+// ---- JSON -----------------------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+struct Assumption { name: str, sentence: str }
+
+@derive(std.Json)
+struct StateTexts { name: str, sentence: str, explanation: str, assumptions: Vec<Assumption> }
+
+@derive(std.Json)
+struct Examples { applies: str, doesnt_apply: str }
+
+@derive(std.Json)
+struct Step {
+    name: str
+    source: str
+    /// None: the state the ticket came from.
+    target: Option<str>
+    effects: Vec<str>
+    new_visit: bool
+    sentence: str
+    @std.Json(omit_empty) applies_when: Option<str>
+    @std.Json(omit_empty) doesnt_apply_when: Option<str>
+    @std.Json(omit_empty) examples: Option<Examples>
+}
+
+@derive(std.Json)
+struct LevelTexts { begins: str, ends: Vec<str>, states: Vec<StateTexts>, transitions: Vec<Step> }
+
+@derive(std.Json)
+struct Workflow { epic: LevelTexts, story: LevelTexts, task: LevelTexts }
+
+/// All three machines, for the website, the pages and what a model is asked.
+pub fn json(epic: machines.Machine, story: machines.Machine, task: machines.Machine) -> str fails { std.json.Bad } {
+    let all = Workflow { epic: level(epic), story: level(story), task: level(task) }
+    "${std.json.format_pretty(std.json.encode(all))?.trim()}\n"
+}
+
+priv fn level(m: machines.Machine) -> LevelTexts {
+    let states = [
+        StateTexts {
+            name: snake(s.name)
+            sentence: s.says.clone()
+            explanation: s.explains.clone()
+            assumptions: [Assumption { name: a.name.clone(), sentence: a.says.clone() } for a in s.always]
+        } for s in m.states
+    ]
+    let steps: Vec<Step> = []
+    for s in m.states {
+        for one in moves(m, s.name) { steps.push(step_texts(m, s.name, one)) }
+    }
+    LevelTexts { begins: snake(m.begins), ends: [snake(end) for end in m.ends], states, transitions: steps }
+}
+
+priv fn step_texts(m: machines.Machine, source: str, step: machines.Move) -> Step {
+    let text = Step {
+        name: step.name.clone()
+        source: snake(source)
+        target: .None
+        effects: [spaced(effect) for effect in step.effects]
+        new_visit: step.new_visit
+        sentence: sentence(m, step.name)
+        applies_when: .None
+        doesnt_apply_when: .None
+        examples: .None
+    }
+    if step.to is .Some(to) { text.target = .Some(snake(to)) }
+    if model_of(m, step.name) is .Some(model) {
+        text.applies_when = .Some(model.applies.clone())
+        text.doesnt_apply_when = .Some(model.doesnt_apply.clone())
+        text.examples = .Some(Examples { applies: model.example_applies.clone(), doesnt_apply: model.example_doesnt.clone() })
+    }
+    text
+}
+
+/// What leads out of a state, in the order in which it's shown.
+priv fn moves(m: machines.Machine, state: str) -> Vec<machines.Move> {
+    let found: Vec<machines.Move> = []
+    let groups = m.groups_of(state)
+    for t in m.transitions {
+        for g in groups {
+            for l in g.lines { if l.then is .Move(step) { if step.name == t.name { found.push(step.clone()) } } }
+        }
+    }
+    found
+}
+
+priv fn sentence(m: machines.Machine, name: str) -> str {
+    for t in m.transitions { if t.name == name { return t.says.clone() } }
+    ""
+}
+
+priv fn model_of(m: machines.Machine, name: str) -> Option<machines.Model> {
+    for f in m.facts { if f.name == machines.in_blood(name) { return f.model.clone() } }
+    .None
+}
+
+// ---- the page -------------------------------------------------------------------------------------------------------
+
+const MADE: str = "<!-- made: "
+const END: str = "<!-- end -->"
+
+/// The ticket workflow with its tables, its diagrams and what models read as these machines say it. All that isn't between
+/// marks stays as it is.
+pub fn page(text: str, all: Vec<machines.Machine>) -> str fails { machines.Wrong } {
+    let parts = parts(all)
+    let out = ""
+    let open: Option<str> = .None
+    let marked: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with(MADE) {
+            let name = line.replace(MADE, "").replace(" -->", "")
+            if open is .Some(before) { fail wrong("`$before` has no end before `$name`") }
+            if marked.contains(name) { fail wrong("`$name` is marked twice") }
+            let its = [part.1.clone() for part in parts if part.0 == name]
+            if its.is_empty() { fail wrong("`$name` is marked, and the machine files make nothing like that") }
+            out.push("$line\n\n${its[0]}\n")
+            marked.push(name.clone())
+            open = .Some(name)
+        } else if line == END {
+            if open.is_none() { fail wrong("a mark ends that never began") }
+            out.push("$line\n")
+            open = .None
+        } else if open.is_none() {
+            out.push("$line\n")
+        }
+    }
+    if open is .Some(name) { fail wrong("`$name` has no end") }
+    for part in parts { if !marked.contains(part.0) { fail wrong("nothing is marked as `${part.0}`") } }
+    out
+}
+
+priv fn wrong(why: str) -> machines.Wrong { machines.Wrong { why: why.clone() } }
+
+/// What goes between the marks, each with its name there. A level has no part that would be empty.
+priv fn parts(all: Vec<machines.Machine>) -> Vec<(str, str)> {
+    let common = [name.clone() for name in undrawn(all[0]) if all.view_of().all({ m => undrawn(m).contains(name) })]
+    let out: Vec<(str, str)> = [("shared transitions", table_of_all(all, common))]
+    let decisions = [definition("### How `$name` decides", model) for name in common if model_of(all[0], name) is .Some(model)]
+    if !decisions.is_empty() { out.push(("shared decisions", std.text.join(decisions, "\n"))) }
+    for m in all {
+        let level = small(m.level)
+        let others = [name.clone() for name in undrawn(m) if !common.contains(name)]
+        if !others.is_empty() { out.push(("$level others", table_of_several(m, others))) }
+        out.push(("$level diagram", diagram(m)))
+        for s in m.states {
+            let rows = ""
+            for step in drawn(m, s.name) { rows.push("| `${step.name}` | ${target(step)} | ${kind(m, step.name)} | ${sentence(m, step.name)} |\n") }
+            if !rows.is_empty() { out.push(("$level ${snake(s.name)}", "| Transition | To | Type | Applies when |\n|---|---|---|---|\n$rows")) }
+        }
+        let its = definitions(m, common)
+        if !its.is_empty() { out.push(("$level decisions", its)) }
+    }
+    out
+}
+
+/// The transitions that the diagram leaves out: those of several states, and those that lead back.
+priv fn undrawn(m: machines.Machine) -> Vec<str> {
+    let out = m.shared()
+    for s in m.states { for step in moves(m, s.name) { if step.to.is_none() && !out.contains(step.name) { out.push(step.name.clone()) } } }
+    [t.name.clone() for t in m.transitions if out.contains(t.name)]
+}
+
+priv fn drawn(m: machines.Machine, state: str) -> Vec<machines.Move> {
+    let without = undrawn(m)
+    [step.clone() for step in moves(m, state) if !without.contains(step.name)]
+}
+
+/// One line for all levels that say the same about a transition.
+priv fn table_of_all(all: Vec<machines.Machine>, names: Vec<str>) -> str {
+    let out = "| Transition | Ticket | From | To | Type | Applies when |\n|---|---|---|---|---|---|\n"
+    for name in names {
+        let lines: Vec<(str, Vec<str>)> = []
+        for m in all {
+            let line = of_several(m, name)
+            let there = false
+            for i in 0..lines.len() {
+                if lines[i].0 == line {
+                    lines[i].1.push(small(m.level))
+                    there = true
+                }
+            }
+            if !there { lines.push((line, [small(m.level)])) }
+        }
+        for line in lines { out.push("| `$name` | ${if line.1.len() == all.len() { "all" } else { listed(line.1) }} | ${line.0} |\n") }
+    }
+    out
+}
+
+priv fn table_of_several(m: machines.Machine, names: Vec<str>) -> str {
+    let out = "| Transition | From | To | Type | Applies when |\n|---|---|---|---|---|\n"
+    for name in names { out.push("| `$name` | ${of_several(m, name)} |\n") }
+    out
+}
+
+/// From where, to where, its type and when it applies.
+priv fn of_several(m: machines.Machine, name: str) -> str {
+    let from: Vec<str> = []
+    let others: Vec<str> = []
+    let to = ""
+    for s in m.states {
+        let its = [step.clone() for step in moves(m, s.name) if step.name == name]
+        if its.is_empty() { others.push(snake(s.name)) } else {
+            from.push(snake(s.name))
+            to = target(its[0])
+        }
+    }
+    let where_ = if others.len() < from.len() { "every state but ${listed(others)}" } else { std.text.join(from, ", ") }
+    "$where_ | $to | ${kind(m, name)} | ${sentence(m, name)}"
+}
+
+priv fn diagram(m: machines.Machine) -> str {
+    let out = "```mermaid\nstateDiagram-v2\n    [*] --> ${snake(m.begins)}\n"
+    let reached: Vec<str> = []
+    for s in m.states {
+        let targets: Map<str, Vec<str>> = Map.new()
+        for step in drawn(m, s.name) {
+            let names = targets.get_cloned(target(step)) ?? []
+            names.push(step.name.clone())
+            targets.insert(target(step), move names)
+        }
+        for to in targets.keys_view() {
+            let names = targets.get_cloned(to) ?? []
+            out.push("    ${snake(s.name)} --> $to : ${std.text.join(names, ", ")}\n")
+            reached.push(to.clone())
+        }
+    }
+    for end in m.ends { if reached.contains(snake(end)) { out.push("    ${snake(end)} --> [*]\n") } }
+    "$out```\n"
+}
+
+/// What models read about the transitions of a level. Those with the same texts share a part.
+priv fn definitions(m: machines.Machine, common: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let done: Vec<machines.Model> = []
+    for f in m.facts {
+        let .Some(model) = f.model else { continue }
+        if done.contains(model) { continue }
+        done.push(model.clone())
+        let names = ["`${t.name}`" for t in m.transitions if !common.contains(t.name) && model_of(m, t.name) == .Some(model.clone())]
+        if !names.is_empty() { out.push(definition("#### ${m.level}: ${listed(names)}", model)) }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn definition(heading: str, model: machines.Model) -> str {
+    let out = "$heading\n\n"
+    out.push(wrapped("- **Applies when** ${model.applies}", "", "  "))
+    out.push(wrapped("- **Doesn't apply when** ${model.doesnt_apply}", "", "  "))
+    out.push(wrapped("- **Example, applies:** ${model.example_applies}", "", "  "))
+    out.push(wrapped("- **Example, doesn't apply:** ${model.example_doesnt}", "", "  "))
+    out
+}
+
+priv fn target(step: machines.Move) -> str {
+    if step.to is .Some(to) { snake(to) } else { "the state the ticket came from" }
+}
+
+/// `a, b and c`.
+priv fn listed(all: Vec<str>) -> str {
+    if all.len() < 2 { return std.text.join(all, "") }
+    "${std.text.join(all.slice(0, all.len() - 1), ", ")} and ${all[all.len() - 1]}"
+}
+
+/// Who decides whether it applies: `llm` or `code`.
+pub fn kind(m: machines.Machine, name: str) -> str { if model_of(m, name).is_some() { "llm" } else { "code" } }
+
+// ---- words ----------------------------------------------------------------------------------------------------------
+
+/// `QaReview` as it's saved: `qa_review`. The same for the names of the made functions.
+pub fn snake(name: str) -> str { apart(name, "_") }
+
+/// `LoseApprovals` as it's saved: `lose approvals`.
+pub fn spaced(name: str) -> str { apart(name, " ") }
+
+priv fn apart(name: str, between: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' {
+            if !out.is_empty() { out.push(between) }
+            out.push_char(std.text.Char(c + 32))
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn small(name: str) -> str { apart(name, "") }
+
+/// Lines of up to 120 characters. `next`: what the later ones begin with, after `indent`.
+priv fn wrapped(text: str, indent: str, next: str) -> str {
+    let out = ""
+    let line = indent.clone()
+    let begun = false
+    for word in text.split(" ") {
+        if begun && line.len() + 1 + word.len() > 120 {
+            out.push("$line\n")
+            line = "$indent$next$word"
+        } else {
+            if begun { line.push(" ") }
+            line.push(word)
+        }
+        begun = true
+    }
+    "$out$line\n"
+}

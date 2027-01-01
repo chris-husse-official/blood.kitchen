@@ -1,0 +1,132 @@
+/// Requests over HTTP and HTTPS. It knows nothing about GitHub.
+namespace lite.web
+
+pub shareable extern service Curl {
+    fn ask(method: std.ffi.CStr, url: std.ffi.CStr, headers: [u8], body: [u8], with_body: bool, authorities: std.ffi.CStr, seconds: i64, keeps: u64) -> u64 = "lite_ask"
+    fn code(answer: u64) -> i32 = "lite_answer_code"
+    fn status(answer: u64) -> i64 = "lite_answer_status"
+    fn size(answer: u64, which: i32) -> u64 = "lite_answer_size"
+    fn copy_to(answer: u64, which: i32, mut out: [u8]) -> () = "lite_answer_copy"
+    fn forget(answer: u64) -> () = "lite_forget"
+    fn version() -> std.ffi.CStr = "lite_web_version"
+}
+
+/// Only these headers are sent, and those without which there is no request, such as `Host`.
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    /// The file with the certificates of all authorities that are trusted.
+    pub authorities: str
+    /// For the whole answer.
+    pub seconds: u64 = 30
+    /// Only so many bytes of the end of the body, however long it is. 0: all of it.
+    pub keeps: u64 = 0
+}
+
+/// The last one, after up to five redirects. On another host, a redirect doesn't get the header `Authorization`.
+pub struct Response { pub status: u64, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// Nobody answered, or not the right one, or only in part. The code is curl's.
+@derive(Eq, Show)
+pub struct NoAnswer { pub code: i32, pub why: str }
+
+const BAD_REQUEST: i32 = 43
+const NO_MEMORY: i32 = 27
+
+/// The first header with this name, which can be written in any way.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.0, name) { return .Some(h.1.clone()) } }
+    .None
+}
+
+priv fn end_of(move body: Vec<u8>, keeps: u64) -> Vec<u8> {
+    if keeps == 0 || body.len() <= keeps { return body }
+    body.view_range(body.len() - keeps, body.len()).to_vec()
+}
+
+/// Whoever answers requests. Tests have others than `Live`.
+pub service Web {
+    fn ask(r: Request) -> Response fails { NoAnswer }
+}
+
+pub layer Web.Live: Web needs { Curl } {
+    fn ask(r: Request) -> Response fails { NoAnswer } { lite.web.ask(r)? }
+}
+
+/// The same, for whoever starts threads: each of them can have a `Web` on it.
+pub shareable service Wire {
+    fn carry(r: Request) -> Response fails { NoAnswer }
+}
+
+pub layer Wire.Live: Wire needs { Curl } { fn carry(r: Request) -> Response fails { NoAnswer } { ask(r)? } }
+
+pub layer Web.OnWire: Web needs { Wire } { fn ask(r: Request) -> Response fails { NoAnswer } { Wire.carry(r)? } }
+
+/// Every status is an answer, also 404 and 500.
+pub fn ask(r: Request) -> Response needs { Curl } fails { NoAnswer } {
+    if r.method == "" || !all(r.method, { b => b >= 'A' && b <= 'Z' }) { fail wrong("the method is wrong") }
+    let headers = listed(r.headers)?
+    let seconds = std.num.clamp(r.seconds, 1, 1000000).to_i64()
+    let with_body = r.body.len() > 0 || r.method == "POST" || r.method == "PUT" || r.method == "PATCH"
+    provide { std.mem.Arena } {
+        let answer = Curl.ask(given(r.method)?, given(r.url)?, headers, r.body, with_body, given(r.authorities)?, seconds, r.keeps)
+        if answer == 0 { fail NoAnswer { code: NO_MEMORY, why: "there is no memory left" } }
+        defer Curl.forget(answer)
+        let code = Curl.code(answer)
+        if code != 0 { fail NoAnswer { code, why: std.text.from_utf8_lossy(part(answer, 0)) } }
+        Response {
+            status: Curl.status(answer).to_u64()
+            headers: read(std.text.from_utf8_lossy(part(answer, 1)))
+            body: end_of(part(answer, 2), r.keeps)
+        }
+    }
+}
+
+priv fn wrong(why: str) -> NoAnswer { NoAnswer { code: BAD_REQUEST, why: why.clone() } }
+
+priv fn given(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { NoAnswer } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail wrong("there is a zero byte in the request") }
+}
+
+priv fn all(text: str, holds: u8 -> bool from { holds }) -> bool {
+    for i in 0..text.len() { if !holds(text.byte(i)) { return false } }
+    true
+}
+
+priv fn listed(headers: Vec<(str, str)>) -> Vec<u8> fails { NoAnswer } {
+    let out = std.bytes.Bytes.new()
+    // curl sends these by itself, unless somebody says that there is no such header
+    let unwanted: Vec<str> = ["accept", "content-type", "expect"]
+    for h in headers {
+        if h.0 == "" || !all(h.0, { b => b > ' ' && b < 127 && b != ':' && b != ';' }) { fail wrong("a header has a wrong name") }
+        if !all(h.1, { b => b >= ' ' && b != 127 || b == '\t' }) { fail wrong("the header ${h.0} has a line break") }
+        unwanted.retain { name => !std.text.eq_ignore_ascii_case(name, h.0) }
+        out.push_str(if h.1 == "" { "${h.0};" } else { "${h.0}: ${h.1}" }) // with a colon, curl would leave out an empty one
+        out.push_byte(0)
+    }
+    for name in unwanted {
+        out.push_str("$name:")
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read(headers: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in headers.split("\n") {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        out.push((line[0..colon].trim(), line[colon + 1..line.len()].trim()))
+    }
+    out
+}
+
+priv fn part(answer: u64, which: i32) -> Vec<u8> needs { Curl } {
+    let out: Vec<u8> = Vec.filled<u8>(Curl.size(answer, which), 0)
+    Curl.copy_to(answer, which, mut out)
+    out
+}
+
+/// Of curl and what it uses, such as `libcurl/8.24.0 OpenSSL/3.5.10`.
+pub fn version() -> str needs { Curl } { Curl.version().to_str() ?? "" }

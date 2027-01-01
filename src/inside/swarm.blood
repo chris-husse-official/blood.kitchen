@@ -1,0 +1,80 @@
+/// The command `swarm` of an agent: it asks the swarm through the program beside the agent, and prints the answer.
+///
+/// What a command means and who may use it is decided by the swarm, so nothing in here protects anything.
+namespace inside.swarm
+
+const LARGEST: u64 = 1 << 20 // bytes of a file
+
+pub fn run(words: Vec<str>) -> u8 needs { sys.Linux, inside.Linux, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let rest = if words.is_empty() { [] } else { words.slice(1, words.len()) }
+    let answer = asked(question(if words.is_empty() { "help" } else { words[0].clone() }, rest)) catch {
+        Unanswered { why } => return inside.says_wrong("The swarm doesn't answer: $why")
+    }
+    let it = std.json.Value.parse(answer) catch { std.json.Bad { .. } => return inside.says_wrong("The swarm doesn't answer: $answer") }
+    let text = if it.get_view("text") is .Some(one) { (one.as_str() ?? "").clone() } else { "" }
+    if it.get_view("ok") is .Some(ok) && (ok.as_bool() ?? false) {
+        std.sys.Stdio.write_out("$text\n") ?? ()
+        return 0
+    }
+    inside.says_wrong(text)
+}
+
+struct Unanswered { why: str }
+
+priv fn question(verb: str, words: Vec<str>) -> str needs { sys.Linux, std.sys.Fs } {
+    let line = "{\"verb\":${text(verb)},\"words\":[${std.text.join([text(word) for word in words], ",")}],\"files\":{"
+    let first = true
+    for one in files(words) {
+        if !first { line.push(",") }
+        first = false
+        line.push("${text(one.0)}:${std.json.encode(one.1)}")
+    }
+    line.push("}}\n")
+    line
+}
+
+/// In JSON. Bytes that are no text become a sign.
+priv fn text(word: str) -> str { std.json.encode(std.text.from_utf8_lossy(sys.bytes_of(word))) }
+
+/// What is in the files that these words name. Which of them are meant as files is decided by the swarm too.
+priv fn files(words: Vec<str>) -> Vec<(str, str)> needs { sys.Linux, std.sys.Fs } {
+    let names = words.clone()
+    for word in words { // `--name=file`
+        if word.starts_with("--") && (try std.text.split_once(word, "=")).ok() is .Some(cut) { names.push(cut.after.clone()) }
+    }
+    let found: Vec<(str, str)> = []
+    for name in names {
+        if name.is_empty() || sys.leads_to(name) != .File || (found.any { one => one.0 == name }) { continue }
+        let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_bytes(sys.bytes_of(name))) ?? continue
+        if there.len > LARGEST { continue }
+        found.push((name.clone(), sys.read_text(name) ?? continue))
+    }
+    found
+}
+
+/// The line that answers this one.
+priv fn asked(line: str) -> str needs { sys.Linux, inside.Linux, std.sys.Env } fails { Unanswered } {
+    let path = std.sys.Env.var("SWARM_SOCKET") ?? ""
+    let fd = provide { std.mem.Arena } {
+        let place = std.ffi.CStr.from_bytes(sys.bytes_of(path)) catch { std.Malformed { .. } => fail Unanswered { why: "it has no socket" } }
+        inside.Linux.connect(place) catch { std.os.Errno { code } => fail Unanswered { why: std.os.Errno { code }.message() } }
+    }
+    defer sys.Linux.close(fd)
+    let all = std.bytes.of_str(line)
+    let at = 0u64
+    while at < all.len() {
+        // it can be refused before it was read to its end, and the answer says why
+        at += (sys.Linux.write(fd, all.view_of()[at..all.len()]) ?? break).to_u64()
+    }
+    let got: Vec<u8> = []
+    let piece: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let size = (sys.Linux.read(fd, mut piece) ?? 0).to_u64()
+        for i in 0..size {
+            if piece[i] == '\n' { return std.text.from_utf8_lossy(got) }
+            got.push(piece[i])
+        }
+        if size == 0 { fail Unanswered { why: "the swarm has stopped, or this run is over" } }
+    }
+    ""
+}

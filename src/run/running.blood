@@ -1,0 +1,193 @@
+/// A job while it runs: what it says, line by line, and its end. Nothing that it started is left after either end.
+namespace run
+
+/// Where a job is, for whoever ends it.
+pub enum Where {
+    In(Container)
+    /// On this machine itself: `run.machine`. All that it started has this mark.
+    Here(str)
+}
+
+pub linear struct Running {
+    priv its: sys.Running
+    priv place: Where
+    priv job: str
+    /// Empty: it speaks through the channel.
+    priv file: str
+    priv read: u64 // so many bytes of the file
+    priv lines: Lines
+}
+
+/// It was started as `command_for` says.
+pub fn Running.of(move its: sys.Running, place: Where, job: Job) -> Running {
+    let file = if job.says is .File(path) { path.clone() } else { "" }
+    Running { its, place: place.clone(), job: job.name.clone(), file, read: 0, lines: Lines.new() }
+}
+
+/// Starts these words for a job, with what it says going where it has to. `variables`: those that the words themselves get.
+pub fn started(words: Vec<str>, variables: Vec<(str, str)>, folder: str, place: Where, job: Job) -> Running needs {
+    sys.Processes
+    sys.Linux
+    std.sys.Fs
+} fails { sys.NotStarted, std.sys.IoError } {
+    let c = sys.Command { words: words.clone(), variables: variables.clone(), folder: folder.clone(), keeps: job.keeps.clone(), errors: .WithOutput }
+    if job.says is .File(path) {
+        sys.make_folders(sys.parts(path).0)?
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let its = sys.Processes.start(sys.Command { output: .Into(file.borrow().raw_fd()), ..c })?
+        return Running.of(move its, place, job)
+    }
+    Running.of(move sys.Processes.start(sys.Command { input: .Open, ..c })?, place, job)
+}
+
+const LOOK_MS: i64 = 20 // between two looks at whether there is more in the file
+const PIECE: u64 = 65536
+/// Seconds until the beginning of a line is passed on, such as the dots of a test runner.
+const UNENDED: u64 = 10
+const ENDING: u64 = 10 // seconds until a program that should have ended is killed
+const AGAIN_MS: i64 = 500 // until what it started is ended once more, as it may only have begun meanwhile
+const SECOND: u64 = 1000000000
+
+/// The next line of what it says. `ms` below 0: it waits for one as long as it takes.
+pub fn Running.line(mut r: Running, ms: i64) -> sys.Heard needs { sys.Linux, std.sys.Fs, std.sys.Clock } {
+    while r.file.is_empty() {
+        let runs = r.its.runs() // before it's read, so that nothing is missed
+        let heard = r.its.line(if ms < 0 { AGAIN_MS } else { ms })
+        // something that it left behind can still have its output
+        if heard is .Nothing && !runs { return .End }
+        if ms < 0 && heard is .Nothing { continue }
+        return heard
+    }
+    let until = std.sys.Clock.now() + std.num.max(ms, 0).to_u64() * 1000000
+    while true {
+        if r.lines.next(std.sys.Clock.now()) is .Some(line) { return .Line(line) }
+        let runs = r.its.runs() // before it's read, so that nothing is missed
+        if r.reads() { continue }
+        if !runs {
+            if r.lines.rest() is .Some(line) { return .Line(line) }
+            return .End
+        }
+        if ms >= 0 && std.sys.Clock.now() >= until { return .Nothing }
+        rests(LOOK_MS)
+    }
+    .End
+}
+
+/// Does nothing for so many milliseconds.
+pub fn rests(ms: i64) needs { sys.Linux } {
+    let _ = sys.waits([], -1, ms)
+}
+
+/// Whether there was more in the file.
+priv fn Running.reads(mut r: Running) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let piece = std.bytes.Bytes.new()
+    let got = try {
+        let file = std.sys.Fs.open(r.file, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.read_at(file, r.read, PIECE, mut piece)?
+    } catch { std.sys.IoError { .. } => 0 }
+    r.read += got
+    r.lines.hears(piece, std.sys.Clock.now())
+    got > 0
+}
+
+/// An answer to what came through the channel. Nobody may hear it any more.
+pub fn Running.tells(mut r: Running, line: str) needs { sys.Linux } { r.its.tells(std.bytes.of_str("$line\n")) ?? () }
+
+/// For another thread than the one that hears it.
+pub fn Running.teller(r: Running) -> sys.Teller needs { sys.Linux } { r.its.teller() }
+
+/// Nothing more comes to it.
+pub fn Running.ends_input(mut r: Running) needs { sys.Linux } { r.its.ends_input() }
+
+pub fn Running.runs(r: Running) -> bool needs { sys.Linux } { r.its.runs() }
+
+/// Ends it now, and gives back its exit code. Below 0: the signal that ended it.
+pub fn Running.kill(move r: Running) -> i32 needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
+    let Running { its, place, job, .. } = move r
+    let until = std.sys.Clock.now() + ENDING * SECOND
+    ends(place, job)
+    while its.runs() && std.sys.Clock.now() < until {
+        if !waits_for_end(its, AGAIN_MS) { ends(place, job) }
+    }
+    let code = if its.runs() { its.kill().code } else { its.done().code }
+    ends(place, job)
+    code
+}
+
+priv fn waits_for_end(its: sys.Running, ms: i64) -> bool needs { sys.Linux, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms.to_u64() * 1000000
+    while std.sys.Clock.now() < until {
+        if !its.runs() { return true }
+        rests(LOOK_MS)
+    }
+    !its.runs()
+}
+
+/// Its exit code, once it has ended by itself. What it left behind is ended too.
+pub fn Running.ended(move r: Running) -> i32 needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
+    let Running { its, place, job, .. } = move r
+    if !its.runs() { ends(place, job) } // else its output wouldn't end
+    let code = its.done().code
+    ends(place, job)
+    code
+}
+
+priv fn ends(place: Where, job: str) needs { Docker, sys.Linux, std.sys.Fs } {
+    match place {
+        .In(container) => Docker.end(container, job)
+        .Here(mark) => {
+            let _ = run.machine.end_marked(mark, false)
+        }
+    }
+}
+
+// ---- lines ----------------------------------------------------------------------------------------------------------
+
+/// Makes lines of pieces. What a progress bar overwrites counts as a line, and so does one that isn't ended for a while.
+pub struct Lines {
+    priv all: Vec<u8>
+    priv at: u64 // so much of it was given away
+    priv looked: u64
+    priv last: u64 // when something came
+}
+
+pub fn Lines.new() -> Lines { Lines { all: [], at: 0, looked: 0, last: 0 } }
+
+pub fn Lines.hears(mut l: Lines, piece: [u8], now: u64) {
+    if piece.is_empty() { return }
+    if l.at > PIECE && l.at * 2 > l.all.len() {
+        l.all = l.all.view_of()[l.at..l.all.len()].to_vec()
+        l.looked -= l.at
+        l.at = 0
+    }
+    for byte in piece { l.all.push(byte) }
+    l.last = now
+}
+
+pub fn Lines.next(mut l: Lines, now: u64) -> Option<Vec<u8>> {
+    for i in l.looked..l.all.len() {
+        if l.all[i] != '\n' && l.all[i] != '\r' { continue }
+        if l.all[i] == '\r' && i + 1 == l.all.len() { // a line break can follow it
+            l.looked = i
+            break
+        }
+        let line = l.all.view_of()[l.at..i].to_vec()
+        l.at = if l.all[i] == '\r' && l.all[i + 1] == '\n' { i + 2 } else { i + 1 }
+        l.looked = l.at
+        return .Some(line)
+    } else { l.looked = l.all.len() }
+    if l.at < l.all.len() && now >= l.last + UNENDED * SECOND { return l.rest() }
+    .None
+}
+
+/// What has no end yet.
+pub fn Lines.rest(mut l: Lines) -> Option<Vec<u8>> {
+    if l.at == l.all.len() { return .None }
+    let to = if l.all[l.all.len() - 1] == '\r' { l.all.len() - 1 } else { l.all.len() }
+    let line = l.all.view_of()[l.at..to].to_vec()
+    l.at = l.all.len()
+    l.looked = l.at
+    .Some(line)
+}

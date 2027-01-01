@@ -1,0 +1,396 @@
+/// What is saved about tickets, for those who work on them.
+namespace core.shown
+
+const RULES: str = """
+    SELECT r.number, r.text FROM rule r
+    WHERE r.story = ?1 AND r.version = (SELECT max(number) FROM version WHERE ticket = ?1)
+      AND (?2 IS NULL OR r.number IN (SELECT rule FROM current_covers WHERE task = ?2))
+    ORDER BY r.number
+    """
+
+/// The one text that a query finds, if it finds one.
+priv fn one_text(db: lite.Db, query: str, args: Vec<lite.Val>) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows(query, args)?
+    if rows.is_empty() { .None } else { rows[0].maybe_text(0) }
+}
+
+/// The machine files have a name for every state and level that can be saved.
+pub fn state_of(word: str) -> flow.State {
+    match word {
+        "backlog" => .Backlog
+        "ready" => .Ready
+        "in_progress" => .InProgress
+        "product_review" => .ProductReview
+        "code_review" => .CodeReview
+        "qa_review" => .QaReview
+        "ci" => .Ci
+        "release" => .Release
+        "blocked" => .Blocked
+        "done" => .Done
+        _ => .Cancelled
+    }
+}
+
+pub fn level_of(word: str) -> flow.Level { match word { "epic" => .Epic, "story" => .Story, _ => .Task } }
+
+pub fn kind_of(word: str) -> flow.Kind {
+    match word {
+        "merge" => .Merge
+        "wait" => .Wait
+        "change" => .Change
+        _ => .Work
+    }
+}
+
+// ---- tickets --------------------------------------------------------------------------------------------------------
+
+/// Its title and its text.
+priv fn text_of(db: lite.Db, ticket: i64) -> (str, str) needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT title, text FROM version WHERE ticket = ? ORDER BY number DESC LIMIT 1", [.Int(ticket)])?
+    if rows.is_empty() { ("", "") } else { (rows[0].text(0), rows[0].text(1)) }
+}
+
+pub fn title(db: lite.Db, ticket: i64) -> str needs { lite.Sqlite } fails { lite.Refused } { text_of(db, ticket)?.0 }
+
+/// None: there is no such ticket.
+pub fn place(db: lite.Db, ticket: i64) -> Option<core.Standing> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT epic, level, state FROM ticket WHERE id = ?", [.Int(ticket)])?
+    if rows.is_empty() { return .None }
+    .Some(core.Standing { epic: rows[0].int(0), level: level_of(rows[0].text(1)), state: state_of(rows[0].text(2)) })
+}
+
+/// Such as `epic 1, A shop,`.
+pub fn named(db: lite.Db, ticket: i64) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let level: flow.Level = if place(db, ticket)? is .Some(there) { there.level } else { .Task }
+    "${level.word()} $ticket, ${title(db, ticket)?},"
+}
+
+pub fn is_final(db: lite.Db, ticket: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    if place(db, ticket)? is .Some(there) { there.state.is_final() } else { false }
+}
+
+/// None: it's no task.
+pub fn task(db: lite.Db, ticket: i64) -> Option<core.Task> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT t.epic, t.state, v.title, t.visit, (
+            SELECT count(*) FROM result r
+            WHERE r.ticket = t.id AND r.visit = t.visit AND r.kind = 'failure' AND r.late = 0),
+          m.sha, coalesce(p.kind, 'work'), p.repository, p.command
+        FROM ticket t JOIN version v ON v.ticket = t.id LEFT JOIN mergeable m ON m.ticket = t.id
+          LEFT JOIN current_place p ON p.task = t.id
+        WHERE t.id = ? AND t.level = 'task' ORDER BY v.number DESC LIMIT 1
+        """, [.Int(ticket)])?
+    if rows.is_empty() { return .None }
+    let row = rows[0]
+    .Some(core.Task {
+        id: ticket
+        epic: row.int(0)
+        state: state_of(row.text(1))
+        title: row.text(2)
+        visit: row.int(3)
+        tries: row.int(4)
+        passed: row.maybe_text(5)
+        kind: kind_of(row.text(6))
+        repository: row.maybe_text(7)
+        command: row.maybe_text(8)
+    })
+}
+
+/// In their order. One that is Blocked, or a story that is, isn't being started: that can take days.
+pub fn open_epics(db: lite.Db) -> Vec<core.OpenEpic> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT e.id, e.priority, e.state = 'ready',
+          EXISTS (SELECT 1 FROM result WHERE ticket = e.id AND visit = e.visit AND kind = 'room' AND late = 0),
+          e.state = 'in_progress' AND EXISTS (SELECT 1 FROM ticket s
+            WHERE s.epic = e.id AND s.level = 'story' AND s.state = 'in_progress'
+              AND NOT EXISTS (SELECT 1 FROM ticket WHERE parent = s.id))
+        FROM ticket e WHERE e.level = 'epic' AND e.state NOT IN ('done', 'cancelled') ORDER BY e.priority, e.id
+        """, [])?
+    let first = store.facts.import_first(db)?
+    let found: Vec<core.OpenEpic> = []
+    for row in rows {
+        let (ready, room) = (row.bool(2), row.bool(3))
+        let its_turn = first.is_none() || first == .Some(row.int(0))
+        found.push(core.OpenEpic {
+            id: row.int(0)
+            place: row.int(1)
+            needs_room: ready && !room && its_turn
+            starting: (ready && room && its_turn) || row.bool(4)
+        })
+    }
+    found
+}
+
+/// All that somebody who works on it gets to see. None: there is no such ticket.
+pub fn shown(db: lite.Db, ticket: i64) -> Option<core.Shown> needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(me) = place(db, ticket)? else { return .None }
+    let (is_task, epic) = (me.level == .Task, me.epic)
+    let parent = if is_task { db.rows("SELECT parent FROM ticket WHERE id = ?", [.Int(ticket)])?[0].int(0) } else { ticket }
+    let handed_in = db.rows("SELECT coalesce(max(id), 0) FROM result WHERE ticket = ? AND kind = 'commit' AND late = 0", [.Int(ticket)])?[0].int(0)
+    let (title, text) = text_of(db, ticket)?
+    let reviews = reviews(db, ticket, handed_in)?
+    let reviewed: Vec<(str, str)> = []
+    for one in reviews {
+        let known = false
+        for other in mut reviewed {
+            if other.0 == one.role {
+                other.1 = one.sha.clone()
+                known = true
+            }
+        }
+        if !known { reviewed.push((one.role.clone(), one.sha.clone())) }
+    }
+    // of several that failed since, only the last one says how it is now
+    let failed: Vec<(str, str)> = []
+    for row in db.rows("""
+        SELECT kind, coalesce(output, text, '') FROM result
+        WHERE ticket = ? AND id > ? AND late = 0 AND ok = 0 AND kind IN ('check', 'ci', 'merge') ORDER BY id
+        """, [.Int(ticket), .Int(handed_in)])? {
+        let is_known = false
+        for one in mut failed {
+            if one.0 == row.text(0) {
+                one.1 = row.text(1)
+                is_known = true
+            }
+        }
+        if !is_known { failed.push((row.text(0), row.text(1))) }
+    }
+    let rules = db.rows(RULES, [.Int(parent), if is_task { .Int(ticket) } else { .Null }])?
+    let below: Vec<core.Below> = []
+    for row in db.rows("SELECT id, state FROM ticket WHERE parent = ? ORDER BY id", [.Int(ticket)])? {
+        below.push(core.Below { id: row.int(0), title: text_of(db, row.int(0))?.0, state: state_of(row.text(1)) })
+    }
+    let notes = db.rows("SELECT role, text FROM note WHERE ticket = ? ORDER BY id", [.Int(ticket)])?
+    .Some(core.Shown {
+        id: ticket
+        epic
+        level: me.level
+        state: me.state
+        title
+        text
+        rules: [(row.int(0), row.text(1)) for row in rules]
+        below
+        story: if is_task && parent != epic {
+            let its = text_of(db, parent)?
+            .Some(core.StoryOfTask { id: parent, title: its.0.clone(), text: its.1.clone() })
+        } else { .None }
+        fixes: found(db, "id IN (SELECT finding FROM current_fixes WHERE task = ?)", ticket)?
+        findings: found(db, "id IN (SELECT id FROM open_finding WHERE ticket = ?)", ticket)?
+        commit: if is_task { built(db, ticket)? } else { epic_commit(db, epic)? }
+        protected_failed: protected_failed(db, epic)?
+        small_fixes: if me.level == .Epic { listed_fixes(db, ticket)? } else { [] }
+        reviews
+        questions: questions(db, ticket)?
+        notes: [(row.text(0), row.text(1)) for row in notes]
+        reviewed
+        failed: [one.1.clone() for one in failed]
+        last_run: one_text(db, "SELECT file FROM run WHERE ticket = ? AND role = 'coder' ORDER BY id DESC LIMIT 1", [.Int(ticket)])?
+        repository: one_text(db, "SELECT repository FROM current_place WHERE task = ?", [.Int(ticket)])?
+    })
+}
+
+priv fn found(db: lite.Db, which: str, value: i64) -> Vec<core.Found> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT id, what, place, fix, EXISTS (SELECT 1 FROM result WHERE id = f.event AND kind = 'ci')
+        FROM finding f WHERE $which ORDER BY id
+        """, [.Int(value)])?
+    [core.Found { id: row.int(0), what: row.text(1), place: row.text(2), fix: row.text(3), from_ci: row.bool(4) } for row in rows]
+}
+
+/// `handed_in`: what the coder handed in last.
+priv fn reviews(db: lite.Db, ticket: i64, handed_in: i64) -> Vec<core.Reviewed> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT id, role, sha, text FROM result WHERE ticket = ? AND kind = 'review' AND late = 0 ORDER BY id"
+    [core.Reviewed {
+        role: row.text(1)
+        sha: row.text(2)
+        text: row.maybe_text(3)
+        findings: found(db, "event = ?", row.int(0))?
+        new: row.int(0) > handed_in
+    } for row in db.rows(query, [.Int(ticket)])?]
+}
+
+priv fn questions(db: lite.Db, ticket: i64) -> Vec<core.Asked> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT id, role, text, asked FROM result WHERE ticket = ? AND kind = 'question' AND late = 0 ORDER BY id"
+    let all: Vec<core.Asked> = []
+    for row in db.rows(query, [.Int(ticket)])? {
+        let replies = db.rows("SELECT role, text FROM result WHERE question = ? ORDER BY id", [.Int(row.int(0))])?
+        let steps = passed_on(db, row.int(0))?
+        all.push(core.Asked {
+            by: row.text(1)
+            role: if steps.is_empty() { row.text(3) } else { steps[steps.len() - 1].to.clone() }
+            text: row.text(2)
+            replies: [(one.text(0), one.text(1)) for one in replies]
+            passed_on: steps
+        })
+    }
+    all
+}
+
+/// Who gave this question to whom, in this order.
+pub fn passed_on(db: lite.Db, question: i64) -> Vec<core.PassedOn> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT by_role, to_role, text FROM passed_on WHERE question = ? ORDER BY id", [.Int(question)])?
+    [core.PassedOn { by: row.text(0), to: row.text(1), why: row.text(2) } for row in rows]
+}
+
+/// The epic and its stories, with their rules.
+pub fn what_it_says(db: lite.Db, epic: i64) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let own = text_of(db, epic)?
+    let parts: Vec<str> = [paragraphs([own.0.clone(), own.1.clone()])]
+    for row in db.rows("SELECT id FROM ticket WHERE epic = ? AND level = 'story' AND state <> 'cancelled'", [.Int(epic)])? {
+        let story = row.int(0)
+        let (title, text) = text_of(db, story)?
+        let rules = ["${rule.int(0)}. ${rule.text(1)}" for rule in db.rows(RULES, [.Int(story), .Null])?]
+        parts.push(paragraphs(["Story $story: $title", text.clone(), std.text.join(rules, "\n")]))
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn paragraphs(parts: Vec<str>) -> str { std.text.join([one.clone() for one in parts if !one.is_empty()], "\n\n") }
+
+/// What the dev lead wrote about it, without the point at its end.
+pub fn what_it_waits_for(db: lite.Db, task: i64) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let text = text_of(db, task)?.1.trim()
+    if text.ends_with(".") { text[0..text.len() - 1].clone() } else { text }
+}
+
+// ---- its commits ----------------------------------------------------------------------------------------------------
+
+/// The commit that an epic is now: what came onto its branch last. None: nothing we know of.
+pub fn epic_commit(db: lite.Db, epic: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    if store.sql.load(db, epic)? is .Some(rows) { rows.epic_commit() } else { .None }
+}
+
+/// Its last commit that passed check, which is what is reviewed.
+priv fn built(db: lite.Db, task: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT sha FROM result WHERE ticket = ? AND kind = 'check' AND ok = 1 AND late = 0 ORDER BY id DESC LIMIT 1"
+    one_text(db, query, [.Int(task)])?
+}
+
+/// Check fails since protected files changed, until a task is merged that could have put it right.
+priv fn protected_failed(db: lite.Db, epic: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    one_text(db, """
+        SELECT check_failed FROM protected_change p WHERE ticket = ?1
+          AND id = (SELECT max(id) FROM protected_change WHERE ticket = ?1)
+          AND NOT EXISTS (SELECT 1 FROM result r JOIN ticket t ON t.id = r.ticket
+            WHERE t.epic = ?1 AND t.level = 'task' AND r.id > p.id AND r.kind = 'merge' AND r.ok = 1 AND r.late = 0)
+        """, [.Int(epic)])?
+}
+
+/// The latest version of main that we know of.
+pub fn main(db: lite.Db) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    one_text(db, "SELECT sha FROM main_version ORDER BY id DESC LIMIT 1", [])?
+}
+
+pub fn conflict(db: lite.Db, epic: i64) -> Option<core.Conflict> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT f.id, r.base, f.conflicts, f.protected FROM open_finding f JOIN result r ON r.id = f.event
+        WHERE f.ticket = ? AND f.protected <> '[]' AND f.solution IS NULL ORDER BY f.id LIMIT 1
+        """, [.Int(epic)])?
+    if rows.is_empty() { return .None }
+    let row = rows[0]
+    .Some(core.Conflict {
+        finding: row.int(0)
+        base: row.text(1)
+        files: store.lists.texts(row.text(2))
+        protected: store.lists.texts(row.text(3))
+    })
+}
+
+/// None: this task doesn't fix a conflict with main. Of several, the one with the latest main counts.
+pub fn main_to_bring(db: lite.Db, task: i64) -> Option<core.MainToBring> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT r.base, f.solution, f.protected FROM finding f JOIN result r ON r.id = f.event
+        WHERE f.id IN (SELECT finding FROM current_fixes WHERE task = ?)
+          AND f.conflicts <> '[]' AND r.base IS NOT NULL ORDER BY f.id DESC LIMIT 1
+        """, [.Int(task)])?
+    if rows.is_empty() { return .None }
+    let solution = rows[0].maybe_text(1)
+    let solved: Vec<str> = if solution.is_some() { store.lists.texts(rows[0].text(2)) } else { [] }
+    .Some(core.MainToBring { base: rows[0].text(0), solution, solved })
+}
+
+pub fn release(db: lite.Db, epic: i64) -> Option<core.Release> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT t.visit, m.sha, m.base FROM ticket t JOIN mergeable m ON m.ticket = t.id
+        WHERE t.id = ? AND t.level = 'epic' AND t.state = 'release'
+        """, [.Int(epic)])?
+    if rows.is_empty() { return .None }
+    .Some(core.Release { visit: rows[0].int(0), title: title(db, epic)?, sha: rows[0].text(1), base: rows[0].text(2) })
+}
+
+/// Its title, and those of the tasks that were built, each with its repository.
+pub fn contents(db: lite.Db, epic: i64) -> core.Contents needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT t.id, p.repository FROM ticket t LEFT JOIN current_place p ON p.task = t.id
+        WHERE t.epic = ? AND t.level = 'task' AND t.state = 'done' AND coalesce(p.kind, 'work') NOT IN ('merge', 'wait')
+        ORDER BY t.id
+        """, [.Int(epic)])?
+    core.Contents { title: title(db, epic)?, built: [(title(db, row.int(0))?, row.maybe_text(1)) for row in rows] }
+}
+
+// ---- CI -------------------------------------------------------------------------------------------------------------
+
+/// What CI said that it fixed itself in this epic, each time that its result was handed in.
+pub fn listed_fixes(db: lite.Db, epic: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<str> = []
+    for row in db.rows("SELECT small_fixes FROM result WHERE ticket = ? AND kind = 'ci' ORDER BY id", [.Int(epic)])? {
+        if row.maybe_text(0) is .Some(fixes) { all.append_move(store.lists.texts(fixes)) }
+    }
+    all
+}
+
+/// The last of check, the whole suite and the project's CI on exactly this content, if it failed. Before this visit of
+/// CI, or before main moved, it says nothing. Neither does it once the CI agent wants its failed jobs to run again.
+pub fn failed_suite(db: lite.Db, epic: i64, tree: str) -> Option<core.FailedGate> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT g.id, g.gate, g.file, g.ok FROM gate_run g JOIN ticket t ON t.id = g.ticket
+        WHERE g.ticket = ? AND g.gate IN ('check', 'verify', ?) AND g.tree = ? AND g.id > t.visit
+          AND g.id > (SELECT coalesce(max(id), 0) FROM main_version) ORDER BY g.id DESC LIMIT 1
+        """, [.Int(epic), lite.text(core.PROJECT_CI), lite.text(tree)])?
+    if rows.is_empty() || rows[0].bool(3) { return .None }
+    let again = db.rows("SELECT 1 FROM outbox WHERE id = ?", [.Text(again_id(rows[0].int(0)))])?
+    if !again.is_empty() { return .None }
+    .Some(core.FailedGate { id: rows[0].int(0), gate: rows[0].text(1), file: rows[0].text(2) })
+}
+
+/// How often the project's CI has failed for it in this visit of CI.
+pub fn failures_there(db: lite.Db, epic: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("""
+        SELECT count(*) FROM gate_run g JOIN ticket t ON t.id = g.ticket
+        WHERE g.ticket = ? AND g.gate = ? AND g.id > t.visit AND NOT g.ok
+        """, [.Int(epic), lite.text(core.PROJECT_CI)])?[0].int(0)
+}
+
+/// Of the wish that the jobs behind this failure run again.
+pub fn again_id(failed: i64) -> str { "gate-$failed-again" }
+
+// ---- what is sent ---------------------------------------------------------------------------------------------------
+
+/// What was saved to be sent, by the names of its parts.
+pub fn payload(text: str) -> core.Payload { core.Payload { parts: parts(text) catch { std.json.Bad { .. } => [] } } }
+
+priv fn parts(text: str) -> Vec<(str, lite.Val)> fails { std.json.Bad } {
+    let all: Vec<(str, lite.Val)> = []
+    let c = std.json.Cursor.new(text)
+    while c.next_field()? is .Some(one) {
+        let its = one.value
+        all.push((one.key_str()?, match its.kind()? {
+            .Str => .Text(its.as_str()?)
+            .Number => .Int(its.as_i64()?)
+            .Bool => lite.flag(its.as_bool()?)
+            .Null => .Null
+            _ => .Text(std.text.from_utf8_lossy(its.raw()?)) // a list, as it is
+        }))
+    }
+    all
+}
+
+pub fn sending(db: lite.Db, kind: str) -> Vec<core.Sending> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT id, payload FROM outbox WHERE kind = ? AND sent_at IS NULL AND given_up IS NULL ORDER BY event, id"
+    let all: Vec<core.Sending> = []
+    for row in db.rows(query, [lite.text(kind)])? {
+        let its = payload(row.text(1))
+        all.push(core.Sending { id: row.text(0), ticket: its.int("ticket"), payload: its })
+    }
+    all
+}

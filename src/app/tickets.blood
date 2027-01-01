@@ -1,0 +1,109 @@
+/// `tickets`, until there is a website: the epics that aren't finished, what they wait for, and what you have to know, or
+/// everything about one ticket. It only reads.
+namespace app
+
+const MODEL: str = "a model to decide" // how it begins what a ticket waits for when that is a model
+
+pub fn Command.tickets(c: Command, number: Option<str>, project: Option<str>) needs { Uses } fails {
+    projects.Refusal, lite.Refused, store.facts.NoTicket, std.sys.IoError
+} {
+    c.has_to_exist()?
+    c.has_to_be_taken_over()?
+    let its = c.its(project)?
+    let option = its.its_option()
+    if number is .Some(text) && !is_number(text) { fail no("a ticket has a number. `swarmcafe tickets$option` shows which there are") }
+    let there = projects.stores.that_of(its, c.s.chain).reading()?
+    let is_new = there.is_none()
+    let s = if move there is .Some(saved) { saved } else { store.Store.empty()? }
+    defer s.close()
+    let parts: Vec<str> = if number is .Some(text) {
+        all_about(s.db, known_ticket(s.db, text, option)?)?
+    } else {
+        let settings = try projects.settings.read_now(its, c.s.providers, true)
+        let team: Option<chat.Team> = if settings is .Ok(there) { .Some(there.team.clone()) } else { .None }
+        if is_new {
+            let write = "`swarmcafe chat$option write \"#${chat.for_wishes(team)}\" \"<what you want>\"`"
+            let first: Vec<str> = ["There are no tickets yet. Say what you'd like to have: $write."]
+            first.append_move(to_know(c.of_the_swarm(its)?))
+            first
+        } else {
+            overview(s.db, option, team, c.of_the_swarm(its)?)?
+        }
+    }
+    shows_parts(parts)?
+}
+
+/// Which services can't be reached, and why the project doesn't run.
+priv fn Command.of_the_swarm(c: Command, its: sys.ProjectHome) -> Vec<str> needs { projects.stores.Files } fails { projects.Refusal, lite.Refused } {
+    let there = projects.stores.shared_one(c.home).reading()?
+    let .Some(s) = move there else { return [] }
+    defer s.close()
+    let now = std.sys.Clock.wall()
+    let all = [projects.accounts.cannot_be_used(one, c.home.option(), now) for one in store.swarm.accounts(s.db)?]
+    for one in store.swarm.outages(s.db)? { all.push(one.1.clone()) }
+    for one in store.swarm.projects(s.db)? {
+        if one.name == its.name && one.why is .Some(why) { all.push("The project ${its.name} doesn't run: $why") }
+    }
+    all
+}
+
+priv fn to_know(told: Vec<str>) -> Vec<str> {
+    if told.is_empty() { [] } else { ["What you have to know:\n${std.text.join(["- $one" for one in told], "\n")}"] }
+}
+
+/// `more`: what you have to know beside what this database says.
+priv fn overview(db: lite.Db, option: str, team: Option<chat.Team>, more: Vec<str>) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    // only the swarm that runs knows whose step the database refused, but it has saved why
+    let refused: Set<i64> = Set.new()
+    for row in db.rows("SELECT id FROM ticket WHERE waits_for GLOB ?", [.Text("${core.BUG}*")])? { refused.insert(row.int(0)) }
+    let waits = core.waiting.waiting(db, refused)?
+    let epics = core.shown.open_epics(db)?
+    let parts: Vec<str> = if epics.is_empty() { ["There is no open epic."] } else { [] }
+    for epic in epics { parts.push(an_epic(db, epic.id, waits)?) }
+    // without settings that can be read, everybody counts
+    let staff = if team is .Some(its) { its.staff() } else { core.Staff {} }
+    let told = [one.text.clone() for one in core.told.told(db, refused, option, staff, [])?]
+    told.append_cloned(more)
+    parts.append_move(to_know(told))
+    parts
+}
+
+/// Its state, and what it and the tickets below it wait for. One that only waits for others is left out.
+priv fn an_epic(db: lite.Db, epic: i64, waits: Vec<core.Waiting>) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let there = db.rows("SELECT id, level, state FROM ticket WHERE epic = ? ORDER BY id", [.Int(epic)])?
+    let (count, done, state) = (0i64, 0i64, "")
+    for row in there {
+        if row.int(0) == epic { state = row.text(2).replace("_", " ") }
+        if row.text(1) != "task" || row.text(2) == "cancelled" { continue }
+        count += 1
+        if row.text(2) == "done" { done += 1 }
+    }
+    let merged = if count == 0 { "" } else { ", $done of $count ${if count == 1 { "task" } else { "tasks" }} merged" }
+    let lines: Vec<str> = ["$epic: ${core.shown.title(db, epic)?} ($state)$merged"]
+    let works = db.rows("SELECT w.ticket, w.employee FROM work w JOIN ticket t ON t.id = w.ticket WHERE t.epic = ? AND w.ended IS NULL", [.Int(epic)])?
+    let halted = core.runs.halted(db)?
+    for row in there {
+        let (id, itself) = (row.int(0), row.int(0) == epic)
+        let name = if itself { "it" } else { "${row.text(1)} $id" }
+        if works.find({ one => one.int(0) == id }) is .Some(work) {
+            let who = if work.text(1) == "swarm" { "the swarm" } else { work.text(1) }
+            lines.push("  $who ${if halted.any({ one => one.ticket == .Some(id) }) { "is halted on" } else { "works on" }} $name")
+        } else if waits.find({ one => one.ticket == id }) is .Some(one) {
+            let of_a_model = one.reason.starts_with(MODEL)
+            if !itself && one.role.is_none() && !of_a_model { continue }
+            // the other reasons are whole sentences
+            let how = if of_a_model || row.text(2) == "blocked" { "waits for" } else { "waits:" }
+            lines.push("  $name $how ${std.text.join(chat.text.words(one.reason), " ")}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn all_about(db: lite.Db, ticket: i64) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { projects.Refusal, lite.Refused } {
+    let .Some(there) = core.shown.shown(db, ticket)? else { fail no("there is no ticket $ticket") }
+    let place = core.Place.on(ticket)
+    let messages = chat.reading.messages(db, place)?
+    let parts: Vec<str> = [roles.request.ticket(there)]
+    if !messages.is_empty() { parts.push(conversation(db, place, messages)?) }
+    parts
+}

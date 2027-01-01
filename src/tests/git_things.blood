@@ -1,0 +1,457 @@
+/// What a repository of Git has in its files: objects, refs and the index, read and written here without Git.
+///
+/// It knows what the repositories of the tests have. For anything else, such as packs, it says that it doesn't know.
+namespace tests.git_memory
+
+/// Git itself has to do it.
+@derive(Copy, Eq, Show)
+pub struct Unknown {}
+
+pub bundle Disk = { sys.Linux, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+const FOLDER: u32 = 16384 // 040000
+const FILE: u32 = 33188 // 100644
+const PROGRAM: u32 = 33261 // 100755
+const LINK: u32 = 40960 // 120000
+
+/// One repository, as the variables of a command name it.
+struct At {
+    /// With HEAD and the index.
+    own: str
+    /// With everything else. It's the same when it's no worktree.
+    all: str
+    /// The files, or empty.
+    files: str
+    index: str
+    read: Read
+}
+
+struct Thing { kind: str, bytes: Vec<u8> }
+
+/// The objects that were read or written, by their ids: what is in one never changes. Whether a repository has it is still
+/// asked each time.
+@derive(Copy)
+pub struct Read { priv raw: u64, priv turn: sys.Turn }
+
+const MOST: u64 = 2000
+
+pub fn Read.new() -> Read needs { sys.Linux } { Read { raw: std.hot.box_new_shared(Map.new<str, Thing>()), turn: sys.Turn.new() } }
+
+fn Read.of(r: Read, id: str) -> Option<Thing> needs { sys.Linux } {
+    r.turn.take()
+    defer r.turn.give()
+    std.hot.with_box<Map<str, Thing>, Option<Thing>>(r.raw, { it => it.get_cloned(id) })
+}
+
+fn Read.keeps(r: Read, id: str, it: Thing) needs { sys.Linux } {
+    r.turn.take()
+    defer r.turn.give()
+    std.hot.with_box_mut<Map<str, Thing>, ()>(r.raw, { (mut all: Map<str, Thing>) -> () =>
+        if all.len() >= MOST { all.clear() }
+        all.insert(id.clone(), it.clone())
+    })
+}
+
+/// One in a tree, or in the index.
+@derive(Eq, Show)
+struct Entry { name: str, mode: u32, id: str }
+
+struct Commit { id: str, tree: str, parents: Vec<str>, author: str, at: i64, text: str }
+
+// ---- names ----------------------------------------------------------------------------------------------------------
+
+/// SHA-1.
+@overflow(wrap)
+fn id_of(bytes: [u8]) -> str {
+    let all = std.bytes.Bytes.with_capacity(bytes.len() + 72)
+    all.push_bytes(bytes)
+    all.push_byte(0x80)
+    while all.len() % 64 != 56 { all.push_byte(0) }
+    all.push_u64_be(bytes.len() * 8)
+    let (a0, b0, c0, d0, e0) = (0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32)
+    let w: Vec<u32> = Vec.filled<u32>(80, 0)
+    let at = 0u64
+    while at < all.len() {
+        for i in 0..16 { w[i] = std.bytes.load_u32_be(all.view_of(), at + i * 4) }
+        for i in 16..80 { w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1) }
+        let (a, b, c, d, e) = (a0, b0, c0, d0, e0)
+        for i in 0..80 {
+            let (f, k) = if i < 20 { (b & c | (b ^ 0xFFFFFFFF) & d, 0x5A827999u32) } else if i < 40 { (b ^ c ^ d, 0x6ED9EBA1u32) } else if i < 60 { (b & c | b & d | c & d, 0x8F1BBCDCu32) } else { (b ^ c ^ d, 0xCA62C1D6u32) }
+            let next = a.rotate_left(5) + f + e + k + w[i]
+            e = d
+            d = c
+            c = b.rotate_left(30)
+            b = a
+            a = next
+        }
+        a0 += a
+        b0 += b
+        c0 += c
+        d0 += d
+        e0 += e
+        at += 64
+    }
+    let out = std.bytes.Bytes.with_capacity(20)
+    for one in [a0, b0, c0, d0, e0] { out.push_u32_be(one) }
+    std.text.to_hex(out.into_vec())
+}
+
+fn is_id(name: str) -> bool { name.len() == 40 && std.bytes.of_str(name).all { b => std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f' } }
+
+fn known<T>(move found: Option<T>) -> T fails { Unknown } {
+    match move found {
+        .Some(it) => it
+        .None => fail Unknown {}
+    }
+}
+
+/// What comes after these words, when it begins with them.
+fn after(text: str, words: str) -> Option<str> {
+    let rest: Option<str> = try text.strip_prefix(words)
+    rest
+}
+
+/// What comes before these, when it ends with them.
+fn up_to(text: str, words: str) -> Option<str> {
+    let rest: Option<str> = try text.strip_suffix(words)
+    rest
+}
+
+fn bytes_of(id: str) -> Vec<u8> fails { Unknown } {
+    let bytes: Option<Vec<u8>> = try std.text.from_hex(id)
+    known(bytes)?
+}
+
+/// A name that is no text stands for other bytes, and only `sys` can use it.
+fn plain(name: str) -> str fails { Unknown } {
+    if sys.bytes_of(name).len() != name.len() { fail Unknown {} }
+    name.clone()
+}
+
+// ---- objects --------------------------------------------------------------------------------------------------------
+
+fn At.place(a: At, id: str) -> str { "${a.all}/objects/${id[0..2]}/${id[2..40]}" }
+
+fn At.has(a: At, id: str) -> bool needs { Disk } { sys.exists(a.place(id)) }
+
+fn At.thing(a: At, id: str) -> Thing needs { Disk } fails { Unknown } {
+    if !is_id(id) { fail Unknown {} }
+    if a.read.of(id) is .Some(it) { if a.has(id) { return it } }
+    let packed: Option<Vec<u8>> = try sys.read(a.place(id))
+    let bytes = known(packed)?
+    let found: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options.default())
+    let all = known(found)?
+    let end = 0u64
+    while end < all.len() && all[end] != 0 { end += 1 }
+    if end == all.len() { fail Unknown {} }
+    let head = sys.text_of(all.view_of()[0..end])
+    let it = Thing { kind: head.split(" ")[0].clone(), bytes: all.view_of()[end + 1..all.len()].to_vec() }
+    a.read.keeps(id, it)
+    it
+}
+
+fn At.of_kind(a: At, id: str, kind: str) -> Vec<u8> needs { Disk } fails { Unknown } {
+    let it = a.thing(id)?
+    if it.kind != kind { fail Unknown {} }
+    it.bytes
+}
+
+/// It's there afterwards.
+fn At.saves(a: At, kind: str, bytes: [u8]) -> str needs { Disk } fails { Unknown, std.sys.IoError } {
+    let all = std.bytes.Bytes.with_capacity(bytes.len() + 32)
+    all.push_str("$kind ${bytes.len()}\0")
+    all.push_bytes(bytes)
+    let id = id_of(all.view_of())
+    let place = a.place(id)
+    if sys.exists(place) { return id }
+    let (folder, _) = sys.parts(place)
+    sys.make_folders(folder)?
+    let new = sys.beside(folder, "new")
+    sys.write_new(new, std.compress.deflate.deflate_zlib_level(all.view_of(), 1), 0o444)?
+    std.sys.Fs.rename(new, place)?
+    id
+}
+
+fn At.commit(a: At, id: str) -> Commit needs { Disk } fails { Unknown } {
+    let text = sys.text_of(a.of_kind(id, "commit")?)
+    let end: Option<u64> = try text.find("\n\n")
+    let head = known(end)?
+    let out = Commit { id: id.clone(), tree: "", parents: [], author: "", at: 0, text: text[head + 2..text.len()].clone() }
+    for line in text[0..head].clone().split("\n") {
+        if after(line, "tree ") is .Some(it) { out.tree = it }
+        if after(line, "parent ") is .Some(it) { out.parents.push(it) }
+        if after(line, "encoding ") is .Some(_) { fail Unknown {} }
+        if after(line, "author ") is .Some(it) {
+            let from: Option<u64> = try it.find(" <")
+            out.author = it[0..known(from)?].clone()
+        }
+        if after(line, "committer ") is .Some(it) {
+            let words = it.split(" ")
+            let at: Option<i64> = if words.len() < 2 { .None } else { try words[words.len() - 2].parse_i64() }
+            out.at = known(at)?
+        }
+    }
+    if a.cut()?.contains(id) { out.parents.clear() }
+    out
+}
+
+/// Those whose parents weren't fetched.
+fn At.cut(a: At) -> Vec<str> needs { Disk } fails { Unknown } {
+    let text: Option<Option<str>> = try sys.maybe_text("${a.all}/shallow")
+    (known(text)? ?? "").split("\n")
+}
+
+// ---- trees ----------------------------------------------------------------------------------------------------------
+
+/// What is right in it.
+fn At.tree(a: At, id: str) -> Vec<Entry> needs { Disk } fails { Unknown } {
+    let all = a.of_kind(id, "tree")?
+    let out: Vec<Entry> = []
+    let at = 0u64
+    while at < all.len() {
+        let mode = 0u32
+        while all[at] != ' ' {
+            mode = mode * 8 + (all[at] - '0').to_u32()
+            at += 1
+        }
+        let from = at + 1
+        at = from
+        while all[at] != 0 { at += 1 }
+        let id = std.text.to_hex(all.view_of()[at + 1..at + 21].to_vec())
+        out.push(Entry { name: sys.text_of(all.view_of()[from..at]), mode, id })
+        at += 21
+    }
+    out
+}
+
+/// All files in it, by their paths, in their order.
+fn At.files_of(a: At, id: str) -> Vec<Entry> needs { Disk } fails { Unknown } {
+    let out: Vec<Entry> = []
+    a.collects(id, "", mut out)?
+    out
+}
+
+fn At.collects(a: At, id: str, before: str, mut out: Vec<Entry>) needs { Disk } fails { Unknown } {
+    for one in a.tree(id)? {
+        if one.mode == FOLDER { a.collects(one.id, "$before${one.name}/", mut out)? } else { out.push(Entry { name: "$before${one.name}", mode: one.mode, id: one.id.clone() }) }
+    }
+}
+
+/// Of what is right in it.
+fn At.saves_tree(a: At, entries: Vec<Entry>) -> str needs { Disk } fails { Unknown, std.sys.IoError } {
+    let all = entries.clone()
+    all.sort_by { x, y => order(x, y) }
+    let out = std.bytes.Bytes.with_capacity(all.len() * 40)
+    for one in all {
+        out.push_str(octal(one.mode, 1))
+        out.push_byte(' ')
+        out.push_bytes(sys.bytes_of(one.name))
+        out.push_byte(0)
+        out.push_bytes(bytes_of(one.id)?)
+    }
+    a.saves("tree", out.view_of())?
+}
+
+/// A folder is sorted as if its name ended with a slash.
+fn order(x: Entry, y: Entry) -> std.Ordering {
+    let one = if x.mode == FOLDER { "${x.name}/" } else { x.name.clone() }
+    let other = if y.mode == FOLDER { "${y.name}/" } else { y.name.clone() }
+    before(one, other)
+}
+
+/// By their bytes.
+fn before(one: str, other: str) -> std.Ordering { std.text.cmp(one, other) }
+
+/// With the folders that these paths, which are sorted, need.
+fn At.saves_files(a: At, files: Vec<Entry>) -> str needs { Disk } fails { Unknown, std.sys.IoError } {
+    let here: Vec<Entry> = []
+    let at = 0u64
+    while at < files.len() {
+        let slash: Option<u64> = try files[at].name.find("/")
+        let .Some(end) = slash else {
+            here.push(files[at].clone())
+            at += 1
+            continue
+        }
+        let folder = files[at].name[0..end + 1].clone()
+        let inside: Vec<Entry> = []
+        while at < files.len() && files[at].name.starts_with(folder) {
+            inside.push(Entry { name: files[at].name[folder.len()..files[at].name.len()].clone(), mode: files[at].mode, id: files[at].id.clone() })
+            at += 1
+        }
+        here.push(Entry { name: folder[0..folder.len() - 1].clone(), mode: FOLDER, id: a.saves_files(inside)? })
+    }
+    a.saves_tree(here)?
+}
+
+fn octal(mode: u32, width: u64) -> str {
+    let digits: Vec<str> = []
+    let left = mode
+    while left > 0 || digits.len() < width {
+        digits.push("${left % 8}")
+        left /= 8
+    }
+    digits.reverse()
+    std.text.join(digits, "")
+}
+
+// ---- refs -----------------------------------------------------------------------------------------------------------
+
+/// HEAD is the worktree's own.
+fn At.ref_place(a: At, ref: str) -> str { if ref.starts_with("refs/") { "${a.all}/$ref" } else { "${a.own}/$ref" } }
+
+/// As it's written there: an id, or `ref: ` and another one.
+fn At.written(a: At, ref: str) -> Option<str> needs { Disk } fails { Unknown } {
+    let place = a.ref_place(ref)
+    if sys.kind(place) == .File {
+        let text: Option<str> = try sys.read_text(place)
+        return .Some(known(text)?.trim())
+    }
+    a.packed()?.get_cloned(ref)
+}
+
+fn At.packed(a: At) -> Map<str, str> needs { Disk } fails { Unknown } {
+    let text: Option<Option<str>> = try sys.maybe_text("${a.all}/packed-refs")
+    let out: Map<str, str> = Map.new()
+    for line in (known(text)? ?? "").split("\n") {
+        if line.len() > 41 && !line.starts_with("#") && !line.starts_with("^") { out.insert(line[41..line.len()].clone(), line[0..40].clone()) }
+    }
+    out
+}
+
+/// What it leads to at last.
+fn At.ref(a: At, ref: str) -> Option<str> needs { Disk } fails { Unknown } {
+    let .Some(said) = a.written(ref)? else { return .None }
+    if after(said, "ref: ") is .Some(next) { return a.ref(next)? }
+    if !is_id(said) { fail Unknown {} }
+    .Some(said)
+}
+
+/// All under `refs/` with their ids, sorted.
+fn At.refs(a: At) -> Vec<(str, str)> needs { Disk } fails { Unknown } {
+    let all = a.packed()?
+    for name in sys.all_in("${a.all}/refs") {
+        let ref = "refs/$name"
+        if name.ends_with(".lock") || sys.kind("${a.all}/$ref") != .File { continue }
+        // it can be gone by now
+        if a.ref(ref)? is .Some(id) { all.insert(ref, id) }
+    }
+    let out = all.entries()
+    out.sort_by { x, y => before(x.0, y.0) }
+    out
+}
+
+/// Nobody else changes it meanwhile. `id`: also `ref: ` and another one. None: it's removed.
+fn At.sets(a: At, ref: str, id: Option<str>, was: Option<Option<str>>) needs { Disk } fails { Unknown, std.sys.IoError } {
+    let place = a.ref_place(ref)
+    sys.make_folders(sys.parts(place).0)?
+    if sys.is_folder(place) { fail Unknown {} }
+    let lock = "$place.lock"
+    sys.write_new(lock, std.bytes.of_str("${id ?? ""}\n"), 0o644)?
+    errdefer forgets(lock)
+    if was is .Some(wanted) && a.ref(ref)? != wanted { fail Unknown {} }
+    if id.is_some() {
+        std.sys.Fs.rename(lock, place)?
+        return
+    }
+    if a.packed()?.contains(ref) { fail Unknown {} }
+    sys.remove_file(place)?
+    sys.remove_file(lock)?
+    // the folders that are empty now, but not the first two
+    let parts = ref.split("/")
+    let count = parts.len() - 1
+    while count > 2 {
+        let _ = try sys.remove_empty_folder("${a.all}/${std.text.join([parts[i].clone() for i in 0..count], "/")}")
+        count -= 1
+    }
+}
+
+fn forgets(file: str) needs { sys.Linux } { let _ = try sys.remove_file(file) }
+
+/// What a name such as `HEAD`, `swarm/epic-1`, `<id>^{tree}` or `main:a/file` stands for. None: nothing is there.
+fn At.named(a: At, name: str) -> Option<str> needs { Disk } fails { Unknown } {
+    if (try name.find(":")) is .Ok(at) {
+        let .Some(top) = a.named("${name[0..at]}^{tree}")? else { return .None }
+        return [one.id.clone() for one in a.entry(top, name[at + 1..name.len()].clone())?].get_cloned(0)
+    }
+    for kind in ["commit", "tree"] {
+        if up_to(name, "^{$kind}") is .Some(rest) {
+            let .Some(id) = a.named(rest)? else { return .None }
+            let it = a.thing(id)?
+            if it.kind == kind { return .Some(id) }
+            if it.kind == "commit" { return .Some(a.commit(id)?.tree) }
+            fail Unknown {}
+        }
+    }
+    for sign in ["^", "~", "@", "*", "?", "[", "\\", " "] { if name.contains(sign) { fail Unknown {} } }
+    if is_id(name) { return .Some(name.clone()) }
+    if name.is_empty() || name.starts_with("-") { fail Unknown {} }
+    if name == "HEAD" || name.starts_with("refs/") { return a.ref(name)? }
+    // what is no branch could be the beginning of an id
+    if a.ref("refs/tags/$name")? is .Some(id) { return .Some(id) }
+    .Some(known(a.ref("refs/heads/$name")?)?)
+}
+
+/// What is there in this tree. Nothing, or one.
+fn At.entry(a: At, top: str, path: str) -> Vec<Entry> needs { Disk } fails { Unknown } {
+    if path.is_empty() || path.starts_with("/") || path.starts_with(".") && path.starts_with("./") || path.ends_with("/") { fail Unknown {} }
+    let id = top.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let found = [one.clone() for one in a.tree(id)? if one.name == parts[i]]
+        if found.is_empty() || i + 1 == parts.len() { return [Entry { name: path.clone(), mode: one.mode, id: one.id.clone() } for one in found] }
+        if found[0].mode != FOLDER { return [] }
+        id = found[0].id.clone()
+    }
+    []
+}
+
+// ---- the index ------------------------------------------------------------------------------------------------------
+
+/// Sorted. Only what every entry has: whether a file has changed is told by what is in it.
+fn At.indexed(a: At) -> Vec<Entry> needs { Disk } fails { Unknown } {
+    if !sys.exists(a.index) { return [] }
+    let read: Option<Vec<u8>> = try sys.read(a.index)
+    let all = known(read)?
+    if all.len() < 32 || !std.bytes.starts_with(all, std.bytes.of_str("DIRC")) || std.bytes.load_u32_be(all, 4) != 2 { fail Unknown {} }
+    let out: Vec<Entry> = []
+    let at = 12u64
+    for _ in 0..std.bytes.load_u32_be(all, 8).to_u64() {
+        let mode = std.bytes.load_u32_be(all, at + 24)
+        let id = std.text.to_hex(all.view_of()[at + 40..at + 60].to_vec())
+        // one of several sides, or one that Git shall not look at
+        if all[at + 60] & 0xF0 != 0 || mode != FILE && mode != PROGRAM && mode != LINK { fail Unknown {} }
+        let end = at + 62
+        while all[end] != 0 { end += 1 }
+        out.push(Entry { name: sys.text_of(all.view_of()[at + 62..end]), mode, id })
+        at += (end - at + 8) / 8 * 8
+    }
+    // one that is in two files
+    if at + 4 < all.len() && std.bytes.eq(all.view_of()[at..at + 4], std.bytes.of_str("link")) { fail Unknown {} }
+    out
+}
+
+/// Git reads each file again, since it doesn't say when they were changed.
+fn At.indexes(a: At, files: Vec<Entry>) needs { Disk } fails { Unknown, std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(files.len() * 100 + 32)
+    out.push_str("DIRC")
+    out.push_u32_be(2)
+    out.push_u32_be(files.len().to_u32())
+    for one in files {
+        let from = out.len()
+        for _ in 0..6 { out.push_u32_be(0) }
+        out.push_u32_be(one.mode)
+        for _ in 0..3 { out.push_u32_be(0) }
+        out.push_bytes(bytes_of(one.id)?)
+        let name = sys.bytes_of(one.name)
+        out.push_u16_be(std.num.min(name.len(), 0xFFF).to_u16())
+        out.push_bytes(name)
+        out.push_byte(0)
+        while (out.len() - from) % 8 != 0 { out.push_byte(0) }
+    }
+    out.push_bytes(bytes_of(id_of(out.view_of()))?)
+    let lock = "${a.index}.lock"
+    sys.write_new(lock, out.view_of(), 0o644)?
+    errdefer forgets(lock)
+    std.sys.Fs.rename(lock, a.index)?
+}

@@ -1,0 +1,190 @@
+/// The loop of each project: it starts what the scheduler says, such as agents, tests and merges, and stops what isn't
+/// wanted.
+///
+/// One thread goes through the loops of all projects (`outer.loop`), and is the only one that starts anything. Each run and
+/// each merge is a `Job` with a thread of its own, and asks the core over the `run.Desk`.
+namespace swarm
+
+/// All that a thread needs from the program.
+pub bundle World = {
+    run.Docker, run.Turnstile, run.Voice, projects.accounts.Connected, hub.token.Shared, lite.web.Wire, lite.Sqlite, repo.Commands, repo.Facts
+    sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+}
+
+/// What everything that is done for a project needs.
+pub bundle Project = { World, run.Works, run.Contact }
+
+/// The way from the loop to its threads and back. `new`: one for each job, for whoever starts the threads.
+pub struct Lanes {
+    jobs: std.sync.Channel<Job>
+    new: std.sync.Channel<bool>
+    ended: std.sync.Channel<(str, u64)>
+    /// Is set when a thread has ended.
+    pub wakes: sys.Stop
+}
+
+pub fn Lanes.new(wakes: sys.Stop) -> Lanes {
+    Lanes { jobs: std.sync.Channel.unbounded<Job>(), new: std.sync.Channel.unbounded<bool>(), ended: std.sync.Channel.unbounded<(str, u64)>(), wakes }
+}
+
+/// No job may be left.
+pub fn Lanes.close(move l: Lanes) needs { sys.Linux, lite.Sqlite, std.sys.Fs, run.Docker } {
+    let Lanes { jobs, new, ended, .. } = move l
+    std.sync.Channel.close_drain(move jobs) { move job => job.let_go() }
+    std.sync.Channel.release(move new)
+    std.sync.Channel.release(move ended)
+}
+
+/// Then `Lanes.starts` returns once all that runs has ended.
+pub fn Lanes.no_more(l: Lanes) { std.sync.Channel.close(l.new) }
+
+/// Gives each job its thread, until `no_more`.
+pub fn Lanes.starts(l: Lanes) needs { World } {
+    scope {
+        let at_work: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while (try l.new.recv()) is .Ok(_) {
+            let count = at_work.len()
+            for i in 0..count { // those that have ended
+                let at = count - 1 - i // the last one first, so whatever takes its place was looked at
+                if at_work[at].is_finished() { (at_work.swap_remove(at) ?? continue).join_ok() }
+            }
+            at_work.push(fork { l.does_next() })
+        }
+        std.Vec.drain_with(move at_work) { move one => one.join_ok() }
+    }
+}
+
+priv fn Lanes.does_next(l: Lanes) needs { World } {
+    match l.jobs.try_recv() {
+        .Ok(job) => job.done(l)
+        .Err(_) => {}
+    }
+}
+
+/// What the threads of a project share beside its shop.
+pub struct Its {
+    g: hub.github.GitHub
+    contact: std.sync.Mutex<projects.outages.Contact>
+    /// Who answers short questions, for all projects.
+    lives: std.sync.Shared<run.Thinker>
+    /// Each run of an agent that goes on, by its number.
+    courses: std.sync.Mutex<Vec<(i64, std.sync.Shared<run.agent.Course>)>>
+    /// What a service has refused, by its key. The next start tries it again.
+    given_up: std.sync.Mutex<Set<str>>
+    /// The swarm's settings, with their history.
+    settings: repo.SettingsRepository
+}
+
+/// Whoever got a share of it gives that back.
+priv fn let_go(move its: std.sync.Shared<Its>) needs { sys.Linux, lite.Sqlite, std.sys.Fs, run.Docker } {
+    std.sync.Shared.release_with(move its) { move i =>
+        let Its { g, contact, lives, courses, given_up, .. } = move i
+        let _ = std.sync.Mutex.into_inner(move given_up)
+        g.close()
+        let _ = std.sync.Mutex.into_inner(move contact)
+        outer.requests.let_go(move lives)
+        std.Vec.drain_with(std.sync.Mutex.into_inner(move courses)) { move one =>
+            let (_, course) = move one
+            run.agent.let_go(move course)
+        }
+    }
+}
+
+fn Its.has_given_up(i: Its, key: str) -> bool { i.given_up.with { mut all => all.contains(key) } }
+
+fn Its.gives_up(i: Its, key: str) { i.given_up.with { mut all => let _ = all.insert(key.clone()) } }
+
+/// Doesn't wait for it. Nothing happens to one that has ended.
+fn Its.stops(i: Its, number: i64, ending: run.Ending) needs { sys.Linux } {
+    i.courses.with { mut all => for one in all { if one.0 == number { std.sync.Shared.with(one.1) { c => c.stop(ending) } } } }
+}
+
+/// It has decided how it ends, and that isn't a pause.
+fn Its.is_over(i: Its, number: i64) -> bool {
+    i.courses.with { mut all =>
+        for one in all { if one.0 == number { return std.sync.Shared.with(one.1) { c => if c.ending() is .Some(its) { !its.halts() } else { false } } } }
+        true
+    }
+}
+
+/// It has ended, and nobody asks about it any more.
+fn Its.forgets(i: Its, number: i64) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let gone = i.courses.with { mut all =>
+        for at in 0..all.len() { if all[at].0 == number { return (try all.swap_remove(at)).ok() } }
+        Option<(i64, std.sync.Shared<run.agent.Course>)>.None
+    }
+    match move gone {
+        .Some(one) => {
+            let (_, course) = move one
+            run.agent.let_go(move course)
+        }
+        .None => {}
+    }
+}
+
+/// What the last one needs that gives its share of a project back.
+bundle Closes = { sys.Linux, lite.Sqlite, std.sys.Fs, run.Docker }
+
+// ---- layers of a project --------------------------------------------------------------------------------------------
+
+/// What was noticed with everything that the services of the project were asked, by any of its threads.
+layer run.Contact.Of(move its: std.sync.Shared<Its>): run.Contact needs { Closes, std.sys.Clock } {
+    let i: std.sync.Shared<Its> = move its
+    defer let_go(move i)
+    fn noted(way: str, said: projects.outages.Said, service: Option<str>) -> () {
+        let now = std.sys.Clock.wall()
+        std.sync.Shared.with(i) { its => its.contact.with { mut c => c.noted(way, said, service, now) } }
+    }
+    fn now() -> projects.outages.Contact { std.sync.Shared.with(i) { its => its.contact.with { mut c => c.clone() } } }
+}
+
+/// Whoever says something says which project it's about, when there are several.
+layer run.Voice.Of(name: str, several: bool): run.Voice needs { run.Voice } {
+    fn say(line: str) -> () { run.Voice.say(if several { "$name: $line" } else { line }) }
+}
+
+/// What this employee does in other runs.
+layer roles.Beside.Of(move its: std.sync.Shared<Its>, employee: str): roles.Beside needs { Closes } {
+    let i: std.sync.Shared<Its> = move its
+    defer let_go(move i)
+    fn works() -> Vec<roles.AtWork> { std.sync.Shared.with(i) { its => its.works_of(employee) } }
+    fn has_ended(work: i64) -> bool { std.sync.Shared.with(i) { its => !(its.works_of(employee).any { one => one.work == work }) } }
+}
+
+fn Its.works_of(i: Its, employee: str) -> Vec<roles.AtWork> {
+    i.courses.with { mut all =>
+        let found: Vec<roles.AtWork> = []
+        for at in 0..all.len() {
+            let one: Option<roles.AtWork> = std.sync.Shared.with(all[at].1) { c =>
+                let .Work { ticket, work, .. } = c.facts.about else { return Option<roles.AtWork>.None }
+                if c.facts.run.employee.name != employee || c.ending().is_some() { return .None }
+                let folder: Option<str> = if c.checkout() is .Some(its) { .Some(its.folder.clone()) } else { .None }
+                .Some(roles.AtWork { work: work.id, ticket: ticket.clone(), folder, file: c.facts.run.file.clone() })
+            }
+            if one is .Some(its) { found.push(its.clone()) }
+        }
+        found
+    }
+}
+
+/// Each call opens the files of the merge requests for itself.
+layer roles.ci_agent.Requests.OfProject(move shop: std.sync.Shared<run.Shop>, move its: std.sync.Shared<Its>): roles.ci_agent.Requests needs { World, repo.Here, run.Contact } {
+    let s: std.sync.Shared<run.Shop> = move shop
+    defer run.let_go(move s)
+    let i: std.sync.Shared<Its> = move its
+    defer let_go(move i)
+    fn open(epic: i64, commit: str, base: str) -> () fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket } {
+        asks_there(s, i, .Open { epic, commit: commit.clone(), base: base.clone() })?
+    }
+    fn run_again(commit: str, names: Vec<str>) -> () fails { hub.Failed, lite.Refused } {
+        asks_there(s, i, .RunAgain { commit: commit.clone(), names: names.clone() }) catch {
+            hub.Failed.Unreachable { why } => fail hub.Failed.Unreachable { why: why.clone() }
+            repo.Failed.Git { why } => fail hub.refused(why)
+            store.facts.NoTicket { ticket } => fail hub.refused("there is no ticket $ticket")
+            lite.Refused { code, why, name } => fail lite.Refused { code, why, name }
+            repo.Failed.TookTooLong { why } | repo.Failed.Stopped { why } | repo.Failed.LedAway { why } | repo.Failed.NotCheckedOut { why } => fail hub.refused(why)
+            repo.Failed.Unreachable { why } | repo.Failed.SignInRefused { why, .. } | repo.Failed.Files { why } => fail hub.refused(why)
+            _ => ?
+        }
+    }
+}

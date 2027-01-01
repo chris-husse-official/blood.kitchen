@@ -1,0 +1,281 @@
+/// One run of a coder: what it's told, how it ends, and what is kept of it.
+namespace tests.running
+
+const FORGOT: str = "it stopped without handing in or asking, also after a reminder"
+const USED_UP: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+
+@tag("slow")
+test "after the reminder it can still hand in" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "echo one > one.txt\nnext turn\n$HAND_IN", nothing)?
+            assert t.end() == "handed_in: handed in" && t.ends(3) == ["handed_in"]
+            let asked = t.requests()
+            assert asked.len() == 2 && asked[0].contains("# Task 3") && asked[1].starts_with("You stopped, but nothing is handed in yet.")
+            assert t.b.state(3) == "code_review" && t.b.all("SELECT cost FROM run WHERE ticket = 3") == ["0.5"]
+            assert t.said() == ["task 3: handed in"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "an agent that forgets is reminded once" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "echo one > one.txt\nnext turn\ntrue\nnext turn\necho never", nothing)?
+            assert t.end() == "failed: $FORGOT" && t.ends(3) == ["failed"] && t.requests().len() == 2
+            assert !t.heard().contains("never") && t.b.all("SELECT text FROM result WHERE kind = 'failure'") == [FORGOT]
+        }?
+    } }
+}
+
+@tag("slow")
+test "an agent that stays after its hand-in is stopped" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "echo one > one.txt\n$HAND_IN\nsleep 1000", { c =>
+                is_noted(c, "It's handed in.")
+                std.sim.ClockCtrl.advance(20 * 1000000000)
+                run.rests(400)
+                is_open(c) // it has 30 seconds to end its turn
+                std.sim.ClockCtrl.advance(11 * 1000000000)
+            })?
+            assert t.ends(3) == ["handed_in"] && t.b.state(3) == "code_review"
+        }?
+    } }
+}
+
+@tag("slow")
+test "[R11.4-1] everything a run did is kept" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            let first = "echo one > one.txt; echo the first line\necho the last line\n"
+            let how = ["handed_in", "failed", "interrupted"]
+            let last = [HAND_IN.clone(), "true", WAITS.clone()]
+            for i in [1u64, 2, 0] {
+                t.runs("coder", 3, "$first${last[i]}", { c => if i == 2 {
+                    is_begun(c)
+                    c.stop(run.interrupted("the swarm was stopped", .Stopped))
+                } })?
+                assert t.heard().contains("the first line") && t.heard().contains("the last line")
+                assert t.end().starts_with("${how[i]}: ")
+            }
+            assert t.ends(3) == ["failed", "interrupted", "handed_in"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "a sign-in never reaches the file" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.secret = "a \"secret\" of Ada"
+            t.runs("coder", 3, "echo \"it is $$SCRIPTED_SIGN_IN\"\necho one > one.txt\nswarm ask owner \"Is $$SCRIPTED_SIGN_IN right?\"", nothing)?
+            assert t.ends(3) == ["asked"]
+            let kept = sys.read_text(t.file())?
+            assert t.heard().contains("it is •••") && !kept.contains("of Ada")
+            assert t.b.all("SELECT text FROM result WHERE kind = 'question'") == ["Is ••• right?"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "[R11.2-3] a run that takes too long is stopped" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "echo half > half.txt\n$WAITS", { c =>
+                is_begun(c)
+                tests.suites.later(59)
+                goes_on_still(c)
+                tests.suites.later(2)
+            })?
+            assert t.end() == "failed: the time was up after 60 minutes"
+            assert t.b.all("SELECT text FROM result WHERE kind = 'failure'") == ["the time was up after 60 minutes"]
+            t.runs("coder", 3, HAND_IN, nothing)?
+            assert t.requests()[0].contains("the time was up after 60 minutes")
+            assert t.b.m.files(t.b.all("SELECT sha FROM result WHERE kind = 'commit'")[0]).contains("half.txt")
+        }?
+    } }
+}
+
+@tag("slow")
+test "waiting for a slot doesn't count, and the agent sees who held it" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            let its = t.b.home()
+            let noted = std.path.join(its.of.holders(), "check/1.holder")
+            sys.make_folders(sys.parts(noted).0)?
+            let lock = std.path.join(its.of.slots(), "check/1.lock")
+            t.runs("coder", 3, "echo one >> one.txt\n$WAITS\nswarm check\n$HAND_IN", { c =>
+                is_begun(c)
+                sys.write(noted, std.bytes.of_str("default, web, task 9")) ?? ()
+                let mine = sys.Lock.take(lock, true) ?? .None
+                goes(c)
+                is_noted(c, "\"swarm\": \"waiting\"")
+                tests.suites.later(90)
+                goes_on_still(c)
+                gives_back(move mine)
+            })?
+            assert t.end() == "handed_in: handed in"
+            assert t.heard().contains("$$ swarm check\nwaiting for a slot of check, held by another project\n\nCheck passed.")
+            assert t.heard().split("waiting for a slot").len() == 2 // the next command didn't wait
+            assert (std.num.parse_f64(t.b.all("SELECT waited FROM gate_run WHERE ticket = 3 ORDER BY id")[0]) ?? 0.0) >= 5400.0
+        }?
+    } }
+}
+
+/// But not the name of another project and its ticket.
+@tag("slow")
+test "the agent sees who held the slot" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        for (holder, seen) in [
+            ("default, shop, task 9", "default, shop, task 9"), ("default, web, task 9", "another project"), ("other, shop, task 9", "another project")
+            ("default, shop-2, task 9", "another project")
+            ("other, task 9", "another project") // as a version before wrote it
+        ] {
+            for command in ["swarm check", HAND_IN] {
+                there { mut t =>
+                    let its = t.b.home()
+                    let noted = std.path.join(its.of.holders(), "check/1.holder")
+                    sys.make_folders(sys.parts(noted).0)?
+                    t.runs("coder", 3, "echo one >> one.txt\n$WAITS\n$command\n$HAND_IN", { c =>
+                        is_begun(c)
+                        sys.write(noted, std.bytes.of_str(holder)) ?? ()
+                        let mine = sys.Lock.take(std.path.join(its.of.slots(), "check/1.lock"), true) ?? .None
+                        goes(c)
+                        is_noted(c, "\"swarm\": \"waiting\"")
+                        gives_back(move mine)
+                    })?
+                    assert t.end() == "handed_in: handed in"
+                    let passed = if command == "swarm check" { "Check passed." } else { "It's handed in." }
+                    let wanted = "$$ $command\nwaiting for a slot of check, held by $seen\n\n$passed"
+                    if !t.heard().contains(wanted) { std.test.assert_eq_str(holder, t.heard(), wanted) }
+                    assert t.heard().split("waiting for a slot").len() == 2
+                }?
+            }
+        }
+    } }
+}
+
+@tag("slow")
+test "check prints a lot" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            // the log has everything, and the agent the end of it
+            sys.write(std.path.join(t.root, "own/just"), std.bytes.of_str("#!/bin/sh\nseq 1 100000; test ! -e bad\n"))?
+            t.runs("coder", 3, "echo > bad\nswarm check\nrm bad\necho one > one.txt\n$HAND_IN", nothing)?
+            assert t.end() == "handed_in: handed in"
+            assert t.heard().contains("(the last 200 of 100001 lines, 99801 came before)\n99802\n") && !t.heard().contains("\n99801\n")
+            assert sys.read_text(std.path.join(t.b.home().gates(), "3-1.log"))?.lines().len() == 100002
+        }?
+    } }
+}
+
+@tag("slow")
+test "an error that nobody knows is a failed try" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "fail {\"code\": -32603, \"message\": \"Something new\"}", nothing)?
+            assert t.end() == "failed: the agent broke, with exit code 1. The end of its file says more"
+            assert t.requests().len() == 1 && sys.read_text(t.file())?.contains("Something new")
+        }?
+    } }
+}
+
+@tag("slow")
+test "an agent that dies in the middle of a line is tried again" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            let dies = "printf '{\"jsonrpc\": \"2.0\", \"method\": \"session/upd' > /proc/$$PPID/fd/1; kill -9 $$PPID"
+            t.runs("coder", 3, "echo half > half.txt\n$dies", nothing)?
+            assert t.ends(3) == ["failed"] && sys.read_text(t.file())?.contains("{\"output\": ${std.json.encode("{\"jsonrpc\": \"2.0\", \"method\": \"session/upd")}}")
+            t.runs("coder", 3, HAND_IN, nothing)?
+            assert t.b.m.files(t.b.all("SELECT sha FROM result WHERE kind = 'commit'")[0]).contains("half.txt")
+        }?
+    } }
+}
+
+@tag("slow")
+test "what others write on the ticket meanwhile is said once" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            let shop = std.sync.Shared.share(t.b.shop)
+            defer run.let_go(move shop)
+            t.runs("coder", 3, "echo one > one.txt\n$WAITS\nswarm check\nswarm check\n$HAND_IN", { c =>
+                is_begun(c)
+                writes(shop)
+                goes(c)
+            })?
+            assert t.end() == "handed_in: handed in"
+            let parts = t.heard().split("This was written on task 3 while you're working on it.")
+            assert parts.len() == 2 && parts[1].contains("Make it blue") && parts[0].contains("Check passed.")
+        }?
+    } }
+}
+
+@tag("slow")
+test "a session that was halted goes on in another container" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            let lines = "echo one >> one\ntouch \"$$HOME/of-the-first\"\n$USED_UP\nls -a \"$$HOME\"\necho two >> one\n$HAND_IN"
+            t.runs("coder", 3, lines, nothing)?
+            assert t.end() == "interrupted: its account is used up" && t.b.state(3) == "in_progress"
+            assert sys.read_text(std.path.join(t.root, "refused"))? == "scripted: You've hit your session limit\n"
+            assert sys.names_in(std.path.join(t.kept(), "home"))? == [".acpx", ".claude"]
+            let before = t.kept()
+            t.goes_on("coder", 3, nothing)?
+            assert t.end() == "handed_in: handed in" && t.ends(3) == ["interrupted", "handed_in"] && !sys.exists(before)
+            assert t.requests().len() == 1 && t.requests()[0].starts_with(run.halting.PAUSED)
+            assert !t.heard().contains("of-the-first") && t.b.all("SELECT count(*) FROM result WHERE kind = 'failure'") == ["0"]
+            assert t.b.m.show(["show", "${t.b.all("SELECT sha FROM result WHERE kind = 'commit'")[0]}:one"]) == "one\ntwo"
+        }?
+    } }
+}
+
+@tag("slow")
+test "a session that the agent lost starts over" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "echo one >> one\n$USED_UP\nsleep 600", nothing)?
+            for file in sys.names_in(std.path.join(t.kept(), "home/.claude/projects"))? { sys.remove_file(std.path.join(t.kept(), "home/.claude/projects/$file"))? }
+            t.goes_on("coder", 3, nothing)?
+            assert t.end().starts_with("interrupted: its session couldn't be continued, so the work starts over: the agent ")
+            t.runs("coder", 3, "echo two >> one\n$HAND_IN", nothing)?
+            assert t.ends(3) == ["interrupted", "interrupted", "handed_in"] && t.b.all("SELECT count(*) FROM result WHERE kind = 'failure'") == ["0"]
+        }?
+    } }
+}
+
+@tag("slow")
+test "a gate goes on for a session that is halted, which hears of it" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            t.runs("coder", 3, "echo one > one.txt; touch slow\nswarm check\nrm -f begun\n$HAND_IN", { c =>
+                is_begun(c)
+                c.stop(run.halted())
+                run.rests(600)
+                goes(c)
+            })?
+            assert t.end() == "interrupted: its account is used up"
+            t.goes_on("coder", 3, nothing)?
+            assert t.requests()[0].contains("What ran on meanwhile has ended:\n\n`check` passed on the files as they were when it began.")
+            assert t.end() == "handed_in: handed in"
+        }?
+    } }
+}
+
+@tag("slow")
+test "a run whose ticket is cancelled is over" {
+    provide { tests.suites.Stage } { provide { std.sim.SimClockStore(), lite.Sqlite, repo.Usual } {
+        there { mut t =>
+            let shop = std.sync.Shared.share(t.b.shop)
+            defer run.let_go(move shop)
+            t.runs("coder", 3, "echo one > one.txt\n$WAITS\n$HAND_IN\necho never", { c =>
+                is_begun(c)
+                cancels(shop)
+                goes(c)
+            })?
+            assert t.end() == "interrupted: the ticket has moved on" && !t.heard().contains("never")
+        }?
+    } }
+}

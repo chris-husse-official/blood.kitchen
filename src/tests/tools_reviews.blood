@@ -1,0 +1,710 @@
+/// The owner's review of changed screens: which pictures a branch changes, what a round shows, what comes of its answers,
+/// and that nothing gets into main that the owner hasn't seen. A real Git with Git LFS.
+namespace tests.tools_reviews
+
+pub const NAMES: str = "button--main button--plain sidebar--empty"
+
+/// `main` has three pictures, and the branch `feature/look` starts there. Pictures are only words here: nobody looks
+/// inside.
+const CREATE: str = """
+    set -eu
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git init --quiet --bare --initial-branch=main origin.git
+    git init --quiet --initial-branch=main project
+    cd project
+    git config user.name Owner
+    git config user.email owner@example.com
+    git remote add origin "file://$$PWD/../origin.git"
+    git lfs install --local >/dev/null
+    printf 'web/pictures/*.png filter=lfs diff=lfs merge=lfs -text\\n' >.gitattributes
+    printf '.cache/\\n' >.gitignore
+    mkdir -p web/pictures
+    for story in $NAMES; do printf 'PNG %s on main\\n' "$$story" >web/pictures/$$story.png; done
+    git add --all
+    git commit --quiet -m first
+    git push --quiet origin main
+    git switch --quiet --create feature/look
+    """
+
+pub struct Repo { pub root: str }
+
+pub fn Repo.create(folder: str) -> Repo needs { tools.Machine } fails { tools.Failed } {
+    let _ = tools.answer(tools.command(["sh", "-c", CREATE], folder))?
+    Repo { root: std.path.join(folder, "project") }
+}
+
+pub fn Repo.sh(r: Repo, script: str) needs { tools.Machine } fails { tools.Failed } {
+    let whole = "set -eu\nexport GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n$script"
+    let _ = tools.answer(tools.command(["sh", "-c", whole], r.root))?
+}
+
+pub fn Repo.picture(r: Repo, story: str) -> str { std.path.join(r.root, "web/pictures/$story.png") }
+
+pub fn Repo.draw(r: Repo, story: str, look: str) needs { std.sys.Fs } fails { tools.Failed } { tools.write(r.picture(story), "PNG $look\n")? }
+
+pub fn name_of(look: str) -> str { tools.stamp.hash(std.bytes.of_str("PNG $look\n")) }
+
+pub fn on_main(story: str) -> Option<str> { .Some(name_of("$story on main")) }
+
+priv fn Repo.commit(r: Repo) needs { tools.Machine } fails { tools.Failed } { r.sh("git add --all; git commit --quiet --allow-empty -m change")? }
+
+/// The branch keeps its own pictures.
+priv fn Repo.change_on_main_and_rebase(r: Repo, story: str) needs { tools.Machine } fails { tools.Failed } {
+    r.commit()?
+    r.sh("""
+        git switch --quiet main
+        printf 'PNG changed on main\\n' >web/pictures/$story.png
+        git commit --quiet --all -m theirs
+        git push --quiet origin main
+        git switch --quiet feature/look
+        git rebase --quiet -X theirs main
+        """)?
+}
+
+/// As after a checkout without the pictures: there are only pointers.
+priv fn Repo.forget_lfs(r: Repo) needs { tools.Machine } fails { tools.Failed } {
+    r.sh("""
+        git lfs uninstall --local >/dev/null
+        rm web/pictures/*.png
+        git -c filter.lfs.required=false checkout -- web/pictures
+        rm -r .git/lfs/objects
+        """)?
+}
+
+pub fn json(text: str) -> std.json.Value { tools.json.parse(text) ?? .Null }
+
+/// The stories in a list of objects.
+priv fn stories(all: std.json.Value, key: str) -> Vec<str> { [tools.json.text(one, "story") for one in tools.json.list(all, key)] }
+
+/// Verdicts for all that have none: expected, in no group.
+pub fn Repo.judge(r: Repo) needs { tools.Machine } fails { tools.Failed } {
+    let entries = ["{\"story\": \"$story\", \"bucket\": \"expected\", \"reason\": \"It was asked for\", \"group\": null}" for story in r.to_judge()?]
+    let _ = tools.reviews.judge(r.root, json("[${std.text.join(entries, ", ")}]"))?
+}
+
+priv fn Repo.to_judge(r: Repo) -> Vec<str> needs { tools.Machine } fails { tools.Failed } { stories(tools.reviews.prepare(r.root)?, "to_judge") }
+
+pub fn approved() -> tools.reviews.Answer { tools.reviews.Answer { answer: "approved", comment: "", group: .None } }
+
+priv fn commented(comment: str, group: Option<str> = .None) -> tools.reviews.Answer { tools.reviews.Answer { answer: "commented", comment: comment.clone(), group: group.clone() } }
+
+/// What the page gets.
+priv fn Repo.page(r: Repo) -> std.json.Value needs { tools.Machine } fails { tools.Failed } { tools.reviews.review(tools.reviews.current(r.root)?)? }
+
+priv fn Repo.screen(r: Repo, story: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    for one in tools.json.list(r.page()?, "screens") { if tools.json.text(one, "story") == story { return one.clone() } }
+    .Null
+}
+
+/// As the page does: for the pictures it shows.
+priv fn Repo.answer(r: Repo, stories: Vec<str>, answer: Option<tools.reviews.Answer>) needs { tools.Machine } fails { tools.Failed, tools.reviews.Late } {
+    let page = r.page()?
+    let shown = tools.json.list(page, "screens")
+    for closed in tools.json.list(page, "closed") { shown.append_cloned(tools.json.list(closed, "screens")) }
+    let pairs = [tools.reviews.pair_in(one) for one in shown if stories.contains(tools.json.text(one, "story"))]
+    tools.reviews.answer(tools.reviews.current(r.root)?, pairs, answer)?
+}
+
+/// A whole round, where all others are approved. Its findings: each comment behind its stories.
+priv fn Repo.review(r: Repo, answers: Vec<(str, tools.reviews.Answer)>) -> Vec<str> needs { tools.Machine } fails { tools.Failed, tools.reviews.Late } {
+    r.judge()?
+    for story in stories(r.page()?, "screens") {
+        let its = approved()
+        for one in answers { if one.0 == story { its = one.1.clone() } }
+        r.answer([story.clone()], .Some(its))?
+    }
+    assert tools.reviews.done(tools.reviews.current(r.root)?)?.is_empty()
+    r.findings()?
+}
+
+priv fn Repo.findings(r: Repo) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    ["${std.text.join(tools.json.texts(one, "stories"), " ")}: ${tools.json.text(one, "comment")}" for one in tools.json.list(tools.reviews.finish(r.root)?, "findings")]
+}
+
+priv fn Repo.changed(r: Repo) -> Vec<tools.changes.Pair> needs { tools.Machine } fails { tools.Failed } { tools.changes.changed(r.root)? }
+
+priv fn Repo.open(r: Repo) -> Vec<str> needs { tools.Machine } fails { tools.Failed } { [one.story.clone() for one in tools.reviews.open_pairs(r.root)?] }
+
+priv fn Repo.close(r: Repo, stories: Vec<str>, outcome: str) needs { tools.Machine } fails { tools.Failed } { let _ = tools.reviews.close(r.root, stories, outcome)? }
+
+/// Why this is refused. Empty: it isn't.
+priv fn Repo.why_not(r: Repo, what: str, more: str = "") -> str needs { tools.Machine } {
+    try {
+        match what {
+            "prepare" => { let _ = tools.reviews.prepare(r.root)? }
+            "finish" => { let _ = tools.reviews.finish(r.root)? }
+            "judge" => { let _ = tools.reviews.judge(r.root, json(more))? }
+            "changed" => { let _ = r.changed()? }
+            "picture" => { let _ = tools.changes.picture(r.root, more)? }
+            "approvals" => { let _ = tools.reviews.approvals(r.root)? }
+            _ => { let _ = tools.reviews.close(r.root, more.split(" "), what)? }
+        }
+        ""
+    } catch { tools.Failed { why } => why }
+}
+
+priv fn pair(story: str, before: Option<str>, after: Option<str>) -> tools.changes.Pair { tools.changes.Pair { story: story.clone(), before: before.clone(), after: after.clone() } }
+
+// ---- which pictures a branch changes --------------------------------------------------------------------------------
+
+@tag("slow")
+test "changed, new and removed pictures are listed by story" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            assert r.changed()?.is_empty()
+            r.draw("sidebar--empty", "wider")?
+            r.draw("frame--open", "new")?
+            tools.remove(r.picture("button--main"))?
+            let expected = [
+                pair("button--main", on_main("button--main"), .None), pair("frame--open", .None, .Some(name_of("new")))
+                pair("sidebar--empty", on_main("sidebar--empty"), .Some(name_of("wider")))
+            ]
+            assert r.changed()? == expected // before the commit
+            r.commit()?
+            assert r.changed()? == expected // and after it
+        }?
+    }
+}
+
+@tag("slow")
+test "a renamed story is one removed and one new" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.sh("mv web/pictures/button--main.png web/pictures/button--primary.png")?
+            assert r.changed()? == [pair("button--main", on_main("button--main"), .None), pair("button--primary", .None, on_main("button--main"))]
+        }?
+    }
+}
+
+@tag("slow")
+test "what others changed on main since is not listed" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.commit()?
+            r.sh("git switch --quiet main; echo theirs >web/pictures/sidebar--empty.png; git commit --quiet --all -m theirs; git push --quiet origin main; git switch --quiet feature/look")?
+            assert [one.story.clone() for one in r.changed()?] == ["button--main"]
+        }?
+    }
+}
+
+@tag("slow")
+test "pictures are known and fetched when there are only pointers" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.commit()?
+            let before = r.changed()?
+            r.forget_lfs()?
+            assert tools.text_in(r.picture("button--main"))?.starts_with("version https://git-lfs")
+            assert r.changed()? == before && before == [pair("button--main", on_main("button--main"), .Some(name_of("ours")))]
+            assert std.text.from_utf8_lossy(tools.changes.picture(r.root, on_main("button--main") ?? "")?) == "PNG button--main on main\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "pictures come from the working tree or from Git LFS" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "not committed")?
+            for look in ["not committed", "button--main on main"] { assert std.text.from_utf8_lossy(tools.changes.picture(r.root, name_of(look))?) == "PNG $look\n" }
+            assert r.why_not("picture", name_of("never drawn")).contains("no picture")
+            r.sh("git update-ref -d refs/remotes/origin/main")?
+            assert r.why_not("changed").contains("origin/main")
+        }?
+    }
+}
+
+// ---- nothing gets into main that the owner hasn't seen --------------------------------------------------------------
+
+@tag("slow")
+test "an approval holds only for exactly these two pictures" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            assert tools.reviews.approvals(r.root)?.is_empty()
+            r.draw("button--main", "ours")?
+            let lines = tools.reviews.approvals(r.root)?
+            assert lines[1] == "  button--main" && lines[lines.len() - 1] == "They need the owner's review: /review-screens"
+            r.review([])?
+            assert r.open()?.is_empty()
+            r.draw("button--main", "changed since")?
+            assert r.open()? == ["button--main"]
+            r.draw("button--main", "ours")?
+            r.change_on_main_and_rebase("button--main")?
+            assert r.open()? == ["button--main"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a comment counts only once it is closed, and not for a picture that was undone" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.draw("button--plain", "ours")?
+            r.review([("button--main", commented("Too dark")), ("button--plain", commented("Why?"))])?
+            assert r.open()? == ["button--main", "button--plain"]
+            r.close(["button--plain"], "It follows the theme")?
+            assert r.open()? == ["button--main"]
+            r.draw("button--main", "button--main on main")?
+            r.close(["button--main"], "It's as before")?
+            assert r.open()?.is_empty()
+            r.draw("button--main", "ours")?
+            assert r.open()? == ["button--main"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a branch without a name is checked too, and without the pictures of main" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.review([])?
+            r.commit()?
+            r.sh("git switch --quiet --detach")?
+            assert r.open()?.is_empty()
+            r.draw("sidebar--empty", "ours too")?
+            r.commit()?
+            r.forget_lfs()?
+            assert r.open()? == ["sidebar--empty"] && !sys.exists(std.path.join(r.root, ".git/lfs/objects"))
+        }?
+    }
+}
+
+@tag("slow")
+test "nothing is open on main" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.commit()?
+            r.sh("git switch --quiet main; git merge --quiet feature/look")?
+            assert r.open()? == ["button--main"] // merged, but not on origin yet
+            r.sh("git push --quiet origin main")?
+            assert r.open()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "a broken file is named" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            let file = std.path.join(r.root, "docs/reviews/screens/other.json")
+            tools.make_folders(sys.parts(file).0)?
+            for content in ["{", "[]", "{\"verdicts\": [], \"answers\": [{\"story\": \"a\"}]}"] {
+                tools.write(file, content)?
+                assert r.why_not("approvals").contains("docs/reviews/screens/other.json")
+            }
+        }?
+    }
+}
+
+// ---- verdicts -------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a verdict is asked for once for the same two pictures" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.draw("sidebar--empty", "ours too")?
+            assert r.to_judge()? == ["button--main", "sidebar--empty"]
+            r.judge()?
+            assert r.to_judge()?.is_empty()
+            r.draw("button--main", "ours, again")?
+            assert r.to_judge()? == ["button--main"]
+            r.judge()?
+            r.change_on_main_and_rebase("sidebar--empty")?
+            assert r.to_judge()? == ["sidebar--empty"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a verdict is known from the branch alone" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.review([("button--main", commented("Too dark"))])?
+            tools.remove(tools.reviews.current(r.root)?)?
+            let prepared = tools.reviews.prepare(r.root)?
+            assert tools.json.number(prepared, "round") == 2 && tools.json.list(prepared, "to_judge").is_empty() && tools.json.number(prepared, "expected") == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "the pictures to judge are files" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("frame--open", "new")?
+            r.draw("button--main", "ours")?
+            let all = tools.json.list(tools.reviews.prepare(r.root)?, "to_judge")
+            assert all.len() == 2 && tools.json.text(all[0], "story") == "button--main" && tools.json.field(all[1], "before").is_null()
+            for one in [(tools.json.text(all[0], "before"), "button--main on main"), (tools.json.text(all[0], "after"), "ours"), (tools.json.text(all[1], "after"), "new")] {
+                assert one.0.ends_with("/.cache/reviews/feature-look/1/pictures/${name_of(one.1)}.png") && tools.text_in(one.0)? == "PNG ${one.1}\n"
+            }
+        }?
+    }
+}
+
+/// A verdict, with other fields than usual.
+priv fn verdict(story: str, other: str = "") -> str {
+    let bucket = if other.contains("\"bucket\"") { "" } else { "\"bucket\": \"expected\", " }
+    let reason = if other.contains("\"reason\"") { "" } else { "\"reason\": \"Asked for\", " }
+    let more = if other.is_empty() { "" } else { ", $other" }
+    "{$bucket$reason\"story\": \"$story\"$more}"
+}
+
+@tag("slow")
+test "verdicts that are not complete are refused, and the counts follow the others" {
+    let (main, side) = (verdict("button--main"), verdict("sidebar--empty"))
+    let cases: Vec<(str, str)> = [
+        ("[$main]", "sidebar--empty has no verdict"), ("[$main, ${verdict("sidebar--empty", "\"bucket\": \"fine\"")}]", "not fine")
+        ("[$main, ${verdict("sidebar--empty", "\"reason\": \" \"")}]", "sidebar--empty has no reason")
+        ("[$main, $side, ${verdict("gone")}]", "gone isn't in this round")
+        ("[$main, ${verdict("sidebar--empty", "\"after\": \"${name_of("another")}\"")}]", "other pictures")
+        ("[$main, ${verdict("sidebar--empty", "\"group\": \" \"")}]", "The group of sidebar--empty")
+        ("[$main, $main, $side]", "button--main has two verdicts"), ("{\"button--main\": \"expected\"}", "list"), ("[\"button--main\"]", "story")
+    ]
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.draw("sidebar--empty", "ours too")?
+            assert r.to_judge()?.len() == 2
+            for one in cases { assert r.why_not("judge", one.0).contains(one.1) }
+            assert r.to_judge()? == ["button--main", "sidebar--empty"]
+            let judged = tools.reviews.judge(r.root, json("[${verdict("button--main", "\"group\": \"Accent\"")}, ${verdict("sidebar--empty", "\"bucket\": \"unexpected\"")}]"))?
+            assert tools.json.line(judged) == "{\"round\": 1, \"unexpected\": 1, \"expected\": 1}"
+            assert tools.json.text(r.screen("button--main")?, "group") == "Accent"
+        }?
+    }
+}
+
+// ---- answers --------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the page gets everything about a screen" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            let index = std.path.join(r.root, ".cache/website/storybook/index.json")
+            tools.make_folders(sys.parts(index).0)?
+            tools.write(index, "{\"entries\": {\"button--main\": {\"type\": \"story\", \"id\": \"button--main\", \"title\": \"Button\", \"name\": \"Main\"}}}")?
+            r.draw("button--main", "ours")?
+            tools.remove(r.picture("sidebar--empty"))?
+            r.judge()?
+            let page = r.page()?
+            assert tools.json.line(page).starts_with("{\"branch\": \"feature/look\", \"round\": 1, \"finished\": false, \"screens\": [")
+            assert tools.json.list(page, "closed").is_empty()
+            let wanted = """
+                {"story": "button--main", "title": "Button › Main", "before": "${name_of("button--main on main")}", "after": "${name_of("ours")}", "bucket": "expected", "reason": "It was asked for", "group": null, "earlier": null, "answer": null}
+                """
+            assert tools.json.line(r.screen("button--main")?) == wanted.trim()
+            assert tools.json.text(r.screen("sidebar--empty")?, "title") == "Sidebar › Empty" // no longer in the Storybook
+        }?
+    }
+}
+
+@tag("slow")
+test "both screens of a renamed story can be approved" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.sh("mv web/pictures/sidebar--empty.png web/pictures/sidebar--nothing.png")?
+            r.judge()?
+            assert tools.json.field(r.screen("sidebar--empty")?, "after").is_null() && tools.json.field(r.screen("sidebar--nothing")?, "before").is_null()
+            r.answer(["sidebar--empty", "sidebar--nothing"], .Some(approved()))?
+            assert tools.reviews.done(tools.reviews.current(r.root)?)?.is_empty()
+            assert r.findings()?.is_empty() && r.open()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "an answer can be changed and taken back until done" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.judge()?
+            let round = tools.reviews.current(r.root)?
+            r.answer(["button--main"], .Some(approved()))?
+            r.answer(["button--main"], .Some(commented("Too dark")))?
+            assert tools.json.text(tools.json.field(r.screen("button--main")?, "answer"), "comment") == "Too dark"
+            r.answer(["button--main"], .None)?
+            assert tools.reviews.done(round)? == ["button--main"]
+            r.answer(["button--main"], .Some(approved()))?
+            assert tools.reviews.done(round)?.is_empty()
+            let is_late = try {
+                r.answer(["button--main"], .None)?
+                false
+            } catch {
+                tools.reviews.Late { done, .. } => done
+                tools.Failed { .. } => false
+            }
+            assert is_late && tools.json.flag(r.page()?, "finished")
+        }?
+    }
+}
+
+@tag("slow")
+test "an answer for a screen that is not shown is refused" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.judge()?
+            let shown = r.changed()?[0].clone()
+            let cases: Vec<Vec<tools.changes.Pair>> = [[], [shown.clone(), pair("button--plain", .None, .None)], [shown.clone(), pair("button--main", .None, .Some("gone"))]]
+            for pairs in cases {
+                let is_refused = try {
+                    tools.reviews.answer(tools.reviews.current(r.root)?, pairs, .Some(approved()))?
+                    false
+                } catch {
+                    tools.reviews.Late { done, .. } => !done
+                    tools.Failed { .. } => true
+                }
+                assert is_refused && tools.json.field(r.screen("button--main")?, "answer").is_null()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an answer stays while its pictures are the same, and never counts for later ones" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.draw("sidebar--empty", "ours too")?
+            r.judge()?
+            r.answer(["button--main", "sidebar--empty"], .Some(approved()))?
+            r.draw("sidebar--empty", "changed since")?
+            r.judge()?
+            assert tools.json.number(r.page()?, "round") == 1
+            assert !tools.json.field(r.screen("button--main")?, "answer").is_null() && tools.json.field(r.screen("sidebar--empty")?, "answer").is_null()
+            let round = tools.reviews.current(r.root)?
+            assert tools.reviews.done(round)? == ["sidebar--empty"]
+            r.answer(["sidebar--empty"], .Some(commented("Too dark")))?
+            assert tools.reviews.done(round)?.is_empty() && r.findings()? == ["sidebar--empty: Too dark"]
+            let saved = tools.reviews.read_saved(tools.reviews.saved_file(r.root)?)?
+            assert [(one.pair.after.clone(), one.answer.answer.clone()) for one in saved.answers] == [(.Some(name_of("ours")), "approved"), (.Some(name_of("changed since")), "commented")]
+        }?
+    }
+}
+
+@tag("slow")
+test "a round is only finished once the owner is done" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.judge()?
+            assert r.why_not("finish").contains("isn't done")
+            r.answer(["button--main"], .Some(commented("Too dark")))?
+            let _ = tools.reviews.done(tools.reviews.current(r.root)?)?
+            assert r.why_not("prepare").contains("finish") // the answers would be passed over
+            assert r.findings()? == ["button--main: Too dark"]
+            assert r.findings()? == ["button--main: Too dark"] // a session that was interrupted can ask again
+        }?
+    }
+}
+
+@tag("slow")
+test "the file of the branch has one entry per line" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("sidebar--empty", "ours too")?
+            r.draw("button--main", "ours")?
+            r.review([("button--main", commented("Zu dunkel, „so“ nicht"))])?
+            let lines = tools.text_in(std.path.join(r.root, "docs/reviews/screens/feature-look.json"))?.lines()
+            let (before, after) = (name_of("button--main on main"), name_of("ours"))
+            assert lines.len() == 10 && lines[0] == "{" && lines[1] == "\"verdicts\": [" && lines[4] == "]," && lines[5] == "\"answers\": [" && lines[9] == "}"
+            assert lines[2].starts_with("{\"story\": \"button--main\"") && lines[3].starts_with("{\"story\": \"sidebar--empty\"")
+            let wanted = """
+                {"round": 1, "story": "button--main", "before": "$before", "after": "$after", "answer": "commented", "comment": "Zu dunkel, „so“ nicht", "group": null, "closed": null, "undone": false},
+                """
+            assert lines[6] == wanted.trim()
+        }?
+    }
+}
+
+@tag("slow")
+test "a comment on a group is one finding" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            for story in NAMES.split(" ") { r.draw(story, "$story, ours")? }
+            let group = commented("Too green", .Some("Accent colour changed"))
+            let found = r.review([("button--main", group.clone()), ("sidebar--empty", group), ("button--plain", commented("Too green"))])?
+            assert found == ["button--main sidebar--empty: Too green", "button--plain: Too green"]
+        }?
+    }
+}
+
+// ---- the next round -------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the next round shows only what is neither approved nor closed" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            for story in NAMES.split(" ") { r.draw(story, "$story, ours")? }
+            r.review([("button--main", commented("Too dark")), ("button--plain", commented("Why?"))])?
+            r.draw("button--main", "lighter")?
+            r.close(["button--plain"], "It follows the theme")?
+            let prepared = tools.reviews.prepare(r.root)?
+            assert tools.json.number(prepared, "round") == 2 && stories(prepared, "to_judge") == ["button--main"]
+            assert tools.json.line(tools.json.field(prepared, "closed")) == "[{\"stories\": [\"button--plain\"], \"comment\": \"Why?\", \"outcome\": \"It follows the theme\"}]"
+            r.judge()?
+            assert stories(r.page()?, "screens") == ["button--main"]
+            let screen = r.screen("button--main")?
+            let earlier = name_of("button--main, ours")
+            assert tools.json.maybe(screen, "before") == on_main("button--main")
+            assert tools.json.line(tools.json.field(screen, "earlier")) == "{\"comment\": \"Too dark\", \"picture\": \"$earlier\"}"
+            let pictures = tools.names_in(std.path.join(tools.reviews.current(r.root)?, "pictures"))?
+            for name in [tools.json.text(screen, "before"), tools.json.text(screen, "after"), earlier] { assert pictures.contains("$name.png") }
+        }?
+    }
+}
+
+@tag("slow")
+test "an approved screen that changed again has no earlier comment" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "one")?
+            r.review([("button--main", commented("Too dark"))])?
+            r.draw("button--main", "two")?
+            r.review([])?
+            r.draw("button--main", "three")?
+            r.judge()?
+            assert tools.json.number(r.page()?, "round") == 3 && tools.json.field(r.screen("button--main")?, "earlier").is_null()
+        }?
+    }
+}
+
+@tag("slow")
+test "a closed comment can be reopened" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            for story in NAMES.split(" ") { r.draw(story, "$story, ours")? }
+            let group = commented("Too green", .Some("Accent"))
+            r.review([("button--main", group.clone()), ("button--plain", group), ("sidebar--empty", commented("Wider"))])?
+            let both: Vec<str> = ["button--main", "button--plain"]
+            r.close(both, "It follows the theme")?
+            r.draw("sidebar--empty", "wider")?
+            r.judge()?
+            let closed = tools.json.list(r.page()?, "closed")
+            assert closed.len() == 1 && [tools.reviews.pair_in(one) for one in tools.json.list(closed[0], "screens")] == [
+                pair("button--main", on_main("button--main"), .Some(name_of("button--main, ours")))
+                pair("button--plain", on_main("button--plain"), .Some(name_of("button--plain, ours")))
+            ]
+            assert tools.json.text(closed[0], "outcome") == "It follows the theme" && tools.json.field(closed[0], "answer").is_null()
+            let why = try {
+                r.answer(both, .Some(approved()))?
+                ""
+            } catch {
+                tools.Failed { why } => why
+                tools.reviews.Late { why, .. } => "late: $why"
+            }
+            assert why.contains("is closed")
+            r.answer(both, .Some(commented("Still too green")))?
+            assert tools.json.text(tools.json.field(tools.json.list(r.page()?, "closed")[0], "answer"), "comment") == "Still too green"
+            r.answer(["sidebar--empty"], .Some(approved()))?
+            assert tools.reviews.done(tools.reviews.current(r.root)?)?.is_empty()
+            assert r.findings()? == ["button--main button--plain: Still too green"] && r.open()? == both
+        }?
+    }
+}
+
+@tag("slow")
+test "a closed comment is only listed in the next round" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.draw("sidebar--empty", "ours too")?
+            r.review([("button--main", commented("Why?")), ("sidebar--empty", commented("Wider"))])?
+            r.close(["button--main"], "It follows the theme")?
+            r.draw("sidebar--empty", "wider")?
+            r.review([("sidebar--empty", commented("Even wider"))])?
+            r.draw("sidebar--empty", "even wider")?
+            assert tools.json.list(tools.reviews.prepare(r.root)?, "closed").is_empty()
+        }?
+    }
+}
+
+// ---- closing --------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a comment is not closed for a picture that changed since, nor forgotten when it is as on main again" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.review([("button--main", commented("Too dark"))])?
+            r.draw("button--main", "lighter")?
+            assert r.why_not("Done", "button--main").contains("button--main has changed since")
+            r.draw("button--main", "button--main on main")?
+            assert r.why_not("prepare").contains("close button--main")
+            r.close(["button--main"], "It's as before")?
+            let prepared = tools.reviews.prepare(r.root)?
+            assert tools.json.list(prepared, "to_judge").is_empty() && tools.json.list(prepared, "closed").len() == 1
+            // when it comes back after that, it's shown again
+            r.draw("button--main", "ours")?
+            assert tools.json.list(tools.reviews.prepare(r.root)?, "closed").is_empty()
+            assert tools.json.line(tools.json.field(r.screen("button--main")?, "earlier")) == "{\"comment\": \"Too dark\", \"picture\": \"${name_of("ours")}\"}"
+            r.review([])?
+            assert r.open()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "only an open comment can be closed" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "ours")?
+            r.draw("sidebar--empty", "ours too")?
+            r.review([("sidebar--empty", commented("Wider"))])?
+            for story in ["button--main", "button--plain", "never--drawn"] { assert r.why_not("Done", "sidebar--empty $story") == "$story has no open comment" }
+            assert r.why_not(" ", "sidebar--empty").contains("outcome")
+            assert r.open()? == ["sidebar--empty"]
+        }?
+    }
+}
+
+@tag("slow")
+test "an earlier picture that is lost leaves the comment" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = Repo.create(folder)?
+            r.draw("button--main", "never committed")?
+            r.review([("button--main", commented("Too dark"))])?
+            tools.remove(std.path.join(r.root, ".cache/reviews"))?
+            r.draw("button--main", "lighter")?
+            r.judge()?
+            assert tools.json.line(tools.json.field(r.screen("button--main")?, "earlier")) == "{\"comment\": \"Too dark\", \"picture\": null}"
+        }?
+    }
+}

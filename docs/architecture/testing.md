@@ -6,9 +6,9 @@
 
 | Gate | What it runs | When |
 |---|---|---|
-| `check` | lint, types, links, unit tests, the state machines, whole epics played by scripted agents, the connectors' test suites, whether every change of the schema has its proved migration, the website's own checks and the pictures of its stories | all the time |
-| `check --full` | everything in `check`, crashes of the main epic and of a conversation in the chat, the whole way from a wish in the chat to `main` once, TLC, and the comparison of the code with the model of a small epic | while you work on the code or the workflow |
-| `verify` | everything in `check --full` but the comparison of the migrations with `main`, crashes of every other scripted epic, that whole way, killed after everything that it saves, the comparison with a larger epic, the website in a real browser, a whole review of changed screens, whether you approved every changed screen, every detour in whole epics, three epics at once with scripted agents in real containers, also when the swarm is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
+| `check` | what answers in seconds: lint, links, the quick tests, the state machines, the core with whole epics, the storage in memory against SQLite, the connectors' test suites in memory, whether every rule has a test, whether every change of the schema has its migration, and the website's own checks | all the time |
+| `check --full` | everything in `check`, every search of the workflow, and random epics that show that the search leaves nothing out | while you work on the code or the workflow |
+| `verify` | everything in `check --full` but the comparison of the migrations with `main`, every test that plays the swarm, Git or other programs, the connectors' test suite over HTTP, many more random changes in both storages, whether each migration still fits its proof, the pictures of the website's stories, crashes of every scripted epic, every detour in whole epics, also killed after everything that it saves, a whole review of changed screens in a real browser, whether you approved every changed screen, three epics at once with scripted agents in real containers, and a swarm with real containers that is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `just prove-all-migrations` | the proofs of all migrations, and migrations of fuzzed and recorded databases | in CI, in the job `migrations`: for a pull request that touches a migration, and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
 | `github-tests` | the GitHub connector and small epics on the real GitHub | on demand, and before the push of a branch that changes the connector |
@@ -16,14 +16,16 @@
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
   through both answers.
-- `verify` needs Docker and the internet. `check` needs no Docker: there, a stand-in starts the agents and check as
-  ordinary processes. The scripted project's whole suite runs on the machine, as it always does. `check` needs the
-  internet only to download the website's packages and its browser once.
-- Both need Node for the website, Nix for the browser that draws its pictures, and Git LFS for the pictures themselves.
+- `verify` needs Docker and the internet. `check` needs no Docker. It needs the internet only to download the website's
+  packages, Blood and the C libraries once.
+- In most tests of `verify`, a stand-in starts the agents and check as ordinary processes. The scripted project's whole
+  suite runs on the machine, as it always does.
+- Both need Node for the website. `verify` also needs Nix for the browser that draws its pictures, and Git LFS for the
+  pictures themselves.
 - `just migration` and `just prove-all-migrations` need Java 21 or newer for CQL, and `make` with a C compiler to
   build E, which CQL uses, once. Both are in Git LFS, in `migrations/lfs/`. When one isn't there, `check` downloads it
   to be committed: the newest CQL, and the E that CQL can read.
-- What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-dvclock) says when
+- What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-passedlock) says when
   they run.
 - A gate leaves core 0 free for everything else on your machine. In CI it takes all cores. [Section 7](#7-staying-fast) says how
   it shares them out.
@@ -31,8 +33,8 @@
   `check` refuses a change without it, and the job `migrations` proves it again on the pull request.
 - You never have to run `just prove-all-migrations` yourself, but you can. It makes no migration and changes no file.
 - The connectors' test suites are written once for each kind of connector, and every connector of that kind passes the
-  same one. The stand-in for merge requests does so in memory and with its file, and the GitHub connector with a fake
-  GitHub, a web server on the same machine. It answers as the real one was seen to.
+  same one. The stand-in for merge requests does so in memory and with its file. The GitHub connector does so with a fake GitHub, in memory in
+  `check`, and in `verify` also as a web server on the same machine. It answers as the real one was seen to.
 
 **`github-tests`** show that it does. They ask no model and take a few minutes. They are part of no gate and don't run in CI,
 so no secret is kept there.
@@ -47,7 +49,7 @@ so no secret is kept there.
   next one in the same checkout does that first.
 - Only one run at a time may go on. On the same machine, a second one is refused before it begins. Nothing prevents one on
   another machine, so don't start any there meanwhile.
-- When the real GitHub answers differently, the fake one is corrected first, so that `check` finds the mistake too.
+- When the real GitHub answers differently, the fake one is corrected first, so that the gates find the mistake too.
 
 ## 2. When `e2e-tests` run
 
@@ -74,8 +76,8 @@ They test:
   QA lead gets a test that can't fail and has to find it, and the CI agent has to tell a minor error from a real problem
 - one task, built by a real coder up to the merge into its epic's branch. When the coder asks something, the test fails
 - one small epic with two stories, built by real agents from your wish in the chat to `main`. You only say yes to it
-- the import of small projects: with Node, with Python, with Rust and a release workflow, without tests, and with a test that
-  fails. What the agent hands in has to run, and the requirements have to name how the project is released
+- the import of small projects: with Node, with Python, with Go, with Rust and a release workflow, without tests, and with
+  a test that fails. What the agent hands in has to run, and the requirements have to name how the project is released
 - a coder that is halted in the middle and goes on with the same session in another container
 
 When a model decides wrongly in real use, that case becomes a new example.
@@ -95,10 +97,10 @@ that fetches the result.
 - The swarm is killed after every single step of an epic and started again. The epic has to end the same way, with
   nothing lost and nothing sent twice.
 - It's really killed, after everything it saves. A crash while it recovers from the last one is tested too.
-- `check --full` does this for the main epic, which goes through every state but Blocked and Cancelled. `verify` does it
-  for every detour as well: findings, questions, failures, cancelling and clashes.
+- In memory, `verify` tries a crash after each commit for the main epic, which goes through every state but
+  Blocked and Cancelled, for every detour, such as findings, questions, failures and cancelling, and for several epics at once.
 - The running swarm is killed too, with its agents, its Git and its CI: after everything it saves and everything it does
-  outside its database. `verify` does so in every detour. `check` only does it at a few points, to stay fast.
+  outside its database. `verify` does so in every detour of a single epic.
 - One way has all that is said on it too: a comment on a story, questions to you, one that you pass on, and a coder that
   answers while all coders are busy. Each message has to be there once and be handled once, however often it was killed.
 - The swarm is killed after everything it saves while a project is added, gets another repository, is archived, taken back or
@@ -109,8 +111,8 @@ that fetches the result.
 
 ## 5. Isolation
 
-- From inside a container, tests try to reach your files, Git's own files in the central copy, Docker, who holds a slot,
-  and the commands of other roles. Every attempt has to fail.
+- From inside a container, tests try to reach your files, Git's own files in the central copy, Docker, the slots and
+  who holds them, and the commands of other roles. Every attempt has to fail.
 - An agent may change the `.git` file of a worktree, or put a link in its place. Tests show that this leads the swarm
   nowhere.
 - Nothing of a run is left in its container for the next one: no process, no file and no sign-in. Tests leave all of
@@ -120,7 +122,7 @@ that fetches the result.
 
 ## 6. Rules and assumptions
 
-- Every rule in `docs/design` has a test that names it, or is on [a list](../../checks/untested.toml) with the reason
+- Every rule in `docs/design` has a test that names it, or is on [a list](../../src/tools/untested.toml) with the reason
   why it has none and the step of the [build order](../implementation/build-order.md) that brings one. Otherwise `check`
   fails. It also fails when a rule on the list has a test by now.
 - A rule that depends on what a role decides is named by its test in `e2e-tests`.
@@ -133,81 +135,89 @@ that fetches the result.
 
 ## 7. Staying fast
 
-- Proofs of migrations run when a migration is made and in CI's job `migrations`, not in `check` or `verify`. `check` only
-  compares their hashes.
+- Proofs of migrations run when a migration is made and in CI's job `migrations`, not in `check` or `verify`. `verify`
+  only compares what they are about with what was proved, which takes less than a second.
 - The tests on fuzzed and recorded databases run in that job too. They use the same seeds each time. `just migration`
   tries new ones, and so does the full run on `main`. A failure names its seed, so it can be repeated.
-- `check` leaves out the heavy parts, so it can run whenever you like. It says which of them are outdated.
+- **`check` takes less than 10 seconds on a machine that has nothing else to do**, so it can run after every change. It skips
+  nothing that belongs to it: whatever takes longer is in `verify`.
+- **No test in `check` starts a program or opens a connection.** The system refuses it there, and the test fails and says why.
+  A test that has to, or takes long for another reason, has `@tag("slow")` and only runs in `verify`. By hand,
+  `./tools.sh tests --only <words>` runs those with these words in their file or name.
+- A test that needs an empty database gets a copy of a finished one, since making the schema takes three times as long.
+- `check` leaves out the heavy parts too. On a pull request, it says which of them are outdated.
 - `verify` skips a heavy part while nothing it reads has changed.
 - Tests that don't depend on each other run side by side.
 - **The parts of a gate run in two lanes at the same time**, and each lane has as many cores as the gate may use:
-  - **Tests:** the unit tests, the crashes, the detours and the tests with real containers.
-  - **Computation:** TLC, the comparison and the replay. It runs at the lowest priority, so it only takes what the tests leave
+  - **Tests:** all tests, also the crashes, the detours and those with real containers.
+  - **Computation:** the searches of the workflow, and the random epics that they are compared with. It runs at the lowest priority, so it only takes what the tests leave
     idle. Its number of cores also limits how much memory the searches take together.
 - In each lane, the longest part that still fits starts first.
-- **The short parts** start at once and count in no lane: types, lint, links, the look at the migrations, the approvals, and the
-  website's own checks and pictures. They take about half a minute.
-- **The number of workers follows the machine**, in CI too. From 8 cores on, two big parts of the tests share them. With fewer,
-  each gets all of them, one part after the other. The tests with real containers mostly wait, so they have more workers than the
-  cores they count as.
-- All tests with real containers use one image, which is built before they start. Only tests about building an image, and the one
-  with a Rust project, build their own.
-- A test with the marker `long` starts before the others of its part, so that the rest doesn't have to wait for it in the end.
+- **The short parts** start at once and count in no lane: types, lint, links, the look at the migrations, the approvals,
+  and the website's own checks and pictures.
+- **The number of workers follows the machine**, in CI too.
+- The tests with real containers share one image, which the first of them builds. Only tests about images, and those that need
+  other tools, such as the one with a Rust project, build their own.
 
-## 8. Heavy parts and dvc.lock
+## 8. Heavy parts and passed.lock
 
-This is how swarm.cafe's own repository keeps its CI fast. The heavy parts are TLC, the deliberately broken workflows, the
-comparison, the replay, the crashes and the detours in whole epics.
+This is how swarm.cafe's own repository keeps its CI fast. The heavy parts are the searches of the
+workflow, and the random epics that they are compared with.
 
-- When a heavy part passes on your machine, `dvc.lock` gets the hashes of all files it read. You commit that file.
-- **A heavy part is outdated when a file that it reads has changed.** Of the project's own checks it only names the ones it uses,
-  so a change of another check starts no search again. The scheduler of the gates is in no list, since the number of workers
-  changes no result. A test follows the imports, so that no file is forgotten.
-- **On a pull request**, the heavy parts don't run. CI compares `dvc.lock` with the files, and fails when a part is
+- When a heavy part passes on your machine, `passed.lock` gets the hashes of all files it read. You commit that file.
+- **A heavy part is outdated when a file that it reads has changed.** The scheduler of the gates is in no
+  list, since the number of workers changes no result.
+- **On a pull request**, the heavy parts don't run. CI compares `passed.lock` with the files, and fails when a part is
   outdated. `just verify` brings all of them up to date.
 - **The migrations are proved and tried on a pull request**, in the job `migrations`, when its branch adds, changes or removes a
   migration, or changes what runs, proves or tries them. The example counts as a migration too. Otherwise the job says that there is
-  nothing to do, and passes at once. `dvc.lock` has no record of them, so a migration with a made-up proof can't be merged.
+  nothing to do, and passes at once. `passed.lock` has no record of them, so a migration with a made-up proof can't be merged.
 - **A change of the swarm's other code doesn't start these proofs and tests**, although the epics in the recorded databases go on
   with that code. If such a change stops an epic from going on there, only the full run after the merge finds it. Then there is no
   release.
 - `just merge` opens the pull request of a pushed branch, and GitHub merges it when `check`, `verify` and `migrations` have
   passed. It may be behind `main`, but not in conflict with it. `just merge` ends when the branch is in `main`.
-- **After the merge**, `release.yml` runs everything in full on `main`, whatever `dvc.lock` says, one run at a time. Of the
-  waiting runs only the newest stays, and it covers all merges before it. A made-up record in `dvc.lock`, or two
+- **After the merge**, `release.yml` runs everything in full on `main`, whatever `passed.lock` says, one run at a time. Of the
+  waiting runs only the newest stays, and it covers all merges before it. A made-up record in `passed.lock`, or two
   changes that don't fit together, are only found there, when they are already in `main`.
 - That run also tries every migration on fuzzed databases with two new seeds. So it can find a mistake in a migration that is
   already in `main`. **Before its release**, a new branch replaces it with one under a new number, which starts from the same
   version. **After its release**, swarms may have used it, so the owner is asked. `check` refuses to change a migration in `main`,
   to use its number again, or to remove a released one.
 - **When `check`, `verify` and `migrations` pass**, the tested commit gets a tag and a GitHub release,
-  `vYYYY.MM.DD.BuildNumber`: the UTC date and the number of the run. Failed and replaced runs leave gaps in the numbers.
+  `vYYYY.MM.DD.BuildNumber`: the UTC date and the number of the run. The program is built from that commit before, and attached
+  with its checksum. When the build or an upload fails, there is no release. Failed and replaced runs leave gaps in the numbers.
 - **When one fails**, there is no release, and merging goes on. The next green run releases everything since the last release.
 - Repeating an old run whose commit is in a release creates nothing. Don't repeat one while another is waiting, since it
   takes the waiting one's place.
-- When `dvc.lock` has a conflict, take either side and run `just verify`.
+- When `passed.lock` has a conflict, take either side and run `just verify`.
 - `just ci-setup` puts the protection of `main` and the repository's security settings in place.
 
-These limits only end a run that hangs. They are the same on your machine, on a pull request and on `main`, but `migrations` has
-its limit only in CI:
+These limits only end a run that hangs. They are the same on your machine and on a pull request, but `migrations` has its
+limit only in CI. On GitHub's machines, which only have 4 cores, `verify` has 120 minutes:
 
 | Gate | Limit |
 |---|---|
-| `check` | 30 minutes |
-| `verify` | 120 minutes |
-| `migrations` | 30 minutes |
+| `check` | 10 minutes |
+| `verify` | 20 minutes |
+| `migrations` | 20 minutes |
+
+On `main`, where nothing is left out, each of them has 30 minutes.
 
 A `check` is to be done within 5 minutes ([R12.4-2](../design/T12-keeping-work-flowing.md)). The limits are much longer because
 two checks and a `verify` can run at the same time on your machine, and share the cores, and because GitHub's machines have
 only a few.
 
+In CI, `verify` runs on a machine of our own with 16 cores when the branch is in this repository. Pull requests from forks and
+those of Dependabot always get one of GitHub's, and our machines refuse them. All other jobs run on GitHub's machines.
+
 ## 9. Pictures of the website
 
-- Every story has a picture in `web/pictures/`, in Git LFS. `check` draws all stories again and fails when one differs by
+- Every story has a picture in `web/pictures/`, in Git LFS. `verify` draws all stories again and fails when one differs by
   even one pixel. `just pictures` updates them.
 - The browser and the fonts come from one fixed version of nixpkgs, so every machine draws the same pictures.
-- `verify` draws every story ten times, and fails when a single drawing differs. So a story whose look depends on the timing is
-  found before it fails somewhere else.
+- A story that looks like its picture is drawn once. One that is new or looks different is drawn ten times, and is refused when
+  these aren't all the same. So a story whose look depends on the timing never gets a picture.
 - When a branch changes pictures, you review them with `/review-screens`. Your answers are committed with the branch, in
   `docs/reviews/screens/`.
 - `verify` fails while a changed picture has no approval or closed comment from you. An approval only holds for the two pictures

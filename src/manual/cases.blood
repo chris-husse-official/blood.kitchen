@@ -1,0 +1,121 @@
+/// `just e2e-tests`: every role, every decision of a model, the chat, imports and a small epic on real models.
+namespace manual.cases
+
+/// One that plays in a swarm on the shop. `shop`: the project's own folder, which is the remote too. `provider` and
+/// `model`: of whoever is real.
+pub struct Case { pub name: str, pub shop: str, pub provider: str, pub model: str }
+
+/// Which roles are real in it, whether a real model decides too, and the minutes that it may take.
+priv struct Played { name: str, real: Vec<str>, decides: bool = false, minutes: i64 = 20 }
+
+priv fn played() -> Vec<Played> {
+    let (pm, lead, coder, qa, ci) = (core.PRODUCT_MANAGER.clone(), core.DEV_LEAD.clone(), core.CODER.clone(), core.QA_LEAD.clone(), core.CI_AGENT.clone())
+    [
+        Played { name: "the product manager writes an epic", real: [pm.clone()] } // rules: R2.1-1 R4.1-4
+        Played { name: "the product manager finds a story that isn't built", real: [pm.clone()] } // rules: R7.1-2
+        Played { name: "the dev lead plans a story", real: [lead.clone()] } // rules: R2.1-2 R4.2-4
+        Played { name: "the dev lead finds what isn't in the plan", real: [lead.clone()] } // rules: R6.2-1 R6.6-2
+        Played { name: "the QA lead finds a test that can't fail", real: [qa.clone()] } // rules: R2.1-4 R6.1-4 R6.2-2
+        Played { name: "the CI agent tells minor from real", real: [ci.clone()] } // rules: R2.1-5 R7.3-3
+        Played { name: "the product manager answers in #product and on its tickets", real: [pm.clone()], decides: true }
+        Played { name: "on a task its coder answers, and on another one the dev lead", real: [coder.clone(), lead.clone()], decides: true }
+        Played { name: "an employee with nothing to say stays silent", real: [pm.clone(), qa.clone()] }
+        Played { name: "a wish becomes an epic, and a comment changes it", real: [pm.clone()], decides: true } // rules: R2.1-1
+        Played { name: "the product manager asks about the product and recommends something", real: [pm.clone()], decides: true } // rules: R5.2-3
+        Played { name: "a question about the implementation is for the dev lead", real: [coder.clone(), lead.clone()], decides: true } // rules: R5.2-2
+        Played { name: "a small epic from a wish to main", real: [pm, lead, coder.clone(), qa, ci], decides: true, minutes: 40 } // rules: R2.1-3
+        Played { name: "a halted coder goes on with its session", real: [coder], minutes: 40 }
+    ]
+}
+
+pub fn Case.goes(c: Case, mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    match c.name {
+        "the product manager writes an epic" => manual.team.writes_an_epic(mut t)?
+        "the product manager finds a story that isn't built" => manual.team.finds_what_isnt_built(mut t)?
+        "the dev lead plans a story" => manual.team.plans_a_story(mut t)?
+        "the dev lead finds what isn't in the plan" => manual.team.finds_what_isnt_in_the_plan(mut t)?
+        "the QA lead finds a test that can't fail" => manual.team.finds_a_test_that_cant_fail(mut t)?
+        "the CI agent tells minor from real" => manual.team.tells_minor_from_real(mut t)?
+        "the product manager answers in #product and on its tickets" => manual.talks.the_product_manager_answers(mut t)?
+        "on a task its coder answers, and on another one the dev lead" => manual.talks.a_task_is_its_coders(mut t)?
+        "an employee with nothing to say stays silent" => manual.talks.nothing_to_say(mut t)?
+        "a wish becomes an epic, and a comment changes it" => manual.talks.a_wish_becomes_an_epic(mut t)?
+        "the product manager asks about the product and recommends something" => manual.talks.recommends_something(mut t)?
+        "a question about the implementation is for the dev lead" => manual.talks.the_implementation_is_the_dev_leads(mut t)?
+        "a small epic from a wish to main" => manual.epic.from_a_wish_to_main(c, mut t)?
+        "a halted coder goes on with its session" => manual.epic.a_halted_coder_goes_on(c, mut t)?
+        _ => fail manual.no("there is no case ${c.name}")
+    }
+}
+
+const REAL_CODER: str = "a real coder builds a task"
+
+pub enum What { Asks(manual.asks.Question), Plays(Vec<str>, bool), Imports(str), Codes }
+
+pub struct Named { pub name: str, pub what: What, pub minutes: i64 }
+
+/// All of them, the short ones first.
+pub fn all() -> Vec<Named> {
+    let found = [Named { name: one.0.clone(), what: .Asks(one.1.clone()), minutes: 5 } for one in manual.asks.all()]
+    for one in played() { found.push(Named { name: one.name.clone(), what: .Plays(one.real.clone(), one.decides), minutes: one.minutes }) }
+    for name in manual.importing.PROJECTS { found.push(Named { name: "an import: $name", what: .Imports(name.clone()), minutes: 40 }) }
+    found.push(Named { name: REAL_CODER.clone(), what: .Codes, minutes: 20 })
+    found
+}
+
+/// Where Claude Code keeps its sign-in, or a sign-in for a stand-in.
+pub enum SignIn { OfClaudeCode(str), Given(str) }
+
+/// What a run is made with, but for the sign-in: every case reads that anew.
+pub struct Setting { pub stage: manual.Stage, pub sign_in: SignIn }
+
+/// Those with this in their names, one after the other. 0: all were right.
+pub fn Setting.runs(s: Setting, part: str) -> u8 needs { manual.Ground } {
+    let chosen = [one.clone() for one in all() if one.name.contains(part)]
+    if chosen.is_empty() {
+        std.sys.Stdio.eprintln("no case has $part in its name. These are there:\n${std.text.join([one.name.clone() for one in all()], "\n")}")
+        return 2
+    }
+    let stop = sys.Stop.new()
+    app.Interrupts.sets(stop)
+    let wrong: u64 = 0
+    let asker: Option<manual.asks.Asker> = .None
+    for i in 0..chosen.len() {
+        let one = chosen[i].clone()
+        let began = std.sys.Clock.now()
+        let how = try s.one(one, mut asker, stop)
+        let seconds = (std.sys.Clock.now() - began) / 1000000000
+        let at = "${i + 1} of ${chosen.len()}, ${one.name}"
+        match how {
+            .Ok(_) => run.Voice.say("$at: right, after $seconds s")
+            .Err(manual.Wrong { why }) => {
+                run.Voice.say("$at: wrong, after $seconds s. $why")
+                wrong += 1
+                if why == manual.STOPPED || stop.is_set() { break }
+            }
+        }
+    }
+    if asker is .Some(its) { its.ends() }
+    run.Voice.say("${if wrong == 0 { "All were right" } else { "$wrong were wrong" }}. All that was said is in ${s.stage.folder}")
+    if wrong == 0 { 0 } else { 1 }
+}
+
+priv fn Setting.one(s: Setting, one: Named, mut asker: Option<manual.asks.Asker>, stop: sys.Stop) needs { manual.Ground } fails { manual.Wrong } {
+    let secret = match s.sign_in {
+        .Given(its) => its.clone()
+        .OfClaudeCode(file) => manual.signed_in.token(s.stage.variables, file, one.minutes)?
+    }
+    let stage = manual.Stage { secret: secret.clone(), ..s.stage.clone() }
+    match one.what {
+        .Asks(question) => {
+            if asker.is_none() {
+                let home = sys.Home.new(std.path.join(stage.folder, "asked"), stage.swarm) catch { sys.BadName { why } => fail manual.no(why) }
+                asker = .Some(manual.asks.Asker.begins(home, stage.real, secret)?)
+            }
+            if asker is .Some(its) { manual.asks.Asker { secret, ..its.clone() }.asks(question, stop)? }
+        }
+        .Plays(real, decides) => stage.plays(one.name, real, decides)?
+        .Imports(name) => manual.importing.imports(stage, name)?
+        .Codes => manual.epic.a_real_coder(stage, one.name)?
+    }
+}

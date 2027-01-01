@@ -1,0 +1,205 @@
+/// The scripted team: it plays every role, from the product manager to the owner, and the model too.
+namespace tests.play
+
+/// What somebody does in place of what they usually do.
+pub enum Does {
+    /// Something wrong in a review, on each of these tickets, such as `story 1`. None: on the one that is reviewed.
+    Finds(Vec<str>)
+    /// This role is asked, and answers.
+    Asks(str)
+    /// An agent gives up, or the gate or the merge fails.
+    Fails
+    /// You don't want it any more.
+    Cancels
+    /// You want something changed before it's merged.
+    Wants(str)
+}
+
+/// `ticket`: `epic`, `story 2`, `task 1`, by the order they were created in. With several epics, the name of theirs comes
+/// first: `A epic`. `time`: it comes into the state for the first, second, … time. Coming back from Blocked counts too.
+pub struct Turn { pub ticket: str, pub state: str, pub time: i64 = 1, pub does: Does }
+
+pub fn turn(ticket: str, state: str, move does: Does) -> Turn { Turn { ticket: ticket.clone(), state: state.clone(), does } }
+
+/// An epic with two stories. The first one has two tasks, one after the other. The second has one that builds on the
+/// first one and requires CI.
+pub struct Epic { pub name: str = "", pub approval: flow.Approval = .Nobody }
+
+pub struct Played { pub r: Running, pub steps: Vec<str> }
+
+pub fn Played.close(move p: Played) needs { lite.Sqlite, std.sys.Fs } { p.r.close() }
+
+/// A ticket, and who has to do something for it.
+priv struct Here { ticket: flow.Ticket, name: str, role: str, time: i64 }
+
+/// Plays one epic from a wish to its end. What isn't in `turns` succeeds, and whoever is asked says yes.
+pub fn epic(turns: Vec<Turn>) -> Played needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    store.facts.NoTicket
+} { epics([Epic {}], turns)? }
+
+/// Several at once.
+pub fn epics(all: Vec<Epic>, turns: Vec<Turn>) -> Played needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let p = Played { r: empty()?, steps: [] }
+    errdefer p.close()
+    p.plays(all, turns)?
+    p
+}
+
+priv fn Played.plays(mut p: Played, all: Vec<Epic>, turns: Vec<Turn>) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    store.facts.NoTicket
+} {
+    for one in all {
+        let stories = [core.StoryText { title: "Story $n", text: "What it does", rules: [(1, "It works")] } for n in 1..3]
+        let title = named(one.name, "epic")
+        let _ = p.r.hand { move id => .WriteEpic(core.WriteEpic { id, title: title.clone(), text: "What it's for", stories: stories.clone(), approval: one.approval }) }?
+    }
+    // only what you say in the end decides whether it's merged
+    p.r.says.insert("changes-wanted", false)
+    let used: Vec<str> = []
+    for _ in 0..500 {
+        p.steps.append_move(p.r.run()?)
+        let .Some(here) = p.next(all)? else {
+            for one in turns { assert used.contains(moment(one.ticket, one.state, one.time)) }
+            return
+        }
+        let place = moment(here.name, here.ticket.state.word(), here.time)
+        let done = false
+        for one in turns {
+            if moment(one.ticket, one.state, one.time) != place || used.contains(place) { continue }
+            used.push(place.clone())
+            p.does(here, one.does, all)?
+            done = true
+        }
+        if !done { p.usually(here)? }
+    }
+    assert "it ends" == "it goes on and on"
+}
+
+priv fn named(epic: str, rest: str) -> str { "$epic $rest".trim() }
+
+priv fn moment(ticket: str, state: str, time: i64) -> str { "$ticket in $state, time $time" }
+
+/// Who does something now: in the epic where nothing happened for the longest time, so that all go on.
+priv fn Played.next(p: Played, all: Vec<Epic>) -> Option<Here> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let roles: Map<i64, str> = Map.new()
+    for one in p.r.c.waiting()? { if one.role is .Some(role) { roles.insert(one.ticket, role.clone()) } }
+    for one in p.r.c.open_work()? { roles.insert(one.ticket, one.role.clone()) }
+    let order = p.r.c.store.db.rows("""
+        SELECT t.id, t.epic FROM ticket t WHERE t.state NOT IN ('done', 'cancelled') ORDER BY (
+          SELECT max(v.id) FROM (SELECT id, epic FROM step UNION ALL
+            SELECT r.id, x.epic FROM result r JOIN ticket x ON x.id = r.ticket) v WHERE v.epic = t.epic), t.id
+        """, [])?
+    for row in order {
+        let id = row.int(0)
+        let .Some(role) = roles.get_cloned(id) else { continue }
+        let ticket = p.r.facts(id)?.ticket.clone()
+        let time = p.r.c.store.db.rows("SELECT count(*) FROM move WHERE ticket = ? AND to_state = ?", [.Int(id), .Text(ticket.state.word())])?[0].int(0)
+        return .Some(Here { name: p.name(ticket, all)?, ticket, role, time })
+    }
+    .None
+}
+
+priv fn Played.name(p: Played, t: flow.Ticket, all: Vec<Epic>) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let place = p.r.c.store.db.rows("SELECT count(*) FROM ticket WHERE level = 'epic' AND id < ?", [.Int(t.epic)])?[0].int(0)
+    let level = t.level.word()
+    let number = p.r.c.store.db.rows("SELECT count(*) FROM ticket WHERE epic = ? AND level = ? AND id <= ?", [.Int(t.epic), .Text(level.clone()), .Int(t.id)])?[0].int(0)
+    named(all[place.to_u64()].name, if t.level == .Epic { "epic" } else { "$level $number" })
+}
+
+/// What whoever has to act hands in when all goes well.
+priv fn Played.usually(mut p: Played, here: Here) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let ticket = here.ticket.id
+    let role = here.role
+    let is_epic = here.ticket.level == .Epic
+    let sha = p.commit(here.ticket)?
+    let new = "${here.name} ${here.ticket.state.word()} ${here.time}" // a version that isn't there yet
+    let main: str = p.r.c.main()? ?? MAIN.clone()
+    let tasks = if here.ticket.state == .InProgress && here.ticket.level != .Task { p.plan(here.ticket)? } else { [] }
+    let base: str = if is_epic && here.ticket.state == .Release { if p.r.c.release(ticket)? is .Some(its) { its.base.clone() } else { "" } } else { "" }
+    let _ = p.r.hand { move id => match (here.ticket.level, here.ticket.state) {
+        (_, .Backlog) => .Agree(core.Agree { id, ticket, text: "Yes, build it like that." })
+        (.Epic, .Ready) => if role == SWARM { .RoomForEpic(core.RoomForEpic { id, ticket }) } else { .CheckedAgainstMain(core.CheckedAgainstMain { id, ticket }) }
+        (.Epic, .InProgress) => if role == SWARM {
+            .MainBroughtIn(core.MainBroughtIn { id, ticket, ok: true, base: main.clone(), sha: .Some(new.clone()) })
+        } else { .Plan(core.Plan { id, ticket, tasks: tasks.clone() }) }
+        (.Story, .InProgress) => .Plan(core.Plan { id, ticket, tasks: tasks.clone() })
+        (_, .Ready) => .TakeWork(core.TakeWork { id, ticket, role: CODER.clone(), employee: "Ada" })
+        (_, .InProgress) => if role == SWARM {
+            .CheckResult(core.CheckResult { id, ticket, role: role.clone(), ok: true, sha: .Some(sha.clone()) })
+        } else {
+            let tests: Vec<(i64, Vec<str>)> = [(rule, ["test_rule_$rule"]) for rule in here.ticket.covers]
+            .Commit(core.Commit { id, ticket, sha: new.clone(), branch: "task-$ticket", tests })
+        }
+        (_, .Ci) => .CiResult(core.CiResult { id, ticket, ok: true, sha: sha.clone(), base: if is_epic { .Some(main.clone()) } else { .None } })
+        (_, .Release) => if is_epic {
+            .MergeResult(core.MergeResult { id, ticket, role: role.clone(), ok: true, sha: .Some(sha.clone()), base: .Some(base.clone()), main: .Some("main after $new") })
+        } else { .MergeResult(core.MergeResult { id, ticket, role: role.clone(), ok: true, sha: .Some(sha.clone()), merged: .Some("m-$sha") }) }
+        (_, .Blocked) => if here.ticket.blocked_by == .Some("needs-approval") {
+            .Approval(core.Approval { id, ticket, text: "Ok, merge it." })
+        } else { .Reply(core.Reply { id, ticket, role: role.clone(), text: "Use the existing table, no new one." }) }
+        _ => .Review(core.Review { id, ticket, role: role.clone(), sha: sha.clone() })
+    } }?
+}
+
+priv fn Played.does(mut p: Played, here: Here, does: Does, all: Vec<Epic>) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let ticket = here.ticket.id
+    let role = here.role
+    let sha = p.commit(here.ticket)?
+    let is_epic = here.ticket.level == .Epic
+    let main: str = p.r.c.main()? ?? MAIN.clone()
+    let findings: Vec<core.Problem> = []
+    if does is .Finds(where_) {
+        if where_.is_empty() { findings.push(wrong()) }
+        for one in p.r.facts(ticket)?.tickets {
+            if where_.contains(p.name(one, all)?) { findings.push(core.Problem { ticket: .Some(one.id), ..wrong() }) }
+        }
+    }
+    let _ = p.r.hand { move id => match does {
+        .Finds(_) => .Review(core.Review { id, ticket, role: role.clone(), sha: sha.clone(), findings: findings.clone() })
+        .Asks(whom) => .Ask(core.Ask { id, ticket, role: role.clone(), asked: whom.clone(), text: "Which table?" })
+        .Fails => match here.ticket.state {
+            .Ci => .CiResult(core.CiResult { id, ticket, ok: false, sha: sha.clone(), base: if is_epic { .Some(main.clone()) } else { .None }, findings: [wrong()] })
+            .Release => .MergeResult(core.MergeResult { id, ticket, role: role.clone(), ok: false, sha: .Some(sha.clone()), text: .Some("a conflict in a.py") })
+            _ => .FailedTry(core.FailedTry { id, ticket, role: role.clone(), text: "It broke off" })
+        }
+        .Cancels => .Cancel(core.Cancel { id, ticket, text: .Some("Nobody needs it") })
+        .Wants(text) => .MrChangesRequested(core.MrChangesRequested { id, ticket, author: "Eve", text: text.clone(), size: .Some(.Small) })
+    } }?
+}
+
+/// The tasks of a story, or one for everything that was found.
+priv fn Played.plan(p: Played, ticket: flow.Ticket) -> Vec<core.TaskPlan> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = p.r.facts(ticket.id)?
+    let its = [one.id for one in f.tickets if one.parent == .Some(ticket.id) && one.level == .Task]
+    if ticket.level == .Epic || !its.is_empty() {
+        let fixes = [one.id for one in f.findings if one.ticket == ticket.id]
+        return [core.TaskPlan { title: "Follow-up", text: "What was found", covers: if ticket.level == .Epic { [] } else { core.uncovered(f, ticket.id) }, fixes }]
+    }
+    let stories = [one.id for one in f.tickets if one.level == .Story]
+    if stories[0] == ticket.id {
+        return [
+            core.TaskPlan { title: "Task 1", text: "What to build", covers: [1] }
+            core.TaskPlan { title: "Task 2", text: "What to build", covers: [1], after: [0] }
+        ]
+    }
+    let first = [one.id for one in f.tickets if one.level == .Task && one.parent == .Some(stories[0]) && one.state != .Cancelled]
+    [core.TaskPlan { title: "Task 3", text: "What to build", covers: [1], builds_on: if first.is_empty() { [] } else { [first[0]] }, requires_ci: true }]
+}
+
+/// What is reviewed, tested and merged now.
+priv fn Played.commit(p: Played, ticket: flow.Ticket) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    if ticket.level == .Epic { return p.r.c.epic_commit(ticket.id)? ?? "the start of epic ${ticket.id}" }
+    let kind = if ticket.state == .InProgress { "commit" } else { "check" }
+    let rows = p.r.c.store.db.rows("""
+        SELECT sha FROM result WHERE ticket = ? AND kind = ? AND ok IS NOT 0 AND late = 0 ORDER BY id DESC LIMIT 1
+        """, [.Int(ticket.id), .Text(kind)])?
+    if rows.is_empty() { "" } else { rows[0].text(0) }
+}

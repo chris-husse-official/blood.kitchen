@@ -1,0 +1,484 @@
+/// The whole proof. Those with the tag `proofs` run CQL, and the others need no Java, or have a stand-in for it.
+namespace migrations
+
+const A_STEP: str = "CREATE TABLE step (id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES ticket (id)) STRICT;"
+const ONLY_LABEL: str = "CREATE TABLE label (id INTEGER PRIMARY KEY) STRICT;\n"
+const SCHEMA: str = """
+    ${SMALL}CREATE TABLE seen (
+      ticket INTEGER UNIQUE REFERENCES ticket (id),
+      until INTEGER NOT NULL REFERENCES note (id)
+    ) STRICT;
+
+    """
+
+/// Any start of a process is a mistake of the test.
+layer sys.Processes.Nothing: sys.Processes { fn start(c: sys.Command) -> sys.Running fails { sys.NotStarted } { fail sys.NotStarted { why: "nothing may be started here, not even ${c.words[0]}", is_missing: false } } }
+
+priv fn now_with(all: Vec<(str, str)>) -> str { changed(SCHEMA, all) }
+
+/// A migration of each kind: its name, the new schema and the operations.
+priv fn each_kind() -> Vec<(str, str, Vec<Operation>)> {
+    [
+        ("add_table", "$SCHEMA$ONLY_LABEL", [.AddTable("label")])
+        ("add_column", now_with([(ROLE.clone(), "$ROLE  size TEXT NOT NULL,\n  about INTEGER REFERENCES note (id),\n")]), [
+            .AddColumn("note", "size", .Some(.Text("normal"))), .AddColumn("note", "about", .Some(.Null))
+        ])
+        ("rename a column", now_with([(ROLE.clone(), "  author TEXT NOT NULL,\n")]), [.Rename("note", .Some("role"), "author")])
+        ("rename a table", now_with([(A_STEP.clone(), A_STEP.replace("TABLE step", "TABLE stage")), ("REFERENCES step", "REFERENCES stage")]), [.Rename("step", .None, "stage")])
+        ("rebuild", now_with([
+            ("  ticket INTEGER UNIQUE REFERENCES ticket (id),\n", ""), ("(id)\n) STRICT;\n", "(id),\n  ticket INTEGER UNIQUE REFERENCES ticket (id)\n) STRICT;\n")
+        ]), [.Rebuild("seen")])
+        ("loosen a list", now_with([("('epic', 'task')", "('epic', 'story', 'task')")]), [.Loosen("ticket", "level")])
+        ("loosen a required column", now_with([(ROLE.clone(), "  role TEXT,\n")]), [.Loosen("note", "role")])
+    ]
+}
+
+priv fn of_kind(name: str) -> (str, Vec<Operation>) fails { NotFound } {
+    for one in each_kind() { if one.0 == name { return (one.1.clone(), one.2.clone()) } }
+    fail NotFound {}
+}
+
+/// A folder with version 1 and the migration to version 2, without its proof.
+priv fn versions(folder: str, old: str, new: str, operations: Vec<Operation>) -> Chain needs { lite.Sqlite, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    sys.make_folders(folder)?
+    let c = Chain { folder: folder.clone(), schema: std.path.join(folder, "0002.sql") }
+    sys.write(c.file(1, "sql"), std.bytes.of_str(old))?
+    sys.write(c.file(2, "sql"), std.bytes.of_str(new))?
+    sys.write(c.file(2, "yaml"), std.bytes.of_str(write(1, operations)))?
+    sys.write(c.file(2, "run.sql"), std.bytes.of_str(script(plan(old, new, operations)?, old, new)?))?
+    c
+}
+
+/// A repository in this folder with nothing but the tools of ours.
+priv fn with_our_tools(folder: str) -> Places needs { std.sys.Env, std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    let p = Places { root: std.path.join(folder, "repository") }
+    for path in [FILES.clone(), e_path()] {
+        sys.make_folders(sys.parts(p.at(path)).0)?
+        sys.make_link(here().at(path), p.at(path))?
+    }
+    p
+}
+
+/// The commands that run with something of this folder: CQL, and E with the problems that CQL gives it.
+fn processes_of(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in sys.names_in("/proc") ?? [] {
+        if !is_whole_number(name) { continue }
+        let command = (sys.read_text("/proc/$name/cmdline") ?? "").replace("\0", " ")
+        if command.contains(folder) && !(sys.read_text("/proc/$name/stat") ?? "").contains(") Z ") { out.push(command) }
+    }
+    out
+}
+
+/// What the proof of this migration says, or why there is none. Nothing may be started for it.
+priv fn without_cql(old: str, new: str, operations: Vec<Operation>) -> str needs { std.sys.Host, sys.Machine, lite.Sqlite } fails { std.sys.IoError, Refused } {
+    std.r#test.with_temp_dir("prove") { folder =>
+        let c = versions("$folder/versions", old, new, operations)?
+        provide { lite.web.Web.Nobody, Halts.Never, Notebook.Here, sys.Processes.Nothing } {
+            provide { Says.Noted } {
+                here().prove(c, 2) catch {
+                    NotProved { reasons } => std.text.join(reasons, "\n")
+                    ToolsFailed { why } => why
+                    Halted { .. } => "halted"
+                }
+            }
+        }
+    }?
+}
+
+/// The same, taking CQL at its word: the proof, and the programs.
+priv fn taken_at_its_word(c: Chain) -> Record needs { std.sys.Host, sys.Machine, lite.Sqlite } fails { NotProved, ToolsFailed } { provide { lite.web.Web.Nobody } { here().record_of(c, 2)? } }
+
+priv fn fits_there(c: Chain) -> Vec<str> needs { std.sys.Host, sys.Machine, lite.Sqlite } { provide { lite.web.Web.Nobody } { here().fits(c, 2) } }
+
+/// A migration with its proof, for which CQL was taken at its word.
+priv fn proved_there(folder: str) -> Chain needs { std.sys.Host, sys.Machine, lite.Sqlite } fails { std.sys.IoError, Refused, NotFound, NotProved, ToolsFailed } {
+    let (new, operations) = of_kind("add_column")?
+    let c = versions(folder, SCHEMA, new, operations)?
+    sys.write(c.file(2, "proof.json"), std.bytes.of_str(taken_at_its_word(c)?.proof.encode()))?
+    c
+}
+
+// ---- what needs no CQL ----------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a stricter rule is refused" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let level = without_cql(SCHEMA, now_with([("('epic', 'task')", "('epic', 'story')")]), [.Loosen("ticket", "level")])?
+        assert level.contains("ticket: an old row could break `level IN ") && level.contains("such as one with level 'task'")
+        let text = without_cql(SCHEMA, now_with([("(text <> '')", "(length(text) > 3)")]), [.Loosen("note", "a-note-says-something")])?
+        assert text.contains("note: a different rule has to be one that can be tried")
+        let role = without_cql(SCHEMA, now_with([(ROLE.clone(), "  role TEXT NOT NULL UNIQUE,\n")]), [.Rebuild("note")])?
+        assert role.contains("note: old rows could have the same role, which has to be unique now")
+    }
+}
+
+const PART: str = "CREATE UNIQUE INDEX OneNote ON note (ticket) WHERE role = 'dev';\n"
+
+@tag("slow")
+test "a stricter unique index on an unchanged table is refused" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        for one in [
+            ("", PART.clone()), (PART.clone(), PART.replace(" WHERE role = 'dev'", "")), (PART.clone(), PART.replace("'dev'", "'qa'"))
+            (PART.replace("(ticket)", "(ticket, text)"), PART.clone())
+        ] {
+            assert without_cql("$SCHEMA${one.0}", "$SCHEMA${one.1}", [])?.contains("note: old rows could have the same ticket, which has to be unique now")
+        }
+        std.r#test.with_temp_dir("prove") { folder =>
+            let c = versions(folder, SCHEMA, "$SCHEMA$PART", [])?
+            sys.write(c.file(2, "proof.json"), std.bytes.of_str("{}"))?
+            assert some_says(fits_there(c), ["has to be unique now"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a looser unique index on an unchanged table is proved" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        // without CQL. What stays the same isn't in the proof
+        let found = std.json.Value.parse(without_cql("$SCHEMA${PART.replace("role = 'dev'", "role IN ('dev', 'qa')")}", "$SCHEMA$PART", [])?)?
+        assert found.get("programs")?.len() == 0 && found.get("proved")?.len() == 1 && found.get("proved")?.get("note")?.len() == 1
+        assert found.get("proved")?.get("note")?.get("UNIQUE (ticket) WHERE role = 'dev'")?.as_str().unwrap_or("").ends_with(" combinations")
+        assert std.json.Value.parse(without_cql("$SCHEMA$PART", "$SCHEMA$PART", [])?)?.get("proved")?.len() == 0
+    }
+}
+
+@tag("slow")
+test "the proof says what showed that an index holds" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        // `cql` only where the program has the index
+        let with_size = (ROLE.clone(), "$ROLE  size TEXT,\n")
+        let (rebuilt, rebuild) = of_kind("rebuild")?
+        let cases: Vec<(str, Vec<Operation>, str, str, str, str)> = [
+            (now_with([(ROLE.clone(), "$ROLE  size TEXT UNIQUE,\n")]), [.AddColumn("note", "size", .Some(.Null))], "note", "UNIQUE (size)", "size", "1 combination")
+            ("${now_with([with_size.clone()])}CREATE UNIQUE INDEX OneBigNote ON note (ticket) WHERE size = 'big';\n", [.AddColumn("note", "size", .Some(.Text("normal")))]
+            , "note", "UNIQUE (ticket) WHERE size = 'big'", "ticket", "1 combination")
+            ("${now_with([(ROLE.clone(), "  role TEXT,\n")])}CREATE UNIQUE INDEX OneUnsizedNote ON note (ticket) WHERE role IS NULL;\n", [.Loosen("note", "role")]
+            , "note", "UNIQUE (ticket) WHERE role IS NULL", "ticket", "1 combination")
+            (rebuilt, rebuild, "seen", "UNIQUE (ticket)", "ticket", "cql")
+        ]
+        std.r#test.with_temp_dir("prove") { folder =>
+            for one in cases {
+                let found = taken_at_its_word(versions(folder, SCHEMA, one.0, one.1)?)?
+                assert found.proof.get("proved")?.get(one.2)?.get(one.3)?.as_str() == .Some(one.5.clone())
+                let rules = lines_in(found.programs.get(one.2)?, "constraints NewC")
+                assert rules.any({ line => line.contains("where a.c_${one.4} = b.c_${one.4}") }) == (one.5 == "cql")
+            }
+        }?
+    }
+}
+
+test "a proof of a reference to a new table needs null" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let new = "${now_with([(ROLE.clone(), "$ROLE  label INTEGER REFERENCES label (id),\n")])}$ONLY_LABEL"
+        assert without_cql(SCHEMA, new, [.AddTable("label"), .AddColumn("note", "label", .Some(.Int(1)))])?.contains("Start with null")
+    }
+}
+
+@tag("slow")
+test "a proof no longer fits after any change" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let version = provide { lite.web.Web.Nobody } { here().cql_version()? }
+        for one in [
+            ("0001.sql", "a-note-says-something", "a-note-says-nothing", "old schema"), ("0002.sql", "a-note-says-something", "a-note-says-nothing", "new schema")
+            ("0002.yaml", "normal", "normaL", "operations"), ("0002.run.sql", "'normal'", "'normaL'", "sql"), ("0002.proof.json", "\"same rule\"", "\"some rule\"", "proved")
+            ("0002.proof.json", version, "20261208", "tools")
+        ] {
+            std.r#test.with_temp_dir("prove") { folder =>
+                let c = proved_there(folder)?
+                assert fits_there(c).is_empty()
+                let names: Vec<str> = [one.0.clone()]
+                // else the list wouldn't lead from one to the other
+                if one.3 == "old schema" { names.push("0002.sql") }
+                if one.3 == "new schema" { names.push("0001.sql") }
+                for name in names {
+                    let path = std.path.join(folder, name)
+                    sys.write(path, std.bytes.of_str(changed(sys.read_text(path)?, [(one.1.clone(), one.2.clone())])))?
+                    assert !fits_there(c).is_empty()
+                }
+                assert some_says(fits_there(c), [one.3.clone()])
+            }?
+        }
+    }
+}
+
+@tag("slow")
+test "a program that is made in another way is no longer proved" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("prove") { folder =>
+            let c = proved_there(folder)?
+            let its = hashed(taken_at_its_word(c)?.programs.get("note")?)
+            sys.write(c.file(2, "proof.json"), std.bytes.of_str(changed(sys.read_text(c.file(2, "proof.json"))?, [(its, hashed("another"))])))?
+            assert fits_there(c) == ["0002.proof.json: programs isn't what was proved"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a comment in a schema changes nothing in its proof" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("prove") { folder =>
+            let c = proved_there(folder)?
+            for path in [c.file(1, "sql"), c.file(2, "sql"), c.file(2, "run.sql")] {
+                sys.write(path, std.bytes.of_str("-- new\n${sys.read_text(path)?.replace("-- where it comes from", "-- from where")}"))?
+            }
+            assert fits_there(c).is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "a missing or broken proof doesnt fit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("prove") { folder =>
+            let c = proved_there(folder)?
+            sys.remove_file(c.file(2, "proof.json"))?
+            assert fits_there(c).len() == 1 && some_says(fits_there(c), ["0002.proof.json"])
+            for text in ["", "[]", "{}"] {
+                sys.write(c.file(2, "proof.json"), std.bytes.of_str(text))?
+                let found = fits_there(c)
+                assert !found.is_empty() && found.all({ reason => reason.contains("0002.proof.json") })
+            }
+        }?
+    }
+}
+
+/// `what: how`, in the order of the proof.
+priv fn said_about(proof: std.json.Value, table: str) -> Vec<str> fails { NotFound } {
+    let its = proof.get("proved")?.get(table)?
+    let out: Vec<str> = []
+    if its is .Object { keys, .. } { for i in 0..keys.len() { out.push("${keys[i]}: ${its.get(keys[i])?.as_str() ?? ""}") } }
+    out
+}
+
+@tag("slow")
+test "the proof says what shows each rule" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("prove") { folder =>
+            let found = said_about(taken_at_its_word(proved_there(folder)?)?.proof, "note")?
+            assert found == [
+                "every row and value: cql", "PRIMARY KEY (id): cql", "note (ticket) REFERENCES ticket (id): cql", "note (about) REFERENCES note (id): NULL in all old rows"
+                "seen (until) REFERENCES note (id): cql", "CHECK (text <> ''): same rule"
+            ]
+            let new = "${now_with([(ROLE.clone(), "$ROLE  label INTEGER REFERENCES label (id),\n")])}${changed(ONLY_LABEL, [("PRIMARY KEY", "PRIMARY KEY, note INTEGER REFERENCES note (id)")])}"
+            let c = versions(folder, SCHEMA, new, [.AddTable("label"), .AddColumn("note", "label", .Some(.Null))])?
+            let why = said_about(taken_at_its_word(c)?.proof, "note")?.filter({ line => line.contains("REFERENCES") })
+            why.sort()
+            assert why == [
+                "label (note) REFERENCES note (id): new, empty table", "note (label) REFERENCES label (id): NULL in all old rows"
+                "note (ticket) REFERENCES ticket (id): cql", "seen (until) REFERENCES note (id): cql"
+            ]
+        }?
+    }
+}
+
+test "every version in a folder is proved anew" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, lite.web.Web.Nobody, Notebook.Here } {
+        std.r#test.with_temp_dir("prove") { folder =>
+            let c = versions(folder, SCHEMA, "$SCHEMA$ONLY_LABEL", [.AddTable("label")])?
+            provide { Says.Noted, Tests.StandIn("") } { assert here().prove_folders([c.folder.clone()])? == 0 }
+            assert Notebook.notes() == ["$folder: version 2"]
+            provide { Says.Noted, Tests.StandIn("proof") } { assert here().prove_folders([c.folder.clone()])? == 1 }
+            assert heard_so_far().contains("$folder: version 2 isn't proved\nnote: a row could get lost")
+            provide { Says.Noted, Tests.StandIn("") } { assert here().prove_folders(["$folder/missing"])? == 1 }
+        }?
+    }
+}
+
+// ---- a stand-in for CQL ---------------------------------------------------------------------------------------------
+
+/// Runs a shell script in place of Java, and gives the reasons.
+priv fn with_stand_in(p: Places, does: str, limit: u64) -> Vec<str> needs { std.sys.Host, sys.Machine, Halts } fails { std.sys.IoError, ToolsFailed, Halted } {
+    sys.make_folders(p.root)?
+    let java = p.at("java")
+    shell_script(java, does)?
+    let asked: Map<str, str> = Map.new()
+    asked.insert("note", "a program")
+    let found = provide { Notebook.Here } { provide { Says.Noted } { p.run(Tools { java: java.clone(), cql: "cql.jar", e: "eprover", limit }, asked)? } }
+    sys.remove_file(java)?
+    found
+}
+
+@tag("slow")
+test "out of time an error and no result are refusals" {
+    let last = "echo 'query Zend = INSERT INTO t_note\n'"
+    provide { std.sys.Host, sys.Machine, Halts.Never } {
+        for one in [
+            ("sleep 60", ["CQL wasn't done after 1 s"].to_vec()), ("echo 'query Migrate = INSERT'; sleep 60", ["CQL wasn't done after 1 s"].to_vec())
+            ("exit 0", ["CQL stopped without a result"].to_vec())
+            ("echo 'java.lang.OutOfMemoryError: Java heap space'; exit 1", ["OutOfMemoryError: Java heap space"].to_vec())
+            ("echo 'command proveFacts = no result for proveFacts'; $last", ["CQL stopped without a result"].to_vec())
+            ("echo 'java.lang.RuntimeException: java.io.IOException: no eprover'; echo 'command proveNewRules = no result for proveNewRules'; $last", ["CQL stopped with an error, ", "no eprover"].to_vec())
+            ("echo 'java.lang.RuntimeException: a thread died'; $last", ["CQL stopped with an error, ", "a thread died"].to_vec())
+            ("echo 'Exception in thread \"E-1\" java.lang.StackOverflowError'; $last", ["CQL stopped with an error, ", "StackOverflowError"].to_vec())
+            ("echo 'query Zend = no result for Zend\n'", ["CQL stopped without a result"].to_vec())
+        ] {
+            std.r#test.with_temp_dir("prove") { folder =>
+                let p = Places { root: folder.clone() }
+                let found = with_stand_in(p, one.0, 1)?
+                assert found.len() == 1 && found[0].starts_with("note: ")
+                assert some_says(found, one.1)
+                assert processes_of(folder).is_empty()
+                // what it was asked and what it said stay
+                let left = sys.names_in(p.at("$WORK/proofs"))?
+                assert left.len() == 1
+                let files = sys.names_in(p.at("$WORK/proofs/${left[0]}"))?
+                files.sort()
+                assert files == ["output", "program.cql"]
+            }?
+        }
+        std.r#test.with_temp_dir("prove") { folder =>
+            let p = Places { root: folder.clone() }
+            assert with_stand_in(p, "$last; sleep 60", 30)?.is_empty() && processes_of(folder).is_empty() && sys.names_in(p.at("$WORK/proofs"))?.is_empty()
+        }?
+    }
+}
+
+/// From the time on when something runs in this folder with that in its command.
+layer Halts.Once(folder: str, runs: str): Halts needs { std.sys.Fs } { fn came() -> bool { processes_of(folder).any({ command => command.contains(runs) }) } }
+
+priv fn halted() -> Vec<str> { ["halted"] }
+
+priv fn reasons_of(why: str) -> Vec<str> { [why.clone()] }
+
+@tag("slow")
+test "ctrl c leaves nothing running" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("prove") { folder =>
+            let p = Places { root: folder.clone() }
+            let said: Vec<str> = provide { Halts.Once(folder.clone(), "java") } { with_stand_in(p, "sleep 60 & sleep 60", 30) catch { Halted { .. } => halted(), _ => ? } }
+            assert said == halted() && processes_of(folder).is_empty()
+        }?
+    }
+}
+
+// ---- with CQL -------------------------------------------------------------------------------------------------------
+
+/// The proof of this migration, or why there is none.
+priv fn with_cql(p: Places, c: Chain) -> (bool, str) needs { std.sys.Host, sys.Machine, lite.Sqlite } fails { Halted } {
+    provide { lite.web.Web.Nobody, Halts.Never, Notebook.Here } {
+        provide { Says.Noted } {
+            try { (true, p.prove(c, 2)?) } catch {
+                NotProved { reasons } => (false, std.text.join(reasons, "\n"))
+                ToolsFailed { why } => (false, why)
+                Halted { .. } => fail Halted {}
+            }
+        }
+    }
+}
+
+/// The tools of the repository, with E built.
+priv fn our_tools() -> Tools needs { std.sys.Host, sys.Machine } fails { ToolsFailed } { provide { lite.web.Web.Nobody } { here().ready()? } }
+
+/// Proves this kind of migration, and looks at what is left.
+priv fn is_proved(name: str) -> str needs { std.sys.Host, sys.Machine, lite.Sqlite } fails {
+    ToolsFailed, NotFound, std.sys.IoError, Refused, NotProved, Halted
+} {
+    let _ = our_tools()?
+    let (new, operations) = of_kind(name)?
+    std.r#test.with_temp_dir("prove") { folder =>
+        let p = with_our_tools(folder)?
+        let c = versions("$folder/versions", SCHEMA, new, operations)?
+        let (is_proved, text) = with_cql(p, c)?
+        if !is_proved { return text }
+        sys.write(c.file(2, "proof.json"), std.bytes.of_str(text))?
+        if !fits_there(c).is_empty() { return "its proof doesn't fit" }
+        if text != "${std.json.encode_pretty_with(taken_at_its_word(c)?.proof, std.json.PrettyOptions {})}\n" { return "its proof says something else" }
+        if (sys.names_in(p.at("$WORK/proofs")) ?? []).is_empty() { "" } else { "a program was left" }
+    }?
+}
+
+@tag("slow", "proofs")
+test "each operation is proved: add_table" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("add_table")? == "" } }
+
+@tag("slow", "proofs")
+test "each operation is proved: add_column" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("add_column")? == "" } }
+
+@tag("slow", "proofs")
+test "each operation is proved: rename a column" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("rename a column")? == "" } }
+
+@tag("slow", "proofs")
+test "each operation is proved: rename a table" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("rename a table")? == "" } }
+
+@tag("slow", "proofs")
+test "each operation is proved: rebuild" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("rebuild")? == "" } }
+
+@tag("slow", "proofs")
+test "each operation is proved: loosen a list" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("loosen a list")? == "" } }
+
+@tag("slow", "proofs")
+test "each operation is proved: loosen a required column" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert is_proved("loosen a required column")? == "" } }
+
+const RIGHT: str = "entity t_note -> {from x:t_note\n\t\tattributes c_id -> x.c_id c_ticket -> x.c_ticket c_author -> x.c_role c_size -> \"normal\" c_text -> x.c_text }"
+
+/// The program for a note with another name for its role, and a size.
+priv fn renamed_note() -> str needs { lite.Sqlite } fails { Refused, NotFound } {
+    let new = now_with([(ROLE.clone(), "  author TEXT NOT NULL,\n  size TEXT NOT NULL,\n")])
+    let what = plan(SCHEMA, new, [.Rename("note", .Some("role"), "author"), .AddColumn("note", "size", .Some(.Text("normal")))])?
+    programs(what, e_path())?.get("note")?.clone()
+}
+
+@tag("slow", "proofs")
+test "a wrong migration is refuted" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        // the query is wrong, and what is to be proved stays right
+        let (tools, program) = (our_tools()?, renamed_note()?)
+        assert program.split(RIGHT).len() == 3
+        let asked: Map<str, str> = Map.new()
+        let commands: Map<str, str> = Map.new()
+        for one in [
+            ("rows lost", "from x:t_note\n", "from x:t_note where x.c_role = \"qa_lead\"\n", "proveFacts"), ("a value lost", "c_text -> x.c_text", "c_text -> \"\"", "proveFacts")
+            ("two columns swapped", "c_author -> x.c_role c_size -> \"normal\" c_text -> x.c_text", "c_author -> x.c_text c_size -> \"normal\" c_text -> x.c_role", "proveFacts")
+            ("a value invented", "c_size -> \"normal\"", "c_size -> \"big\"", "proveFacts"), ("a reference broken", "c_ticket -> x.c_ticket", "c_ticket -> x.c_id", "proveNewRules")
+            ("uniqueness broken", "c_id -> x.c_id", "c_id -> x.c_ticket", "proveNewRules")
+        ] {
+            assert RIGHT.split(one.1).len() == 2
+            asked.insert(one.0.clone(), program.replace(RIGHT, RIGHT.replace(one.1, one.2)))
+            commands.insert(one.0.clone(), one.3.clone())
+        }
+        std.r#test.with_temp_dir("prove") { folder =>
+            let reasons = provide { Halts.Never, Notebook.Here } { provide { Says.Noted } { with_our_tools(folder)?.run(tools, asked)? } }
+            assert reasons.len() == 6
+            for (name, command) in commands.entries() { assert some_says(reasons, ["$name: ", "CQL has no result for", command.clone()]) }
+        }?
+    }
+}
+
+@tag("slow", "proofs")
+test "a new reference over old values is refuted" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let _ = our_tools()?
+        std.r#test.with_temp_dir("prove") { folder =>
+            let new = now_with([("REFERENCES ticket (id),\n$ROLE", "REFERENCES step (id),\n$ROLE")])
+            let (is_proved, why) = with_cql(with_our_tools(folder)?, versions("$folder/versions", SCHEMA, new, [.Rebuild("note")])?)?
+            assert !is_proved && why.contains("CQL has no result for proveNewRules")
+        }?
+    }
+}
+
+@tag("slow", "proofs")
+test "nothing is left running" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let tools = our_tools()?
+        let asked: Map<str, str> = Map.new()
+        asked.insert("note", renamed_note()?)
+        for ends in ["proved", "refuted", "halted"] {
+            std.r#test.with_temp_dir("prove") { folder =>
+                let p = with_our_tools(folder)?
+                if ends == "refuted" { asked.insert("note", renamed_note()?.replace(RIGHT, RIGHT.replace("x.c_text", "\"\""))) }
+                let said = provide { Notebook.Here } {
+                    provide { Says.Noted } {
+                        if ends == "halted" {
+                            // so it's seen that E had run too
+                            provide { Halts.Once(folder.clone(), "eprover") } { p.run(tools, asked) catch { Halted { .. } => halted(), ToolsFailed { why } => reasons_of(why) } }
+                        } else {
+                            provide { Halts.Never } { p.run(tools, asked)? }
+                        }
+                    }
+                }
+                assert match ends { "proved" => said.is_empty(), "refuted" => said.len() == 1 && said[0].contains("no result for"), _ => said == halted() }
+                assert processes_of(folder).is_empty()
+            }?
+        }
+    }
+}

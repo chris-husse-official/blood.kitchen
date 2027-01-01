@@ -1,0 +1,391 @@
+/// What plain code does in Release: it merges the epic, there where the project is.
+///
+/// An epic that changes only one repository is merged as a whole. Any other has a task for each repository (T07), and they
+/// are merged one after the other. In between, a wait can look for something outside of the swarm, and whatever comes up is
+/// changed and tested before the next merge.
+namespace run
+
+pub const LOOK_AGAIN: i64 = 300 // seconds between two tries of what a wait looks for, and no try takes longer
+
+/// One repository of several, for which there is this task.
+priv struct PartOf { task: i64, repository: str }
+
+/// Merges the epic into main, or one repository of it.
+///
+/// When the answer is lost, nobody knows whether it's merged. Until somebody does, this work stays open, also over a restart,
+/// and so nothing cancels the epic.
+pub fn Doing.releases(d: Doing, s: Shop, before: Option<core.Sending>, task: Option<core.Task>) needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let part: Option<PartOf> = if task is .Some(its) { .Some(PartOf { task: its.id, repository: its.repository.clone() ?? s.service.repository() }) } else { .None }
+    if before is .Some(begun) && begun.payload.maybe_int("task") is .Some(id) { part = .Some(PartOf { task: id, repository: begun.payload.text("repository") }) }
+    let there: Option<core.Release> = .None
+    let merge = if before is .Some(begun) { begun.clone() } else {
+        let .Some(its) = d.begins_merge(s, part)? else { return }
+        there = .Some(its.0.clone())
+        its.1.clone()
+    }
+    let at = s.merged_in(merge)?
+    let asked = before.is_some()
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        // it's asked to merge it only once: after a lost answer it's asked whether it was done
+        let was_asked = asked
+        asked = true
+        let said: Option<hub.Merge> = try {
+            if was_asked { if s.what_landed(merge, .None)? is .Some(landed) { .Some(hub.Merge.As(landed.clone())) } else { .None } } else { .Some(d.merges(s, merge, at)?) }
+        } catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => continue
+            _ => ?
+        }
+        return match said {
+            .None => d.moves_on(s, "${s.service.of(at).at} hasn't merged it")?
+            .Some(hub.Merge.Blocked { why, by_service }) => if there is .Some(its) { d.is_blocked(s, its, merge, why, by_service)? }
+            .Some(hub.Merge.As(landed)) => d.is_merged(s, merge, landed)?
+        }
+    }
+    // the next start goes on from here
+}
+
+priv fn Doing.merges(d: Doing, s: Shop, merge: core.Sending, at: str) -> hub.Merge needs { Works } fails { hub.Failed, repo.Failed, lite.Refused } {
+    s.service.moving_main.take()
+    defer s.service.moving_main.give()
+    let (commit, base) = (merge.payload.text("commit"), merge.payload.text("base"))
+    if s.service.is_on_github(at) { return hub.MergeRequests.merge(at, merge.id, merge.ticket, commit, base)? }
+    let why = try { return hub.MergeRequests.merge(at, merge.id, merge.ticket, commit, base)? } catch {
+        lite.Refused { why, .. } => why.clone()
+        e => {
+            if e is .Unreachable { .. } | .SignInRefused { .. } { fail e }
+            e.why()
+        }
+    }
+    // which says nothing about main: it can have the epic all the same
+    let .Some(landed) = s.what_landed(merge, .None)? else { fail hub.refused(why) }
+    d.says("main has it, although there was an error. $why")
+    .As(landed)
+}
+
+/// As people call it.
+priv fn Shop.main_of(s: Shop, name: str) -> str {
+    let .Some(its) = s.settings.repositories.find({ one => one.name == name }) else { return "the settings" }
+    if s.settings.repositories.len() == 1 { its.branch.clone() } else { "${its.branch} of $name" }
+}
+
+// ---- what is merged -------------------------------------------------------------------------------------------------
+
+/// What is merged, and as what, saved before anything else. None: it isn't, and this work has ended. What was saved in an
+/// earlier try counts.
+priv fn Doing.begins_merge(d: Doing, s: Shop, part: Option<PartOf>) -> Option<(core.Release, core.Sending)> needs { Works } fails {
+    repo.Failed
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let epic = d.work.ticket
+    let .Some(there) = s.desk.ask({ mut o => o.core.release(epic)? })? else {
+        d.moves_on(s, "it can't be merged any more")?
+        return .None
+    }
+    let id = if part is .Some(its) { part_id(epic, its.task) } else { merge_id(epic, there.visit) }
+    let saved: Option<core.Payload> = .None
+    for one in s.desk.ask({ mut o => o.core.sending("merge")? })? { if one.id == id { saved = .Some(one.payload.clone()) } }
+    if part is .Some(its) && saved.is_none() && d.changes_nothing(s, there, its.repository)? { return .None }
+    let would_be = d.would_be(s, there, part)?
+    let wrong = s.desk.ask({ mut o => o.core.refusals(would_be)? })? // afterwards it would be too late for that
+    if !wrong.is_empty() {
+        d.moves_on(s, std.text.join(wrong, "; "))?
+        return .None
+    }
+    if saved.is_none() {
+        let what: Vec<(str, lite.Val)> = [("commit", .Text(s.to_land(epic, there, part)?)), ("base", .Text(there.base.clone()))]
+        if part is .Some(its) {
+            what.push(("repository", .Text(its.repository.clone())))
+            what.push(("task", .Int(its.task)))
+        }
+        saved = s.desk.ask({ mut o =>
+            // main has moved just now, so nobody would give this merge up later
+            if o.core.release(epic)? != .Some(there.clone()) { return Option<core.Payload>.None }
+            .Some(o.core.send_again(id, "merge", epic, what)?)
+        })?
+    }
+    let .Some(payload) = saved else {
+        d.moves_on(s, "it can't be merged any more")?
+        return .None
+    }
+    sys.Points.reached("merge begins")
+    .Some((there.clone(), core.Sending { id, ticket: epic, payload: payload.clone() }))
+}
+
+priv fn Doing.would_be(d: Doing, s: Shop, there: core.Release, part: Option<PartOf>) -> core.Input needs { repo.Here } fails { repo.Failed } {
+    let .Some(its) = part else { return .MergeResult(d.result("done", true, there, "")) }
+    .RepositoryMerged(core.RepositoryMerged {
+        id: "work-${d.work.id}-done", ticket: d.work.ticket, repository: its.repository.clone(), sha: s.w().commit_in(there.sha, its.repository)?
+    })
+}
+
+priv fn Doing.result(d: Doing, what: str, ok: bool, there: core.Release, text: str) -> core.MergeResult {
+    core.MergeResult {
+        id: "work-${d.work.id}-$what", ticket: d.work.ticket, role: SWARM, employee: .Some(d.work.employee.clone()), work: .Some(d.work.id), ok
+        sha: .Some(there.sha.clone()), base: .Some(there.base.clone()), text: if text == "" { .None } else { .Some(text.clone()) }
+    }
+}
+
+/// Its tasks have taken back what they did there. Then it's merged as it is, and this work has ended.
+priv fn Doing.changes_nothing(d: Doing, s: Shop, there: core.Release, repository: str) -> bool needs { Works } fails {
+    repo.Failed
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let commit = s.w().commit_in(there.base, repository)?
+    if s.w().commit_in(there.sha, repository)? != commit { return false }
+    let main = s.desk.ask({ mut o => o.core.main()? })?
+    let _ = d.hands_in(s, [.RepositoryMerged(core.RepositoryMerged {
+        id: "work-${d.work.id}-done", ticket: d.work.ticket, repository: repository.clone(), sha: commit, main
+    })])?
+    d.says("nothing is left to merge in $repository")
+    true
+}
+
+/// A service such as GitHub makes the merge commit itself.
+priv fn Shop.to_land(s: Shop, epic: i64, it: core.Release, part: Option<PartOf>) -> str needs { repo.Here } fails { repo.Failed } {
+    let moved = s.w().moved(it.base, it.sha)?
+    let name = if part is .Some(its) { its.repository.clone() } else if moved.is_empty() { s.service.repository() } else { moved[0].clone() }
+    if s.service.is_on_github(name) { return it.sha.clone() }
+    let its = s.settings.repositories.find({ one => one.name == name })
+    let how: repo.Landing = if its is .Some(one) && one.merge == .Commit { .Commit } else { .Rebase }
+    s.epics.to_land(epic, it.sha, it.base, it.title, how, name)?
+}
+
+// ---- what became of it ----------------------------------------------------------------------------------------------
+
+priv fn Doing.is_blocked(d: Doing, s: Shop, there: core.Release, merge: core.Sending, why: str, by_service: bool) needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let epic = d.work.ticket
+    let half_way = s.desk.ask({ mut o => o.core.merges(epic)?.half_way })?
+    if is_for_good(why, by_service) { return d.asks_you(s, merge, why)? }
+    if by_service { d.is_refused(s, merge, why)? }
+    if !half_way {
+        let _ = d.hands_in(s, [.MergeResult(d.result("blocked", false, there, why))])?
+        return d.says("not merged, $why. It goes through CI again")
+    }
+    s.desk.ask({ mut o => o.core.not_sent(merge.id)? })?
+    if !by_service { let _ = d.latest_main(s)? } // what isn't merged yet is tested again with what is there now
+    d.moves_on(s, why)?
+    d.says("not merged, $why. It's tried again")
+}
+
+/// That can be over at once, such as when a check has just begun again. You're told when it isn't.
+priv fn Doing.is_refused(d: Doing, s: Shop, merge: core.Sending, why: str) needs { Works } fails { repo.Failed, lite.Refused, core.NotAllowed } {
+    let (epic, name) = (d.work.ticket, s.merged_in(merge)?)
+    if s.service.refused(epic, why) < 2 { return }
+    let main = s.main_of(name)
+    let look = if s.service.is_on_github(name) { "at the pull request, and at what it requires" } else { "at what it requires" }
+    let text = "${s.service.of(name).at} doesn't let this epic into $main. It says: ${as_part(why)}.\n\nUntil that is over, no other epic is merged either. Look $look for $main. The swarm tries it again by itself."
+    s.tell(epic, "refused-$epic-${short_of(why)}", text)?
+    if says_a_requirement(why) { d.lets_it_be_learned(s, name, why)? }
+}
+
+/// The dev lead hears of each reason once in each repository, whichever epic it was.
+priv fn Doing.lets_it_be_learned(d: Doing, s: Shop, name: str, why: str) needs { Works } fails { lite.Refused, core.NotAllowed } {
+    let first = "${s.service.of(name).at} refused the merge of this epic into ${s.main_of(name)}: ${as_part(why)}."
+    let told = core.Told {
+        key: "refused in $name: ${short_of(why)}"
+        text: "$first When that is something that the project always requires and that isn't in its requirements yet, add it with `swarm require`."
+        place: .Some(core.Place.on(d.work.ticket))
+        author: "engineering_manager"
+        wakes: .Some("dev_lead")
+    }
+    s.desk.ask({ mut o => o.tell(told)? })?
+    sys.Points.reached("told the dev lead")
+}
+
+/// Nothing that the swarm does changes it. Others are merged meanwhile.
+priv fn Doing.asks_you(d: Doing, s: Shop, merge: core.Sending, why: str) needs { Works } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let name = s.merged_in(merge)?
+    let first = "${s.service.of(name).at} doesn't let the swarm merge this epic into ${s.main_of(name)}, and trying again changes nothing."
+    let asks = core.Ask {
+        id: "work-${d.work.id}-for-good", ticket: d.work.ticket, role: SWARM, employee: .Some(d.work.employee.clone()), work: .Some(d.work.id), asked: "owner"
+        text: "$first ${as_part(why)}. Allow it there, and then say that it can go on."
+    }
+    d.lets_it_be_learned(s, name, why)? // first, since nobody comes back to this once you're asked
+    s.desk.ask({ mut o => o.core.not_sent(merge.id)? })?
+    let _ = d.hands_in(s, [.Ask(asks)])?
+    d.says("not merged, $why. You're asked about it")
+}
+
+priv fn Doing.is_merged(d: Doing, s: Shop, merge: core.Sending, landed: str) needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let name = s.merged_in(merge)?
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        let other = s.is_other_main(merge, landed) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => continue
+            _ => ?
+        }
+        sys.Points.reached("main has it")
+        let too_late = s.desk.ask({ mut o =>
+            s.hand_in_merge(mut o, merge, landed, other) catch {
+                // somebody else has merged it at the same moment, and that is known already
+                core.NotAllowed { problems } => {
+                    let why = core.NotAllowed { problems: problems.clone() }.why()
+                    o.core.sent(merge.id)?
+                    let _ = o.hand_in(not_finished(d.work, .MovedOn, why))?
+                    return why
+                }
+                _ => ?
+            }
+            ""
+        })?
+        sys.Points.reached("merge handed in")
+        return d.says(if too_late == "" { "merged into ${s.main_of(name)}" } else { "${d.called} came too late. $too_late" })
+    }
+}
+
+// ---- before a merge: what a repository's own CI says about it alone -------------------------------------------------
+
+/// Of running the CI of a repository again, since it depends on what was merged before it.
+pub fn again_there(merge: i64, commit: str) -> str { "again-for-$merge-$commit" }
+
+/// The CI of this repository has failed on the epic. That was no wonder as long as something that it needs wasn't merged. Now
+/// it runs again, once, or when a CI agent wants it. When it fails after that, the epic has failed it.
+pub fn Shop.look_at_its_ci(s: Shop, merge: core.Task, commit: str, stop: sys.Stop) needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let (name, epic) = (merge.repository.clone() ?? s.service.repository(), merge.epic)
+    let id = again_there(merge.id, commit)
+    let ids = s.desk.ask({ mut o =>
+        let wishes = [one.id.clone() for one in o.core.sending("again")? if one.payload.text("commit") == commit]
+        if wishes.is_empty() && o.core.saved(id)?.is_none() { wishes.push(id.clone()) }
+        wishes
+    })?
+    if !ids.is_empty() {
+        let .Some(again) = s.runs_again(name, commit, stop)? else { return }
+        s.desk.ask({ mut o =>
+            for one in ids {
+                let _ = o.core.send(one, "again", epic, [("commit", .Text(commit.clone()))])?
+                o.core.sent(one)?
+            }
+        })?
+        if again {
+            sys.Points.reached("its CI runs again")
+            Voice.say("epic $epic: the CI of $name runs again, now that what it needs is merged")
+            return
+        }
+    }
+    let .Some(log) = s.log_of(name, commit, stop)? else { return }
+    let its = "ci-of-${merge.id}-${s.desk.ask({ mut o => o.core.last_event()? })?}"
+    let file = std.path.join(s.home.gates(), "$epic-project-$its.log")
+    of_files(try sys.make_folders(s.home.gates()))?
+    of_files(try sys.write(file, std.bytes.of_str("${core.PROJECT_CI} of $name on $commit\n$log")))?
+    let ended = core.GateEnded {
+        id: its, ticket: epic, gate: core.PROJECT_CI, command: core.PROJECT_CI, tree: s.w().content(commit)?, ok: false, waited: 0.0, seconds: 0.0, file
+    }
+    let _ = s.desk.ask({ mut o => o.hand_in(.GateEnded(ended.clone()))? })?
+    Voice.say("epic $epic: the CI of $name fails, although all that it needs is merged")
+}
+
+/// What the failed jobs of the project's CI said. None: it was stopped.
+pub fn Shop.log_of(s: Shop, name: str, commit: str, stop: sys.Stop) -> Option<str> needs { hub.MergeRequests, sys.Linux } fails { hub.Failed, lite.Refused } {
+    let p = s.service.patience(stop)
+    while p.goes_on() {
+        return .Some(hub.MergeRequests.log(name, commit) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            _ => ?
+        })
+    }
+    .None
+}
+
+/// Whether it does. None: it was stopped.
+priv fn Shop.runs_again(s: Shop, name: str, commit: str, stop: sys.Stop) -> Option<bool> needs { hub.MergeRequests, sys.Linux } fails { hub.Failed, lite.Refused } {
+    let p = s.service.patience(stop)
+    while p.goes_on() {
+        hub.MergeRequests.run_again(name, commit) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            hub.Failed.NotYet { .. } => continue // another job of the same run goes on
+            hub.Failed.Refused { .. } => return .Some(false)
+            _ => ?
+        }
+        return .Some(true)
+    }
+    .None
+}
+
+// ---- between two merges: a wait -------------------------------------------------------------------------------------
+
+/// Runs the command of a task that waits, in the container of an idle coder. It gets no sign-in, and needs no slot: it does
+/// nothing but look.
+pub fn Shop.look_whether_its_there(s: Shop, wait: core.Task, stop: sys.Stop) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    let code = s.looks(wait, stop) catch {
+        projects.settings.Wrong { problems } => return s.nobody_looked(wait, std.text.join(problems, "\n"))
+        BuildFailed { said } => return s.nobody_looked(wait, said)
+        ContainersFailed { why } => return s.nobody_looked(wait, why)
+        std.sys.IoError { path, kind } => return s.nobody_looked(wait, "$path: $kind")
+        e => return s.nobody_looked(wait, e.why())
+    }
+    sys.Points.reached("it was looked for")
+    if code != 0 { return }
+    let over = core.WaitOver { id: "wait-${wait.id}-over", ticket: wait.id }
+    let said = s.desk.ask({ mut o =>
+        let _ = o.hand_in(.WaitOver(over.clone())) catch {
+            core.NotAllowed { problems } => return core.NotAllowed { problems: problems.clone() }.why() // you have said so just before
+            _ => ?
+        }
+        ""
+    })?
+    Voice.say(if said == "" { "task ${wait.id}: what it waits for is there" } else { "task ${wait.id}: that it's over came too late. $said" })
+}
+
+priv fn Shop.nobody_looked(s: Shop, wait: core.Task, why: str) needs { Voice } { Voice.say("task ${wait.id}: nobody could look whether it's over. $why") }
+
+/// The exit code. Below 0: it was stopped, or it took too long.
+priv fn Shop.looks(s: Shop, wait: core.Task, stop: sys.Stop) -> i32 needs { Works } fails {
+    repo.Failed
+    projects.settings.Wrong
+    BuildFailed
+    ContainersFailed
+    std.sys.IoError
+} {
+    let version = s.w().tip(wait.epic)?
+    let gates = s.gates_at(version)?
+    let checkout = s.w().reading(version, .None)?
+    defer s.w().give_back(checkout)
+    let job = Job {
+        name: "wait-${wait.id}"
+        command: ["sh", "-c", wait.command.clone() ?? ""]
+        folder: if gates.beside { checkout.folder.clone() } else { checkout.path.clone() }
+        variables: package_folders(s.home.caches(), gates.tools)?.1
+        says: .Channel
+    }
+    s.crew.for_check(.Some(s.crew.image(gates.tools)?), false) { its =>
+        let running = Docker.start(its, job)?
+        let until = std.sys.Clock.now() + LOOK_AGAIN.to_u64() * SECOND
+        while !stop.is_set() && std.sys.Clock.now() < until { if running.line(100) is .End { return running.ended() } }
+        let _ = running.kill()
+        -1
+    }?
+}

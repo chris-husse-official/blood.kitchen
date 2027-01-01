@@ -1,0 +1,198 @@
+/// Real containers, in a namespace that only one test has. The image is the same for all tests on the machine, whichever
+/// checkout they are in, and one that no test has used for a day is removed.
+namespace tests.real
+
+/// All gates are recipes of the project.
+const JUST: str = "apt-get update && apt-get install -y --no-install-recommends just && rm -rf /var/lib/apt/lists/*"
+pub const DAY: i64 = 86400
+
+pub bundle Docks = { run.Docker, sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+
+pub fn tools() -> projects.settings.Tools {
+    projects.settings.Tools { base: "debian:trixie-slim", setup: [JUST.clone()], caches: [("CARGO_HOME", "cargo")] }
+}
+
+/// Whose the shared image is.
+pub fn of_all() -> run.Whose { run.Whose { swarm: "tests", project: .Some("shop") } }
+
+/// A file for each image, as old as its last use.
+pub fn used() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache/swarm-cafe-tests/images") }
+
+/// Only one process on the machine builds or removes them at a time.
+priv fn alone<T>(work: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
+    sys.make_folders(used())?
+    let .Some(lock) = sys.Lock.take("${used()}.lock", true)? else { fail std.sys.IoError { path: used(), kind: .WouldBlock } }
+    defer lock.release()
+    work()?
+}
+
+/// It's built when it isn't there.
+pub fn shared() -> run.Image needs { run.Docker, std.sys.Fs, std.sys.Env, sys.Linux } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    alone({ =>
+        let image = run.Docker.build(of_all(), tools())?
+        sys.write(std.path.join(used(), image.name), [])?
+        image
+    })?
+}
+
+/// One that a container still uses stays.
+pub fn remove_old() needs { sys.Processes, sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    alone({ =>
+        for name in docker(["image", "ls", "--format={{.Repository}}:{{.Tag}}", "--filter=label=${run.docker.LABEL}=tests"]).1.lines() {
+            let sign = std.path.join(used(), name)
+            if (try std.sys.Fs.stat(sign)).ok() is .Some(there) {
+                if (std.sys.Clock.wall().ns - there.modified.ns) / 1000000000 < DAY { continue }
+            }
+            if docker(["image", "rm", name.clone()]).0 == 0 { sys.remove_file(sign) ?? () }
+        }
+    })?
+}
+
+/// Runs `docker` with these words. Its exit code, and all that it printed.
+pub fn docker(words: Vec<str>) -> (i32, str) needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    let all: Vec<str> = ["docker"]
+    all.append_cloned(words)
+    let done = sys.run(sys.Command { words: all, variables: sys.all_variables(), limit: .Some(120000) }) catch { sys.NotStarted { .. } | sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => return (127, "docker can't be started") }
+    (done.code, if done.code == 0 { done.said().trim().clone() } else { done.said_wrong().trim().clone() })
+}
+
+/// The containers of this namespace.
+pub fn containers_of(name: str) -> Vec<str> needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    docker(["ps", "--all", "--format={{.Names}}", "--filter=label=${run.docker.LABEL}=$name"]).1.lines()
+}
+
+/// The real Docker, with the shared image for the tools of the tests. Only for other tools it builds one.
+/// `also`: a folder that all containers see, unless it's empty. With the scripted agents in it, for projects that a swarm
+/// adds by itself.
+pub layer Sharing(also: str): run.Docker needs { run.Docker, sys.Linux, std.sys.Fs } {
+    fn problems() -> Vec<str> { run.Docker.problems() }
+    fn build(whose: run.Whose, its: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } {
+        run.Docker.build(if its.setup == tools().setup && its.base == tools().base { of_all() } else { whose.clone() }, its)?
+    }
+    fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
+        let all = mounts.clone()
+        if !also.is_empty() && sys.exists(also) && !mounts.any({ one => one.source == also }) { all.push(run.Mount { source: also.clone(), writable: true }) }
+        run.Docker.begin(whose, name, folder, all, image)?
+    }
+    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { run.Docker.start(container, job)? }
+    fn end(container: run.Container, job: str) -> () { run.Docker.end(container, job) }
+    fn clear(container: run.Container) -> () fails { run.ContainersFailed } { run.Docker.clear(container)? }
+    fn is_there(container: run.Container) -> bool { run.Docker.is_there(container) }
+    fn stop(container: run.Container) -> () { run.Docker.stop(container) }
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.clean(whose)? }
+    fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.remove_images(whose)? }
+}
+
+const OWN: str = "blood-test-"
+
+/// A name that only this test has, for containers and images. It says which process it's of.
+pub fn own() -> run.Whose needs { std.sys.Process, std.sys.Random } {
+    run.Whose { swarm: "$OWN${std.sys.Process.pid()}-${std.text.to_hex(std.sys.Random.bytes(4) ?? [0u8])}", project: .Some("shop") }
+}
+
+/// Removes everything that has this name.
+pub fn forget(whose: run.Whose) needs { run.Docker } {
+    let all = run.Whose { swarm: whose.swarm.clone() }
+    let _ = try run.Docker.clean(all)
+    let _ = try run.Docker.remove_images(all)
+}
+
+/// The same for tests that have ended without doing it, as a red one does.
+pub fn forget_ended() needs { Docks } {
+    let names: Vec<str> = []
+    for name in docker(["ps", "--all", "--format={{.Label \"${run.docker.LABEL}\"}}", "--filter=name=swarm-cafe-$OWN"]).1.lines() {
+        let parts = name.split("-")
+        if parts.len() == 4 && name.starts_with(OWN) && !names.contains(name) && !sys.exists("/proc/${parts[2]}") { names.push(name.clone()) }
+    }
+    for name in names { forget(run.Whose { swarm: name.clone() }) }
+}
+
+/// A job that has ended.
+@derive(Eq, Show)
+pub struct Ended { pub code: i32, pub lines: Vec<str> }
+
+/// A container with a project's folder, and jobs in it. The stand-ins are there too.
+pub struct There {
+    pub whose: run.Whose
+    pub folder: str
+    /// The project's.
+    pub project: str
+    pub container: run.Container
+    number: i64
+}
+
+/// In a namespace and a folder of its own, somewhere in `base`. `There.over` is the end of both.
+pub fn there(base: str) -> There needs { Docks } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    forget_ended()
+    there_with(own(), base, shared()?)?
+}
+
+pub fn there_with(whose: run.Whose, base: str, image: run.Image) -> There needs { Docks } fails { run.ContainersFailed, std.sys.IoError } {
+    let folder = sys.beside(base, "a b")
+    let project = std.path.join(folder, "project")
+    sys.make_folders(project)?
+    let mounts: Vec<run.Mount> = [
+        run.Mount { source: project.clone(), writable: true }
+        run.Mount { source: sys.parts(tests.local.scripted()).0, target: .Some("/scripted") }
+    ]
+    let container = run.Docker.begin(whose, "coder-1", std.path.join(folder, "agents/coder-1"), mounts, image)?
+    There { whose: whose.clone(), folder, project, container, number: 0 }
+}
+
+pub fn There.over(t: There) needs { Docks } {
+    run.Docker.stop(t.container)
+    forget(t.whose)
+    sys.remove(t.folder) ?? ()
+}
+
+/// The program that stands in for others, in the container.
+pub fn probe(what: str, places: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = ["/scripted/program", "probe", what.clone()]
+    words.append_cloned(places)
+    words
+}
+
+pub fn There.job(mut t: There, words: Vec<str>) -> run.Job {
+    t.number += 1
+    run.Job { name: "run-${t.number}", command: words.clone(), folder: t.project.clone(), variables: [("PLACE", "here")], says: .Channel }
+}
+
+/// Until it has ended, or for a minute.
+pub fn There.run(mut t: There, words: Vec<str>) -> Ended needs { Docks } fails { run.ContainersFailed } { ended(t.container, t.job(words))? }
+
+pub fn There.sh(mut t: There, script: str) -> Ended needs { Docks } fails { run.ContainersFailed } { t.run(["sh", "-c", script.clone()])? }
+
+pub fn ended(container: run.Container, job: run.Job) -> Ended needs { run.Docker, sys.Linux, std.sys.Fs, std.sys.Clock } fails { run.ContainersFailed } {
+    let running = run.Docker.start(container, job)?
+    let lines: Vec<str> = []
+    while true {
+        match running.line(60000) {
+            .Line(line) => lines.push(std.text.from_utf8_lossy(line))
+            .Nothing => {
+                lines.push("nothing for a minute")
+                return Ended { code: running.kill(), lines }
+            }
+            .End => break
+        }
+    }
+    Ended { code: running.ended(), lines }
+}
+
+/// The command lines of all processes in the container, but not of what looks: the first is the container's own.
+pub fn There.processes(mut t: There) -> Vec<str> needs { Docks } fails { run.ContainersFailed } {
+    let look = "for one in $$(ls /proc | grep '^[0-9]' | sort -n); do [ $$one = $$$$ ] || tr '\\0' ' ' 2> /dev/null < /proc/$$one/cmdline && echo; done 2> /dev/null"
+    [line.trim().clone() for line in t.sh(look)?.lines if !line.trim().is_empty() && !line.contains("/proc") && !line.starts_with("sort ") && !line.starts_with("tr ")]
+}
+
+/// What `processes` says when nothing else is there.
+pub fn alone_there() -> Vec<str> { ["${run.INSIDE} live"] }
+
+/// Tries it until it's so, for a minute at most. Whether it is.
+pub fn until(is_so: () -> bool) -> bool needs { sys.Linux, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 60000000000
+    while std.sys.Clock.now() < end {
+        if is_so() { return true }
+        run.rests(20)
+    }
+    false
+}

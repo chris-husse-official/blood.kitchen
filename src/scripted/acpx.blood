@@ -1,0 +1,86 @@
+/// A stand-in for ACPX, as far as src/inside/agent.blood uses it. Like the real one, it prints all messages both ways.
+///
+/// Each command starts the agent again and loads the session, as ACPX does when the agent is gone. The agent runs in this
+/// process, whatever the command says that starts it: another one each time would take most of the time of a test.
+namespace scripted.acpx
+
+bundle Runs = { sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+
+/// As src/inside/agent.blood calls it, and in no other way.
+pub fn run(words: Vec<str>) -> u8 needs { Runs } {
+    if std.sys.Env.var("SWARM_SAID_ACPX") is .Some(said) { // whoever records wants to know how it was started
+        noted(said, words) ?? return scripted.says_wrong("$said can't be written")
+    }
+    let begins: Vec<str> = ["--approve-all", "--format", "json", "--json-strict", "--agent"]
+    let folder = std.path.join(std.sys.Env.var("HOME") ?? "/", ".acpx/sessions")
+    try {
+        sys.make_folders(folder)?
+        if words.len() > 6 && words.slice(0, 5) == begins {
+            let asked = words.slice(6, words.len())
+            if asked.len() == 4 && asked[0] == "sessions" && asked[1] == "new" && asked[2] == "--name" {
+                begin()?
+                let new = ask(2, "session/new", "\"cwd\":${here()},\"mcpServers\":[]")?
+                sys.write(std.path.join(folder, asked[3]), std.bytes.of_str(scripted.agent.text(new, "sessionId")))?
+                return 0
+            }
+            if asked.len() == 5 && asked[0] == "set" && asked[3] == "-s" {
+                let session = loaded(std.path.join(folder, asked[4]))?
+                let values = "\"sessionId\":$session,\"configId\":${std.json.encode(asked[1])},\"value\":${std.json.encode(asked[2])}"
+                let _ = ask(3, "session/set_config_option", values)?
+                return 0
+            }
+            if asked.len() == 5 && asked[0] == "prompt" && asked[1] == "-s" && asked[3] == "-f" && asked[4] == "-" {
+                let session = loaded(std.path.join(folder, asked[2]))?
+                let text = std.text.from_utf8_lossy(all_input())
+                let _ = ask(3, "session/prompt", "\"sessionId\":$session,\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]")?
+                return 0
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => return scripted.says_wrong("$path: $kind")
+        Refused { .. } => return 1
+    }
+    scripted.says_wrong("error: these arguments aren't known here: ${std.text.join(words, " ")}")
+}
+
+/// The agent has answered with an error.
+struct Refused {}
+
+priv fn noted(file: str, words: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = std.sys.Fs.open(file, .Append)?
+    defer std.sys.Fs.close_quiet(move there)
+    std.sys.Fs.write_all(there, std.bytes.of_str("{\"arguments\": ${std.json.encode(words)}}\n"))?
+}
+
+priv fn here() -> str needs { sys.Linux } { std.json.encode(sys.read_link("/proc/self/cwd") ?? "/") }
+
+priv fn all_input() -> Vec<u8> needs { sys.Linux } {
+    let all: Vec<u8> = []
+    let piece: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let size = (sys.Linux.read(0, mut piece) ?? 0).to_u64()
+        if size == 0 { break }
+        all.append_copy(piece.slice(0, size))
+    }
+    all
+}
+
+priv fn begin() needs { Runs } fails { Refused } { let _ = ask(1, "initialize", "\"protocolVersion\":1")? }
+
+/// The session of this file, as JSON.
+priv fn loaded(file: str) -> str needs { Runs } fails { Refused, std.sys.IoError } {
+    begin()?
+    let session = std.json.encode(sys.read_text(file)?)
+    let _ = ask(2, "session/load", "\"sessionId\":$session,\"cwd\":${here()},\"mcpServers\":[]")?
+    session
+}
+
+/// The result.
+priv fn ask(number: i64, method: str, values: str) -> std.json.Value needs { Runs } fails { Refused } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$number,\"method\":\"$method\",\"params\":{$values}}"
+    scripted.says(line)
+    let answer = scripted.agent.answer(std.json.Value.parse(line) ?? fail Refused {}) ?? fail Refused {}
+    scripted.agent.say(answer)
+    let it = std.json.Value.parse("{$answer}") ?? fail Refused {}
+    it.get("result") ?? fail Refused {}
+}

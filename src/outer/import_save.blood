@@ -1,0 +1,117 @@
+/// What was found becomes the settings of the project, and its code gets its place there.
+namespace outer.importing
+
+pub bundle Saves = { projects.Here, projects.stores.Files, run.Voice }
+
+/// It can be done again, until the folder of the import is thrown away.
+pub fn With.saves(w: With, given: Import) needs { Saves } fails { NotSaved } {
+    let i = given.clone()
+    let .Some(done) = i.done.clone() else { fail NotSaved.Failed("nothing was found") }
+    let home = i.project.importing()
+    try {
+        home.remove_leftover()?
+        if !done.has_settings {
+            if !w.saves_settings(mut i, done)? {
+                sys.move_to(home.done(), home.last())?
+                fail NotSaved.ChangedMeanwhile
+            }
+            done.has_settings = true
+            done.write(home.done())?
+        }
+        for one in i.repositories {
+            let (source, there) = (copy_of(home, i.repositories, one.name), copy_of(i.project, i.repositories, one.name))
+            if sys.exists(source) && !sys.exists(there) {
+                let worktrees = std.path.join(source, "worktrees")
+                if sys.exists(worktrees) { sys.remove(worktrees)? }
+                sys.make_folders(sys.parts(there).0)?
+                sys.move_to(source, there)?
+            }
+            let its = repo.Central.new(there, one.address, one.branch, "", repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+            if !its.is_adopted(its.main)? { its.forget_adoption()? } // else it would be imported once more
+        }
+        w.tells(i, done)?
+    } catch {
+        NotSaved.ChangedMeanwhile => fail NotSaved.ChangedMeanwhile
+        NotSaved.Failed(why) => fail NotSaved.Failed(why)
+        std.sys.IoError { path, kind } => fail NotSaved.Failed("$path: $kind")
+        projects.settings.Wrong { problems } => fail NotSaved.Failed(std.text.join(problems, "; "))
+        core.NotAllowed { problems } => fail NotSaved.Failed(std.text.join(problems, ", and "))
+        lite.Refused { why, .. } => fail NotSaved.Failed(why)
+        outer.starting.NotReady.Out(why) => fail NotSaved.Failed(why.said())
+        outer.starting.NotReady.TakenOut(_) | outer.starting.NotReady.Stopped => fail NotSaved.Failed("the swarm was stopped")
+        failed => fail NotSaved.Failed(repo.in_one_line(failed.why()))
+    }
+}
+
+/// The first epic, and what couldn't be found out, in the project's own database.
+fn With.tells(w: With, i: Import, done: Done) needs { Saves } fails { outer.starting.NotReady, std.sys.IoError, projects.settings.Wrong, core.NotAllowed, lite.Refused } {
+    let settings = projects.settings.settings_of(i.project, w.looks.providers, .None, false)?
+    let names = [one.name.clone() for one in i.repositories]
+    let there = outer.starting.migrated(i.project, outer.starting.locked(i.project, w.holder)?, w.chain, .None)?
+    let c = core.Core.new(move there, flow.order.Repositories { names: names.clone(), needs: settings.needs() })?
+    defer c.close()
+    if done.tests.is_some() { let _ = c.ready_at_once(first_epic(done, settings.approval), true)? }
+    if done.found.missing.is_empty() { return }
+    let asks = std.text.join(["- $question" for question in done.found.missing], "\n")
+    let text = "I know most of what has to be observed when something is merged here. This couldn't be found out:\n\n$asks\n\nNobody waits for the answer. Whatever you answer here is taken down."
+    let told = core.Told { key: "requirements of ${std.text.join(names, " ")}", text, place: .Some(core.Place { channel: .Some(chat.GENERAL.clone()) }), author: core.DEV_LEAD.clone() }
+    chat.Chat.new(c, settings.team)?.tell(mut c, told)?
+}
+
+/// What was changed since the import began stays. False: too much was, and nothing is saved.
+fn With.saves_settings(w: With, mut i: Import, done: Done) -> bool needs { Saves } fails { repo.Failed, projects.settings.Wrong, std.sys.IoError } {
+    let name = i.project.name.clone()
+    // `begun` has to be read, and the files after it, while nobody else changes the settings
+    let how: Option<Result<Option<Vec<repo.File>>, Trouble>> = .None
+    w.settings.change(name, "The project $name is imported") { before =>
+        let its = try w.changed(mut i, done, before)
+        let after = if its is .Ok(.Some(files)) { files.clone() } else { before.clone() }
+        how = .Some(move its)
+        after
+    }?
+    match how {
+        .Some(.Ok(files)) => files.is_some()
+        .Some(.Err(.Git(failed))) => fail failed.clone()
+        .Some(.Err(.Settings(wrong))) => fail wrong.clone()
+        .Some(.Err(.Files(why))) => fail repo.Failed.Files { why: why.clone() }
+        .None => false
+    }
+}
+
+enum Trouble { Git(repo.Failed), Settings(projects.settings.Wrong), Files(str) }
+
+/// None: somebody has changed too much.
+fn With.changed(w: With, mut i: Import, done: Done, before: Vec<repo.File>) -> Option<Vec<repo.File>> needs { repo.Here } fails { Trouble } {
+    try { w.new_files(mut i, done, before)? } catch {
+        projects.settings.Wrong { problems } => fail Trouble.Settings(projects.settings.Wrong { problems })
+        std.sys.IoError { path, kind } => fail Trouble.Files("$path: $kind")
+        failed => fail Trouble.Git(failed)
+    }
+}
+
+fn With.new_files(w: With, mut i: Import, done: Done, before: Vec<repo.File>) -> Option<Vec<repo.File>> needs { repo.Here } fails { repo.Failed, projects.settings.Wrong, std.sys.IoError } {
+    if w.differs(i, done, before)? { return .None }
+    let found: view roles.importer.Imported = done.found
+    let requirements = sys.parts(i.project.requirements()).1
+    i.repositories = w.all_repositories(i)?
+    // how an epic gets into them can be another way now
+    for one in mut i.repositories { for its in found.needs { if its.0 == one.name { one.needs = .Some(its.1.clone()) } } }
+    let text = w.text(i)?
+    if i.new && found.branch_prefix is .Some(prefix) && has_usual_prefix(text) { text = projects.yaml.changed(text, "branch_prefix", .Text(prefix.clone())) }
+    // no agent has to have kept what came while another one was at work
+    let then = words_in(w.settings.files(i.project.name, sys.read_text(i.project.importing().begun())?)?, requirements)
+    let files = [one.clone() for one in before if !one.name.starts_with("${repo.GATES}/") && one.name != "project.yaml" && one.name != requirements]
+    files.push(file("project.yaml", text))
+    files.push(file(requirements, with_changes(found.requirements, then, words_in(before, requirements))))
+    for one in gate_files(found) { files.push(file("${repo.GATES}/${one.0}", one.1)) }
+    .Some(files)
+}
+
+/// Nobody has chosen another one.
+fn has_usual_prefix(text: str) -> bool {
+    let its = projects.yaml.read(text) ?? projects.yaml.Value.Null
+    let usual = projects.yaml.read(projects.settings.PROJECT) ?? projects.yaml.Value.Null
+    let .Some(chosen) = its.get("branch_prefix") else { return true }
+    let .Some(other) = usual.get("branch_prefix") else { return false }
+    chosen.as_text() == other.as_text()
+}

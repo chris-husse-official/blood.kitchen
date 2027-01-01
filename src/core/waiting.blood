@@ -1,0 +1,197 @@
+/// What every open ticket waits for, what you can settle there, and what a model has to decide.
+///
+/// It only reads, so it works beside the swarm.
+namespace core.waiting
+
+// ---- what you can settle --------------------------------------------------------------------------------------------
+
+/// What a message on this ticket settles now, once a model has looked at it. None: nothing.
+pub fn use_of(db: lite.Db, ticket: i64) -> Option<core.Use> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = store.facts.load(db, ticket, [])?
+    if waits_for_you(f) is .Some(used_as) { return .Some(core.Use { used_as, ticket }) }
+    let below = asks_you_below(db, f)?
+    if below.len() == 1 { .Some(core.Use { used_as: .Answer, ticket: below[0].0 }) } else { .None }
+}
+
+/// The tickets below an epic that ask you something, each with its question, when nobody can know which one a message to
+/// it is for.
+pub fn several(db: lite.Db, ticket: i64) -> Vec<(i64, str)> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = store.facts.load(db, ticket, [])?
+    let below = asks_you_below(db, f)?
+    if waits_for_you(f).is_none() && below.len() > 1 { below } else { [] }
+}
+
+pub fn waits_for_you(f: flow.Facts) -> Option<core.UsedAs> {
+    let me = f.ticket
+    if me.state == .Blocked {
+        if me.is_blocked_by("needs-approval") { return if f.epic().approval == .Owner { .Some(.Approval) } else { .None } }
+        let yours = if f.question is .Some(question) { question.asked == .Some(core.OWNER.clone()) } else { false }
+        return if yours && !f.answered.contains(me.id) { .Some(.Answer) } else { .None }
+    }
+    if me.level == .Task && me.kind == .Wait { // you can say that it's there at any time once it has begun, also while the epic is blocked
+        let begun = me.state == .Ready && f.is_free(me)
+        return if begun && f.latest("waited").is_none() { .Some(.Answer) } else { .None }
+    }
+    // once it's Ready, a yes to what changed counts at once. So the product manager judges it, and not a model
+    let backlog = me.level == .Epic && me.state == .Backlog && !me.from_improvement
+    if backlog && flow.facts.unwritten(f).is_none() { .Some(.Agreement) } else { .None }
+}
+
+priv fn asks_you_below(db: lite.Db, f: flow.Facts) -> Vec<(i64, str)> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let found: Vec<(i64, str)> = []
+    if f.ticket.level != .Epic { return found }
+    for one in f.tickets {
+        if one.id == f.ticket.id || one.state != .Blocked { continue }
+        let there = store.facts.load(db, one.id, [])?
+        if waits_for_you(there) != .Some(.Answer) { continue }
+        if there.question is .Some(question) { found.push((one.id, question.text ?? "")) }
+    }
+    found
+}
+
+// ---- what a model has to decide -------------------------------------------------------------------------------------
+
+/// `refused`: tickets whose step the database refused, so nothing moves them.
+///
+/// First what tickets wait for. Whether a comment asks something is decided whatever its ticket does.
+pub fn questions(db: lite.Db, refused: Set<i64>) -> Vec<core.LlmQuestion> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let found: Vec<core.LlmQuestion> = []
+    let rows = db.rows("""
+        SELECT q.id, q.ticket, q.visit, q.about, q.transitions, q.given, v.at, q.comment
+        FROM llm_question q JOIN event v ON v.id = q.id
+          JOIN ticket t ON t.id = q.ticket AND t.visit = q.visit JOIN ticket e ON e.id = t.epic
+        WHERE t.state NOT IN ('done', 'cancelled') AND q.transitions <> '[]'
+          AND NOT EXISTS (SELECT 1 FROM llm_answer WHERE question = q.id)
+        ORDER BY e.priority, e.id, t.id, q.id
+        """, [])?
+    for row in rows {
+        if refused.contains(row.int(1)) { continue }
+        let f = store.facts.load(db, row.int(1), [])?
+        if f.about != row.int(3) { continue }
+        let still_open: Vec<str> = [one.0.clone() for one in flow.ask.choose(f).asked if one.1.applies.is_none()]
+        if still_open == store.lists.texts(row.text(4)) { found.push(one_question(row, false)) }
+    }
+    let alone = db.rows("""
+        SELECT q.id, q.ticket, q.visit, q.about, q.transitions, q.given, v.at, q.comment, r.kind
+        FROM llm_question q JOIN event v ON v.id = q.id JOIN change_request r ON r.id = q.comment
+        WHERE q.transitions = '[]' AND iif(r.kind = 'review', r.size IS NULL AND r.state = 'open', r.asks IS NULL)
+        ORDER BY q.id
+        """, [])?
+    for row in alone { found.push(one_question(row, row.text(8) == "review")) }
+    found
+}
+
+priv fn one_question(row: lite.Row, review: bool) -> core.LlmQuestion {
+    core.LlmQuestion {
+        id: row.int(0)
+        ticket: row.int(1)
+        visit: row.int(2)
+        about: row.int(3)
+        transitions: store.lists.texts(row.text(4))
+        given: read(row.text(5)) catch { std.json.Bad { .. } => core.ToRead {} }
+        since: store.times.read(row.text(6))
+        comment: row.maybe_int(7)
+        review
+    }
+}
+
+/// What was given to a model, from how it is saved.
+pub fn read(text: str) -> core.ToRead fails { std.json.Bad } {
+    let given = core.ToRead {}
+    let c = std.json.Cursor.new(text)
+    while c.next_field()? is .Some(one) {
+        let its = one.value
+        match one.key_str()? {
+            "question" => given.question = maybe(its)?
+            "epic" => given.epic = maybe(its)?
+            "said" => given.said = texts(its)?
+            "merge_request" => given.merge_request = texts(its)?
+            "small" => given.small = texts(its)?
+            "findings" => given.findings = texts(its)?
+            "comments" => { while its.next_elem()? is .Some(id) { given.comments.push(id.as_i64()?) } }
+            "replies" => {
+                while its.next_elem()? is .Some(reply) { given.replies.push((reply.str_or("from", "")?, reply.str_or("text", "")?)) }
+            }
+            _ => {}
+        }
+    }
+    given
+}
+
+priv fn maybe(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? == .Null { .None } else { .Some(c.as_str()?) }
+}
+
+priv fn texts(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let found: Vec<str> = []
+    let all = c
+    while all.next_elem()? is .Some(one) { found.push(maybe(one)? ?? "") }
+    found
+}
+
+/// As it's saved. A question about a comment alone has no more than `merge_request`.
+pub fn written(given: core.ToRead, alone: bool) -> str {
+    let replies = ["{\"from\": ${store.json.text(one.0)}, \"text\": ${store.json.text(one.1)}}" for one in given.replies]
+    let question = if given.question is .Some(text) { store.json.text(text) } else { "null" }
+    let parts: Vec<str> = [
+        "\"said\": ${store.lists.of_texts(given.said)}"
+        "\"question\": $question"
+        "\"replies\": [${std.text.join(replies, ", ")}]"
+    ]
+    if !alone {
+        parts.push("\"merge_request\": ${store.lists.of_texts(given.merge_request)}")
+        parts.push("\"comments\": ${store.lists.of_ints(given.comments)}")
+        parts.push("\"small\": ${store.lists.of_texts(given.small)}")
+    }
+    parts.push("\"findings\": ${store.lists.of_texts(given.findings)}")
+    if alone { parts.push("\"merge_request\": ${store.lists.of_texts(given.merge_request)}") }
+    if given.epic is .Some(text) { parts.push("\"epic\": ${store.json.text(text)}") }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+// ---- what is open ---------------------------------------------------------------------------------------------------
+
+/// What each open ticket waits for that nobody is working on, in the order of the epics.
+pub fn waiting(db: lite.Db, refused: Set<i64>) -> Vec<core.Waiting> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let found: Vec<core.Waiting> = []
+    let asked = questions(db, refused)?
+    let rows = db.rows("""
+        SELECT t.id, t.waits_for, v.at, p.until FROM ticket t LEFT JOIN pause p ON p.ticket = t.id
+          JOIN ticket e ON e.id = t.epic JOIN event v ON v.id = t.waits_since
+        WHERE t.state NOT IN ('done', 'cancelled')
+          AND NOT EXISTS (SELECT 1 FROM work WHERE ticket = t.id AND ended IS NULL)
+        ORDER BY e.priority, e.id, t.id
+        """, [])?
+    for row in rows {
+        let ticket = row.int(0)
+        let one = core.Waiting {
+            ticket
+            reason: row.text(1)
+            since: store.times.read(row.text(2))
+            not_before: if row.maybe_text(3) is .Some(until) { .Some(store.times.read(until)) } else { .None }
+        }
+        let decides = false
+        for question in asked { // of several about one ticket, the last one counts
+            if question.ticket != ticket || question.transitions.is_empty() { continue }
+            decides = true
+            one.reason = "a model to decide ${std.text.join(question.transitions, " and ")}"
+            one.since = question.since
+        }
+        if !decides && !refused.contains(ticket) {
+            let f = store.facts.load(db, ticket, [])?
+            one.role = core.turns.has_to_act(f)
+            let choice = flow.ask.choose(f)
+            if f.ticket.state != .Blocked {
+                match choice.taken {
+                    .Stays(why) => { if !why.is_empty() { one.reason = why.clone() } }
+                    .Waits(names) => one.reason = "a model to decide ${std.text.join(names, " and ")}"
+                    _ => {}
+                }
+            } else if f.answered.contains(ticket) {
+                for its in choice.asked { if its.0 == "answered" { one.reason = its.1.reason.clone() } }
+            }
+        }
+        found.push(move one)
+    }
+    found
+}

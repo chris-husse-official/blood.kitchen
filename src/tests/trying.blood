@@ -1,0 +1,134 @@
+/// `just try-task`, with a scripted coder and a stand-in for Docker.
+namespace tests.trying
+
+const HAND_IN: str = "swarm hand-in --message 'Build it' --test 1=test_it"
+const PATIENCE_MS: i64 = 20000
+const EVERY_MS: i64 = 10
+
+pub bundle Needed = { tests.swarms.Needed, std.tasks.Tasks, hub.token.Gh, std.sys.Stdio }
+
+/// All that a test provides beside `tests.swarms.Ground`.
+@derive(Eq, Show)
+pub struct Ended { pub code: u8, pub out: str }
+
+pub struct Trying {
+    pub root: str
+    pub project: tests.project.Project
+    pub variables: Vec<(str, str)>
+    pub providers: Vec<projects.providers.Provider>
+    pub chain: store.Chain = store.project()
+    /// Its account is, as soon as you know that it's used up. A quarter of an hour has passed then.
+    pub is_loaded_up: bool = false
+}
+
+/// `Ctrl-C` for this program, from another thread.
+shareable service Keys { fn press() -> () }
+
+struct Typed { taken: u64 = 0, stop: Option<sys.Stop> = .None }
+
+/// These lines are on standard input, and nothing after them.
+priv layer Someone(lines: Vec<str>): manual.You, app.Interrupts, Keys needs { sys.Linux } {
+    let typed: std.sync.Mutex<Typed> = std.sync.Mutex.new(Typed {})
+    fn answers(_stop: sys.Stop) -> Option<str> {
+        let next = typed.with { mut t =>
+            t.taken += 1
+            t.taken - 1
+        }
+        lines.get_cloned(next)
+    }
+    fn sets(stop: sys.Stop) -> () { typed.with { mut t => t.stop = .Some(stop) } }
+    fn press() -> () { if (typed.with { mut t => t.stop }) is .Some(its) { its.set() } }
+}
+
+/// The project has `just check`, and its coder is scripted.
+pub fn trying(root: str) -> Trying needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let project = tests.project.Project.new("$root/shop")?
+    project.save([("check.sh", tests.swarms.CHECK), ("verify.sh", tests.swarms.VERIFY), ("justfile", "check *args:\n    sh check.sh\n"), ("swarm.yaml", "check: {}\nverify: {}\ntools: {caches: {SCRIPTED: scripted}}\n")], "a check")?
+    sys.make_folders("$root/bin")?
+    sys.write_new("$root/bin/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+    let variables = run.machine.with(tests.local.variables(), [("PATH", "$root/bin:${std.sys.Env.var("PATH") ?? ""}"), ("SCRIPTED_SIGN_IN", "from a variable")])
+    let caches = its_project(root).caches()
+    Trying { root: root.clone(), project, variables, providers: [tests.agents.scripted("scripted", std.path.join(caches, "scripted"))] }
+}
+
+priv fn its_project(root: str) -> sys.ProjectHome { sys.Home { root: "$root/home", name: "try-shop" }.project("shop") }
+
+pub fn Trying.home(t: Trying) -> sys.ProjectHome { its_project(t.root) }
+
+/// As the last time left it, when it was served at another port.
+pub fn Trying.configured(t: Trying) needs { Needed } fails { std.sys.IoError } {
+    tests.swarms.configured(t.home().of, "shop", ["git://127.0.0.1:1${t.project.path}"], tests.swarms.How {})?
+}
+
+/// A task whose coder does this.
+pub fn task(title: str, script: str) -> str { "$title\n\nWhat to build\n\n```script coder\n$script\n```\n" }
+
+/// Ctrl-C, when this file is in a worktree.
+priv fn Trying.presses(t: Trying, name: str, over: sys.Stop) needs { Keys, sys.Linux, std.sys.Fs } {
+    let folder = t.home().worktrees()
+    let left = PATIENCE_MS
+    while left > 0 && !over.is_set() {
+        for epic in sys.names_in(folder) ?? [] {
+            for one in sys.names_in(std.path.join(folder, epic)) ?? [] {
+                if sys.exists(std.path.join(folder, "$epic/$one/$name")) { return Keys.press() }
+            }
+        }
+        run.rests(EVERY_MS)
+        left -= EVERY_MS
+    }
+    Keys.press() // or else it would run forever
+}
+
+/// It ends by itself then, or else after a while.
+priv fn Trying.loads_up(t: Trying, over: sys.Stop) needs { Keys, manual.Time, lite.Sqlite, sys.Linux, std.sys.Fs } {
+    let left = PATIENCE_MS
+    let is_loaded = false
+    while left > 0 && !over.is_set() {
+        // from then on it waits
+        if !is_loaded && !tests.swarms.rows(t.home().of.shared_database(), "SELECT 1 FROM chat_message WHERE text LIKE '%is used up since%'").is_empty() {
+            std.sys.write_text("${t.home().caches()}/scripted/loaded-up", "") ?? ()
+            manual.Time.goes_on(16)
+            is_loaded = true
+        }
+        run.rests(EVERY_MS)
+        left -= EVERY_MS
+    }
+    Keys.press()
+}
+
+/// It isn't stopped, and nobody types anything.
+pub fn Trying.runs(t: Trying, repository: str, text: str) -> Ended needs { Needed } { t.typing(repository, text, [], "") }
+
+/// `lines`: what is on standard input. Ctrl-C is pressed when a coder has made the file `stops_with`.
+pub fn Trying.typing(t: Trying, repository: str, text: str, lines: Vec<str>, stops_with: str) -> Ended needs { Needed } {
+    let file = "${t.root}/task.md"
+    std.sys.write_text(file, text) ?? ()
+    provide { std.sys.Stdio.Capture, tests.local.Local("${t.root}/docker", t.variables), Someone(lines), manual.Later } {
+        provide { run.Voice.Printed } {
+            let s = manual.try_task.Setting {
+                root: "${t.root}/home", providers: t.providers.clone(), variables: t.variables.clone(), chain: t.chain.clone()
+                program: ["sh", "-c", "\"$$@\"; code=$$?; [ $$code = 0 ] || { echo \"it ended with exit code $$code\"; exit 10; }", "gate"]
+            }
+            let over = sys.Stop.new()
+            defer over.close()
+            let code = scope {
+                let presser = fork { if t.is_loaded_up { t.loads_up(over) } else if !stops_with.is_empty() { t.presses(stops_with, over) } }
+                let code = s.runs([repository.clone(), file.clone()])
+                over.set()
+                presser.join_ok()
+                code
+            }
+            Ended { code, out: "${std.sys.Stdio.Capture.stdout_text() ?? ""}${std.sys.Stdio.Capture.stderr_text() ?? ""}" }
+        }
+    }
+}
+
+/// All of these are in it.
+pub fn has(text: str, parts: Vec<str>) needs { std.r#test.Asserts } {
+    for part in parts { if !text.contains(part) { std.test.assert_eq_str("a part of it", text, part) } }
+}
+
+/// For whoever looks why a test failed.
+pub fn Trying.keeps(t: Trying, out: str) needs { Needed } {
+    std.sys.write_text(std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? t.root, ".cache/try-that-failed"), out) ?? ()
+}

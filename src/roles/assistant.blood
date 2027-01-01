@@ -1,0 +1,162 @@
+/// The assistant in `#help`. It belongs to no project: it knows the documentation, the projects and the accounts, and can add
+/// a project or adopt a repository.
+namespace roles.assistant
+
+const FOUND: u64 = 12 // so many parts of the documentation
+const LONG: u64 = 1500 // characters of each
+const OPTIONS: [str; 3] = ["--branch", "--name", "--to"] // of `add`
+const REPLY: str = "Use `swarm reply <message> \"<text>\"`, with the number of the message that you answer."
+const ADD: str = "Use `swarm add <address>`, with several addresses for one project that has several repositories. `--branch <branch>` after an address names its branch, and `--name <name>` says how the project is called. `--to <project>` adds them to a project that is there."
+const ADOPT: str = "Use `swarm adopt <project> <repository>`, with the names that `swarm projects` shows. The repository can be left out when the project has only one."
+const FIND: str = "Use `swarm docs <words>`. It finds the parts of the documentation that have all of them."
+
+/// What the swarm says and does for it. Each can take long.
+pub service Knows {
+    fn projects() -> str
+    fn accounts() -> str
+    /// What came of it, in words. `to`: a project that is there. None: they become one, called `name`.
+    fn add(asked: Vec<projects.adding.Asked>, name: Option<str>, to: Option<str>) -> run.channel.Reply
+    /// `repository`: None for the only one.
+    fn adopt(project: str, repository: Option<str>) -> run.channel.Reply
+}
+
+/// A session in which it answers all that you wrote since the last one. `messages`: those that are new for it. `run`: the
+/// number of the session. `docs`: the folder with the documentation.
+pub struct Assists { messages: Vec<chat.Message>, run: i64, docs: str, posts: i64 = 0, is_reminded: bool = false }
+
+pub fn Assists.new(messages: Vec<chat.Message>, number: i64, docs: str) -> Assists { Assists { messages: messages.clone(), run: number, docs: docs.clone() } }
+
+pub fn commands() -> Vec<str> { ["reply", "projects", "accounts", "add", "adopt", "docs"] }
+
+/// With what was written since it was started. It has seen that too then. It's asked again when it goes on.
+pub fn Assists.request(a: Assists, desk: run.Desk) -> str needs { sys.Linux, lite.Sqlite } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let (threads, must, team) = desk.ask({ mut o =>
+        let places: Vec<core.Place> = []
+        for one in a.messages { if !places.contains(one.place) { places.push(one.place.clone()) } }
+        let threads: Vec<(i64, Vec<chat.Message>)> = []
+        for place in places { threads.push((place.thread ?? 0, o.chat.read(o.core, a.run, place)?)) }
+        (threads, [one.id for one in o.chat.unanswered(o.core, a.run)?], o.chat.team.clone())
+    })?
+    let folders: Vec<str> = ["`${std.path.join(a.docs, "docs/design")}`", "`${std.path.join(a.docs, "docs/architecture")}`"]
+    let parts: Vec<str> = [roles.texts.of("assistant"), "## The documentation\n\nIt's in ${run.commands.listed(folders)}. You can only read it.", "## What is new"]
+    for its in threads {
+        let said: Vec<str> = ["### Thread ${its.0}"]
+        for one in its.1 {
+            let is_new = must.contains(one.id)
+            said.push(roles.request.message(one, chat.ASSISTANT, team, is_new, is_new))
+        }
+        parts.push(std.text.join(said, "\n\n"))
+    }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+pub fn Assists.stopped(mut a: Assists, desk: run.Desk) -> roles.Stops needs { sys.Linux, lite.Sqlite } fails { lite.Refused } {
+    let left = ["${one.id}" for one in desk.ask({ mut o => o.chat.unanswered(o.core, a.run)? })?]
+    if left.is_empty() { return .Ends(roles.shared.handed_in("went through what is new")) }
+    if a.is_reminded { return .Ends(run.failed("it stopped without an answer to message ${run.commands.listed(left)}, also after a reminder")) }
+    a.is_reminded = true
+    let how = std.text.join(["`swarm reply $number \"<your answer>\"`" for number in left], " and ")
+    .Reminded("You stopped, but the owner still waits for an answer. Give it now with $how.")
+}
+
+/// One of `commands`.
+pub fn Assists.command(mut a: Assists, desk: run.Desk, verb: str, words: Vec<str>) -> run.channel.Reply needs { Knows, sys.Linux, lite.Sqlite, std.sys.Clock } fails {
+    run.Refused
+    run.Misused
+    lite.Refused
+    store.facts.NoTicket
+} {
+    match verb {
+        "reply" => a.reply(desk, words)?
+        "projects" => roles.shared.ok(Knows.projects())
+        "accounts" => roles.shared.ok(Knows.accounts())
+        "add" => add(words)?
+        "adopt" => {
+            if words.is_empty() || words.len() > 2 { fail run.Misused { usage: ADOPT } }
+            Knows.adopt(words[0], if words.len() == 2 { .Some(words[1].clone()) } else { .None })
+        }
+        _ => docs(words)?
+    }
+}
+
+priv fn Assists.reply(mut a: Assists, desk: run.Desk, words: Vec<str>) -> run.channel.Reply needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { run.Misused, lite.Refused, store.facts.NoTicket } {
+    let text = if words.is_empty() { "" } else { roles.shared.together(words[1..words.len()]) }
+    let given = if words.is_empty() { Option<i64>.None } else { run.commands.as_number(words[0]) }
+    let .Some(number) = given else { fail run.Misused { usage: REPLY } }
+    if text.is_empty() { fail run.Misused { usage: REPLY } }
+    let .Some(place) = desk.ask({ mut o => chat.reading.place_of(o.core.store.db, number)? })? else { return roles.shared.no("There is no message $number. $REPLY") }
+    a.posts += 1
+    let post = chat.Post { id: "help-${a.run}-${a.posts}", author: chat.ASSISTANT.clone(), place, text, run: .Some(a.run) }
+    let _ = desk.ask({ mut o => o.chat.hand_in(mut o.core, .Post(post.clone()))? }) catch {
+        chat.Newer { messages } => {
+            let new = roles.request.messages(messages, [], chat.ASSISTANT, desk.ask({ mut o => o.chat.team.clone() }))
+            return roles.shared.no("Nothing is sent yet. This was written meanwhile:\n\n$new\n\nIf your answer still fits, send it again. Otherwise change it.")
+        }
+        core.NotAllowed { problems } => return roles.shared.no(std.text.join(problems, ", and "))
+        _ => ?
+    }
+    roles.shared.ok("It's sent.")
+}
+
+priv fn add(words: Vec<str>) -> run.channel.Reply needs { Knows } fails { run.Refused } {
+    let wrong = run.commands.Problems.of(ADD)
+    let asked: Vec<projects.adding.Asked> = []
+    let left: Vec<str> = []
+    for word in words { left.append_move(parts(word)) }
+    let (name, to): (Option<str>, Option<str>) = (.None, .None)
+    let i: u64 = 0
+    while i < left.len() {
+        let word = left[i].clone()
+        i += 1
+        if OPTIONS.any({ one => one == word }) {
+            let value = if i < left.len() { left[i].clone() } else { "" }
+            i += 1
+            if value.is_empty() || word == "--branch" && asked.is_empty() {
+                wrong.is_misused("$word has nothing ${if value.is_empty() { "after" } else { "before" }} it")
+            } else if word == "--branch" {
+                asked[asked.len() - 1].branch = .Some(value)
+            } else if word == "--name" { name = .Some(value) } else { to = .Some(value) }
+        } else if word.starts_with("--") { wrong.unknown([word]) } else { asked.push(projects.adding.Asked { address: word }) }
+    }
+    if asked.is_empty() { wrong.is_misused("the address is missing") }
+    if name.is_some() && to.is_some() { wrong.is_misused("--name is only for a new project, and --to for one that is there") }
+    wrong.done()?
+    Knows.add(asked, name, to)
+}
+
+/// An option can have its value behind an equals sign.
+priv fn parts(word: str) -> Vec<str> {
+    for one in OPTIONS { if (try word.strip_prefix("$one=")).ok() is .Some(value) { return [one.clone(), value.clone()] } }
+    [word.clone()]
+}
+
+priv fn docs(words: Vec<str>) -> run.channel.Reply fails { run.Misused } {
+    let wanted = chat.text.words(chat.text.folded(std.text.join(words, " ")))
+    if wanted.is_empty() { fail run.Misused { usage: FIND } }
+    let found: Vec<str> = []
+    for page in roles.made.pages() {
+        for part in sections(page.0, page.1) {
+            let its = chat.text.folded(part)
+            if wanted.all({ one => its.contains(one) }) { found.push(part.clone()) }
+        }
+    }
+    if found.is_empty() { return roles.shared.ok("Nothing in the documentation has all these words. Try fewer or other ones.") }
+    let more = if found.len() > FOUND { "\n\n(${found.len() - FOUND} more. More words find fewer.)" } else { "" }
+    roles.shared.ok("${std.text.join([roles.texts.first(one, LONG) for one in found.slice(0, std.num.min(FOUND, found.len()))], "\n\n")}$more")
+}
+
+/// Each with its file, from one heading to the next.
+priv fn sections(name: str, text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let lines: Vec<str> = []
+    let all = board.step.lines(text)
+    for i in 0..all.len() + 1 {
+        if i == all.len() || all[i].starts_with("#") {
+            let its = roles.texts.stripped(std.text.join(lines, "\n"))
+            if !its.is_empty() { found.push("$name:\n$its") }
+            lines = []
+        }
+        if i < all.len() { lines.push(all[i].clone()) }
+    }
+    found
+}

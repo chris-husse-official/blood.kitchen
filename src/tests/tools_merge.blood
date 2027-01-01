@@ -1,0 +1,275 @@
+/// What `just merge` does with a pushed branch, with a stand-in for git and gh.
+namespace tests.tools_merge
+
+const HEAD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const OTHER: str = "cccccccccccccccccccccccccccccccccccccccc"
+const URL: str = "https://github.com/swarm-cafe/swarm.cafe/pull/7"
+const MESSAGE: str = "ci: a title\n\nWhat it does.\n\nCo-Authored-By: Claude Opus <noreply@anthropic.com>\n"
+const OURS: str = "{\"number\": 7, \"state\": \"OPEN\", \"headRefOid\": \"$HEAD\", \"isCrossRepository\": false}"
+/// In place of a moment: GitHub can't be reached.
+const BROKEN: str = "broken"
+
+/// One run of a job on the pull request. Without an end, it's still going on.
+priv fn gate(name: str, ended: str = "", started: str = "2026-01-05T10:00:00Z", workflow: str = "ci") -> str {
+    let status = if ended.is_empty() { "IN_PROGRESS" } else { "COMPLETED" }
+    """
+    {"name": "$name", "workflowName": "$workflow", "status": "$status", "conclusion": "$ended", "startedAt": "$started",
+     "detailsUrl": "https://github.com/swarm-cafe/swarm.cafe/actions/runs/1/job/$name-job"}
+    """
+}
+
+/// A pull request as GitHub shows it at one moment.
+struct Moment { gates: Vec<str> = [], state: str = "OPEN", mergeable: str = "MERGEABLE", head: str = HEAD, auto: str = "{}" }
+
+priv fn seen(m: Moment = Moment {}) -> str {
+    """
+    {"state": "${m.state}", "mergeable": "${m.mergeable}", "headRefOid": "${m.head}", "url": "$URL",
+     "autoMergeRequest": ${m.auto}, "statusCheckRollup": [${std.text.join(m.gates, ", ")}]}
+    """
+}
+
+priv fn done() -> str { seen(state: "MERGED") }
+
+/// Each look at the pull request shows the next moment. The last one stays.
+struct Played {
+    moments: Vec<str>
+    found: str = "[]"
+    branch: str = "feature/look"
+    changed: str = ""
+    pushed: str = HEAD
+    /// GitHub has this other commit of the branch as soon as the pull request shows it.
+    pushed_later: bool = false
+    /// So often GitHub doesn't take the merge.
+    refusals: u64 = 0
+}
+
+struct Seen {
+    said: Vec<str>
+    created: Vec<(Vec<str>, str)>
+    merges: Vec<Vec<str>>
+    slept: u64
+    stopped: u64
+    looks: u64
+    refused: u64
+}
+
+service Kept { fn seen() -> Seen }
+
+layer GitHub(move p: Played): tools.github.Outside, Kept {
+    let now: std.sync.Mutex<Seen> = std.sync.Mutex.new(Seen { said: [], created: [], merges: [], slept: 0, stopped: 0, looks: 0, refused: 0 })
+    fn seen() -> Seen { now.with { mut s => Seen { said: s.said.clone(), created: s.created.clone(), merges: s.merges.clone(), ..s } } }
+    fn wait(seconds: u64) -> () {
+        assert seconds >= 10 // GitHub limits how often it can be asked
+        now.with { mut s => s.slept += 1 }
+    }
+    fn say(line: str) -> () { now.with { mut s => s.said.push(line.clone()) } }
+    fn call(words: Vec<str>, given: Option<str>) -> str fails { tools.github.NotDone } {
+        let all = std.text.join(words, " ")
+        let failed = tools.github.NotDone { words: words.clone(), code: 1 }
+        if words[0] == "git" {
+            return match all {
+                "git remote get-url origin" => "https://github.com/swarm-cafe/swarm.cafe.git\n"
+                "git branch --show-current" => "${p.branch}\n"
+                "git status --porcelain" => p.changed.clone()
+                "git rev-parse HEAD" => "$HEAD\n"
+                "git log -1 --format=%B" => MESSAGE
+                _ => {
+                    assert all == "git ls-remote origin refs/heads/${p.branch}"
+                    let has = if p.pushed_later && now.with({ mut s => s.looks }) == p.moments.len() { OTHER } else { p.pushed.clone() }
+                    if has.is_empty() { "" } else { "$has\trefs/heads/${p.branch}\n" }
+                }
+            }
+        }
+        assert all.contains(" --repo swarm-cafe/swarm.cafe") // never the other remote
+        if all.starts_with("gh pr list ") {
+            assert all.contains(" --base main ") // no other branch is protected
+            return p.found.clone()
+        }
+        if all.starts_with("gh pr create ") {
+            let body = given ?? ""
+            now.with { mut s => s.created.push((words.clone(), body.clone())) }
+            return "$URL\n"
+        }
+        if all.starts_with("gh pr merge ") {
+            if words.contains("--disable-auto") {
+                now.with { mut s => s.stopped += 1 }
+                return ""
+            }
+            let is_refused = now.with { mut s => {
+                if s.refused < p.refusals {
+                    s.refused += 1
+                    true
+                } else {
+                    s.merges.push(words.clone())
+                    false
+                }
+            } }
+            if is_refused { fail failed }
+            return ""
+        }
+        assert all.starts_with("gh pr view ")
+        let moment = now.with { mut s => {
+            if s.looks < p.moments.len() { s.looks += 1 }
+            p.moments[s.looks - 1].clone()
+        } }
+        if moment == BROKEN { fail failed }
+        moment
+    }
+}
+
+/// How it ends, "refused: why" too, and what was seen.
+priv fn run(move p: Played) -> (str, Seen) {
+    provide { GitHub(p) } {
+        let ended = try { "${tools.merge.merge()?}" } catch {
+            tools.github.Refused { why } => "refused: $why"
+            tools.github.NotDone { .. } => "not done"
+            tools.Failed { why } => "failed: $why"
+        }
+        (ended, Kept.seen())
+    }
+}
+
+priv fn ends(move moments: Vec<str>) -> str { run(Played { moments }).0 }
+
+/// What stands behind this option.
+priv fn behind(words: Vec<str>, option: str) -> str {
+    for i in 1..words.len() { if words[i - 1] == option { return words[i].clone() } }
+    ""
+}
+
+test "it opens the pull request and merges when the gates have passed" {
+    let waiting = seen(gates: [gate("check"), gate("verify"), gate("migrations")])
+    let (ended, s) = run(Played { moments: [waiting.clone(), waiting, done()] })
+    assert ended == "0" && s.created.len() == 1
+    let (command, body) = s.created[0].clone()
+    assert behind(command, "--title") == "ci: a title" && behind(command, "--base") == "main" && behind(command, "--head") == "feature/look"
+    assert body.starts_with("What it does.") && !body.contains("Co-Authored-By") && body.contains("Claude Code")
+    assert s.merges.len() == 1 // once is enough: GitHub waits for the gates by itself
+    assert s.merges[0].contains("--auto") && s.merges[0].contains("--merge") && behind(s.merges[0], "--match-head-commit") == HEAD
+    assert s.said[0].contains(URL) && s.said[s.said.len() - 1] == "Merged: $URL" && s.stopped == 0
+}
+
+test "an open pull request is used again" {
+    let (ended, s) = run(Played { moments: [seen(), done()], found: "[$OURS]" })
+    assert ended == "0" && s.created.is_empty()
+}
+
+test "a branch that is merged already is done" { // GitHub deletes a merged branch
+    let (ended, s) = run(Played { moments: [done()], found: "[${OURS.replace("OPEN", "MERGED")}]", pushed: "" })
+    assert ended == "0" && s.created.is_empty() && s.merges.is_empty() && s.slept == 0 && s.stopped == 0
+}
+
+test "an older pull request of a branch with the same name is left alone" {
+    let (ended, s) = run(Played { moments: [seen(), done()], found: "[${OURS.replace("OPEN", "MERGED").replace(HEAD, OTHER)}]" })
+    assert ended == "0" && s.created.len() == 1
+}
+
+test "a conflict with main asks for a rebase" {
+    let (ended, s) = run(Played { moments: [seen(mergeable: "UNKNOWN"), seen(mergeable: "CONFLICTING")] })
+    assert ended == "3" && s.merges.is_empty() // GitHub would refuse it
+    assert s.stopped == 1 && s.said[s.said.len() - 1].contains("/audit")
+}
+
+test "main can bring a conflict while the gates run" {
+    assert ends([seen(gates: [gate("check")]), seen(gates: [gate("check")], mergeable: "CONFLICTING")]) == "3"
+}
+
+test "a failed gate ends it with its name and address" {
+    for how in ["FAILURE", "TIMED_OUT", "CANCELLED"] {
+        let (ended, s) = run(Played { moments: [seen(gates: [gate("check", "SUCCESS"), gate("verify", how)])] })
+        assert ended == "4" && s.stopped == 1 // or the next push would merge without another look
+        assert s.said.len() == 2 && s.said[1] == "verify ended with ${how.lower()}. Its log: gh run view --log-failed --job verify-job --repo swarm-cafe/swarm.cafe"
+    }
+}
+
+test "it waits for the migrations too" {
+    let (check, verify) = (gate("check", "SUCCESS"), gate("verify", "SUCCESS"))
+    let (ended, s) = run(Played { moments: [seen(gates: [check.clone(), verify.clone(), gate("migrations")]), seen(gates: [check, verify, gate("migrations", "FAILURE")])] })
+    assert ended == "4" && s.said[0].ends_with("gets merged as soon as check, verify and migrations have passed.")
+    assert s.said[s.said.len() - 1].starts_with("migrations ended with failure.")
+}
+
+test "a failure is told when the other gate has ended too" {
+    let early = seen(gates: [gate("check", "FAILURE"), gate("verify")])
+    let (ended, s) = run(Played { moments: [early.clone(), early, seen(gates: [gate("check", "FAILURE"), gate("verify", "FAILURE")])] })
+    let n = s.said.len()
+    assert ended == "4" && s.said[n - 2].starts_with("check ") && s.said[n - 1].starts_with("verify ")
+}
+
+test "only the newest run of a gate counts" {
+    let old = gate("verify", "FAILURE")
+    let new = gate("verify", "SUCCESS", "2026-01-05T11:00:00Z")
+    assert ends([seen(gates: [old.clone(), new.clone()]), done()]) == "0" && ends([seen(gates: [new, old]), done()]) == "0"
+}
+
+test "other checks don't count" {
+    assert ends([seen(gates: [gate("verify", "FAILURE", "2026-01-05T10:00:00Z", "other"), gate("CodeQL", "FAILURE")]), done()]) == "0"
+}
+
+test "each end has a code of its own" { // 1 is a refusal, and 2 a wrong call
+    assert (tools.merge.MERGED, tools.merge.CONFLICT, tools.merge.FAILED) == (0, 3, 4)
+}
+
+test "a short failure of the network is waited out, and a long one isn't" {
+    assert ends([BROKEN, seen(), BROKEN, done()]) == "0"
+    assert ends([BROKEN]) == "not done"
+}
+
+test "it asks for the merge again when GitHub didn't take it" {
+    let (ended, s) = run(Played { moments: [seen(), seen(), seen(), done()], refusals: 2 })
+    assert ended == "0" && s.merges.len() == 1
+}
+
+test "it refuses what isn't a finished and pushed branch" {
+    let cases: Vec<(Played, str)> = [
+        (Played { moments: [done()], branch: "main" }, "not on main")
+        (Played { moments: [done()], branch: "" }, "branch")
+        (Played { moments: [done()], changed: " M a.py\n" }, "commit")
+        (Played { moments: [done()], pushed: OTHER }, "push")
+    ]
+    for one in cases {
+        let (ended, s) = run(one.0.clone())
+        assert ended.starts_with("refused: ") && ended.contains(one.1) && s.created.is_empty() && s.merges.is_empty()
+    }
+}
+
+test "it stops when somebody closes the pull request" {
+    let (ended, s) = run(Played { moments: [seen(), seen(state: "CLOSED")] })
+    assert ended.starts_with("refused: ") && ended.contains("closed") && s.stopped == 1
+}
+
+test "it stops when somebody pushes" {
+    let (ended, s) = run(Played { moments: [seen(), seen(head: OTHER)], pushed_later: true })
+    assert ended.starts_with("refused: ") && ended.contains("pushed") && s.stopped == 1
+}
+
+test "a pull request may show the commit before for a moment after a push" {
+    let (ended, _) = run(Played { moments: [seen(head: OTHER), seen(), done()], found: "[$OURS]" })
+    assert ended == "0"
+}
+
+test "it stops when somebody tells GitHub not to merge" {
+    let off = seen(auto: "null")
+    assert ends([off.clone()]).contains("not to merge")
+    assert ends([off.clone(), off, done()]) == "0" // it's also gone just before the merge shows
+}
+
+test "a stranger's branch with the same name is left alone" {
+    let (ended, s) = run(Played { moments: [seen(), done()], found: "[${OURS.replace("false", "true").replace("7", "9")}]" })
+    assert ended == "0" && s.created.len() == 1
+}
+
+test "it doesn't wait forever" {
+    let (ended, s) = run(Played { moments: [seen(gates: [gate("check")])] })
+    assert ended.starts_with("refused: ") && ended.contains("again") && s.slept > 100 && s.stopped == 1
+}
+
+test "the names of a repository" {
+    let good: Vec<str> = [
+        "git@github.com:swarm-cafe/swarm.cafe.git", "https://github.com/swarm-cafe/swarm.cafe", "https://github.com/swarm-cafe/swarm.cafe.git/"
+        "ssh://git@github.com/swarm-cafe/swarm.cafe", "https://somebody@github.com/swarm-cafe/swarm.cafe.git"
+    ]
+    for one in good { assert tools.github.name_in(one) == .Some("swarm-cafe/swarm.cafe") }
+    let bad: Vec<str> = ["https://gitlab.com/a/b.git", "https://github.com/a", "https://github.com/a/b/c", "https://elsewhere.com/x@github.com/a/b", "a/b"]
+    for one in bad { assert tools.github.name_in(one).is_none() }
+}

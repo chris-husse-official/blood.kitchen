@@ -1,0 +1,492 @@
+/// `login`, `check` and `remove`, and what all commands refuse.
+namespace tests.cli
+
+/// Nothing is missing. Its remote is a repository on this machine, behind a stand-in for SSH. `more`: other lines of its
+/// settings.
+priv fn ready(folder: str) -> (You, tests.project.Project) needs { Needed, tests.project.Needed } fails { std.sys.IoError, sys.Damaged, repo.Failed } {
+    let y = you(folder)
+    let p = tests.project.Project.new("$folder/shop")?
+    y.has("shop", over_ssh(folder, "shop"), "")?
+    y.home().save_sign_in("scripted", "right")?
+    (y, p)
+}
+
+priv fn over_ssh(folder: str, name: str) -> str { "ssh://git@example.com$folder/$name" }
+
+/// With a stand-in for SSH, and Git knows nobody.
+priv fn with_ssh(folder: str) -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    tests.project.ssh("$folder/ssh", ":")?
+    std.sys.write_text("$folder/gitconfig", "")?
+    tests.project.changed([("PATH", "$folder/ssh:${std.sys.Env.var("PATH") ?? ""}"), ("GIT_CONFIG_GLOBAL", "$folder/gitconfig"), ("GIT_CONFIG_NOSYSTEM", "1")])
+}
+
+priv fn You.adds(y: You, line: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = std.path.join(y.shop().settings(), "project.yaml")
+    std.sys.write_text(file, "${std.sys.Fs.read_text(file)?}$line\n")?
+}
+
+priv fn You.replaces(y: You, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = std.path.join(y.shop().settings(), "project.yaml")
+    std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace(old, new))?
+}
+
+/// The code of `check` and what it prints.
+priv fn You.checks(y: You) -> (u8, str) needs { Needed } {
+    let e = y.types(["check"])
+    std.test.assert_eq_str("check", e.err, "")
+    (e.code, e.out)
+}
+
+/// The same with another PATH.
+priv fn You.checks_with(y: You, path: str) -> (u8, str) needs { Needed } { provide { std.sys.Env.Overlay(tests.project.changed([("PATH", path.clone())])) } { y.checks() } }
+
+// ---- login ----------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "login tries the sign-in before it saves it" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let programs = "$folder/programs"
+        tests.agents.put(programs)?
+        let y = You { docker: "$folder/docker", ..you(folder) }
+        y.s.variables.push(("SWARM_TEST_SCRIPTED", tests.local.scripted()))
+        y.s.variables.push(("SCRIPTED", programs.clone()))
+        y.s.providers = [tests.agents.scripted("scripted", programs)]
+        let wrong = y.gives(["login", "scripted"], .Some("wrong\n"))
+        assert wrong.code == 1 && y.home().sign_in("scripted")?.is_none() && !"${wrong.err}${wrong.out}".contains(": wrong") // that's the token
+        has_all(wrong.err, ["Authentication required", "Run `swarmcafe login scripted` at a terminal"])
+        let good = y.gives(["login", "scripted"], .Some("  right\n"))
+        assert good.code == 0 && good.err == "" && y.home().sign_in("scripted")? == .Some("right") && !good.out.contains("right")
+        let used_up = y.gives(["login", "scripted"], .Some("used-up"))
+        assert used_up.code == 0 && used_up.out.contains("limit") && y.home().sign_in("scripted")? == .Some("used-up")
+        // the one from before stays when the new one is wrong
+        assert y.gives(["login", "scripted"], .Some("wrong")).code == 1 && y.home().sign_in("scripted")? == .Some("used-up")
+    }? } }
+}
+
+const TOKEN: str = "sk-ant-oat01-Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90Ab3_-xYz90-q7AA" // it's nobody's
+
+@tag("slow")
+test "[R1.1-1] you only agree in the browser, and without a token the sign-in from before stays" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let programs = "$folder/programs"
+        tests.agents.put(programs)?
+        // the same name is asked twice: to sign in, and then in the container that tries it
+        tests.project.program("$programs/claude", "#!/bin/sh\nSCRIPTED_CLAUDE='$programs' exec '${tests.local.scripted()}' claude \"$$@\"\n")?
+        let y = You { docker: "$folder/docker", ..you(folder) }
+        y.s.variables = run.machine.with(y.s.variables, [
+            ("PATH", "$programs:${std.sys.Env.var("PATH") ?? ""}"), ("TMPDIR", folder.clone()), ("SWARM_TEST_SCRIPTED", tests.local.scripted()), ("SCRIPTED", programs.clone())
+        ])
+        y.s.providers = [tests.agents.scripted("scripted", programs)]
+        y.s.times = projects.claude_login.Times { limit: 20000, steady: 300, patience: 300, shown: 5000 }
+        std.sys.write_text("$programs/play.json", "{\"draws\":[${std.json.encode("\rYour OAuth token (valid for 1 year):\r\r\n\r\r\n$TOKEN\r\r\n\r\r\nStore this token securely.\r\r\n")}]}")?
+        let good = y.gives(["login", "scripted"], .None)
+        std.test.assert_eq_str("${good.code}", good.err, "")
+        assert good.out.contains("Your browser opens") && good.out.ends_with("The sign-in for scripted works, and it's saved.\n") && !good.out.contains(TOKEN)
+        assert y.home().sign_in("scripted")? == .Some(TOKEN)
+        std.sys.write_text("$programs/play.json", "{\"draws\":[\"Done.\"]}")?
+        let none = y.gives(["login", "scripted"], .None)
+        assert none.code == 1 && none.err.contains("ended without giving a token") && !none.out.contains("Trying it")
+        assert y.home().sign_in("scripted")? == .Some(TOKEN)
+        // nobody is asked to agree before the image is ready
+        sys.remove_file("$programs/seen.json")?
+        let early = You { docker: "", ..y }
+        early.docker("unbuildable", "no such tool")?
+        let unready = early.gives(["login", "scripted"], .None)
+        assert unready.code == 1 && unready.err.contains("no such tool") && !unready.out.contains("Your browser opens") && !sys.exists("$programs/seen.json")
+    }? } }
+}
+
+@tag("slow")
+test "ctrl-c at the terminal ends the login" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let programs = "$folder/programs"
+        let run = "#!/bin/sh\ntrap '' TERM\nSCRIPTED_CLAUDE='$programs' exec '${tests.local.scripted()}' claude \"$$@\"\n"
+        tests.project.program("$programs/claude", run)?
+        std.sys.write_text("$programs/play.json", "{\"link\":true,\"stays\":60,\"draws\":[]}")?
+        let y = You { answers: [("If no browser", "Ctrl-C")], ..you(folder) }
+        y.s.variables = [("PATH", "$programs:${std.sys.Env.var("PATH") ?? ""}"), ("TMPDIR", folder.clone())]
+        y.s.times = projects.claude_login.Times { limit: 20000, steady: 300, patience: 300, shown: 5000 }
+        let e = y.gives(["login", "claude"], .None)
+        assert e.code == app.STOPPED && e.err == "" && y.home().sign_ins()?.is_empty()
+    }? } }
+}
+
+test "a token in the command isn't repeated" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        for given in [
+            "login scripted my-token", "login scripted --token=my-token", "login --token my-token", "login my-token", "my-token", "--help=my-token", "--=my-token"
+        ] {
+            let e = y.types(given.split(" "))
+            assert e.code == 1 && e.err != "" && !"${e.out}${e.err}".contains("my-token")
+        }
+        for given in ["login scripted my-token", "login my-token"] { has_all(y.refused(given.split(" ")), ["never a token"]) }
+        for given in ["login scripted --token=my-token", "login --token my-token"] { has_all(y.refused(given.split(" ")), ["never takes a token"]) }
+        has_all(y.refused(["auth", "scripted"]), ["there is no such command", "{login,logout,check"])
+    }? } }
+}
+
+test "you sign in for github" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        assert y.gives(["login", "github", "https://github.com/acme/shop"], .None).code == 0
+        let no = y.gives(["login", "github", "nobody/shop"], .None)
+        assert no.code == 1 && no.err == "nobody agreed\n" && std.sys.Fs.read_text("${y.root}/github")? == "acme/shop\n"
+        let piped = y.gives(["login", "github"], .Some("a-token"))
+        assert piped.code == 1 && piped.err.contains("signing in to GitHub takes your answers. Run `swarmcafe login github` at a terminal") && !piped.err.contains("standard input")
+        let token = y.gives(["login", "github", "ghp_secret"], .None)
+        assert token.code == 1 && token.err.contains("owner/name") && !"${token.out}${token.err}".contains("ghp_secret")
+        assert std.sys.Fs.read_text("${y.root}/github")? == "acme/shop\n"
+        // a project that is elsewhere says nothing about the repository, so it's asked for
+        y.has("shop", "https://example.com/team/shop.git", "")?
+        assert y.gives(["login", "github"], .None).code == 0
+        y.replaces("https://example.com/team/shop.git", "git@github.com:globex/library.git")?
+        assert y.gives(["login", "github"], .None).code == 0 && std.sys.Fs.read_text("${y.root}/github")? == "acme/shop\nnone\nglobex/library\n"
+    }? } }
+}
+
+// ---- check ----------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R1.1-3] check says what is ready and what isn't" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let (y, _p) = ready(folder)?
+            let (code, said) = y.checks()
+            let abouts = [std.text.splitn(line, ": ", 2)[0].clone() for line in said.lines() if line.contains(": ")]
+            assert abouts == ["settings", "Docker", "project", "employees", "whole suite", "sign-in for claude", "sign-in for scripted", "tools"]
+            has_all(said, ["project: ready, shop, ${over_ssh(folder, "shop")}\n", "sign-in for claude: there is none. Run `swarmcafe login claude`", "tools: ready"])
+            assert code == 0
+            // a remote that can't be reached is only told
+            y.replaces(over_ssh(folder, "shop"), "git://127.0.0.1:9/shop.git")?
+            let (still, away) = y.checks()
+            assert still == 0 && away.contains("project: ready, shop, git://127.0.0.1:9/shop.git, but it couldn't be tried now: ")
+            y.docker("unbuildable", "no such package: jsut")?
+            y.replaces("git://127.0.0.1:9/shop.git", over_ssh(folder, "shop"))?
+            let (bad, why) = y.checks()
+            assert bad == 1 && why.contains("no such package: jsut") && why.contains("Docker: ready")
+        }
+    }? } }
+}
+
+@tag("slow")
+test "check goes on after damaged sign-ins" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let (y, _p) = ready(folder)?
+            std.sys.write_text(std.path.join(y.home().folder(), "sign-ins.json"), "{\"scripted\": \"right")?
+            let (code, said) = y.checks()
+            assert code == 1
+            has_all(said, ["sign-in for scripted: ", "sign-ins.json is damaged", "tools: ready"])
+        }
+    }? } }
+}
+
+@tag("slow")
+test "a project with lfs on a machine without it" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let (y, p) = ready(folder)?
+            let (elsewhere, github) = (over_ssh(folder, "shop"), "git@github.com:acme/shop.git")
+            sys.make_folders("$folder/git/acme")?
+            sys.make_link(p.path, "$folder/git/acme/shop.git")?
+            y.s.network = projects.adding.Network { github: tests.hub_token.where_it_is(), git: "file://$folder/git" }
+            tests.hub_desk.desk() { mut d => d.gh = .Some("a-token") }
+            y.home().save_sign_in("github", "{\"way\": \"account\"}")?
+            tests.hub_fake.tell() { mut f =>
+                let _ = f.push("somebody", "main", "a.txt", "one\n", "First")
+                f.strict = true
+                f.required_checks = ["test"]
+            }
+            // all that Git and its stand-ins need, and no git-lfs
+            sys.make_folders("$folder/few")?
+            for name in ["git", "sh", "cat", "env"] { if sys.which(name, std.sys.Env.vars()) is .Some(path) { sys.make_link(path, "$folder/few/$name")? } }
+            for has_pictures in [false, true] {
+                if has_pictures { p.save([(".gitattributes", "*.png filter=lfs\n")], "Pictures")? }
+                for (old, new) in [(github.clone(), elsewhere.clone()), (elsewhere.clone(), github.clone())] {
+                    y.replaces(old, new)?
+                    let (code, said) = y.checks_with("$folder/ssh:$folder/few")
+                    std.test.assert_eq_str("$new, $has_pictures: $code", if (code == 1) == has_pictures && said.contains("LFS") == has_pictures { "" } else { said }, "")
+                    if has_pictures { has_all(said, [": it keeps files in Git LFS", "sudo apt install git-lfs"]) }
+                }
+                y.replaces(github, elsewhere)?
+            }
+            if sys.which("git-lfs", std.sys.Env.vars()).is_some() {
+                let (code, said) = y.checks()
+                assert code == 0 && !said.contains("LFS")
+            }
+        }
+    }? } }
+}
+
+@tag("slow")
+test "roles that nobody has are named with the lines to add, and so is the whole suite" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let (y, _p) = ready(folder)?
+            let its = projects.settings.Repository { name: "shop", address: over_ssh(folder, "shop"), branch: "main", merge: .Rebase }
+            let author = projects.settings.Person { name: "Owner", address: "owner@example.com" }
+            let text = "${projects.settings.project_text([its], .Some(author))}\nemployees:\n  - {name: CI agent, role: coder, provider: scripted, model: script}\n"
+            let file = std.path.join(y.shop().settings(), "project.yaml")
+            std.sys.write_text(file, text)?
+            sys.remove_file(std.path.join(y.shop().settings(), "gates/verify"))?
+            let (code, said) = y.checks()
+            assert code == 1
+            has_all(said, ["employees: nobody is product_manager, dev_lead, qa_lead, ci_agent", file.clone(), "verify: there is no command for it", "gates/verify"])
+            let lines = std.text.split(said, "any names and models:\n")[1].lines()
+            let given = [line.clone() for line in lines[0..16]]
+            std.sys.write_text(file, "$text${std.text.join(given, "\n")}\n")? // they fit beside those that are there
+            std.sys.write_text(std.path.join(y.shop().settings(), "gates/verify"), "true\n")?
+            let (again, _) = y.checks()
+            assert again == 0
+        }
+    }? } }
+}
+
+@tag("slow")
+test "a project with several repositories, and commits need somebody whose they are" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let (y, _p) = ready(folder)?
+            let api = tests.project.Project.new("$folder/api")?
+            let text = std.sys.Fs.read_text(std.path.join(y.shop().settings(), "project.yaml"))?
+            let both: Vec<projects.settings.Repository> = [
+                projects.settings.Repository { name: "web", address: over_ssh(folder, "shop"), branch: "main", merge: .Rebase }
+                projects.settings.Repository { name: "api", address: over_ssh(folder, "api"), branch: "main", merge: .Rebase }
+            ]
+            let team = std.text.split(text, "employees:")[1]
+            std.sys.write_text(std.path.join(y.shop().settings(), "project.yaml"), "${projects.settings.project_text(both, .None)}\nemployees:$team")?
+            let (code, said) = y.checks()
+            assert code == 1
+            has_all(said, [
+                "project: ready, shop, ${over_ssh(folder, "shop")}\n", "shop, ${over_ssh(folder, "api")}\n", "whole suite: ready, sh gates/verify\n"
+                "author: all commits are in your name, and Git doesn't know it", "Run `git config --global user.name"
+            ])
+            std.sys.write_text("$folder/gitconfig", "[user]\nname = Nora Lind\nemail = nora@example.com\n")?
+            let (good, _) = y.checks()
+            assert good == 0
+            api.save([("swarm.yaml", "chekc: {}")], "Adopted")?
+            let (bad, why) = y.checks()
+            assert bad == 1 && why.contains("gates: api/swarm.yaml: chekc")
+        }
+    }? } }
+}
+
+test "check goes through all projects but those that are archived, and on after wrong settings" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        for name in ["old", "shop"] { y.has(name, address(name), "approval: 7\n")? }
+        std.sys.write_text(y.home().shared(), "limits: {coders: 0}\n")?
+        y.docker("wrong", "it isn't running. Start Docker")?
+        let (code, said) = y.checks()
+        assert code == 1
+        has_all(said, ["The project old:\n", "The project shop:\n", "limits.coders: 0 isn't allowed", "Docker: it isn't running", "shop/project.yaml: approval: "])
+        for state in ["archived", "deleting"] {
+            std.sys.write_text(y.home().shared(), "limits: {}\n")?
+            y.comes_to("old", state)?
+            let (_, alone) = y.checks()
+            assert alone.contains("not looked at: old\n") && !alone.contains("The project")
+        }
+        tests.store.changed(y.home().shared_database(), "PRAGMA user_version = 99")?
+        let (_, all) = y.checks()
+        assert all.contains("The project old:") // nobody can tell, so it's looked at all
+    }? } }
+}
+
+test "a new namespace gets its settings" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        let said = y.does(["check", "--namespace", "new"])
+        let home = sys.Home { root: y.root.clone(), name: "new" }
+        assert std.sys.Fs.read_text(home.shared())? == projects.settings.SHARED && said.contains(home.settings())
+        assert said.contains("project: there is none. Add one with `swarmcafe projects add <address>#<branch> --namespace new`")
+    }? } }
+}
+
+@tag("slow")
+test "a project on github is ready, and what its rules lack" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let y = you(folder)
+            let _ = tests.project.Project.new("$folder/git/acme/shop.git")?
+            tests.hub_desk.desk() { mut d => d.gh = .Some("a-token") }
+            y.s.network = projects.adding.Network { github: tests.hub_token.where_it_is(), git: "file://$folder/git" }
+            y.has("shop", "git@github.com:acme/shop.git", "")?
+            has_all(y.checks().1, ["sign-in for github: there is none. Run `swarmcafe login github`"])
+            y.home().save_sign_in("github", "{\"way\": \"account\"}")?
+            tests.hub_fake.tell() { mut f =>
+                let _ = f.push("somebody", "main", "a.txt", "one\n", "First")
+                f.strict = true
+                f.required_checks = ["test"]
+            }
+            let (code, said) = y.checks()
+            has_all(said, ["project: ready, shop, git@github.com:acme/shop.git", "sign-in for github: ready, it works\n", "merging on GitHub: ready\n", "whole suite: ready, sh gates/verify\n"])
+            assert code == 0
+            tests.hub_fake.tell() { mut f => f.strict = false }
+            let (hinted, hints) = y.checks()
+            assert hinted == 0 && hints.contains("Require branches to be up to date before merging")
+            tests.hub_fake.tell() { mut f => f.methods = ["merge"] }
+            let (refused, why) = y.checks()
+            assert refused == 1 && why.contains("merge: rebase is something that acme/shop doesn't allow. Set it to commit")
+            y.adds("approval: merge_request")?
+            let (_, approval) = y.checks()
+            assert approval.contains("main requires no approvals")
+            y.replaces("approval: merge_request", "")?
+            tests.hub_fake.tell() { mut f => f.methods = ["merge", "rebase"] }
+            y.replaces("branch: main", "branch: trunk")?
+            let (gone, there) = y.checks()
+            assert gone == 1 && there.contains("branch: there is no branch trunk in acme/shop. Set it to one that exists")
+            y.replaces("branch: trunk", "branch: main")?
+            tests.hub_fake.tell() { mut f => f.away = true }
+            let (away, untried) = y.checks()
+            has_all(untried, ["sign-in for github: ready, but it couldn't be tried now: GitHub can't be reached", "merging on GitHub: ready, but it couldn't be tried now"])
+            assert away == 0
+        }
+    }? } }
+}
+
+@tag("slow")
+test "the app isn't installed for the repository" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        provide { std.sys.Env.Overlay(with_ssh(folder)?) } {
+            let y = you(folder)
+            let _ = tests.project.Project.new("$folder/git/acme/shop.git")?
+            y.s.network = projects.adding.Network { github: tests.hub_token.where_it_is(), git: "file://$folder/git" }
+            y.has("shop", "git@github.com:acme/shop.git", "")?
+            let pem = tests.hub_keys.new()?
+            let app = hub.token.App { id: 77, slug: "swarm-cafe-1a2b", client_id: "Iv23app", pem: pem.clone() }
+            y.home().save_sign_in("github:acme", app.saved())?
+            tests.hub_fake.tell() { mut f =>
+                let _ = f.push("somebody", "main", "a.txt", "one\n", "First")
+                f.strict = true
+                f.required_checks = ["test"]
+                f.app = .Some(tests.hub_fake.App { pem: pem.clone(), owner: "acme" })
+            }
+            let (code, said) = y.checks()
+            assert code == 1
+            has_all(said, ["sign-in for github: the app", "isn't installed for acme/shop", "https://github.com/apps/swarm-cafe-1a2b/installations/new"])
+            tests.hub_fake.tell() { mut f => f.installed = true }
+            let (again, good) = y.checks()
+            has_all(good, ["sign-in for github: ready"])
+            assert again == 0
+        }
+    }? } }
+}
+
+test "which addresses are on github" {
+    let there: Vec<str> = [
+        "https://github.com/acme/shop", "https://github.com/acme/shop.git", "https://GitHub.com/acme/shop/", "git@github.com:acme/shop.git"
+        "ssh://git@github.com/acme/shop.git", "ssh://git@ssh.github.com:443/acme/shop.git"
+    ]
+    for address in there { assert repo.github_repository(address) == .Some("acme/shop") }
+    let others: Vec<str> = [
+        "/home/me/github.com/acme/shop", "https://github.com.example.com/acme/shop", "https://example.com/github.com/acme/shop", "git@gitlab.com:acme/shop.git"
+        "https://github.com/acme", "https://github.com/acme/shop/tree/main"
+    ]
+    for address in others { assert repo.github_repository(address) == .None }
+}
+
+// ---- refusals -------------------------------------------------------------------------------------------------------
+
+test "[R1.1-5] every refusal says how to fix it" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        y.has("shop", SHOP, "")?
+        let cases: Vec<(str, str, str)> = [
+            ("login nobody", "there is no such provider", "only claude, scripted")
+            ("login scripted", "there was no token on standard input", "Run `swarmcafe login scripted` at a terminal")
+            ("serve --namespace a/b", "'a/b' can't be the name of a namespace", "Use letters, digits")
+            ("remove --namespace x", "there is no namespace x", "There is default")
+            ("dance", "there is no such command", "{login,logout,check,serve,chat,tickets,projects,remove}")
+            ("check now", "more than `check` takes", "usage: swarmcafe")
+        ]
+        for one in cases { has_all(y.refused(one.0.split(" ")), [one.1.clone(), one.2.clone()]) }
+        has_all(y.refused([]), ["are required: command", "usage: swarmcafe"])
+        std.sys.write_text(std.path.join(y.home().folder(), "sign-ins.json"), "{\"scripted\": \"right")?
+        has_all(y.gives(["login", "github"], .None).err, ["sign-ins.json is damaged", "Remove it"])
+        has_all(y.gives(["login", "scripted"], .Some("right")).err, ["sign-ins.json is damaged", "Remove it"])
+        y.docker("wrong", "it isn't running. Start Docker")?
+        has_all(y.refused(["login", "scripted"]), ["Docker: it isn't running", "Start Docker"])
+    }? } }
+}
+
+// ---- remove ---------------------------------------------------------------------------------------------------------
+
+test "[R1.1-6, R8.1-3, R11.4-2] remove takes everything and says what" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        let home = y.shop()
+        y.has("shop", SHOP, "")?
+        y.home().save_sign_in("scripted", "right")?
+        let other = sys.Home { root: y.root.clone(), name: "other" }
+        let _ = other.create("limits: {}\n")?
+        other.save_sign_in("scripted", "another")?
+        let slot = std.path.join(home.of.slots(), "check/1.lock")
+        sys.make_folders(sys.parts(slot).0)?
+        std.sys.write_text(slot, "")?
+        let locked = std.path.join(home.caches(), "go/module") // as Go leaves its packages
+        sys.make_folders(locked)?
+        std.sys.write_text(std.path.join(locked, "file"), "")?
+        sys.change_mode(locked, 0o500)?
+        let lock = store.Lock.take(home.of.shared_database(), "`swarmcafe serve`")?
+        let busy = y.refused(["remove"])
+        lock.release()
+        assert busy == "the namespace default is in use by `swarmcafe serve`. Stop that with Ctrl-C first\n" && y.home().sign_in("scripted")?.is_some()
+
+        let said = y.does(["remove"])
+        assert !sys.exists(home.of.folder()) && sys.exists(slot) && other.sign_in("scripted")? == .Some("another")
+        has_all(said, [
+            "a container of default", "the image of default", home.of.folder(), "settings", "sign-ins", "tickets", "the copies of its database", "records", "worktrees"
+        ])
+        assert y.refused(["remove"]).contains("there is no namespace default")
+    }? } }
+}
+
+test "remove also works when the settings and tables are wrong, but not without docker" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        y.has("shop", SHOP, "limits: 7\n")?
+        std.sys.write_text(y.home().shared(), "limits: {coders: 0}\n")?
+        sys.make_folders(y.shop().folder())?
+        std.sys.write_text(y.shop().database(), "no database at all")?
+        y.docker("wrong", "it isn't running. Start Docker")?
+        assert y.refused(["remove"]) == "Docker: it isn't running. Start Docker\n" && sys.exists(y.shop().database())
+        sys.remove_file("${y.root}-wrong")?
+        let _ = y.does(["remove"])
+        assert !sys.exists(y.home().folder())
+    }? } }
+}
+
+@tag("slow")
+test "remove ends what a killed swarm left on the machine" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        y.has("shop", SHOP, "")?
+        let mark = (run.machine.MARK.clone(), "${y.home().folder()}/verify-1-1")
+        let left = sys.Processes.start(sys.Command { words: ["sleep", "1000"], variables: run.machine.with(sys.all_variables(), [mark]), folder: folder.clone() })?
+        assert y.does(["remove"]).contains("verify-1-1")
+        assert left.done().code != 0
+    }? } }
+}
+
+// ---- a database of another version ----------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R11.1-1] tickets and chat say to start the swarm first, and what else is wrong with a database" {
+    provide { std.sys.Host } { provide { There } { std.r#test.with_temp_dir("commands") { folder =>
+        let y = you(folder)
+        y.has("shop", SHOP, "")?
+        let file = y.shop().database()
+        sys.make_folders(y.shop().folder())?
+        let first = store.project().versions[0]
+        tests.store.changed(file, "${first.snapshot}; PRAGMA user_version = ${first.number}")?
+        let before = std.sys.Fs.read(file)?
+        let commands: Vec<Vec<str>> = [["tickets"], ["tickets", "1"], ["chat", "--project", "shop"], ["chat", "--project", "shop", "write", "#dev", "Hello"]]
+        for words in commands { assert y.refused(words).contains("Run `swarmcafe serve` first") }
+        assert std.sys.Fs.read(file)? == before && !sys.exists(y.shop().copies()) && !sys.exists(y.shop().chat())
+        tests.store.changed(file, "PRAGMA user_version = 77")?
+        for words in commands { assert y.refused(words).contains("newer version of swarm.cafe. Update swarm.cafe") }
+        std.sys.write_text(file, "no database at all".repeat(1000))?
+        for words in commands { has_all(y.refused(words), ["ut back a copy that works"]) }
+    }? } }
+}

@@ -1,0 +1,649 @@
+/// The rounds of a branch's review.
+///
+/// What counts is committed with the branch, in docs/reviews/screens/<branch>.json: all verdicts, and the answers of every
+/// round that is finished. A round that is still running is in .cache/reviews/<branch>/<n>/:
+///
+///     round.json      its screens with their verdicts, the comments closed since the last round, and how far it is
+///     answers.json    the owner's answers so far
+///     pictures/       every picture it shows, <name>.png
+namespace tools.reviews
+
+pub const SAVED: str = "docs/reviews/screens"
+const RUNNING: str = ".cache/reviews"
+pub const STORYBOOK: str = ".cache/website/storybook"
+
+/// The owner is done with this round, or the answer is for pictures that it doesn't show.
+@derive(Eq, Show)
+pub struct Late { pub why: str, pub done: bool }
+
+@derive(Eq, Show)
+pub struct Verdict { pub bucket: str, pub reason: str, pub group: Option<str> }
+
+/// The owner's: `approved` or `commented`.
+@derive(Eq, Show)
+pub struct Answer {
+    pub answer: str
+    pub comment: str
+    /// The group that the comment is about, or `.None` when it's about one screen.
+    pub group: Option<str>
+}
+
+/// An answer of a finished round.
+@derive(Eq, Show)
+pub struct Answered {
+    pub round: u64
+    pub pair: tools.changes.Pair
+    pub answer: Answer
+    /// What was done about a comment, or why nothing was changed.
+    pub closed: Option<str> = .None
+    /// It was closed because the picture was as on `main` again.
+    pub undone: bool = false
+}
+
+/// Whether something still has to be done about it.
+pub fn Answered.is_open(a: Answered) -> bool { a.answer.answer == "commented" && a.closed.is_none() }
+
+/// Whether its pictures are fine as they are. The owner never accepted one that was undone.
+pub fn Answered.is_settled(a: Answered) -> bool { !a.is_open() && !a.undone }
+
+/// The file of a branch.
+pub struct Saved {
+    pub verdicts: Vec<(tools.changes.Pair, Verdict)> = []
+    /// In the order of their rounds.
+    pub answers: Vec<Answered> = []
+}
+
+/// The last one of each story counts.
+priv fn Saved.last(s: Saved, story: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.answers.len() { if s.answers[i].pair.story == story { found = .Some(i) } }
+    found
+}
+
+struct Earlier { comment: str, picture: Option<str> }
+
+struct Screen { pair: tools.changes.Pair, title: str, earlier: Option<Earlier>, verdict: Option<Verdict> }
+
+/// `pairs`: as they are now, for a new comment.
+struct Closed { pairs: Vec<tools.changes.Pair>, comment: str, group: Option<str>, outcome: str }
+
+/// `state`: open, done, or finished once its answers are in the file of the branch.
+pub struct Round { branch: str, pub number: u64, pub state: str, screens: Vec<Screen>, closed: Vec<Closed> }
+
+
+priv fn given_to(all: Vec<(tools.changes.Pair, Answer)>, pair: tools.changes.Pair) -> Option<Answer> {
+    for one in all { if one.0 == pair { return .Some(one.1.clone()) } }
+    .None
+}
+
+priv fn wrong(why: str) -> tools.Failed { tools.Failed { why: why.clone() } }
+
+// ---- what the commands do -------------------------------------------------------------------------------------------
+
+/// Starts the next round, or brings the running one up to date. Answers stay while both pictures are the same.
+pub fn prepare(root: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let branch = branch_of(root)?
+    let saved = read_saved(saved_file(root)?)?
+    let folders = folders(root)?
+    let number = 1u64
+    for one in saved.answers { number = std.num.max(number, one.round + 1) }
+    if !folders.is_empty() {
+        let last = read_round(folders[folders.len() - 1])?
+        if last.state == "done" { fail wrong("The owner is done with round ${last.number}. Run finish first") }
+        if last.state == "finished" { number = std.num.max(number, last.number + 1) } // it may have had no answers
+    }
+    let folder = std.path.join(root, "$RUNNING/${file_name(branch)}/$number")
+    let pairs = open_pairs(root)?
+    refuse_forgotten(root, saved)?
+    let known = saved.verdicts.clone()
+    for one in folders { for screen in read_round(one)?.screens { if screen.verdict is .Some(v) { known.push((screen.pair.clone(), v.clone())) } } }
+    let titles = titles(root)?
+    let screens: Vec<Screen> = []
+    for pair in pairs {
+        let verdict: Option<Verdict> = .None
+        for one in known { if one.0 == pair { verdict = .Some(one.1.clone()) } }
+        let title = tools.json.text(titles, pair.story)
+        screens.push(Screen { pair: pair.clone(), title: if title.is_empty() { title_of(pair.story) } else { title }, earlier: earlier(saved, pair.story), verdict })
+    }
+    let new = Round { branch, number, state: "open", screens, closed: closed_since(root, saved, number - 1, pairs)? }
+    if new.screens.is_empty() && new.closed.is_empty() && !sys.exists(folder) { return summary(folder, new) }
+    tools.make_folders(std.path.join(folder, "pictures"))?
+    let lock = locked(folder)?
+    defer lock.release()
+    for i in 0..new.screens.len() { with_pictures(root, folder, mut new.screens[i])? }
+    let file = std.path.join(folder, "round.json")
+    let old = if tools.is_file(file) { tools.text_in(file)? } else { "" }
+    if !old.is_empty() && read_round(folder)?.state != "open" { fail wrong("The owner is done with round $number. Run finish first") }
+    if old != text_of(new) {
+        if runs(folder)? { fail wrong("The owner is looking at round $number, and its pictures changed. Run stop first") }
+        write_round(folder, new)?
+    }
+    summary(folder, new)
+}
+
+/// Takes an agent's verdicts: a list of {story, bucket, reason, group}. Every screen without one needs one.
+pub fn judge(root: str, entries: std.json.Value) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let folder = current(root)?
+    let lock = locked(folder)?
+    defer lock.release()
+    let round = read_round(folder)?
+    if round.state != "open" { fail wrong("The owner is done with round ${round.number}") }
+    if !entries.is_array() { fail wrong("The verdicts have to be a list") }
+    let seen: Vec<str> = []
+    for entry in tools.json.all(entries) {
+        let .Some(story) = tools.json.maybe(entry, "story") else { fail wrong("Every verdict needs a story, a bucket, a reason and a group") }
+        let at = round.at(story) ?? fail wrong("$story isn't in this round")
+        let verdict = verdict_in(entry, round.screens[at].pair)?
+        if seen.contains(story) { fail wrong("$story has two verdicts") }
+        round.screens[at].verdict = .Some(verdict)
+        seen.push(story)
+    }
+    refuse_unjudged(round)?
+    write_round(folder, round)?
+    let all = summary(folder, round)
+    tools.json.object([(key.clone(), tools.json.field(all, key)) for key in ["round", "unexpected", "expected"]])
+}
+
+/// Writes the round into the file of the branch. Its comments, one for each time the owner commented.
+pub fn finish(root: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let folder = current(root)?
+    let lock = locked(folder)?
+    defer lock.release()
+    let round = read_round(folder)?
+    let answers = read_answers(folder)?
+    if round.state == "open" { fail wrong("The owner isn't done with round ${round.number} yet") }
+    let given: Vec<(tools.changes.Pair, Answer)> = []
+    for pair in round.shown() { if given_to(answers, pair) is .Some(it) { given.push((pair.clone(), it)) } }
+    if round.state == "done" {
+        let file = saved_file(root)?
+        let before = read_saved(file)?
+        let verdicts = before.verdicts.clone()
+        for screen in round.screens {
+            let .Some(v) = screen.verdict else { continue }
+            verdicts.retain { one => one.0 != screen.pair }
+            verdicts.push((screen.pair.clone(), v.clone()))
+        }
+        let kept = [one.clone() for one in before.answers if one.round != round.number]
+        for one in given { kept.push(Answered { round: round.number, pair: one.0.clone(), answer: one.1.clone() }) }
+        save(file, Saved { verdicts, answers: kept })?
+        round.state = "finished"
+        write_round(folder, round)?
+    }
+    let findings: Vec<(str, str, Vec<str>)> = [] // what it's about, the comment, and the stories
+    for one in given {
+        if one.1.answer != "commented" { continue }
+        let about = about(one.1, one.0.story)
+        let at: Option<u64> = .None
+        for i in 0..findings.len() { if findings[i].0 == about && findings[i].1 == one.1.comment { at = .Some(i) } }
+        if at is .Some(i) { findings[i].2.push(one.0.story.clone()) } else { findings.push((about, one.1.comment.clone(), [one.0.story.clone()])) }
+    }
+    tools.json.object([
+        ("round", std.json.Value.from_u64(round.number))
+        ("findings", tools.json.of([tools.json.object([("stories", tools.json.of_texts(one.2)), ("comment", tools.json.of_text(one.1))]) for one in findings]))
+    ])
+}
+
+priv fn about(a: Answer, story: str) -> str { if a.group is .Some(group) { "group $group" } else { "story $story" } }
+
+/// Says what was done about comments whose screens still look the same, or look as on `main` again.
+pub fn close(root: str, stories: Vec<str>, outcome: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    if outcome.trim().is_empty() { fail wrong("A comment is only closed with an outcome: what was done, or why nothing was changed") }
+    let file = saved_file(root)?
+    let saved = read_saved(file)?
+    let now = tools.changes.now(root)?
+    let main = tools.changes.of_main(root)?
+    for story in stories {
+        let at = saved.last(story) ?? fail wrong("$story has no open comment")
+        if !saved.answers[at].is_open() { fail wrong("$story has no open comment") }
+        let after = saved.answers[at].pair.after.clone()
+        if now.name(story) != after && now.name(story) != main.name(story) { fail wrong("$story has changed since the comment, so the owner looks at it again") }
+        saved.answers[at].closed = .Some(outcome.clone())
+        saved.answers[at].undone = now.name(story) != after
+    }
+    save(file, saved)?
+    tools.json.object([("closed", tools.json.of_texts(stories))])
+}
+
+// ---- what the server does -------------------------------------------------------------------------------------------
+
+/// What the page gets.
+pub fn review(folder: str) -> std.json.Value needs { std.sys.Fs } fails { tools.Failed } {
+    let round = read_round(folder)?
+    let answers = read_answers(folder)?
+    let screens: Vec<std.json.Value> = []
+    for one in round.screens {
+        let fields: Vec<(str, std.json.Value)> = [("story", tools.json.of_text(one.pair.story)), ("title", tools.json.of_text(one.title))]
+        fields.push(("before", tools.json.of_maybe(one.pair.before)))
+        fields.push(("after", tools.json.of_maybe(one.pair.after)))
+        let v = verdict_fields(one.verdict)
+        fields.append_cloned(v)
+        fields.push(("earlier", of_earlier(one.earlier)))
+        fields.push(("answer", of_answer(given_to(answers, one.pair))))
+        screens.push(tools.json.object(fields))
+    }
+    let closed: Vec<std.json.Value> = []
+    for one in round.closed {
+        closed.push(tools.json.object([
+            ("screens", tools.json.of([tools.json.object(pair_fields(pair)) for pair in one.pairs])), ("comment", tools.json.of_text(one.comment))
+            ("outcome", tools.json.of_text(one.outcome)), ("answer", of_answer(given_to(answers, one.pairs[0])))
+        ]))
+    }
+    tools.json.object([
+        ("branch", tools.json.of_text(round.branch)), ("round", std.json.Value.from_u64(round.number)), ("finished", .Bool(round.state != "open"))
+        ("screens", tools.json.of(screens)), ("closed", tools.json.of(closed))
+    ])
+}
+
+/// Saves an answer for all these screens, or takes theirs back. It names the pictures the owner saw: a page can still be
+/// open from before they changed.
+pub fn answer(folder: str, pairs: Vec<tools.changes.Pair>, answer: Option<Answer>) needs { std.sys.Fs } fails { tools.Failed, Late } {
+    let lock = locked(folder)?
+    defer lock.release()
+    let round = read_round(folder)?
+    let answers = read_answers(folder)?
+    if round.state != "open" { fail Late { why: "This round is done, so its answers can't be changed any more", done: true } }
+    if pairs.is_empty() { fail wrong("The answer names no screen") }
+    if answer is .Some(it) && it.answer == "commented" && it.comment.trim().is_empty() { fail wrong("The comment is empty") }
+    let shown = round.shown()
+    let other = [pair.story.clone() for pair in pairs if !shown.contains(pair)]
+    if !other.is_empty() { fail Late { why: "This round doesn't show these pictures of ${std.text.join(other, ", ")}. Load the page again", done: false } }
+    for pair in pairs {
+        let given = answer.clone()
+        for one in round.closed {
+            if !one.pairs.contains(pair) { continue }
+            if given is .Some(it) {
+                if it.answer == "approved" { fail wrong("The comment on ${pair.story} is closed. It only takes a new comment") }
+                if it.group.is_none() { given = .Some(Answer { group: one.group.clone(), ..it.clone() }) } // so that it's one comment again
+            }
+        }
+        answers.retain { one => one.0 != pair }
+        if given is .Some(it) { answers.push((pair.clone(), it.clone())) }
+    }
+    let entries: Vec<std.json.Value> = []
+    for one in answers {
+        let fields = pair_fields(one.0)
+        fields.append_cloned(answer_fields(one.1))
+        entries.push(tools.json.object(fields))
+    }
+    let _ = tools.write_changed(std.path.join(folder, "answers.json"), lines(entries))?
+}
+
+/// Ends the round, unless screens are still open, which are the answer.
+pub fn done(folder: str) -> Vec<str> needs { std.sys.Fs } fails { tools.Failed } {
+    let lock = locked(folder)?
+    defer lock.release()
+    let round = read_round(folder)?
+    let answers = read_answers(folder)?
+    let missing = [screen.pair.story.clone() for screen in round.screens if given_to(answers, screen.pair).is_none()]
+    if missing.is_empty() && round.state == "open" {
+        round.state = "done"
+        write_round(folder, round)?
+    }
+    missing
+}
+
+/// `done`, `open`, or `stopped` while no server runs.
+pub fn status(root: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let folder = current(root)?
+    let round = read_round(folder)?
+    let answers = read_answers(folder)?
+    let answered = [one.title.clone() for one in round.screens if given_to(answers, one.pair).is_some()].len()
+    tools.json.object([
+        ("state", tools.json.of_text(if round.state != "open" { "done" } else if runs(folder)? { "open" } else { "stopped" }))
+        ("answered", std.json.Value.from_u64(answered)), ("total", std.json.Value.from_u64(round.screens.len()))
+    ])
+}
+
+// ---- what both of them need -----------------------------------------------------------------------------------------
+
+/// The folder of the latest round.
+pub fn current(root: str) -> str needs { tools.Machine } fails { tools.Failed } {
+    let all = folders(root)?
+    if all.is_empty() { fail wrong("There is no round yet. Run prepare first") }
+    all[all.len() - 1].clone()
+}
+
+/// Whether the owner can answer it.
+pub fn servable(folder: str) needs { std.sys.Fs } fails { tools.Failed } {
+    let round = read_round(folder)?
+    if round.state != "open" { fail wrong("The owner is done with round ${round.number}") }
+    if round.screens.is_empty() && round.closed.is_empty() { fail wrong("There is nothing to review") }
+    refuse_unjudged(round)?
+}
+
+/// Whether a server is running for this round. It holds the lock as long as it lives, however it ends.
+pub fn runs(folder: str) -> bool needs { std.sys.Fs } fails { tools.Failed } {
+    let got = std.sys.Fs.try_lock_path(std.path.join(folder, "server.lock"), .Shared) catch { e => fail tools.failed(e) }
+    match move got {
+        .Some(lock) => {
+            lock.release()
+            false
+        }
+        .None => true
+    }
+}
+
+/// The server and the commands change a round one after another.
+pub fn locked(folder: str) -> sys.Lock needs { std.sys.Fs } fails { tools.Failed } { tools.blood.taken(std.path.join(folder, "round.lock"))? }
+
+/// The changed pictures that no approval or closed comment settles, in the file of any branch. Only the last answer of a
+/// branch counts. All files are read, since CI checks out a commit, not a branch with a name.
+pub fn open_pairs(root: str) -> Vec<tools.changes.Pair> needs { tools.Machine } fails { tools.Failed } {
+    let settled: Vec<tools.changes.Pair> = []
+    for name in tools.stamp.files(root, ["$SAVED/*.json"])? {
+        let answers = read_saved(std.path.join(root, name))?.answers
+        for i in 0..answers.len() {
+            let is_last = true
+            for k in i + 1..answers.len() { if answers[k].pair == answers[i].pair { is_last = false } }
+            if is_last && answers[i].is_settled() { settled.push(answers[i].pair.clone()) }
+        }
+    }
+    [pair.clone() for pair in tools.changes.changed(root)? if !settled.contains(pair)]
+}
+
+/// What the gate says while a changed picture has no approval or closed comment.
+pub fn approvals(root: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    let open = open_pairs(root)?
+    if open.is_empty() { return [] }
+    let out: Vec<str> = ["These screens have changed, and the owner hasn't approved them like this:"]
+    for pair in open { out.push("  ${pair.story}") }
+    out.push("They need the owner's review: /review-screens")
+    out
+}
+
+priv fn branch_of(root: str) -> str needs { tools.Machine } fails { tools.Failed } {
+    let branch = tools.changes.said(root, ["branch", "--show-current"])?
+    if branch.is_empty() { fail wrong("A review belongs to a branch, and none is checked out") }
+    branch
+}
+
+pub fn saved_file(root: str) -> str needs { tools.Machine } fails { tools.Failed } { std.path.join(root, "$SAVED/${file_name(branch_of(root)?)}.json") }
+
+priv fn file_name(branch: str) -> str { branch.replace("/", "-") }
+
+/// The rounds that are still in .cache, in their order.
+priv fn folders(root: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    let here = std.path.join(root, "$RUNNING/${file_name(branch_of(root)?)}")
+    if !sys.is_folder(here) { return [] }
+    let numbers: Vec<u64> = []
+    for name in tools.names_in(here)? { if tools.number_in(name) is .Some(n) && tools.is_file(std.path.join(here, "$name/round.json")) { numbers.push(n) } }
+    numbers.sort()
+    [std.path.join(here, "$n") for n in numbers]
+}
+
+/// A comment on a picture that is as on `main` again is in no round, so it has to be closed.
+priv fn refuse_forgotten(root: str, saved: Saved) needs { tools.Machine } fails { tools.Failed } {
+    let changed = [pair.story.clone() for pair in tools.changes.changed(root)?]
+    let open: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..saved.answers.len() {
+        let one = saved.answers[i].pair.story.clone()
+        if saved.last(one) == .Some(i) && saved.answers[i].is_open() && !changed.contains(one) { open.insert(one) }
+    }
+    if !open.is_empty() { fail wrong("Without their change, these comments need an outcome. Run close ${std.text.join(open.to_vec_cloned(), " ")}") }
+}
+
+priv fn refuse_unjudged(round: Round) fails { tools.Failed } {
+    let missing = [one.pair.story.clone() for one in round.screens if one.verdict.is_none()]
+    if !missing.is_empty() { fail wrong("${std.text.join(missing, ", ")} ${if missing.len() == 1 { "has" } else { "have" }} no verdict") }
+}
+
+priv fn Round.at(r: Round, story: str) -> Option<u64> {
+    for i in 0..r.screens.len() { if r.screens[i].pair.story == story { return .Some(i) } }
+    .None
+}
+
+/// All pictures that it shows, also those of closed comments.
+priv fn Round.shown(r: Round) -> Vec<tools.changes.Pair> {
+    let out = [one.pair.clone() for one in r.screens]
+    for one in r.closed { out.append_cloned(one.pairs) }
+    out
+}
+
+priv fn earlier(saved: Saved, story: str) -> Option<Earlier> {
+    let last = saved.answers[saved.last(story) ?? return .None].clone()
+    if last.answer.answer == "commented" { .Some(Earlier { comment: last.answer.comment.clone(), picture: last.pair.after.clone() }) } else { .None }
+}
+
+/// The closed comments of round `number` whose screens aren't shown again.
+priv fn closed_since(root: str, saved: Saved, number: u64, shown: Vec<tools.changes.Pair>) -> Vec<Closed> needs { tools.Machine } fails { tools.Failed } {
+    let again = [pair.story.clone() for pair in shown]
+    let now = tools.changes.now(root)?
+    let main = tools.changes.of_main(root)?
+    let out: Vec<Closed> = []
+    let abouts: Vec<str> = []
+    for one in saved.answers {
+        if one.round != number || again.contains(one.pair.story) { continue }
+        let .Some(outcome) = one.closed else { continue }
+        let its = tools.changes.Pair { story: one.pair.story.clone(), before: main.name(one.pair.story), after: now.name(one.pair.story) }
+        let key = "${about(one.answer, one.pair.story)}\0${one.answer.comment}\0$outcome"
+        let at: Option<u64> = .None
+        for i in 0..abouts.len() { if abouts[i] == key { at = .Some(i) } }
+        if at is .Some(i) { out[i].pairs.push(its) } else {
+            abouts.push(key)
+            out.push(Closed { pairs: [its], comment: one.answer.comment.clone(), group: one.answer.group.clone(), outcome: outcome.clone() })
+        }
+    }
+    out
+}
+
+/// Copies the pictures it shows into the round, where they stay when the branch goes on.
+priv fn with_pictures(root: str, folder: str, mut screen: Screen) needs { tools.Machine } fails { tools.Failed } {
+    for name in [screen.pair.before.clone(), screen.pair.after.clone()] { if name is .Some(it) { copy(root, folder, it)? } }
+    if screen.earlier is .Some(e) && e.picture is .Some(name) {
+        let comment = e.comment.clone()
+        // it was never committed, and its round is gone. The comment still helps
+        copy(root, folder, name) catch { tools.Failed { .. } => { screen.earlier = .Some(Earlier { comment, picture: .None }) } }
+    }
+}
+
+priv fn copy(root: str, folder: str, name: str) needs { tools.Machine } fails { tools.Failed } {
+    let file = std.path.join(folder, "pictures/$name.png")
+    if tools.is_file(file) { return }
+    let earlier = tools.stamp.files(std.path.join(root, RUNNING), ["*/*/pictures/$name.png"])?
+    let bytes = if earlier.is_empty() { tools.changes.picture(root, name)? } else { tools.changes.bytes_in(std.path.join(root, "$RUNNING/${earlier[0]}"))? }
+    std.sys.Fs.write_atomic(file, bytes) catch { e => fail tools.failed(e) }
+}
+
+/// What the Storybook calls its stories. One that was removed isn't there any more.
+priv fn titles(root: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let index = std.path.join(root, "$STORYBOOK/index.json")
+    if !tools.is_file(index) { return tools.json.object([]) }
+    let entries = tools.json.field(tools.json.parse(tools.text_in(index)?)?, "entries")
+    let out: Vec<(str, std.json.Value)> = []
+    for name in tools.json.names(entries) {
+        let one = tools.json.field(entries, name)
+        out.push((tools.json.text(one, "id"), tools.json.of_text("${tools.json.text(one, "title")} › ${tools.json.text(one, "name")}")))
+    }
+    tools.json.object(out)
+}
+
+/// `grouped-list--one-opened` is `Grouped list › One Opened`.
+priv fn title_of(story: str) -> str {
+    let at = tools.place(story, "--") ?? story.len()
+    let name = if at == story.len() { "" } else { tools.cut(story, at + 2, story.len()) }
+    "${capital(tools.cut(story, 0, at).replace("-", " "))} › ${std.text.join([capital(word) for word in name.split("-")], " ")}"
+}
+
+priv fn capital(word: str) -> str { if word.is_empty() { "" } else { "${tools.cut(word, 0, 1).upper()}${tools.cut(word, 1, word.len())}" } }
+
+priv fn verdict_in(entry: std.json.Value, pair: tools.changes.Pair) -> Verdict fails { tools.Failed } {
+    // they can be left out. Otherwise they are names, or paths as prepare gives them
+    for one in [("before", pair.before.clone()), ("after", pair.after.clone())] {
+        if entry.get_view(one.0).is_none() { continue }
+        let said: Option<str> = .None
+        if tools.json.maybe(entry, one.0) is .Some(path) && !path.is_empty() { said = .Some(sys.parts(path).1.replace(".png", "")) }
+        if said != one.1 || !(tools.json.field(entry, one.0).is_null() || tools.json.field(entry, one.0).is_str()) {
+            fail wrong("The verdict on ${pair.story} is about other pictures")
+        }
+    }
+    let bucket = tools.json.text(entry, "bucket")
+    if bucket != "expected" && bucket != "unexpected" { fail wrong("${pair.story} has to be expected or unexpected, not $bucket") }
+    let reason = tools.json.text(entry, "reason")
+    if reason.trim().is_empty() { fail wrong("${pair.story} has no reason") }
+    let group = tools.json.maybe(entry, "group")
+    if !tools.json.field(entry, "group").is_null() && (group ?? "").trim().is_empty() { fail wrong("The group of ${pair.story} has to be a name or null") }
+    Verdict { bucket, reason, group }
+}
+
+priv fn Round.count(r: Round, bucket: str) -> u64 { [one.title.clone() for one in r.screens if one.verdict is .Some(v) && v.bucket == bucket].len() }
+
+priv fn path_of(folder: str, name: Option<str>) -> std.json.Value {
+    if name is .Some(it) { tools.json.of_text(std.path.join(folder, "pictures/$it.png")) } else { .Null }
+}
+
+priv fn summary(folder: str, round: Round) -> std.json.Value {
+    let open: Vec<std.json.Value> = []
+    for one in round.screens {
+        if one.verdict.is_none() { open.push(tools.json.object([("story", tools.json.of_text(one.pair.story)), ("before", path_of(folder, one.pair.before)), ("after", path_of(folder, one.pair.after))])) }
+    }
+    let closed: Vec<std.json.Value> = []
+    for one in round.closed {
+        let stories = tools.json.of_texts([pair.story.clone() for pair in one.pairs])
+        closed.push(tools.json.object([("stories", stories), ("comment", tools.json.of_text(one.comment)), ("outcome", tools.json.of_text(one.outcome))]))
+    }
+    tools.json.object([
+        ("round", std.json.Value.from_u64(round.number)), ("unexpected", std.json.Value.from_u64(round.count("unexpected")))
+        ("expected", std.json.Value.from_u64(round.count("expected"))), ("to_judge", tools.json.of(open)), ("closed", tools.json.of(closed))
+    ])
+}
+
+// ---- the files ------------------------------------------------------------------------------------------------------
+
+
+priv fn pair_fields(p: tools.changes.Pair) -> Vec<(str, std.json.Value)> { [("story", tools.json.of_text(p.story)), ("before", tools.json.of_maybe(p.before)), ("after", tools.json.of_maybe(p.after))] }
+
+priv fn answer_fields(a: Answer) -> Vec<(str, std.json.Value)> {
+    [("answer", tools.json.of_text(a.answer)), ("comment", tools.json.of_text(a.comment)), ("group", tools.json.of_maybe(a.group))]
+}
+
+priv fn verdict_fields(v: Option<Verdict>) -> Vec<(str, std.json.Value)> {
+    let .Some(it) = v else { return [("bucket", .Null), ("reason", .Null), ("group", .Null)] }
+    [("bucket", tools.json.of_text(it.bucket)), ("reason", tools.json.of_text(it.reason)), ("group", tools.json.of_maybe(it.group))]
+}
+
+priv fn of_answer(a: Option<Answer>) -> std.json.Value { if a is .Some(it) { tools.json.object(answer_fields(it)) } else { .Null } }
+
+priv fn of_earlier(e: Option<Earlier>) -> std.json.Value {
+    if e is .Some(it) { tools.json.object([("comment", tools.json.of_text(it.comment)), ("picture", tools.json.of_maybe(it.picture))]) } else { .Null }
+}
+
+/// An object with exactly these fields. Those behind the first `needed` may be missing.
+priv fn has_only(v: std.json.Value, names: Vec<str>, needed: u64) fails { tools.Failed } {
+    if !v.is_object() { fail wrong("an entry is no object") }
+    for i in 0..needed { if v.get_view(names[i]).is_none() { fail wrong("${names[i]} is missing") } }
+    for name in tools.json.names(v) { if !names.contains(name) { fail wrong("nobody knows $name") } }
+}
+
+pub fn pair_in(v: std.json.Value) -> tools.changes.Pair {
+    tools.changes.Pair { story: tools.json.text(v, "story"), before: tools.json.maybe(v, "before"), after: tools.json.maybe(v, "after") }
+}
+
+priv fn answer_in(v: std.json.Value) -> Answer { Answer { answer: tools.json.text(v, "answer"), comment: tools.json.text(v, "comment"), group: tools.json.maybe(v, "group") } }
+
+priv fn verdict_of(v: std.json.Value) -> Verdict { Verdict { bucket: tools.json.text(v, "bucket"), reason: tools.json.text(v, "reason"), group: tools.json.maybe(v, "group") } }
+
+pub fn read_saved(file: str) -> Saved needs { tools.Machine } fails { tools.Failed } {
+    if !tools.is_file(file) { return Saved {} }
+    try { saved_in(tools.text_in(file)?)? } catch { tools.Failed { why } => fail wrong("$SAVED/${sys.parts(file).1} can't be read: $why") }
+}
+
+priv fn saved_in(text: str) -> Saved fails { tools.Failed } {
+    let whole = tools.json.parse(text)?
+    for name in ["verdicts", "answers"] { if !tools.json.field(whole, name).is_array() { fail wrong("it has no $name") } }
+    let out = Saved {}
+    for one in tools.json.list(whole, "verdicts") {
+        has_only(one, ["story", "before", "after", "bucket", "reason", "group"], 6)?
+        out.verdicts.push((pair_in(one), verdict_of(one)))
+    }
+    for one in tools.json.list(whole, "answers") {
+        has_only(one, ["round", "story", "before", "after", "answer", "comment", "group", "closed", "undone"], 8)?
+        out.answers.push(Answered {
+            round: tools.json.number(one, "round"), pair: pair_in(one), answer: answer_in(one), closed: tools.json.maybe(one, "closed"), undone: tools.json.flag(one, "undone")
+        })
+    }
+    out.answers.sort_by_key { one => one.round }
+    out
+}
+
+priv fn order(pair: tools.changes.Pair) -> str { "${pair.story}\0${pair.before ?? ""}\0${pair.after ?? ""}" }
+
+priv fn save(file: str, saved: Saved) needs { std.sys.Fs } fails { tools.Failed } {
+    let verdicts = saved.verdicts.clone()
+    verdicts.sort_by_key { one => order(one.0) }
+    let answers = saved.answers.clone()
+    answers.sort_by_key { one => order(one.pair) }
+    answers.sort_by_key { one => one.round }
+    let all: Vec<std.json.Value> = []
+    for one in verdicts {
+        let fields = pair_fields(one.0)
+        fields.append_cloned(verdict_fields(.Some(one.1.clone())))
+        all.push(tools.json.object(fields))
+    }
+    let given: Vec<std.json.Value> = []
+    for one in answers {
+        let fields: Vec<(str, std.json.Value)> = [("round", std.json.Value.from_u64(one.round))]
+        fields.append_cloned(pair_fields(one.pair))
+        fields.append_cloned(answer_fields(one.answer))
+        fields.push(("closed", tools.json.of_maybe(one.closed)))
+        fields.push(("undone", .Bool(one.undone)))
+        given.push(tools.json.object(fields))
+    }
+    tools.make_folders(sys.parts(file).0)?
+    let _ = tools.write_changed(file, "{\n\"verdicts\": ${lines(all).trim()},\n\"answers\": ${lines(given).trim()}\n}\n")?
+}
+
+/// A list with one entry per line, so that two branches rarely touch the same one.
+priv fn lines(entries: Vec<std.json.Value>) -> str {
+    if entries.is_empty() { return "[]\n" }
+    "[\n${std.text.join([tools.json.line(one) for one in entries], ",\n")}\n]\n"
+}
+
+priv fn read_answers(folder: str) -> Vec<(tools.changes.Pair, Answer)> needs { std.sys.Fs } fails { tools.Failed } {
+    let text = (sys.maybe_text(std.path.join(folder, "answers.json")) catch { e => fail tools.failed(e) }) ?? "[]"
+    [(pair_in(one), answer_in(one)) for one in tools.json.all(tools.json.parse(text)?)]
+}
+
+priv fn text_of(round: Round) -> str {
+    let screens: Vec<std.json.Value> = []
+    for one in round.screens {
+        let verdict: std.json.Value = if one.verdict.is_some() { tools.json.object(verdict_fields(one.verdict)) } else { .Null }
+        screens.push(tools.json.object([
+            ("pair", tools.json.object(pair_fields(one.pair))), ("title", tools.json.of_text(one.title)), ("earlier", of_earlier(one.earlier)), ("verdict", verdict)
+        ]))
+    }
+    let closed: Vec<std.json.Value> = []
+    for one in round.closed {
+        closed.push(tools.json.object([
+            ("pairs", tools.json.of([tools.json.object(pair_fields(pair)) for pair in one.pairs])), ("comment", tools.json.of_text(one.comment))
+            ("group", tools.json.of_maybe(one.group)), ("outcome", tools.json.of_text(one.outcome))
+        ]))
+    }
+    tools.json.line(tools.json.object([
+        ("branch", tools.json.of_text(round.branch)), ("number", std.json.Value.from_u64(round.number)), ("state", tools.json.of_text(round.state))
+        ("screens", tools.json.of(screens)), ("closed", tools.json.of(closed))
+    ]))
+}
+
+priv fn write_round(folder: str, round: Round) needs { std.sys.Fs } fails { tools.Failed } {
+    let _ = tools.write_changed(std.path.join(folder, "round.json"), text_of(round))?
+}
+
+pub fn read_round(folder: str) -> Round needs { std.sys.Fs } fails { tools.Failed } {
+    let whole = tools.json.parse(tools.text_in(std.path.join(folder, "round.json"))?)?
+    let screens: Vec<Screen> = []
+    for one in tools.json.list(whole, "screens") {
+        let e = tools.json.field(one, "earlier")
+        let v = tools.json.field(one, "verdict")
+        screens.push(Screen {
+            pair: pair_in(tools.json.field(one, "pair")), title: tools.json.text(one, "title")
+            earlier: if e.is_null() { .None } else { .Some(Earlier { comment: tools.json.text(e, "comment"), picture: tools.json.maybe(e, "picture") }) }
+            verdict: if v.is_null() { .None } else { .Some(verdict_of(v)) }
+        })
+    }
+    let closed: Vec<Closed> = []
+    for one in tools.json.list(whole, "closed") {
+        let pairs = [pair_in(pair) for pair in tools.json.list(one, "pairs")]
+        closed.push(Closed { pairs, comment: tools.json.text(one, "comment"), group: tools.json.maybe(one, "group"), outcome: tools.json.text(one, "outcome") })
+    }
+    Round { branch: tools.json.text(whole, "branch"), number: tools.json.number(whole, "number"), state: tools.json.text(whole, "state"), screens, closed }
+}

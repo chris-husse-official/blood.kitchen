@@ -1,0 +1,206 @@
+/// What the swarm itself does for an epic, up to who hears of it: its branch, and the latest main in it.
+namespace tests.whole_work
+
+const HAND_IN: str = tests.under.HAND_IN
+const APPROVE: str = tests.under.APPROVE
+const FIXED: str = tests.detours.FIXED
+const PAGE: str = tests.detours.PAGE
+const START: str = "swarm start"
+const PM: str = "product_manager"
+
+bundle Needed = { tests.under.Needed }
+
+priv fn writes(name: str) -> str { "echo \"epic's\" > $name\n$HAND_IN" }
+
+/// There is only one coder.
+priv fn one() -> tests.swarms.How { tests.swarms.How { limits: "{coders: 1}" } }
+
+priv fn main(u: tests.under.Under) -> str needs { Needed } { u.t.project.git(["rev-parse", "main"]) }
+
+/// You commit on main while the epic is being built.
+priv fn main_moves(u: tests.under.Under, epic: i64, files: Vec<(str, str)>) -> str needs { Needed } {
+    u.until() { u.state(epic) == "in_progress" }
+    u.t.project.save(files, "On main") ?? ()
+    main(u)
+}
+
+/// Whether main fits, each time that it came in.
+priv fn brought_in(u: tests.under.Under, epic: i64) -> Vec<str> needs { Needed } { u.all("SELECT ok FROM result WHERE ticket = $epic AND kind = 'main_in' ORDER BY id") }
+
+priv fn is_in(u: tests.under.Under, commit: str, epic: i64) -> bool needs { Needed } { u.git(["merge-base", commit.clone(), "swarm/epic-$epic"]) == commit }
+
+/// The branches and what is kept of reviews.
+priv fn refs(u: tests.under.Under) -> Vec<str> needs { Needed } { u.git(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm"]).lines() }
+
+/// The product manager looks at that, also when main moved again while a question was open.
+@tag("slow")
+test "[R4.6-3] an epic starts on the latest main" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.t.project.save([("main.txt", "first\n")], "On main") ?? ()
+            let epic = u.agreed(tests.under.with([(PM, "cat main.txt\nswarm ask owner Still?\nnext run\ncat main.txt\n$START")]))
+            u.until() { u.state(epic) == "blocked" }
+            u.until_quiet()
+            assert u.heard(epic, PM).contains("$$ cat main.txt\nfirst\n")
+            u.t.project.save([("main.txt", "second\n")], "On main") ?? ()
+            u.you("#$epic", "Yes")
+            u.until() { u.state(epic) == "in_progress" }
+            assert u.heard(epic, PM).contains("$$ cat main.txt\nsecond\n")
+            assert u.git(["rev-parse", "swarm/epic-$epic"]) == main(u) && u.results(epic, "failure").is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the product manager is told what doesn't fit on a newer main" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.agreed(tests.under.with([(PM, "echo mine > $PAGE\nswarm protect --message Mine\nswarm ask owner Still?\nnext run\n$START")]))
+            u.until() { u.state(epic) == "blocked" }
+            u.until_quiet()
+            assert !u.requests(epic, PM)[0].contains("doesn't fit")
+            u.t.project.save([(PAGE.clone(), "theirs\n")], "On main") ?? ()
+            u.you("#$epic", "Yes")
+            u.until() { u.state(epic) == "in_progress" }
+            let told = u.requests(epic, PM)[0]
+            for part in ["## Main doesn't fit", "- $PAGE\n", main(u)] { assert told.contains(part) }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "when the branch can't be made you are asked, and after your answer it goes on" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // a branch is in its way
+            let _ = u.asks_for(.Syncs)
+            let _ = u.git(["update-ref", "refs/heads/swarm/epic-1/other", main(u)])
+            let epic = u.agreed()
+            for _ in 0..3 {
+                u.until_quiet()
+                u.moves_clock(60)
+            }
+            u.until() { u.state(epic) == "blocked" }
+            u.until_quiet()
+            assert epic == 1 && u.results(epic, "failure").len() == 3 && u.ends(epic, PM).is_empty()
+            assert !u.said("epic $epic: making its branch failed, ").is_empty()
+            let _ = u.git(["update-ref", "-d", "refs/heads/swarm/epic-1/other"])
+            u.you("#$epic", "Go on")
+            u.until() { u.state(epic) == "in_progress" }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the swarm is who makes the branch" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.agreed()
+            u.until() { u.state(epic) == "in_progress" }
+            let who = u.all("SELECT role FROM work WHERE ticket = $epic ORDER BY id")
+            assert who.len() >= 2 && who[0] == "swarm" && who[1] == PM
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "when check fails with main the coder gets its output" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, one())?
+        u.runs() {
+            let epic = u.agreed(tests.under.with([("coder", "ls\nrm -f left\n$FIXED")]), tests.under.with([("coder", writes("left"))]))
+            let main = main_moves(u, epic, [("right", "main's\n")])
+            u.until() { !brought_in(u, epic).is_empty() }
+            assert brought_in(u, epic) == ["1"] && is_in(u, main, epic)
+            u.until() { u.state(epic) == "ci" }
+            let files = u.files("swarm/epic-$epic")
+            assert !files.contains("left") && files.contains("right")
+            assert std.text.join(u.requests(tests.under.number(u.one("SELECT max(id) FROM ticket WHERE level = 'task'"))), "").contains("left and right are there")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a conflict with main goes to a coder who has main, and is told so" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, one())?
+        u.runs() {
+            let epic = u.agreed(tests.under.with([("coder", "cat one\nls\necho both > one\n$FIXED")]), tests.under.with([("coder", writes("one"))]))
+            let main = main_moves(u, epic, [("one", "main's\n"), ("main.txt", "main's\n")])
+            u.until() { u.state(epic) == "ci" }
+            let tasks = u.tasks(epic)
+            assert tasks.len() == 2 && u.heard(tasks[1]).contains("<<<<<<< ") && u.heard(tasks[1]).contains("main.txt")
+            assert u.requests(tasks[1])[0].contains("## Main comes in with this task") && !u.requests(tasks[0])[0].contains("## Main comes in")
+            assert u.git(["show", "swarm/epic-$epic:one"]) == "both" && is_in(u, main, epic) && brought_in(u, epic) == ["0", "1"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R9.2-2] a coder can't drop what the product manager solved" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, one())?
+        u.runs() {
+            let protect = "swarm protect --message"
+            let manager = "echo mine > $PAGE\n$protect Mine\n$START\nnext run\necho both > $PAGE\n$protect Both\nnext run\n$APPROVE"
+            let coder = "echo both > one; echo mine > $PAGE\n$FIXED\necho both > $PAGE\n$FIXED"
+            let epic = u.agreed(tests.under.with([(PM, manager), ("coder", coder)]), tests.under.with([("coder", writes("one"))]))
+            let _ = main_moves(u, epic, [("one", "main's\n"), (PAGE.clone(), "theirs\n")])
+            u.until() { u.state(epic) == "ci" }
+            let tasks = u.tasks(epic)
+            let parts = u.heard(tasks[tasks.len() - 1]).split("$$ $FIXED\n")
+            assert parts.len() == 3 && parts[1].contains("$PAGE is protected, and the product manager has solved its conflict")
+            assert parts[2].contains("It's handed in") && u.git(["show", "swarm/epic-$epic:$PAGE"]) == "both"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "nothing is left of what was cancelled" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task_of([("coder", "${writes("one")}\nnext run\nswarm ask owner Well"), ("dev_lead", tests.under.finds("It is wrong", "one", "Another one"))])
+            let epic = u.epics()[0]
+            u.until() { u.state(task) == "blocked" }
+            u.until_quiet()
+            assert refs(u) == ["refs/heads/swarm/epic-$epic", "refs/heads/swarm/task-$task", "refs/swarm/reviewed/$task/dev_lead"]
+            u.cancels(epic)
+            u.until() { u.state(epic) == "cancelled" }
+            u.until_quiet()
+            assert refs(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what was cancelled while nothing ran goes at the next start" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo one > one\nswarm ask owner Well\nnext run\n$HAND_IN")
+            let epic = u.epics()[0]
+            u.until() { u.state(task) == "blocked" }
+            u.until_quiet()
+            u.cancels(epic)
+            u.closes() // before it looked again
+            assert !refs(u).is_empty()
+            u.opens()
+            u.until_quiet()
+            assert u.state(epic) == "cancelled" && refs(u).is_empty()
+        }
+        u.close()
+    }? } }
+}

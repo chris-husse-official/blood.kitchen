@@ -1,0 +1,199 @@
+/// How the databases of a swarm are opened, and what you're told when one can't be. And the file with the sign-ins.
+namespace tests.stores
+
+priv fn home(folder: str) -> sys.Home fails { sys.BadName } { sys.Home.new(folder, "default")? }
+
+/// What was said while it was opened, or why it couldn't be.
+priv fn opens(home: sys.Home) -> str needs { projects.stores.Files } fails { std.sys.IoError } {
+    let lock = store.Lock.take(home.shared_database(), "") catch { store.InUse { why, .. } => return why, _ => ? }
+    let said: Vec<str> = []
+    try {
+        projects.stores.shared(home, move lock, { line => said.push(line.clone()) })?.close()
+        std.text.join(said, "\n")
+    } catch { projects.Refusal { why } => why }
+}
+
+priv fn reads(home: sys.Home) -> str needs { projects.stores.Files } {
+    try {
+        let there = projects.stores.shared_one(home).reading()?
+        if move there is .Some(its) {
+            its.close()
+            "there"
+        } else { "nothing" }
+    } catch { projects.Refusal { why } => why }
+}
+
+priv fn numbered(home: sys.Home, number: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(home.shared_database())?
+    defer db.close()
+    db.script("PRAGMA user_version = $number")?
+}
+
+test "what can be wrong with a database and what to do" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("stores") { folder =>
+            let home = home(folder)?
+            let path = home.shared_database()
+            assert reads(home) == "nothing"
+            assert opens(home)? == "" && reads(home) == "there"
+            let last = store.shared().last()
+            numbered(home, last + 1)?
+            assert opens(home)? == "$path was made by a newer version of swarm.cafe. Update swarm.cafe" && reads(home) == opens(home)?
+            numbered(home, 2000000)?
+            assert opens(home)?.ends_with("Use the version that made it, or remove the namespace and everything in it with `swarmcafe remove --namespace default`")
+            sys.write_whole(path, std.bytes.of_str("this is no database, but it is long enough to be taken for a file of one"), 0o600)?
+            assert opens(home)?.starts_with("$path can't be opened: ") && opens(home)?.ends_with("Put back a copy that works, and remove $path-wal and $path-shm")
+            assert reads(home).contains("Try it again, or put back a copy that works")
+        }?
+    }
+}
+
+@tag("slow")
+test "an older database is brought to this version, and a stop changes nothing" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("stores") { folder =>
+            let project = home(folder)?.project("shop")
+            let chain = store.project()
+            let first = chain.versions[0].snapshot.clone()
+            sys.make_folders(project.folder())?
+            let db = lite.open(project.database())?
+            db.script("$first; PRAGMA user_version = ${chain.versions[0].number}")?
+            db.close()
+            let there = projects.stores.that_of(project, chain)
+            let stop = sys.Stop.new()
+            stop.set()
+            if chain.last() == chain.versions[0].number { return }
+            let is_stopped = try {
+                projects.stores.of_project(project, store.Lock.take(project.database(), "")?, chain, .Some(stop), { _ => () })?.close()
+                false
+            } catch { projects.stores.Stopped => true, _ => ? }
+            assert is_stopped
+            let why = try {
+                if move there.reading()? is .Some(its) { its.close() }
+                ""
+            } catch { projects.Refusal { why } => why }
+            assert why.ends_with("Run `swarmcafe serve` first, which copies it and brings it up to date")
+            let said: Vec<str> = []
+            projects.stores.of_project(project, store.Lock.take(project.database(), "")?, chain, .None, { line => said.push(line.clone()) })?.close()
+            assert said.len() == 1 && said[0].starts_with("The database was brought from version 1 to ${chain.last()}. The copy from before is ${project.copies()}/")
+        }?
+    }
+}
+
+// ---- a chain with a mistake -----------------------------------------------------------------------------------------
+
+const TABLE: str = "CREATE TABLE note (id INTEGER PRIMARY KEY) STRICT;"
+const SHELF: str = "CREATE TABLE shelf (id INTEGER PRIMARY KEY) STRICT;"
+
+/// Its versions are 1 and this one, which runs this.
+priv fn chain(last: i64, run: str) -> store.Chain {
+    store.Chain {
+        versions: [store.Version { number: 1, from: 0, snapshot: TABLE.clone(), run: "" }, store.Version { number: last, from: 1, snapshot: "$TABLE$SHELF", run: run.clone() }]
+        schema: "$TABLE$SHELF"
+    }
+}
+
+/// A project whose database has version 1.
+priv fn older(folder: str) -> sys.ProjectHome needs { projects.stores.Files } fails { sys.BadName, std.sys.IoError, lite.Refused } {
+    let project = home(folder)?.project("shop")
+    sys.make_folders(project.folder())?
+    tests.store.changed(project.database(), "$TABLE INSERT INTO note VALUES (7); PRAGMA user_version = 1")?
+    project
+}
+
+/// What `serve` says about it, or why it doesn't run.
+priv fn starts(project: sys.ProjectHome, chain: store.Chain) -> str needs { projects.stores.Files } fails { store.InUse, std.sys.IoError } {
+    let said: Vec<str> = []
+    try {
+        projects.stores.of_project(project, store.Lock.take(project.database(), "")?, chain, .None, { line => said.push(line.clone()) })?.close()
+        std.text.join(said, "\n")
+    } catch { projects.Refusal { why } => why, projects.stores.Stopped => "stopped", _ => ? }
+}
+
+/// The same for `tickets`.
+priv fn is_read(project: sys.ProjectHome, chain: store.Chain) -> str needs { projects.stores.Files } {
+    try {
+        if move projects.stores.that_of(project, chain).reading()? is .Some(its) { its.close() }
+        ""
+    } catch { projects.Refusal { why } => why }
+}
+
+priv fn is_as_before(project: sys.ProjectHome) -> bool needs { projects.stores.Files } fails { lite.Refused, std.sys.IoError } {
+    let db = lite.open(project.database())?
+    defer db.close()
+    !store.is_in_use(project.database())? && db.rows("PRAGMA user_version", [])?[0].int(0) == 1 && db.rows("SELECT id FROM note", [])?.len() == 1
+}
+
+test "a withdrawn version says which copy to put back" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("stores") { folder =>
+            let project = older(folder)?
+            let path = project.database()
+            assert starts(project, chain(3, SHELF))?.contains("was brought from version 1 to 3")
+            let copy = "${project.copies()}/${sys.names_in(project.copies())?[0]}"
+            // version 3 was wrong, and version 4 is there instead
+            let now = chain(4, SHELF)
+            let why = "$path was brought to version 3 of the tables, which was wrong and has been withdrawn. Put back the copy that was made before that, and remove $path-wal and $path-shm. "
+            for said in [starts(project, now)?, is_read(project, now)] { std.test.assert_eq_str("with a copy", said, "${why}The copy is $copy") }
+            sys.remove_file(copy)?
+            let none = "There is none in ${project.copies()}. Without one, remove the namespace and everything in it with `swarmcafe remove --namespace default`"
+            for said in [starts(project, now)?, is_read(project, now)] { std.test.assert_eq_str("without one", said, "$why$none") }
+            assert !store.is_in_use(path)?
+        }?
+    }
+}
+
+test "[R1.2-3] a failed migration says what and where the copy is, and the next start works" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("stores") { folder =>
+            let project = older(folder)?
+            let why = starts(project, chain(3, "$SHELF INSERT INTO nowhere VALUES (1);"))?
+            let copies = sys.names_in(project.copies())?
+            assert copies.len() == 1
+            let what = "${project.database()} couldn't be brought from version 1 to 3: no such table: nowhere. Nothing in it has changed. "
+            let how = "If the disk is full, make room and start it again. Otherwise go on with the version you had before. The copy from before is ${project.copies()}/${copies[0]}"
+            std.test.assert_eq_str("why", why, "$what$how")
+            assert is_as_before(project)?
+            assert starts(project, chain(3, SHELF))?.contains("was brought from version 1 to 3. The copy from before is ${project.copies()}/${copies[0]}")
+            assert starts(project, chain(3, SHELF))? == "" && sys.names_in(project.copies())? == copies
+        }?
+    }
+}
+
+test "without room for a copy nothing is migrated" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("stores") { folder =>
+            let project = older(folder)?
+            std.sys.write_text(project.copies(), "")? // so there can't be a folder
+            let why = starts(project, chain(3, SHELF))?
+            assert why.starts_with("${project.database()} couldn't be copied to ${project.copies()}: ")
+            assert why.ends_with(". Nothing in it has changed. Make sure that there is room for a copy, and start it again")
+            assert is_as_before(project)?
+        }?
+    }
+}
+
+test "the sign-ins for github are in a file that only you can read" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("stores") { folder =>
+            let home = sys.Home.new(folder, "shop")?
+            provide { hub.token.SignIns.OfHome(home.clone()) } {
+                hub.token.SignIns.save("github", "one")?
+                hub.token.SignIns.save("github:acme", "two")?
+                hub.token.SignIns.save("github", "three")?
+                assert hub.token.SignIns.all()? == [("github:acme", "two"), ("github", "three")] && hub.token.SignIns.option() == " --namespace shop"
+                let file = "${home.folder()}/sign-ins.json"
+                assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+                sys.write_whole(file, std.bytes.of_str("{\"github\": \"s3cret"), 0o600)?
+                let said = try {
+                    let _ = hub.token.SignIns.all()?
+                    ""
+                } catch {
+                    hub.Failed.SignInRefused { why, how: .AllDamaged, .. } => why
+                    e => "another one: ${e.why()}"
+                }
+                assert said.contains("is damaged. Remove it, and sign in again") && !said.contains("s3cret")
+            }
+        }?
+    }
+}

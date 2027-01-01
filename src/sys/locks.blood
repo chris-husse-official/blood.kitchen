@@ -1,0 +1,130 @@
+/// Who may do something now: between programs with a file, and between the threads of this one.
+namespace sys
+
+/// Nobody else has it, in no program, until it's released here and all have ended that were started with it
+/// (`Command.keeps`).
+pub linear struct Lock { priv file: std.os.Fd }
+
+/// The file is made when there is none, and stays. `.None`: somebody else has it. That's only so without `wait`.
+pub fn Lock.take(path: str, wait: bool) -> Option<Lock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let got = try {
+        std.sys.Fs.lock(file, if wait { .Exclusive } else { .ExclusiveNonBlocking })?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move file)
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    if got { return .Some(Lock { file }) }
+    std.sys.Fs.close_quiet(move file)
+    .None
+}
+
+/// For `Command.keeps`.
+pub fn Lock.number(l: Lock) -> i32 { l.file.borrow().raw_fd() }
+
+/// What the file says from now on, such as who has it.
+pub fn Lock.says(l: Lock, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(l.file, 0)?
+    let _ = std.sys.Fs.write_at(l.file, 0, std.bytes.of_str(text))?
+}
+
+pub fn Lock.release(move l: Lock) needs { std.sys.Fs } {
+    let Lock { file } = move l
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// One thread after the other. Whoever has it can take it again, and gives it back as often. It's a number, so any thread
+/// can have it.
+@derive(Copy, Eq)
+pub struct Turn { priv raw: u64 }
+
+pub fn Turn.new() -> Turn needs { Linux } { Turn { raw: Linux.turn() } }
+
+/// The same one wherever it's asked for in the program. `number`: below 16.
+pub fn Turn.of_all(number: u32) -> Turn needs { Linux } { Turn { raw: Linux.turn_of_all(number) } }
+
+/// Others run while it waits.
+pub fn Turn.take(t: Turn) needs { Linux } {
+    let pause = 0i64
+    while !Linux.turn_try(t.raw) {
+        pause = std.num.min(pause + 1, LOOKS_AGAIN_MS)
+        let nobody = std.sync.WaitFlag.new()
+        let _ = nobody.wait_timeout(pause.to_u64() * 1000000)
+        std.sync.WaitFlag.close(move nobody)
+    }
+}
+
+pub fn Turn.give(t: Turn) needs { Linux } { Linux.turn_give(t.raw) }
+
+const HOLDS_MS: i64 = 30 // for which a wait keeps its place among the threads that run
+const LOOKS_AGAIN_MS: i64 = 10
+
+/// `Linux.wait`, for whatever can take long: the bits of what is ready, or 0 after so many milliseconds. `ms` below 0: it waits
+/// as long as it takes.
+///
+/// Only as many threads run at once as there are processors, and one that waits in C counts as running. So this waits there for
+/// a moment only, and then lets others run between two looks.
+pub fn waits(reads: Vec<i32>, writes: i32, ms: i64) -> u32 needs { Linux } {
+    let ready = 0u32
+    let first = if ms < 0 { HOLDS_MS } else { std.num.min(ms, HOLDS_MS) }
+    let _ = Linux.wait(reads, writes, first, mut ready) ?? return 0
+    let left = ms - first
+    if ready != 0 || ms >= 0 && left <= 0 { return ready }
+    let nobody = std.sync.WaitFlag.new()
+    while ready == 0 && (ms < 0 || left > 0) {
+        let next = if ms < 0 { LOOKS_AGAIN_MS } else { std.num.min(left, LOOKS_AGAIN_MS) }
+        let _ = nobody.wait_timeout(next.to_u64() * 1000000)
+        left -= next
+        let _ = Linux.wait(reads, writes, 0, mut ready) ?? break
+    }
+    std.sync.WaitFlag.close(move nobody)
+    ready
+}
+
+/// Once it's set, what waits with it ends. It's a number too.
+@derive(Copy, Eq)
+pub struct Stop { priv flag: i32 }
+
+pub fn Stop.new() -> Stop needs { Linux } { Stop { flag: Linux.flag() ?? -1 } }
+
+/// For C, which can set it too.
+pub fn Stop.number(s: Stop) -> i32 { s.flag }
+
+pub fn Stop.set(s: Stop) needs { Linux } { Linux.raise(s.flag) }
+
+pub fn Stop.is_set(s: Stop) -> bool needs { Linux } { s.waits(0) }
+
+/// So many milliseconds, or until it's set. Whether it is.
+pub fn Stop.waits(s: Stop, ms: i64) -> bool needs { Linux } {
+    waits([s.flag], -1, ms) != 0
+}
+
+/// It isn't set any more. Whether it was.
+pub fn Stop.unset(s: Stop) -> bool needs { Linux } {
+    let count: [u8; 8] = [0; 8]
+    (Linux.read(s.flag, mut count) ?? 0) == 8
+}
+
+/// The first Ctrl-C sets it, and the next one ends this program at once, with the exit code 130.
+pub fn Stop.is_set_by_ctrl_c(s: Stop) needs { Linux } { Linux.ctrl_c(s.flag) }
+
+/// Ctrl-C ends this program at once, with the exit code 130.
+pub fn ends_with_ctrl_c() needs { Linux } { Linux.ctrl_c(-1) }
+
+/// Once nobody can use it any more.
+pub fn Stop.close(s: Stop) needs { Linux } { Linux.close(s.flag) }
+
+/// Which of them is set first, or their number once nothing more can come from this open file. None: neither within so many
+/// milliseconds.
+pub fn first_of(stops: Vec<Stop>, input: i32, ms: i64) -> Option<u64> needs { Linux } {
+    let all = [one.flag for one in stops]
+    all.push(input)
+    let ready = waits(all, -1, ms)
+    for i in 0..all.len() { if ready >> i.to_u32() & 1 == 1 { return .Some(i) } }
+    .None
+}

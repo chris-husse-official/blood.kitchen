@@ -1,0 +1,529 @@
+/// The containers of the agents: which one is taken, what is mounted in it, and when a new one starts.
+namespace tests.crew
+
+const PEOPLE: str = "employees: [{name: Ada, role: coder, difficulty: low}, {name: Bob, role: coder, difficulty: low}, {name: Dev, role: dev_lead, difficulty: low}, {name: Cy, role: ci_agent, difficulty: low}]"
+
+/// With what the worktree manager makes before anybody works.
+fn home(root: str) -> sys.ProjectHome needs { std.sys.Fs } fails { std.sys.IoError, sys.BadName } {
+    let its = sys.Home.new(std.path.join(root, "home"), "default")?.project("shop")
+    for folder in [its.worktrees(), its.ci_worktree(), its.repo()] { sys.make_folders(folder)? }
+    its
+}
+
+fn crew(root: str) -> run.Crew needs { std.sys.Fs } fails { std.sys.IoError, sys.BadName, projects.settings.Wrong } {
+    let project = "repositories: [{name: shop, address: 'https://github.com/acme/shop'}]\n$PEOPLE"
+    run.Crew.new(home(root)?, tests.settings.made_of(project, "tools: {caches: {CARGO_HOME: cargo}}", "")?)
+}
+
+fn thinker(home: sys.ProjectHome) -> run.Thinker needs { sys.Linux } {
+    run.Thinker.new(run.ThinkerAt {
+        whose: run.Whose { swarm: "default" }, folder: home.of.thinker(), caches: home.of.trials(), tools: tools([], [("CARGO_HOME", "cargo")])
+    })
+}
+
+fn tools(setup: Vec<str>, caches: Vec<(str, str)>) -> projects.settings.Tools { projects.settings.Tools { base: "debian", setup: setup.clone(), caches: caches.clone() } }
+
+/// The output of a command there. It has to work.
+fn ran(container: run.Container, command: str) -> str needs { run.Docker, sys.Linux, std.sys.Fs, std.sys.Clock } fails { run.ContainersFailed } {
+    let its = run.Docker.start(container, run.Job { name: "run-1", command: ["sh", "-c", command.clone()], folder: container.folder.clone(), says: .Channel })?
+    let lines: Vec<str> = []
+    while its.line(20000) is .Line(line) { lines.push(sys.text_of(line)) }
+    assert its.ended() == 0
+    std.text.join(lines, "\n")
+}
+
+/// A stand-in whose containers begin only once this file is there. It says in another one when one wants to.
+layer Slowly(go: str): run.Docker needs { run.Docker, sys.Linux, std.sys.Fs } {
+    fn problems() -> Vec<str> { run.Docker.problems() }
+    fn build(whose: run.Whose, tools: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } { run.Docker.build(whose, tools)? }
+    fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
+        if name != "dev_lead-1" {
+            sys.write("$go.wanted", []) ?? ()
+            tests.suites.until({ => sys.exists(go) })
+        }
+        run.Docker.begin(whose, name, folder, mounts, image)?
+    }
+    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { run.Docker.start(container, job)? }
+    fn end(container: run.Container, job: str) -> () { run.Docker.end(container, job) }
+    fn clear(container: run.Container) -> () fails { run.ContainersFailed } { run.Docker.clear(container)? }
+    fn is_there(container: run.Container) -> bool { run.Docker.is_there(container) }
+    fn stop(container: run.Container) -> () { run.Docker.stop(container) }
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.clean(whose)? }
+    fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.remove_images(whose)? }
+}
+
+/// The same stand-in, which notes what is mounted in each: `coder-1 /folder, written`.
+layer Notes(file: str): run.Docker needs { run.Docker, std.sys.Fs } {
+    fn problems() -> Vec<str> { run.Docker.problems() }
+    fn build(whose: run.Whose, tools: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } { run.Docker.build(whose, tools)? }
+    fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
+        for one in mounts { run.append(file, "$name ${one.source}${if one.writable { ", written" } else { "" }}\n") ?? () }
+        run.Docker.begin(whose, name, folder, mounts, image)?
+    }
+    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { run.Docker.start(container, job)? }
+    fn end(container: run.Container, job: str) -> () { run.Docker.end(container, job) }
+    fn clear(container: run.Container) -> () fails { run.ContainersFailed } { run.Docker.clear(container)? }
+    fn is_there(container: run.Container) -> bool { run.Docker.is_there(container) }
+    fn stop(container: run.Container) -> () { run.Docker.stop(container) }
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.clean(whose)? }
+    fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.remove_images(whose)? }
+}
+
+/// What it noted for this container.
+fn mounted(file: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = [one.strip_prefix("$name ") ?? "" for one in (sys.read_text(file) ?? "").lines() if one.starts_with("$name ")]
+    all.sort()
+    all
+}
+
+fn name(crew: run.Crew, employee: str) -> str needs { run.Lends } fails { run.BuildFailed, run.ContainersFailed } { crew.agent(employee, .None, false) { its => its.name.clone() }? }
+
+// ---- which one is taken ---------------------------------------------------------------------------------------------
+
+test "an idle instance is taken again" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                for _ in 0..3 { assert name(crew, "Ada")? == "coder-1" }
+                crew.agent("Bob", .None, false) { one => crew.agent("Dev", .None, false) { other =>
+                    assert one.name == "coder-2" && other.name == "dev_lead-1"
+                }? }?
+                assert tests.local.begun(docker) == ["coder-1", "coder-2", "dev_lead-1"]
+            }
+        }?
+    }
+}
+
+test "a busy employee gets another instance" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                crew.agent("Ada", .None, false) { one => crew.agent("Ada", .None, false) { other => assert one.name != other.name }? }?
+                let _ = name(crew, "Ada")?
+                assert tests.local.begun(docker) == ["coder-1", "coder-2"]
+            }
+        }?
+    }
+}
+
+test "an agent has the image that is asked for" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                // an idle one with it, or a new one. What the image is called doesn't matter
+                let (usual, other) = (crew.image(tools([], []))?, crew.image(tools(["install jq"], []))?)
+                crew.agent("Ada", .Some(usual.clone()), false) { one => crew.agent("Ada", .Some(other.clone()), false) { two =>
+                    assert one.name == "coder-1" && one.image == usual && two.name == "coder-2" && two.image == other
+                }? }?
+                crew.agent("Ada", .Some(other.clone()), false) { again => crew.for_check(.Some(usual.clone()), false) { check =>
+                    assert again.name == "coder-2" && check.name == "coder-1"
+                }? }?
+                assert tests.local.begun(docker) == ["coder-1", "coder-2"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "those whose image nobody needs end" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                // unless they are at work. One of those ends the next time
+                let (kept, over) = (tools([], []), tools(["install jq"], []))
+                let (image, old) = (crew.image(kept)?, crew.image(over)?)
+                crew.agent("Ada", .Some(old.clone()), false) { busy =>
+                    crew.agent("Bob", .Some(old.clone()), false) { _ => crew.agent("Dev", .Some(image.clone()), false) { _ => () }? }?
+                    let idle = crew.idle_tools() // not that of the busy one
+                    assert idle.len() == 2 && idle.contains(kept) && idle.contains(over)
+                    for one in crew.not_needed([kept.clone()]) { run.Docker.stop(one) }
+                    assert tests.local.there(docker) == ["coder-1", "dev_lead-1"] && run.Docker.is_there(busy)
+                }?
+                for one in crew.not_needed([kept.clone()]) { run.Docker.stop(one) }
+                assert tests.local.there(docker) == ["dev_lead-1"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a start holds nobody else up" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let _docker = tests.suites.docker(root)
+                assert name(crew, "Dev")? == "dev_lead-1"
+                let go = std.path.join(root, "go")
+                provide { Slowly(go) } {
+                    scope {
+                        let slow = fork { name(crew, "Ada") ?? "" }
+                        tests.suites.until({ => sys.exists("$go.wanted") })
+                        let other = name(crew, "Dev") ?? ""
+                        let is_so = other == "dev_lead-1" && !slow.is_finished()
+                        sys.write(go, []) ?? ()
+                        assert slow.join_ok() == "coder-1" && is_so
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an instance is cleared before it is taken again" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let _docker = tests.suites.docker(root)
+                crew.agent("Ada", .None, false) { one =>
+                    let _ = ran(one, "echo mine > \"$$HOME/left\"; echo mine > \"$$TMPDIR/left\"; setsid sleep 1000 > /dev/null 2>&1 &")?
+                    sys.write(std.path.join(one.folder, "swarm/left"), [])?
+                }?
+                crew.agent("Ada", .None, false) { again =>
+                    assert again.name == "coder-1" && ran(again, "ls -A \"$$HOME\" \"$$TMPDIR\" | grep -v : | grep . || true")? == ""
+                    assert sys.names_in(std.path.join(again.folder, "swarm"))?.is_empty()
+                }?
+                assert run.machine.end_marked("${crew.home.agents()}/", true).is_empty()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "it is given back after an error too" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let _docker = tests.suites.docker(root)
+                let wrong = try {
+                    crew.agent("Ada", .None, false) { _ => fail std.sys.IoError { path: "x", kind: .NotFound } }?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true
+                    _ => ?
+                }
+                assert wrong && name(crew, "Ada")? == "coder-1"
+            }
+        }?
+    }
+}
+
+// ---- when one can't be used any more --------------------------------------------------------------------------------
+
+@tag("slow")
+test "one that died while idle is replaced" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                let one = crew.agent("Ada", .None, false) { its => its.clone() }?
+                tests.local.dies(docker, one)
+                crew.agent("Ada", .None, false) { other => assert other.name == "coder-2" && ran(other, "echo works")? == "works" }?
+                assert sys.names_in(crew.home.agents())? == ["coder-2"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "one that cannot be cleared is stopped" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                crew.agent("Ada", .None, false) { one => tests.local.dies(docker, one) }?
+                assert tests.local.there(docker).is_empty() && name(crew, "Ada")? == "coder-2"
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "one whose folder was made again is replaced" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let _docker = tests.suites.docker(root)
+                // it would still have the old one, which nobody else sees
+                let one = crew.agent("Cy", .None, true) { its => its.clone() }?
+                let its = crew.home.ci_worktree()
+                std.sys.Fs.rename(its, "$its-old")?
+                sys.make_folders(its)?
+                crew.agent("Cy", .None, true) { other => assert other.name != one.name && !run.Docker.is_there(one) }?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "one that cannot start leaves the crew as it was" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                sys.make_folders(docker)?
+                tests.local.breaks(docker, true)
+                let why = try { name(crew, "Ada")? } catch {
+                    run.ContainersFailed { why } => why.clone()
+                    run.BuildFailed { said } => said.clone()
+                }
+                assert why.contains("Start Docker")
+                tests.local.breaks(docker, false)
+                crew.agent("Ada", .None, false) { one => assert ran(one, "echo works")? == "works" }?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "stop ends all of them" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                crew.agent("Ada", .None, false) { _ => crew.agent("Ada", .None, false) { _ => crew.agent("Cy", .None, true) { _ => () }? }? }?
+                assert tests.local.there(docker).len() == 3
+                crew.stop()
+                assert tests.local.there(docker).is_empty() && sys.names_in(crew.home.agents())?.is_empty()
+                crew.stop() // once more does nothing
+            }
+        }?
+    }
+}
+
+// ---- those that no agent needs --------------------------------------------------------------------------------------
+
+test "a check without an agent gets an idle coder" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let _docker = tests.suites.docker(root)
+                crew.agent("Bob", .None, false) { bob => crew.agent("Dev", .None, false) { _ =>
+                    crew.for_check(.None, false) { new => assert bob.name == "coder-1" && new.name == "coder-2" }?
+                    assert name(crew, "Ada")? == "coder-2" // a new one is the first coder's in the settings
+                    crew.agent("Ada", .None, false) { _ => crew.for_check(.None, false) { third => assert third.name == "coder-3" }? }?
+                }? }?
+                crew.agent("Ada", .None, false) { _ => crew.agent("Ada", .None, false) { _ => crew.for_check(.None, false) { idle => assert idle.name == "coder-1" }? }? }?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "the thinker is there once" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let home = home(root)?
+                let thinker = thinker(home)
+                defer thinker.close()
+                let docker = tests.suites.docker(root)
+                let go = std.path.join(root, "go")
+                provide { Slowly(go) } {
+                    scope {
+                        let one = fork { thinker.lent({ its => its.name.clone() }) ?? "" }
+                        let other = fork { thinker.lent({ its => its.name.clone() }) ?? "" }
+                        tests.suites.until({ => sys.exists("$go.wanted") })
+                        sys.write(go, []) ?? ()
+                        let first = one.join_ok()
+                        assert other.join_ok() == first && first == "thinker"
+                    }
+                }
+                assert tests.local.begun(docker) == ["thinker"]
+                thinker.stop()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a thinker that is gone is replaced" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let home = home(root)?
+                let thinker = thinker(home)
+                defer thinker.close()
+                let docker = tests.suites.docker(root)
+                thinker.lent() { one => tests.local.dies(docker, one) }?
+                thinker.lent() { other => assert run.Docker.is_there(other) }?
+                thinker.lent() { again => assert run.Docker.is_there(again) }?
+                assert tests.local.begun(docker) == ["thinker", "thinker"]
+                thinker.stop()
+                assert tests.local.there(docker).is_empty() && !sys.exists(home.of.thinker())
+                thinker.stop() // once more does nothing
+            }
+        }?
+    }
+}
+
+test "nothing of a question is left for the next one" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let home = home(root)?
+                let thinker = thinker(home)
+                defer thinker.close()
+                let docker = tests.suites.docker(root)
+                // that one can be about another project. Only what is asked at the same time still has its files
+                let folders = [std.path.join(home.of.thinker(), one) for one in run.OWN]
+                thinker.lent() { _ =>
+                    thinker.lent() { _ => for one in folders { sys.write(std.path.join(one, "left"), std.bytes.of_str("a secret of the shop"))? } }?
+                    for one in folders { assert sys.exists(std.path.join(one, "left")) }
+                }?
+                thinker.lent() { _ => for one in folders { assert sys.names_in(one)?.is_empty() } }?
+                assert tests.local.begun(docker) == ["thinker"]
+                thinker.stop()
+            }
+        }?
+    }
+}
+
+// ---- what they see --------------------------------------------------------------------------------------------------
+
+/// What is mounted for an agent of this crew, as `folder` or `folder, written`.
+fn sees(crew: run.Crew, ci: bool) -> Vec<str> needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let all = [if one.writable { "${one.source}, written" } else { one.source.clone() } for one in run.what_it_sees(crew.home, crew.settings, crew.settings.tools, ci)?]
+    all.sort()
+    all
+}
+
+fn sorted(all: Vec<str>) -> Vec<str> {
+    let its = all.clone()
+    its.sort()
+    its
+}
+
+test "nobody gets the socket or the folder of another one" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("crew") { root =>
+            let crew = crew(root)?
+            defer crew.close()
+            let home = crew.home.clone()
+            assert sees(crew, false)? == sorted(["${home.worktrees()}, written", home.repo(), "${home.caches()}/cargo, written"])
+        }?
+    }
+}
+
+test "[R8.2-1] only CI gets its worktree and its package folders" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("crew") { root =>
+            let crew = crew(root)?
+            defer crew.close()
+            let home = crew.home.clone()
+            assert sees(crew, true)? == sorted(["${home.ci_worktree()}, written", home.repo(), "${home.ci_caches()}/cargo, written"])
+        }?
+    }
+}
+
+/// Everybody has a container of its own, and in none is the folder of another one mounted.
+@tag("slow")
+test "nobody sees another one's folder, and the thinker only its package folders" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let thinker = thinker(crew.home)
+                defer thinker.close()
+                let noted = std.path.join(root, "noted")
+                provide { Notes(noted) } {
+                    crew.agent("Ada", .None, false) { one => crew.agent("Ada", .None, false) { other => crew.agent("Cy", .None, true) { ci => thinker.lent() { asked =>
+                        let folders: Vec<str> = [one.folder.clone(), other.folder.clone(), ci.folder.clone(), asked.folder.clone()]
+                        for i in 0..folders.len() { for k in 0..i { assert folders[i] != folders[k] } }
+                    }? }? }? }?
+                    thinker.stop()
+                }
+                let home = crew.home.clone()
+                for line in (sys.read_text(noted) ?? "").lines() {
+                    let source = line.split(" ")[1].split(",")[0].clone()
+                    assert !run.is_in(home.agents(), source) && !run.is_in(source, home.agents())
+                    assert source != home.of.folder() && source != home.folder()
+                }
+                assert mounted(noted, "thinker") == ["${home.of.trials()}/cargo, written"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R8.2-1] in the chat the CI agent has another container than in CI" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("crew") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let crew = crew(root)?
+                defer crew.close()
+                let home = crew.home.clone()
+                let noted = std.path.join(root, "noted")
+                provide { Notes(noted) } {
+                    let (ci, talks) = crew.agent("Cy", .None, true) { ci => crew.agent("Cy", .None, false) { talks => (ci.name.clone(), talks.name.clone()) }? }?
+                    assert ci != talks && mounted(noted, ci).contains("${home.ci_worktree()}, written") && mounted(noted, ci).contains("${home.ci_caches()}/cargo, written")
+                    for one in mounted(noted, talks) { assert !one.starts_with(home.ci_worktree()) && !one.starts_with(home.ci_caches()) }
+                    // each time the same one again
+                    assert name(crew, "Cy")? == talks && crew.agent("Cy", .None, true) { again => again.name.clone() }? == ci
+                }
+            }
+        }?
+    }
+}
+
+test "agents see the copy of each repository, but not the settings" {
+    // in the settings are the gates of every other project too
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("crew") { root =>
+            let two = tests.settings.made_of("repositories: [{name: api, address: 'git@example.com:api.git'}, {name: web, address: 'git@example.com:web.git'}]\n$PEOPLE", "", "")?
+            let crew = run.Crew.new(home(root)?, two)
+            defer crew.close()
+            for ci in [false, true] {
+                let seen = sees(crew, ci)?
+                assert seen.contains(crew.home.repo()) && seen.contains(crew.home.repository("web"))
+                assert !(seen.any { one => one.starts_with(crew.home.gates_copy()) })
+            }
+        }?
+    }
+}
+
+test "no container sees a slot, or who holds it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("crew") { root =>
+            let crew = crew(root)?
+            defer crew.close()
+            let of = crew.home.of.clone()
+            for ci in [false, true] {
+                for mount in run.what_it_sees(crew.home, crew.settings, crew.settings.tools, ci)? {
+                    assert !run.is_in(of.slots(), mount.source) && !run.is_in(of.holders(), mount.source) && !run.is_in(mount.source, of.slots())
+                }
+            }
+        }?
+    }
+}

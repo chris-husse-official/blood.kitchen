@@ -1,0 +1,273 @@
+/// `./tools.sh`.
+namespace tools.main
+
+const HELP: str = """
+    Blood
+      tests [<file or part of a name>] [--quick] [--tag <tag>] [--workers <n>]
+                                           the product's tests, without those of `migrations prove-all`
+      build | lint | check | <any words>   `blood` with these words, in src/
+      machines [--check]                   makes src/flow/made/ and the tables and diagrams of the ticket workflow
+                                           from the machine files, or only looks if they fit
+      prove <shape> | finishes <shape> | epics [apart|together] | broken <assumption>   searches the workflow
+      through <shape> <seed> <epics>       follows so many random epics, and compares each state on the way with the search
+      release <file>                       builds the product, one static program
+    Gates
+      gate check|verify [--full|--recorded]   what `just check` and `just verify` run. passed.lock says which heavy parts
+                                           passed with these files: --full runs them anyway, --recorded only compares
+      definitions | rules                  parts of them: the ticket workflow and the rules of docs/design
+      proofs states|finishes|broken|through [--workers <n>]   parts of them: every search of its kind
+    Migrations
+      migrations make | check | prove <folder> | prove-all [--if-touched]
+    The website and its pictures
+      website build | types | lint | tests
+      website pictures check|update [--workers <n>]
+      reviews prepare | verdicts <file> | serve | status | finish | close <story>... --outcome <what> | stop   [--root <worktree>]
+      approvals                            fails when the owner hasn't approved a changed picture
+    GitHub
+      merge                                opens the pull request, and has GitHub merge it when CI has passed
+      ci-setup                             how main and the releases are protected. Needs an administrator
+      publish <number>                     builds and releases a commit of main. Only CI does that
+    By hand. These cost money, or change something on GitHub, so no gate starts them
+      try-task <repository> <task-file>    has a real coder build one task in a repository of yours
+      e2e [<part of a name>]               every role and a small epic on real models
+      github [<part of a name>]            the connector and small epics on the real GitHub
+    Recordings
+      said compare <folder>                tests/said, with what was recorded again
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sys.Machine } {
+        try { started(std.os.args())? } catch {
+            tools.Failed { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            tools.Usage { why } => {
+                std.sys.Stdio.eprintln("$why. `./tools.sh help` lists what there is")
+                2
+            }
+        }
+    }
+}
+
+priv fn started(all: Vec<str>) -> u8 needs { tools.Machine } fails { tools.Failed, tools.Usage } {
+    let p = tools.Places.found()?
+    let w = tools.Words.of([all[i].clone() for i in 1..all.len()])
+    if all.is_empty() || all[0] == "help" {
+        std.sys.Stdio.write_out(HELP) ?? ()
+        return if all.is_empty() { 2 } else { 0 }
+    }
+    if all[0] != "machines" {
+        tools.tables.write(p.at("src/store/made.blood"), tools.tables.chains(p))?
+        tools.made.write(p)?
+    }
+    match all[0] {
+        "tests" => tests(p, mut w)?
+        "build" => built(p, mut w)?
+        "machines" => {
+            let only_check = w.has("--check")
+            w.end()?
+            let done = tools.blood.machines(p, std.path.join(p.sources(), "flow"), p.at(tools.document.FILE), only_check)?
+            std.sys.Stdio.write_out(done.out) ?? ()
+            std.sys.Stdio.write_err_bytes(done.errors) ?? ()
+            tools.code_of(done.code)
+        }
+        "prove" | "finishes" | "epics" | "broken" | "through" => tools.blood.search(p, all)?
+        "proofs" => {
+            let workers = w.number("--workers")? ?? tools.blood.cores()?
+            let which = w.next("states, finishes, broken or through")?
+            w.end()?
+            red(match which {
+                "states" => tools.proofs.searched(p, tools.proofs.states(), workers)?
+                "finishes" => tools.proofs.searched(p, tools.proofs.finishes(), workers)?
+                "broken" => tools.proofs.broken(p, workers)?
+                "through" => tools.proofs.through(p, workers)?
+                _ => fail tools.Usage { why: "there are no proofs of $which" }
+            })
+        }
+        "migrations" => tools.blood.migrations(p, w.all())?
+        "gate" => gate(p, mut w)?
+        "try-task" | "e2e" | "github" => {
+            let words: Vec<str> = [tools.blood.manual(p)?]
+            words.append_cloned(all)
+            // the agents that aren't real
+            tools.hands_over(words, [("SWARM_TEST_SCRIPTED", if all[0] == "e2e" || all[0] == "github" { tools.made.scripted(p)? } else { "" }), ("SWARM_TEST_ROOT", p.root.clone())])?
+        }
+        "merge" | "ci-setup" | "publish" => {
+            let text = if all[0] == "publish" { w.next("the number of the workflow's run")? } else { "0" }
+            w.end()?
+            on_github(p, all[0], tools.number_in(text) ?? fail tools.Usage { why: "the run needs a number, not $text" })?
+        }
+        "website" => website(p, mut w)?
+        "reviews" => reviews(p, mut w)?
+        "review-server" => { // which `reviews serve` starts
+            let root = w.next("the worktree")?
+            let folder = w.next("the folder of the round")?
+            let first = port(w.next("the port")?)?
+            let from = port(w.next("the port after it")?)?
+            w.end()?
+            tools.review_server.process(root, folder, first, from)?
+            0
+        }
+        "approvals" => {
+            w.end()?
+            let lines = tools.reviews.approvals(p.root)?
+            if lines.is_empty() { tools.say("The owner has approved every changed screen") }
+            red(lines)
+        }
+        "said" => {
+            let what = w.next("what to do, compare")?
+            let folder = w.next("the folder")?
+            w.end()?
+            if what != "compare" { fail tools.Usage { why: "recordings can only be compared, not $what" } }
+            tools.said.compare(p.root, from_here(folder))?
+        }
+        "definitions" => red(tools.definitions.check(p.root)?)
+        "rules" => red(tools.rules.check(p.root)?)
+        "release" => {
+            let file = w.next("the file")?
+            w.end()?
+            tools.blood.release(p, from_here(file))?
+        }
+        _ => tools.shows(tools.blood.command(p, all, p.sources(), .None)?)?
+    }
+}
+
+priv fn gate(p: tools.Places, mut w: tools.Words) -> u8 needs { tools.Machine } fails { tools.Failed, tools.Usage } {
+    let full = w.has("--full")
+    let recorded = w.has("--recorded")
+    let which = w.next("the gate, check or verify")?
+    w.end()?
+    if which != "check" && which != "verify" { fail tools.Usage { why: "there is no gate $which" } }
+    if full && recorded { fail tools.Usage { why: "--full and --recorded exclude each other" } }
+    let mode: tools.gate.Mode = if full { .Full } else if recorded { .Recorded } else { .Usual }
+    let is_ci = !(std.sys.Env.var("CI") ?? "").is_empty()
+    tools.gate.keep_to(tools.gate.to_use(tools.blood.allowed()?, tools.gate.machine()?, is_ci))
+    let parts = tools.parts.all()
+    let how = tools.gate.How { root: p.root.clone(), logs: p.at(".cache/gate/$which"), cores: tools.blood.cores()? }
+    provide { tools.gate.Saved(p.root.clone(), parts.clone()) } { tools.gate.gate(which, mode, parts, how)? }
+}
+
+priv fn on_github(p: tools.Places, what: str, number: u64) -> u8 needs { tools.Machine } fails { tools.Failed } {
+    provide { tools.github.Real(p.root.clone()) } {
+        try {
+            match what {
+                "merge" => tools.merge.merge()?
+                "ci-setup" => {
+                    tools.setup.setup()?
+                    0
+                }
+                _ => {
+                    provide { tools.release.Real(p.clone()) } {
+                        tools.say(tools.release.release(tools.release.today(), number, std.path.join(p.cache(), "release"))?)
+                    }
+                    0
+                }
+            }
+        } catch {
+            tools.github.Refused { why } => fail tools.Failed { why }
+            tools.github.NotDone { words, code, out, errors } => fail tools.Failed { why: tools.github.NotDone { words, code, out, errors }.told() }
+            tools.Failed { why } => fail tools.Failed { why }
+        }
+    }
+}
+
+priv fn website(p: tools.Places, mut w: tools.Words) -> u8 needs { tools.Machine } fails { tools.Failed, tools.Usage } {
+    let its = tools.website.Website.of(p.root)
+    let workers = std.num.max(std.num.min(w.number("--workers")? ?? 8, tools.blood.cores()?), 1)
+    let what = w.next("build, types, lint, tests or pictures")?
+    let how = if what == "pictures" { w.next("check or update")? } else { "" }
+    w.end()?
+    match what {
+        "types" | "lint" | "tests" => its.script(what)?
+        "build" => {
+            tools.say("The review page is in ${its.page()?}")
+            tools.say("The Storybook is in ${its.storybook()?}")
+            0
+        }
+        "pictures" => {
+            if how != "check" && how != "update" { fail tools.Usage { why: "pictures are checked or updated, not $how" } }
+            let pictures = std.path.join(its.web, "pictures")
+            let d = tools.pictures.Drawing { storybook: its.storybook()?, pictures, into: std.path.join(its.cache, if how == "check" { "different" } else { "drawn" }), workers }
+            if how == "update" {
+                let r = tools.pictures.update(its, d)?
+                tools.say("${r.different.len()} changed, ${r.missing.len()} new, ${r.left_over.len()} deleted")
+                return 0
+            }
+            let r = tools.pictures.check(its, d)?
+            if r == (tools.pictures.Result {}) {
+                tools.say("Every story looks like its picture")
+                return 0
+            }
+            tools.say(tools.pictures.message(r))
+            1
+        }
+        _ => fail tools.Usage { why: "the website has no $what" }
+    }
+}
+
+priv fn port(text: str) -> u16 fails { tools.Usage } {
+    let it = tools.number_in(text) ?? fail tools.Usage { why: "$text is no port" }
+    if it > 65535 { fail tools.Usage { why: "$text is no port" } }
+    it.to_u16()
+}
+
+/// Each prints a line of JSON.
+priv fn reviews(p: tools.Places, mut w: tools.Words) -> u8 needs { tools.Machine } fails { tools.Failed, tools.Usage } {
+    let given = from_here(w.value("--root")? ?? ".")
+    let outcome = w.value("--outcome")?
+    let what = w.next("prepare, verdicts, serve, status, finish, close or stop")?
+    if (what == "close") != outcome.is_some() { fail tools.Usage { why: "--outcome belongs to close" } }
+    if !sys.is_folder(given) { fail tools.Failed { why: "There is no folder $given" } }
+    let root = tools.changes.said(given, ["rev-parse", "--show-toplevel"])?
+    let more = w.all()
+    if (what == "close" && more.is_empty()) || (what == "verdicts" && more.len() != 1) || (what != "close" && what != "verdicts" && !more.is_empty()) {
+        fail tools.Usage { why: if what == "verdicts" { "verdicts are in one file" } else if what == "close" { "the story is missing" } else { "nobody knows ${more[0]}" } }
+    }
+    let answer = match what {
+        "prepare" => tools.reviews.prepare(root)?
+        "verdicts" => {
+            let file = from_here(more[0])
+            let entries = try { tools.json.parse(tools.text_in(file)?)? } catch { tools.Failed { why } => fail tools.Failed { why: "$file can't be read: $why" } }
+            tools.reviews.judge(root, entries)?
+        }
+        "serve" => tools.review_server.serve(p, root)?
+        "status" => tools.reviews.status(root)?
+        "finish" => tools.reviews.finish(root)?
+        "close" => tools.reviews.close(root, more, outcome ?? "")?
+        "stop" => tools.review_server.stop(root)?
+        _ => fail tools.Usage { why: "reviews can't $what" }
+    }
+    tools.say(tools.json.line(answer))
+    0
+}
+
+/// Lines about what is wrong.
+priv fn red(lines: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    for line in lines { tools.say(line) }
+    if lines.is_empty() { 0 } else { 1 }
+}
+
+/// A path as it was typed.
+priv fn from_here(path: str) -> str needs { std.sys.Fs } { if std.path.is_abs(path) { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) } }
+
+priv fn tests(p: tools.Places, mut w: tools.Words) -> u8 needs { tools.Machine } fails { tools.Failed, tools.Usage } {
+    let quick = w.has("--quick")
+    let workers = w.number("--workers")?
+    let tag = w.value("--tag")?
+    let only = w.value("--only")? ?? w.maybe_next() ?? ""
+    w.end()?
+    let done = tools.blood.tests(p, tools.blood.Wanted { only: if only.is_empty() { .None } else { .Some(only) }, workers, quick, tag })?
+    for one in done.red { tools.say(one) }
+    tools.say(done.last)
+    if done.red.is_empty() { 0 } else { 1 }
+}
+
+/// Without words, the product as the gates build it.
+priv fn built(p: tools.Places, mut w: tools.Words) -> u8 needs { tools.Machine } fails { tools.Failed } {
+    let words = w.all()
+    if words.is_empty() { words = ["app.main.main", "--dev", "--slot", "build", "-o", std.path.join(p.cache(), "swarmcafe")] }
+    let all: Vec<str> = ["build"]
+    all.append_cloned(words)
+    tools.shows(tools.blood.command(p, all, p.sources(), .None)?)?
+}

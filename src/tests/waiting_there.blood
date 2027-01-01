@@ -1,0 +1,212 @@
+/// Projects that can't start now, for a reason that passes while the swarm runs, in a whole swarm. You're told once. And
+/// remotes that hold their answers back, which only hold up their own project.
+namespace tests.together
+
+const WORKS: str = "The sign-in for GitHub works again, so everything goes on."
+const BUILDS: str = "echo 1 > one\n$HAND_IN"
+const WAITING: str = "${tests.under.HOLD}\n$HAND_IN"
+
+pub bundle Clocked = { Needed, std.sim.ClockCtrl }
+
+priv fn passes(minutes: i64) needs { std.sim.ClockCtrl } { std.sim.ClockCtrl.advance((minutes * 60000000000).to_u64()) }
+
+/// Time enough for a few looks of the loop, in which nothing may happen.
+priv fn looks_on() needs { sys.Linux } { run.rests(1500) }
+
+/// GitHub doesn't take your token any more, or there is none.
+priv fn has_no_sign_in(g: Together, how: str) needs { Needed } {
+    if how == "refused" { tests.hub_fake.tell() { mut f => f.token = "a-new-token" } } else { g.t.home.of.remove_sign_ins(["github"]) ?? () }
+}
+
+/// And it works again.
+priv fn has_one(g: Together) needs { Needed } { g.signs_in_there(tests.hub_fake.tell({ mut f => f.token.clone() })) }
+
+/// One that begins, which needs the newest main.
+priv fn begins_one(g: Together, name: str) needs { Needed } {
+    let _ = g.epic(name, "An epic", WAITING)
+    g.until_held(name)
+}
+
+// ---- the sign-in for GitHub -----------------------------------------------------------------------------------------
+
+/// Two starts in which it doesn't work.
+priv fn starts_without_it(g: Together) needs { Needed, std.tasks.Tasks } {
+    for _ in 0..2 {
+        g.runs() {
+            g.until("both are ready") { g.states() == ["api ready", "shop ready"] }
+            g.until_told("The sign-in for GitHub doesn't work")
+            looks_on()
+            assert g.told().len() == 1 && g.told()[0].contains("swarmcafe login github`")
+        }
+    }
+}
+
+@tag("slow")
+test "projects on github that have their code start without a sign-in" {
+    for how in ["refused", "missing"] {
+        provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+            let g = on_github(root, ["api", "shop"])?
+            g.runs() { g.until("both are ready") { g.states() == ["api ready", "shop ready"] } }
+            assert g.told().is_empty()
+            has_no_sign_in(g, how)
+            starts_without_it(g)
+            g.runs() {
+                has_one(g)
+                for name in ["api", "shop"] { begins_one(g, name) }
+                g.until_told(WORKS)
+                looks_on()
+                assert g.told().len() == 2 && g.told()[1] == WORKS
+            }
+        }? } }
+    }
+}
+
+@tag("slow")
+test "a damaged file with the sign-ins is told once, with nothing about github beside it" {
+    provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+        let g = on_github(root, ["api", "shop"])?
+        g.runs() { g.until("both are ready") { g.states() == ["api ready", "shop ready"] } }
+        let file = std.path.join(g.t.home.of.folder(), "sign-ins.json")
+        let right = sys.read_text(file)?
+        sys.write(file, std.bytes.of_str("{"))?
+        g.runs() {
+            g.until_told("sign-ins.json")
+            for _ in 0..3 {
+                passes(6)
+                looks_on()
+            }
+            assert g.told().len() == 1 && g.told()[0].contains("Nobody can work until then")
+            sys.write(file, std.bytes.of_str(right)) ?? ()
+            for name in ["api", "shop"] { begins_one(g, name) }
+            looks_on()
+            assert g.told().len() == 1
+        }
+    }? } }
+}
+
+@tag("slow")
+test "the first start waits for a sign-in for github" {
+    for how in ["refused", "missing"] {
+        provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+            let g = on_github(root, ["api", "shop"])?
+            has_no_sign_in(g, how)
+            g.runs() {
+                g.until("both wait") { g.states() == ["api wrong", "shop wrong"] }
+                assert g.why("shop").contains("sign-in")
+                g.until_told("The sign-in for GitHub doesn't work")
+                passes(6) // it's tried again, and that is no news
+                looks_on()
+                assert g.told().len() == 1 && g.states() == ["api wrong", "shop wrong"]
+                has_one(g) // it's renewed while the swarm runs, and counts at once
+                g.until("both are ready") { g.states() == ["api ready", "shop ready"] && g.told().len() == 2 }
+                assert g.told()[1] == WORKS
+            }
+        }? } }
+    }
+}
+
+@tag("slow")
+test "the first start waits for github, which is away" {
+    provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+        let g = on_github(root, ["api", "shop"])?
+        tests.hub_fake.tell() { mut f => f.away = true }
+        g.runs() {
+            g.until("both wait") { g.states() == ["api wrong", "shop wrong"] }
+            looks_on()
+            assert g.told().is_empty() // it can be over in a moment
+            passes(11)
+            g.until_told("GitHub can't be reached since ")
+            tests.hub_fake.tell() { mut f => f.away = false }
+            passes(20)
+            g.until("both are ready") { g.states() == ["api ready", "shop ready"] && g.told().len() == 2 }
+            assert g.told()[1] == "GitHub can be reached again, so everything goes on."
+        }
+    }? } }
+}
+
+@tag("slow")
+test "an account without the right for workflows keeps projects out that have their code" {
+    provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+        let g = on_github(root, ["api", "shop"])?
+        g.runs() { g.until("both are ready") { g.states() == ["api ready", "shop ready"] } }
+        // nobody would notice before a branch is pushed
+        tests.hub_fake.tell() { mut f => f.scopes = .Some("repo") }
+        g.runs() {
+            g.until("both wait") { g.states() == ["api wrong", "shop wrong"] }
+            g.until_told("gh auth refresh --scopes workflow")
+            assert g.told().len() == 1
+            tests.hub_fake.tell() { mut f => f.scopes = .Some("repo, workflow") }
+            passes(6)
+            g.until("both are ready") { g.states() == ["api ready", "shop ready"] && g.told().len() == 2 }
+            assert g.told()[1] == WORKS
+        }
+    }? } }
+}
+
+@tag("slow")
+test "one repository that the account may not write to only keeps its own project out" {
+    provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+        let g = on_github(root, ["api", "shop"])?
+        tests.swarms.configured(g.t.home.of, "api", [g.remote("api").address], tests.swarms.How {})? // this one is somewhere else
+        tests.hub_fake.tell() { mut f => f.person(f.me.clone(), "read") }
+        g.runs() {
+            g.until("one works") { g.states() == ["api ready", "shop wrong"] }
+            g.until_told("The project shop doesn't run")
+            let told = g.told()
+            assert told.len() == 1 && told[0].contains("may not write to acme/shop") && told[0].contains("The swarm tries it again by itself")
+            tests.hub_fake.tell() { mut f => f.person(f.me.clone(), "write") }
+            passes(6)
+            g.until_is("shop", "ready")
+            looks_on()
+            assert g.told() == told
+        }
+    }? } }
+}
+
+@tag("slow")
+test "an archived one is not tried again" {
+    provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+        let g = on_github(root, ["api", "shop"])?
+        has_no_sign_in(g, "refused")
+        g.runs() {
+            g.until("both wait") { g.states() == ["api wrong", "shop wrong"] }
+            g.does(.Archive, "shop")
+            g.until_is("shop", "archived")
+            has_one(g)
+            g.until_is("api", "ready")
+            passes(20)
+            looks_on()
+            assert g.states() == ["api ready", "shop archived"]
+        }
+    }? } }
+}
+
+// ---- what else can pass ---------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a change in the project puts it right, and one in the settings waits for the next start" {
+    provide { Ground, std.sim.SimClockStore() } { provide { tests.suites.Ahead } { std.r#test.with_temp_dir("waiting") { root =>
+        let g = there(root, ["api", "shop"])?
+        let right = g.file("api", "project.yaml")
+        g.puts("api", "project.yaml", right.replace("protected:", "protectde:"))
+        g.puts("shop", "project.yaml", g.file("shop", "project.yaml").replace("branch: main", "branch: next"))
+        g.runs() {
+            g.until("both are told") { g.told().len() == 2 }
+            let told = g.told()
+            assert g.states() == ["api wrong", "shop wrong"]
+            for one in told {
+                if one.contains("protectde") { assert one.contains("The next start tries it again") } else { assert one.contains("there is no branch next") && one.contains("The swarm tries it again by itself") }
+            }
+            for _ in 0..3 {
+                passes(20)
+                looks_on()
+            }
+            assert g.told() == told && g.states() == ["api wrong", "shop wrong"]
+            g.puts("api", "project.yaml", right)
+            let _ = g.one("shop").project.git(["branch", "next"])
+            passes(60)
+            g.until_is("shop", "ready")
+            assert g.is("api", "wrong") && g.told() == told
+        }
+    }? } }
+}

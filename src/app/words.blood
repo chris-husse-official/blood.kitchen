@@ -1,0 +1,410 @@
+/// Reads the words of a command and writes its help, as the first version did it. So whoever has learned what works, such
+/// as `--proj shop`, finds it unchanged.
+namespace app.words
+
+@derive(Copy, Eq, Show)
+pub enum Takes { Nothing, One, Maybe, Several }
+
+/// `names`: of an option. Without one, it goes by its place. `called`: how its value is called in the help.
+pub struct Argument { pub name: str, pub names: Vec<str> = [], pub takes: Takes = .One, pub called: str = "", pub help: str = "" }
+
+/// `name`: with all words before it. `about`: what its help says first. `raw`: with its own line breaks. `usage`: instead of
+/// what follows from the arguments. `commands`: one of them comes next, which is called `next`, and they are `among` in the
+/// help.
+pub struct Program {
+    pub name: str
+    pub help: str = ""
+    pub about: str = ""
+    pub raw: bool = false
+    pub usage: str = ""
+    pub arguments: Vec<Argument> = []
+    pub commands: Vec<Program> = []
+    pub next: str = ""
+    pub among: str = ""
+    pub needs_one: bool = false
+}
+
+/// What somebody typed. The last one of an option counts.
+@derive(Eq, Show)
+pub struct Given { pub all: Vec<(str, Vec<str>)> = [] }
+
+pub fn Given.has(g: Given, name: str) -> bool { g.all.any { one => one.0 == name } }
+
+pub fn Given.every(g: Given, name: str) -> Vec<str> { if g.all.find({ one => one.0 == name }) is .Some(its) { its.1.clone() } else { [] } }
+
+pub fn Given.one(g: Given, name: str) -> Option<str> { g.every(name).get_cloned(0) }
+
+priv fn Given.put(mut g: Given, name: str, values: Vec<str>) {
+    g.all.retain { one => one.0 != name }
+    g.all.push((name.clone(), values.clone()))
+}
+
+/// Somebody asked for the help, so nothing else is done.
+@derive(Eq, Show)
+pub struct Help { pub text: str }
+
+/// `usage`: of the command that they're wrong for.
+@derive(Eq, Show)
+pub struct Wrong { pub why: str, pub usage: str }
+
+/// Nothing of what was typed is ever repeated, since it can be a token.
+const UNKNOWN: str = "there is no such command or option"
+
+/// What was typed, and whether that was more than the command takes. `width`: of the terminal.
+pub fn Program.read(p: Program, words: Vec<str>, width: u64) -> (Given, bool) fails { Help, Wrong } {
+    let r = Reading { p: p.clone(), width, words: words.clone(), kinds: [], options: [], left: p.positions(), given: Given {} }
+    r.sort_words()
+    r.goes_through()?
+    (r.given, r.more)
+}
+
+// ---- how it's read --------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum Kind { Word, Option, End } // `End`: the first `--`. All after it are words
+
+/// One that a word can mean. `argument`: None when nobody knows it. `value`: what is in the same word. `glued`: right after
+/// a short one, without `=`.
+struct Meant { argument: Option<Argument>, name: str, value: Option<str> = .None, glued: bool = false }
+
+@derive(Copy, Eq)
+enum Place { Argument(Takes), Command }
+
+struct Reading {
+    p: Program
+    width: u64
+    words: Vec<str>
+    kinds: Vec<Kind>
+    options: Vec<(u64, Vec<Meant>)>
+    /// Those that go by their place and haven't got anything yet.
+    left: Vec<(str, Place)>
+    given: Given
+    more: bool = false
+}
+
+priv fn Program.positions(p: Program) -> Vec<(str, Place)> {
+    let all: Vec<(str, Place)> = [(one.name.clone(), .Argument(one.takes)) for one in p.arguments if one.names.is_empty()]
+    if !p.commands.is_empty() { all.push((p.next.clone(), .Command)) }
+    all
+}
+
+priv fn Reading.wrong(r: Reading, why: str) -> Wrong { Wrong { why: why.clone(), usage: r.p.usage_in(r.width) } }
+
+priv fn Reading.sort_words(mut r: Reading) {
+    let is_over = false
+    for i in 0..r.words.len() {
+        if is_over { r.kinds.push(.Word) }
+        else if r.words[i] == "--" {
+            is_over = true
+            r.kinds.push(.End)
+        } else if r.p.meant(r.words[i]) is .Some(those) {
+            r.options.push((i, those))
+            r.kinds.push(.Option)
+        } else { r.kinds.push(.Word) }
+    }
+}
+
+/// None: it's no option.
+priv fn Program.meant(p: Program, word: str) -> Option<Vec<Meant>> {
+    if word.len() < 2 || !word.starts_with("-") { return .None }
+    if p.named(word) is .Some(its) { return .Some([Meant { argument: .Some(its), name: word.clone() }]) }
+    let (before, value) = cut(word)
+    if value.is_some() && p.named(before) is .Some(its) { return .Some([Meant { argument: .Some(its), name: before, value }]) }
+    let found: Vec<Meant> = []
+    let short = !word.starts_with("--")
+    for one in p.arguments { for name in one.names {
+        if short && is_beginning(name, word) { found.push(Meant { argument: .Some(one.clone()), name: name.clone(), value: .Some(word[2..word.len()].clone()), glued: true }) }
+        else if name.starts_with(before) { found.push(Meant { argument: .Some(one.clone()), name: name.clone(), value: value.clone() }) }
+    } }
+    if !found.is_empty() { return .Some(found) }
+    if is_negative(word) || word.contains(" ") { return .None }
+    .Some([Meant { argument: .None, name: word.clone() }])
+}
+
+/// Whether the short option `name` is what the word begins with.
+priv fn is_beginning(name: str, word: str) -> bool { name.len() == 2 && word.starts_with(name) }
+
+priv fn Program.named(p: Program, name: str) -> Option<Argument> { p.arguments.find { one => one.names.contains(name) } }
+
+priv fn cut(word: str) -> (str, Option<str>) {
+    let two = std.text.split_once(word, "=") ?? return (word.clone(), .None)
+    (two.before.clone(), .Some(two.after.clone()))
+}
+
+/// `-1`, `-1.5` or `-.5`.
+priv fn is_negative(word: str) -> bool {
+    let after = word.strip_prefix("-") ?? return false
+    let digits = after.strip_prefix(".") ?? after
+    !digits.is_empty() && digits[0..1] >= "0" && digits[0..1] <= "9"
+}
+
+priv fn Reading.goes_through(mut r: Reading) fails { Help, Wrong } {
+    let at = 0u64
+    let end = if r.options.is_empty() { 0u64 } else { r.options[r.options.len() - 1].0 + 1 }
+    while at < end {
+        let next = at
+        while r.kinds[next] != .Option { next += 1 }
+        if next != at {
+            let after = r.takes_places(at)?
+            if after > at {
+                at = after
+                continue
+            }
+            r.more = true
+            at = next
+        }
+        at = r.takes_option(at)?
+    }
+    if r.takes_places(at)? < r.words.len() { r.more = true }
+    let missing: Vec<str> = []
+    for one in r.left {
+        let is_needed = match one.1 { .Argument(takes) => takes == .One || takes == .Several, .Command => r.p.needs_one }
+        if is_needed { missing.push(one.0.clone()) }
+    }
+    if !missing.is_empty() { fail r.wrong("the following arguments are required: ${std.text.join(missing, ", ")}") }
+}
+
+/// The options in this word with their values. Gives back where it goes on.
+priv fn Reading.takes_option(mut r: Reading, at: u64) -> u64 fails { Help, Wrong } {
+    let there = r.options.find({ one => one.0 == at }) ?? return at + 1
+    if there.1.len() > 1 { fail r.wrong(UNKNOWN) }
+    let one: view Meant = there.1[0]
+    let .Some(its) = one.argument else {
+        r.more = true
+        return at + 1
+    }
+    if its.takes == .One {
+        if one.value is .Some(value) {
+            r.given.put(its.name, [value.clone()])
+            return at + 1
+        }
+        if at + 1 == r.words.len() || r.kinds[at + 1] != .Word { fail r.wrong("argument ${std.text.join(its.names, "/")}: expected one argument") }
+        r.given.put(its.name, [r.words[at + 1].clone()])
+        return at + 2
+    }
+    // the only short option asks for the help, so what comes right after it doesn't matter
+    if one.value is .Some(value) && !(one.glued && !value.starts_with("-")) { fail r.wrong(UNKNOWN) }
+    if its.name == HELP { fail Help { text: r.p.help_in(r.width) } }
+    r.given.put(its.name, [])
+    at + 1
+}
+
+/// As many as possible of those that go by their place. Gives back where it goes on.
+priv fn Reading.takes_places(mut r: Reading, from: u64) -> u64 fails { Help, Wrong } {
+    let ends: Vec<u64> = []
+    let many = r.left.len()
+    while many > 0 {
+        ends = r.fits(from, many)
+        if !ends.is_empty() { break }
+        many -= 1
+    }
+    let at = from
+    let left = r.left.clone()
+    r.left = left.view_of()[ends.len()..left.len()].to_vec()
+    for i in 0..ends.len() {
+        let (name, place) = left[i].clone()
+        let words: Vec<str> = []
+        for j in at..ends[i] { if r.kinds[j] != .End || place == .Command && j > at { words.push(r.words[j].clone()) } }
+        at = ends[i]
+        if place == .Command { r.goes_on(name, words)? } else if !words.is_empty() { r.given.put(name, words) }
+    }
+    at
+}
+
+/// Where each of the first `many` ends. Empty: they don't fit.
+priv fn Reading.fits(r: Reading, from: u64, many: u64) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let at = from
+    let size = r.kinds.len()
+    for i in 0..many {
+        while at < size && r.kinds[at] == .End { at += 1 }
+        let is_word = at < size && r.kinds[at] == .Word
+        let takes = match r.left[i].1 { .Argument(takes) => takes, .Command => Takes.Several }
+        if !is_word && takes != .Maybe { return [] }
+        if is_word { at += 1 }
+        if r.left[i].1 == .Command { at = size }
+        while at < size && (r.kinds[at] == .End || takes == .Several && r.kinds[at] == .Word) { at += 1 }
+        ends.push(at)
+    }
+    if at < size && r.kinds[at] == .Option { // whatever got nothing can still get what comes after that
+        while !ends.is_empty() && ends[ends.len() - 1] == (if ends.len() > 1 { ends[ends.len() - 2] } else { from }) { let _ = try ends.pop() }
+    }
+    ends
+}
+
+priv fn Reading.goes_on(mut r: Reading, name: str, words: Vec<str>) fails { Help, Wrong } {
+    let whole = "${r.p.name} ${words[0]}"
+    let next = r.p.commands.find({ one => one.name == whole }) ?? fail r.wrong(UNKNOWN)
+    r.given.put(name, [words[0].clone()])
+    let (given, more) = next.read(words.view_of()[1..words.len()].to_vec(), r.width)?
+    for one in given.all { r.given.put(one.0, one.1) }
+    if more { r.more = true }
+}
+
+// ---- the help -------------------------------------------------------------------------------------------------------
+
+pub const HELP: str = "help"
+
+/// That every command has.
+pub fn asks_for_help() -> Argument { Argument { name: HELP, names: ["-h", "--help"], takes: .Nothing, help: "show this help message and exit" } }
+
+const FIRST: str = "usage: "
+const HELP_FROM: u64 = 24 // where the help of an argument begins at most
+const NARROWEST: u64 = 11
+
+/// The value of an option, or how an argument is called that goes by its place.
+priv fn Argument.value(a: Argument) -> str {
+    if a.names.is_empty() { return a.name.clone() }
+    if !a.called.is_empty() { a.called.clone() } else { std.text.upper(a.name) }
+}
+
+priv fn Argument.in_usage(a: Argument) -> str {
+    let value = a.value()
+    if !a.names.is_empty() { return if a.takes == .Nothing { "[${a.names[0]}]" } else { "[${a.names[0]} $value]" } }
+    match a.takes {
+        .Maybe => "[$value]"
+        .Several => "$value [$value ...]"
+        _ => value
+    }
+}
+
+priv fn Argument.in_help(a: Argument) -> str {
+    let names = std.text.join(a.names, ", ")
+    if names.is_empty() { a.value() } else if a.takes == .Nothing { names } else { "$names ${a.value()}" }
+}
+
+/// The last word of its name.
+priv fn Program.word(p: Program) -> str { (std.text.rsplit_once(p.name, " ") ?? return p.name.clone()).after.clone() }
+
+priv fn Program.which(p: Program) -> str {
+    if !p.among.is_empty() { return p.among.clone() }
+    "{${std.text.join([one.word() for one in p.commands], ",")}}"
+}
+
+/// `width`: of the terminal. It ends without a line break.
+pub fn Program.usage_in(p: Program, width: u64) -> str {
+    if !p.usage.is_empty() { return "$FIRST${p.name} ${p.usage}" }
+    let wide = inner(width)
+    let options = [one.in_usage() for one in p.arguments if !one.names.is_empty()]
+    let places = [one.in_usage() for one in p.arguments if one.names.is_empty()]
+    if !p.commands.is_empty() { places.push("${p.which()} ...") }
+    let parts: Vec<str> = [p.name.clone()]
+    parts.append_cloned(options)
+    parts.append_cloned(places)
+    let whole = std.text.join(parts, " ")
+    if FIRST.len() + whole.len() <= wide { return "$FIRST$whole" }
+    let begins = FIRST.len() + p.name.len()
+    let lines: Vec<str> = []
+    if 4 * begins <= 3 * wide {
+        let first: Vec<str> = [p.name.clone()]
+        first.append_cloned(options)
+        lines = broken(first, begins + 1, FIRST.len(), wide)
+        lines.append_move(broken(places, begins + 1, begins + 1, wide))
+    } else {
+        let all = options.clone()
+        all.append_cloned(places)
+        lines = broken(all, FIRST.len(), FIRST.len(), wide)
+        if lines.len() > 1 {
+            lines = broken(options, FIRST.len(), FIRST.len(), wide)
+            lines.append_move(broken(places, FIRST.len(), FIRST.len(), wide))
+        }
+        return "$FIRST${p.name}${std.text.join(["\n$one" for one in lines], "")}"
+    }
+    "$FIRST${lines[0].strip_prefix(" ".repeat(begins + 1)) ?? lines[0].clone()}${std.text.join(["\n$one" for one in lines.view_of()[1..lines.len()]], "")}"
+}
+
+/// Lines of these parts, each after so many spaces. `begins`: where the first one does.
+priv fn broken(parts: Vec<str>, indent: u64, begins: u64, wide: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line: Vec<str> = []
+    let long = begins - 1
+    for part in parts {
+        if long + 1 + part.len() > wide && !line.is_empty() {
+            lines.push("${" ".repeat(indent)}${std.text.join(line, " ")}")
+            line = []
+            long = indent - 1
+        }
+        line.push(part.clone())
+        long += part.len() + 1
+    }
+    if !line.is_empty() { lines.push("${" ".repeat(indent)}${std.text.join(line, " ")}") }
+    lines
+}
+
+priv fn inner(width: u64) -> u64 { if width > 2 { width - 2 } else { 0 } }
+
+pub fn Program.help_in(p: Program, width: u64) -> str {
+    let wide = inner(width)
+    let parts: Vec<str> = [p.usage_in(width)]
+    if !p.about.is_empty() { parts.push(if p.raw { p.about.clone() } else { std.text.join(wrapped(p.about, atleast(wide)), "\n") }) }
+    let from = std.num.min(p.longest() + 2, std.num.min(HELP_FROM, std.num.max(if wide > 20 { wide - 20 } else { 0u64 }, 4)))
+    let places = [entry(one.in_help(), one.help, 2, from, wide) for one in p.arguments if one.names.is_empty()]
+    if !p.commands.is_empty() {
+        places.push("  ${p.which()}")
+        for one in p.commands { places.push(entry(one.word(), one.help, 4, from, wide)) }
+    }
+    if !places.is_empty() { parts.push("positional arguments:\n${std.text.join(places, "\n")}") }
+    let options = [entry(one.in_help(), one.help, 2, from, wide) for one in p.arguments if !one.names.is_empty()]
+    parts.push("options:\n${std.text.join(options, "\n")}")
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn atleast(wide: u64) -> u64 { std.num.max(wide, NARROWEST) }
+
+/// The one with the most signs before its help.
+priv fn Program.longest(p: Program) -> u64 {
+    let most = 0u64
+    for one in p.arguments { most = std.num.max(most, one.in_help().len() + 2) }
+    if !p.commands.is_empty() { most = std.num.max(most, p.which().len() + 2) }
+    for one in p.commands { most = std.num.max(most, one.word().len() + 4) }
+    most
+}
+
+/// `from`: where its help begins.
+priv fn entry(name: str, help: str, indent: u64, from: u64, wide: u64) -> str {
+    let begins = "${" ".repeat(indent)}$name"
+    if help.is_empty() { return begins }
+    let lines = wrapped(help, atleast(if wide > from { wide - from } else { 0 }))
+    let rest = "\n${" ".repeat(from)}"
+    if begins.len() + 2 <= from { "$begins${" ".repeat(from - begins.len())}${std.text.join(lines, rest)}" } else { "$begins$rest${std.text.join(lines, rest)}" }
+}
+
+/// In lines of so many signs at most. A word with a hyphen can be broken there.
+priv fn wrapped(text: str, wide: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let space = if line.is_empty() { "" } else { " " }
+        for piece in pieces(word) {
+            let next = "$space$piece"
+            space = ""
+            if line.len() + next.len() > wide && !line.is_empty() {
+                lines.push(std.mem.replace(mut line, ""))
+                next = piece.clone()
+            }
+            while next.len() > wide {
+                lines.push(next[0..wide].clone())
+                next = next[wide..next.len()].clone()
+            }
+            line.push(next)
+        }
+    }
+    if !line.is_empty() { lines.push(line) }
+    lines
+}
+
+/// Between two letters each, so not at `--name`.
+priv fn pieces(word: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let from = 0u64
+    for i in 2..word.len() {
+        if i + 2 < word.len() && word.byte(i) == '-' && are_letters(word, i - 2) && are_letters(word, i + 1) {
+            all.push(word[from..i + 1].clone())
+            from = i + 1
+        }
+    }
+    all.push(word[from..word.len()].clone())
+    all
+}
+
+priv fn are_letters(word: str, at: u64) -> bool { std.text.is_ascii_alpha(word.byte(at)) && std.text.is_ascii_alpha(word.byte(at + 1)) }

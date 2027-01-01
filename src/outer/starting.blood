@@ -1,0 +1,255 @@
+/// Everything that can take long before the loop of a project begins: its remotes are asked, its image is built, its
+/// database is migrated, and its code is fetched. It's done beside the outer loop.
+namespace outer.starting
+
+const WAITS: str = "It waits for a service that it needs before it can start"
+const ONLY_REMOTES: str = "a local folder can't be a project. Push it to a remote, such as GitHub or a server of your own, and give the address there"
+
+/// Why a project can't start.
+@derive(Eq, Show)
+pub struct KeepsOut {
+    pub problems: str = ""
+    /// For each service, by its name.
+    pub troubles: Vec<(str, outer.looking.Trouble)> = []
+    /// It's worth another try while the swarm runs.
+    pub again: bool = false
+    /// `wrong` or `needs_remote`.
+    pub state: str = "wrong"
+    /// What tells the problems from others, when their texts are different each time.
+    pub about: Vec<str> = []
+}
+
+pub enum NotReady {
+    Out(KeepsOut)
+    /// One of these isn't adopted any more, and nothing else says how it's checked. So the project is imported again.
+    TakenOut(Vec<projects.settings.Repository>)
+    /// Nobody needs to know any more whether it's ready.
+    Stopped
+}
+
+/// What a project needs to start, with its code. So its loop asks nobody for it any more.
+pub struct Ready {
+    pub settings: projects.settings.Settings
+    pub worktrees: repo.Worktrees
+    /// What it lacks and can start without.
+    pub waits: Vec<str> = []
+    /// What its remotes have answered.
+    pub contact: projects.outages.Contact = projects.outages.Contact {}
+}
+
+pub fn wrong(why: str) -> KeepsOut { KeepsOut { problems: why.clone(), about: [why.clone()] } }
+
+/// The first trouble with each service counts.
+priv fn away(problems: str, all: Vec<(str, outer.looking.Trouble)>, state: str) -> KeepsOut {
+    let troubles: Vec<(str, outer.looking.Trouble)> = []
+    for one in all { if !(troubles.any { its => its.0 == one.0 }) { troubles.push(one.clone()) } }
+    KeepsOut { problems: problems.clone(), troubles, again: true, state: state.clone() }
+}
+
+pub fn KeepsOut.said(k: KeepsOut) -> str {
+    let parts: Vec<str> = if k.problems.is_empty() { [] } else { [k.problems.clone()] }
+    for one in k.troubles { parts.push("$WAITS. ${one.1.said()}") }
+    std.text.join(parts, "\n")
+}
+
+/// What is said about a service that is away is different each time.
+pub fn KeepsOut.is_like(k: KeepsOut, other: KeepsOut) -> bool { k.is_about_the_same(other) && k.refused() == other.refused() }
+
+pub fn KeepsOut.is_about_the_same(k: KeepsOut, other: KeepsOut) -> bool { k.state == other.state && k.about == other.about }
+
+priv fn KeepsOut.refused(k: KeepsOut) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for one in k.troubles { all.push((one.0.clone(), match one.1 { .SignIn(why) => why.clone(), .Away(_) => "" })) }
+    all.sort()
+    all
+}
+
+/// How a remote or Git has failed. `at`: how its service is called.
+pub fn of_repo(failed: repo.Failed, at: str) -> NotReady {
+    if outer.looking.trouble_of(failed) is .Some(trouble) { return .Out(away("", [(at.clone(), trouble)], "wrong")) }
+    if failed is .Stopped { return .Stopped }
+    .Out(KeepsOut { again: true, ..wrong(failed.why()) })
+}
+
+/// Who gets one project ready. `holder`: what the lock of its database says about this process. `before`: what kept it
+/// out the last time. While it still does, nothing after it is looked at, such as whether its image can be built.
+pub struct Start {
+    /// They end with `stop`.
+    pub looks: outer.looking.Looks
+    pub project: sys.ProjectHome
+    pub holder: str
+    pub chain: store.Chain
+    pub before: Option<KeepsOut> = .None
+    pub stop: sys.Stop
+    /// There are other projects, so whoever says something says which one it's about.
+    pub several: bool = false
+}
+
+pub bundle Starts = { outer.Here, projects.stores.Files }
+
+pub fn says(project: str, several: bool, text: str) needs { run.Voice } { run.Voice.say(if several { "$project: $text" } else { text }) }
+
+pub fn Start.ready(s: Start) -> Ready needs { Starts } fails { NotReady } {
+    s.project.importing().remove_leftover() ?? () // the next import says when it can't be removed
+    let lock = locked(s.project, s.holder)?
+    let looked = s.looked() catch { e => {
+        lock.release()
+        fail e
+    } }
+    let there = migrated(s.project, move lock, s.chain, .Some(s.stop))?
+    let done = match looked { // one that needs a remote can only be read, for which its database needs these tables
+        .NeedsRemote(why) => Result<Ready, NotReady>.Err(.Out(why))
+        .Fine(found) => try s.with_code(there, found)
+    }
+    there.close()
+    done?
+}
+
+enum Looked { NeedsRemote(KeepsOut), Fine(Vec<outer.looking.Look>) }
+
+priv fn Start.looked(s: Start) -> Looked needs { Starts } fails { NotReady } {
+    // one that can't be migrated is refused before anything else is looked at
+    projects.stores.that_of(s.project, s.chain).can_be_used() catch { projects.Refusal { why } => fail NotReady.Out(wrong(why)) }
+    if !sys.exists("${s.project.settings()}/project.yaml") { fail NotReady.Out(wrong("its settings in ${s.project.settings()} are gone. Put them back")) }
+    if s.needs_remote() is .Some(why) { return .NeedsRemote(why) }
+    .Fine(s.is_ready()?)
+}
+
+priv fn Start.with_code(s: Start, there: store.Store, found: Vec<outer.looking.Look>) -> Ready needs { Starts } fails { NotReady } {
+    let settings = s.looks.read(s.project, false) catch { w => fail NotReady.Out(wrong(w.said())) } // changed since
+    let at = outer.looking.service_of(settings.repository().address)
+    let worktrees = s.looks.worktrees(s.project, settings) catch { f => fail of_repo(f, at) }
+    projects.takeover.read_the_lines(s.project, there, worktrees.central()) catch {
+        lite.Refused { why, .. } => fail NotReady.Out(wrong(why))
+        f => fail of_repo(f, at)
+    }
+    sys.remove_folder(s.project.agents()) ?? () // a killed swarm left them. The loop says when they can't be removed
+    let ways = service_for(settings, worktrees).ways_and_close(worktrees)
+    let (contact, fetched) = provide { run.Contact.Kept } {
+        let fetched = provide { repo.Heard.OfProject(ways) } { try s.fetch_main(worktrees, settings) }
+        (run.Contact.now(), fetched)
+    }
+    if fetched is .Err(f) { fail of_repo(f, at) }
+    let adopted = projects.adopting.adopted_in(worktrees) catch { f => fail of_repo(f, at) }
+    let badly = s.looks.wrongly_protected(s.project, adopted)
+    if !badly.is_empty() { fail NotReady.Out(wrong(std.text.join(badly, "\n"))) }
+    let waits: Vec<str> = []
+    for look in found { if look.can_wait { waits.append_cloned(look.problems) } }
+    Ready { settings, worktrees, waits, contact }
+}
+
+/// As the loop of the project has it later.
+pub fn service_for(settings: projects.settings.Settings, w: repo.Worktrees, pauses: run.Pauses = run.Pauses {}) -> run.Service needs { sys.Linux } {
+    let on_github: Vec<(str, str)> = []
+    for one in settings.repositories { if repo.github_repository(one.address) is .Some(name) { on_github.push((one.name.clone(), name)) } }
+    run.Service.new(run.there_of(settings, on_github, w.each.any({ one => one.name == repo.GATES })), pauses)
+}
+
+priv fn run.Service.ways_and_close(move s: run.Service, w: repo.Worktrees) -> Vec<(str, str, Option<str>)> {
+    let ways = s.ways(w)
+    s.close()
+    ways
+}
+
+/// While a service is away, a project starts with the main that it has.
+priv fn Start.fetch_main(s: Start, w: repo.Worktrees, settings: projects.settings.Settings) needs { Starts } fails { repo.Failed } {
+    w.sync() catch { f => {
+        if outer.looking.trouble_of(f).is_none() { fail f }
+        if w.main()?.is_none() {
+            let first = "the first start needs the project's remote, to get the code. ${f.why()}"
+            fail match f {
+                .SignInRefused { fix, damaged, .. } => repo.Failed.SignInRefused { why: first, fix: fix.clone(), damaged }
+                _ => repo.Failed.Unreachable { why: first }
+            }
+        }
+        says(s.project.name, s.several, "${f.why()}. The swarm starts with the ${settings.repository().branch} that it has")
+    } }
+}
+
+pub fn locked(project: sys.ProjectHome, holder: str) -> store.Lock needs { projects.stores.Files } fails { NotReady } {
+    store.Lock.take(project.database(), holder) catch {
+        store.InUse { why, .. } => fail NotReady.Out(KeepsOut { again: true, ..wrong(why) })
+        std.sys.IoError { path, kind } => fail NotReady.Out(KeepsOut { again: true, ..wrong("$path: $kind") })
+    }
+}
+
+/// The caller closes it.
+pub fn migrated(project: sys.ProjectHome, move lock: store.Lock, chain: store.Chain, stop: Option<sys.Stop>) -> store.Store needs {
+    projects.stores.Files
+    run.Voice
+} fails { NotReady } {
+    projects.stores.of_project(project, move lock, chain, stop) { line => run.Voice.say(line) } catch {
+        projects.Refusal { why } => fail NotReady.Out(wrong(why))
+        projects.stores.Stopped => fail NotReady.Stopped
+    }
+}
+
+priv struct Seen { looks: Vec<outer.looking.Look> = [], has_code: Option<bool> = .None, found: Option<KeepsOut> = .None }
+
+priv fn Start.is_ready(s: Start) -> Vec<outer.looking.Look> needs { Starts } fails { NotReady } {
+    let seen = Seen {}
+    s.looks.project(s.project) { look => s.sees(mut seen, look)? }?
+    if seen.found.clone() is .Some(why) { fail NotReady.Out(why) }
+    seen.looks
+}
+
+priv fn Start.sees(s: Start, mut seen: Seen, look: outer.looking.Look) needs { Starts } fails { NotReady } {
+    if s.stop.is_set() { fail NotReady.Stopped }
+    if look.about == outer.looking.SUITE && !look.problems.is_empty() {
+        let these = s.taken_out()
+        if !these.is_empty() { fail NotReady.TakenOut(these) }
+    }
+    seen.looks.push(look.clone())
+    if look.trouble.is_some() && seen.has_code.is_none() { seen.has_code = .Some(s.looks.has_code(s.project)) }
+    seen.found = kept_out_by(seen.looks, seen.has_code == .Some(true))
+    if seen.found.clone() is .Some(why) && s.before is .Some(before) && why.is_like(before) { fail NotReady.Out(why) }
+}
+
+/// All of its repositories, when one of them was adopted and isn't now. Else none.
+priv fn Start.taken_out(s: Start) -> Vec<projects.settings.Repository> needs { Starts } {
+    let settings = s.looks.read(s.project, false) catch { projects.settings.Wrong { .. } => return [] }
+    if !s.looks.has_code(s.project) { return [] }
+    // whatever fetches it next says what is wrong with it
+    let .Some(worktrees) = (try s.looks.worktrees(s.project, settings)).ok() else { return [] }
+    if (try worktrees.sync()) is .Err(_) { return [] }
+    if (worktrees.each.any { one => one.central.taken_out() }) { settings.repositories } else { [] }
+}
+
+/// When it's still in a folder, or its remote lacks something of that. Nothing of it runs then.
+priv fn Start.needs_remote(s: Start) -> Option<KeepsOut> needs { Starts } {
+    let settings = s.looks.read(s.project, true) catch { projects.settings.Wrong { .. } => return .None } // told with everything else that is wrong
+    for one in settings.repositories {
+        if projects.address.is_folder(one.address) {
+            let why = "$ONLY_REMOTES, as the address of ${one.name} in ${s.project.settings()}/project.yaml"
+            return .Some(KeepsOut { state: "needs_remote", ..wrong(why) })
+        }
+    }
+    if !sys.exists("${s.project.settings()}/${projects.takeover.OLD}") { return .None }
+    let why = try { projects.takeover.lacks(s.looks.worktrees(s.project, settings)?.central())? } catch { f => {
+        if outer.looking.trouble_of(f) is .Some(trouble) {
+            return .Some(away("", [(outer.looking.service_of(settings.repository().address), trouble)], "needs_remote"))
+        }
+        .Some(f.why())
+    } }
+    if why is .Some(text) { .Some(KeepsOut { again: true, state: "needs_remote", ..wrong(text) }) } else { .None }
+}
+
+/// None: it can start as far as these say, and what is left of their troubles it notices itself.
+pub fn kept_out_by(looks: Vec<outer.looking.Look>, has_code: bool) -> Option<KeepsOut> {
+    let (problems, about, troubles): (Vec<str>, Vec<str>, Vec<(str, outer.looking.Trouble)>) = ([], [], [])
+    let (again, notices) = (true, true)
+    for look in looks {
+        if look.trouble is .Some(its) {
+            troubles.push((look.at.clone(), its.clone()))
+            if !(has_code && look.noticed) { notices = false }
+        } else if !look.problems.is_empty() && !look.can_wait && !look.for_all {
+            let text = std.text.join(look.problems, "\n")
+            about.push(if look.about == "tools" { look.about.clone() } else { text.clone() }) // the end of what Docker said has times in it
+            problems.push(text)
+            if !look.outside { again = false }
+        }
+    }
+    if problems.is_empty() && notices { return .None }
+    let all = away(std.text.join(problems, "\n"), troubles, "wrong")
+    .Some(KeepsOut { again: again || !all.troubles.is_empty(), about, ..all })
+}

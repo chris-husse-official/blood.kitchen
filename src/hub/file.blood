@@ -1,0 +1,37 @@
+/// The small file in which a connector keeps what it knows, for all repositories of a project.
+namespace hub.file
+
+const BEFORE: str = "before_" // how a table is called until what is in it is in the new one
+const WAITS_MS: i32 = 10000 // for another thread that writes, which never takes long
+
+/// Whoever opens it closes it. Each thread has its own. `:memory:` is one that nobody else has.
+///
+/// `tables`: what creates them, each with a column `repository`. `first`: the name of the project's first repository. A
+/// file from before that column is only about this one.
+pub fn open(path: str, tables: str, first: str) -> lite.Db needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused, std.sys.IoError } {
+    if path != ":memory:" { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+    let db = lite.open(path)?
+    errdefer db.close()
+    db.waits(WAITS_MS)
+    db.script("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF")?
+    db.transaction() { fill(db, tables, first)? }?
+    db.script("PRAGMA foreign_keys = ON")?
+    db
+}
+
+/// All of it or nothing. Whatever an older file has is in the new tables afterwards.
+priv fn fill(db: lite.Db, tables: str, first: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT name FROM sqlite_schema s WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+          AND NOT EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name = 'repository') ORDER BY rowid
+        """
+    let older = [row.text(0) for row in db.rows(query, [])?]
+    for name in older { db.script("ALTER TABLE \"$name\" RENAME TO \"$BEFORE$name\"")? }
+    db.script(tables)?
+    for name in older {
+        let columns = "SELECT group_concat('\"' || name || '\"', ', ' ORDER BY cid) FROM pragma_table_info(?)"
+        let its = db.rows(columns, [.Text("$BEFORE$name")])?[0].text(0)
+        db.change("INSERT INTO \"$name\" (repository, $its) SELECT ?, $its FROM \"$BEFORE$name\"", [.Text(first.clone())])?
+    }
+    for name in older { db.script("DROP TABLE \"$BEFORE$name\"")? }
+}

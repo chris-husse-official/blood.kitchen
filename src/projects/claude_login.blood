@@ -1,0 +1,245 @@
+/// Signs in to Claude: runs `claude setup-token` in a pseudo-terminal and takes the token out of what it draws.
+///
+/// Seen with Claude Code 2.1.357: it opens the browser and gets the answer on a local port. After a few seconds it also
+/// shows the link, and asks for the code that the page gives you when the browser can't reach that port. It draws with
+/// escape sequences and only what has changed, so its output is put together here as a terminal does it. How it prints the
+/// token hasn't been seen, since that takes somebody's agreement. The program only has the texts around it: "Your OAuth
+/// token (valid for" and "Store this token securely."
+namespace projects.claude_login
+
+/// Whoever signs in.
+pub service Person {
+    /// One line for them.
+    fn show(line: str) -> ()
+    /// What they have typed since then, with its end, or empty. It never waits.
+    fn typed() -> str
+}
+
+/// Milliseconds. `limit`: that signing in may take. `steady`: without a change, after which something is drawn to its end.
+/// `patience`: that the program gets to end. `shown`: that it gets to show what was typed.
+@derive(Copy)
+pub struct Times { pub limit: u64 = 600000, pub steady: u64 = 1000, pub patience: u64 = 3000, pub shown: u64 = 3000 }
+
+pub bundle Uses = { Person, sys.Linux, sys.Processes, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+const WIDTH: u16 = 2000 // wide enough that neither the link nor the token wraps
+const HEIGHT: u16 = 100
+const TURN_MS: i64 = 100
+
+// what it needs to run, to reach Claude and to open your browser. Nothing else, so no other sign-in either
+const NEEDED: str = "PATH HOME USER LANG LC_ALL LC_CTYPE TMPDIR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy NODE_EXTRA_CA_CERTS SSL_CERT_FILE SSL_CERT_DIR BROWSER DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP XDG_DATA_DIRS XDG_CONFIG_DIRS XDG_CONFIG_HOME WSL_DISTRO_NAME WSL_INTEROP"
+
+const INSTALL: str = "Install Claude Code on this machine and try again, or run `claude setup-token` on another one and give this command the token on standard input"
+const AGAIN: str = "Run the same command again" // it isn't named, since only `swarmcafe` knows its options
+
+priv fn no(why: str) -> projects.Refusal { projects.Refusal { why: why.clone() } }
+
+/// Where Claude Code is.
+pub fn program(variables: Vec<(str, str)>) -> str needs { sys.Linux } fails { projects.Refusal } {
+    sys.which("claude", variables) ?? fail no("Claude Code isn't on this machine. $INSTALL")
+}
+
+/// The token. `stop`: nobody wants it any more. `variables`: all that this program has.
+pub fn login(variables: Vec<(str, str)>, times: Times, stop: sys.Stop) -> str needs { Uses } fails { projects.Refusal, sys.Stopped, std.sys.IoError } {
+    let claude = program(variables)?
+    // with a folder of its own for settings, it doesn't touch the sign-in that Claude Code has on this machine
+    sys.in_temporary(sys.temporary(variables)) { folder => in_folder(claude, variables, folder, times, stop)? }?
+}
+
+priv fn in_folder(claude: str, variables: Vec<(str, str)>, folder: str, times: Times, stop: sys.Stop) -> str needs { Uses } fails { projects.Refusal, sys.Stopped } {
+    let needed = NEEDED.split(" ")
+    let its = [one.clone() for one in variables if needed.contains(one.0)]
+    its.push(("TERM", "xterm-256color"))
+    its.push(("CLAUDE_CONFIG_DIR", folder.clone()))
+    let t = sys.Terminal.new(HEIGHT, WIDTH) catch { std.os.Errno { code } => fail no("there is no terminal for Claude Code: ${std.os.Errno { code }.message()}") }
+    defer t.close()
+    let command = sys.Command {
+        words: [claude.clone(), "setup-token"], variables: its, folder: folder.clone()
+        input: .From(t.its), output: .Into(t.its), errors: .Into(t.its)
+        alone: .Session // Ctrl-C is for `swarmcafe`, which ends it
+    }
+    let r = sys.Processes.start(command) catch { sys.NotStarted { why, .. } => fail no("Claude Code doesn't start: $why. $INSTALL") }
+    t.is_given()
+    Person.show("Your browser opens. Agree there that the swarm may use your Claude account.")
+    let l = Login.new(times)
+    let said = follows(mut l, t, r, stop)
+    let is_ended = !r.runs()
+    let code = ends(move r, times.patience)
+    match said {
+        .Token(found) => found.clone()
+        .Stopped => fail sys.Stopped {}
+        .TooLate => fail no("nobody agreed within ${times.limit / 60000} minutes. $AGAIN")
+        .Ended => fail no(l.why(if is_ended { code } else { 0 }))
+    }
+}
+
+/// Only the program itself: a browser that it started stays open.
+priv fn ends(move r: sys.Running, patience: u64) -> i32 needs { sys.Linux, std.sys.Clock } {
+    let until = std.sys.Clock.now() + patience * 1000000
+    if r.runs() { let _ = sys.Linux.signal_one(r.pid, sys.TERM) }
+    while r.runs() && std.sys.Clock.now() < until { sys.waits([], -1, 20) }
+    if r.runs() { let _ = sys.Linux.signal_one(r.pid, sys.KILL) }
+    r.done().code
+}
+
+enum How { Token(str), Ended, TooLate, Stopped }
+
+priv fn follows(mut l: Login, t: sys.Terminal, r: sys.Running, stop: sys.Stop) -> How needs { Person, sys.Linux, std.sys.Clock } {
+    let until = std.sys.Clock.now() + l.times.limit * 1000000
+    while std.sys.Clock.now() < until {
+        if stop.is_set() { return .Stopped }
+        let ended = !r.runs() // before reading, so nothing it wrote is missed
+        reads(mut l, t)
+        let now = std.sys.Clock.now()
+        if l.found(now, ended) is .Some(token) { return .Token(token) }
+        if ended { return .Ended }
+        l.shows_link(now)
+        if l.asks() is .Some(line) { types(mut l, t, line) }
+        l.says(now)
+    }
+    .TooLate
+}
+
+/// Everything that is there. Its end isn't the program's: a browser can hold the terminal too.
+priv fn reads(mut l: Login, t: sys.Terminal) needs { sys.Linux } {
+    let wait = TURN_MS
+    while t.shows(wait) is .Some(there) {
+        if there.is_empty() { // nobody has the terminal any more
+            sys.waits([], -1, wait)
+            return
+        }
+        l.draw(there)
+        wait = 0
+    }
+}
+
+priv fn types(mut l: Login, t: sys.Terminal, line: str) needs { sys.Linux, std.sys.Clock } {
+    t.types(line) catch { std.os.Errno { .. } => return } // it has ended, which the next turn sees
+    // Enter in the same piece would be a part of the text, so the program has to have shown the text before
+    let until = std.sys.Clock.now() + l.times.shown * 1000000
+    while !line.is_empty() && !l.screen.rows().any({ row => row.contains(line) }) && std.sys.Clock.now() < until { reads(mut l, t) }
+    t.types("\r") catch { std.os.Errno { .. } => return }
+}
+
+// ---- what is known of it --------------------------------------------------------------------------------------------
+
+/// What was seen last, as soon as it hasn't changed for a while.
+struct Steady { seen: Option<str> = .None, since: u64 = 0 }
+
+priv fn Steady.look(mut s: Steady, now: u64, seen: Option<str>, ms: u64) -> Option<str> {
+    if seen.is_some() && seen != s.seen {
+        s.seen = seen.clone()
+        s.since = now
+    }
+    if now - s.since >= ms * 1000000 { s.seen.clone() } else { .None }
+}
+
+/// Without the program: what it has drawn, and when.
+pub struct Login {
+    pub times: Times
+    pub screen: projects.screen.Screen
+    priv token: Option<str> = .None // the last one drawn, even when it's wiped away again
+    priv told: Vec<str> = [] // lines of the program that you know or don't have to
+    priv tokens: Steady
+    priv links: Steady
+    priv answers: Steady
+    priv asking: bool = false
+    priv typed: bool = false
+}
+
+pub fn Login.new(times: Times) -> Login {
+    Login { times, screen: projects.screen.Screen.new(WIDTH.to_u64(), HEIGHT.to_u64()), tokens: Steady {}, links: Steady {}, answers: Steady {} }
+}
+
+/// Looks for the token after each step, since a later one can wipe it away.
+pub fn Login.draw(mut l: Login, output: Vec<u8>) {
+    let from = 0u64
+    for at in 1..output.len() + 1 {
+        // whatever wipes or moves begins with one of these
+        if at < output.len() && !projects.screen.is_control(output[at]) { continue }
+        l.screen.feed(output.view_of()[from..at])
+        from = at
+        // a shorter one can be half wiped away
+        if l.screen.find(.Token) is .Some(found) && found.len() > (l.token ?? "").len() { l.token = .Some(found) }
+    }
+    // the beginning of the last one is what is left of it
+    if l.screen.find(.Token) is .Some(found) && !(l.token ?? "").starts_with(found) { l.token = .Some(found) }
+}
+
+/// The token, once it's drawn to its end. `now`: in nanoseconds.
+pub fn Login.found(mut l: Login, now: u64, ended: bool) -> Option<str> {
+    let token = l.token.clone()
+    let found = l.tokens.look(now, token, l.times.steady)
+    if found.is_none() && ended { l.tokens.seen.clone() } else { found }
+}
+
+pub fn Login.shows_link(mut l: Login, now: u64) needs { Person } {
+    if l.asking { return }
+    let link = l.screen.find(.Link)
+    if l.links.look(now, link, l.times.steady) is .Some(there) {
+        Person.show("If no browser has opened, open this link: $there")
+        Person.show("If the page gives you a code, type it in here and press Enter.")
+        l.asking = true
+    }
+}
+
+/// The code that you have typed.
+pub fn Login.asks(mut l: Login) -> Option<str> needs { Person } {
+    if !l.asking { return .None }
+    let line = Person.typed()
+    if line.is_empty() { return .None }
+    l.told.append_move(l.sentences())
+    l.typed = true
+    .Some(std.text.trim(line).clone())
+}
+
+/// What the program says about the code.
+pub fn Login.says(mut l: Login, now: u64) needs { Person } {
+    if !l.typed { return }
+    let all = std.text.join(l.sentences(), "\n")
+    let .Some(said) = l.answers.look(now, .Some(all), l.times.steady) else { return }
+    for sentence in said.lines() {
+        if l.told.contains(sentence) { continue }
+        l.told.push(sentence.clone())
+        Person.show("Claude Code says: $sentence")
+    }
+}
+
+/// What it says in words, without anything that could be secret.
+priv fn Login.sentences(l: Login) -> Vec<str> {
+    let all: Vec<str> = []
+    for row in l.screen.rows() {
+        let words = [if is_long(word) { "…" } else { word.clone() } for word in row.split(" ") if !word.is_empty()]
+        let sentence = without_signs(std.text.join(words, " "))
+        if words_in(sentence) >= 3 { all.push(sentence) }
+    }
+    all
+}
+
+/// 20 signs without a space can be a secret.
+priv fn is_long(word: str) -> bool { std.text.char_count(word) >= 20 }
+
+/// Without the signs in front of a line.
+priv fn without_signs(line: str) -> str {
+    let out = ""
+    for c in line.chars() { if !out.is_empty() || !"✘✗×·*> ".contains(std.text.from_scalar(c)) { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+/// How many have two letters or more.
+priv fn words_in(text: str) -> u64 {
+    let (many, long) = (0u64, 0u64)
+    for c in text.chars() {
+        long = if chat.text.is_letter(c) { long + 1 } else { 0 }
+        if long == 2 { many += 1 }
+    }
+    many
+}
+
+/// Why there is no token. `code`: with which it has ended.
+pub fn Login.why(l: Login, code: i32) -> str {
+    let how = if code != 0 { "failed with exit code $code" } else { "ended without giving a token" }
+    let said = [one.clone() for one in l.sentences() if !l.told.contains(one)]
+    let last = said.view_of()[if said.len() > 3 { said.len() - 3 } else { 0 }..said.len()].to_vec()
+    "Claude Code $how${if last.is_empty() { "" } else { ": " }}${std.text.join(last, " ")}\n$AGAIN"
+}

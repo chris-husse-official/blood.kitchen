@@ -1,0 +1,83 @@
+/// Writes one step: the tickets that move, what else changes with them, and the history. All of it runs in the
+/// transaction of whoever calls it. What a step changes is decided in `board.step`, and `store.sql` saves it.
+namespace store.save
+
+@derive(Eq, Show)
+pub struct Move {
+    pub ticket: i64
+    pub name: str
+    /// Empty for a new ticket.
+    pub source: str
+    pub target: str
+}
+
+@derive(Eq, Show)
+pub struct Step { pub id: i64, pub epic: i64, pub ticket: i64, pub name: str, pub moves: Vec<Move> }
+
+pub fn new_event(db: lite.Db, at: str, input: Option<str>) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    db.run("INSERT INTO event (at, input) VALUES (?, ?)", [.Text(at.clone()), if input is .Some(t) { .Text(t.clone()) } else { .Null }])?
+}
+
+/// A new row, whose ID it returns.
+pub fn insert(db: lite.Db, table: str, values: Vec<(str, lite.Val)>) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    let names = std.text.join([one.0.clone() for one in values], ", ")
+    let places = std.text.join(["?" for _ in values], ", ")
+    db.run("INSERT INTO $table ($names) VALUES ($places)", [one.1.clone() for one in values])?
+}
+
+// ---- what a ticket says ---------------------------------------------------------------------------------------------
+
+/// Your yes to the epic and its stories as they are now.
+pub fn agree(db: lite.Db, event: i64, f: flow.Facts) needs { lite.Sqlite } fails { lite.Refused } { store.sql.save(db, board.step.agreed(event, f))? }
+
+/// Something to be sent after the commit. The key makes sure that it's never sent twice.
+pub fn post(db: lite.Db, event: i64, key: str, kind: str, payload: Vec<(str, lite.Val)>) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("INSERT INTO outbox (id, event, kind, payload) VALUES (?, ?, ?, ?)", [lite.text(key), .Int(event), lite.text(kind), .Text(store.json.object(payload))])?
+}
+
+// ---- one step -------------------------------------------------------------------------------------------------------
+
+/// Something that is written over the rows of this ticket's epic. None: over a new epic.
+pub fn writer(db: lite.Db, event: i64, ticket: Option<i64>) -> board.step.Writer needs { lite.Sqlite } fails { lite.Refused } {
+    if ticket is .Some(id) {
+        let .Some(rows) = store.sql.load(db, id)? else { fail store.sql.refused("there is no ticket $id") }
+        return board.step.Writer.new(event, move rows)
+    }
+    let next_ticket = store.sql.next(db, "ticket")?
+    board.step.Writer.new(event, board.Rows { epic: next_ticket, next_ticket, next_finding: store.sql.next(db, "finding")? })
+}
+
+/// Whatever the rows refuse, the database would have refused too.
+pub fn checked<T>(move done: Result<T, board.Refused>) -> T fails { lite.Refused } {
+    match done {
+        .Ok(it) => it
+        .Err(board.Refused { why, code, name }) => fail lite.Refused { code, why, name }
+    }
+}
+
+/// Saves what has changed so far.
+pub fn saved(db: lite.Db, mut w: board.step.Writer) needs { lite.Sqlite } fails { lite.Refused } {
+    store.sql.save(db, w.changes)?
+    w.changes = []
+}
+
+/// Takes the transition that was chosen. `event`: the one that the step belongs to. `repositories`: those of the project.
+pub fn take(db: lite.Db, event: i64, f: flow.Facts, c: flow.Choice, repositories: flow.order.Repositories) -> Step needs {
+    lite.Sqlite
+} fails { lite.Refused, board.step.NothingChosen } {
+    provide { store.sql.Saved(db) } {
+        let w = board.step.take(event, f, c, repositories, { _ => .Ok(()) }) catch {
+            board.Refused { code, why, name } => fail lite.Refused { code, why, name }
+            _ => ?
+        }
+        let step = Step { id: event, epic: f.ticket.epic, ticket: f.ticket.id, name: "", moves: [] }
+        for one in w.changes {
+            match one {
+                .Moves(m) => step.moves.push(Move { ticket: m.ticket, name: m.name.clone(), source: m.source.clone(), target: m.target.clone() })
+                .Ends(its) => step.name = its.name.clone()
+                _ => {}
+            }
+        }
+        step
+    }
+}

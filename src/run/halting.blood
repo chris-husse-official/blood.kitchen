@@ -1,0 +1,143 @@
+/// What is kept of an agent's session while it's halted, so that it goes on in another container.
+///
+/// ACPX and Claude Code find a session again by two folders in the agent's home, at the same place and with the same working
+/// directory. Whatever is in them was written by an agent, so no link in them is followed.
+namespace run.halting
+
+/// Of the home. Without them there is no session.
+const KEPT: [(str, str); 2] = [(".acpx", "sessions"), (".claude", "projects")]
+/// Bytes of a session. No real one has a tenth of that.
+pub const MOST: u64 = 512 << 20
+/// How the request begins with which a session goes on.
+pub const PAUSED: str = "You were paused in the middle of your work"
+const STATE: str = "state.json"
+
+/// A session that can go on. `state`: what the swarm itself knows about it.
+pub struct Paused { pub folder: str, pub state: std.json.Value }
+
+pub bundle Files = { sys.Linux, sys.Points, std.sys.Fs }
+
+/// Before the container is emptied, and once nothing of the agent runs in it any more. `secret`: the sign-in, which is taken
+/// out. It only counts once `keep_state` has added to it.
+pub fn keep_session(container: run.Container, folder: str, secret: str, most: u64 = MOST) needs { Files } fails { run.Lost, std.sys.IoError } {
+    if sys.exists(folder) { sys.remove(folder)? }
+    let left = most
+    for part in KEPT {
+        let home = sys.Opened.of(container.home(), true)?
+        defer home.close()
+        let first = entered(home, part.0)?
+        defer first.close()
+        let last = entered(first, part.1)?
+        defer last.close()
+        let to = std.path.join(folder, "home/${part.0}/${part.1}")
+        sys.make_folders(to)?
+        copy(last, to, run.record.forms(secret), mut left)?
+    }
+}
+
+/// Into a container in which nothing runs yet.
+pub fn put_back(container: run.Container, folder: str) needs { Files } fails { run.Lost } {
+    let left = MOST
+    try {
+        let home = sys.Opened.of(std.path.join(folder, "home"), true)?
+        defer home.close()
+        copy(home, container.home(), [], mut left)?
+    } catch {
+        std.sys.IoError { path, kind } => fail run.Lost { why: "it couldn't be put back: $path: $kind" }
+        _ => ?
+    }
+}
+
+pub fn keep_state(folder: str, state: std.json.Value) needs { Files, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    sys.write_whole(std.path.join(folder, STATE), std.bytes.of_str(state.encode()), 0o600)?
+}
+
+/// None: nothing is kept there, or not all of it.
+pub fn paused(folder: str) -> Option<Paused> needs { std.sys.Fs } {
+    let text = sys.read_text(std.path.join(folder, STATE)) ?? return .None
+    let state = std.json.Value.parse(text) ?? return .None
+    if state.is_object() { .Some(Paused { folder: folder.clone(), state }) } else { .None }
+}
+
+pub fn forget(folder: str) needs { Files } fails { std.sys.IoError } { if sys.exists(folder) { sys.remove(folder)? } }
+
+/// What a session is told that goes on. `late`: what came of something that ran on without it.
+pub fn goes_on(why: str, late: str) -> str {
+    let first = "$PAUSED, since $why. Now you go on where you were. Your last command may have stopped half way, so look at what it did before you run it again. Don't repeat what is done already."
+    if late.is_empty() { "$first\n" } else { "$first\n\nWhat ran on meanwhile has ended:\n\n$late\n" }
+}
+
+// ---- its files ------------------------------------------------------------------------------------------------------
+
+priv fn entered(folder: sys.Opened, name: str) -> sys.Opened needs { sys.Linux } fails { run.Lost } {
+    sys.Opened.of(std.path.join(folder.path(), name), true) catch {
+        std.sys.IoError { kind, .. } => fail run.Lost { why: "its session has no folder $name: $kind" }
+    }
+}
+
+/// `left`: how many bytes it may still be.
+priv fn copy(folder: sys.Opened, to: str, secrets: Vec<str>, mut left: u64) needs { Files } fails { run.Lost, std.sys.IoError } {
+    for name in sys.names_in(folder.path())? {
+        let (from, there) = (std.path.join(folder.path(), name), std.path.join(to, name))
+        let kind = sys.kind(from)
+        if kind == .Folder {
+            let inside = sys.Opened.of(from, true)?
+            defer inside.close()
+            if !sys.is_folder(there) {
+                sys.make_folders(there)?
+                sys.change_mode(there, 0o700)?
+            }
+            copy(inside, there, secrets, mut left)?
+        } else if kind == .File && !name.ends_with(".lock") && !name.ends_with(".guard") { // these name a process that is gone
+            let file = sys.Opened.of(from, false) catch {
+                std.sys.IoError { kind: .Invalid, .. } => continue // it's something else by now
+                _ => ?
+            }
+            defer file.close()
+            let data = file.read(left + 1)?
+            if data.len() > left { fail run.Lost { why: "its session is too large to be kept" } }
+            left -= data.len()
+            if sys.exists(there) { sys.remove(there)? }
+            sys.write_new(there, without(data, secrets), 0o600)?
+        }
+    }
+}
+
+priv fn without(data: Vec<u8>, secrets: Vec<str>) -> Vec<u8> {
+    if secrets.is_empty() { return data.clone() }
+    let text = sys.text_of(data)
+    let has = false
+    for one in secrets { if text.contains(one) {
+        text = text.replace(one, run.record.HIDDEN)
+        has = true
+    } }
+    if has { sys.bytes_of(text) } else { data.clone() }
+}
+
+// ---- what is in a state ---------------------------------------------------------------------------------------------
+
+/// Reads what a swarm kept. All of it has to be there.
+pub fn needed(group: std.json.Value, name: str) -> std.json.Value fails { run.Lost } {
+    if group.get_view(name) is .Some(its) { its.to_owned() } else { fail unreadable("'$name'") }
+}
+
+pub fn text_in(group: std.json.Value, name: str) -> str fails { run.Lost } { needed(group, name)?.as_str() ?? fail unreadable("$name is no text") }
+
+pub fn number_in(group: std.json.Value, name: str) -> f64 fails { run.Lost } { needed(group, name)?.as_f64() ?? fail unreadable("$name is no number") }
+
+pub fn whole_in(group: std.json.Value, name: str) -> i64 fails { run.Lost } { needed(group, name)?.as_i64() ?? fail unreadable("$name is no number") }
+
+pub fn flag_in(group: std.json.Value, name: str) -> bool fails { run.Lost } { needed(group, name)?.as_bool() ?? fail unreadable("$name is neither true nor false") }
+
+pub fn texts_in(group: std.json.Value, name: str) -> Vec<str> fails { run.Lost } {
+    let its = needed(group, name)?
+    if !its.is_array() { fail unreadable("$name is no list") }
+    let found: Vec<str> = []
+    for i in 0..its.len() {
+        let .Some(one) = its.at_view(i) else { continue }
+        found.push((one.as_str() ?? fail unreadable("$name isn't only texts")).clone())
+    }
+    found
+}
+
+pub fn unreadable(why: str) -> run.Lost { run.Lost { why: "what was kept of it can't be read: $why" } }

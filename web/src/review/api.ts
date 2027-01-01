@@ -1,4 +1,4 @@
-// What the review page gets and saves, all of it through a ReviewSource. The types are those of reviews/rounds.py.
+// What the review page gets and saves, all of it through a ReviewSource. The types are those of src/tools/reviews.blood.
 
 /** The pictures of a story, by name. Without `before` it's new, without `after` it was removed. */
 export interface Pair { story: string, before: string | null, after: string | null }
@@ -44,7 +44,7 @@ export class Outdated extends Error {}
 /** The round is done, so its answers can't be changed any more. */
 export class Over extends Error {}
 
-/** The server of reviews/server.py, which also delivers this page. */
+/** The server of src/tools/review_server.blood, which also delivers this page. */
 export function serverSource(): ReviewSource {
   const ask = (method: string, path: string, body?: unknown): Promise<Response> => fetch(path, {
     method,

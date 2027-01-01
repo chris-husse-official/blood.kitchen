@@ -1,0 +1,96 @@
+/// What a model is asked. The question is saved, and the answer is handed in like all other work.
+namespace core.asking
+
+/// Comments that can be answered, and no model has said yet whether they ask something. One that is asked alone already
+/// stays so, whatever its ticket does.
+const UNDECIDED: str = """
+    r.kind = 'comment' AND r.news IS NOT NULL AND r.asks IS NULL
+      AND NOT EXISTS (SELECT 1 FROM llm_question q WHERE q.comment = r.id AND q.transitions = '[]')
+    """
+
+/// Reviews of which a model has to say how much they want changed, before anything is done about them.
+const UNSORTED: str = """
+    r.kind = 'review' AND r.state = 'open' AND r.text <> '' AND r.size IS NULL
+      AND t.state NOT IN ('done', 'cancelled') AND NOT EXISTS (SELECT 1 FROM llm_question q WHERE q.comment = r.id)
+    """
+
+/// Saves what a model has to decide, unless the same question is open already. `names`: of the transitions.
+pub fn save(db: lite.Db, at: str, f: flow.Facts, names: Vec<str>) needs { lite.Sqlite } fails { lite.Refused } {
+    let me = f.ticket
+    let transitions = store.lists.of_texts(names)
+    let there = db.rows("""
+        SELECT 1 FROM llm_question q WHERE ticket = ? AND visit = ? AND about = ? AND transitions = ?
+          AND NOT EXISTS (SELECT 1 FROM llm_answer WHERE question = q.id)
+        """, [.Int(me.id), .Int(me.visit), .Int(f.about), .Text(transitions.clone())])?
+    if !there.is_empty() { return }
+    let new = [one.clone() for one in f.requests if !f.small.contains(one.id)]
+    let on_merge_request = false
+    for name in board.facts.ON_MERGE_REQUEST { if names.contains(name) { on_merge_request = true } }
+    let given = core.ToRead {
+        said: [one.text.clone() ?? "" for one in f.results if one.kind == "agreement"]
+        question: what_was_asked(db, f)?
+        replies: [(one.role.clone() ?? "", one.text.clone() ?? "") for one in f.replies]
+        merge_request: [one.text.clone() for one in new]
+        comments: [one.id for one in new]
+        small: [one.text.clone() for one in f.requests if f.small.contains(one.id)]
+        findings: [one.text.clone() for one in f.findings]
+        epic: if !f.requests.is_empty() && on_merge_request { .Some(core.shown.what_it_says(db, me.epic)?) } else { .None }
+    }
+    // The last comment, when it's asked now whether it wants a change. So the model also says whether it asks something,
+    // unless it was asked that before.
+    let comment: Option<i64> = .None
+    if on_merge_request && !new.is_empty() {
+        let last = new[new.len() - 1].id
+        if !db.rows("SELECT id FROM change_request r WHERE id = ? AND $UNDECIDED", [.Int(last)])?.is_empty() { comment = .Some(last) }
+    }
+    ask(db, at, me.id, me.visit, f.about, transitions, core.waiting.written(given, false), comment)?
+}
+
+/// Without a question: what a task waits for, since you were told that.
+priv fn what_was_asked(db: lite.Db, f: flow.Facts) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let me = f.ticket
+    if me.level == .Task && me.kind == .Wait {
+        let what = "${core.shown.title(db, me.id)?}. ${core.shown.what_it_waits_for(db, me.id)?}"
+        return .Some("A task waits until this is there. Is it?\n\n$what")
+    }
+    if f.question is .Some(question) { question.text.clone() } else { .None }
+}
+
+priv fn ask(
+    db: lite.Db
+    at: str
+    ticket: i64
+    visit: i64
+    about: i64
+    transitions: str
+    given: str
+    comment: Option<i64>
+) needs { lite.Sqlite } fails { lite.Refused } {
+    let _ = store.save.insert(db, "llm_question", [
+        ("id", .Int(store.save.new_event(db, at, .None)?))
+        ("ticket", .Int(ticket))
+        ("visit", .Int(visit))
+        ("about", .Int(about))
+        ("transitions", lite.text(transitions))
+        ("given", lite.text(given))
+        ("comment", lite.maybe_int(comment))
+    ])?
+}
+
+/// Whether each comment on a merge request asks something, where that isn't asked together with other things. And how much
+/// each review wants changed.
+pub fn about_comments(db: lite.Db, at: str, refused: Set<i64>) needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let there = db.rows("""
+        SELECT r.id, r.epic, r.author || ': ' || r.text, r.kind, t.visit FROM change_request r
+        JOIN ticket t ON t.id = r.epic WHERE $UNDECIDED OR $UNSORTED ORDER BY r.id
+        """, [])?
+    if there.is_empty() { return }
+    let asked = [one.comment ?? 0 for one in core.waiting.questions(db, refused)?]
+    for row in there {
+        let (id, epic) = (row.int(0), row.int(1))
+        if asked.contains(id) { continue }
+        let given = core.ToRead { merge_request: [row.text(2)] }
+        if row.text(3) == "review" { given.epic = .Some(core.shown.what_it_says(db, epic)?) }
+        ask(db, at, epic, row.int(4), id, "[]", core.waiting.written(given, true), .Some(id))?
+    }
+}

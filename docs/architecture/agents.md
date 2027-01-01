@@ -129,15 +129,18 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 - After each run, nothing of it is left for the next one. Every process it started is ended. The container's system is
   read-only, and the folders that can be written beside the project's, such as the home and `/tmp`, are emptied.
 - A container sees the folder with all worktrees of its project, the central copy of each repository, which it can only
-  read, the package folders and the folder with the machine's slots. It doesn't see the copy of the settings, since the
+  read, and the package folders. It doesn't see the machine's slots, and not the copy of the settings either, since the
   gates of your other projects are in there too. An agent could therefore change files in the worktree of another
-  epic. The CI agent sees CI's own worktree and package folders instead of those. No agent sees another one's socket,
-  through which the command-line tool reaches the swarm.
+  epic. The CI agent sees CI's own worktree and package folders instead of those.
+- The swarm starts a program beside the agent with `docker exec`, and talks to it over its input and output. The command-line
+  tool reaches that program through a socket inside the container. No agent sees another one's socket, and what comes from a
+  container only counts for the run that it was started for.
 - Check runs in the container of the agent that starts it. So a coder could pass because of what it installed there. The
   whole suite runs elsewhere before the merge, and still finds that. When the agent has changed the tools, check runs in
   another agent's container, with the new image.
 - A check that no agent starts, such as the one before a task's merge, runs in the container of an idle coder. When none
   is idle, one more starts for it.
+- The slot of a check is held on the machine, not in the container ([Scheduling](scheduling.md), section 3).
 - Check isn't given the sign-in, but could read it from the agent's process, as every command of the agent can.
 - Questions to a model have one container together, without any files of the project. Each has a folder of its own
   there, which is removed with it. Once none is asked any more, everything else in it is emptied too, as after a run.

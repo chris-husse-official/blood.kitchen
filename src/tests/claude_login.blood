@@ -1,0 +1,208 @@
+/// Signing in to Claude at a terminal, with a program in place of Claude Code.
+namespace tests.claude_login
+
+const LINK_START: str = "https://claude.ai/oauth/authorize?code=true&client_id=9d1c&state="
+const BEFORE: str = "\rYour OAuth token (valid for 1 year):\r\r\n\r\r\n"
+const AFTER: str = "\r\r\n\r\r\nStore this token securely.\r\r\n"
+const E: str = "\u{1b}["
+const INSTALL: str = "Install Claude Code on this machine and try again, or run `claude setup-token` on another one"
+const AGAIN: str = "\nRun the same command again"
+
+priv fn times(text: str, many: u64) -> str {
+    let out = ""
+    for _ in 0..many { out.push(text) }
+    out
+}
+
+priv fn token() -> str { "sk-ant-oat01-${times("Ab3_-xYz90", 9)}-q7AA" }
+
+priv fn link() -> str { "$LINK_START${times("s", 300)}" }
+
+// ---- the screen -----------------------------------------------------------------------------------------------------
+
+priv fn screen(width: u64, height: u64, drawn: str) -> projects.screen.Screen {
+    let s = projects.screen.Screen.new(width, height)
+    s.feed(std.bytes.of_str(drawn))
+    s
+}
+
+test "only a line as long as a terminal is wide goes on in the next" {
+    let t = token()
+    let (a, b, c) = (t[0..80].clone(), t[80..t.len()].clone(), times("x", 80))
+    for (drawn, found) in [
+        ("$t\r\nDone", t.clone()), ("  $t\r\n  Done", t.clone()), ("$a\r\n$b", t.clone())
+        ("  ${t[0..76]}\r\n  ${t[76..t.len()]}", t.clone()), ("${t[0..100]}\r\n${t[100..t.len()]}", t.clone())
+        ("$a\r\n$b\r\nDone", t.clone()), ("$a\r\n$c\r\n$b", "$a$c$b")
+    ] { assert screen(2000, 100, drawn).find(.Token) == .Some(found.clone()) }
+}
+
+test "a screen puts together what moves and erases" {
+    let s = screen(10, 3, "one\r\ntwo${E}1A${E}1GO${E}1B${E}2K\rTWO$E")
+    s.feed(std.bytes.of_str("2D--"))
+    assert s.rows() == ["One", "T--"]
+    s.feed(std.bytes.of_str("\r\n0123456789ab")) // wraps, and the first row leaves the screen
+    assert s.rows() == ["One", "T--", "0123456789", "ab"]
+    s.feed(std.bytes.of_str("${E}Hé${E}1C\u{1b}]0;a title\u{7}!${E}2;4H${E}J"))
+    assert s.rows() == ["One", "é-!", "012"]
+}
+
+test "a letter that comes in two pieces is one" {
+    let s = projects.screen.Screen.new(10, 3)
+    for b in std.bytes.of_str("aé…") { s.feed([b]) }
+    assert s.rows() == ["aé…"]
+}
+
+const MS: u64 = 1000000
+
+/// What is found once nothing changes any more.
+priv fn found(draws: Vec<str>) -> Option<str> {
+    let l = projects.claude_login.Login.new(projects.claude_login.Times {})
+    let now = 1000 * MS
+    for piece in draws {
+        l.draw(std.bytes.of_str(piece))
+        assert l.found(now, false) == .None // it could go on
+        now += 50 * MS
+    }
+    l.found(now + 1000 * MS, false)
+}
+
+test "the token is found however it is drawn" {
+    let t = token()
+    let (n, rest) = (t.len(), t[78..t.len()].clone())
+    let cases: Vec<Vec<str>> = [
+        [BEFORE.clone(), t[0..40].clone(), t[40..n].clone(), AFTER.clone()]
+        [BEFORE.clone(), "${E}1m${t[0..9]}${E}38;5;1", "74m${t[9..50]}${E}0m${t[50..n]}${E}39m", AFTER.clone()]
+        [BEFORE.clone(), "  ${t[0..78]}\r\r\n  $rest", AFTER.clone()]
+        [BEFORE.clone(), "${t[0..30]}?${t[31..n]}", "${E}31G${t[30..31]}", AFTER.clone()]
+        [BEFORE.clone(), times("Opening browser", 20), "\r${E}K", t.clone(), AFTER.clone()]
+        [BEFORE.clone(), t.clone(), AFTER.clone(), "${E}2J${E}H", "Bye"]
+        ["$BEFORE$t$AFTER${E}2J${E}HBye"]
+        [BEFORE.clone(), t.clone(), "${E}30D${E}K"]
+        ["$BEFORE$t\rBye${times(" ", n - 3)}"]
+        ["$BEFORE${t[0..78]}\r\n$rest${E}2K${E}1A${E}2K\rBye"]
+    ]
+    for draws in cases { assert found(draws) == .Some(t.clone()) }
+    // a program that has ended draws no more
+    let l = projects.claude_login.Login.new(projects.claude_login.Times {})
+    l.draw(std.bytes.of_str(t))
+    assert l.found(1000 * MS, true) == .Some(t)
+}
+
+test "[R1.1-5] it takes ten minutes at most" {
+    let usual: projects.claude_login.Times = projects.claude_login.Times {}
+    assert usual.limit == 600000
+}
+
+// ---- with a program -------------------------------------------------------------------------------------------------
+
+pub bundle Needed = { sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+
+/// Somebody at a terminal: hears a line, and types what follows it, or gives up. `heard` is a file with all lines.
+layer projects.claude_login.Person.Typing(heard: str, answers: Vec<(str, str)>, stop: sys.Stop): projects.claude_login.Person needs { sys.Linux, std.sys.Fs } {
+    fn show(line: str) -> () {
+        run.append(heard, "$line\n") ?? ()
+        for (part, answer) in answers {
+            if !line.contains(part) { continue }
+            if answer == "Ctrl-C" { stop.set() } else { run.append("$heard.typed", answer) ?? () }
+        }
+    }
+    fn typed() -> str {
+        let line = sys.read_text("$heard.typed") ?? return ""
+        sys.remove_file("$heard.typed") ?? ()
+        line
+    }
+}
+
+/// The program (`scripted.claude`) beside its play. `limit` and the like are short here, since nobody is slow.
+struct Desk { root: str, times: projects.claude_login.Times = projects.claude_login.Times { limit: 20000, steady: 300, patience: 300, shown: 5000 }, has_program: bool = true }
+
+priv fn Desk.file(d: Desk, name: str) -> str { std.path.join(d.root, name) }
+
+/// The token, or what is wrong, and what was shown.
+/// `stubborn`: it can't be ended politely.
+priv fn Desk.login(d: Desk, play: str, draws: Vec<str>, answers: Vec<(str, str)>, stubborn: bool = false) -> (str, str) needs { Needed } fails { std.sys.IoError } {
+    let programs = d.file("programs")
+    sys.make_folders(programs)?
+    sys.make_folders(d.file("tmp"))?
+    if d.has_program {
+        let trap = if stubborn { "trap '' TERM\n" } else { "" }
+        sys.write("$programs/claude", std.bytes.of_str("#!/bin/sh\n${trap}SCRIPTED_CLAUDE='$programs' exec '${tests.local.scripted()}' claude \"$$@\"\n"))?
+        sys.change_mode("$programs/claude", 0o755)?
+    }
+    for name in ["heard", "programs/seen.json"] { if sys.exists(d.file(name)) { sys.remove_file(d.file(name))? } }
+    let drawn = std.text.join([std.json.encode(one) for one in draws], ",")
+    sys.write("$programs/play.json", std.bytes.of_str("{$play\"draws\":[$drawn]}"))?
+    let path = if d.has_program { "$programs:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}" } else { programs.clone() }
+    let variables: Vec<(str, str)> = [("PATH", path), ("TMPDIR", d.file("tmp")), ("DISPLAY", ":7"), ("ANTHROPIC_API_KEY", "not-for-the-program"), ("CLAUDE_CONFIG_DIR", "not-for-the-program")]
+    let stop = sys.Stop.new()
+    defer stop.close()
+    let got = provide { projects.claude_login.Person.Typing(d.file("heard"), answers, stop) } {
+        try { projects.claude_login.login(variables, d.times, stop)? } catch {
+            projects.Refusal { why } => why
+            sys.Stopped { .. } => "stopped"
+            std.sys.IoError { path, kind } => "$path: $kind"
+        }
+    }
+    assert sys.names_in(d.file("tmp"))?.is_empty()
+    if sys.exists(d.file("programs/seen.json")) && d.seen().get_view("pid") is .Some(pid) { assert !sys.exists("/proc/${pid.as_i64() ?? 0}") }
+    (got, sys.read_text(d.file("heard")) ?? "")
+}
+
+/// By the program.
+priv fn Desk.seen(d: Desk) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(sys.read_text(d.file("programs/seen.json")) ?? "") ?? .Null }
+
+@tag("slow")
+test "[R1.1-1] you only agree in the browser, and what is shown and typed otherwise" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("login") { root =>
+            let d = Desk { root: root.clone() }
+            let done: Vec<str> = [BEFORE.clone(), token(), AFTER.clone()]
+            let (got, heard) = d.login("", done, [])?
+            assert got == token()
+            assert heard.contains("Your browser opens") && !heard.contains("open this link")
+            let seen = d.seen()
+            let text = sys.read_text(d.file("programs/seen.json"))?
+            assert text.contains("\"arguments\":[\"setup-token\"]") && text.contains("\"terminal\":true,\"columns\":2000") && !text.contains("not-for-the-program")
+            assert text.contains("\"DISPLAY\":\":7\"") && text.contains("\"TERM\":\"xterm-256color\"") && seen.len() == 5
+            // without a browser, with a program that is slow to read, and after a wrong code
+            let play = "\"link\":true,\"code\":\"the-code#its-state\",\"reads_after\":1,"
+            let (slow, said) = d.login(play, done, [("type it in", "  half\n"), ("look like the full code", "the-code#its-state\n")])?
+            assert slow == token()
+            assert said.contains("open this link: ${link()}\n")
+            assert said.split("Claude Code says: That does not look like the full code.").len() == 2
+            // one that doesn't end by itself
+            let (kept, _) = d.login("\"stays\":60,", done, [], true)?
+            assert kept == token()
+        }?
+    }
+}
+
+@tag("slow")
+test "[R1.1-5] without a token it says why" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("login") { root =>
+            let d = Desk { root: root.clone() }
+            let policy: Vec<str> = ["\rThis policy does not permit it.\r\r\n", "A secret ${token()[5..60]} in it\r\r\n"]
+            let nothing = d.login("", ["\rDone.\r\r\n"], [])?.0
+            assert nothing.starts_with("Claude Code ended without giving a token") && nothing.ends_with(AGAIN)
+            for (play, how) in [("\"exits\":0,", "ended without giving a token: "), ("\"exits\":3,", "failed with exit code 3: ")] {
+                let why = d.login(play, policy, [])?.0
+                assert why.starts_with("Claude Code $how") && why.contains("This policy does not permit it.") && why.ends_with(AGAIN)
+                assert !why.contains(token()[5..40])
+            }
+            assert d.login("\"link\":true,\"stays\":60,", [], [("If no browser", "Ctrl-C")], true)?.0 == "stopped"
+            d.times.limit = 600
+            for stubborn in [false, true] {
+                assert d.login("\"stays\":60,", [], [], stubborn)?.0 == "nobody agreed within 0 minutes. Run the same command again"
+            }
+            let broken = Desk { root: std.path.join(root, "broken"), has_program: false }
+            sys.make_folders(broken.file("programs"))?
+            sys.write_new(broken.file("programs/claude"), std.bytes.of_str("#!/nowhere/at/all\n"), 0o755)?
+            let why = broken.login("", [], [])?.0
+            assert why.starts_with("Claude Code doesn't start: ") && why.contains(INSTALL)
+            let nowhere = Desk { root: std.path.join(root, "else"), has_program: false }
+            let gone = nowhere.login("", [], [])?.0
+            assert gone.starts_with("Claude Code isn't on this machine. $INSTALL")
+        }?
+    }
+}

@@ -1,0 +1,205 @@
+/// Every rule and every assumption has a test or is listed, and each way to break that is found.
+namespace tests.tools_rules
+
+priv fn root() -> str needs { std.sys.Env } { tests.outside.setting("SWARM_TEST_ROOT") }
+
+@tag("slow")
+test "every rule and every assumption has a test or is listed" {
+    provide { std.sys.Host, sys.Machine } { assert tools.rules.check(root())?.is_empty() }
+}
+
+priv fn steps() -> Vec<str> { ["1", "2", "4b"] }
+
+priv fn listed(name: str, reason: str, step: str) -> tools.rules.Listed {
+    tools.rules.Listed { name: name.clone(), reason: reason.clone(), step: if step == "-" { .None } else { .Some(step.clone()) } }
+}
+
+priv fn later(name: str) -> tools.rules.Listed { listed(name, "There is no chat yet", "2") }
+
+/// `R1.1-1` has a test, and what else is given.
+priv fn of_rules(more: Vec<str>, untested: Vec<tools.rules.Listed>) -> str {
+    let there = tools.rules.Marked.new()
+    there.add(["R1.1-1"], "test_one")
+    if !more.is_empty() { there.add(more, "test_more") }
+    std.text.join(tools.rules.missing_rules(["R1.1-1", "R1.1-2"], there, untested, steps()), "\n")
+}
+
+test "what is wrong with the rules is found" {
+    assert of_rules([], [later("R1.1-2")]) == ""
+    assert of_rules([], []) == "R1.1-2 has no test and isn't listed"
+    assert of_rules([], [later("R1.1-1"), later("R1.1-2")]) == "R1.1-1 is listed, but test_one tests it"
+    assert of_rules([], [later("R1.1-2"), later("R9.9-9")]) == "R9.9-9 is listed, but there is no such rule"
+    assert of_rules(["R9.9-9"], [later("R1.1-2")]) == "R9.9-9 is marked on test_more, but there is no such rule"
+}
+
+test "a rule is listed with a reason and a step" {
+    let reason = "There is no chat yet"
+    assert of_rules([], [listed("R1.1-2", "", "2")]) == "R1.1-2 is listed without a reason"
+    assert of_rules([], [listed("R1.1-2", " ", "2")]) == "R1.1-2 is listed without a reason"
+    assert of_rules([], [listed("R1.1-2", reason, "-")]) == "R1.1-2 is listed without a step"
+    assert of_rules([], [listed("R1.1-2", reason, "")]) == "R1.1-2 is listed without a step"
+    assert of_rules([], [listed("R1.1-2", reason, "12")]) == "R1.1-2 is listed for step 12, which isn't in the build order"
+}
+
+priv fn of_assumptions(names: Vec<str>, untested: Vec<tools.rules.Listed>, protected: Vec<str>) -> str {
+    let known: Vec<tools.document.Assumption> = [
+        tools.document.Assumption { name: "AlwaysTrue", by_code: false }, tools.document.Assumption { name: "OnlyInCode", by_code: true }
+        tools.document.Assumption { name: "InATable", by_code: true }
+    ]
+    let there = tools.rules.Marked.new()
+    for name in names { there.add([], name) }
+    std.text.join(tools.rules.missing_assumptions(known, there, untested, protected, steps()), "\n")
+}
+
+priv fn by_model() -> tools.rules.Listed { listed("AlwaysTrue", "Only the model can show it", "-") }
+
+priv fn later_in_code() -> tools.rules.Listed { listed("OnlyInCode", "There is no repository yet", "2") }
+
+priv fn in_code() -> tools.rules.Listed { listed("OnlyInCode", "The database can't see it", "-") }
+
+test "what is wrong with the assumptions is found" {
+    let named: Vec<str> = ["test_InATable_is_refused", "test_OnlyInCode_in_every_review"]
+    let table: Vec<str> = ["InATable"]
+    assert of_assumptions(named, [by_model(), in_code()], table) == ""
+    let fewer: Vec<str> = ["test_InATable_is_refused"]
+    assert of_assumptions(fewer, [by_model(), in_code()], table) == "OnlyInCode is marked (code), but no test names it and no step is listed for it"
+    assert of_assumptions(fewer, [by_model(), later_in_code()], table) == ""
+    assert of_assumptions(named, [by_model(), later_in_code()], table) == "OnlyInCode is listed for step 2, but it has a test"
+    assert of_assumptions(named, [in_code()], table) == "AlwaysTrue is no constraint in the schema and isn't listed"
+    assert of_assumptions(named, [by_model(), in_code(), later("InATable")], table) == "InATable is listed, but it's a constraint in the schema\nInATable is listed for step 2, but it has a test"
+    let untried: Vec<str> = ["test_OnlyInCode_in_every_review", "test_InATable_somehow"]
+    assert of_assumptions(untried, [by_model(), in_code()], table) == "InATable is a constraint, but there is no test_InATable_is_refused"
+    assert of_assumptions(named, [by_model(), in_code()], ["InATable", "NobodyKnows"]) == "NobodyKnows is a constraint, but no assumption of the ticket workflow"
+    assert of_assumptions(named, [by_model(), in_code(), listed("Unknown", "Only the model", "-")], table) == "Unknown is listed, but there is no such assumption"
+    // an empty reason or step
+    assert of_assumptions(named, [listed("AlwaysTrue", "", "-"), in_code()], table) == "AlwaysTrue is listed without a reason"
+    assert of_assumptions(named, [listed("AlwaysTrue", "Only the model", ""), in_code()], table) == "AlwaysTrue is listed without a step"
+}
+
+test "rules and marks are read" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("rules") { folder =>
+            tools.make_folders(std.path.join(folder, "docs/design/deeper"))?
+            tools.write(std.path.join(folder, "docs/design/T01-one.md"), "- [R1.1-1] One (see R1.1-2).\n- [R1.1-2] Two.\n")?
+            tools.write(std.path.join(folder, "docs/design/README.md"), "- [R7.7-7] An example.\n")?
+            assert tools.rules.rules(folder)? == ["R1.1-1", "R1.1-2"]
+            let there = tools.rules.Marked.new()
+            tools.rules.in_blood("""
+                test "[R1.1-1] [R1.1-2] a name with \\"words\\", and [R1.1-3]" {
+                }
+                test "[R1.1-2, R1.1-1] twice" (seed: u64) { }
+                @tag("slow") test "OneTaskPerWorktree is refused" { }
+                // test "[R1.1-4] a comment" { }
+                fn test_no(a: str) { let b = "[R1.1-5] no test" }
+                """, mut there)
+            let words = "test_a_name_with_words_and_R1_1_3"
+            assert there.rules.entries_cloned() == [("R1.1-1", [words.clone(), "test_twice"]), ("R1.1-2", [words.clone(), "test_twice"])]
+            assert there.names.to_vec_cloned() == ["test_OneTaskPerWorktree_is_refused", words, "test_twice"]
+        }?
+    }
+}
+
+test "the list and the build order are read" {
+    let list = tools.json.toml("[rules.\"R4.9-1\"]\nreason = \"No board yet\"\nstep = \"8\"\n[assumptions.EpicFinishes]\nreason = \"No\"\n")?
+    assert tools.rules.listed(list, "rules") == [listed("R4.9-1", "No board yet", "8")]
+    assert tools.rules.listed(list, "assumptions") == [listed("EpicFinishes", "No", "-")]
+    let order = "# Build order\n\n| Step | What is built |\n|---|---|\n| 1 | One |\n| 4, first part | b |\n| 4, second part | c |\n| 4b | More |\n\n- No step.\n"
+    assert tools.rules.steps(order) == ["1", "4", "4", "4b"]
+    provide { std.sys.Host, sys.Machine } { // the real one, which may get new steps
+        let real = tools.rules.steps(tools.text_in(std.path.join(root(), "docs/implementation/build-order.md"))?)
+        assert real.contains("1") && real.contains("4b")
+    }
+}
+
+test "every name in the schema is read, however it is written" {
+    let schema = """
+        CONSTRAINT RowIsRight CHECK (1), -- CONSTRAINT NotThis
+        CONSTRAINT row_is_right CHECK (a > 0),
+        CREATE UNIQUE INDEX OnlyOne ON t (a);
+        CREATE UNIQUE INDEX "one-of-these" ON ticket (epic);
+        SELECT RAISE (ABORT, 'NeverAgain'); SELECT RAISE(ABORT, 'history-only-grows'); SELECT RAISE (ABORT, 'Never_Again');
+        """
+    assert tools.rules.refusals(schema) == ["NeverAgain", "Never_Again", "OnlyOne", "RowIsRight", "history-only-grows", "one-of-these", "row_is_right"]
+    assert tools.rules.constraints(schema) == ["NeverAgain", "OnlyOne", "RowIsRight"]
+}
+
+/// `OneTaskPerWorktree`, or `a-message-stays`.
+priv fn is_well_named(name: str) -> bool {
+    let letters = name.replace("-", "")
+    let is_plain = std.text.skip_bytes(letters, 0) { b => std.text.is_ascii_alpha(b) } == letters.len()
+    is_plain && !name.is_empty() && (letters == name && std.text.is_ascii_upper(name.byte(0)) || letters.lower() == letters)
+}
+
+test "a constraint is named after an assumption or like this" {
+    for one in [("OneTask", true), ("one-open-run", true), ("Never_Again", false), ("row_is_right", false), ("One-task", false)] { assert is_well_named(one.0) == one.1 }
+    provide { std.sys.Host, sys.Machine } {
+        let names = tools.rules.refusals(tools.text_in(std.path.join(root(), "src/store/sql/schema.sql"))?)
+        assert names.len() > 50
+        std.test.assert_eq_str("other names", std.text.join([name.clone() for name in names if !is_well_named(name)], ", "), "")
+    }
+}
+
+// ---- the ticket workflow --------------------------------------------------------------------------------------------
+
+const WORKFLOW: str = """
+    # The ticket workflow
+
+    <!-- made: some table -->
+
+    | Name | Type |
+    |---|---|
+    | `agreed` | llm |
+
+    <!-- end -->
+
+    - An epic
+      always ends. `EpicFinishes`
+    - Two of them. `OneTask`, `TaskIsBuilt` (code)
+
+    What `EpicFinishes` says.
+    """
+
+priv fn why(text: str) -> str { match try tools.document.assumptions(text) { .Ok(_) => "", .Err(e) => e.why } }
+
+test "the assumptions of the ticket workflow are read" {
+    assert tools.document.assumptions(WORKFLOW)? == [
+        tools.document.Assumption { name: "EpicFinishes", by_code: false }, tools.document.Assumption { name: "OneTask", by_code: true }
+        tools.document.Assumption { name: "TaskIsBuilt", by_code: true }
+    ]
+}
+
+test "a ticket workflow with gaps is refused" {
+    assert why(WORKFLOW.replace("What `EpicFinishes`", "What `EpicEnds`")) == "`EpicEnds` is used in The ticket workflow, but nothing says what it means"
+    assert why("$WORKFLOW\n- Again. `EpicFinishes` (code)\n") == "`EpicFinishes` is marked (code) in one place and not in another"
+    assert why("# One\n# One\n") == "there are two sections called One"
+}
+
+test "the ticket workflow fits the machines and the proofs" {
+    provide { std.sys.Host, sys.Machine } { assert tools.definitions.check(root())?.is_empty() }
+}
+
+test "each assumption has a mistake that it catches, or is left to the code" {
+    let known = tools.document.assumptions(WORKFLOW)?
+    assert tools.definitions.broken("pub enum Other {\n    No\n}\npub enum Broken {\n    /// Why.\n    EpicFinishes\n    More\n}\n    After\n") == ["EpicFinishes", "More"]
+    assert tools.definitions.differences(known, ["EpicFinishes"]).is_empty()
+    assert tools.definitions.differences(known, ["OneTask"]) == [
+        "EpicFinishes is in the ticket workflow, but not in src/proof/broken.blood", "OneTask is in src/proof/broken.blood, but not in the ticket workflow"
+    ]
+}
+
+test "a search has to find what it found before" {
+    let same = tools.json.parse("{\"states\": 5, \"steps\": 7, \"verdict\": \"proved\", \"assumption\": null, \"way\": []}")?
+    assert tools.proofs.differs(same, (5, 7)) == "" && tools.proofs.differs(same, (5, 8)) == "5 states and 7 steps, and there were 5 and 8"
+    let caught = tools.json.parse("{\"verdict\": \"violated\", \"assumption\": \"EpicFinishes\", \"way\": [\"a step\"]}")?
+    assert tools.proofs.differs(caught, (5, 7)).contains("violated")
+    assert tools.proofs.not_caught(caught, "EpicFinishes") == "" && !tools.proofs.not_caught(caught, "Another").is_empty()
+    assert !tools.proofs.not_caught(same, "EpicFinishes").is_empty()
+}
+
+test "a random epic that goes on differently than in the search is red" {
+    let same = tools.json.parse("{\"epics\": 2, \"states\": 5, \"tries\": 7, \"differences\": []}")?
+    assert tools.proofs.not_the_same(same, "small").is_empty()
+    let other = tools.json.parse("{\"states\": 5, \"differences\": [\"it is done here\"]}")?
+    assert tools.proofs.not_the_same(other, "small") == ["small: it is done here"]
+    assert tools.proofs.not_the_same(tools.json.parse("{\"states\": 0, \"differences\": []}")?, "small") == ["small: nothing was tried"]
+}

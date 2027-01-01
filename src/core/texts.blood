@@ -1,0 +1,249 @@
+/// What epics and stories say, and your yes to it.
+namespace core.texts
+
+/// Its title, its text and its rules by their numbers.
+@derive(Eq)
+priv struct Text { title: str, text: str, rules: Vec<(i64, str)> }
+
+priv fn text_of(db: lite.Db, t: flow.Ticket) -> core.StoryText needs { lite.Sqlite } fails { lite.Refused } {
+    let row = db.rows("SELECT title, text FROM version WHERE ticket = ? AND number = ?", [.Int(t.id), .Int(t.version)])?
+    let rules = db.rows("SELECT number, text FROM rule WHERE story = ? AND version = ? ORDER BY number", [.Int(t.id), .Int(t.version)])?
+    core.StoryText { title: row[0].text(0), text: row[0].text(1), rules: [(one.int(0), one.text(1)) for one in rules], ticket: .Some(t.id) }
+}
+
+priv fn text_in(story: core.StoryText) -> Text {
+    let rules = story.rules.clone()
+    rules.sort_by { a, b => a.0.cmp(b.0) }
+    Text { title: story.title.clone(), text: story.text.clone(), rules }
+}
+
+pub fn write(db: lite.Db, event: i64, given: core.WriteEpic) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    core.need_role(given.role, [core.PRODUCT_MANAGER.clone()])?
+    let lacks = wrong_texts(given)
+    if given.ticket is .Some(epic) { rewrite(db, event, given, epic, lacks)? } else {
+        core.none_of(move lacks)?
+        create(db, event, given)?
+    }
+}
+
+priv fn create(db: lite.Db, event: i64, given: core.WriteEpic) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let last = db.rows("SELECT coalesce(max(priority), 0) FROM ticket WHERE level = 'epic'", [])?[0].int(0)
+    let w = store.save.writer(db, event, .None)?
+    let epic = store.save.checked(try written(mut w, given, last + 1))?
+    store.save.saved(db, mut w)?
+    if given.wished_in is .Some(message) {
+        let there = db.rows("SELECT 1 FROM chat_message WHERE id = ?", [.Int(message)])?
+        core.need(!there.is_empty(), "there is no message $message that the epic could come from")?
+        let _ = store.save.insert(db, "chat_epic", [("epic", .Int(epic)), ("message", .Int(message))])?
+    }
+}
+
+/// The number of the new epic, which gets this place in the order.
+priv fn written(mut w: board.step.Writer, given: core.WriteEpic, place: i64) -> i64 fails { board.Refused } {
+    let epic = w.create(.Epic, .None, board.step.More {
+        priority: .Some(place)
+        source: given.source.clone()
+        from_improvement: given.from_improvement
+        approval: given.approval
+    })?
+    w.says(epic, given.title, given.text, [])?
+    let created = new_stories(mut w, epic, given.stories)?
+    created.push(epic)
+    // approving the improvement was your yes to what is written first
+    if given.from_improvement { for ticket in created { w.does(.Agreed(ticket, 1, w.id))? } }
+    w.ends(epic, epic, "created", [])?
+    epic
+}
+
+/// Loads the epic and what it says now. `lacks`: what is wrong wherever the epic is.
+priv fn rewrite(db: lite.Db, event: i64, given: core.WriteEpic, epic: i64, lacks: Vec<str>) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+} {
+    core.need(given.wished_in.is_none(), "only a new epic comes from a message")?
+    let there = "ticket: there is no ticket $epic"
+    let .Some(rows) = store.sql.load(db, epic)? else { fail core.NotAllowed { problems: also(lacks, [there]) } }
+    let .Some(f) = board.facts.of(rows, epic, []) else { fail core.NotAllowed { problems: also(lacks, [there]) } }
+    let now: Vec<core.StoryText> = []
+    for t in f.tickets { if t.level != .Task { now.push(text_of(db, t)?) } }
+    let w = board.step.Writer.new(event, move rows)
+    rewritten(mut w, f, given, lacks, now) catch {
+        board.Refused { why, code, name } => fail core.as_sql(board.Refused { why, code, name })
+        _ => ?
+    }
+    store.save.saved(db, mut w)?
+}
+
+priv fn also(all: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let both = all.clone()
+    both.append_cloned(more)
+    both
+}
+
+/// The epic and its stories say something else from now on. `now`: what each of them says until then.
+pub fn rewritten(mut w: board.step.Writer, f: flow.Facts, given: core.WriteEpic, lacks: Vec<str>, now: Vec<core.StoryText>) fails {
+    board.Refused
+    core.NotAllowed
+} {
+    let epic = f.ticket.id
+    changeable(f) catch { core.NotAllowed { problems } => fail core.NotAllowed { problems: also(lacks, ["ticket: $one" for one in problems]) } }
+    core.none_of(also(lacks, wrong_stories(f, given.stories, now)))?
+    let new = [story.clone() for story in given.stories if story.ticket.is_none()]
+    let writes = f.ticket.state == .InProgress // what you've agreed to on the merge request comes into the stories
+    if writes { // nothing is built from it before your yes, so it's only written after that
+        let yes = (given.agreed ?? "").trim()
+        core.need(!yes.is_empty(), "the epic is being built, so ask the owner first, and say what the yes was")?
+        owner_has_seen_it(f)?
+    } else { core.need(given.agreed.is_none(), "whether the owner agrees to it is asked after it's written")? }
+    let _ = new_stories(mut w, epic, new)?
+    let changed = false
+    let whole = core.StoryText { title: given.title.clone(), text: given.text.clone(), ticket: .Some(epic) }
+    if !says_already(now, whole) {
+        w.says(epic, given.title, given.text, [])?
+        changed = true
+    }
+    for story in given.stories {
+        let .Some(ticket) = story.ticket else { continue }
+        if says_already(now, story) { continue }
+        w.says(ticket, story.title, story.text, story.rules)?
+        changed = true
+    }
+    if writes {
+        core.need(!new.is_empty() || changed, "nothing in it is different")?
+        w.hands_in(f.ticket, "agreement", board.Result { role: .Some(core.OWNER.clone()), text: given.agreed.clone(), ..core.nothing() })?
+        if board.facts.of(w.rows, epic, []) is .Some(after) { w.does_all(board.step.agreed(w.id, after))? }
+        if !changed { only_new_stories(mut w, f)? }
+        in_the_stories(mut w, f, changed)?
+    }
+    if !new.is_empty() { w.ends(epic, epic, "created", [])? }
+}
+
+/// Whether this ticket says exactly that now.
+priv fn says_already(now: Vec<core.StoryText>, story: core.StoryText) -> bool {
+    for one in now { if one.ticket == story.ticket { return text_in(one) == text_in(story) } }
+    false
+}
+
+priv fn owner_has_seen_it(f: flow.Facts) fails { core.NotAllowed } {
+    let asked = false
+    for one in f.results { if one.kind == "reply" && one.is_from(core.OWNER) { asked = true } }
+    core.need(asked, "the owner hasn't seen it yet: ask first, with what would change")?
+}
+
+/// A no to the new text is a no to the change. The epic goes on as it was once nothing else is left to write.
+pub fn turn_down(mut w: board.step.Writer, f: flow.Facts, given: core.TurnDown) fails { board.Refused, core.NotAllowed } {
+    core.need_role(given.role, [core.PRODUCT_MANAGER.clone()])?
+    core.need_epic(f)?
+    core.need_open(f)?
+    let to_write = [one.clone() for one in f.wanted if one.decided.is_some()]
+    let its = [one.clone() for one in to_write if one.id == given.change]
+    core.need(!its.is_empty(), "there is no change ${given.change} that the owner agreed to and that the stories don't say yet")?
+    core.need(!given.text.trim().is_empty(), "say why the owner doesn't want it: that is the answer to who asked for it")?
+    owner_has_seen_it(f)?
+    let requests: Vec<i64> = [its[0].id]
+    requests.append_move(board.step.says_nothing(f, its[0].author))
+    for one in requests { w.does(.RequestClosed(one, "declined", w.id))? }
+    w.tells("turned-down-${its[0].id}", f.ticket.id, its[0], board.step.TURNED_DOWN, .Some(given.text.clone()))?
+    w.does(.PauseEnds(f.ticket.id))?
+    if to_write.len() == 1 { w.does(.WorkEnds(f.ticket.id, w.id))? }
+}
+
+/// The stories say now what you've agreed to on the merge request. The dev lead plans new ones like all others. What changed
+/// in finished ones, or in the epic, is a finding.
+priv fn in_the_stories(mut w: board.step.Writer, f: flow.Facts, changed: bool) fails { board.Refused } {
+    for one in f.wanted {
+        if one.decided.is_none() || !changed { continue }
+        let finding = w.finds(f.ticket.id, "${one.author}: ${one.text}", "the merge request", "What the epic and its stories say now", .None)?
+        w.does(.RequestFound(one.id, finding))?
+        for request in board.step.says_nothing(f, one.author) { w.does(.RequestFound(request, finding))? }
+    }
+    w.does(.WorkEnds(f.ticket.id, w.id))?
+}
+
+priv fn only_new_stories(mut w: board.step.Writer, f: flow.Facts) fails { board.Refused } {
+    for one in f.wanted {
+        if one.decided.is_none() { continue }
+        w.does(.RequestIs(one.id, "stories"))?
+        for request in board.step.says_nothing(f, one.author) { w.does(.RequestClosed(request, "stories", w.id))? }
+    }
+}
+
+/// What is wrong with what is written, wherever the epic is. The places are those of the file it comes from.
+priv fn wrong_texts(given: core.WriteEpic) -> Vec<str> {
+    let wrong: Vec<str> = []
+    if given.title.trim().is_empty() { wrong.push("title: is empty") }
+    for at in 0..given.stories.len() {
+        let story = given.stories[at]
+        let place = "stories[$at]"
+        if story.title.trim().is_empty() { wrong.push("$place.title: is empty") }
+        for rule in story.rules {
+            if rule.0 < 1 { wrong.push("$place.rules.${rule.0}: a rule's number is 1 or more") }
+            if rule.1.trim().is_empty() { wrong.push("$place.rules.${rule.0}: is empty") }
+        }
+        if given.ticket.is_none() && story.ticket is .Some(other) {
+            wrong.push("$place.ticket: a new epic can't have a story of another one, such as $other")
+        }
+    }
+    wrong
+}
+
+/// The text of the epic can change now.
+priv fn changeable(f: flow.Facts) fails { core.NotAllowed } {
+    core.need_epic(f)?
+    let reviewed = f.ticket.state == .ProductReview && f.latest("review").is_none()
+    let writes = f.ticket.state == .InProgress && f.to_write().is_some() && !core.has_protected_conflict(f)
+    let fits = before_it_starts(f) || reviewed || writes
+    core.need(fits, "an epic and its stories only change before it starts, or during the product review")?
+}
+
+pub fn before_it_starts(f: flow.Facts) -> bool { f.epic().counts_as() is .Backlog | .Ready }
+
+/// Which of them can't be added to the epic or changed in it.
+priv fn wrong_stories(f: flow.Facts, stories: Vec<core.StoryText>, now: Vec<core.StoryText>) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let (before, writes) = (before_it_starts(f), f.ticket.state == .InProgress)
+    for at in 0..stories.len() {
+        let story = stories[at]
+        let place = "stories[$at]"
+        let .Some(ticket) = story.ticket else {
+            if !before && !writes { wrong.push("$place: a new story can only be added before the epic starts") }
+            continue
+        }
+        let is_one = if core.in_epic(f, ticket) is .Some(there) { there.level == .Story } else { false }
+        if !is_one {
+            wrong.push("$place.ticket: ticket $ticket is no story of this epic")
+            continue
+        }
+        let there = f.at(ticket)
+        let at_now = there.counts_as()
+        let fits = if before { at_now is .Backlog | .Ready } else if writes { at_now == .Done } else { at_now == .ProductReview }
+        let new = core.without([rule.0 for rule in story.rules], there.rules)
+        if !fits && !says_already(now, story) {
+            wrong.push("$place.ticket: story $ticket is in ${there.state.word()} and can't change any more")
+        } else if writes && !new.is_empty() {
+            wrong.push("$place.rules: story $ticket is built, so rule ${new[0]} belongs into a new story")
+        }
+    }
+    wrong
+}
+
+priv fn new_stories(mut w: board.step.Writer, epic: i64, stories: Vec<core.StoryText>) -> Vec<i64> fails { board.Refused } {
+    let created: Vec<i64> = []
+    for story in stories {
+        let its = w.create(.Story, .Some(epic), board.step.More {})?
+        w.says(its, story.title, story.text, story.rules)?
+        created.push(its)
+    }
+    created
+}
+
+pub fn agree(mut w: board.step.Writer, f: flow.Facts, text: str) fails { board.Refused, core.NotAllowed } {
+    core.need_epic(f)?
+    let me = f.ticket
+    if flow.facts.unwritten(f) is .Some(missing) { fail core.not_allowed("you can't agree to epic ${me.id} yet: $missing") }
+    let now = me.counts_as()
+    let decided = now != .Backlog || me.from_improvement // else whether it's a yes is still decided
+    core.need(now is .Backlog | .Ready | .ProductReview, "there is nothing to agree to: the epic is being built")?
+    w.hands_in(me, "agreement", board.Result { role: .Some(core.OWNER.clone()), text: .Some(text.clone()), ..core.nothing() })?
+    if decided { w.does_all(board.step.agreed(w.id, f))? }
+}

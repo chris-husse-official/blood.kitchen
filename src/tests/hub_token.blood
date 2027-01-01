@@ -1,0 +1,365 @@
+/// Tokens for GitHub: an app's, which end after an hour, and those of your own account.
+namespace tests.hub_token
+
+const LOGIN: str = "swarmcafe login github --namespace shop"
+const LINK: str = "https://github.com/apps/swarm-cafe-1a2b/installations/new"
+const SHOP: str = "acme/shop"
+const LIBRARY: str = "globex/library"
+
+service Tries {
+    fn try_it(repository: str) -> () fails { hub.Failed }
+}
+
+layer Tries.Tokens: Tries, hub.api.SignIn needs { hub.token.There } {
+    let its: hub.token.Tokens = hub.token.Tokens.new(where_it_is())
+    defer hub.token.Tokens.close(move its)
+    fn token(repository: str) -> str fails { hub.Failed } { its.for_repository(repository)? }
+    fn forget(token: str) -> () { its.forget(token) }
+    fn noted(_there: str, _wrong: Option<hub.Failed>) -> () {}
+    fn try_it(repository: str) -> () fails { hub.Failed } { its.try_it(repository)? }
+}
+
+pub fn where_it_is() -> hub.api.Where { .{ address: "https://github.test", apart: 0, page: tests.hub_fake.PAGE } }
+
+pub bundle There = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, lite.sign.Openssl, tests.hub_git.Git.Memory, tests.hub_fake.Held.Here
+    lite.web.Web.Fake, tests.hub_desk.Held.Here, hub.token.SignIns.Desk, hub.token.Gh.Desk, Tries.Tokens
+}
+
+/// All threads share these.
+pub layer hub.token.Shared.Fake: hub.token.Shared needs { lite.sign.Openssl, std.sys.Clock, hub.token.SignIns, hub.token.Gh, tests.hub_fake.Held, tests.hub_git.Git } {
+    let t: hub.token.Tokens = hub.token.Tokens.new(where_it_is())
+    defer hub.token.Tokens.close(move t)
+    fn token(repository: str) -> str fails { hub.Failed } { provide { lite.web.Web.Fake } { t.for_repository(repository)? } }
+    fn forget(token: str) -> () { t.forget(token) }
+}
+
+pub bundle Shares = { hub.token.Shared.Fake }
+
+/// Whoever asks nothing of GitHub needs these all the same.
+pub bundle Signs = { lite.sign.Openssl, tests.hub_git.Git.Memory, tests.hub_fake.Held.Here, lite.web.Web.Fake, tests.hub_desk.Held.Here, hub.token.SignIns.Desk, hub.token.Gh.Desk }
+
+pub bundle Used = {
+    Tries, hub.api.SignIn, tests.hub_desk.Held, tests.hub_fake.Held, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Env, std.sys.Process, std.r#test.Asserts
+}
+
+priv fn fake<T>(work: (mut tests.hub_fake.State) -> T from { work }) -> T needs { tests.hub_fake.Held } { tests.hub_fake.tell(work) }
+
+/// Makes one on GitHub, and gives what is saved of it. Empty: `owner` as step 6 saved it.
+pub fn as_app(owner: str) -> hub.token.App needs { Used } fails { std.sys.IoError, std.sys.Nonzero } {
+    let pem = tests.hub_keys.new()?
+    let app = hub.token.App { id: 77, slug: "swarm-cafe-1a2b", client_id: "Iv23app", pem: pem.clone() }
+    fake() { mut f => f.app = .Some(tests.hub_fake.App { pem: pem.clone(), owner: f.apps_for.split("/")[0].clone() }) }
+    tests.hub_desk.save(if owner == "" { "github" } else { hub.token.name_for(owner) }, app.saved())
+    app
+}
+
+pub fn as_account(token: str) needs { Used } {
+    tests.hub_desk.save("github", "{\"way\": \"account\"}")
+    tests.hub_desk.desk() { mut d => d.gh = .Some(token.clone()) }
+}
+
+priv fn installed() needs { Used } { fake() { mut f => f.installed = true } }
+
+priv fn token() -> str needs { Used } fails { hub.Failed } { hub.api.SignIn.token(SHOP)? }
+
+/// What is wrong when it's tried, or nothing.
+priv fn problem(repository: str) -> str needs { Used } {
+    try {
+        Tries.try_it(repository)?
+        ""
+    } catch {
+        hub.Failed.SignInRefused { why, .. } => why.clone()
+        e => "another error: ${e.why()}"
+    }
+}
+
+priv fn refused(repository: str) -> str needs { Used } {
+    hub.api.SignIn.token(repository) catch {
+        hub.Failed.SignInRefused { why, .. } => why.clone()
+        e => "another error: ${e.why()}"
+    }
+}
+
+@tag("slow")
+test "a token is for one repository and is renewed" {
+    provide { There } {
+        let _ = as_app("")?
+        installed()
+        assert token()? == "app-token-1"
+        assert fake() { mut f => f.tokens_for.clone() } == ["{\"repositories\": [\"shop\"]}"]
+        let asked = fake() { mut f => f.asked.len() }
+        std.sys.Clock.TestControl.advance(std.time.seconds(54 * 60))
+        assert token()? == "app-token-1" && fake() { mut f => f.asked.len() } == asked
+        std.sys.Clock.TestControl.advance(std.time.seconds(60)) // 5 minutes before its end
+        assert token()? == "app-token-2"
+        assert hub.token.bot("acme") == .Some("swarm-cafe-1a2b[bot]") && problem(SHOP) == ""
+        tests.hub_said.same_asked("connectors/github_token/a_token_is_for_one_repository_and_is_renewed")?
+    }
+}
+
+@tag("slow")
+test "the api gets another token when one is refused early" {
+    provide { There } {
+        let _ = as_app("")?
+        installed()
+        let api = hub.api.Api.new(where_it_is())
+        defer api.close()
+        assert api.may_push(SHOP)? && fake() { mut f => f.tokens_for.len() } == 1
+        fake() { mut f => f.withdrawn = ["app-token-1"] }
+        assert api.may_push(SHOP)? && fake() { mut f => f.tokens_for.len() } == 2
+        fake() { mut f => f.withdrawn = ["app-token-1", "app-token-2", "app-token-3"] }
+        let said = try { "${api.may_push(SHOP)?}" } catch { e => e.why() }
+        assert said.contains("doesn't accept") && fake() { mut f => f.tokens_for.len() } == 3 // it's tried again only once
+        tests.hub_said.same_asked("connectors/github_token/the_api_gets_another_token_when_one_is_refused_early")?
+    }
+}
+
+/// Git over HTTP. The recording has only what GitHub was asked.
+@tag("slow")
+test "git gets another token when one is refused early" {
+    provide {
+        std.sys.Host, sys.Machine, lite.Sqlite, lite.sign.Openssl, lite.web.Curl, tests.hub_git.Git.Memory, tests.hub_fake.Held.Here
+        tests.hub_desk.Held.Here, hub.token.SignIns.Desk, hub.token.Gh.Desk, std.tasks.PoolTasks
+    } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let pem = tests.hub_keys.new()?
+            let app = hub.token.App { id: 77, slug: "swarm-cafe-1a2b", client_id: "Iv23app", pem: pem.clone() }
+            fake() { mut f =>
+                f.app = .Some(tests.hub_fake.App { pem: pem.clone(), owner: "acme" })
+                f.installed = true
+            }
+            tests.hub_desk.save("github", app.saved())
+            let github = lite.serve.open()?
+            defer github.close()
+            provide { repo.NoneHears, repo.InDatabase, repo.Programs, hub.token.Shared.Live(.{ address: "http://127.0.0.1:${github.port}", ..where_it_is() }), repo.Tokens.OfGitHub } {
+                let service = tests.project.Service.open("$folder/web", "app-token-2")?
+                defer service.close()
+                let server = service.server
+                scope {
+                    let serves = fork { tests.hub_there.serves_all(github) }
+                    defer std.tasks.Task.join_ok(move serves)
+                    defer fake() { mut f => f.is_over = true }
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    assert hub.token.Shared.token(SHOP)? == "app-token-1"
+                    let _ = tests.project.git_in(folder, ["init", "--quiet", "--bare", "web/$SHOP.git"])
+                    let access = repo.Access { url: "${server.url}/$SHOP.git", ..server.access() }
+                    let git = tests.project.new_git(folder, repo.GitOptions { access: .Some(access.clone()) })?
+                    let _ = git.run(["ls-remote", access.url])?
+                    let given = server.told.now().given
+                    assert given[0] == "app-token-1" && given[given.len() - 1] == "app-token-2"
+                    assert hub.token.Shared.token(SHOP)? == "app-token-2" // it's kept
+                }
+                tests.hub_said.same_asked("connectors/github_token/git_gets_another_token_when_one_is_refused_early")?
+            }
+        }?
+    }
+}
+
+/// Another thread can have asked for a new one meanwhile.
+@tag("slow")
+test "only the refused token is forgotten" {
+    provide { There } {
+        let _ = as_app("")?
+        installed()
+        assert token()? == "app-token-1"
+        for _ in 0..2 {
+            hub.api.SignIn.forget("app-token-1")
+            assert token()? == "app-token-2"
+        }
+        tests.hub_said.same_asked("connectors/github_token/only_the_refused_token_is_forgotten")?
+    }
+}
+
+@tag("slow")
+test "another sign in counts at once" {
+    provide { There } {
+        let _ = as_app("")?
+        installed()
+        let _ = token()?
+        as_account("of-gh")
+        assert token()? == "of-gh" && hub.token.bot("acme") == .None
+        tests.hub_said.same_asked("connectors/github_token/another_sign_in_counts_at_once")?
+    }
+}
+
+/// Each owner has its own app, and what one is for is never asked for with the other's key.
+@tag("slow")
+test "[R9.1-9] apps of two owners" {
+    provide { There } {
+        let _ = as_app("acme")?
+        installed()
+        assert token()? == "app-token-1"
+        let asked = fake() { mut f => f.asked.len() }
+        assert refused(LIBRARY).contains("Run `swarmcafe login github globex/library --namespace shop`")
+        assert fake() { mut f => f.asked.len() } == asked
+        fake() { mut f => f.apps_for = LIBRARY }
+        let _ = as_app("globex")?
+        assert hub.api.SignIn.token(LIBRARY)? == "app-token-2" && problem(LIBRARY) == ""
+        assert fake() { mut f => f.tokens_for.clone() } == ["{\"repositories\": [\"shop\"]}", "{\"repositories\": [\"library\"]}"]
+        tests.hub_said.same_asked("connectors/github_token/apps_of_two_owners")?
+    }
+}
+
+/// Also what an app is there for, as long as it was signed in with last.
+@tag("slow")
+test "[R9.1-9] your own account covers all" {
+    provide { There } {
+        let app = as_app("acme")?
+        installed()
+        as_account("of-gh")
+        for owner in ["acme", "globex"] { assert hub.api.SignIn.token("$owner/shop")? == "of-gh" && hub.token.bot(owner) == .None }
+        tests.hub_desk.save("github:acme", app.saved()) // signed in with again
+        assert token()? == "app-token-1" && hub.token.bot("acme") == .Some("swarm-cafe-1a2b[bot]")
+        tests.hub_said.same_asked("connectors/github_token/your_own_account_covers_all")?
+    }
+}
+
+/// There was one for everything, without its owner. It says so when it isn't for this one.
+@tag("slow")
+test "a sign in of step 6 still works" {
+    provide { There } {
+        let _ = as_app("")?
+        installed()
+        assert tests.hub_desk.names() == ["github"] && token()? == "app-token-1"
+        let said = problem(LIBRARY)
+        assert said.contains("no sign-in for what globex has on GitHub") && said.contains("login github globex/library")
+        tests.hub_said.same_asked("connectors/github_token/a_sign_in_of_step_6_still_works")?
+    }
+}
+
+@tag("slow")
+test "the app isn't installed for the repository" {
+    provide { There } {
+        let _ = as_app("")?
+        let how = try { "${token()?}" } catch { hub.Failed.SignInRefused { how, fix, .. } => "$how ${fix ?? ""}", e => e.why() }
+        assert how == "${hub.Refusal.NotInstalled} $LINK"
+        let said = problem(SHOP)
+        assert said.contains("isn't installed for acme/shop") && said.contains(LINK)
+        fake() { mut f =>
+            f.installed = true
+            f.refuses_tokens = .Some(.{ status: 422, message: "There is at least one repository that does not exist" })
+        }
+        assert problem(SHOP) == said
+        tests.hub_said.same_asked("connectors/github_token/the_app_isnt_installed_for_the_repository")?
+    }
+}
+
+/// It's never an answer about an epic.
+@tag("slow")
+test "a sign in that doesn't work says what to do" {
+    for wrong in ["no app", "another key", "no key", "suspended", "no sign-in", "damaged", "signed out", "without gh"] {
+        provide { There } {
+            if wrong == "no app" || wrong == "another key" || wrong == "no key" || wrong == "suspended" {
+                let app = as_app("")?
+                match wrong {
+                    "no app" => fake() { mut f => f.app = .None }
+                    "another key" => {
+                        let pem = tests.hub_keys.new()?
+                        fake() { mut f => f.app = .Some(tests.hub_fake.App { pem: pem.clone(), owner: "acme" }) }
+                    }
+                    "no key" => {
+                        app.pem = "nonsense"
+                        tests.hub_desk.save("github", app.saved())
+                    }
+                    _ => {
+                        installed()
+                        fake() { mut f => f.refuses_tokens = .Some(.{ status: 403, message: "This installation has been suspended" }) }
+                    }
+                }
+            }
+            if wrong == "damaged" { tests.hub_desk.save("github", "{\"way\": \"app\"}") }
+            if wrong == "signed out" || wrong == "without gh" { as_account("") }
+            if wrong == "without gh" { tests.hub_desk.desk() { mut d => d.gh = .None } }
+            let told = refused(SHOP)
+            let expected = if wrong == "suspended" { "https://github.com/apps/swarm-cafe-1a2b" } else if wrong == "without gh" { "https://cli.github.com" } else { "`$LOGIN`" }
+            assert told.contains(expected) && !told.contains("nonsense") && !told.contains("another error")
+            assert problem(SHOP) == told
+            if ["no app", "another key", "suspended"].any({ one => one == wrong }) {
+                tests.hub_said.same_asked("connectors/github_token/a_sign_in_that_doesnt_work_says_what_to_do-${wrong.replace(" ", "_")}")?
+            }
+        }
+    }
+}
+
+@tag("slow")
+test "when github is away nobody knows" {
+    provide { There } {
+        let _ = as_app("")?
+        fake() { mut f => f.away = true }
+        for said in [refused(SHOP), problem(SHOP)] { assert said.starts_with("another error: GitHub can't be reached") }
+        tests.hub_said.same_asked("connectors/github_token/when_github_is_away_nobody_knows")?
+    }
+}
+
+test "the token of your account is asked for each time" {
+    provide { There } {
+        as_account(tests.hub_fake.TOKEN)
+        for _ in 0..2 { assert token()? == tests.hub_fake.TOKEN }
+        assert tests.hub_desk.desk() { mut d => d.ran.clone() } == ["auth token", "auth token"]
+        assert problem(SHOP) == ""
+        fake() { mut f =>
+            f.me = "nora"
+            f.person("nora", "read")
+        }
+        assert problem(SHOP).contains("may not write to acme/shop")
+        as_account("another")
+        assert problem(SHOP).contains("`$LOGIN`")
+        tests.hub_said.same_asked("connectors/github_token/the_token_of_your_account_is_asked_for_each_time")?
+    }
+}
+
+test "an account that may change the ci or doesn't say" {
+    let all: Vec<Option<str>> = [.None, .Some(""), .Some("repo, workflow")]
+    for scopes in all {
+        provide { There } {
+            as_account(tests.hub_fake.TOKEN)
+            fake() { mut f => f.scopes = scopes.clone() }
+            assert problem(SHOP) == ""
+            let which = match scopes { .None => "-None", .Some(its) => if its == "" { "" } else { "-repo-workflow" } }
+            tests.hub_said.same_asked("connectors/github_token/an_account_that_may_change_the_ci_or_doesnt_say$which")?
+        }
+    }
+}
+
+test "an account that may not change the ci" {
+    provide { There } {
+        as_account(tests.hub_fake.TOKEN)
+        fake() { mut f => f.scopes = .Some("gist, read:org, repo") }
+        assert problem(SHOP).contains("`gh auth refresh --scopes workflow`")
+        tests.hub_said.same_asked("connectors/github_token/an_account_that_may_not_change_the_ci")?
+    }
+}
+
+/// The file of all sign-ins says nothing about the one for GitHub.
+test "damaged sign-ins say that all of them are" {
+    provide { There } {
+        tests.hub_desk.desk() { mut d => d.damaged = true }
+        let how = try { token()? } catch { hub.Failed.SignInRefused { how, .. } => "$how", e => e.why() }
+        assert how == "${hub.Refusal.AllDamaged}"
+    }
+}
+
+@tag("slow")
+test "gh is asked as a program" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("gh") { folder =>
+            let gh = std.path.join(folder, "gh")
+            std.sys.Fs.write(gh, std.bytes.of_str("#!/bin/sh\necho \"$$@\" >> \"$$0.ran\"\n[ -e \"$$0.token\" ] && cat \"$$0.token\"\n"))?
+            let may_run = std.sys.command("chmod")
+            may_run.args = ["755", gh.clone()]
+            let _ = std.sys.Process.run(may_run)?
+            provide { hub.token.Gh.Live(gh) } {
+                assert hub.token.Gh.token()? == "" && !hub.token.Gh.login()?
+                std.sys.Fs.write("$gh.token", std.bytes.of_str("of-gh\n"))?
+                assert hub.token.Gh.token()? == "of-gh"
+            }
+            let ran = std.sys.Fs.read_text("$gh.ran")?.trim().split("\n")
+            assert ran[0] == "auth token --hostname github.com" && ran[1] == "auth login --hostname github.com --web --scopes workflow"
+            provide { hub.token.Gh.Live(std.path.join(folder, "nothing")) } {
+                assert try { hub.token.Gh.token()? } catch { hub.token.NoGh => "none" } == "none"
+            }
+        }?
+    }
+}

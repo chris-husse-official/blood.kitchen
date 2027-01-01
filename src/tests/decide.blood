@@ -1,0 +1,126 @@
+/// A model decides what is a yes: the request, and its answer.
+namespace tests.decide
+
+priv fn asks(transitions: Vec<str>, given: core.ToRead, comment: Option<i64> = .None, review: bool = false) -> core.LlmQuestion {
+    let since = store.times.read("2026-01-01T00:00:00+00:00")
+    core.LlmQuestion { id: 7, ticket: 3, visit: 5, about: 6, transitions: transitions.clone(), given: given.clone(), since, comment, review }
+}
+
+priv fn two_comments() -> core.LlmQuestion {
+    let given = core.ToRead { merge_request: ["ann: Why a queue?", "bob: Rename it"], comments: [11, 12], epic: .Some("Carts") }
+    asks(["mr-findings"], given, .Some(12))
+}
+
+/// The form at the end of a request.
+priv fn form(told: str) -> str {
+    let all = told.trim_end().split("\n")
+    all[all.len() - 1].clone()
+}
+
+test "other answers are none" {
+    let two = "```json\n{\"agreed\": true}\n```\n```json\n{\"agreed\": false}\n```"
+    let all: Vec<str> = ["yes", "{}", "{\"agreed\": \"yes\"}", "{\"agreed\": true, \"more\": true}", "[true]"]
+    all.append_cloned([two, "Here it is: {\"agreed\": true}", "{\"agreed\": true, \"agreed\": false}", "{\"agreed\": 1}", ""])
+    for text in all { assert roles.decide.answers(text, ["agreed"]) == .None }
+}
+
+test "an object alone or in one block is an answer" {
+    for text in ["{\"agreed\": true}", " \n{\"agreed\": true}\n", "```json\n{\"agreed\": true}\n```", "```\n{\"agreed\": true}\n```"] {
+        assert roles.decide.answers(text, ["agreed"]) == .Some([("agreed", true)])
+    }
+}
+
+test "a name that is there twice at any depth is no answer" {
+    assert roles.decide.object_in("{\"size\": {\"1\": \"small\", \"1\": \"large\"}}") is .None
+    assert roles.decide.object_in("{\"size\": [{\"1\": 1, \"1\": 2}]}") is .None
+    assert roles.decide.object_in("{\"size\": {\"1\": \"small\"}, \"1\": 2}") is .Some(_)
+}
+
+test "all transitions of a moment are one request" {
+    let names: Vec<str> = ["approved", "changes-wanted", "mr-findings-while-waiting"]
+    let replies: Vec<(str, str)> = [("owner", "Merge it.\n\nNext I'd like a dark theme.")]
+    let given = core.ToRead { question: .Some("Do you approve it?"), replies, merge_request: ["bob: Why a queue?"] }
+    let told = roles.decide.request(asks(names, given))
+    for name in names {
+        let .Some(there) = roles.decide.definition(name) else { assert name == "a transition"; continue }
+        for part in ["`$name`", there.applies, there.doesnt, there.example_applies, there.example_not] { assert told.contains(part) }
+    }
+    assert !told.contains("`agreed`")
+    for said in ["Do you approve it?", "    Merge it.\n", "    Next I'd like a dark theme.", "bob: Why a queue?"] { assert told.contains(said) }
+}
+
+test "a comment on the merge request is asked about once" {
+    let given = core.ToRead { merge_request: ["bob: Why a queue?"] }
+    let asked = roles.decide.request(asks([], given, .Some(9)))
+    assert form(asked) == "{\"asks\": false}"
+    assert form(roles.decide.request(asks(["changes-wanted"], given, .Some(9)))) == "{\"changes-wanted\": false, \"asks\": false}"
+    assert asked.contains("## `asks`") && asked.contains("bob: Why a queue?")
+    assert asked.contains("or says what the project always requires of a merge or a release")
+    assert !roles.decide.request(asks(["changes-wanted"], given)).contains("asks`")
+}
+
+test "how much is wanted is asked with the epic [R7.4-9]" {
+    let given = core.ToRead { merge_request: ["bob: Use a database"], epic: .Some("Carts\n\n1. A cart takes 100 items") }
+    for review in [true, false] {
+        let asked = roles.decide.request(asks(if review { [] } else { ["mr-findings"] }, given, .Some(9), review))
+        for part in ["a missing test", "in two ways", "changes the direction", "When you aren't sure, it isn't small"] { assert asked.contains(part) }
+        assert asked.contains("    1. A cart takes 100 items") && asked.contains("bob: Use a database")
+        assert form(asked) == if review { "{\"size\": \"unclear\"}" } else { "{\"mr-findings\": false, \"asks\": false, \"size\": \"unclear\"}" }
+    }
+}
+
+test "each comment is sized by its number [R7.4-9]" {
+    let asked = roles.decide.request(two_comments())
+    assert asked.contains("comment 1:\n\n    ann: Why a queue?") && asked.contains("comment 2:\n\n    bob: Rename it")
+    assert asked.contains("`\"none\"`") && asked.contains("for each one alone") && !asked.contains("It's decided")
+    assert form(asked) == "{\"mr-findings\": false, \"asks\": false, \"size\": {\"1\": \"unclear\", \"2\": \"unclear\"}}"
+}
+
+test "what was found small is shown but not asked about [R7.4-9]" {
+    let q = two_comments()
+    q.given.small = ["eve: Use tabs"]
+    let asked = roles.decide.request(q)
+    assert asked.contains("It's decided, so it gets no answer:\n\n    eve: Use tabs")
+    assert form(asked).ends_with("\"size\": {\"1\": \"unclear\", \"2\": \"unclear\"}}")
+}
+
+test "the sizes of several comments [R7.4-9]" {
+    let unclear: Option<flow.Size> = .Some(.Unclear)
+    let all: Vec<(str, Option<flow.Size>, Option<flow.Size>)> = [
+        ("{\"1\": \"none\", \"2\": \"small\"}", .None, .Some(.Small))
+        ("{\"1\": \"large\", \"2\": \"tiny\"}", .Some(.Large), unclear)
+        ("{\"2\": \"small\"}", unclear, .Some(.Small))
+        ("{\"1\": \"none\", \"2\": \"none\"}", unclear, unclear) // although somebody wants a change
+        ("\"small\"", unclear, unclear)
+        ("null", unclear, unclear)
+    ]
+    for (said, first, second) in all {
+        let read = roles.decide.read("{\"mr-findings\": true, \"asks\": false, \"size\": $said}", two_comments())
+        let .Some(decided) = read else { assert said == "read"; continue }
+        assert decided.answers == [("mr-findings", true), ("asks", false)]
+        assert decided.sizes == [(11, first), (12, second)]
+    }
+}
+
+test "any other size is unclear [R7.4-9]" {
+    let review = asks([], core.ToRead {}, .Some(9), true)
+    let comment = asks(["mr-findings"], core.ToRead {}, .Some(9))
+    let yes: Vec<(str, bool)> = [("mr-findings", true), ("asks", false)]
+    let all: Vec<(str, flow.Size)> = [("\"small\"", .Small), ("\"large\"", .Large), ("\"Small\"", .Unclear), ("true", .Unclear), ("[]", .Unclear)]
+    for (said, size) in all {
+        assert roles.decide.read("{\"size\": $said}", review) == .Some(roles.decide.Decided { size: .Some(size) })
+        let read = roles.decide.read("{\"mr-findings\": true, \"asks\": false, \"size\": $said}", comment)
+        assert read == .Some(roles.decide.Decided { answers: yes.clone(), size: .Some(size) })
+    }
+    let read = roles.decide.read("{\"mr-findings\": true, \"asks\": false}", comment)
+    assert read == .Some(roles.decide.Decided { answers: yes.clone(), size: .Some(.Unclear) })
+    assert roles.decide.read("It's small", review) == .Some(roles.decide.Decided { size: .Some(.Unclear) })
+    assert roles.decide.read("It's small", comment) == .None
+}
+
+test "who replied is named as everywhere" {
+    for (role, name) in [("qa_lead", "QA lead"), ("ci_agent", "CI agent"), ("dev_lead", "dev lead"), ("owner", "owner")] {
+        let given = core.ToRead { question: .Some("How?"), replies: [(role.clone(), "So")] }
+        assert roles.decide.request(asks(["answered"], given)).contains("The $name replied:")
+    }
+}

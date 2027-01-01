@@ -1,0 +1,290 @@
+/// Cancelling: everything below stops at once, after a running merge, and nothing that is needed gets lost.
+namespace tests.cancel
+
+const DEV: str = tests.play.DEV
+const SHA: str = tests.play.SHA
+
+fn at(state: str) -> tests.constraints.Ticket { tests.play.at(state) }
+fn world() -> tests.constraints.World { tests.constraints.World.new() }
+
+fn states(r: tests.play.Running) -> str needs { lite.Sqlite } fails { lite.Refused } { std.text.join(r.all("SELECT state FROM ticket ORDER BY id")?, " ") }
+
+/// The numbers of the findings that no task fixes yet, each with its ticket.
+fn findings(r: tests.play.Running, ticket: i64) -> Vec<(i64, i64)> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } { [(one.id, one.ticket) for one in r.facts(ticket)?.findings] }
+
+fn planned(title: str, covers: Vec<i64>) -> core.TaskPlan { core.TaskPlan { title: title.clone(), text: "", covers: covers.clone() } }
+
+/// Cancels a task, since it was planned wrongly.
+fn replace(id: str, task: i64, tasks: Vec<core.TaskPlan>, settled: Vec<(i64, i64)>) -> core.Input {
+    .ReplaceTask(core.ReplaceTask { id: id.clone(), ticket: task, text: "Planned wrongly", tasks: tasks.clone(), settled: settled.clone() })
+}
+
+test "[R4.8-1] everything below stops in one step" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let story = w.story(epic, at(""))
+        let other = w.story(epic, tests.play.from("in_progress"))
+        let _ = w.task(story, at("done"))
+        let busy = w.task(story, at("in_progress"))
+        let _ = w.task(other, at(""))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.takes(busy, "coder", "Ada")?
+        let _ = r.cancels(epic)?
+        assert r.run()? == ["1 cancel"]
+        assert states(r)? == "cancelled cancelled cancelled done cancelled cancelled"
+        assert r.all("SELECT * FROM work WHERE ended IS NULL")?.is_empty() // and nobody works on it any more
+        assert r.c.waiting()?.is_empty()
+    }
+}
+
+test "[R4.8-1] a running merge is finished first" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let story = w.story(epic, at(""))
+        let _ = w.story(epic, at(""))
+        let merging = w.task(story, at("release"))
+        let ready = w.task(story, at(""))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.cancels(story)?
+        assert r.run()?.is_empty()
+        assert states(r)? == "in_progress in_progress in_progress release ready"
+        r.refused("being cancelled") { move id => .TakeWork(core.TakeWork { id, ticket: ready, role: "coder", employee: "Ada" }) }?
+        r.restart()? // the request is saved
+        let _ = r.merges(merging)?
+        assert r.run()? == ["$merging merged", "$story cancel"]
+        assert states(r)? == "in_progress cancelled in_progress done cancelled"
+    }
+}
+
+test "a merge that has begun is finished first" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for ok in [true, false] {
+            let w = world()
+            let epic = w.epic(at("release"))
+            let r = tests.play.with(w)?
+            defer r.close()
+            let _ = r.takes(epic, "swarm", "swarm")?
+            let _ = r.cancels(epic)?
+            assert r.run()?.is_empty()
+            let _ = if ok { r.merges_epic(epic)? } else { r.breaks_off(epic)? }
+            let steps = r.run()?
+            assert steps == if ok { ["1 merged"].to_vec() } else { ["1 main-moved", "1 cancel"].to_vec() }
+            assert r.state(epic)? == if ok { "done" } else { "cancelled" }
+        }
+    }
+}
+
+test "no merge begins once the epic is being cancelled" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at("release"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.cancels(epic)?
+        r.refused("being cancelled") { move id => .TakeWork(core.TakeWork { id, ticket: epic, role: "swarm", employee: "swarm" }) }?
+        assert r.run()? == ["1 main-moved", "1 cancel"]
+    }
+}
+
+test "[R4.8-3] an epic is cancelled with its last story" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for state in ["ready", "in_progress", "backlog"] {
+            let w = world()
+            let epic = w.epic(at(state))
+            for _ in 0..2 { let _ = w.story(epic, at(state)) }
+            let r = tests.play.with(w)?
+            defer r.close()
+            let _ = r.cancels(2)?
+            assert r.run()?[0] == "2 cancel"
+            assert r.state(epic)? == state
+            let _ = r.cancels(3)?
+            // before you agreed, it stays in Backlog
+            assert r.run()? == if state == "backlog" { ["3 cancel"].to_vec() } else { ["3 cancel", "1 cancel"].to_vec() }
+        }
+    }
+}
+
+test "a built story keeps its epic" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let _ = w.task(w.story(epic, at("product_review")), at("done"))
+        let dropped = w.story(epic, at(""))
+        w.finding(dropped, [])
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.cancels(dropped)?
+        assert r.run()? == ["$dropped cancel"]
+        assert findings(r, epic)?.is_empty() // a cancelled story no longer counts
+        assert r.reason(epic, "built")?.contains("main hasn't been brought in")
+    }
+}
+
+test "an epic whose last story waits for a merge waits too" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let story = w.story(epic, at(""))
+        let merging = w.task(epic, at("release"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.cancels(story)?
+        assert r.run()? == ["$story cancel"]
+        assert r.reason(epic, "cancel")?.contains("is finished first")
+        let _ = r.merges(merging)?
+        assert r.run()? == ["$merging merged", "$epic cancel"]
+    }
+}
+
+test "[R4.8-2] dependants in other stories go along" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let first = w.story(epic, at(""))
+        let second = w.story(epic, at(""))
+        let base = w.task(first, at(""))
+        let _ = w.task(second, at("done"))
+        let middle = w.task(second, tests.constraints.Ticket { builds_on: [base] })
+        let _ = w.task(epic, tests.constraints.Ticket { builds_on: [middle] }) // all the way
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.cancels(first)?
+        assert r.run()? == ["$first cancel"]
+        // the other story stays In Progress until what is missing is planned again, though a finished task covers its rule
+        assert states(r)? == "in_progress cancelled in_progress cancelled done cancelled cancelled"
+        let lost = findings(r, second)?
+        assert [one.1 for one in lost] == [second, epic]
+        for one in lost {
+            let rules: Vec<i64> = if one.1 == second { [1] } else { [] }
+            let _ = r.hand { move id => .Plan(core.Plan { id, ticket: one.1, tasks: [core.TaskPlan { fixes: [one.0], ..planned("Again", rules) }] }) }?
+        }
+        assert findings(r, second)?.is_empty()
+    }
+}
+
+test "replacing a task without a covering plan is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), tests.constraints.Ticket { rules: 2 })
+        let task = w.task(story, tests.constraints.Ticket { state: "in_progress", covers: .Some([1]) })
+        let other = w.task(story, tests.constraints.Ticket { covers: .Some([2]) })
+        let along = w.task(story, tests.constraints.Ticket { covers: .Some([]), builds_on: [task] })
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("another task has to take over") { move id => replace(id, task, [], []) }?
+        r.refused("no other task covers rule 1") { move id => replace(id, task, [planned("Better", [2])], []) }?
+        r.refused("builds on $along") { move id => replace(id, task, [core.TaskPlan { builds_on: [along], ..planned("Better", [1]) }], []) }?
+        let event = r.hand { move id => replace(id, task, [planned("Better", [1])], []) }?
+        let new = r.c.created(event)?[0]
+        assert (r.state(task)?, r.state(along)?, r.state(other)?, r.state(new)?) == ("cancelled", "cancelled", "ready", "ready")
+        assert r.all("SELECT name FROM move WHERE step = $event ORDER BY ticket")? == ["cancel", "cancel", "created"] // one step
+        assert r.facts(new)?.findings.is_empty() // its own story has the new plan already
+    }
+}
+
+test "everything that a replacement misses is named at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), tests.constraints.Ticket { rules: 3 })
+        let task = w.task(story, at("in_progress"))
+        w.finding(story, [task])
+        let r = tests.play.with(w)?
+        defer r.close()
+        let said = std.text.join(r.problems { move id => replace(id, task, [planned("Better", [3, 4])], [(99, task), (98, story)]) }?, "\n")
+        for one in [
+            "has no rule 4"
+            "no other task covers rules 1, 2"
+            "finding 98 isn't one that"
+            "finding 99 isn't one that"
+            "ticket $task is no finished task"
+            "ticket $story is no finished task"
+            "no other task fixes finding 1"
+        ] { assert said.contains(one) }
+    }
+}
+
+test "a finished task can cover what a cancelled one did" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), at(""))
+        let done = w.task(story, at("done"))
+        let task = w.task(story, at(""))
+        w.finding(story, [task])
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("fixes finding 1") { move id => replace(id, task, [], []) }?
+        r.refused("no finished task") { move id => replace(id, task, [], [(1, task)]) }?
+        let _ = r.hand { move id => replace(id, task, [], [(1, done)]) }?
+        assert findings(r, story)?.is_empty()
+        assert r.all("SELECT settled, covered_by FROM finding")? == ["covered $done"]
+        assert r.run()? == ["$story built"]
+    }
+}
+
+test "replacing a task only settles what it was for" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), at(""))
+        let done = w.task(story, at("done"))
+        let task = w.task(story, at(""))
+        w.finding(story, [])
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("finding 1 isn't one that") { move id => replace(id, task, [], [(1, done)]) }?
+    }
+}
+
+test "a task in release or done is not replaced" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let story = w.story(w.epic(at("")), at(""))
+        let merging = w.task(story, at("release"))
+        let done = w.task(story, at("done"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        r.refused("merge of ticket") { move id => replace(id, merging, [planned("Again", [1])], []) }?
+        r.refused("is done") { move id => replace(id, done, [planned("Again", [1])], []) }?
+    }
+}
+
+test "replacing a task of one story leaves a finding on the other" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = world()
+        let epic = w.epic(at(""))
+        let first = w.story(epic, at(""))
+        let second = w.story(epic, at(""))
+        let task = w.task(first, at(""))
+        let along = w.task(second, tests.constraints.Ticket { builds_on: [task], ..tests.play.from("ready") })
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.hand { move id => replace(id, task, [planned("Better", [1])], []) }?
+        assert r.state(along)? == "cancelled"
+        assert [one.1 for one in findings(r, first)?] == [second]
+    }
+}
+
+test "a cancelled epic gives up its turn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.in_ci(2))?
+        defer r.close()
+        let _ = r.cancels(1)?
+        assert r.run()? == ["1 cancel"]
+        assert r.all("SELECT id FROM ticket WHERE turn = 1")? == ["4"]
+    }
+}
+
+test "work of a cancelled task moves nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = tests.play.with(tests.play.a_task(at("in_progress")))?
+        defer r.close()
+        let visit = r.facts(3)?.ticket.visit
+        let _ = r.cancels(2)?
+        let _ = r.run()?
+        let _ = r.hand { move id => .Commit(core.Commit { id, ticket: 3, sha: SHA.clone(), branch: "b", visit: .Some(visit) }) }?
+        assert r.run()?.is_empty()
+    }
+}

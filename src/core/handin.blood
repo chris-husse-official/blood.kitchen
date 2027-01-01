@@ -1,0 +1,261 @@
+/// Saves what comes in. It moves no ticket, except that new tickets and a new plan are steps of their own.
+///
+/// What isn't right is refused with a reason, and nothing of it is saved. What comes too late is saved for the visit it
+/// was made in, and moves nothing.
+namespace core.handin
+
+/// `repositories`: those of the project. Without one, nothing is named.
+pub fn save(db: lite.Db, event: i64, given: core.Input, r: flow.order.Repositories) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+} {
+    match given {
+        .WriteEpic(one) => core.texts.write(db, event, one)?
+        .MainMoved(one) => main_is(db, event, one.sha)?
+        .Reorder(one) => reorder(db, event, one)?
+        .GivenUp(one) => core.runs.goes_on(db, event, one.run)?
+        _ => {
+            let .Some(ticket) = given.ticket() else {
+                if given is .RunEnded(one) { let _ = core.runs.end(db, event, one, .None)? }
+                return
+            }
+            about(db, event, ticket, given, r)?
+        }
+    }
+}
+
+/// Loads the epic once. What is decided over its rows is saved at the end.
+priv fn about(db: lite.Db, event: i64, ticket: i64, given: core.Input, r: flow.order.Repositories) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+} {
+    let .Some(rows) = store.sql.load(db, ticket)? else { fail core.not_allowed("there is no ticket $ticket") }
+    let f = board.facts.of(rows, ticket, r.names) ?? fail core.not_allowed("there is no ticket $ticket")
+    let its = given.clone()
+    match given {
+        .Note(one) => { note(db, event, f, one)?; return }
+        .RunStarted(one) => { core.runs.start(db, event, one)?; return }
+        .GateEnded(one) => { core.runs.gate_ended(db, event, one)?; return }
+        .RunEnded(one) => match core.runs.end(db, event, one, .None)? {
+            .Some(.FailedTry(then)) => its = .FailedTry(then)
+            .Some(.Interrupted(then)) => its = .Interrupted(then)
+            .None => return
+        }
+        _ => {}
+    }
+    let w = board.step.Writer.new(event, move rows)
+    let question = if its is .LlmAnswer(one) { asked(db, one)? } else { Option<Asked>.None }
+    decided(mut w, f, its, question, r) catch {
+        board.Refused { why, code, name } => fail core.as_sql(board.Refused { why, code, name })
+        _ => ?
+    }
+    store.save.saved(db, mut w)?
+}
+
+priv fn decided(mut w: board.step.Writer, f: flow.Facts, given: core.Input, question: Option<Asked>, r: flow.order.Repositories) fails {
+    board.Refused
+    core.NotAllowed
+} { if given is .LlmAnswer(one) { answered(mut w, f, one, question)? } else { over(mut w, f, given, r)? } }
+
+/// Everything that is decided over the rows of an epic, without a database. The search hands in the same.
+pub fn over(mut w: board.step.Writer, f: flow.Facts, given: core.Input, r: flow.order.Repositories) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    match given {
+        .Agree(one) => core.texts.agree(mut w, f, one.text)?
+        .TurnDown(one) => core.texts.turn_down(mut w, f, one)?
+        .RoomForEpic(one) => {
+            core.need_epic_in(f, .Ready)?
+            core.need_role(one.role, [core.SWARM.clone()])?
+            w.hands_in(me, "room", board.Result { role: .Some(one.role.clone()), ..core.nothing() })?
+        }
+        .TakeWork(one) => core.work.take(mut w, f, one)?
+        .Reply(one) => core.answers.reply(mut w, f, one, r)?
+        .PassOn(one) => core.answers.pass_on(mut w, f, one)?
+        .DoesNotFit(one) => {
+            core.need_epic(f)?
+            core.need(me.counts_as() == .InProgress, "epic ${me.id} isn't in In Progress")?
+            let _ = w.finds(me.id, one.problem.what, one.problem.place, one.problem.fix, .None)?
+        }
+        .ProtectedChanged(one) => core.work.protected_changed(mut w, f, one)?
+        .Approval(one) => {
+            core.need_role(one.role, [core.OWNER.clone()])?
+            core.answers.approval(mut w, f, one.text)?
+        }
+        .WaitOver(one) => core.answers.wait_over(mut w, f, one)?
+        .ReadyFromImport(one) => {
+            core.need_epic_in(f, .Backlog)?
+            core.need(!f.at_once, "epic ${me.id} is Ready at once already")?
+            core.need(!me.from_improvement, "epic ${me.id} comes from an improvement")?
+            if flow.facts.unwritten(f) is .Some(lacks) { fail core.not_allowed("epic ${me.id} can't be Ready yet: $lacks") }
+            w.does(.AtOnce(me.id, w.id, one.holds_up))?
+            w.does_all(board.step.agreed(w.id, f))?
+        }
+        .Cancel(one) => cancel(mut w, f, one)?
+        .ReplaceTask(one) => core.plans.replace_task(mut w, f, one, r)?
+        .MrComment(_) | .MrChangesRequested(_) | .MrReviewWithdrawn(_) | .MrApprovals(_) | .MrInterfered(_) | .MrMergedByHand(_)
+        | .RepositoryMerged(_) | .Sorted(_) => core.outside.save(mut w, f, given, r)?
+        _ => core.work.save(mut w, f, given, r)?
+    }
+}
+
+priv fn note(db: lite.Db, event: i64, f: flow.Facts, given: core.Note) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let known: Vec<str> = [core.SWARM.clone()]
+    for role in core.EMPLOYEES { known.push(role.clone()) }
+    core.need_role(given.role, known)?
+    core.need(!given.text.trim().is_empty(), "a note needs a text")?
+    let _ = store.save.insert(db, "note", [
+        ("id", .Int(event))
+        ("ticket", .Int(f.ticket.id))
+        ("text", lite.text(given.text))
+        ("role", lite.text(given.role))
+        ("employee", lite.maybe_text(given.employee))
+    ])?
+}
+
+/// The latest version of main.
+pub fn main_is(db: lite.Db, event: i64, sha: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let _ = store.save.insert(db, "main_version", [("id", .Int(event)), ("sha", lite.text(sha))])?
+}
+
+priv fn cancel(mut w: board.step.Writer, f: flow.Facts, given: core.Cancel) fails { board.Refused, core.NotAllowed } {
+    core.need_role(given.role, [core.OWNER.clone(), core.PRODUCT_MANAGER.clone()])?
+    core.need(f.ticket.level != .Task, "a task is only cancelled together with a new plan")?
+    core.need_open(f)?
+    let merged = f.ever_merged.clone()
+    if f.ticket.level == .Epic && !merged.is_empty() && !given.knows_what_stays {
+        merged.sort()
+        let verb = if merged.len() == 1 { "is" } else { "are" }
+        let stays = "${std.text.join(merged, " and ")} of epic ${f.ticket.id} $verb in main already"
+        fail core.not_allowed("$stays, and that stays when it's cancelled. Tell the human first, and then cancel it")
+    }
+    w.hands_in(f.ticket, "cancel", board.Result { role: .Some(given.role.clone()), text: given.text.clone(), ..core.nothing() })?
+}
+
+priv fn reorder(db: lite.Db, event: i64, given: core.Reorder) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let now: Vec<(i64, i64)> = []
+    for epic in given.epics {
+        let row = db.rows("SELECT priority FROM ticket WHERE id = ? AND level = 'epic'", [.Int(epic)])?
+        if !row.is_empty() && !now.any({ one => one.1 == epic }) { now.push((row[0].int(0), epic)) }
+    }
+    let new = reordered(given, now)?
+    now.sort_by { a, b => a.0.cmp(b.0) }
+    let _ = store.save.insert(db, "reorder", [
+        ("id", .Int(event))
+        ("role", lite.text(given.role))
+        ("old_order", .Text(store.lists.of_ints([one.1 for one in now])))
+        ("new_order", .Text(store.lists.of_ints([one.1 for one in new])))
+    ])?
+    for one in new { store.given.place(db, one.1, one.0)? }
+}
+
+/// The epics in their new order, each after the place that it gets. They share the places that they had.
+/// `now`: those of them that there are, each after its place until then.
+pub fn reordered(given: core.Reorder, now: Vec<(i64, i64)>) -> Vec<(i64, i64)> fails { core.NotAllowed } {
+    core.need_role(given.role, [core.OWNER.clone(), core.PRODUCT_MANAGER.clone()])?
+    let epics: Vec<i64> = []
+    for epic in given.epics { if !epics.contains(epic) { epics.push(epic) } }
+    let wrong = ["epic $epic is in the order twice" for epic in epics if [one for one in given.epics if one == epic].len() > 1]
+    for epic in epics { if !now.any({ one => one.1 == epic }) { wrong.push("ticket $epic isn't an epic") } }
+    core.none_of(move wrong)?
+    let places = [one.0 for one in now]
+    places.sort()
+    [(places[at], epics[at]) for at in 0..epics.len()]
+}
+
+// ---- what a model decided -------------------------------------------------------------------------------------------
+
+/// What a model was asked. `names`: of the transitions. `comment`: the one that it's about, if any.
+pub struct Asked { pub visit: i64, pub about: i64, pub names: Vec<str>, pub comment: Option<i64> = .None, pub is_answered: bool = false }
+
+priv fn asked(db: lite.Db, given: core.LlmAnswer) -> Option<Asked> needs { lite.Sqlite } fails { lite.Refused } {
+    let there = store.asked.question(db, given.question, given.ticket)?
+    if there.is_empty() { return .None }
+    .Some(Asked {
+        visit: there[0].int(0)
+        about: there[0].int(1)
+        names: store.lists.texts(there[0].text(2))
+        comment: there[0].maybe_int(3)
+        is_answered: store.asked.is_answered(db, given.question)?
+    })
+}
+
+/// `asked`: None: no such question was asked about this ticket.
+pub fn answered(mut w: board.step.Writer, f: flow.Facts, given: core.LlmAnswer, asked: Option<Asked>) fails { board.Refused, core.NotAllowed } {
+    let (ticket, number) = (given.ticket, given.question)
+    let .Some(question) = asked else { fail core.not_allowed("there is no question $number about ticket $ticket for a model") }
+    core.need(!question.is_answered, "question $number was answered already")?
+    let fits = question.names.len() == given.answers.len()
+    for one in given.answers { if !question.names.contains(one.0) { fits = false } }
+    let said = std.text.join(["'${one.0}': ${if one.1 { "True" } else { "False" }}" for one in given.answers], ", ")
+    core.need(fits, "asked about ${std.text.join(question.names, ", ")}, but the answer is {$said}")?
+    core.need(question.comment.is_some() || !given.asks, "question $number isn't about a comment that asks something")?
+    w.does(.Said(w.id, board.Answer { question: number, ticket, visit: question.visit, about: question.about, said: given.answers.clone() }))?
+    if question.comment is .Some(comment) { says_of(mut w, comment, given)? }
+    if f.ticket.visit != question.visit || f.about != question.about { return }
+    let (is_asked, wants) = (false, false)
+    for one in given.answers {
+        for name in board.facts.ON_MERGE_REQUEST {
+            if one.0 == name {
+                is_asked = true
+                if one.1 { wants = true }
+            }
+        }
+    }
+    if is_asked { sort_comments(mut w, f, given, wants)? }
+}
+
+/// What a model said about this one alone. It stays true, also when the rest of the answer comes too late.
+priv fn says_of(mut w: board.step.Writer, comment: i64, given: core.LlmAnswer) fails { board.Refused } {
+    let its = [(one.kind.clone(), one.size.is_none()) for one in w.rows.requests if one.id == comment]
+    if its.is_empty() { return }
+    if its[0].0 == "comment" { w.does(.RequestAsks(comment, given.asks))? } else if its[0].1 { w.does(.RequestSized(comment, .Some(given.size ?? .Unclear)))? }
+}
+
+/// Each new comment for itself. `wants`: whether any of them wants a change. What was sorted before stays so.
+priv fn sort_comments(mut w: board.step.Writer, f: flow.Facts, given: core.LlmAnswer, wants: bool) fails { board.Refused } {
+    for comment in f.requests {
+        if f.small.contains(comment.id) { continue }
+        let (size, is_none) = (given.size, !wants)
+        for one in given.sizes {
+            if one.0 == comment.id {
+                size = one.1
+                if one.1.is_none() { is_none = true }
+            }
+        }
+        w.does(if is_none { .RequestIs(comment.id, "no_change") } else { .RequestSized(comment.id, size) })?
+    }
+}
+
+// ---- for the chat ---------------------------------------------------------------------------------------------------
+
+/// Saves what you wrote about this ticket as what it waits for. None: it waits for nothing that you could settle.
+pub fn settle(db: lite.Db, event: i64, ticket: i64, text: str, id: str) -> Option<core.Use> needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let .Some(use) = core.waiting.use_of(db, ticket)? else { return .None }
+    let f = core.loaded(db, use.ticket, [])?
+    let (id, ticket, role, text) = (id.clone(), use.ticket, core.OWNER.clone(), text.clone())
+    let given: core.Input = match use.used_as {
+        .Agreement => .Agree(core.Agree { id, ticket, text })
+        .Approval => .Approval(core.Approval { id, ticket, role, text })
+        .Answer => if f.ticket.kind == .Wait { .WaitOver(core.WaitOver { id, ticket, role, text }) } else { .Reply(core.Reply { id, ticket, role, text }) }
+    }
+    about(db, event, use.ticket, given, core.no_repositories())?
+    .Some(use)
+}
+
+/// You are asked, and want this role to answer it instead. The event is that of what led to it.
+pub fn pass_on(db: lite.Db, event: i64, ticket: i64, to: str, text: str) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let given = core.PassOn { id: "", ticket, role: core.OWNER.clone(), to: to.clone(), text: text.clone() }
+    about(db, event, ticket, .PassOn(given), core.no_repositories())?
+}
+
+/// What the swarm says under the news with this number, there where that is from. The loop sends it, once.
+pub fn reply(db: lite.Db, event: i64, id: str, epic: i64, to: i64, text: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let row = db.rows("SELECT repository FROM change_request WHERE epic = ? AND news = ?", [.Int(epic), .Int(to)])?
+    let payload: Vec<(str, lite.Val)> = [("ticket", .Int(epic)), ("to", .Int(to)), ("text", lite.text(text))]
+    if !row.is_empty() && row[0].maybe_text(0) is .Some(name) { payload.push(("repository", .Text(name))) }
+    store.save.post(db, event, id, "reply", payload)?
+}

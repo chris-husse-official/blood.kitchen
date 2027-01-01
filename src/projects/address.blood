@@ -1,0 +1,168 @@
+/// The addresses of repositories: where they are, and whether a password is in them.
+namespace projects.address
+
+/// Why nothing can be there, and what to do about it.
+@derive(Eq, Show)
+pub struct No { pub why: str, pub how: str }
+
+pub fn No.said(n: No) -> str { "${n.why}. ${n.how}" }
+
+const UNKNOWN: str = "it isn't the address of a Git repository"
+
+pub fn is_folder(address: str) -> bool { !repo.is_address(address) || std.text.lower(address).starts_with("file:") }
+
+/// None: a project can be there.
+pub fn wrong(address: str) -> Option<No> { if is_folder(address) { .Some(only_remotes()) } else { unsafe_one(address) } }
+
+pub fn only_remotes() -> No {
+    No {
+        why: "a local folder can't be a project"
+        how: "Push it to a remote, such as GitHub or a server of your own, and give the address there"
+    }
+}
+
+/// What was given isn't repeated, since it can have a password in it.
+pub fn unsafe_one(address: str) -> Option<No> {
+    let .Some(secret) = has_secret(address) else {
+        return .Some(No { why: UNKNOWN.clone(), how: "Give it as `git clone` takes it" })
+    }
+    if !secret { return .None }
+    .Some(No {
+        why: "there is a password in it, which agents could read, so leave the password out"
+        how: "Outside of GitHub, your machine's SSH access is used"
+    })
+}
+
+/// Whether a password is in it, or a token in place of the name. None: it can't be read as an address.
+pub fn has_secret(address: str) -> Option<bool> {
+    let text = ""
+    for c in address.chars() {
+        if text.is_empty() && c <= 32 || c == '\t' || c == '\n' || c == '\r' { continue }
+        text.push(std.text.from_scalar(c))
+    }
+    let (scheme, rest) = parts(text)
+    if !rest.starts_with("//") { return .Some(false) }
+    let end: u64 = 2
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let host = rest[2..end].clone()
+    if !can_be_host(host) { return .None }
+    let .Some(at) = last(host, '@') else { return .Some(false) }
+    .Some(scheme == "http" || scheme == "https" || host[0..at].contains(":"))
+}
+
+priv fn parts(text: str) -> (str, str) {
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) != ':' {
+        let c = text.byte(i)
+        let is_letter = std.text.is_ascii_alpha(c)
+        if !(is_letter || i > 0 && (std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '.')) { return ("", text.clone()) }
+        i += 1
+    }
+    if i == 0 || i == text.len() { return ("", text.clone()) }
+    (std.text.lower(text[0..i]), text[i + 1..text.len()].clone())
+}
+
+priv fn last(text: str, c: u8) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+/// Signs that some programs read as one of `/?#@:`, so nobody could say where the host ends.
+const DOUBTFUL: [u32; 19] = [
+    0x2047, 0x2048, 0x2049, 0x2100, 0x2101, 0x2105, 0x2106, 0x2a74, 0xfe13, 0xfe16, 0xfe55, 0xfe56, 0xfe5f, 0xfe6b, 0xff03
+    0xff0f, 0xff1a, 0xff1f, 0xff20
+]
+
+priv fn can_be_host(host: str) -> bool {
+    if host.contains("[") != host.contains("]") { return false }
+    for c in host.chars() { for one in DOUBTFUL { if c == one { return false } } }
+    if !host.contains("[") { return true }
+    let from: u64 = if last(host, '@') is .Some(at) { at + 1 } else { 0 }
+    let there = host[from..host.len()].clone()
+    if !there.starts_with("[") { return false }
+    let cut = std.text.split_once(there[1..there.len()], "]") ?? return false
+    let (inner, port) = (cut.before.clone(), cut.after.clone())
+    if !port.is_empty() && !port.starts_with(":") { return false }
+    if inner.starts_with("v") || inner.starts_with("V") { return is_future(inner) }
+    is_ip6(inner)
+}
+
+/// `v1.…`, of versions that nobody has made yet.
+priv fn is_future(text: str) -> bool {
+    let i: u64 = 1
+    while i < text.len() && std.text.is_ascii_hexdigit(text.byte(i)) { i += 1 }
+    i > 1 && i + 1 < text.len() && text.byte(i) == '.'
+}
+
+priv fn is_ip6(text: str) -> bool {
+    let pure = text.clone()
+    if text.contains("%") {
+        let cut = std.text.split_once(text, "%") ?? return false
+        if cut.after.is_empty() || cut.after.contains("%") { return false }
+        pure = cut.before.clone()
+    }
+    let groups = [one.clone() for one in std.text.split(pure, ":")]
+    if groups.len() < 3 { return false }
+    let tail = groups[groups.len() - 1].clone()
+    if tail.contains(".") {
+        if !is_ip4(tail) { return false }
+        groups[groups.len() - 1] = "0"
+        groups.push("0")
+    }
+    if groups.len() > 9 { return false }
+    let empty: u64 = 0
+    for i in 0..groups.len() {
+        if groups[i].is_empty() {
+            // only `::` has one, which can also be at the start or at the end
+            if i > 0 && i + 1 < groups.len() { empty += 1 }
+            continue
+        }
+        if groups[i].len() > 4 { return false }
+        for k in 0..groups[i].len() { if !std.text.is_ascii_hexdigit(groups[i].byte(k)) { return false } }
+    }
+    if empty > 1 { return false }
+    let first = groups[0].is_empty()
+    let end = groups[groups.len() - 1].is_empty()
+    if empty == 0 { return groups.len() == 8 && !first && !end }
+    if first && !groups[1].is_empty() || end && !groups[groups.len() - 2].is_empty() { return false }
+    let there: u64 = 0
+    for one in groups { if !one.is_empty() { there += 1 } }
+    there < 8
+}
+
+priv fn is_ip4(text: str) -> bool {
+    let all = [one.clone() for one in std.text.split(text, ".")]
+    if all.len() != 4 { return false }
+    for one in all {
+        if one.is_empty() || one.len() > 3 || one.len() > 1 && one.byte(0) == '0' { return false }
+        let number: u64 = 0
+        for i in 0..one.len() {
+            if !std.text.is_ascii_digit(one.byte(i)) { return false }
+            number = number * 10 + (one.byte(i) - '0').to_u64()
+        }
+        if number > 255 { return false }
+    }
+    true
+}
+
+/// Without anything in it that could be a secret: whoever is named before the host of a web address, any other password,
+/// and all that comes after the path.
+pub fn shown(address: str) -> str {
+    let is_fine = has_secret(address) == .Some(false) && !has_late_at(address)
+    let clean = if is_fine { address.clone() } else { projects.settings.without_secret(address) }
+    let end: u64 = 0
+    while end < clean.len() && clean.byte(end) != '?' && clean.byte(end) != '#' { end += 1 }
+    projects.secrets.without(if end < clean.len() { "${clean[0..end + 1]}***" } else { clean })
+}
+
+/// Whether there is an `@` behind the host. A password with a `/` or a `?` in it looks like that.
+priv fn has_late_at(address: str) -> bool {
+    let cut = std.text.split_once(address, "//") ?? return false
+    let host: u64 = 0
+    while host < cut.after.len() && cut.after.byte(host) != '/' && cut.after.byte(host) != '?' && cut.after.byte(host) != '#' { host += 1 }
+    last(cut.after, '@') is .Some(at) && at > host
+}

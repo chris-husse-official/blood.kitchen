@@ -1,0 +1,119 @@
+/// What people did to the merge requests, as the core gets it.
+namespace run
+
+/// Everything after this news of one source, one after the other. `heard`: gets the last one that was dealt with. After a
+/// crash it goes on with the first that isn't saved.
+pub fn Shop.listen(s: Shop, source: str, mut heard: i64) needs { Works } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    for news in hub.MergeRequests.listen(source, heard)? {
+        let given = s.as_input(source, news)?
+        let refused = s.desk.ask({ mut o =>
+            o.core.take_news(source, news.number, given) catch {
+                core.NotAllowed { problems } => return core.NotAllowed { problems: problems.clone() }.why() // such as an approval of an epic that has gone back meanwhile
+                _ => ?
+            }
+            ""
+        })?
+        if refused != "" {
+            let there = s.desk.ask({ mut o => o.core.place(news.epic)? })?
+            let level = if there is .Some(its) { its.level.word() } else { "ticket" }
+            Voice.say("$level ${news.epic}: what came from its merge request doesn't count now. $refused")
+        }
+        s.tell_about_a_draft(news)?
+        heard = news.number
+        sys.Points.reached("news saved")
+    }
+}
+
+/// What the core gets of it. None: nothing.
+priv fn Shop.as_input(s: Shop, source: str, news: hub.News) -> Option<core.Input> needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let (id, ticket, several) = ("$source-news-${news.number}", news.epic, !s.w().has_one())
+    let repository: Option<str> = if several { .Some(news.repository.clone()) } else { .None }
+    match news.what {
+        .Comment(its) => {
+            let text = if its.lines == "" { its.text.clone() } else { "${its.lines}: ${its.text}" }
+            .Some(.MrComment(core.MrComment { id, ticket, author: its.author.clone(), text, news: .Some(news.number), repository }))
+        }
+        .ChangesRequested { author, text } => .Some(.MrChangesRequested(core.MrChangesRequested { id, ticket, author: author.clone(), text: text.clone(), news: .Some(news.number), repository }))
+        .Withdrawn { author } => .Some(.MrReviewWithdrawn(core.MrReviewWithdrawn { id, ticket, author: author.clone() }))
+        // with several, what counts is whether they are there in all of them, see `combine_approvals`
+        .Approvals(its) => if several { .None } else { .Some(.MrApprovals(core.MrApprovals { id, ticket, sha: its.commit.clone(), ok: its.ok, needed: its.needed })) }
+        .Interfered(its) => {
+            let what: core.Interfered = match its.what {
+                .Commits => .Commits
+                .Closed => .Closed
+                .BranchDeleted => .BranchDeleted
+            }
+            .Some(.MrInterfered(core.MrInterfered { id, ticket, what, by: its.by.clone(), commit: its.commit.clone(), commits: its.commits.clone(), repository }))
+        }
+        .Merged { by: .None, .. } => .None // whoever merges it for the swarm hands that in
+        .Merged { commit, by: .Some(by), head } => {
+            let is_part = several && s.desk.ask({ mut o => o.core.task(ticket)?.is_none() && !o.core.merges(ticket)?.alone })?
+            if is_part {
+                let known = s.desk.ask({ mut o => o.core.main()? })?
+                let main = s.w().main_with(news.repository, commit, known)?
+                return .Some(.RepositoryMerged(core.RepositoryMerged {
+                    id, ticket, repository: news.repository.clone(), sha: commit.clone(), by_hand: true, by: .Some(by.clone()), main: .Some(main)
+                }))
+            }
+            let passed = if head is .Some(its) { s.desk.ask({ mut o => o.core.passed_ci(ticket, its)? })? } else { false }
+            .Some(.MrMergedByHand(core.MrMergedByHand { id, ticket, by: by.clone(), commit: commit.clone(), passed_ci: passed }))
+        }
+    }
+}
+
+/// What nobody asks you about, since the task isn't in CI any more or it can't be undone.
+priv fn Shop.tell_about_a_draft(s: Shop, news: hub.News) needs { Works } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(task) = s.desk.ask({ mut o => o.core.task(news.epic)? })? else { return }
+    let name = "the draft pull request of task ${task.id}"
+    match news.what {
+        .Merged { by: .Some(by), .. } => {
+            // nobody looks at its checks any more, so the suite runs on this machine if the task still needs it
+            let there = s.desk.ask({ mut o => o.core.shown(task.id)? })?
+            if there is .Some(its) && its.commit is .Some(commit) { s.service.runs_only_here(commit) }
+            s.tell(task.id, "draft-${news.number}", "$by merged $name, which was only there for its CI. So what it has is in main without an epic.")?
+        }
+        .Interfered(its) => {
+            if its.what != .Commits || s.desk.ask({ mut o => o.core.counts_as(task.id)? })? == .Ci { return }
+            let branch = "${s.settings.branch_prefix}ci-${task.id}"
+            let what = "${its.by} pushed ${board.step.these_commits("to $name", its.commits)}"
+            s.tell(task.id, "draft-${news.number}", "$what The task doesn't need that one any more, so they aren't part of it. They stay on the branch $branch, and nobody removes them.")?
+        }
+        _ => {}
+    }
+}
+
+/// With several repositories, an epic is approved once it is in each of them that isn't merged yet. `refused`: what the core
+/// didn't take in this visit, so that it's only said once.
+pub fn Shop.combine_approvals(s: Shop, mut refused: Map<i64, (i64, str, bool)>) needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    if s.w().has_one() || s.service.on_github().is_empty() { return }
+    for epic in s.desk.ask({ mut o => o.core.open_epics()? })? {
+        let (seen, state) = s.desk.ask({ mut o => (o.core.saved("epic-${epic.id}-seen")?, o.core.counts_as(epic.id)?) })?
+        if state != .Ci && state != .Release { continue }
+        let .Some(its) = seen else { continue }
+        let .Some(commit) = its.maybe_text("commit") else { continue }
+        let (left, waits, visit, there) = s.desk.ask({ mut o =>
+            (o.core.merges(epic.id)?.left, o.core.waits_for_colleagues(epic.id)?, o.core.visit(epic.id)?, o.core.approved_there(epic.id)?)
+        })?
+        let names = [name.clone() for name in left if s.service.is_on_github(name)]
+        let known: Vec<hub.Approvals> = []
+        for name in names { if hub.MergeRequests.approved(name, epic.id)? is .Some(one) && one.commit == s.w().commit_in(commit, name)? { known.push(one.clone()) } }
+        let ok = known.all { one => one.ok }
+        if known.is_empty() || ok && known.len() < names.len() { continue }
+        let needed = known.any { one => one.needed }
+        if !needed && !waits { continue }
+        if there is .Some(before) && before.sha == commit && before.ok == ok { continue }
+        if refused.get_view(epic.id) is .Some(before) && before.0 == visit && before.1 == commit && before.2 == ok { continue }
+        let why = s.desk.ask({ mut o =>
+            let id = "approvals-${epic.id}-${o.core.last_event()?}"
+            let _ = o.hand_in(.MrApprovals(core.MrApprovals { id, ticket: epic.id, sha: commit.clone(), ok, needed })) catch {
+                core.NotAllowed { problems } => return core.NotAllowed { problems: problems.clone() }.why()
+                _ => ?
+            }
+            ""
+        })?
+        if why == "" { sys.Points.reached("approvals saved") } else {
+            refused.insert(epic.id, (visit, commit.clone(), ok))
+            Voice.say("epic ${epic.id}: what came from its merge requests doesn't count now. $why")
+        }
+    }
+}

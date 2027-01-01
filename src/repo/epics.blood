@@ -1,0 +1,307 @@
+/// How epics follow main: from their beginning, over every new version of it, until they are merged or cancelled.
+///
+/// No agent is needed for any of this. Like the worktree manager, it keeps no state but what is in the central copy.
+namespace repo
+
+/// With the number of a finding: the product manager's solution of its conflict.
+pub const SOLVED: str = "refs/swarm/solved/"
+
+@derive(Eq, Show)
+pub struct BroughtIn {
+    /// The epic with main in it. None: there are conflicts.
+    pub commit: Option<str>
+    pub tree: Option<str>
+    /// Where the epic's branch was.
+    pub onto: str
+    /// The names as Git has them, after the repository's when there are several.
+    pub conflicts: Vec<str>
+    /// Its commits are new ones, on top of main.
+    pub replayed: bool
+}
+
+@derive(Eq, Show)
+pub struct Misfits {
+    /// The version that the epic's branch doesn't have, as agents can look it up.
+    pub main: str
+    pub files: Vec<str>
+    /// The commands that show a file of it.
+    pub shows: Vec<str>
+}
+
+/// A task, by its title. `repository`: the project's first one when it's empty.
+pub struct Built { pub title: str, pub repository: str = "" }
+
+/// How main takes in what has passed: as it is, or with a merge commit.
+@derive(Copy, Eq, Show)
+pub enum Landing { Rebase, Commit }
+
+pub struct Epics { pub worktrees: Worktrees }
+
+pub fn Epics.new(worktrees: Worktrees) -> Epics { Epics { worktrees: worktrees.clone() } }
+
+// ---- before anything is built ---------------------------------------------------------------------------------------
+
+/// The commit that the epic is now, in a folder of its own. It has the latest main, as long as nobody has built anything.
+///
+/// What the product manager has changed before is put on top of a newer main. If that doesn't fit in one of the
+/// repositories, the branch stays as it was in all of them, `misfits` names the files, and the conflict comes up again when
+/// main is brought in.
+pub fn Epics.begin(e: Epics, epic: i64) -> str needs { Here } fails { Failed } {
+    e.starts_from(epic, e.main()?)? // that is fetched before the lock, since a service can take long to answer
+    e.worktrees.take(epic)?
+    e.worktrees.tip(epic)?
+}
+
+priv fn Epics.starts_from(e: Epics, epic: i64, main: str) needs { Here } fails { Failed } {
+    let w = e.worktrees
+    w.central().lock.take()
+    defer w.central().lock.give()
+    if w.central().commit(w.central().epic(epic))?.is_none() { return w.goes_to(epic, .None, main)? }
+    let tip = w.tip(epic)?
+    if w.versions.contains(tip, main)? { return }
+    let theirs = w.parts(main)?
+    let new: Vec<Part> = []
+    for one in w.parts(tip)? {
+        let .Some(moved) = on_newer(w.one(one.name).central, epic, one.id, its(theirs, one.name))? else { return }
+        new.push(Part { name: one.name.clone(), id: moved })
+    }
+    w.goes_to(epic, .Some(tip.clone()), w.together(epic, tip, new)?)?
+}
+
+/// Where the epic doesn't fit on main as it was fetched last. None: it does, or it has it already.
+pub fn Epics.misfits(e: Epics, epic: i64) -> Option<Misfits> needs { Here } fails { Failed } {
+    let main = e.last_main()? ?? fail Failed.Git { why: "main was never fetched" }
+    let there = e.bring_in(epic, main, .None)?
+    if there.commit.is_some() { return .None }
+    let files = [sys.shown(name) for name in there.conflicts]
+    .Some(Misfits { main: e.worktrees.called(main, files)?, shows: e.worktrees.shows(main, files)?, files })
+}
+
+/// The latest one, of all repositories.
+pub fn Epics.main(e: Epics) -> str needs { Here } fails { Failed } {
+    e.worktrees.sync()?
+    e.last_main()? ?? fail Failed.Git { why: "main couldn't be fetched" }
+}
+
+/// As it was fetched last. None: it never was.
+pub fn Epics.last_main(e: Epics) -> Option<str> needs { Here } fails { Failed } { e.worktrees.main()? }
+
+// ---- bringing in main -----------------------------------------------------------------------------------------------
+
+/// The epic with this version of main, in all repositories or in none. No branch is moved, that's `Worktrees.advance`.
+/// `version`: that of one of its tasks instead, to test it.
+///
+/// Its commits are replayed on main. Once main was merged into it, that would bring the conflicts of then up again, so main
+/// is merged from then on. A version that doesn't fit is kept, since it comes in with a task later.
+pub fn Epics.bring_in(e: Epics, epic: i64, base: str, version: Option<str>) -> BroughtIn needs { Here } fails { Failed } {
+    let w = e.worktrees
+    let tip = if version is .Some(one) { one.clone() } else { w.tip(epic)? }
+    let theirs = w.parts(base)?
+    let new: Vec<Part> = []
+    let conflicts: Vec<str> = []
+    let replayed = false
+    for one in w.parts(tip)? {
+        let central = w.one(one.name).central
+        let found = with_main(central, epic, one.id, its(theirs, one.name))?
+        if found.commit is .Some(commit) { new.push(Part { name: one.name.clone(), id: commit.clone() }) } else {
+            for file in found.conflicts { conflicts.push("${central.before}$file") }
+        }
+        if found.replayed { replayed = true }
+    }
+    if new.len() < w.each.len() {
+        w.keep(epic, base)?
+        return BroughtIn { commit: .None, tree: .None, onto: tip, conflicts, replayed: false }
+    }
+    let commit = w.together(epic, tip, new)?
+    BroughtIn { tree: .Some(w.versions.content(commit)?), commit: .Some(commit), onto: tip, conflicts: [], replayed }
+}
+
+// ---- conflicts in protected files -----------------------------------------------------------------------------------
+
+/// The epic's folder with this version of main merged into the files, and the conflicts in them.
+pub fn Epics.solve(e: Epics, epic: i64, base: str) -> Checkout needs { Here } fails { Failed } {
+    let w = e.worktrees
+    let theirs = w.parts(base)?
+    let trees: Vec<Part> = []
+    let conflicts: Vec<str> = []
+    for one in w.parts(w.tip(epic)?)? {
+        let central = w.one(one.name).central
+        let merged = central.merge_trees(one.id, its(theirs, one.name), "")?
+        trees.push(Part { name: one.name.clone(), id: merged.tree.clone() })
+        for file in merged.conflicts { conflicts.push(central.shown(file)) }
+    }
+    Checkout { conflicts, ..w.with_merge(epic, w.versions.of_trees(trees)?, base)? }
+}
+
+/// Why this tree doesn't solve the conflict in these files, and only that.
+pub fn Epics.refusals(e: Epics, epic: i64, base: str, tree: str, files: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let w = e.worktrees
+    let tips = w.parts(w.tip(epic)?)?
+    let theirs = w.parts(base)?
+    let wrong: Vec<str> = []
+    let marked: Vec<str> = []
+    for new in w.parts(tree)? {
+        let one = w.one(new.name)
+        let merged = one.central.merge_trees(its(tips, new.name), its(theirs, new.name), "")?
+        for file in one.with_marks(new.id, [])? { marked.push(one.central.shown(file)) }
+        for file in one.changed(merged.tree, new.id)? { if !files.contains(file) { wrong.push("$file isn't one of the protected files with a conflict. Put it back as it was") } }
+    }
+    for name in files { if marked.contains(name) { wrong.push("$name still has conflict marks. Solve the conflict and remove them") } }
+    wrong
+}
+
+/// Main merged into the epic, with the solution. It's kept, and no branch is moved: that's `advance`.
+pub fn Epics.solved(e: Epics, epic: i64, finding: i64, base: str, work: i64, employee: str, message: str, tree: str) -> str needs { Here } fails { Failed } {
+    let w = e.worktrees
+    let tip = w.tip(epic)?
+    let theirs = w.parts(base)?
+    let trees = w.parts(tree)?
+    let new: Vec<Part> = []
+    let made = store.Made { ticket: epic, work: .Some(work), employee: .Some(employee.clone()) }
+    for ours in w.parts(tip)? {
+        let central = w.one(ours.name).central
+        let its_main = its(theirs, ours.name)
+        if !w.has_one() && central.contains(ours.id, its_main)? { continue } // it has main already, so there was no conflict
+        let commit = central.save(its(trees, ours.name), [ours.id.clone(), its_main], message, made)?
+        central.sets("$SOLVED$finding", commit)?
+        new.push(Part { name: ours.name.clone(), id: commit })
+    }
+    w.together(epic, tip, new)?
+}
+
+// ---- the end --------------------------------------------------------------------------------------------------------
+
+/// All of the epic as one commit on this version of main, with the content of `commit`, which has main in it. With several
+/// repositories, that is one in each that it changes. The others are as in main. When it changes none, the first has a
+/// commit without a change. Each names only the tasks that worked there.
+///
+/// `commit` is kept, and no branch is moved: that's `Worktrees.advance`. If it's that one commit already, it stays.
+pub fn Epics.as_one(e: Epics, epic: i64, commit: str, base: str, title: str, tasks: Vec<Built>) -> str needs { Here } fails { Failed } {
+    let w = e.worktrees
+    let parts = w.parts(commit)?
+    let theirs = w.parts(base)?
+    let changed: Vec<str> = []
+    for one in parts {
+        let central = w.one(one.name).central
+        if central.tree(one.id)? != central.tree(its(theirs, one.name))? { changed.push(one.name.clone()) }
+    }
+    // one that ends up changing nothing is merged too, or it would never be over
+    if changed.is_empty() { changed.push(parts[0].name.clone()) }
+    let new = [one.clone() for one in theirs]
+    for name in changed { new = with_part(new, name, as_one(w.one(name).central, epic, its(parts, name), its(theirs, name), e.text(name, title, tasks))?) }
+    if new != parts { w.keep(epic, commit)? }
+    w.together(epic, commit, new)?
+}
+
+priv fn Epics.text(e: Epics, repository: str, title: str, tasks: Vec<Built>) -> str {
+    let first = e.worktrees.each[0].name
+    let lines: Vec<str> = [in_line(title), ""]
+    for one in tasks {
+        let is_here = if one.repository.is_empty() { repository == first } else { repository == one.repository }
+        if e.worktrees.has_one() || is_here { lines.push("- ${in_line(one.title)}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// What main becomes in this repository: the commit that passed, or a merge commit with exactly its content. All others stay
+/// as they are in `commit`. It's kept.
+pub fn Epics.to_land(e: Epics, epic: i64, commit: str, base: str, title: str, how: Landing, repository: str) -> str needs { Here } fails { Failed } {
+    let w = e.worktrees
+    let lands = commit.clone()
+    if how == .Commit {
+        let one = w.commit_in(commit, repository)?
+        let theirs = w.commit_in(base, repository)?
+        if w.has_one() || one != theirs {
+            let central = w.one(repository).central
+            let new = central.save(central.tree(one)?, [theirs, one.clone()], in_line(title), store.Made { ticket: epic })?
+            lands = w.together(epic, commit, [Part { name: repository.clone(), id: new }])?
+        }
+    }
+    w.keep(epic, lands)?
+    lands
+}
+
+/// Removes everything of an epic that is merged or cancelled, and of these tasks. Its folder is free then.
+///
+/// `known` finds what is left by its branches, so those go last.
+pub fn Epics.end(e: Epics, epic: i64, tasks: Vec<i64>) needs { Here } fails { Failed } {
+    let w = e.worktrees
+    for task in tasks { w.drop_task(task)? }
+    w.release(epic)?
+    w.versions.drop_kept(epic)?
+    w.versions.remove(w.central().epic(epic))?
+    for one in w.each { end_in(one.central, epic)? }
+}
+
+/// Those that have a branch or a folder.
+pub fn Epics.known(e: Epics) -> Vec<i64> needs { Here } fails { Failed } {
+    let found = e.worktrees.epics()?
+    for one in e.worktrees.each { found.append_move(one.central.numbered(one.central.epic(0))?) }
+    found.sort()
+    found.dedup()
+    found
+}
+
+// ---- the same in one of the repositories, with its own commits ------------------------------------------------------
+
+/// What was changed before anything was built, on this version of main. None: it doesn't fit, or something is built already.
+priv fn on_newer(c: Central, epic: i64, tip: str, main: str) -> Option<str> needs { Here } fails { Failed } {
+    if c.contains(tip, main)? { return .Some(tip.clone()) }
+    let since = c.commits(main, tip)?
+    for one in since { if one.ticket() != .Some(epic) || one.parents.len() != 1 { return .None } }
+    replay(c, since, main)?.commit
+}
+
+priv fn with_main(c: Central, epic: i64, tip: str, base: str) -> BroughtIn needs { Here } fails { Failed } {
+    if c.contains(tip, base)? { return BroughtIn { commit: .Some(tip.clone()), tree: .Some(c.tree(tip)?), onto: tip.clone(), conflicts: [], replayed: false } }
+    let since = c.commits(base, tip)?
+    let merged = c.merge_trees(tip, base, "")?
+    let there = BroughtIn { commit: .None, tree: .None, onto: tip.clone(), conflicts: merged.conflicts.clone(), replayed: false }
+    if has_main_inside(c, since, base)? {
+        if !merged.conflicts.is_empty() { return there }
+        let commit = c.save(merged.tree, [tip.clone(), base.clone()], "Bring in main", store.Made { ticket: epic })?
+        return BroughtIn { commit: .Some(commit), tree: .Some(merged.tree.clone()), ..there }
+    }
+    let replayed = replay(c, since, base)?
+    if replayed.commit is .Some(commit) { return BroughtIn { commit: .Some(commit.clone()), tree: .Some(c.tree(commit)?), onto: tip.clone(), conflicts: [], replayed: true } }
+    // whoever solves it gets both sides at once, so those are the files that count
+    if there.conflicts.is_empty() { there.conflicts = replayed.conflicts.clone() }
+    there
+}
+
+/// Whether a version of main was merged into one of these commits.
+priv fn has_main_inside(c: Central, since: Vec<Commit>, base: str) -> bool needs { Here } fails { Failed } {
+    for one in since { for i in 1..one.parents.len() { if c.contains(base, one.parents[i])? { return true } } }
+    false
+}
+
+/// Without a commit, one of them has conflicts in these files.
+priv struct Replayed { commit: Option<str>, conflicts: Vec<str> }
+
+/// These commits, of which the newest is the first, one after the other on top of another one.
+priv fn replay(c: Central, commits: Vec<Commit>, onto: str) -> Replayed needs { Here } fails { Failed } {
+    let tip = onto.clone()
+    for i in 0..commits.len() {
+        let one = commits[commits.len() - 1 - i]
+        let merged = c.merge_trees(tip, one.id, one.parents[0])?
+        if !merged.conflicts.is_empty() { return Replayed { commit: .None, conflicts: merged.conflicts.clone() } }
+        let message = c.message(one.id)?
+        tip = if one.made is .Some(made) { c.save_as(merged.tree, [tip.clone()], message, made)? } else { c.commit_tree(merged.tree, [tip.clone()], message, one.author, .None)? }
+    }
+    Replayed { commit: .Some(tip), conflicts: [] }
+}
+
+priv fn as_one(c: Central, epic: i64, commit: str, base: str, said: str) -> str needs { Here } fails { Failed } {
+    let tree = c.tree(commit)?
+    let made = store.Made { ticket: epic, fixes: c.fixes(base, commit)? }
+    let message = c.message_of(tree, said, made)?
+    let there = c.about(commit)?
+    if there.parents == [base.clone()] && there.made == .Some(made.clone()) && c.message(commit)? == message { return commit.clone() }
+    c.save_as(tree, [base.clone()], message, made)?
+}
+
+priv fn end_in(c: Central, epic: i64) needs { Here } fails { Failed } {
+    for ref in c.refs(SOLVED)? { if c.about(ref)?.ticket() == .Some(epic) { c.drop(ref)? } }
+    c.drop_kept(epic)?
+    if c.commit(c.epic(epic))?.is_some() { c.drop(c.epic(epic))? }
+}

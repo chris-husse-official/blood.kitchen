@@ -1,0 +1,156 @@
+/// A model decides what your message means for a ticket: when it's asked on a whole swarm, and what happens when there is no
+/// answer.
+namespace tests.whole_decisions
+
+const HAND_IN: str = tests.under.HAND_IN
+const SWARM: str = "swarm"
+const LIMIT: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+const BUILDS: str = "echo one > one\n$HAND_IN"
+
+/// Your message, with what the model answers: one for each try.
+priv fn doubted(text: str, answers: Vec<str>) -> str { "$text\n\n${tests.detours.says(answers)}" }
+
+/// What the model was asked, each time.
+priv fn asked(u: tests.under.Under, epic: i64) -> Vec<str> needs { tests.under.Needed } { [tests.under.asked_in(one)[0].clone() for one in u.files_of(epic, SWARM)] }
+
+priv fn questions(u: tests.under.Under) -> Vec<str> needs { tests.under.Needed } { tests.local.jobs(u.docker()).filter { one => one.contains(" question-") } }
+
+@tag("slow")
+test "its answer counts and costs" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", doubted("Looks good, but drop the story.", ["{\"agreed\": false}"]))
+            u.until_quiet()
+            assert u.ends(epic, SWARM) == ["handed_in"] && u.state(epic) == "backlog"
+            u.you("#$epic", "Yes, build it like that.")
+            u.until() { u.state(epic) != "backlog" }
+            let all = asked(u, epic)
+            assert all.len() == 2 && all[0].contains("drop the story") && all[1].contains("Yes, build it")
+            let rows = u.all("SELECT employee, provider, model, effort, cost, question IS NOT NULL FROM run WHERE ticket = $epic AND role = 'swarm'")
+            assert rows == ["swarm|scripted|one|low|0.25|1", "swarm|scripted|one|low|0.25|1"]
+        }
+        u.close()
+    }? } }
+}
+
+/// The first answer comes too late, whenever it comes.
+@tag("slow")
+test "no, wait: that stops what is being decided" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", doubted("Yes", ["wait"]))
+            u.until_held()
+            u.you("#$epic", doubted("No, wait", ["{\"agreed\": false}"]))
+            u.until() { u.ends(epic, SWARM) == ["interrupted", "handed_in"] }
+            u.lets_go()
+            u.until_quiet()
+            assert u.ends(epic, SWARM) == ["interrupted", "handed_in"] && u.state(epic) == "backlog"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "questions at once have one container and a folder each" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let (first, second) = (u.written(), u.written())
+            for epic in [first, second] { u.you("#$epic", doubted("Yes", ["wait"])) }
+            let folder = std.path.join(u.t.home.of.thinker(), "swarm")
+            u.until() { questions(u).len() == 2 }
+            let folders = sys.names_in(folder) ?? []
+            assert folders.len() == 2 && u.containers("thinker") == ["thinker"]
+            for one in folders { assert questions(u).any { job => job.contains(" $one ") } }
+            u.lets_go()
+            u.until_quiet()
+            assert (sys.names_in(folder) ?? ["it's gone"]).is_empty() && u.containers("thinker") == ["thinker"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an image that can't be built is a failed try" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let line = projects.settings.usual_tools().base.clone()
+            tests.local.refuses(u.docker(), line)
+            let epic = u.written()
+            u.you("#$epic", "Yes")
+            u.until_quiet()
+            assert u.ends(epic, SWARM) == ["failed"] && u.state(epic) == "backlog"
+            std.test.assert_eq_str("why", u.one("SELECT why FROM run WHERE ticket = $epic AND role = 'swarm'"), "the image of the agents can't be built: $line: not found")
+            tests.local.refuses(u.docker(), "")
+            u.moves_clock(6)
+            u.until() { u.state(epic) != "backlog" }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "after three failures you are told, and the next start tries it again" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", doubted("Yes", ["maybe", "maybe", "maybe", "maybe", "{\"agreed\": true}"]))
+            for tries in 1u64..4u64 {
+                u.until_quiet()
+                assert u.ends(epic, SWARM).len() == tries && u.ends(epic, SWARM).all({ one => one == "failed" })
+                u.moves_clock(6)
+            }
+            u.until_quiet()
+            assert u.ends(epic, SWARM).len() == 3 && u.state(epic) == "backlog"
+            let said = std.text.join(u.t.said(), "\n").split("for you: ").filter { one => one.contains("couldn't decide") }
+            assert said.len() == 1 && said[0].contains("epic $epic") && said[0].contains("maybe")
+            u.starts_again()
+            u.until() { u.ends(epic, SWARM) == ["failed", "failed", "failed", "failed"] }
+            u.until_quiet()
+            u.moves_clock(6)
+            u.until() { u.state(epic) != "backlog" }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a usage limit is no failure of a decision" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.written()
+            u.you("#$epic", doubted("Yes", [LIMIT, "{\"agreed\": true}"]))
+            u.until_quiet()
+            assert u.ends(epic, SWARM) == ["interrupted"] && u.state(epic) == "backlog"
+            assert u.t.told().len() == 1 && u.t.told()[0].contains("is used up")
+            u.moves_clock(20)
+            u.until() { u.state(epic) != "backlog" }
+            assert !u.ends(epic, SWARM).contains("failed")
+        }
+        u.close()
+    }? } }
+}
+
+/// And a model that says no leaves the ticket blocked.
+@tag("slow")
+test "an answer of a colleague is decided too" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let no = doubted("Let me check with Ada", ["{\"answered\": false}"]).replace("\n", "\\n")
+            let lead = "swarm answer \"$$(printf %b '$no')\"\nnext run\nswarm answer Blue\nnext run\n${tests.under.APPROVE}"
+            let task = u.task_of([("coder", "swarm ask dev_lead Which\nnext run\n$BUILDS"), ("dev_lead", lead)])
+            u.until() { u.ends(task) == ["asked", "handed_in"] }
+            let all = u.ends(task, SWARM)
+            assert all.len() >= 2 && all[0] == "handed_in" && all[1] == "handed_in"
+        }
+        u.close()
+    }? } }
+}

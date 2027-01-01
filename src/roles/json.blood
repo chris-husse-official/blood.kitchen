@@ -1,0 +1,163 @@
+/// JSON that an agent has written: what is wrong with it, and in which line, in the words that agents know from
+/// other tools.
+namespace roles.json
+
+struct Mistake { at: u64, what: str }
+
+/// Deeper than this, nobody has written it by hand.
+const DEEP: u64 = 500
+
+/// Its value, or what is wrong with the text.
+pub fn read(text: str) -> std.json.Value fails { run.Refused } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail run.refused("it isn't valid JSON${where_it_is_wrong(text)}")
+    }
+}
+
+priv fn where_it_is_wrong(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    try {
+        if text.starts_with("\u{feff}") { fail Mistake { at: 0, what: "Unexpected UTF-8 BOM (decode using utf-8-sig)" } }
+        let at = after_space(bytes, value(bytes, after_space(bytes, 0), 0)?)
+        if at < bytes.len() { fail Mistake { at, what: "Extra data" } }
+        ""
+    } catch { Mistake { at, what } => {
+        if what.is_empty() { return "" }
+        let line: u64 = 1
+        for i in 0..at { if bytes[i] == '\n' { line += 1 } }
+        ", in line $line: $what"
+    } }
+}
+
+priv fn after_space(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\n' || bytes[at] == '\r' || bytes[at] == '\t') { at += 1 }
+    at
+}
+
+priv fn has(bytes: [u8], at: u64, sign: u8) -> bool { at < bytes.len() && bytes[at] == sign }
+
+/// Each of these gives back where it ends.
+priv fn value(bytes: [u8], at: u64, depth: u64) -> u64 fails { Mistake } {
+    if depth > DEEP { fail Mistake { at, what: "" } }
+    if has(bytes, at, '"') { return string(bytes, at)? }
+    if has(bytes, at, '{') { return group(bytes, at, depth)? }
+    if has(bytes, at, '[') { return list(bytes, at, depth)? }
+    for word in ["null", "true", "false", "NaN", "Infinity", "-Infinity"] {
+        let its = std.bytes.of_str(word)
+        if at + its.len() <= bytes.len() && bytes[at..at + its.len()] == its { return at + its.len() }
+    }
+    number(bytes, at)?
+}
+
+priv fn digits(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+    at
+}
+
+priv fn number(bytes: [u8], from: u64) -> u64 fails { Mistake } {
+    let at = if has(bytes, from, '-') { from + 1 } else { from }
+    let end = if has(bytes, at, '0') { at + 1 } else { digits(bytes, at) }
+    if end == at { fail Mistake { at: from, what: "Expecting value" } }
+    if has(bytes, end, '.') && digits(bytes, end + 1) > end + 1 { end = digits(bytes, end + 1) }
+    if has(bytes, end, 'e') || has(bytes, end, 'E') {
+        let its = if has(bytes, end + 1, '-') || has(bytes, end + 1, '+') { end + 2 } else { end + 1 }
+        if digits(bytes, its) > its { end = digits(bytes, its) }
+    }
+    end
+}
+
+priv fn string(bytes: [u8], from: u64) -> u64 fails { Mistake } {
+    let at = from + 1
+    while at < bytes.len() {
+        let sign = bytes[at]
+        if sign == '"' { return at + 1 }
+        if sign < 0x20 { fail Mistake { at, what: "Invalid control character at" } }
+        if sign == '\\' {
+            at += 1
+            if at >= bytes.len() { break }
+            if bytes[at] == 'u' {
+                for i in 1..5 { if at + i >= bytes.len() || !std.text.is_ascii_hexdigit(bytes[at + i]) { fail Mistake { at, what: "Invalid \\uXXXX escape" } } }
+                at += 4
+            } else if !["\"", "\\", "/", "b", "f", "n", "r", "t"].any({ one => std.bytes.of_str(one)[0] == bytes[at] }) {
+                fail Mistake { at: at - 1, what: "Invalid \\escape: " }
+            }
+        }
+        at += 1
+    }
+    fail Mistake { at: from, what: "Unterminated string starting at" }
+}
+
+priv fn list(bytes: [u8], from: u64, depth: u64) -> u64 fails { Mistake } {
+    let at = after_space(bytes, from + 1)
+    if has(bytes, at, ']') { return at + 1 }
+    loop {
+        at = after_space(bytes, value(bytes, at, depth + 1)?)
+        if has(bytes, at, ']') { return at + 1 }
+        if !has(bytes, at, ',') { fail Mistake { at, what: "Expecting ',' delimiter" } }
+        let next = after_space(bytes, at + 1)
+        if has(bytes, next, ']') { fail Mistake { at, what: "Illegal trailing comma before end of array" } }
+        at = next
+    }
+}
+
+priv fn group(bytes: [u8], from: u64, depth: u64) -> u64 fails { Mistake } {
+    let at = after_space(bytes, from + 1)
+    if has(bytes, at, '}') { return at + 1 }
+    loop {
+        if !has(bytes, at, '"') { fail Mistake { at, what: "Expecting property name enclosed in double quotes" } }
+        at = after_space(bytes, string(bytes, at)?)
+        if !has(bytes, at, ':') { fail Mistake { at, what: "Expecting ':' delimiter" } }
+        at = after_space(bytes, value(bytes, after_space(bytes, at + 1), depth + 1)?)
+        if has(bytes, at, '}') { return at + 1 }
+        if !has(bytes, at, ',') { fail Mistake { at, what: "Expecting ',' delimiter" } }
+        let next = after_space(bytes, at + 1)
+        if has(bytes, next, '}') { fail Mistake { at, what: "Illegal trailing comma before end of object" } }
+        at = next
+    }
+}
+
+/// A value as the messages have it: `'sixty'`, `True` or `['dev']`.
+pub fn shown(v: std.json.Value) -> str { projects.yaml.shown(as_yaml(v)) }
+
+pub fn as_yaml(v: std.json.Value) -> projects.yaml.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Str { value } => .Text(value.clone())
+        .Number { value } => {
+            let digits = value.text.clone()
+            if digits.contains(".") || digits.contains("e") || digits.contains("E") { .Float(v.as_f64() ?? 0.0) } else { .Big(digits) }
+        }
+        .List { items } => .List([as_yaml(items[i]) for i in 0..items.len()])
+        .Object { keys, values } => .Group([(projects.yaml.Value.Text(keys[i].clone()), as_yaml(values[i])) for i in 0..keys.len()])
+    }
+}
+
+// ---- what is saved of a run -----------------------------------------------------------------------------------------
+
+/// Empty when it isn't there.
+pub fn text_at(group: std.json.Value, key: str) -> str { maybe_at(group, key) ?? "" }
+
+pub fn maybe_at(group: std.json.Value, key: str) -> Option<str> {
+    let .Some(there) = group.get_view(key) else { return .None }
+    there.as_str()
+}
+
+pub fn texts_at(group: std.json.Value, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(there) = group.get_view(key) else { return found }
+    for i in 0..there.len() { if there.at_view(i) is .Some(one) && one.as_str() is .Some(text) { found.push(text) } }
+    found
+}
+
+pub fn flag_at(group: std.json.Value, key: str) -> bool {
+    let .Some(there) = group.get_view(key) else { return false }
+    there.as_bool() ?? false
+}
+
+pub fn number_at(group: std.json.Value, key: str) -> i64 {
+    let .Some(there) = group.get_view(key) else { return 0 }
+    there.as_i64() ?? 0
+}

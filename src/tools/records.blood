@@ -1,0 +1,97 @@
+/// Remembers in passed.lock with which files each heavy part of a gate last passed.
+///
+/// The file is committed. So a pull request can show that its heavy parts passed, without running them again: CI compares
+/// the hashes in it with the files. It proves nothing against somebody who edits it, which is why everything runs in full
+/// on main after each merge.
+namespace tools.records
+
+pub const LOCK: str = "passed.lock"
+
+const ABOUT: str = "# With which files the heavy parts of the gates last passed. `just verify` writes it, and a pull request needs it."
+
+/// What a part read when it passed: names and hashes, sorted by name.
+pub struct Record { pub part: str, pub files: Vec<(str, str)> }
+
+/// A part and the patterns of all that it reads.
+pub struct Reads { pub part: str, pub patterns: Vec<str> }
+
+/// The parts that haven't passed with the files as they are now, and what has changed for each.
+pub fn outdated(root: str, all: Vec<Reads>) -> Vec<(str, str)> needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let there = load(root)?
+    let hashes = tools.stamp.Hashes.of(root)
+    let out: Vec<(str, str)> = []
+    for one in all {
+        let why = changed(there, now(root, one, mut hashes)?)
+        if !why.is_empty() { out.push((one.part.clone(), why)) }
+    }
+    out
+}
+
+/// These parts have passed with the files as they are now. What nobody runs any more is forgotten.
+pub fn save(root: str, names: Vec<str>, all: Vec<Reads>) needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let hashes = tools.stamp.Hashes.of(root)
+    let before = load(root)?
+    let out: Vec<Record> = []
+    for one in all {
+        if names.contains(one.part) { out.push(now(root, one, mut hashes)?) } else {
+            for old in before { if old.part == one.part { out.push(old.clone()) } }
+        }
+    }
+    out.sort_by_key { it => it.part.clone() }
+    let _ = tools.write_changed(std.path.join(root, LOCK), written(out))?
+}
+
+priv fn now(root: str, one: Reads, mut hashes: tools.stamp.Hashes) -> Record needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let files: Vec<(str, str)> = []
+    for name in tools.stamp.files(root, one.patterns)? { files.push((name.clone(), hashes.file(name)?)) }
+    Record { part: one.part.clone(), files }
+}
+
+/// Empty: it's the same.
+priv fn changed(there: Vec<Record>, now: Record) -> str {
+    for old in there {
+        if old.part != now.part { continue }
+        let known: Map<str, str> = Map.new()
+        for file in old.files { known.insert(file.0.clone(), file.1.clone()) }
+        let other = [file.0.clone() for file in now.files if (known.get_cloned(file.0) ?? "") != file.1]
+        if other.is_empty() { return if old.files.len() == now.files.len() { "" } else { "files were removed" } }
+        let more = if other.len() > 1 { " and ${other.len() - 1} more" } else { "" }
+        return "${other[0]}$more changed"
+    }
+    "it has no record yet"
+}
+
+pub fn written(all: Vec<Record>) -> str {
+    let out = "$ABOUT\n"
+    for one in all {
+        out.push("\n${one.part}\n")
+        for file in one.files { out.push("${file.1} ${file.0}\n") }
+    }
+    out
+}
+
+pub fn load(root: str) -> Vec<Record> needs { std.sys.Fs } fails { tools.Failed } {
+    let text = sys.maybe_text(std.path.join(root, LOCK)) catch { e => fail tools.failed(e) }
+    read(text ?? "")?
+}
+
+pub fn read(text: str) -> Vec<Record> fails { tools.Failed } {
+    let out: Vec<Record> = []
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words = line.split(" ")
+        if words.len() == 1 && is_name(line) { out.push(Record { part: line.clone(), files: [] }) } else if words[0].len() == 64 && words.len() > 1 && !out.is_empty() {
+            let last = out.len() - 1
+            out[last].files.push((line[65..line.len()].clone(), words[0].clone()))
+        } else {
+            fail tools.Failed { why: "$LOCK can't be read at \"${tools.first(line, 40)}\". If it has a conflict, take either side and run `just verify`" }
+        }
+    }
+    out
+}
+
+/// Of a part: small letters, and `-` between them.
+priv fn is_name(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if !((c >= 'a' && c <= 'z') || c == '-') { return false } }
+    true
+}
