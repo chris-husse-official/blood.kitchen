@@ -149,7 +149,8 @@ that fetches the result.
 - `verify` skips a heavy part while nothing it reads has changed.
 - Tests that don't depend on each other run side by side.
 - **The parts of a gate run in two lanes at the same time**, and each lane has as many cores as the gate may use:
-  - **Tests:** all tests, also the crashes, the detours and those with real containers.
+  - **Tests:** all tests, also the crashes, the detours and those with real containers. Those with real
+    containers take longest, so they run as a part of their own beside all others, which so never wait for them.
   - **Computation:** the searches of the workflow, and the random epics that they are compared with. It runs at the lowest priority, so it only takes what the tests leave
     idle. Its number of cores also limits how much memory the searches take together.
 - In each lane, the longest part that still fits starts first.
