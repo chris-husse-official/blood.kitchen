@@ -23,6 +23,8 @@ pub struct Message {
     pub used_for: Option<i64> = .None
     /// The number of the news it's from, when it was asked on the epic's merge request.
     pub news: Option<i64> = .None
+    /// The one that wrote it.
+    pub run: Option<i64> = .None
 }
 
 @derive(Eq, Show)
@@ -39,7 +41,7 @@ namespace chat.reading
 
 const ALL: str = """
     SELECT m.id, m.author, m.channel, m.thread, m.ticket, m.text, m.replaces,
-      (SELECT max(id) FROM chat_message WHERE replaces = m.id), v.at, m.used_as, r.ticket, m.news
+      (SELECT max(id) FROM chat_message WHERE replaces = m.id), v.at, m.used_as, r.ticket, m.news, m.run
     FROM chat_message m JOIN event v ON v.id = m.id LEFT JOIN result r ON r.id = m.id
     """
 /// There can be more numbers than a query may have values.
@@ -95,6 +97,55 @@ pub fn threads(db: lite.Db, channel: str, last: i64) -> Vec<chat.Thread> needs {
         }
     }
     all
+}
+
+/// The first messages of the latest threads of a channel, the first one first, and whether there are older ones.
+/// `before`: also so many from before this one.
+pub fn beginnings(db: lite.Db, channel: str, most: i64, before: Option<i64>) -> (Vec<chat.Message>, bool) needs { lite.Sqlite } fails { lite.Refused } {
+    let newer = if before is .Some(its) {
+        db.rows("SELECT count(*) FROM chat_message WHERE channel = ? AND id = thread AND id >= ?", [.Text(channel.clone()), .Int(its)])?[0].int(0)
+    } else { 0 }
+    let rows = db.rows("SELECT id FROM chat_message WHERE channel = ? AND id = thread ORDER BY id DESC LIMIT ?", [.Text(channel.clone()), .Int(newer + most + 1)])?
+    let numbers = [row.int(0) for row in rows]
+    let has_more = numbers.len().to_i64() > newer + most
+    if has_more { numbers.truncate(numbers.len() - 1) }
+    (by_number(db, numbers)?, has_more)
+}
+
+/// What came after the first message of a thread. `who`: whoever wrote last is the first one.
+pub struct Replies { pub thread: i64, pub count: i64, pub last: str, pub who: Vec<str> }
+
+pub fn replies(db: lite.Db, threads: Vec<i64>) -> Vec<Replies> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<Replies> = []
+    let rows = db.rows("""
+        SELECT g.thread, g.many, g.author, v.at
+        FROM (SELECT thread, author, count(*) AS many, max(id) AS last FROM chat_message
+          WHERE thread $AMONG AND id <> thread GROUP BY thread, author) g JOIN event v ON v.id = g.last
+        ORDER BY g.last DESC
+        """, [listed(threads)])?
+    for row in rows {
+        let at = all.find_index { one => one.thread == row.int(0) }
+        if at is .Some(i) {
+            all[i].count += row.int(1)
+            all[i].who.push(row.text(2))
+        } else { all.push(Replies { thread: row.int(0), count: row.int(1), last: row.text(3), who: [row.text(2)] }) }
+    }
+    all
+}
+
+/// The channel, the thread and the number of each message in a channel that you haven't read.
+pub fn unread(db: lite.Db) -> Vec<(str, i64, i64)> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT m.channel, m.thread, m.id FROM chat_message m LEFT JOIN chat_seen s ON s.thread = m.thread
+        WHERE m.channel IS NOT NULL AND m.author <> ? AND m.id > coalesce(s.until, 0) ORDER BY m.id
+        """, [.Text(chat.HUMAN.clone())])?
+    [(row.text(0), row.int(1), row.int(2)) for row in rows]
+}
+
+/// Who works on an answer there now, and in which run. `place`: a thread, or a ticket below zero.
+pub fn answering(db: lite.Db, place: i64) -> Vec<(str, i64)> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT h.employee, h.run FROM chat_holds h JOIN run r ON r.id = h.run WHERE h.place = ? AND r.ended IS NULL ORDER BY h.run", [.Int(place)])?
+    [(row.text(0), row.int(1)) for row in rows]
 }
 
 /// What others wrote behind the point up to which you have read, in every channel and on every ticket.
@@ -172,6 +223,7 @@ priv fn those(db: lite.Db, which: str, values: Vec<lite.Val>) -> Vec<chat.Messag
             used_as: used(row.maybe_text(9))
             used_for: row.maybe_int(10)
             news: row.maybe_int(11)
+            run: row.maybe_int(12)
         })
     }
     if all.is_empty() { return all }

@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- processes ---- */
@@ -425,4 +426,13 @@ int32_t sys_terminal(uint16_t rows, uint16_t columns, int32_t *ours, int32_t *it
   fcntl(one, F_SETFD, FD_CLOEXEC), fcntl(other, F_SETFD, FD_CLOEXEC);
   *ours = one, *its = other;
   return 0;
+}
+
+/* ---- the clock ---- */
+
+/* By how many seconds a clock here is ahead of UTC at this moment. 0 when nobody knows. */
+int64_t sys_ahead_of_utc(int64_t seconds) {
+  time_t at = (time_t)seconds;
+  struct tm here;
+  return localtime_r(&at, &here) ? (int64_t)here.tm_gmtoff : 0;
 }

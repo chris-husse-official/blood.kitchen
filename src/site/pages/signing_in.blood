@@ -1,0 +1,159 @@
+/// Signs in to the accounts beside the website: each account has a thread, and its page follows how far it is.
+namespace site.pages
+
+/// What can be used in any thread.
+pub bundle SignsInThreads = { Shared, run.Docker, run.Voice, sys.Processes, lite.sign.Openssl, hub.token.Gh, std.tasks.Tasks }
+
+pub bundle SignsIn = { Looks, run.Docker, run.Voice, hub.login.Steps }
+
+const NEXT: i64 = 50 // ms between two looks whether you want to sign in
+const BETWEEN: i64 = 3000 // ms between two looks whether the app is installed
+const LIMIT: u64 = 600_000_000_000 // ns that making and installing an app may take
+const SETTINGS: str = "/settings/accounts"
+const CAME_BACK: str = "/sign-in/github"
+const ALL_RIGHTS: str = "Try it again, and agree at GitHub to all that it asks for"
+
+/// `address`: of the website. `variables`: all that this program has.
+pub struct SigningIn { pub look: Look, pub github: hub.api.Where, pub address: str, pub variables: Vec<(str, str)>, pub times: projects.claude_login.Times = projects.claude_login.Times {} }
+
+/// Until `over` is set. Whoever signs in then is ended too.
+pub fn SigningIn.works(s: SigningIn, over: sys.Stop) needs { SignsInThreads } {
+    let accounts = [one.name.clone() for one in s.look.providers]
+    accounts.push(hub.token.GITHUB.clone())
+    scope {
+        let ends = fork {
+            while !over.waits(-1) {}
+            for one in accounts { Signs.leaves(one) }
+        }
+        std.tasks.par_for(accounts) { account => s.waits(account, over) }
+        ends.join_ok()
+    }
+}
+
+priv fn SigningIn.waits(s: SigningIn, account: str, over: sys.Stop) needs { SignsInThreads } {
+    provide { std.sys.Env.Fixed(as_map(s.variables)), lite.web.Web.OnWire } { while !over.waits(NEXT) { s.looks(account) } }
+}
+
+fn SigningIn.looks(s: SigningIn, account: str) needs { SignsIn } {
+    let stop = sys.Stop.new()
+    defer stop.close()
+    let .Some(going) = Signs.next(account, stop) else { return }
+    defer Signs.is_over(going.number)
+    let but = try { if going.way == "claude" { s.with_provider(going, stop)? } else if going.way == "app" { s.with_app(going, stop)? } else { s.with_account(going, stop)? } } catch {
+        sys.Stopped { .. } => return
+        projects.Refusal { why } | hub.login.NoLogin { why } => return Signs.changes(going.number, .Failed(why))
+        sys.Damaged { .. } => return Signs.changes(going.number, .Failed(is_damaged(s.look.home)))
+        std.sys.IoError { path, kind } => return Signs.changes(going.number, .Failed("$path: $kind"))
+        hub.Failed.Unreachable { why } => return Signs.changes(going.number, .Failed("$why. $TRY_AGAIN later"))
+        failed => return Signs.changes(going.number, .Failed(s.on_the_page(failed)))
+    }
+    run.Voice.say("The sign-in for $account works, and it's saved.")
+    Running.wakes()
+    Signs.changes(going.number, .Works(but))
+}
+
+fn is_damaged(home: sys.Home) -> str { "${home.secrets()} is damaged. Remove it, and sign in again here" }
+
+/// Without a command for a terminal.
+priv fn SigningIn.on_the_page(s: SigningIn, failed: hub.Failed) -> str {
+    match failed {
+        .SignInRefused { how: .AllDamaged, .. } => is_damaged(s.look.home)
+        .SignInRefused { why, how: .LacksRights { everywhere: true }, .. } => here(why, ALL_RIGHTS)
+        _ => here(failed.why(), TRY_AGAIN)
+    }
+}
+
+// ---- a provider -----------------------------------------------------------------------------------------------------
+
+layer projects.claude_login.Person.OnThePage(number: u64): projects.claude_login.Person needs { Signs } {
+    fn show(line: str) -> () {
+        let words = [one.clone() for one in line.split(" ")]
+        let last = words[words.len() - 1].clone()
+        Signs.changes(number, if last.starts_with("https://") || last.starts_with("http://") { .Agrees(.Some(last.clone())) } else { .Says(line.clone()) })
+    }
+    fn typed() -> str { Signs.code(number) }
+    fn tries() -> () { Signs.changes(number, .Tries) }
+}
+
+/// Why the account takes no work for now, if it doesn't.
+priv fn SigningIn.with_provider(s: SigningIn, g: Going, stop: sys.Stop) -> Option<str> needs { SignsIn } fails { projects.Refusal, sys.Damaged, sys.Stopped, std.sys.IoError } {
+    let .Some(provider) = projects.providers.named(s.look.providers, g.name) else { fail projects.Refusal { why: "there is no provider ${g.name}" } }
+    let words = projects.claude_login.Words { again: TRY_AGAIN.clone(), install: "Install it there, and try again" }
+    let trouble = provide { projects.claude_login.Person.OnThePage(g.number) } { outer.sign_in.sign_in(s.look.home, provider, .None, s.variables, s.times, stop, .Some(words))? }
+    if trouble is .Some(why) { .Some("For now, ${g.name} takes no more work: $why") } else { .None }
+}
+
+// ---- GitHub ---------------------------------------------------------------------------------------------------------
+
+priv fn SigningIn.with_app(s: SigningIn, g: Going, stop: sys.Stop) -> Option<str> needs { SignsIn } fails { hub.Failed, hub.login.NoLogin, sys.Stopped } {
+    let until = std.sys.Clock.now() + LIMIT
+    let repository = g.repository ?? ""
+    let (slug, lacks) = match hub.login.begin_app(s.github, repository)? {
+        .Works => ("", Option<str>.None)
+        .Lacks(slug, why) => (slug.clone(), Option.Some(here(why, TRY_AGAIN)))
+        .Makes(app) => (s.is_made(g, app, until, stop)?, Option<str>.None)
+    }
+    if slug != "" {
+        Signs.changes(g.number, .Installs(hub.token.install_link(slug), lacks))
+        while true {
+            // GitHub may not know a new app everywhere yet
+            let wrong = hub.login.still_wrong(s.github, repository) catch { e => e.why() }
+            if wrong == "" { break }
+            if std.sys.Clock.now() > until { fail hub.login.NoLogin { why: "${here(wrong, TRY_AGAIN)}\nThen try it again. It takes the same app" } }
+            if stop.waits(BETWEEN) { fail sys.Stopped {} }
+        }
+    }
+    if stop.is_set() { fail sys.Stopped {} }
+    if !hub.login.works_now(repository)? { fail hub.login.NoLogin { why: "the app was disconnected while it was tried. $TRY_AGAIN" } }
+    .None
+}
+
+/// Its name in addresses. The browser comes back to the website, and `Look.came_back` gets the key.
+priv fn SigningIn.is_made(s: SigningIn, g: Going, app: hub.login.NewApp, until: u64, stop: sys.Stop) -> str needs { SignsIn } fails { hub.login.NoLogin, sys.Stopped } {
+    let (action, manifest) = app.form("${s.address}$CAME_BACK", "${s.address}$SETTINGS")
+    Signs.changes(g.number, .Makes(app.clone(), site.data.SignInForm { action, manifest }))
+    while std.sys.Clock.now() < until {
+        match Signs.what_was_made(g.number) {
+            .Some(.App(slug)) => return slug.clone()
+            .Some(.Nothing(why)) => fail hub.login.NoLogin { why: "the app's key didn't arrive: $why\n$TRY_AGAIN" }
+            .None => if stop.waits(NEXT) { fail sys.Stopped {} }
+        }
+    }
+    fail hub.login.NoLogin { why: "nobody made the app within ${LIMIT / 60_000_000_000} minutes. $TRY_AGAIN" }
+}
+
+/// GitHub has sent the browser here. None: nobody has asked for that, or it was here already.
+pub fn Look.came_back(l: Look, github: hub.api.Where, state: str, code: str) -> Option<site.server.Said> needs { Signs, lite.web.Web, hub.token.SignIns } {
+    if code.is_empty() { return .None }
+    let .Some(app) = Signs.app(state) else { return .None }
+    let to = SETTINGS.clone()
+    let what: Made = try {
+        let slug = app.made(github, code)?
+        to = hub.token.install_link(slug)
+        .App(slug)
+    } catch { failed => .Nothing(here(failed.why(), TRY_AGAIN)) }
+    Signs.made(state, what)
+    .Some(site.server.Said { status: 302, kind: "text/plain; charset=utf-8", more: [("Location", to)] })
+}
+
+/// With `gh`, which signs in once anew when GitHub refuses its token or it lacks a right.
+priv fn SigningIn.with_account(s: SigningIn, g: Going, stop: sys.Stop) -> Option<str> needs { SignsIn } fails { hub.Failed, hub.login.NoLogin, projects.Refusal, sys.Stopped } {
+    let before = hub.token.Gh.token() catch { hub.token.NoGh => fail hub.login.NoLogin { why: "${hub.token.INSTALL_GH}. Then try it again, or sign in as an app" } }
+    let repository = if g.repository.is_some() { g.repository.clone() } else { s.look.used()?.1 }
+    if before == "" { s.gh_signs_in(g, stop)? }
+    let again = before != "" // what it has now is from before
+    hub.login.try_account(s.github, repository) catch { failed => {
+        let of_this_one = failed is .SignInRefused { how: .LacksRights { everywhere: false }, .. }
+        if !again || of_this_one || !(failed is .SignInRefused { .. }) { fail failed }
+        s.gh_signs_in(g, stop)?
+        hub.login.try_account(s.github, repository)?
+    } }
+    if stop.is_set() { fail sys.Stopped {} }
+    .Some(hub.login.save_account(s.github)?)
+}
+
+priv fn SigningIn.gh_signs_in(s: SigningIn, g: Going, stop: sys.Stop) needs { SignsIn } fails { hub.login.NoLogin, sys.Stopped } {
+    let wrong = projects.gh_login.login(s.variables, stop) { code, link => Signs.changes(g.number, .Enters(code.clone(), link.clone())) }?
+    if wrong is .Some(why) { fail hub.login.NoLogin { why: "$why. $TRY_AGAIN" } }
+    Signs.changes(g.number, .Tries)
+}

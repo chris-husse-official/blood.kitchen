@@ -1,0 +1,112 @@
+/// What is around every page: the projects, and the channels and employees of the selected one.
+namespace site.pages
+
+/// When nothing is known about the projects.
+pub fn only(version: str, swarm: str) -> site.data.Shell {
+    site.data.Shell {
+        version: version.clone(), swarm: swarm.clone(), project: .None, projects: [], new: 0, help_unread: 0, channels: [], employees: [], note: .None
+        note_leads_to: .None
+    }
+}
+
+/// The one that the page belongs to. Whether it exists, only the database knows.
+pub fn project_in(address: str) -> Option<str> {
+    let names = way(address)
+    if names.len() >= 2 && (names[0] == "p" || names[0] == "activity") { return .Some(names[1].clone()) }
+    if names.len() >= 3 && names[0] == "settings" && names[1] == "p" { .Some(names[2].clone()) } else { .None }
+}
+
+/// `selected`: counts when the page belongs to no project.
+pub fn Look.shell(l: Look, address: str, selected: str, version: str) -> site.data.Shell needs { Reads } fails { projects.Refusal } {
+    let around = only(version, l.home.name)
+    let all = l.projects()?
+    let listed = [one.clone() for one in all if !is_over(one.state)]
+    let wanted = project_in(address) ?? ""
+    let its = all.find { one => one.name == wanted }
+    if its.is_none() { its = listed.find { one => one.name == selected } }
+    if its.is_none() { its = listed.get_cloned(0) }
+    let help = l.with_shared({ db => in_help().heard(db) catch { e => fail no(e) } })? ?? (0i64, 0i64)
+    around.help_unread = help.1
+    around.new = help.0
+    for one in listed {
+        let new = l.new_in(one) catch { projects.Refusal { .. } => 0i64 } // its pages say why
+        around.new += new
+        around.projects.push(site.data.ProjectInMenu { name: one.name.clone(), employees: l.team(one.name).members.len().to_i64(), new, note: in_menu(one.state) })
+    }
+    if its is .Some(one) { l.adds_project(one, mut around)? }
+    around
+}
+
+/// How much is new, and how many new threads there are.
+priv fn Talk.heard(t: Talk, db: lite.Db) -> (i64, i64) needs { lite.Sqlite } fails { lite.Refused } {
+    let threads = 0i64
+    for one in t.unread(db)? { if one.1 == one.2 { threads += 1 } }
+    (t.count_new(db)?, threads)
+}
+
+priv fn Look.new_in(l: Look, known: store.swarm.Known) -> i64 needs { Reads } fails { projects.Refusal } {
+    let t = l.talk(known)?
+    l.with_project(known, { db => try_count(t, db)? })? ?? 0
+}
+
+priv fn try_count(t: Talk, db: lite.Db) -> i64 needs { lite.Sqlite } fails { projects.Refusal } {
+    try { t.beside(db)?.count_new(db)? } catch { e => fail no(e) }
+}
+
+priv fn Look.adds_project(l: Look, known: store.swarm.Known, mut around: site.data.Shell) needs { Reads } fails { projects.Refusal } {
+    let team = l.team(known.name)
+    let (unread, works): (Vec<(str, i64, i64)>, Vec<str>) = ([], [])
+    let found = try { // its pages say why not
+        let t = l.talk(known)?
+        l.with_project(known, { db => who_and_what(t, db)? })?
+    } catch { projects.Refusal { .. } => .None }
+    if found is .Some(there) {
+        unread = there.0.clone()
+        works = there.1.clone()
+    }
+    around.project = .Some(known.name.clone())
+    for one in team.channels {
+        let count = 0i64
+        for new in unread { if new.0 == one.0 && new.1 == new.2 { count += 1 } }
+        around.channels.push(site.data.ChannelInSidebar { name: one.0.clone(), unread: count })
+    }
+    around.employees = [site.data.EmployeeInSidebar { name: one.name.clone(), tag: one.tag.clone(), working: works.contains(one.name) } for one in team.members]
+    around.note = why_not(known)
+    around.note_leads_to = leads_to(known.state)
+}
+
+/// What you haven't read, and who works. What a killed swarm left open doesn't count: no loop has ended it yet when the
+/// project can't start.
+priv fn who_and_what(t: Talk, db: lite.Db) -> (Vec<(str, i64, i64)>, Vec<str>) needs { lite.Sqlite } fails { projects.Refusal } {
+    try {
+        let works = if t.state == "ready" { [row.text(0) for row in db.rows("SELECT DISTINCT employee FROM run WHERE ended IS NULL", [])?] } else { [] }
+        (t.beside(db)?.unread(db)?, works)
+    } catch { e => fail no(e) }
+}
+
+/// Where the line at the top leads.
+pub fn leads_to(state: str) -> Option<str> {
+    if state == "ready" { .None } else if is_import(state) { .Some("import") } else { .Some("settings") }
+}
+
+priv fn in_menu(state: str) -> Option<str> {
+    match state {
+        "importing" => .Some("is being imported")
+        "import_failed" => .Some("needs your answer")
+        "needs_remote" | "wrong" => .Some("doesn't run")
+        _ => .None
+    }
+}
+
+priv fn why_not(known: store.swarm.Known) -> Option<str> {
+    let name = known.name.clone()
+    let why = known.why.clone() ?? ""
+    match known.state {
+        "importing" => .Some("$name is being imported. ${known.why.clone() ?? "#help says how it went."}")
+        "import_failed" => .Some("The import of $name needs your answer in #help. $why")
+        "needs_remote" | "wrong" => .Some("$name doesn't run. $why")
+        "archived" => .Some("$name is archived. You can still read everything.")
+        "deleting" => .Some("$name is being deleted.")
+        _ => .None
+    }
+}

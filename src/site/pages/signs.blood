@@ -1,0 +1,256 @@
+/// How far you are with signing in to each account. It's only known as long as the swarm runs. What you sign in with, and a
+/// code that you paste, is never shown, said or kept longer than it's needed.
+namespace site.pages
+
+const LONGEST: u64 = 2000 // signs of a code
+const SHORTEST: u64 = 4 // signs of a part of a code. What is shorter could be any word
+const ANSWERS: u64 = 10_000_000_000 // ns in which a provider usually says something about a code. It says the same only once
+const NO_ANSWER: str = "Nothing has come of this code yet. Check that you've copied all of it"
+pub const TRY_AGAIN: str = "Try it again"
+
+/// `number`: no other one has it. `codes`: the program hasn't got them yet. `given`: all codes so far, and their parts.
+/// `looks`: since when the program has the last one.
+pub struct Going {
+    pub number: u64
+    pub name: str
+    pub way: str
+    pub repository: Option<str>
+    shown: site.data.SignInShown
+    stop: Option<sys.Stop> = .None
+    codes: Vec<str> = []
+    given: Vec<str> = []
+    looks: u64 = 0
+    app: Option<hub.login.NewApp> = .None
+    made: Option<Made> = .None
+}
+
+/// What GitHub made of it: the app's name in addresses, or why there is none.
+pub enum Made { App(str), Nothing(str) }
+
+pub enum Change {
+    /// You agree on a page. None: a browser has opened by itself.
+    Agrees(Option<str>)
+    Says(str)
+    Tries
+    /// The code that you enter at GitHub, and where.
+    Enters(str, str)
+    Makes(hub.login.NewApp, site.data.SignInForm)
+    /// Where, and what is wrong still.
+    Installs(str, Option<str>)
+    Works(Option<str>)
+    Failed(str)
+}
+
+/// Any thread uses it. There is one sign-in at a time for each account.
+pub shareable service Signs {
+    fn shown(account: str) -> Option<site.data.SignInShown>
+    /// Another one: something else is shown.
+    fn version() -> u64
+    /// What you do.
+    fn begins(account: str, way: str, repository: Option<str>) -> () fails { projects.Refusal }
+    fn gives(account: str, code: str) -> () fails { projects.Refusal }
+    /// Or you've read how it ended.
+    fn leaves(account: str) -> ()
+    /// The app that GitHub was asked to make with this state. Only once.
+    fn app(state: str) -> Option<hub.login.NewApp>
+    fn made(state: str, what: Made) -> ()
+    /// What the thread of the account does. `next`: one that nobody has begun with. It's ended with `stop`.
+    fn next(account: str, stop: sys.Stop) -> Option<Going>
+    fn changes(number: u64, what: Change) -> ()
+    /// The code that you've given, or nothing.
+    fn code(number: u64) -> str
+    fn what_was_made(number: u64) -> Option<Made>
+    /// Nobody may end it with its `stop` any more.
+    fn is_over(number: u64) -> ()
+}
+
+struct AllGoing { all: Vec<Going> = [], last: u64 = 0, version: u64 = 0 }
+
+pub layer Signs.Kept(): Signs needs { sys.Linux, std.sys.Clock } {
+    let all: std.sync.Mutex<AllGoing> = std.sync.Mutex.new(AllGoing {})
+
+    fn shown(account: str) -> Option<site.data.SignInShown> { all.with { mut a => if a.at(account) is .Some(i) { .Some(a.all[i].shown.clone()) } else { .None } } }
+    fn version() -> u64 { all.with { mut a => a.version } }
+    fn begins(account: str, way: str, repository: Option<str>) -> () fails { projects.Refusal } {
+        let is_busy = all.with { mut a =>
+            let there = a.at(account)
+            if there is .Some(i) && !["works", "failed"].to_vec().contains(a.all[i].shown.step) { true } else {
+                if there is .Some(i) { let _ = try a.all.remove(i) }
+                a.last += 1
+                a.version += 1
+                a.all.push(Going { number: a.last, name: account.clone(), way: way.clone(), repository: repository.clone(), shown: prepares(way, repository) })
+                false
+            }
+        }
+        if is_busy { fail projects.Refusal { why: "somebody signs in for $account already" } }
+    }
+    fn gives(account: str, code: str) -> () fails { projects.Refusal } {
+        let is_asked = all.with { mut a =>
+            a.version += 1
+            if a.at(account) is .Some(i) && a.all[i].shown.takes_code {
+                a.all[i].given.append_move(pieces_of(code))
+                a.all[i].codes.push(code.clone())
+                a.all[i].shown.step = "looks"
+                a.all[i].shown.says = .None
+                true
+            } else { false }
+        }
+        if !is_asked { fail projects.Refusal { why: "nobody asks for a code for $account now" } }
+    }
+    fn leaves(account: str) -> () { all.with { mut a =>
+        a.version += 1
+        if a.at(account) is .Some(i) {
+            if a.all[i].stop is .Some(stop) { stop.set() }
+            let _ = try a.all.remove(i)
+        }
+    } }
+    fn app(state: str) -> Option<hub.login.NewApp> { all.with { mut a =>
+        let found: Option<hub.login.NewApp> = .None
+        for i in 0..a.all.len() {
+            if a.all[i].app is .Some(one) && one.is_meant(state) && a.all[i].made.is_none() && a.all[i].looks == 0 {
+                a.all[i].looks = 1
+                found = .Some(one.clone())
+            }
+        }
+        found
+    } }
+    fn made(state: str, what: Made) -> () { all.with { mut a =>
+        for i in 0..a.all.len() { if a.all[i].app is .Some(one) && one.is_meant(state) { a.all[i].made = .Some(what.clone()) } }
+    } }
+    fn next(account: str, stop: sys.Stop) -> Option<Going> { all.with { mut a =>
+        if a.at(account) is .Some(i) && a.all[i].stop.is_none() && a.all[i].shown.step == "prepares" {
+            a.all[i].stop = .Some(stop)
+            .Some(a.all[i].clone())
+        } else { .None }
+    } }
+    fn changes(number: u64, what: Change) -> () { all.with { mut a =>
+        a.version += 1
+        for i in 0..a.all.len() { if a.all[i].number == number {
+            let app: Option<hub.login.NewApp> = .None
+            if what is .Makes(one, _) { app = .Some(one.clone()) }
+            a.all[i].app = app
+            a.all[i].shown = a.all[i].with(what)
+        } }
+    } }
+    fn code(number: u64) -> str {
+        let now = std.sys.Clock.now()
+        all.with { mut a =>
+            let found = ""
+            for i in 0..a.all.len() {
+                if a.all[i].number != number { continue }
+                if !a.all[i].shown.takes_code {
+                    a.all[i].shown.takes_code = true
+                    a.version += 1
+                }
+                if (try a.all[i].codes.remove(0)) is .Ok(code) {
+                    a.all[i].looks = now
+                    found = code
+                } else if a.all[i].looks > 0 && a.all[i].shown.step == "looks" && now > a.all[i].looks + ANSWERS {
+                    a.all[i].shown.step = "agrees"
+                    a.all[i].shown.says = .Some(NO_ANSWER.clone())
+                    a.version += 1
+                }
+            }
+            found
+        }
+    }
+    fn what_was_made(number: u64) -> Option<Made> { all.with { mut a => if (a.all.find { one => one.number == number }) is .Some(its) { its.made.clone() } else { .None } } }
+    fn is_over(number: u64) -> () { all.with { mut a => for i in 0..a.all.len() { if a.all[i].number == number { a.all[i].stop = .None } } } }
+}
+
+/// As long as nothing runs.
+pub layer Signs.Nobody(): Signs {
+    fn shown(_account: str) -> Option<site.data.SignInShown> { .None }
+    fn version() -> u64 { 0 }
+    fn begins(_account: str, _way: str, _repository: Option<str>) -> () fails { projects.Refusal } { fail projects.Refusal { why: "the swarm doesn't run" } }
+    fn gives(_account: str, _code: str) -> () fails { projects.Refusal } { fail projects.Refusal { why: "the swarm doesn't run" } }
+    fn leaves(_account: str) -> () {}
+    fn app(_state: str) -> Option<hub.login.NewApp> { .None }
+    fn made(_state: str, _what: Made) -> () {}
+    fn next(_account: str, _stop: sys.Stop) -> Option<Going> { .None }
+    fn changes(_number: u64, _what: Change) -> () {}
+    fn code(_number: u64) -> str { "" }
+    fn what_was_made(_number: u64) -> Option<Made> { .None }
+    fn is_over(_number: u64) -> () {}
+}
+
+priv fn AllGoing.at(a: AllGoing, account: str) -> Option<u64> {
+    for i in 0..a.all.len() { if a.all[i].name == account { return .Some(i) } }
+    .None
+}
+
+priv fn prepares(way: str, repository: Option<str>) -> site.data.SignInShown {
+    site.data.SignInShown { way: way.clone(), step: "prepares", link: .None, code: .None, takes_code: false, form: .None, says: .None, wrong: .None, repository: repository.clone() }
+}
+
+/// What is shown then. What a program says can have your code in it too.
+priv fn Going.with(g: Going, what: Change) -> site.data.SignInShown {
+    let its = g.shown.clone()
+    let anew = prepares(g.way, g.repository)
+    match what {
+        .Agrees(link) => {
+            its.step = "agrees"
+            if link.is_some() { its.link = link.clone() }
+        }
+        .Says(text) => {
+            its.step = "agrees"
+            if !g.given.is_empty() { its.says = .Some(without(text, g.given)) }
+        }
+        .Tries => {
+            its = anew
+            its.step = "tries"
+        }
+        .Enters(code, link) => {
+            its.step = "enters"
+            its.code = .Some(code.clone())
+            its.link = .Some(link.clone())
+        }
+        .Makes(_, form) => {
+            its.step = "makes"
+            its.form = .Some(form.clone())
+        }
+        .Installs(link, why) => {
+            its = anew
+            its.step = "installs"
+            its.link = .Some(link.clone())
+            its.says = why.clone()
+        }
+        .Works(but) => {
+            its = anew
+            its.step = "works"
+            if but is .Some(text) { its.says = .Some(without(text, g.given)) }
+        }
+        .Failed(why) => {
+            its = anew
+            its.step = "failed"
+            its.wrong = .Some(without(why, g.given))
+        }
+    }
+    its
+}
+
+/// The code, and what stands between its signs.
+priv fn pieces_of(code: str) -> Vec<str> {
+    let all: Vec<str> = [code.clone()]
+    let part = ""
+    for c in code.chars() {
+        if chat.text.is_letter(c) || c >= '0' && c <= '9' || c == '_' { part.push(std.text.from_scalar(c)) } else { all.push(std.mem.take(mut part)) }
+    }
+    all.push(part)
+    [one.clone() for one in all if std.text.char_count(one) >= SHORTEST]
+}
+
+/// The longest first, as the others are parts of them.
+priv fn without(text: str, codes: Vec<str>) -> str {
+    let all = codes.clone()
+    all.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = text.clone()
+    for code in all { out = out.replace(code, "…") }
+    out
+}
+
+/// None: it can be one.
+pub fn wrong_code(code: str) -> Option<str> {
+    let is_right = !code.is_empty() && std.text.char_count(code) <= LONGEST && std.bytes.of_str(code).all { b => b > ' ' && b != 127 }
+    if is_right { .None } else { .Some("that isn't a code. Copy all of it from the page, and nothing else") }
+}

@@ -1,0 +1,348 @@
+/// Everything that is for you, in all projects and in `#help`: messages, and tickets that wait for you.
+///
+/// Each message is an item of its own. That of a ticket that waits is the one with which you were asked, so it stays where
+/// it is in the list once you have answered. What is new comes only from what you have read, as in the channels.
+namespace site.pages
+
+const MOST_ITEMS: u64 = 100 // and more on demand. What waits for you is always sent
+const LONG_ITEM: u64 = 300 // bytes of a message
+const TICKET_IN: str = "ticket-" // before the number of a ticket in an address, where a message has only its number
+pub const IN_HELP: str = "-" // stands for #help where a project would be. One can be called `help`, and none can be called this
+
+struct ForYou {
+    id: i64
+    place: core.Place
+    author: str
+    text: str
+    told: str
+    at: str
+    new: bool
+    tags_you: bool
+    /// You have written there since, or reacted to it.
+    answered: bool
+}
+
+const MESSAGE: str = """
+    SELECT m.id, m.channel, m.thread, m.ticket, m.author, m.text, m.told, $UNREAD, (SELECT at FROM event WHERE id = m.id),
+      EXISTS (SELECT 1 FROM chat_tag WHERE message = m.id AND employee = 'human'),
+      m.id < coalesce(w.last, (SELECT max(id) FROM chat_message WHERE ticket = m.ticket AND author = 'human'), 0)
+        OR EXISTS (SELECT 1 FROM chat_reaction WHERE message = m.id AND author = 'human') AS answered
+    $FOR_YOU
+    """
+
+priv fn Talk.for_you(t: Talk, db: lite.Db, which: str, values: Vec<lite.Val>) -> Vec<ForYou> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<ForYou> = []
+    for row in db.rows("$MESSAGE $which", values)? {
+        let (id, place) = (row.int(0), chat.reading.place(row, 1))
+        let answered = row.bool(10) || t.wrote_at(place)
+        for one in t.coming { if one.given is .React(its) && its.message == id { answered = true } }
+        all.push(ForYou {
+            id, author: row.text(4), text: row.text(5), told: row.maybe_text(6) ?? "", at: row.text(8), new: row.bool(7) && !t.has_read(place, id)
+            tags_you: row.bool(9), answered, place
+        })
+    }
+    all
+}
+
+/// What you wrote there waits.
+priv fn Talk.wrote_at(t: Talk, place: core.Place) -> bool {
+    for one in t.coming { if one.given is .Post(post) && post.place == place { return true } }
+    false
+}
+
+/// The latest, one more to know whether there are older ones, and those that tag you and that you haven't answered, however
+/// old they are.
+priv fn Talk.latest(t: Talk, db: lite.Db, most: u64) -> Vec<ForYou> needs { lite.Sqlite } fails { lite.Refused } {
+    let all = t.for_you(db, "ORDER BY m.id DESC LIMIT ?", [.Int(most.to_i64() + 1)])?
+    for one in t.for_you(db, "AND m.id IN (SELECT message FROM chat_tag WHERE employee = 'human') AND NOT answered", [])? { if !one.answered { adds_once(mut all, one) } }
+    all
+}
+
+priv fn adds_once(mut all: Vec<ForYou>, one: ForYou) { if !all.any({ its => its.id == one.id }) { all.push(one.clone()) } }
+
+/// As it is without anything that is known about its ticket.
+priv fn item(project: Option<str>, one: ForYou) -> site.data.Item {
+    let (id, opens) = address_of(project, "${one.id}")
+    site.data.Item {
+        id, project: project.clone(), kind: "message", at: one.at.clone(), title: title_for_you(one), who: .Some(one.author.clone()), text: beginning(one.text)
+        new: one.new, waits_for: .None, waits_for_you: one.tags_you && !one.answered, opens
+    }
+}
+
+priv fn address_of(project: Option<str>, what: str) -> (str, str) {
+    let its = project ?? IN_HELP
+    ("$its/$what", "/activity/${encoded(its)}/$what")
+}
+
+priv fn title_for_you(one: ForYou) -> str {
+    if one.place.ticket is .Some(ticket) { return "${if one.tags_you { "Mentioned you" } else { "Comment" }} on #$ticket" }
+    let channel = one.place.channel.clone() ?? ""
+    if one.tags_you { return "Mentioned you in #$channel" }
+    "${if one.place.thread == .Some(one.id) { "Message" } else { "Thread" }} in #$channel"
+}
+
+/// On one line, without the signs of its formatting.
+pub fn beginning(text: str) -> str {
+    let line = in_one_line(its_start(text, 2 * LONG_ITEM))
+    if line.len() <= LONG_ITEM && text.len() <= 2 * LONG_ITEM { line } else { "${its_start(line, LONG_ITEM).trim_end()}…" }
+}
+
+// ---- a project -------------------------------------------------------------------------------------------------------
+
+/// What you're asked about a ticket, or somebody else about an epic that is blocked.
+struct AskedOn { ticket: i64, kind: AskedKind, question: i64, wait: Wait, at: str }
+
+@derive(Copy, Eq)
+enum AskedKind { Agreement, Question, Approval, Waits }
+
+/// `most`: of the messages. `others`: whoever doesn't write epics.
+pub fn Talk.items(t: Talk, db: lite.Db, now: std.time.Timestamp, most: u64) -> Vec<site.data.Item> needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    let messages = t.latest(db, most)?
+    let (about, all): (Map<i64, AskedOn>, Vec<site.data.Item>) = (Map.new(), []) // by the message
+    let others = [one.name.clone() for one in t.team.members if one.role != core.PRODUCT_MANAGER]
+    for one in asked_on(db, now)? {
+        let found: Option<ForYou> = .None
+        for message in t.asking(db, one, others)? { if found.is_none() && about.get_cloned(message.id).is_none() { found = .Some(message.clone()) } }
+        if found is .Some(message) {
+            adds_once(mut messages, message)
+            about.insert(message.id, one.clone())
+        } else {
+            all.push(t.of_ticket(db, one.ticket, one.at, match one.kind {
+                .Agreement => "Epic"
+                .Question => "Blocked"
+                .Approval => "Release"
+                .Waits => "Task"
+            }, .Some(one.wait.clone()))?)
+        }
+    }
+    // all that were ever asked wait for you as long as their ticket does, and not because they tag you
+    let settled = [row.int(0) for row in db.rows("SELECT id FROM result WHERE kind = 'question' UNION ALL SELECT id FROM passed_on", [])?]
+    for message in messages {
+        let its = item(t.project, message)
+        if about.get_cloned(message.id) is .Some(one) {
+            its.kind = "ticket"
+            if message.place.ticket.is_some() {
+                let what = match one.kind {
+                    .Agreement => "Epic"
+                    .Question => "Question on"
+                    .Approval => "Release of"
+                    .Waits => "Task"
+                }
+                its.title = "$what #${one.ticket}"
+            }
+            its.waits_for = .Some(one.wait.text.clone())
+            its.waits_for_you = one.wait.for_you && !t.wrote_at(message.place) && !t.wrote_at(core.Place.on(one.ticket))
+        } else if settled.contains(message.id) { its.waits_for_you = false } // somebody else has answered it, or it was passed on
+        if message.told.starts_with("merged-") {
+            let epic = number(.Some(message.told["merged-".len()..message.told.len()].clone())) ?? 0
+            its.kind = "merged"
+            its.title = "Merged"
+            its.who = .None
+            its.text = "#$epic ${core.shown.title(db, epic)?}"
+        }
+        all.push(its)
+    }
+    for row in db.rows("""
+        SELECT t.id, v.at FROM ticket t JOIN event v ON v.id = t.step WHERE t.level = 'epic' AND t.state = 'done'
+          AND NOT EXISTS (SELECT 1 FROM chat_message WHERE told = 'merged-' || t.id)
+        """, [])? { // you're told in the next moment
+        let its = t.of_ticket(db, row.int(0), row.text(1), "Merged", .None)?
+        its.kind = "merged"
+        all.push(its)
+    }
+    all
+}
+
+/// Nothing about it can be new, since only a message can be saved as read.
+priv fn Talk.of_ticket(t: Talk, db: lite.Db, ticket: i64, at: str, title: str, wait: Option<Wait>) -> site.data.Item needs { lite.Sqlite } fails { lite.Refused } {
+    let (id, opens) = address_of(t.project, "$TICKET_IN$ticket")
+    site.data.Item {
+        id, project: t.project.clone(), kind: "ticket", at: at.clone(), title: title.clone(), who: .None, text: "#$ticket ${core.shown.title(db, ticket)?}"
+        new: false, waits_for: if wait is .Some(its) { .Some(its.text.clone()) } else { .None }, waits_for_you: if wait is .Some(its) { its.for_you } else { false }, opens
+    }
+}
+
+priv fn asked_on(db: lite.Db, now: std.time.Timestamp) -> Vec<AskedOn> needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    let all: Vec<AskedOn> = []
+    for one in core.waiting.waiting(db, refused(db)?)? {
+        let wait = wait_of(db, one, now)?
+        let f = store.facts.load(db, one.ticket, [])?
+        let me = f.ticket.clone()
+        let blocked = me.state == .Blocked
+        if one.reason.starts_with("a model to decide ") || !(wait.for_you || blocked && me.level == .Epic) { continue } // a model decides what you said
+        let kind: AskedKind = if blocked { if me.is_blocked_by("needs-approval") { .Approval } else { .Question } } else if me.kind == .Wait { .Waits } else { .Agreement }
+        let question = if blocked && f.question is .Some(its) { its.id } else { 0 }
+        all.push(AskedOn { ticket: one.ticket, kind, question, wait, at: moment(one.since) })
+    }
+    all
+}
+
+/// The messages with which it was asked, the best one first.
+priv fn Talk.asking(t: Talk, db: lite.Db, one: AskedOn, others: Vec<str>) -> Vec<ForYou> needs { lite.Sqlite } fails { lite.Refused } {
+    if one.kind == .Waits { return t.for_you(db, "AND m.told = ?", [.Text("wait-${one.ticket}")])? }
+    if one.kind != .Agreement {
+        return t.for_you(db, """
+            AND m.ticket = ?1 AND (m.id = ?2 OR m.told = ?3 OR m.told GLOB ?3 || '-*' OR m.id IN (SELECT id FROM passed_on WHERE question = ?2))
+            ORDER BY m.id DESC
+            """, [.Int(one.ticket), .Int(one.question), .Text("question-${one.question}")])?
+    }
+    // whoever wrote it asks for your yes in words of its own, where the epic comes from or on the epic itself
+    let found = t.for_you(db, """
+        AND (m.ticket = ?1 OR m.thread = (SELECT h.thread FROM chat_epic e JOIN chat_message h ON h.id = e.message WHERE e.epic = ?1))
+        AND m.id > (SELECT max(v.event) FROM version v JOIN ticket t ON t.id = v.ticket WHERE t.epic = ?1 AND t.level <> 'task')
+        ORDER BY EXISTS (SELECT 1 FROM chat_tag WHERE message = m.id AND employee = 'human') DESC, m.id DESC
+        """, [.Int(one.ticket)])?
+    [its.clone() for its in found if !others.contains(its.author)]
+}
+
+// ---- #help -----------------------------------------------------------------------------------------------------------
+
+/// Only code tells you there about an import or an account, and it says with which key. `waits`: what you have to do
+/// something about, by its key.
+pub fn items_of_help(db: lite.Db, waits: Map<str, str>, most: u64) -> Vec<site.data.Item> needs { lite.Sqlite } fails { lite.Refused } {
+    let (t, all): (Talk, Vec<site.data.Item>) = (in_help(), [])
+    let messages = t.latest(db, most)?
+    for (told, _) in waits.entries() { for one in t.for_you(db, "AND m.told = ?", [.Text(told.clone())])? { adds_once(mut messages, one) } }
+    for message in messages {
+        let its = item(.None, message)
+        if message.told.starts_with("import_failed ") {
+            let rest = message.told["import_failed ".len()..message.told.len()].clone()
+            let parts = (try std.text.rsplit_once(rest, " since ")).ok()
+            its.kind = "import"
+            its.title = "Import of ${if parts is .Some(both) { both.before.clone() } else { rest }}"
+        } else if is_about_an_account(message.told) {
+            its.kind = "account"
+            its.title = "Account"
+        }
+        if waits.get_cloned(message.told) is .Some(wait) {
+            its.waits_for = .Some(wait)
+            its.waits_for_you = true
+        }
+        all.push(its)
+    }
+    all
+}
+
+priv fn all_of_help(db: lite.Db, imports: Vec<str>, saved: str, most: u64) -> Vec<site.data.Item> needs { lite.Sqlite } fails { lite.Refused } {
+    items_of_help(db, waits_in_help(db, imports, saved)?, most)?
+}
+
+priv fn is_about_an_account(told: str) -> bool {
+    for begins in ["account ", "no account for ", "no provider since ", "damaged sign-ins ", "outage sign-in "] { if told.starts_with(begins) { return true } }
+    false
+}
+
+/// What you were told and have to do something about, by its key. A limit that is used up resets by itself. `imports`: the
+/// keys of those that failed. `saved`: which sign-ins there are now.
+pub fn waits_in_help(db: lite.Db, imports: Vec<str>, saved: str) -> Map<str, str> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Map<str, str> = Map.new()
+    let refuses = ["account ${one.provider} ${one.reason} since ${one.since}" for one in store.swarm.accounts(db)? if one.reason == "sign_in"]
+    let out = [one.0.clone() for one in store.swarm.outages(db)?]
+    for row in db.rows("""
+        SELECT m.told, EXISTS (SELECT 1 FROM chat_message WHERE thread = m.thread AND author = 'human') FROM chat_message m
+        WHERE m.told IS NOT NULL ORDER BY m.id
+        """, [])? {
+        let told = row.text(0)
+        if imports.contains(told) { if !row.bool(1) { all.insert(told, "Waits for your answer") } } else if refuses.contains(told) || out.contains(told) && is_about_an_account(told) {
+            all.insert(told, "Waits for a new sign-in")
+        } else if told == "no provider since $saved" || told == "damaged sign-ins $saved" || told.starts_with("no account for ") && told.ends_with(" since $saved") {
+            all.insert(told, "Waits for a sign-in")
+        }
+    }
+    all
+}
+
+// ---- the page --------------------------------------------------------------------------------------------------------
+
+/// Of all projects and `#help`, the newest first: at least the latest `most`, and all that wait for you.
+pub fn Look.items(l: Look, most: u64) -> Vec<site.data.Item> needs { Reads } fails { projects.Refusal } {
+    let there = [one.clone() for one in l.projects()? if !is_over(one.state)]
+    let imports: Vec<str> = []
+    for one in there { // none has failed, or it began again
+        let text = sys.maybe_text(l.home.project(one.name).importing().failed()) catch { std.sys.IoError { .. } => .None }
+        if text is .Some(its) { imports.push(its.split("\n")[0].clone()) }
+    }
+    let saved = projects.help.saved(l.home)
+    let all = l.with_shared({ db => all_of_help(db, imports, saved, most) catch { e => fail no(e) } })? ?? []
+    for one in there {
+        let found = try { // its own pages say why not
+            let t = l.talk(one)?
+            l.with_project(one, { db => of_project(t, db, most)? })?
+        } catch { projects.Refusal { .. } => .None }
+        if found is .Some(its) { all.append_cloned(its) }
+    }
+    all.sort_by({ a, b => store.times.read(b.at).ns.cmp(store.times.read(a.at).ns) })
+    all
+}
+
+priv fn of_project(t: Talk, db: lite.Db, most: u64) -> Vec<site.data.Item> needs { lite.Sqlite, sys.Linux, std.sys.Clock } fails { projects.Refusal } {
+    try { t.beside(db)?.items(db, std.sys.Clock.wall(), most)? } catch {
+        lite.Refused { why, .. } => fail projects.Refusal { why: "what is saved can't be read: $why" }
+        store.facts.NoTicket { ticket } => fail no_ticket(ticket)
+    }
+}
+
+pub fn no_ticket(ticket: i64) -> projects.Refusal { projects.Refusal { why: "what is saved can't be read: there is no ticket $ticket" } }
+
+/// Those that are sent, and whether there are more.
+pub fn sent(all: Vec<site.data.Item>, most: u64) -> (Vec<site.data.Item>, bool) {
+    let some: Vec<site.data.Item> = []
+    let counts: Map<str, u64> = Map.new() // whether a database has more messages for you than it was asked for
+    let are_older = false
+    for i in 0..all.len() {
+        let one = all[i].clone()
+        if !one.id.contains("/$TICKET_IN") {
+            let of = one.project.clone() ?? IN_HELP
+            let count = (counts.get_cloned(of) ?? 0) + 1
+            counts.insert(of, count)
+            if count > most { are_older = true }
+        }
+        if i < most || one.waits_for_you { some.push(one) }
+    }
+    let more = some.len() < all.len() || are_older
+    (some, more)
+}
+
+/// `known`: None for `#help`. `what`: the opened item, a message or a ticket. `most`: so many items at least. None: there is
+/// no such item.
+pub fn Look.activity(l: Look, known: Option<store.swarm.Known>, what: Option<str>, most: Option<i64>) -> Option<site.data.ActivityPage> needs { Reads } fails { projects.Refusal } {
+    let (thread, ticket, message): (Option<site.data.ThreadOpened>, Option<site.data.TicketOpened>, Option<i64>) = (.None, .None, .None)
+    let opened: Option<str> = .None
+    if what is .Some(its) {
+        let of: Option<str> = if known is .Some(one) { .Some(one.name.clone()) } else { .None }
+        opened = .Some(address_of(of, its).0)
+        let found = if known is .Some(one) { l.opened_in(one, its)? } else {
+            l.with_shared({ db => opened_from(in_help(), db, its)? })? ?? (.None, .None)
+        }
+        thread = found.0.clone()
+        ticket = found.1.clone()
+        if thread.is_none() && ticket.is_none() { return .None }
+        if !its.starts_with(TICKET_IN) { message = number(.Some(its.clone())) }
+    }
+    let count = std.num.max(MOST_ITEMS, (most ?? 0).to_u64())
+    let (items, more) = sent(l.items(count)?, count)
+    .Some(site.data.ActivityPage { items, more, opened, message, thread, ticket })
+}
+
+priv fn Look.opened_in(l: Look, known: store.swarm.Known, what: str) -> (Option<site.data.ThreadOpened>, Option<site.data.TicketOpened>) needs { Reads } fails { projects.Refusal } {
+    let t = l.talk(known)?
+    l.with_project(known, { db => opened_from(t, db, what)? })? ?? (.None, .None)
+}
+
+priv fn opened_from(talk: Talk, db: lite.Db, what: str) -> (Option<site.data.ThreadOpened>, Option<site.data.TicketOpened>) needs { lite.Sqlite, sys.Linux, std.sys.Clock } fails { projects.Refusal } {
+    try {
+        let t = talk.beside(db)?
+        let ticket: Option<i64> = .None
+        if what.starts_with(TICKET_IN) { ticket = number(.Some(what[TICKET_IN.len()..what.len()].clone())) } else if number(.Some(what.clone())) is .Some(message) {
+            let place = chat.reading.place_of(db, message)? ?? return (.None, .None)
+            ticket = place.ticket
+            if place.channel is .Some(channel) && place.thread is .Some(first) { return (t.thread_opened(db, channel, first)?, .None) }
+        }
+        let (Option.Some(id), Option.Some(project)) = (ticket, t.project.clone()) else { return (.None, .None) }
+        let its = t.ticket(db, id, works_of(db, std.sys.Clock.wall(), t.state == "ready")?)?
+        if its is .Some(found) { (.None, .Some(site.data.TicketOpened { project, ticket: found.clone() })) } else { (.None, .None) }
+    } catch {
+        lite.Refused { why, .. } => fail projects.Refusal { why: "what is saved can't be read: $why" }
+        store.facts.NoTicket { ticket } => fail no_ticket(ticket)
+    }
+}

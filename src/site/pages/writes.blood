@@ -1,0 +1,308 @@
+/// What you can do on the website, a function for each. It's checked here, and then left for the swarm like what a command
+/// wants. Only the settings are changed here at once, each time in a commit of its own.
+namespace site.pages
+
+pub bundle Writes = { Looks, projects.commands.Asks }
+
+const DEEPEST: u64 = 6 // no setting has more groups and lists in each other
+const CHANGED: str = "The file was changed meanwhile. This is how it is now"
+
+/// What the page sent isn't what it has to be there.
+struct Wrong { field: str, why: str }
+
+/// It can't be done, and it's said at this field.
+struct NotThere { field: str, why: str }
+
+/// `path`: without `/api/`.
+pub fn Look.writes(l: Look, path: str, body: [u8]) -> site.server.Said needs { Writes } {
+    let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => return site.server.refused(400, "That isn't JSON", .None) }
+    let done: Option<str> = try { l.does(path, text)? } catch {
+        projects.Refusal { why } => return site.server.refused(409, why, .None)
+        projects.settings.WrongAt { field, why } => return site.server.refused(400, why, .Some(field))
+        Wrong { field, why } => return site.server.refused(400, why, .Some(field))
+        NotThere { field, why } => return site.server.refused(409, why, .Some(field))
+        std.json.Bad { field, expected, .. } => return site.server.refused(400, "${field ?? "what was sent"}: it has to be $expected", field)
+        std.sys.IoError { path: file, kind } => return site.server.refused(409, "$file can't be written: $kind", .None)
+        lite.Refused { why, .. } => return site.server.refused(409, "what is saved can't be read: $why", .None)
+        failed => return site.server.refused(409, "That couldn't be saved: ${failed.why()}", .None)
+    }
+    let .Some(answer) = done else { return site.server.refused(404, "There is nothing at /api/$path", .None) }
+    Running.wakes()
+    site.server.json(200, answer)
+}
+
+/// None: nobody can do this.
+priv fn Look.does(l: Look, path: str, text: str) -> Option<str> needs { Writes } fails {
+    projects.Refusal, projects.settings.WrongAt, Wrong, NotThere, std.json.Bad, std.sys.IoError, lite.Refused, repo.Failed
+} {
+    let yours = projects.commands.Yours { home: l.home.clone(), providers: l.providers.clone() }
+    match path {
+        "post" => {
+            let it = std.json.decode<site.data.PostGiven>(text)?
+            l.leaves(it.project, .Post(chat.Post { id: id_of(it.id)?, author: chat.HUMAN.clone(), place: place_of(it.place), text: it.text.clone(), replaces: it.replaces }))?
+            return .Some("{\"message\": null}")
+        }
+        "react" => {
+            let it = std.json.decode<site.data.ReactGiven>(text)?
+            l.leaves(it.project, .React(chat.React { id: id_of(it.id)?, author: chat.HUMAN.clone(), message: it.message, emoji: it.emoji.clone() }))?
+        }
+        "seen" => {
+            let it = std.json.decode<site.data.SeenGiven>(text)?
+            l.leaves(it.project, .Seen(chat.Seen { id: id_of(it.id)?, place: place_of(it.place), until: it.until }))?
+        }
+        "branches" => {
+            let it = std.json.decode<site.data.BranchesGiven>(text)?
+            let (branches, usual) = projects.adding.branches_of(remote_of(it.address)) catch { no => fail NotThere { field: "address", why: on_the_page(no.said()) } }
+            return .Some(std.json.encode(site.data.BranchesFound { branches, usual }))
+        }
+        "add" => {
+            let it = std.json.decode<site.data.AddGiven>(text)?
+            let asked = asked_for(it.repositories)?
+            let added = yours.add(asked, it.name) catch { projects.Refusal { why } => fail at_its_field(why, asked, it.name.is_some()) }
+            return .Some(std.json.encode(site.data.Added { project: added.0.clone() }))
+        }
+        "add_repository" => {
+            let it = std.json.decode<site.data.AddRepositoryGiven>(text)?
+            let asked = asked_for(it.repositories)?
+            let _ = yours.add_repository(it.project, asked) catch { projects.Refusal { why } => fail at_its_field(why, asked, false) }
+            return .Some(std.json.encode(site.data.Added { project: it.project.clone() }))
+        }
+        "adopt" => {
+            let it = std.json.decode<site.data.AdoptGiven>(text)?
+            yours.adopt(it.project, .Some(it.repository.clone()))?
+        }
+        "archive" => yours.archive(std.json.decode<site.data.ProjectGiven>(text)?.project)?
+        "unarchive" => yours.unarchive(std.json.decode<site.data.ProjectGiven>(text)?.project)?
+        "delete" => {
+            let it = std.json.decode<site.data.DeleteGiven>(text)?
+            yours.delete(it.project, it.typed)?
+        }
+        "backup" => {
+            let it = std.json.decode<site.data.BackupGiven>(text)?
+            if it.address is .Some(address) { yours.back_up(remote_of(address)) catch { projects.Refusal { why } => fail NotThere { field: "backup", why: on_the_page(why) } } } else { yours.back_up_nowhere()? }
+        }
+        "sign_in" => {
+            let it = std.json.decode<site.data.SignInGiven>(text)?
+            l.signs_in(it.name, it.way, it.repository)?
+        }
+        "sign_in_code" => {
+            let it = std.json.decode<site.data.SignInCodeGiven>(text)?
+            if wrong_code(it.code.trim()) is .Some(why) { fail Wrong { field: "code", why } }
+            Signs.gives(it.name, it.code.trim())?
+        }
+        "cancel_sign_in" => Signs.leaves(std.json.decode<site.data.AccountGiven>(text)?.name)
+        "sign_out" => {
+            let _ = projects.commands.sign_out(l.home, std.json.decode<site.data.AccountGiven>(text)?.name, .None) catch {
+                sys.Damaged { .. } => fail projects.Refusal { why: is_damaged(l.home) }
+                _ => ?
+            }
+        }
+        "answer_import" => {
+            let it = std.json.decode<site.data.AnswerGiven>(text)?
+            l.answers_import(it.project, it.text)?
+        }
+        "set" => return .Some(std.json.encode(site.data.Saved { seen: l.sets(std.json.decode<site.data.SetGiven>(text)?)? }))
+        "script" => return .Some(std.json.encode(site.data.Saved { seen: l.sets_script(std.json.decode<site.data.ScriptGiven>(text)?)? }))
+        _ => return .None
+    }
+    .Some("{}")
+}
+
+/// An app needs a repository, since it belongs to an owner.
+priv fn Look.signs_in(l: Look, name: str, way: str, given: Option<str>) needs { Writes } fails { projects.Refusal, Wrong } {
+    let is_provider = l.providers.any({ one => one.name == name })
+    if !(if way == "claude" { is_provider } else { name == hub.token.GITHUB && (way == "app" || way == "account") }) {
+        let all = [one.name.clone() for one in l.providers]
+        all.push(hub.token.GITHUB.clone())
+        fail projects.Refusal { why: "that isn't an account. There are only ${std.text.join(all, ", ")}" }
+    }
+    let repository: Option<str> = .None
+    if way == "app" || way == "account" && given.is_some() {
+        let typed = (given ?? "").trim().clone()
+        repository = repo.github_repository(typed)
+        if repository.is_none() { repository = repo.github_repository("https://github.com/$typed") }
+        // never repeated, since it can be a token
+        if repository.is_none() { fail Wrong { field: "repository", why: "that isn't a repository on GitHub. Give it as owner/name, or its address, such as https://github.com/<owner>/<name>" } }
+    }
+    Signs.begins(name, way, repository)?
+}
+
+/// As browsers make them. It becomes a part of a file's name.
+priv fn id_of(given: str) -> str fails { Wrong } {
+    let is_one = given.len() >= 32 && given.len() <= 36 && std.bytes.of_str(given).all { c => std.text.is_ascii_digit(c) || c >= 'a' && c <= 'f' || c == '-' }
+    if !is_one { fail Wrong { field: "id", why: "id: it has to be a UUID" } }
+    given.clone()
+}
+
+priv fn place_of(given: site.data.PlaceGiven) -> core.Place { core.Place { channel: given.channel.clone(), thread: given.thread, ticket: given.ticket } }
+
+/// As people write it, GitHub's often has nothing before its name.
+priv fn remote_of(given: str) -> str {
+    let its = given.trim().clone()
+    if std.text.lower(its).starts_with("github.com/") { "https://$its" } else { its }
+}
+
+priv fn asked_for(given: Vec<site.data.RepositoryGiven>) -> Vec<projects.adding.Asked> fails { Wrong } {
+    if given.is_empty() { fail Wrong { field: "repositories", why: "Give at least one repository" } }
+    [projects.adding.Asked { address: remote_of(one.address), branch: if one.branch.is_empty() { .None } else { .Some(one.branch.clone()) } } for one in given]
+}
+
+/// What is wrong with a repository begins with its address.
+priv fn at_its_field(why: str, asked: Vec<projects.adding.Asked>, is_named: bool) -> NotThere {
+    let is_address = asked.any({ one => why.starts_with("${projects.adding.hidden(one.address)}: ") })
+    NotThere { field: if is_address || !is_named { "address" } else { "name" }, why: on_the_page(why) }
+}
+
+/// Without a command for a terminal.
+priv fn on_the_page(why: str) -> str { if why.contains("`swarmcafe login") { here(why, "Sign in under Settings, Accounts") } else { why.clone() } }
+
+// ---- the chat -------------------------------------------------------------------------------------------------------
+
+/// It's refused at once when the swarm wouldn't take it. `project`: None for `#help`.
+priv fn Look.leaves(l: Look, project: Option<str>, given: chat.Given) needs { Writes } fails { projects.Refusal, std.sys.IoError } {
+    let (id, is_seen) = match given {
+        .Post(one) => (one.id.clone(), false)
+        .React(one) => (one.id.clone(), false)
+        .Seen(one) => (one.id.clone(), true)
+    }
+    let .Some(name) = project else {
+        let why = l.with_shared({ db => refusal_of(db, chat.Team.in_help(), given, id)? })?
+        if why is .Some(.Known) { return }
+        if why is .Some(.No(text)) { fail projects.Refusal { why: text.clone() } }
+        if why.is_none() && !is_seen { fail projects.Refusal { why: "#help isn't there yet" } }
+        return projects.help.leave(l.home, given)?
+    }
+    let .Some(known) = l.known(name)? else { fail projects.Refusal { why: "there is no project $name" } }
+    let over: Option<str> = match known.state {
+        "importing" | "import_failed" => .Some("it's still being imported")
+        "archived" => .Some("it's archived")
+        "deleting" => .Some("it's being deleted")
+        _ => .None
+    }
+    if over is .Some(why) { fail projects.Refusal { why: "nobody works in $name, since $why" } }
+    let team = l.team(name)
+    let why = l.with_project(known, { db => refusal_of(db, team, given, id)? })?
+    if why is .Some(.Known) { return }
+    if why is .Some(.No(text)) { fail projects.Refusal { why: text.clone() } }
+    let folder = l.home.project(name).chat()
+    // the page has sent it a second time
+    let waiting = projects.letters.read(folder) catch {
+        projects.letters.NoLetter { why } => fail projects.Refusal { why }
+        std.sys.IoError { kind: .NotFound, .. } => []
+        _ => ?
+    }
+    if waiting.any({ one => one.id == id }) { return }
+    projects.letters.put(folder, projects.letters.packed(given, false), id)?
+}
+
+/// Whether it can be taken. `Known`: it has been already.
+enum Taken { Yes, Known, No(str) }
+
+priv fn refusal_of(db: lite.Db, team: chat.Team, given: chat.Given, id: str) -> Taken needs { lite.Sqlite } fails { projects.Refusal } {
+    try {
+        if store.given.known(db, id)?.is_some() { return .Known }
+        if chat.saving.refusal(db, team, given)? is .Some(why) { .No(why.clone()) } else { .Yes }
+    } catch { e => fail no(e) }
+}
+
+/// What you say about an import that waits for it, in its thread in `#help`. Then it begins again.
+priv fn Look.answers_import(l: Look, project: str, text: str) needs { Writes } fails { projects.Refusal, std.sys.IoError } {
+    if l.known(project)?.is_none() { fail projects.Refusal { why: "there is no project $project" } }
+    let waits = l.import_waits(project)?
+    let .Some(thread) = waits else { fail projects.Refusal { why: "the import of $project doesn't wait for an answer now" } }
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail std.sys.io_of(code, l.home.help_letters()) })
+    l.leaves(.None, .Post(chat.Post { id, author: chat.HUMAN.clone(), place: core.Place { channel: .Some(chat.HELP.clone()), thread: .Some(thread) }, text: text.clone() }))?
+}
+
+/// The thread in `#help` in which this import asks you what to do. None: it doesn't, or you've answered.
+pub fn Look.import_waits(l: Look, project: str) -> Option<i64> needs { Reads } fails { projects.Refusal } {
+    let text = sys.maybe_text(l.home.project(project).importing().failed()) catch { std.sys.IoError { .. } => return .None }
+    let .Some(there) = text else { return .None }
+    let cut = std.text.split_once(there, "\n") ?? return .None
+    let key = cut.before.clone()
+    let found = l.with_shared({ db =>
+        try { if store.swarm.answers(db, key)?.is_empty() { store.swarm.thread_of(db, key)? } else { Option<i64>.None } } catch { e => fail no(e) }
+    })? ?? .None
+    let .Some(thread) = found else { return .None }
+    for one in projects.help.coming(l.home) ?? [] { if one.given is .Post(post) && post.place.thread == .Some(thread) { return .None } }
+    .Some(thread)
+}
+
+// ---- the settings ---------------------------------------------------------------------------------------------------
+
+priv fn Look.sets(l: Look, given: site.data.SetGiven) -> str needs { Writes } fails {
+    projects.Refusal, projects.settings.WrongAt, Wrong, repo.Failed
+} {
+    let .Some(file) = projects.settings.file_named(given.file) else { fail Wrong { field: "file", why: "file: this can't be there" } }
+    if (file == .Shared) != given.project.is_none() { fail Wrong { field: "project", why: "project: only the shared settings are for no project" } }
+    let path: Vec<projects.yaml.Step> = []
+    for one in given.path {
+        if one.as_str() is .Some(name) { path.push(.Name(name.clone())) }
+        else if one.as_i64() is .Some(at) && at >= 0 { path.push(.Item(at.to_u64())) }
+        else { fail Wrong { field: "path", why: "path: this can't be there" } }
+    }
+    if file == .Shared && path.get_cloned(0) == .Some(projects.yaml.Step.Name("backup")) { fail Wrong { field: "path", why: "path: a backup is named with `backup`, which tries it" } }
+    let value = as_setting(given.value, 0)?
+    let project = given.project.clone() ?? ""
+    l.can_change(project)?
+    let name = settings_file(l.home, project, file)
+    l.writes_file(name, projects.settings.told(path), given.seen, { text => l.around(project, file, text)?.with_setting(text, path, value)? })?
+}
+
+/// What JSON can have. The settings say what is right.
+priv fn as_setting(given: std.json.Value, depth: u64) -> projects.yaml.Value fails { Wrong } {
+    if depth > DEEPEST { fail Wrong { field: "value", why: "value: this can't be there" } }
+    match given {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Str { value } => .Text(value.clone())
+        .Number { .. } => if given.as_i64() is .Some(n) { .Int(n) } else { .Float(given.as_f64() ?? 0.0) }
+        .List { items } => {
+            let all: Vec<projects.yaml.Value> = []
+            for i in 0..items.len() { all.push(as_setting(items[i], depth + 1)?) }
+            .List(all)
+        }
+        .Object { keys, values } => {
+            let all: Vec<(projects.yaml.Value, projects.yaml.Value)> = []
+            for i in 0..keys.len() { all.push((.Text(keys[i].clone()), as_setting(values[i], depth + 1)?)) }
+            .Group(all)
+        }
+    }
+}
+
+/// What a gate runs, or what has to be observed when something is merged.
+priv fn Look.sets_script(l: Look, given: site.data.ScriptGiven) -> str needs { Writes } fails {
+    projects.Refusal, projects.settings.WrongAt, Wrong, repo.Failed
+} {
+    let is_gate = projects.settings.SCRIPTS.to_vec().contains(given.name)
+    if !is_gate && given.name != "requirements" { fail Wrong { field: "name", why: "name: this can't be there" } }
+    l.can_change(given.project)?
+    let file = script_file(l.home, given.project, given.name)
+    if is_gate && !sys.exists(file) {
+        let says = projects.settings.says(.Project, as_text(content(settings_file(l.home, given.project, .Project))?) ?? "")
+        let adopted = l.adopted(given.project, says)? ?? []
+        let names = if says is .Some(its) { [word(one, "name") ?? "" for one in items(its, "repositories")] } else { [] }
+        if !names.is_empty() && names.all({ one => adopted.contains(one) }) {
+            fail projects.Refusal { why: "${given.project} says in its own repository how it's checked, so it has no script here" }
+        }
+    }
+    l.writes_file(file, given.name, given.seen, { _ => projects.settings.script_of(given.name, given.text)? })?
+}
+
+priv fn Look.can_change(l: Look, project: str) needs { Reads } fails { projects.Refusal } {
+    if project.is_empty() { return }
+    let .Some(known) = l.known(project)? else { fail projects.Refusal { why: "there is no project $project" } }
+    if nothing_changes(known) is .Some(why) { fail projects.Refusal { why } }
+}
+
+/// `was`: `seen` of the file that you've looked at. Gives back the new one.
+priv fn Look.writes_file(l: Look, file: str, what: str, was: str, how: str -> str from {} fails E) -> str needs { Writes } fails { projects.Refusal, repo.Failed, E } {
+    let name = file[l.home.settings().len() + 1..].clone()
+    let settings = repo.SettingsRepository.new(l.home.settings(), .None, .None, l.person)
+    let new = settings.write(name, "$name: $what was changed on the website", { before =>
+        if seen(before) != was { fail projects.Refusal { why: CHANGED } }
+        let .Some(text) = as_text(before) else { fail projects.Refusal { why: NO_TEXT } }
+        std.bytes.of_str(how(text)?)
+    })?
+    seen(new)
+}

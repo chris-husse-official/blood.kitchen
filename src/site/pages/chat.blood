@@ -1,0 +1,204 @@
+/// A channel with its threads, and the opened one. `#help` is one too, but it belongs to no project.
+namespace site.pages
+
+const MOST: i64 = 100 // so many threads are sent, and so many more each time you want to see older ones
+
+/// What you wrote and the project hasn't taken in, since it doesn't run. `id`: below zero, as it has no number yet.
+pub struct Coming { pub id: i64, pub at: str, pub given: chat.Given }
+
+/// The chat of a project, or `#help`.
+pub struct Talk { pub project: Option<str>, pub team: chat.Team, pub state: str, pub coming: Vec<Coming> = [] }
+
+/// `#help`. What you write there is taken in at once, so nothing waits.
+pub fn in_help() -> Talk { Talk { project: .None, team: chat.Team.in_help(), state: "ready" } }
+
+/// What waits for a project, before its database is opened: so nothing is missed that is taken in meanwhile.
+pub fn Look.talk(l: Look, known: store.swarm.Known) -> Talk needs { Reads } fails { projects.Refusal } {
+    let waiting = projects.letters.read(l.home.project(known.name).chat()) catch {
+        projects.letters.NoLetter { why } => fail projects.Refusal { why }
+        std.sys.IoError { path, kind } => fail projects.Refusal { why: "$path can't be read: $kind" }
+    }
+    let coming: Vec<Coming> = []
+    for one in waiting {
+        let name = std.path.file_name(one.file) ?? ""
+        let written = std.num.parse_i64(std.text.splitn(name, "-", 2)[0]) ?? 0 // when, in the file's name
+        if projects.letters.unpacked(one) is .Some(given) {
+            coming.push(Coming { id: -(coming.len() + 1).to_i64(), at: moment(std.time.Timestamp { ns: written }), given })
+        }
+    }
+    Talk { project: .Some(known.name.clone()), team: l.team(known.name), state: known.state.clone(), coming }
+}
+
+/// Without what is in the database already.
+pub fn Talk.beside(t: Talk, db: lite.Db) -> Talk needs { lite.Sqlite } fails { lite.Refused } {
+    if t.coming.is_empty() { return t.clone() }
+    let left: Vec<Coming> = []
+    for one in t.coming {
+        let id = match one.given { .Post(its) => its.id.clone(), .React(its) => its.id.clone(), .Seen(its) => its.id.clone() }
+        if store.given.known(db, id)?.is_none() { left.push(one.clone()) }
+    }
+    Talk { coming: left, ..t.clone() }
+}
+
+/// Up to where you have read there, as far as the project hasn't taken that in.
+pub fn Talk.read_up_to(t: Talk, place: core.Place) -> i64 {
+    let last = 0i64
+    for one in t.coming { if one.given is .Seen(seen) && seen.place == place { last = std.num.max(last, seen.until) } }
+    last
+}
+
+/// The channel, the thread and the number of each message that you haven't read. Nothing is new where nobody works any
+/// more, since it couldn't be saved that you've read it.
+pub fn Talk.unread(t: Talk, db: lite.Db) -> Vec<(str, i64, i64)> needs { lite.Sqlite } fails { lite.Refused } {
+    if is_over(t.state) { return [] }
+    let all = chat.reading.unread(db)?
+    [one.clone() for one in all if !t.has_read(core.Place { channel: .Some(one.0.clone()), thread: .Some(one.1) }, one.2)]
+}
+
+/// As far as the project hasn't taken that in.
+pub fn Talk.has_read(t: Talk, place: core.Place, message: i64) -> bool {
+    if message <= t.read_up_to(place) { return true }
+    place.thread == .Some(message) && message <= t.read_up_to(core.Place { channel: place.channel.clone() })
+}
+
+/// Why you can't write anywhere in this project. None: you can.
+pub fn Talk.nobody_reads(t: Talk) -> Option<str> {
+    if is_over(t.state) { .Some("Nobody works in ${t.project ?? ""} any more, so you can only read here.") } else { .None }
+}
+
+/// Whether you can write there, and what to know about it.
+priv fn Talk.writing(t: Talk, channel: str) -> (bool, Option<str>) {
+    if t.nobody_reads() is .Some(why) { return (false, .Some(why)) }
+    if t.team.channel(channel).is_none() && !t.team.members.is_empty() {
+        return (false, .Some("#$channel isn't in the settings any more, so it can only be read."))
+    }
+    let notes: Vec<str> = []
+    if channel == chat.INSTRUCTIONS { notes.push("What you write here holds for every employee.") }
+    if t.state != "ready" { notes.push("${if notes.is_empty() { "What you write" } else { "It" }} is read once ${t.project ?? ""} runs.") }
+    (true, if notes.is_empty() { .None } else { .Some(std.text.join(notes, " ")) })
+}
+
+/// `thread`: the opened one. `before`: also so many threads from before this message. None: there is no such channel or
+/// thread.
+pub fn Talk.channel_page(t: Talk, db: lite.Db, channel: str, thread: Option<i64>, before: Option<i64>) -> Option<site.data.ChannelPage> needs { lite.Sqlite } fails { lite.Refused } {
+    let (first, more) = chat.reading.beginnings(db, channel, MOST, before)?
+    if t.team.channel(channel).is_none() && first.is_empty() { return .None }
+    let opened: Option<site.data.ThreadShown> = .None
+    if thread is .Some(number) {
+        opened = t.thread(db, channel, number)?
+        if opened.is_none() { return .None }
+    }
+    let unread = t.unread(db)?
+    let unread_to: Option<i64> = .None
+    for one in unread { if one.0 == channel && one.1 == one.2 { unread_to = .Some(std.num.max(unread_to ?? 0, one.2)) } }
+    let page = t.around(channel, t.lines(db, channel, first, unread)?)
+    page.more = more
+    page.unread_to = unread_to
+    page.thread = opened
+    .Some(page)
+}
+
+/// Before the project has a database, so only what waits for it is there. None: there is no such channel.
+pub fn Talk.channel_to_come(t: Talk, channel: str) -> Option<site.data.ChannelPage> {
+    if t.team.channel(channel).is_none() { return .None }
+    .Some(t.around(channel, [alone(one) for one in t.waiting(channel, .None)]))
+}
+
+priv fn Talk.around(t: Talk, channel: str, threads: Vec<site.data.ThreadLine>) -> site.data.ChannelPage {
+    let (can_write, note) = t.writing(channel)
+    site.data.ChannelPage { project: t.project.clone(), channel: channel.clone(), threads: threads.clone(), more: false, unread_to: .None, thread: .None, can_write, note }
+}
+
+priv fn alone(first: site.data.MessageShown) -> site.data.ThreadLine {
+    site.data.ThreadLine { first: first.clone(), replies: 0, unread: 0, last: .None, who: [] }
+}
+
+/// None: there is no such thread.
+pub fn Talk.thread_opened(t: Talk, db: lite.Db, channel: str, thread: i64) -> Option<site.data.ThreadOpened> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = t.thread(db, channel, thread)? ?? return .None
+    let (can_write, note) = t.writing(channel)
+    .Some(site.data.ThreadOpened { project: t.project.clone(), channel: channel.clone(), thread: found, can_write, note })
+}
+
+/// What you wrote there and waits. `thread`: None for new ones.
+priv fn Talk.waiting(t: Talk, channel: str, thread: Option<i64>) -> Vec<site.data.MessageShown> {
+    let all: Vec<site.data.MessageShown> = []
+    for one in t.coming { if one.given is .Post(post) && post.place.channel == .Some(channel.clone()) && post.place.thread == thread { all.push(one.shown(post)) } }
+    all
+}
+
+priv fn Talk.lines(t: Talk, db: lite.Db, channel: str, first: Vec<chat.Message>, unread: Vec<(str, i64, i64)>) -> Vec<site.data.ThreadLine> needs { lite.Sqlite } fails { lite.Refused } {
+    let replies = chat.reading.replies(db, [one.id for one in first])?
+    let lines: Vec<site.data.ThreadLine> = []
+    for message in first {
+        let line = alone(t.shown(message))
+        if replies.find_index({ one => one.thread == message.id }) is .Some(i) {
+            line.replies = replies[i].count
+            line.last = .Some(replies[i].last.clone())
+            line.who = replies[i].who.clone()
+        }
+        for one in unread { if one.1 == message.id && one.2 != message.id { line.unread += 1 } }
+        let own = t.waiting(channel, .Some(message.id))
+        if !own.is_empty() {
+            line.replies += own.len().to_i64()
+            line.last = .Some(own[own.len() - 1].at.clone())
+            let who: Vec<str> = [chat.HUMAN.clone()]
+            for one in line.who { if one != chat.HUMAN { who.push(one.clone()) } }
+            line.who = who
+        }
+        lines.push(line)
+    }
+    for one in t.waiting(channel, .None) { lines.push(alone(one)) }
+    lines
+}
+
+priv fn Talk.thread(t: Talk, db: lite.Db, channel: str, thread: i64) -> Option<site.data.ThreadShown> needs { lite.Sqlite } fails { lite.Refused } {
+    let said = chat.reading.messages(db, core.Place { channel: .Some(channel.clone()), thread: .Some(thread) })?
+    if said.is_empty() || said[0].place.channel != .Some(channel.clone()) { return .None }
+    let (from, to): (Option<i64>, Option<i64>) = (.None, .None)
+    for one in t.unread(db)? { if one.1 == thread {
+        if from.is_none() && one.2 != thread { from = .Some(one.2) }
+        to = .Some(one.2)
+    } }
+    let replies = [t.shown(one) for one in said[1..said.len()]]
+    replies.append_cloned(t.waiting(channel, .Some(thread)))
+    .Some(site.data.ThreadShown { first: t.shown(said[0]), replies, unread_from: from, unread_to: to, working: t.working(db, thread)? })
+}
+
+/// Who works on an answer. What a killed swarm left open doesn't count. `place`: a thread, or a ticket below zero.
+pub fn Talk.working(t: Talk, db: lite.Db, place: i64) -> Vec<site.data.WorkingOn> needs { lite.Sqlite } fails { lite.Refused } {
+    if t.state != "ready" { return [] }
+    [site.data.WorkingOn { employee: one.0.clone(), run: run_address(t.project, "${one.1}") } for one in chat.reading.answering(db, place)?]
+}
+
+pub fn Talk.shown(t: Talk, message: chat.Message) -> site.data.MessageShown {
+    let reactions: Vec<site.data.ReactionShown> = []
+    for one in message.reactions { adds(mut reactions, one.1, one.0) }
+    for one in t.coming { if one.given is .React(its) && its.message == message.id { adds(mut reactions, its.emoji, chat.HUMAN) } }
+    site.data.MessageShown {
+        id: message.id, author: message.author.clone(), you: message.author == chat.HUMAN, at: moment(message.at), text: message.text.clone(), reactions
+        replaces: message.replaces, replaced_by: message.replaced_by
+        run: if message.run is .Some(run) { .Some(run_address(t.project, "$run")) } else { .None }
+        tags_you: message.author != chat.HUMAN && chat.text.tags(message.text).contains(chat.HUMAN), waits: false
+    }
+}
+
+priv fn adds(mut all: Vec<site.data.ReactionShown>, emoji: str, who: str) {
+    for i in 0..all.len() { if all[i].emoji == emoji {
+        if !all[i].who.contains(who) { all[i].who.push(who.clone()) }
+        all[i].you = all[i].you || who == chat.HUMAN
+        return
+    } }
+    all.push(site.data.ReactionShown { emoji: emoji.clone(), who: [who.clone()], you: who == chat.HUMAN })
+}
+
+pub fn Coming.shown(c: Coming, post: chat.Post) -> site.data.MessageShown {
+    site.data.MessageShown {
+        id: c.id, author: chat.HUMAN.clone(), you: true, at: c.at.clone(), text: post.text.clone(), reactions: [], replaces: post.replaces
+        replaced_by: .None, run: .None, tags_you: false, waits: true
+    }
+}
+
+pub fn run_address(project: Option<str>, run: str) -> str {
+    if project is .Some(its) { "/p/${encoded(its)}/runs/$run" } else { "/runs/$run" }
+}

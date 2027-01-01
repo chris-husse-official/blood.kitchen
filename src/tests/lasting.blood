@@ -1,0 +1,82 @@
+/// Answers of the small HTTP server that last: a page gets more and more of them.
+namespace tests.lasting
+
+const SOON: u64 = 2000000000
+
+priv fn event_stream(body: str) -> lite.web.Response {
+    lite.web.Response { status: 200, headers: [("Content-Type", "text/event-stream")], body: std.bytes.of_str(body) }
+}
+
+/// Asks for `/live`, and gives back the connection.
+priv fn asks(server: lite.serve.Server) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /live HTTP/1.1\r\nHost: localhost\r\n\r\n"))?
+    fd
+}
+
+/// Reads until this was said.
+priv fn hears(fd: std.os.Fd, wanted: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains(wanted) {
+        if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// The number of the answer, when the page that got it has gone.
+priv fn is_heard(server: lite.serve.Server) -> u64 needs { std.sys.Net, std.sys.Poll, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    let page = asks(server)?
+    defer std.sys.Net.close_quiet(move page)
+    let asked = server.next(SOON)? ?? fail NotFound {}
+    assert asked.url == "/live"
+    server.lasts(asked.id, event_stream("data: 1\n\n"))
+    let begun = hears(page, "data: 1\n\n")?
+    assert begun.contains("text/event-stream") && !begun.contains("Content-Length")
+    assert server.more(asked.id, std.bytes.of_str("data: 2\n\n"))
+    assert hears(page, "data: 2\n\n")? == "data: 2\n\n"
+    assert !server.is_behind(asked.id)
+    // another request is answered meanwhile
+    let other = asks(server)?
+    defer std.sys.Net.close_quiet(move other)
+    let second = server.next(SOON)? ?? fail NotFound {}
+    assert second.id != asked.id
+    server.answer(second.id, event_stream("whole"), false)
+    assert hears(other, "whole")?.contains("Content-Length: 5")
+    asked.id
+}
+
+@tag("slow")
+test "an answer that lasts gets more, and it's known when nobody listens any more" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.mem.Arena } {
+        let server = lite.serve.open()?
+        defer server.close()
+        let gone = is_heard(server)?
+        let _ = server.next(50000000)?
+        assert !server.more(gone, std.bytes.of_str("data: 3\n\n"))
+    }
+}
+
+@tag("slow")
+test "a page that takes its time keeps nobody waiting, and misses nothing" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.mem.Arena } {
+        let server = lite.serve.open()?
+        defer server.close()
+        let page = asks(server)?
+        defer std.sys.Net.close_quiet(move page)
+        let asked = server.next(SOON)? ?? fail NotFound {}
+        server.lasts(asked.id, event_stream(""))
+        let large: Vec<u8> = Vec.filled<u8>(12000000, 'a')
+        large.push('!')
+        assert server.more(asked.id, large) && server.is_behind(asked.id)
+        let size = 0u64
+        let has_ended = false
+        while !has_ended {
+            let got = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_upto(page, mut got, 1000000)?
+            for one in got.view_of() { if one == 'a' { size += 1 } else if one == '!' { has_ended = true } }
+            let _ = server.next(1000000)?
+        }
+        assert size >= 12000000 && !server.is_behind(asked.id)
+    }
+}

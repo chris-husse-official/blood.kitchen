@@ -1,0 +1,128 @@
+/// Signing in on the website: how far it is, for each account, and what your browser and `gh` do for it.
+namespace tests.cli
+
+const CODE: str = "the-code#its-state"
+
+/// What a test has to have is missing.
+priv fn nothing(why: str) -> projects.Refusal { projects.Refusal { why: why.clone() } }
+
+priv fn step(account: str) -> str needs { site.pages.Signs } { if site.pages.Signs.shown(account) is .Some(its) { its.step.clone() } else { "" } }
+
+test "[R1.1-1] website: one sign-in at a time for each account, and a code is never shown" {
+    provide { std.sys.Host, sys.Machine, site.pages.Signs.Kept() } {
+        let stop = sys.Stop.new()
+        defer stop.close()
+        site.pages.Signs.begins("claude", "claude", .None)?
+        assert step("claude") == "prepares" && step("github") == ""
+        assert try { site.pages.Signs.begins("claude", "claude", .None)?; "" } catch { projects.Refusal { why } => why.clone() } == "somebody signs in for claude already"
+        assert try { site.pages.Signs.gives("claude", CODE)?; "" } catch { projects.Refusal { why } => why.clone() } == "nobody asks for a code for claude now"
+        let first = site.pages.Signs.next("claude", stop) ?? fail nothing("nobody has begun with it")
+        assert site.pages.Signs.next("claude", stop).is_none() // it's taken
+        site.pages.Signs.changes(first.number, .Agrees(.Some("https://claude.ai/oauth/x")))
+        assert site.pages.Signs.code(first.number) == ""
+        let before = site.pages.Signs.version()
+        site.pages.Signs.gives("claude", CODE)?
+        assert step("claude") == "looks" && site.pages.Signs.version() != before
+        assert site.pages.Signs.code(first.number) == CODE && site.pages.Signs.code(first.number) == ""
+        site.pages.Signs.changes(first.number, .Says("Claude Code says: the-code isn't right, its-state too"))
+        let its = site.pages.Signs.shown("claude") ?? fail nothing("it's gone")
+        assert its.step == "agrees" && its.takes_code && its.link == .Some("https://claude.ai/oauth/x")
+        assert !(its.says ?? "code").contains("code isn't") || !(its.says ?? "").contains("the-code")
+        assert !(its.says ?? "state").contains("its-state")
+        site.pages.Signs.leaves("claude")
+        assert stop.is_set() && step("claude") == ""
+        // what one that you've left still says isn't about the next one
+        site.pages.Signs.begins("claude", "claude", .None)?
+        site.pages.Signs.changes(first.number, .Failed("it's over"))
+        assert step("claude") == "prepares"
+    }
+}
+
+/// The same GitHub for threads.
+layer lite.web.Wire.Fake: lite.web.Wire needs { tests.hub_fake.Held, tests.hub_fake.Asks } {
+    fn carry(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { provide { lite.web.Web.Fake } { lite.web.Web.ask(r)? } }
+}
+
+/// Waits until the sign-in has come to this.
+priv fn comes_to(account: str, what: str) -> site.data.SignInShown needs { site.pages.Signs, std.sys.Clock, std.r#test.Asserts } fails { projects.Refusal } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while step(account) != what && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.nanos(10_000_000)) }
+    let its = site.pages.Signs.shown(account) ?? fail nothing("nobody signs in for $account")
+    std.test.assert_eq_str("how far it is, ${its.wrong ?? ""}", its.step, what)
+    its
+}
+
+/// What you do in the browser, and what you see then.
+priv fn you_make_it(s: site.pages.SigningIn) needs { Needed, site.pages.Signs } fails { projects.Refusal } {
+    let asked = provide { site.pages.Running.Nothing() } { s.look.writes("sign_in", std.bytes.of_str("{\"name\":\"github\",\"way\":\"app\",\"repository\":\"acme/shop\"}")) }
+    assert asked.status == 200
+    let its = comes_to("github", "makes")?
+    let .Some(form) = its.form else { fail nothing("there is no form") }
+    assert form.manifest.contains("http://localhost:4747/sign-in/github") && form.manifest.contains("http://localhost:4747/settings/accounts")
+    let state = std.text.splitn(form.action, "state=", 2)[1].clone()
+    assert s.look.came_back(s.github, "wrong", "c0de").is_none() && s.look.came_back(s.github, state, "").is_none()
+    let back = s.look.came_back(s.github, state, "c0de") ?? fail nothing("nobody has asked for it")
+    assert back.status == 302 && back.more[0].1 == "https://github.com/apps/swarm-cafe-1a2b/installations/new"
+    assert s.look.came_back(s.github, state, "c0de").is_none() // only once
+    let _ = comes_to("github", "works")?
+    assert tests.hub_desk.names() == ["github:acme"]
+    site.pages.Signs.leaves("github")
+}
+
+@tag("slow")
+test "[R1.1-1] website: GitHub makes an app, and sends the browser back to the website" {
+    provide { std.sys.Host } { provide { There } { provide { std.tasks.PoolTasks, lite.web.Wire.Fake, site.pages.Signs.Kept(), site.pages.Running.Nothing(), run.Voice.OnStage, Machine("/nowhere") } { std.r#test.with_temp_dir("signs") { folder =>
+        let pem = tests.hub_keys.new()?
+        tests.hub_fake.tell() { mut f =>
+            f.keys.push(pem.clone())
+            f.installed = true
+        }
+        let s = site.pages.SigningIn { look: site.pages.Look { home: sys.Home { root: folder.clone(), name: "default" }, providers: tests.settings.both(), chain: store.project() }, github: tests.hub_token.where_it_is(), address: "http://localhost:4747", variables: std.sys.Env.vars() }
+        let over = sys.Stop.new()
+        defer over.close()
+        scope {
+            let works = fork { s.works(over) }
+            let how = try you_make_it(s)
+            over.set()
+            works.join_ok()
+            how?
+        }
+    }? } } }
+}
+
+@tag("slow")
+test "[R1.1-1] website: gh shows a code that you enter at GitHub, and what it says can be read" {
+    provide { std.sys.Host, sys.Machine } { std.r#test.with_temp_dir("gh") { folder =>
+        let stop = sys.Stop.new()
+        defer stop.close()
+        let variables: Vec<(str, str)> = [("PATH", "$folder:/usr/bin:/bin")]
+        let shown = "$folder/shown"
+        let cases: Vec<(str, str)> = [
+            ("echo '! First copy your one-time code: ABCD-12EF'; echo 'Open this URL to continue in your web browser: https://github.com/login/device'", "none")
+            ("echo 'failed to authenticate: a very-long-secret-that-nobody-may-see expired.'; exit 1", "`gh` ended without a sign-in: failed to authenticate: a … expired")
+            ("echo 'try gh auth login'; exit 1", "`gh` ended without a sign-in")
+        ]
+        for (script, wanted) in cases {
+            sys.write("$folder/gh", std.bytes.of_str("#!/bin/sh\n$script\n"))?
+            sys.change_mode("$folder/gh", 0o755)?
+            let wrong = projects.gh_login.login(variables, stop) { code, link => run.append(shown, "$code $link\n") ?? () }?
+            std.test.assert_eq_str("what is wrong", wrong ?? "none", wanted)
+        }
+        assert sys.read_text(shown)? == "ABCD-12EF https://github.com/login/device\n"
+    }? }
+}
+
+test "website: who signs in is asked for what is missing" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.refuses("sign_in", "{\"name\":\"gitlab\",\"way\":\"claude\",\"repository\":null}", 409, ["that isn't an account"])
+        d.refuses("sign_in", "{\"name\":\"github\",\"way\":\"claude\",\"repository\":null}", 409, ["that isn't an account"])
+        d.refuses("sign_in", "{\"name\":\"github\",\"way\":\"app\",\"repository\":null}", 400, ["\"field\": \"repository\""])
+        let secret = d.sent("sign_in", "{\"name\":\"github\",\"way\":\"app\",\"repository\":\"ghp_secret\"}")
+        assert secret.status == 400 && !sys.text_of(secret.body).contains("ghp_secret")
+        d.refuses("sign_in_code", "{\"name\":\"claude\",\"code\":\"two words\"}", 400, ["\"field\": \"code\""])
+        d.refuses("sign_out", "{\"name\":\"${d.y.s.providers[0].name}\"}", 409, ["no account is connected"])
+        d.y.home().save_sign_in(d.y.s.providers[0].name, "the-secret")?
+        d.does("sign_out", "{\"name\":\"${d.y.s.providers[0].name}\"}")
+        assert d.y.home().sign_ins()?.is_empty()
+    }? } }
+}

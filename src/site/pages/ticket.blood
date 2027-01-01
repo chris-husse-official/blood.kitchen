@@ -1,0 +1,165 @@
+/// A ticket beside its board: what it says, what belongs to it, what happened, and what was written on it.
+namespace site.pages
+
+const CUT: u64 = 4000 // bytes of an output or a note that are sent with its page. All of it is there on demand
+
+/// None: there is no such ticket.
+pub fn Talk.ticket(t: Talk, db: lite.Db, ticket: i64, works: Works) -> Option<site.data.TicketShown> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = core.shown.shown(db, ticket)?
+    let .Some(about) = found else { return .None }
+    let project = t.project.clone() ?? ""
+    let wait = works.waits.get_cloned(ticket)
+    let comments = [t.shown(one) for one in chat.reading.messages(db, core.Place.on(ticket))?]
+    for one in t.coming { if one.given is .Post(post) && post.place.ticket == .Some(ticket) { comments.push(one.shown(post)) } }
+    let why_not = t.nobody_reads()
+    let later: Option<str> = if t.state == "ready" { .None } else { .Some("What you write is read once $project runs.") }
+    let above: Vec<i64> = if about.level == .Epic { [] } else { [about.epic] }
+    if about.story is .Some(story) { above.push(story.id) }
+    .Some(site.data.TicketShown {
+        id: ticket, level: about.level.word(), title: about.title.clone(), state: about.state.word(), who: works.who.get_cloned(ticket) ?? []
+        waits_for: if wait is .Some(its) { .Some(its.text.clone()) } else { .None }
+        waits_for_you: if wait is .Some(its) { its.for_you } else { false }
+        failed: t.failed_last(db, ticket)?, repository: about.repository.clone(), text: about.text.clone()
+        rules: [site.data.RuleShown { number: one.0, text: one.1.clone() } for one in about.rules]
+        parents: lines_of(db, above, works)?
+        children: lines_of(db, [one.id for one in about.below], works)?
+        fixes: [site.data.FindingShown { what: one.what.clone(), place: one.place.clone(), fix: one.fix.clone(), how: .None, is_open: false } for one in about.fixes]
+        findings: other_findings(db, ticket)?, reviews: t.reviews(db, ticket)?, small_fixes: about.small_fixes.clone()
+        history: history(db, t.project, ticket)?, comments, unread_to: t.ticket_unread_to(db, ticket)?, working: t.working(db, -ticket)?
+        can_write: why_not.is_none(), note: if why_not.is_some() { why_not } else { later }
+    })
+}
+
+pub fn lines_of(db: lite.Db, tickets: Vec<i64>, works: Works) -> Vec<site.data.TicketLine> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<site.data.TicketLine> = []
+    for id in tickets {
+        let rows = db.rows("SELECT t.level, v.title, t.state FROM ticket t JOIN version v ON v.ticket = t.id WHERE t.id = ? ORDER BY v.number DESC LIMIT 1", [.Int(id)])?
+        for row in rows { all.push(site.data.TicketLine { id, level: row.text(0), title: row.text(1), state: row.text(2), who: works.who.get_cloned(id) ?? [] }) }
+    }
+    all
+}
+
+priv fn Talk.run_of(t: Talk, run: Option<i64>) -> Option<str> { if run is .Some(its) { .Some(run_address(t.project, "$its")) } else { .None } }
+
+/// And each time that CI found something.
+priv fn Talk.reviews(t: Talk, db: lite.Db, ticket: i64) -> Vec<site.data.ReviewShown> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT r.id, r.kind, r.role, r.ok, r.text, v.at, coalesce(r.employee, w.employee), (SELECT max(id) FROM run WHERE work = w.id)
+        FROM result r JOIN event v ON v.id = r.id LEFT JOIN work w ON w.ticket = r.ticket AND w.role = r.role AND w.ended = r.id
+        WHERE r.ticket = ? AND r.late = 0 AND (r.kind = 'review' OR r.kind = 'ci' AND EXISTS (SELECT 1 FROM finding WHERE event = r.id))
+        ORDER BY r.id
+        """, [.Int(ticket)])?
+    let all: Vec<site.data.ReviewShown> = []
+    for row in rows {
+        all.push(site.data.ReviewShown {
+            id: row.int(0), who: row.maybe_text(6) ?? role_called(row.maybe_text(2)), at: row.text(5), approved: (row.maybe_int(3) ?? 0) != 0
+            from_ci: row.text(1) == "ci", text: row.maybe_text(4), findings: findings_of(db, row.int(0))?, run: t.run_of(row.maybe_int(7))
+        })
+    }
+    all
+}
+
+priv fn findings_of(db: lite.Db, result: i64) -> Vec<site.data.FindingShown> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT f.id, f.what, f.place, f.fix, f.settled, f.covered_by, t.level, t.state
+        FROM finding f JOIN ticket t ON t.id = f.ticket WHERE f.event = ? ORDER BY f.id
+        """, [.Int(result)])?
+    let all: Vec<site.data.FindingShown> = []
+    for row in rows {
+        let (how, is_open) = how_it_stands(db, row)?
+        all.push(site.data.FindingShown { what: row.text(1), place: row.maybe_text(2) ?? "", fix: row.maybe_text(3) ?? "", how, is_open })
+    }
+    all
+}
+
+/// A conflict with main, or a change that somebody wants on the merge request. The reviews have all the others.
+priv fn other_findings(db: lite.Db, ticket: i64) -> Vec<site.data.FindingShown> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT DISTINCT event FROM finding f WHERE ticket = ?
+          AND NOT EXISTS (SELECT 1 FROM result WHERE id = f.event AND kind IN ('review', 'ci')) ORDER BY event
+        """, [.Int(ticket)])?
+    let all: Vec<site.data.FindingShown> = []
+    for row in rows { for one in findings_of(db, row.int(0))? { if one.is_open { all.push(one.clone()) } } }
+    all
+}
+
+/// In words, and whether it's still open.
+priv fn how_it_stands(db: lite.Db, finding: lite.Row) -> (Option<str>, bool) needs { lite.Sqlite } fails { lite.Refused } {
+    if finding.text(6) == "task" { return (.None, false) } // its coder fixes it in the task itself
+    if finding.maybe_text(4) is .Some(settled) {
+        return (.Some(match settled {
+            "covered" => "Fixed in #${finding.maybe_int(5) ?? 0}"
+            "accepted" => "You said that it can stay as it is"
+            "solved" => "The product manager solved it"
+            _ => "It doesn't count any more"
+        }), false)
+    }
+    let tasks = db.rows("""
+        SELECT t.id, t.state FROM current_fixes x JOIN ticket t ON t.id = x.task
+        WHERE x.finding = ? AND t.state <> 'cancelled' ORDER BY t.id
+        """, [.Int(finding.int(0))])?
+    let left = [row.int(0) for row in tasks if row.text(1) != "done"]
+    if !tasks.is_empty() && left.is_empty() { return (.Some("Fixed in ${listed([row.int(0) for row in tasks], .None)}"), false) }
+    if finding.text(7) == "done" || finding.text(7) == "cancelled" { return (.None, false) }
+    if tasks.is_empty() { return (.Some("Still open. No task fixes it yet"), true) }
+    (.Some("Still open. ${listed(left, .None)} ${if left.len() == 1 { "fixes" } else { "fix" }} it"), true)
+}
+
+/// None: something else has come since, so the ticket isn't about that any more.
+priv fn Talk.failed_last(t: Talk, db: lite.Db, ticket: i64) -> Option<site.data.FailedLast> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT r.id, r.visit, r.kind, r.role, r.ok, coalesce(r.output, r.text, ''), v.at
+        FROM result r JOIN event v ON v.id = r.id JOIN ticket t ON t.id = r.ticket
+        WHERE r.ticket = ? AND r.late = 0 AND r.kind IN ('commit', 'check', 'ci', 'review', 'merge') AND t.state NOT IN ('done', 'cancelled')
+        ORDER BY r.id DESC LIMIT 1
+        """, [.Int(ticket)])?
+    if rows.is_empty() { return .None }
+    let (kind, output) = (rows[0].text(2), rows[0].text(5))
+    if kind == "commit" || kind == "review" || (rows[0].maybe_int(4) ?? 0) != 0 || output.is_empty() { return .None }
+    let role = if kind == "check" { core.CODER.clone() } else { rows[0].maybe_text(3) ?? "" }
+    let run = db.rows("""
+        SELECT max(r.id) FROM run r WHERE r.work = (SELECT max(id) FROM work WHERE ticket = ? AND visit = ? AND role = ? AND id < ?)
+        """, [.Int(ticket), .Int(rows[0].int(1)), .Text(role), .Int(rows[0].int(0))])?[0].maybe_int(0)
+    let is_long = output.len() > CUT
+    .Some(site.data.FailedLast {
+        kind, at: rows[0].text(6), output: if is_long { "…${its_end(output, CUT)}" } else { output.clone() }
+        all_output: if is_long { .Some(rows[0].int(0)) } else { .None }, run: t.run_of(run)
+    })
+}
+
+/// All of what the page of this ticket has cut: a note as its `text`, or the `output` of what failed.
+pub fn whole(db: lite.Db, ticket: i64, line: i64, part: str) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = match part {
+        "text" => "SELECT text FROM note WHERE ticket = ? AND id = ?"
+        "output" => "SELECT coalesce(output, text) FROM result WHERE ticket = ? AND id = ? AND ok = 0 AND kind IN ('check', 'ci', 'merge')"
+        _ => return .None
+    }
+    let rows = db.rows(query, [.Int(ticket), .Int(line)])?
+    if rows.is_empty() { .None } else { rows[0].maybe_text(0) }
+}
+
+priv fn Talk.ticket_unread_to(t: Talk, db: lite.Db, ticket: i64) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    if is_over(t.state) { return .None } // it couldn't be saved that you've read it
+    db.rows("""
+        SELECT max(id) FROM chat_message WHERE ticket = ?1 AND author <> 'human'
+          AND id > max(?2, coalesce((SELECT until FROM chat_seen WHERE ticket = ?1), 0))
+        """, [.Int(ticket), .Int(t.read_up_to(core.Place.on(ticket)))])?[0].maybe_int(0)
+}
+
+/// At most so many bytes from its start, without half a letter.
+pub fn its_start(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while end > 0 && is_inside(text.byte(end)) { end -= 1 }
+    text[0..end].clone()
+}
+
+/// The same from its end.
+pub fn its_end(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let start = text.len() - most
+    while start < text.len() && is_inside(text.byte(start)) { start += 1 }
+    text[start..text.len()].clone()
+}
+
+priv fn is_inside(c: u8) -> bool { c >= 0x80 && c < 0xc0 }

@@ -1,0 +1,66 @@
+/// The website of a whole swarm, over HTTP.
+namespace tests.website_there
+
+const PAGE: str = "<p>the built page</p>"
+
+/// A swarm with a project whose website is at a port that nobody has.
+priv fn with_website(root: str) -> (tests.swarms.There, u16) needs { tests.swarms.Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    let t = tests.swarms.there(root, tests.swarms.How {})?
+    let one = lite.serve.open()?
+    let port = one.port
+    one.close()
+    run.append(t.home.of.shared(), "port: $port\n")?
+    t.website = .Some(swarm.Website { files: [("index.html", std.bytes.of_str(PAGE))], version: "1.2.3" })
+    t.variables.push(("SSH_CONNECTION", "1 2 3 22"))
+    (t, port)
+}
+
+/// Its status and what it says. 0: nobody answers.
+priv fn asks(port: u16, path: str, method: str = "GET", body: str = "") -> (u64, str) needs { lite.web.Curl } {
+    let done = lite.web.ask(lite.web.Request { method: method.clone(), url: "http://localhost:$port$path", body: std.bytes.of_str(body), authorities: "" }) catch { lite.web.NoAnswer { why } => return (0, why) }
+    (done.status, std.text.from_utf8_lossy(done.body))
+}
+
+priv fn until_it_answers(t: tests.swarms.There, port: u16) needs { tests.swarms.Needed } {
+    for _ in 0..600 {
+        if asks(port, "/").0 == 200 { return }
+        run.rests(50)
+    }
+    t.has_failed("the website doesn't answer")
+}
+
+@tag("slow")
+test "[R1.2-2, R10.1-1] the website is there as long as the swarm runs" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("website") { root =>
+        let (t, port) = with_website(root)?
+        t.serves() {
+            until_it_answers(t, port)
+            assert asks(port, "/p/shop/channels/dev") == (200, PAGE)
+            let said = std.text.join(t.said(), "\n")
+            assert said.contains("The website is at http://localhost:$port") && said.contains("ssh -N -L $port:localhost:$port ")
+            let post = "{\"id\": \"0f8fad5b-d9cb-469f-a165-70867728950e\", \"project\": \"shop\", \"place\": {\"channel\": \"dev\", \"ticket\": null, \"thread\": null}, \"text\": \"The giraffe is in\", \"replaces\": null}"
+            let answer = asks(port, "/api/post", "POST", post)
+            for _ in 0..600 { if answer.0 != 200 { // the swarm doesn't know the project yet
+                run.rests(50)
+                answer = asks(port, "/api/post", "POST", post)
+            } }
+            assert answer == (200, "{\"message\": null}")
+            t.until("SELECT 1 FROM chat_message WHERE text = 'The giraffe is in'")
+            assert asks(port, "/api/search?words=giraffe").1.contains("The giraffe is in")
+        }
+        assert asks(port, "/").0 == 0
+    }? }
+}
+
+@tag("slow")
+test "a port that somebody else has" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("website") { root =>
+        let (t, port) = with_website(root)?
+        let other = lite.serve.open_at(port)?
+        defer other.close()
+        let stop = sys.Stop.new()
+        defer stop.close()
+        let wrong = t.runs(stop)
+        assert wrong.contains("the website can't be at port $port") && wrong.contains("another `port`")
+    }? }
+}

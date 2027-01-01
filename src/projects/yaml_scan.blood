@@ -51,12 +51,16 @@ priv fn id_of(k: Kind) -> str {
     }
 }
 
+/// From which byte of the text to which. `column`: where it begins in its line, or -1 as long as nobody has said it.
+@derive(Copy)
+priv struct Place { from: u64 = 0, to: u64 = 0, column: i64 = -1 }
+
 /// `text`: of a scalar, an alias, an anchor, a tag behind its handle, or the prefix that a directive gives a handle.
-priv struct Token { kind: Kind, line: u64, text: str = "", handle: Option<str> = .None, plain: bool = false }
+priv struct Token { kind: Kind, line: u64, text: str = "", handle: Option<str> = .None, plain: bool = false, place: Place = Place {} }
 
 /// What can turn out to be a name, once a colon comes after it. `number`: of its token.
 @derive(Copy)
-priv struct Possible { number: u64, required: bool, at: u64, line: u64, column: i64 }
+priv struct Possible { number: u64, required: bool, at: u64, line: u64, column: i64, byte: u64 }
 
 priv struct Scanner {
     /// With a 0 at the end.
@@ -64,6 +68,8 @@ priv struct Scanner {
     at: u64 = 0
     line: u64 = 1
     column: i64 = 0
+    /// How many bytes come before it.
+    byte: u64 = 0
     /// All of them. `next`: the first one that nobody took.
     tokens: Vec<Token> = []
     next: u64 = 0
@@ -125,6 +131,7 @@ priv fn Scanner.forward(mut s: Scanner, count: u64) {
     for _ in 0..count {
         let c = s.peek(0)
         s.at += 1
+        s.byte += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
         if is_break(c) && !(c == 13 && s.peek(0) == 10) {
             s.line += 1
             s.column = 0
@@ -181,6 +188,8 @@ priv fn is_next(mut s: Scanner, kind: Kind) -> bool fails { Wrong } { next_kind(
 /// The line of the next token. Only after `next_kind`.
 priv fn next_line(s: Scanner) -> u64 { s.tokens[s.next].line }
 
+priv fn next_place(s: Scanner) -> Place { s.tokens[s.next].place }
+
 /// It goes past it. Only after `next_kind`.
 priv fn get(mut s: Scanner) -> Token {
     s.next += 1
@@ -217,7 +226,7 @@ priv fn Scanner.can_be_name(mut s: Scanner) fails { Wrong } {
     if !s.allow_name { return }
     let required = s.level == 0 && s.indent == s.column
     s.forget()?
-    s.possible[s.level] = .Some(Possible { number: s.tokens.len(), required, at: s.at, line: s.line, column: s.column })
+    s.possible[s.level] = .Some(Possible { number: s.tokens.len(), required, at: s.at, line: s.line, column: s.column, byte: s.byte })
 }
 
 // ---- indentation ----------------------------------------------------------------------------------------------------
@@ -242,6 +251,16 @@ priv fn Scanner.is_further_in(mut s: Scanner, column: i64) -> bool {
 
 priv fn Scanner.fetch(mut s: Scanner) fails { Wrong } {
     s.to_next_token()
+    let (before, from, column) = (s.tokens.len(), s.byte, s.column)
+    s.fetch_there()?
+    for i in before..s.tokens.len() {
+        if s.tokens[i].place.column >= 0 { continue }
+        let is_sign_of_block = s.tokens[i].kind is .BlockEnd | .BlockSequence | .BlockMapping
+        s.tokens[i].place = Place { from, to: if is_sign_of_block { from } else { s.byte }, column }
+    }
+}
+
+priv fn Scanner.fetch_there(mut s: Scanner) fails { Wrong } {
     s.forget_old()?
     s.unwind(s.column)
     let c = s.peek(0)
@@ -361,9 +380,10 @@ priv fn Scanner.fetch_key(mut s: Scanner) fails { Wrong } {
 priv fn Scanner.fetch_value(mut s: Scanner) fails { Wrong } {
     if s.possible[s.level] is .Some(its) {
         s.possible[s.level] = .None
-        s.tokens.insert(its.number, Token { kind: .Key, line: its.line }) ?? ()
+        let place = Place { from: its.byte, to: its.byte, column: its.column }
+        s.tokens.insert(its.number, Token { kind: .Key, line: its.line, place }) ?? ()
         if s.level == 0 && s.is_further_in(its.column) {
-            s.tokens.insert(its.number, Token { kind: .BlockMapping, line: its.line }) ?? ()
+            s.tokens.insert(its.number, Token { kind: .BlockMapping, line: its.line, place }) ?? ()
         }
         s.allow_name = false
     } else {

@@ -79,8 +79,14 @@ struct Reader {
     about: About
     file: str
     problems: Vec<str> = []
+    /// The same ones, for who shows each beside its setting.
+    found: Vec<Problem> = []
     names: Vec<str> = []
 }
+
+/// What is wrong with one setting. `place`: as the messages have it, such as `employees[1].name`. Empty: the whole file.
+@derive(Eq, Show)
+pub struct Problem { pub place: str, pub why: str }
 
 /// The names of a group in their order, each with its value. `value`: None is missing, and has no default.
 struct Given { all: Vec<(str, Option<projects.yaml.Value>)> }
@@ -113,7 +119,16 @@ priv fn there(given: Given, name: str) -> projects.yaml.Value { at(given, name) 
 
 priv fn only(names: Vec<str>) -> str { if names.is_empty() { "there are none" } else { "only ${std.text.join(names, ", ")}" } }
 
-priv fn Reader.wrong(mut r: Reader, place: str, what: str) { r.problems.push("${r.file}: $place: $what") }
+priv fn Reader.wrong(mut r: Reader, place: str, what: str) {
+    r.problems.push("${r.file}: $place: $what")
+    r.found.push(Problem { place: place.clone(), why: without_secret(what) })
+}
+
+/// Of the file itself.
+priv fn Reader.wrong_file(mut r: Reader, what: str) {
+    r.problems.push("${r.file}: $what")
+    r.found.push(Problem { place: "", why: what.clone() })
+}
 
 priv fn Reader.provider(r: Reader, name: str) -> Option<projects.providers.Provider> { projects.providers.named(r.providers, name) }
 
@@ -123,11 +138,11 @@ priv fn Reader.only_providers(r: Reader) -> str { only([one.name.clone() for one
 
 /// A file whose settings are those of `usual`, and which of them are in it. None: nothing in it can be read. No message
 /// shows the line, which can have a password in it.
-priv fn Reader.parsed(mut r: Reader, text: str, usual: projects.yaml.Value) -> Option<(Given, Vec<str>)> {
+fn Reader.parsed(mut r: Reader, text: str, usual: projects.yaml.Value) -> Option<(Given, Vec<str>)> {
     let given = projects.yaml.read(text) catch {
         projects.yaml.Wrong { line, why } => {
             let at_line = if line is .Some(its) { " in line $its" } else { "" }
-            r.problems.push("${r.file}: the file isn't valid YAML$at_line: $why")
+            r.wrong_file("the file isn't valid YAML$at_line: $why")
             return .None
         }
     }
@@ -136,7 +151,7 @@ priv fn Reader.parsed(mut r: Reader, text: str, usual: projects.yaml.Value) -> O
         .Group(all) => for one in all { if one.0.as_text() != .Some(GONE.clone()) { known.push(one.clone()) } }
         .Null => {}
         _ => {
-            r.problems.push("${r.file}: the file isn't a group of settings, such as `${each_of(usual).all[0].0}:`")
+            r.wrong_file("the file isn't a group of settings, such as `${each_of(usual).all[0].0}:`")
             return .None
         }
     }
@@ -145,7 +160,7 @@ priv fn Reader.parsed(mut r: Reader, text: str, usual: projects.yaml.Value) -> O
     .Some((r.group("", .Group(known), each_of(usual)), names))
 }
 
-priv fn Reader.shared(mut r: Reader, text: str) -> Option<Shared> {
+fn Reader.shared(mut r: Reader, text: str) -> Option<Shared> {
     let all = usual(SHARED)
     let .Some((given, names)) = r.parsed(text, all) else { return .None }
     let limits = r.group("limits", there(given, "limits"), each_of(part(all, "limits")))
@@ -163,11 +178,12 @@ priv fn Reader.shared(mut r: Reader, text: str) -> Option<Shared> {
     let importer = r.models("importer", there(given, "importer"), names.contains("importer"))
     let backup = there(given, "backup")
     let address: Option<str> = if backup.is_null() { .None } else { .Some(r.address("backup", backup, true)) }
-    .Some(Shared { limits: found, slots: its, assistant, importer, backup: address })
+    let port = r.number_in("port", there(given, "port"), 1024, .Some(65535)) // the ones before are the system's
+    .Some(Shared { limits: found, slots: its, assistant, importer, backup: address, port })
 }
 
 /// `gates`: without where the whole suite runs, which only this file says.
-priv fn Reader.project(mut r: Reader, name: str, text: str, shared: Shared, gates: Gates, tools: Tools) -> Option<Settings> {
+fn Reader.project(mut r: Reader, name: str, text: str, shared: Shared, gates: Gates, tools: Tools) -> Option<Settings> {
     let all = usual(PROJECT)
     let .Some((given, names)) = r.parsed(text, all) else { return .None }
     let repositories = r.repositories(there(given, "repositories"))
@@ -197,7 +213,7 @@ priv fn Reader.project(mut r: Reader, name: str, text: str, shared: Shared, gate
 }
 
 /// The commands are the usual ones.
-priv fn Reader.gates(mut r: Reader, text: str, slots: Slots) -> (Gates, Tools) {
+fn Reader.gates(mut r: Reader, text: str, slots: Slots) -> (Gates, Tools) {
     let all = usual(GATES_YAML)
     let given = if r.parsed(text, all) is .Some(found) { found.0.clone() } else { each_of(all) }
     let tools = r.group("tools", there(given, "tools"), each_of(part(all, "tools")))
@@ -718,34 +734,34 @@ priv fn Reader.branch(mut r: Reader, place: str, value: projects.yaml.Value, res
     r.text(place, .Some(value.clone()))
 }
 
-priv fn Reader.number(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_to(place, value, .None) }
+priv fn Reader.number(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_in(place, value, 1, .None) }
 
-priv fn Reader.minutes(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_to(place, value, .Some(YEAR)) }
+priv fn Reader.minutes(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_in(place, value, 1, .Some(YEAR)) }
 
-priv fn Reader.number_to(mut r: Reader, place: str, value: projects.yaml.Value, most: Option<i64>) -> i64 {
+priv fn Reader.number_in(mut r: Reader, place: str, value: projects.yaml.Value, least: i64, most: Option<i64>) -> i64 {
     let shown = projects.yaml.shown(value)
     let number: i64 = match value {
         .Int(n) => n
         .Big(digits) => if digits.starts_with("-") { -1 } else { 9223372036854775807 }
         .Null => {
             r.wrong(place, "has no value")
-            return 1
+            return least
         }
         .Float(_) => {
             r.wrong(place, "$shown isn't a whole number")
-            return 1
+            return least
         }
         _ => {
             r.wrong(place, "$shown isn't a number")
-            return 1
+            return least
         }
     }
-    if number < 1 {
-        r.wrong(place, "$shown isn't allowed, it has to be 1 or more")
+    if number < least {
+        r.wrong(place, "$shown isn't allowed, it has to be $least or more")
     } else if most is .Some(limit) && number > limit {
         r.wrong(place, "$shown isn't allowed, it has to be $limit or less")
     } else {
         return number
     }
-    1
+    least
 }

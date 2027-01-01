@@ -5,22 +5,23 @@ namespace core.told
 const MERGED: i64 = 5
 const GENERAL: str = "general"
 
-/// `option`: what a command needs to be about this project. `stopped`: where employees have reached the limit.
+/// `pages`: the address of the project's pages on the website, where a thread is found. `stopped`: where employees have
+/// reached the limit.
 pub fn told(
     db: lite.Db
     refused: Set<i64>
-    option: str
+    pages: str
     staff: core.Staff
     stopped: Vec<core.Place>
 ) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
-    let all = merged(db, option, staff)?
+    let all = merged(db, staff)?
     all.append_move(cancelled(db)?)
     let questions = core.waiting.questions(db, refused)?
-    all.append_move(asked(db, questions, refused, option)?)
-    all.append_move(undecided(db, questions, option)?)
-    all.append_move(nobody_woke_up(db, option)?)
-    all.append_move(nobody_answered(db, option, staff)?)
-    all.append_move(limits(db, stopped, option)?)
+    all.append_move(asked(db, questions, refused)?)
+    all.append_move(undecided(db, questions)?)
+    all.append_move(nobody_woke_up(db, pages)?)
+    all.append_move(nobody_answered(db, pages, staff)?)
+    all.append_move(limits(db, stopped, pages)?)
     all
 }
 
@@ -38,7 +39,7 @@ priv fn alone(named: str) -> str { if named.ends_with(",") { named[0..named.len(
 
 // ---- what is over ---------------------------------------------------------------------------------------------------
 
-priv fn merged(db: lite.Db, option: str, staff: core.Staff) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+priv fn merged(db: lite.Db, staff: core.Staff) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
     let rows = db.rows("""
         SELECT * FROM (
           SELECT t.id, o.id, o.sent_at IS NOT NULL, t.step FROM ticket t
@@ -51,7 +52,7 @@ priv fn merged(db: lite.Db, option: str, staff: core.Staff) -> Vec<core.Told> ne
         let epic = row.int(0)
         let parts: Vec<str> = ["${core.shown.named(db, epic)?} is merged into main."]
         parts.append_move(how_it_was_merged(db, epic)?)
-        parts.push("What you want next is a new epic: `swarmcafe chat$option write \"#${staff.wishes}\" \"<what you want>\"`.")
+        parts.push("What you want next is a new epic: write it in #${staff.wishes}.")
         found.push(core.Told {
             key: "merged-$epic"
             text: std.text.join(parts, " ")
@@ -135,7 +136,6 @@ priv fn asked(
     db: lite.Db
     questions: Vec<core.LlmQuestion>
     refused: Set<i64>
-    option: str
 ) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
     let deciding = [one.ticket for one in questions if !one.transitions.is_empty()]
     let rows = db.rows("""
@@ -153,35 +153,34 @@ priv fn asked(
                 place: .Some(core.Place.on(ticket))
             })
         } else if !deciding.contains(ticket) {
-            if asks_you(db, store.facts.load(db, ticket, [])?, option)? is .Some(one) { found.push(one) }
+            if asks_you(db, store.facts.load(db, ticket, [])?)? is .Some(one) { found.push(one) }
         }
     }
     found
 }
 
-priv fn asks_you(db: lite.Db, f: flow.Facts, option: str) -> Option<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+priv fn asks_you(db: lite.Db, f: flow.Facts) -> Option<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
     let me = f.ticket
     let name = core.shown.named(db, me.id)?
-    let how = "`swarmcafe chat$option write \"#${me.id}\" \"<your answer>\"`"
+    let how = "answer in #${me.id}"
     if me.level == .Epic && me.state is .Backlog | .Ready | .ProductReview {
         if flow.facts.unwritten(f).is_none() && flow.facts.not_agreed(f).is_some() {
             let query = "SELECT max(v.event) FROM version v JOIN ticket t ON t.id = v.ticket WHERE t.epic = ? AND level <> 'task'"
             let written = db.rows(query, [.Int(me.id)])?[0].int(0)
             let what = if me.state == .Backlog { "is written" } else { "was changed" }
-            let read = "Read it with `swarmcafe tickets$option ${me.id}`, and say yes or what should be different: $how."
-            return .Some(core.Told { key: "agree-${me.id}-$written", text: "$name $what, and it waits until you agree to it. $read" })
+            return .Some(core.Told { key: "agree-${me.id}-$written", text: "$name $what, and it waits until you agree to it. Yes, or what should be different: $how." })
         }
     }
     let .Some(waits) = core.waiting.waits_for_you(f) else { return .None }
     if waits == .Agreement { return .None }
     if me.level == .Task && me.kind == .Wait {
-        return if f.epic().state == .Release { .Some(wait(db, me.id, name, option)?) } else { .None }
+        return if f.epic().state == .Release { .Some(wait(db, me.id, name)?) } else { .None }
     }
     let .Some(question) = f.question else { return .None }
     let (key, here) = ("question-${question.id}", core.Place.on(me.id))
     if waits == .Approval {
         let what = "has passed everything, and waits for your approval before it's merged"
-        let text = "$name $what. Say yes or what should be different first: $how.${half_way(f)}"
+        let text = "$name $what. Yes, or what should be different first: $how.${half_way(f)}"
         return .Some(core.Told { key, text, place: .Some(here) })
     }
     let asker = question.role ?? ""
@@ -195,7 +194,7 @@ priv fn asks_you(db: lite.Db, f: flow.Facts, option: str) -> Option<core.Told> n
             " The ${in_words(last.by)} passed it on to you: ${last.why}."
         }
     }
-    let text = "$name waits for your answer. It's $by who asks: ${question.text ?? "None"}$why Answer: $how."
+    let text = "$name waits for your answer. It's $by who asks: ${question.text ?? "None"}$why Answer in #${me.id}."
     if me.level == .Epic { text.push(half_way(f)) }
     let by_the_swarm = asker == core.SWARM || passed_by_swarm // else an employee wrote it there
     // you can pass it on, and be asked again
@@ -203,15 +202,14 @@ priv fn asks_you(db: lite.Db, f: flow.Facts, option: str) -> Option<core.Told> n
 }
 
 /// Once, when it begins. It ends when you say so, also when it has a command that looks for it.
-priv fn wait(db: lite.Db, task: i64, name: str, option: str) -> core.Told needs { lite.Sqlite } fails { lite.Refused } {
+priv fn wait(db: lite.Db, task: i64, name: str) -> core.Told needs { lite.Sqlite } fails { lite.Refused } {
     let row = db.rows("SELECT command FROM current_place WHERE task = ?", [.Int(task)])?
     let command: Option<str> = if row.is_empty() { .None } else { row[0].maybe_text(0) }
     let looks = if command is .Some(its) { " The swarm goes on by itself once `$its` succeeds." } else { "" }
-    let how = "`swarmcafe chat$option write \"#$task\" \"It's there\"`"
     let what = core.shown.what_it_waits_for(db, task)?
     core.Told {
         key: "wait-$task"
-        text: "$name waits for something outside of the swarm: $what.$looks When it's there, say so: $how."
+        text: "$name waits for something outside of the swarm: $what.$looks When it's there, say so in #$task."
         place: .Some(core.Place.on(task))
     }
 }
@@ -240,7 +238,7 @@ priv fn half_way(f: flow.Facts) -> str {
 
 // ---- what a model can't do ------------------------------------------------------------------------------------------
 
-priv fn undecided(db: lite.Db, questions: Vec<core.LlmQuestion>, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+priv fn undecided(db: lite.Db, questions: Vec<core.LlmQuestion>) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
     let found: Vec<core.Told> = []
     for question in questions {
         if question.review { continue } // after so many tries you're asked what to do with it
@@ -254,7 +252,7 @@ priv fn undecided(db: lite.Db, questions: Vec<core.LlmQuestion>, option: str) ->
             "$what. It's about ${alone(name)}:\n$said\n$how"
         } else {
             let what = "The model couldn't decide ${core.TRIES} times what was said about it: $why"
-            let how = "say it in other words: `swarmcafe chat$option write \"#${question.ticket}\" \"<your answer>\"`"
+            let how = "say it in other words in #${question.ticket}"
             "$name waits. $what. To go on, $how. Or start the swarm again, which tries it again."
         }
         found.push(core.Told { key: "undecided-${question.id}", text, place: .Some(core.Place.on(question.ticket)) })
@@ -263,20 +261,20 @@ priv fn undecided(db: lite.Db, questions: Vec<core.LlmQuestion>, option: str) ->
 }
 
 /// The last call to a model failed, and so did all others about each of its messages, too often.
-priv fn nobody_woke_up(db: lite.Db, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+priv fn nobody_woke_up(db: lite.Db, pages: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
     let rows = db.rows("""
-        SELECT m.id, m.text, r.why, (SELECT count(*) FROM chat_shown o JOIN run f ON f.id = o.run
+        SELECT m.id, m.text, r.why, m.channel, m.thread, m.ticket, (SELECT count(*) FROM chat_shown o JOIN run f ON f.id = o.run
           WHERE o.message = m.id AND f.chat = 'call' AND f.how = 'failed')
         FROM run r JOIN chat_shown s ON s.run = r.id JOIN chat_message m ON m.id = s.message
         WHERE r.id = (SELECT max(id) FROM run WHERE chat = 'call' AND how IN ('handed_in', 'failed')) AND r.how = 'failed'
         ORDER BY m.id
         """, [])?
     if rows.is_empty() { return [] }
-    for row in rows { if row.int(3) < core.TRIES.to_i64() { return [] } }
+    for row in rows { if row.int(6) < core.TRIES.to_i64() { return [] } }
     let at = rows.len() - 1
     let what = "A model couldn't say ${core.TRIES} times who has to wake up for new messages in the chat: ${rows[at].text(2)}"
     let waits = std.text.join(["- ${row.text(1)}" for row in rows], "\n")
-    let how = "start the swarm again, or write something new: `swarmcafe chat$option write \"#general\" \"<anything>\"`"
+    let how = "start the swarm again, or write something new, such as in ${where_(place_in(rows[at], 3), pages)}"
     [core.Told {
         key: "nobody-woke-up-${rows[at].int(0)}"
         text: "$what. Nobody answers these until then:\n$waits\nTo try it again, $how."
@@ -291,7 +289,7 @@ priv struct Unanswered { run: i64, place: core.Place, employee: str, ids: Vec<i6
 /// All sessions of an employee about these messages failed, and too often. It's told in each of their threads.
 ///
 /// Who isn't in the team any more is left out, since nobody can write to it.
-priv fn nobody_answered(db: lite.Db, option: str, staff: core.Staff) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+priv fn nobody_answered(db: lite.Db, pages: str, staff: core.Staff) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
     let rows = db.rows("""
         SELECT w.employee, m.id, m.channel, m.thread, m.ticket, m.text, count(*), max(r.id)
         FROM chat_wake w JOIN chat_message m ON m.id = w.message JOIN chat_shown s ON s.message = m.id
@@ -323,12 +321,12 @@ priv fn nobody_answered(db: lite.Db, option: str, staff: core.Staff) -> Vec<core
         let last = one.ids[one.ids.len() - 1]
         let why = db.rows("SELECT why FROM run WHERE id = ?", [.Int(one.run)])?[0].text(0)
         let waits = std.text.join(["- $text" for text in one.texts], "\n")
-        let again = "`swarmcafe chat$option write $last \"@$tag <anything>\"`"
-        let what = "$name couldn't answer ${one.place.said()} ${core.TRIES} times: $why. These messages wait until then:"
+        let again = "write to `@$tag` again in ${where_(one.place, pages)}" // as code, so it's no tag here
+        let what = "$name couldn't answer ${in_(one.place)} ${core.TRIES} times: $why. These messages wait until then:"
         found.push(core.Told {
             // without the run, since each start of the swarm tries it again, and it's still the same problem
             key: "nobody-answered-$tag-$last"
-            text: "$what\n$waits\nTo try it again, start the swarm again, or write to $name again: $again."
+            text: "$what\n$waits\nTo try it again, start the swarm again, or $again."
             place: .Some(one.place.clone())
         })
     }
@@ -346,16 +344,15 @@ priv fn tag_of(staff: core.Staff, name: str) -> Option<str> {
 }
 
 /// Once for each time that you've written nothing there for so long.
-priv fn limits(db: lite.Db, places: Vec<core.Place>, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+priv fn limits(db: lite.Db, places: Vec<core.Place>, pages: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
     let found: Vec<core.Told> = []
     for place in places {
         let which = if place.ticket.is_some() { "ticket" } else { "thread" }
         let number = place.ticket ?? place.thread ?? 0
         let query = "SELECT coalesce(max(id), 0) FROM chat_message WHERE $which = ? AND author = ?"
         let key = "limit-$which-$number-${db.rows(query, [.Int(number), lite.text(core.HUMAN)])?[0].int(0)}"
-        let where_ = if place.ticket.is_some() { "\"#$number\"" } else { "$number" }
-        let what = "The employees have written so much ${place.said()} without a word from you that nobody wakes up any more"
-        let how = "To let them go on there, write something: `swarmcafe chat$option write $where_ \"<anything>\"`"
+        let what = "The employees have written so much ${in_(place)} without a word from you that nobody wakes up any more"
+        let how = "To let them go on, write something in ${where_(place, pages)}"
         found.push(core.Told {
             key: key.clone()
             text: "$what. The work on tickets goes on. $how."
@@ -365,6 +362,16 @@ priv fn limits(db: lite.Db, places: Vec<core.Place>, option: str) -> Vec<core.To
         })
     }
     found
+}
+
+priv fn in_(place: core.Place) -> str { if place.ticket is .Some(ticket) { "on #$ticket" } else { place.said() } }
+
+/// As the website makes a link of it: the number of a ticket, or the address of a thread.
+priv fn where_(place: core.Place, pages: str) -> str {
+    if place.ticket is .Some(ticket) { return "#$ticket" }
+    let there = "$pages/channels/"
+    std.enc.push_percent(mut there, place.channel ?? "", .Path)
+    "$there/${place.thread ?? 0}"
 }
 
 // ---- what somebody has done -----------------------------------------------------------------------------------------

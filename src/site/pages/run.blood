@@ -1,0 +1,103 @@
+/// A run: who did what in it, and its record, also while that grows.
+namespace site.pages
+
+const MOST_SAID: u64 = 500 // so many texts and tools are sent, and so many more each time you want to see earlier ones
+const IMPORT: str = "import-"
+const RUNS: str = "SELECT r.id, r.question, r.chat, r.ticket, r.employee, r.role, r.model, r.effort, r.file, r.started, r.ended, r.how FROM run r"
+
+/// A run without what was said in it. `name`: of a file with something from it. `did`: what it says once it has ended, when
+/// only its record says that.
+pub struct Ran { pub file: str, pub name: str, pub page: site.data.RunPage, pub did: Option<str> = .None }
+
+/// `works`: whether the project runs. Otherwise nothing goes on, whatever is saved.
+priv fn run_line(db: lite.Db, project: Option<str>, row: lite.Row, works: bool) -> site.data.RunShown needs { lite.Sqlite } fails { lite.Refused } {
+    let now = works && row.maybe_text(10).is_none()
+    let (ticket, kind) = (row.maybe_int(3), row.maybe_text(2) ?? "")
+    let what = if row.maybe_int(1).is_some() {
+        if now { "reads what was written about" } else { "read what was written about" }
+    } else if kind == "call" { if now { "chooses who answers" } else { "chose who answers" } } else if !now { "worked on" } else if row.text(5) == core.CODER { "builds" } else { "works on" }
+    let text = what.clone()
+    if kind == "session" && row.maybe_int(1).is_none() {
+        let (said, its) = in_chat(db, row.int(0), now)?
+        text = said
+        ticket = its
+    }
+    let lines = if ticket is .Some(id) { lines_of(db, [id], Works {})? } else { [] }
+    site.data.RunShown {
+        run: run_address(project, "${row.int(0)}"), what: text, ticket: lines.get_cloned(0), started: row.maybe_text(9), ended: row.maybe_text(10)
+        how: match row.maybe_text(11) ?? "" {
+            "handed_in" | "asked" => .Some("finished")
+            "failed" => .Some("failed")
+            "interrupted" => .Some("stopped")
+            _ => .None
+        }
+    }
+}
+
+/// And the ticket, when it's about the comments on a single one.
+priv fn in_chat(db: lite.Db, its: i64, now: bool) -> (str, Option<i64>) needs { lite.Sqlite } fails { lite.Refused } {
+    let places = db.rows("""
+        SELECT m.channel, m.ticket FROM chat_shown s JOIN chat_message m ON m.id = s.message WHERE s.run = ?
+        GROUP BY m.channel, m.ticket ORDER BY min(m.id)
+        """, [.Int(its)])?
+    let wrote = !db.rows("SELECT 1 FROM chat_message WHERE run = ? LIMIT 1", [.Int(its)])?.is_empty()
+    let does = if now { "answers" } else if wrote { "answered" } else { "read" }
+    if places.len() == 1 && places[0].maybe_int(1).is_some() {
+        return (if does == "read" { "read the comments on" } else { "$does on" }, places[0].maybe_int(1))
+    }
+    let names = ["#${row.maybe_text(0) ?? "${row.maybe_int(1) ?? 0}"}" for row in places]
+    ("$does${if does == "read" { "" } else { " in" }} ${run.commands.listed(names)}", .None)
+}
+
+/// The one with this number. None: there is none.
+pub fn ran(db: lite.Db, project: Option<str>, number: i64, works: bool) -> Option<Ran> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("$RUNS WHERE r.id = ?", [.Int(number)])?
+    if rows.is_empty() { return .None }
+    let row = rows[0].clone()
+    let is_model = row.text(5) == core.SWARM
+    .Some(Ran {
+        file: row.text(8), name: "run-$number.txt"
+        page: page_of_run(project, if is_model { "A model" } else { row.maybe_text(4) ?? "An agent" }, project.is_some() && !is_model, run_line(db, project, row, works)?, works && row.maybe_text(10).is_none(), row.maybe_text(6), row.maybe_text(7))
+    })
+}
+
+priv fn page_of_run(project: Option<str>, who: str, employee: bool, its: site.data.RunShown, goes_on: bool, model: Option<str>, effort: Option<str>) -> site.data.RunPage {
+    site.data.RunPage { project: project.clone(), who: who.clone(), employee, its: its.clone(), goes_on, model: model.clone(), effort: effort.clone(), said: [], more: false, most: MOST_SAID.to_i64(), note: .None }
+}
+
+/// The one of an address. Its name is only ever a number, and never a path. `known`: None for a run of `#help`.
+pub fn Look.ran(l: Look, known: Option<store.swarm.Known>, run: str) -> Option<Ran> needs { Reads } fails { projects.Refusal } {
+    if known is .Some(one) && run.starts_with(IMPORT) { return if number(.Some(run[IMPORT.len()..run.len()].clone())) is .Some(its) { l.import_run(one.name, its) } else { .None } }
+    let .Some(its) = number(.Some(run.clone())) else { return .None }
+    if known is .Some(one) {
+        return l.with_project(one, { db => ran(db, .Some(one.name.clone()), its, one.state == "ready") catch { e => fail no(e) } })? ?? .None
+    }
+    l.with_shared({ db => ran(db, .None, its, true) catch { e => fail no(e) } })? ?? .None
+}
+
+/// No database has it. Another one only begins when this one doesn't go on any more.
+priv fn Look.import_run(l: Look, project: str, its: i64) -> Option<Ran> needs { Reads } {
+    let folder = l.home.project(project).runs()
+    let file = std.path.join(folder, "$IMPORT$its.jsonl")
+    if !sys.exists(file) { return .None }
+    let is_last = !sys.exists(std.path.join(folder, "$IMPORT${its + 1}.jsonl"))
+    let line = site.data.RunShown { run: run_address(.Some(project.clone()), "$IMPORT$its"), what: "imports $project", ticket: .None, started: .None, ended: .None, how: .None }
+    .Some(Ran { file, name: "$IMPORT$its.txt", page: page_of_run(.Some(project.clone()), "An agent", false, line, is_last, .None, .None), did: .Some("imported $project") })
+}
+
+/// With what was said in it. `most`: so many texts and tools at least.
+pub fn Ran.read(r: Ran, most: Option<i64>) -> site.data.RunPage needs { sys.Linux, std.sys.Fs } {
+    let page = r.page.clone()
+    let count = std.num.max(MOST_SAID, (most ?? 0).to_u64())
+    page.most = count.to_i64()
+    let found = said_in(r.file, count) catch { std.sys.IoError { .. } => .None }
+    if found is .Some(there) {
+        page.said = there.0.clone()
+        page.more = there.1
+    } else if !page.goes_on { page.note = .Some("The record of this run is gone. It was in ${r.file}") } // else it has just begun
+    if r.did is .Some(did) {
+        page.goes_on = page.goes_on && !has_ended(page.said)
+        if !page.goes_on { page.its.what = did.clone() }
+    }
+    page
+}

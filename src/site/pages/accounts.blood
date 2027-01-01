@@ -1,0 +1,134 @@
+/// The accounts, and how each of them is as far as the swarm knows. Nobody is asked only to find that out, and no sign-in
+/// is in what is shown.
+namespace site.pages
+
+const ADD: str = "Choose \"Add account\""
+const AGAIN: str = "Choose \"Sign in again\" under Manage" // for your own account, and it asks for every right
+const GITHUB_REFUSED: str = "outage sign-in of GitHub since "
+const NO_SIGN_IN: str = "there is no sign-in for" // then a text is about none of those that are there
+
+pub fn Look.accounts(l: Look) -> site.data.AccountsShown needs { Looks } fails { projects.Refusal } {
+    let wrong: Option<str> = .None
+    let there = l.home.sign_ins() catch {
+        sys.Damaged { .. } => {
+            wrong = .Some(is_damaged(l.home))
+            []
+        }
+        std.sys.IoError { path, kind } => {
+            wrong = .Some("$path can't be read: $kind")
+            []
+        }
+    }
+    let saved = l.with_shared({ db =>
+        try { (store.swarm.accounts(db)?, store.swarm.outages(db)?) } catch { e => fail no(e) }
+    })?
+    let (refused, told): (Vec<store.swarm.AccountRefused>, Vec<(str, str)>) = ([], [])
+    if saved is .Some(its) {
+        refused = its.0.clone()
+        for one in its.1 { if one.0.starts_with(GITHUB_REFUSED) { told = [(one.0[GITHUB_REFUSED.len()..].clone(), one.1.clone())] } }
+    }
+    let troubles = Running.refused_on_github()
+    troubles.append_cloned(told)
+    let (employees, repository) = l.used()?
+    let github = [on_github(one.0, one.1) for one in there if hub.token.is_github(one.0)]
+    let (shown, github_wrong) = with_troubles(github, [(one.0.clone(), one.1.clone()) for one in there if hub.token.is_github(one.0)], troubles)
+    let providers: Vec<site.data.AccountShown> = []
+    for one in l.providers {
+        let secret = there.find { its => its.0 == one.name }
+        let its = refused.find { each => each.provider == one.name }
+        providers.push(of_provider(one.name, if secret is .Some(s) { .Some(s.1.clone()) } else { .None }, its, employees.get_cloned(one.name) ?? 0))
+    }
+    site.data.AccountsShown { wrong, providers, github: shown, github_wrong, signing_in: Signs.shown(hub.token.GITHUB), repository }
+}
+
+priv fn of_provider(name: str, secret: Option<str>, refused: Option<store.swarm.AccountRefused>, employees: i64) -> site.data.AccountShown needs { Signs, std.sys.Clock } {
+    let its = site.data.AccountShown { name: name.clone(), kind: "provider", state: "connected", since: .None, until: .None, employees, app: .None, signing_in: Signs.shown(name) }
+    let .Some(there) = secret else {
+        its.state = "none"
+        return its
+    }
+    let .Some(one) = refused else { return its }
+    if !projects.accounts.is_about(one, there) { return its }
+    if one.until is .Some(text) && store.times.read(text).ns <= std.sys.Clock.wall().ns { return its }
+    its.state = if one.reason == "usage_limit" { "used_up" } else { "refused" }
+    its.since = .Some(one.since.clone())
+    its.until = one.until.clone()
+    its
+}
+
+/// As far as what is saved says it.
+priv fn on_github(name: str, secret: str) -> site.data.AccountShown {
+    let way = hub.token.way_in(secret)
+    let app: Option<str> = if way is .Some(.App(its)) { .Some(its.slug.clone()) } else { .None }
+    site.data.AccountShown {
+        name: name.clone(), kind: if name != hub.token.GITHUB || app.is_some() { "app" } else { "account" }, state: if way.is_none() { "refused" } else { "connected" }
+        since: .None, until: .None, employees: 0, app, signing_in: .None
+    }
+}
+
+/// Each of them, and the first of the troubles with GitHub that isn't over. `secrets`: of each. `troubles`: when each was
+/// seen, and what it is.
+priv fn with_troubles(all: Vec<site.data.AccountShown>, secrets: Vec<(str, str)>, troubles: Vec<(str, str)>) -> (Vec<site.data.AccountShown>, Option<str>) {
+    if all.is_empty() { return (all.clone(), .None) }
+    for (since, told) in troubles {
+        // you've signed in with the others after that, so they have nothing to do with it any more
+        let older = [one.0.clone() for one in secrets if is_older(one.1, since)]
+        if told.contains(NO_SIGN_IN) {
+            let is_over = all.any({ one => !older.contains(one.name) && is_of_owner(one.name, told) })
+            if is_over { continue }
+            return (all.clone(), .Some(here(told, ADD)))
+        }
+        let means = [one.name.clone() for one in all if all.len() == 1 || is_named(told, one)]
+        if means.is_empty() { means = [one.name.clone() for one in all if one.state == "refused"] }
+        if means.is_empty() { means = [one.name.clone() for one in all] } // it can be any, so none is shown as if it worked
+        means.retain { one => older.contains(one) }
+        if means.is_empty() { continue }
+        let is_yours = all.any({ one => means.contains(one.name) && one.kind == "account" })
+        let found = all.clone()
+        for i in 0..found.len() { if means.contains(found[i].name) { found[i].state = "refused" } }
+        return (found, .Some(here(told, if is_yours { AGAIN } else { ADD })))
+    }
+    (all.clone(), .None)
+}
+
+priv fn is_older(secret: str, since: str) -> bool {
+    let there = std.json.Value.parse(secret) catch { std.json.Bad { .. } => return true }
+    let .Some(text) = hub.api.maybe_text(there, projects.sign_ins.SINCE) else { return true }
+    store.times.read(text).ns <= store.times.read(since).ns
+}
+
+/// Whether there is one now for the owner that it says there is none for. When it names nobody, there was none at all.
+priv fn is_of_owner(name: str, told: str) -> bool {
+    let owner = name.strip_prefix("${hub.token.GITHUB}:") ?? ""
+    owner.is_empty() || !told.contains("$NO_SIGN_IN what ") || std.text.lower(told).contains("what $owner has")
+}
+
+priv fn is_named(told: str, one: site.data.AccountShown) -> bool { if one.app is .Some(slug) { told.contains(slug) } else { told.contains("`gh`") } }
+
+/// What you do about it on this page, in place of a command.
+fn here(told: str, how: str) -> str {
+    let out = ""
+    for part in told.split(". ") {
+        let is_command = part.contains("`swarmcafe login") || part.contains("`gh auth")
+        if !out.is_empty() { out.push(". ") }
+        out.push(if is_command { how } else { part })
+    }
+    if out.contains(how) { out } else { "$out${if out.ends_with(".") { " " } else { ". " }}$how" }
+}
+
+/// How many employees work with each provider, and the first repository that is on GitHub.
+fn Look.used(l: Look) -> (Map<str, i64>, Option<str>) needs { Reads } fails { projects.Refusal } {
+    let employees: Map<str, i64> = Map.new()
+    let repository: Option<str> = .None
+    for one in l.projects()? {
+        if projects.register.is_closed(one.state) { continue }
+        let .Some(given) = projects.settings.says(.Project, as_text(content(settings_file(l.home, one.name, .Project))?) ?? "") else { continue }
+        for employee in items(given, "employees") {
+            let own = word(employee, "provider")
+            let .Some(provider) = (if own.is_some() { own } else { word(given, "default_provider") }) else { continue }
+            employees.insert(provider.clone(), (employees.get_cloned(provider) ?? 0) + 1)
+        }
+        for its in items(given, "repositories") { if repository.is_none() { repository = repo.github_repository(word(its, "address") ?? "") } }
+    }
+    (employees, repository)
+}

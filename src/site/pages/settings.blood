@@ -1,0 +1,337 @@
+/// The settings: what the files say, what is wrong in them, and what only counts from the next start. They're read at each
+/// look, so a page is right even when somebody has changed them by hand.
+namespace site.pages
+
+/// Where a file of the settings is. `project`: empty for the shared one.
+pub fn settings_file(home: sys.Home, project: str, file: projects.settings.File) -> str {
+    match file {
+        .Shared => home.shared()
+        .Project => std.path.join(home.project(project).settings(), "project.yaml")
+        .Gates => std.path.join(home.project(project).settings(), "gates/gates.yaml")
+    }
+}
+
+/// `name`: `check`, `verify` or `requirements`.
+pub fn script_file(home: sys.Home, project: str, name: str) -> str {
+    let its = home.project(project)
+    if name == "requirements" { its.requirements() } else { std.path.join(its.settings(), "gates/$name") }
+}
+
+/// Empty when there is none, which says the same.
+pub fn content(file: str) -> Vec<u8> needs { std.sys.Fs } fails { projects.Refusal } {
+    std.sys.Fs.read(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => []
+        std.sys.IoError { kind, .. } => fail projects.Refusal { why: "$file can't be read: $kind" }
+    }
+}
+
+/// Tells whether the file is still the one that a page has shown.
+pub fn seen(there: Vec<u8>) -> str { std.text.to_hex(std.crypto.sha256(there).to_vec()) }
+
+pub const NO_TEXT: str = "the file isn't text in UTF-8"
+
+/// None: it's no text.
+pub fn as_text(there: Vec<u8>) -> Option<str> { (try std.text.from_utf8(there.clone())).ok() }
+
+/// Why the settings of a project can't be changed now. None: they can.
+pub fn nothing_changes(known: store.swarm.Known) -> Option<str> {
+    let why = match known.state {
+        "importing" => "it's still being imported, which writes them"
+        "archived" => "it's archived. Unarchive it first"
+        "deleting" => "it's being deleted"
+        _ => return .None
+    }
+    .Some("The settings of ${known.name} can't be changed, since $why")
+}
+
+priv fn value_of<T: std.Json>(one: T) -> Option<std.json.Value> { (try std.json.Value.parse(std.json.encode(one))).ok() }
+
+priv fn only_shown(title: str, shown: Option<std.json.Value>) -> site.data.SettingsPage {
+    site.data.SettingsPage { project: .None, title: title.clone(), fixed: .None, file: .None, shown: shown.clone() }
+}
+
+/// Of all projects. None: there is no such page.
+pub fn Look.settings(l: Look, name: str) -> Option<site.data.SettingsPage> needs { Looks } fails { projects.Refusal } {
+    match name {
+        "archived" => .Some(only_shown("Archived projects", value_of(l.archived()?)))
+        "accounts" => .Some(only_shown("Accounts", value_of(l.accounts()?)))
+        "limits" => .Some(l.settings_in(.None, .Shared, "Limits", name)?)
+        "models" => .Some(l.settings_in(.None, .Shared, "Models", name)?)
+        "backup" => .Some(l.settings_in(.None, .Shared, "Backup", name)?)
+        _ => .None
+    }
+}
+
+/// Of a project. None: there is no such page.
+pub fn Look.settings_of(l: Look, known: store.swarm.Known, name: str) -> Option<site.data.SettingsPage> needs { Looks } fails { projects.Refusal } {
+    let title = match name {
+        "general" => "General"
+        "team" => "Team"
+        "channels" => "Channels"
+        "repositories" => "Repositories"
+        "checks" => "Checks"
+        _ => return .None
+    }
+    .Some(l.settings_in(.Some(known.clone()), if name == "checks" { .Gates } else { .Project }, title, name)?)
+}
+
+/// What has to be known to say what is wrong in a file, and to change it. `text`: of this file.
+pub fn Look.around(l: Look, project: str, file: projects.settings.File, text: str) -> projects.settings.Around needs { Looks } fails { projects.Refusal } {
+    projects.settings.Around {
+        file, project: project.clone(), providers: l.providers.clone(), swarm: l.home.root.clone()
+        shared: if file == .Shared { "" } else { as_text(content(l.home.shared())?) ?? "" }
+        adopted: if file == .Project { l.adopted(project, projects.settings.says(file, text))? } else { .None }
+    }
+}
+
+priv fn Look.settings_in(l: Look, known: Option<store.swarm.Known>, file: projects.settings.File, title: str, name: str) -> site.data.SettingsPage needs { Looks } fails { projects.Refusal } {
+    let project = if known is .Some(its) { its.name.clone() } else { "" }
+    let path = settings_file(l.home, project, file)
+    let there = content(path)?
+    let page = site.data.SettingsPage {
+        project: if known is .Some(its) { .Some(its.name.clone()) } else { .None }, title: title.clone()
+        fixed: if known is .Some(its) { nothing_changes(its) } else { .None }, file: .None, shown: .None
+    }
+    let about = site.data.SettingsFile { file: file.word(), path, seen: seen(there), wrong: [], later: [] }
+    let .Some(text) = as_text(there) else {
+        about.wrong = [site.data.WrongSetting { at: "", why: NO_TEXT }]
+        page.file = .Some(about)
+        return page
+    }
+    let given = projects.settings.says(file, text)
+    let around = l.around(project, file, text)?
+    about.wrong = [site.data.WrongSetting { at: one.place.clone(), why: one.why.clone() } for one in around.problems(text).0]
+    let used = if file == .Gates { l.in_main(project, "gates.yaml")? } else { Running.used(project, file) }
+    if given is .Some(now) {
+        if used is .Some(before) && projects.settings.says(file, before) is .Some(was) {
+            // a backup counts at once
+            about.later = [one.clone() for one in projects.settings.different(was, now) if one != "backup"]
+        }
+        page.shown = l.shown(name, project, now, around.adopted ?? [])?
+    }
+    page.file = .Some(about)
+    page
+}
+
+priv fn Look.shown(l: Look, name: str, project: str, given: projects.yaml.Value, adopted: Vec<str>) -> Option<std.json.Value> needs { Looks } fails { projects.Refusal } {
+    match name {
+        "limits" => value_of(limits(given))
+        "models" => value_of(site.data.ModelsShown { assistant: model_set(given, "assistant"), importer: model_set(given, "importer"), offered: l.offered() })
+        "backup" => {
+            let address = word(given, "backup")
+            value_of(site.data.BackupShown { address: if address is .Some(its) { .Some(shown_address(its)) } else { .None } })
+        }
+        "general" => value_of(l.general(project, given, adopted)?)
+        "team" => value_of(l.team_set(given))
+        "channels" => value_of(site.data.ChannelsShown {
+            channels: [site.data.ChannelSet { name: one.0.clone(), members: words_of(one.1) } for one in named(part(given, "channels"))]
+            employees: [word(one, "name") ?? "" for one in items(given, "employees") if word(one, "name").is_some()]
+        })
+        "repositories" => value_of(l.repositories(project, given, adopted)?)
+        _ => value_of(l.checks(project, given)?)
+    }
+}
+
+// ---- of all projects ------------------------------------------------------------------------------------------------
+
+priv fn limits(given: projects.yaml.Value) -> site.data.LimitsShown {
+    let (all, slots) = (part(given, "limits"), part(given, "slots"))
+    site.data.LimitsShown {
+        coders: count_of(all, "coders"), coder_minutes: count_of(all, "coder_minutes"), answer_minutes: count_of(all, "answer_minutes")
+        plan_minutes: count_of(all, "plan_minutes"), ci_minutes: count_of(all, "ci_minutes"), thread_messages: count_of(all, "thread_messages")
+        check: count_of(slots, "check"), verify: count_of(slots, "verify"), port: count_of(given, "port")
+    }
+}
+
+priv fn model_set(given: projects.yaml.Value, name: str) -> site.data.ModelSet {
+    let its = part(given, name)
+    site.data.ModelSet { provider: word(its, "provider"), model: word(its, "model") }
+}
+
+priv fn Look.offered(l: Look) -> Vec<site.data.ProviderOffered> {
+    [site.data.ProviderOffered { name: one.name.clone(), models: one.models.clone(), efforts: one.efforts.clone() } for one in l.providers]
+}
+
+priv fn Look.archived(l: Look) -> site.data.ArchivedShown needs { Reads } fails { projects.Refusal } {
+    let found: Vec<site.data.ArchivedProject> = []
+    for one in l.projects()? {
+        if !is_over(one.state) { continue }
+        let state = if one.state == "deleting" { "deleting" } else if one.why == .Some(projects.register.COMES_BACK.clone()) { "comes_back" } else { "archived" }
+        let why: Option<str> = if state == "archived" { one.why.clone() } else { .None }
+        found.push(site.data.ArchivedProject { name: one.name.clone(), since: one.since.clone(), state, why })
+    }
+    site.data.ArchivedShown { projects: found }
+}
+
+// ---- of a project ---------------------------------------------------------------------------------------------------
+
+/// What you've asked for with this project, and the swarm hasn't done yet. The last thing you've said comes last.
+priv fn Look.ordered(l: Look, project: str) -> Vec<projects.orders.Order> needs { std.sys.Fs } fails { projects.Refusal } {
+    projects.commands.Yours { home: l.home.clone(), providers: l.providers.clone() }.coming()?.filter { one => one.project == project }
+}
+
+priv fn Look.general(l: Look, project: str, given: projects.yaml.Value, adopted: Vec<str>) -> site.data.GeneralShown needs { std.sys.Fs } fails { projects.Refusal } {
+    let author = part(given, "author")
+    let archives = false
+    for one in l.ordered(project)? { if one.what == .Archive || one.what == .Unarchive { archives = one.what == .Archive } }
+    site.data.GeneralShown {
+        approval: word(given, "approval"), where: word(given, "where"), protected: words_of(part(given, "protected")), has_adopted: !adopted.is_empty()
+        author_name: word(author, "name"), author_address: word(author, "address"), branch_prefix: word(given, "branch_prefix"), archives
+    }
+}
+
+priv fn Look.team_set(l: Look, given: projects.yaml.Value) -> site.data.TeamShown {
+    let employees: Vec<site.data.EmployeeSet> = []
+    for one in items(given, "employees") {
+        employees.push(site.data.EmployeeSet {
+            name: word(one, "name") ?? "", role: word(one, "role") ?? "", difficulty: word(one, "difficulty")
+            provider: word(one, "provider"), model: word(one, "model"), personality: word(one, "personality") ?? ""
+        })
+    }
+    let providers: Vec<site.data.DifficultiesSet> = []
+    for one in named(part(given, "providers")) {
+        let its = [site.data.DifficultySet { name: each.0.clone(), model: each.1.as_text() ?? "" } for each in named(part(one.1, "difficulties"))]
+        providers.push(site.data.DifficultiesSet { provider: one.0.clone(), difficulties: its })
+    }
+    site.data.TeamShown {
+        employees
+        roles: [site.data.RoleOffered { role: one.clone(), called: run.commands.name_of(one) ?? one.clone(), does: does(one) ?? "" } for one in projects.settings.ROLES]
+        default_provider: word(given, "default_provider"), providers, transitions: word(given, "transitions"), offered: l.offered()
+    }
+}
+
+priv fn Look.repositories(l: Look, project: str, given: projects.yaml.Value, adopted: Vec<str>) -> site.data.RepositoriesShown needs { Looks } fails { projects.Refusal } {
+    let asked = l.ordered(project)?.filter { one => one.what == .Adopt }
+    let all: Vec<site.data.RepositorySet> = []
+    for one in items(given, "repositories") {
+        let name = word(one, "name") ?? ""
+        let needs = part(one, "needs")
+        let is_adopted = adopted.contains(name)
+        all.push(site.data.RepositorySet {
+            name, address: shown_address(word(one, "address") ?? ""), branch: branch_of(one), merge: word(one, "merge") ?? "rebase"
+            needs: if needs.is_null() { .None } else { .Some(words_of(needs)) }, adopted: is_adopted
+            waits: asked.any({ its => its.repository.is_none() || its.repository == .Some(name.clone()) })
+            adopting: if is_adopted { .None } else { l.adopting(project, one) }
+        })
+    }
+    site.data.RepositoriesShown { repositories: all, adds: sys.exists(l.home.project(project).importing().wanted()) }
+}
+
+priv fn branch_of(repository: projects.yaml.Value) -> str { if part(repository, "branch").is_null() { "main" } else { word(repository, "branch") ?? "" } }
+
+priv fn is_same_place(one: projects.yaml.Value, other: projects.yaml.Value) -> bool { word(one, "address") == word(other, "address") && branch_of(one) == branch_of(other) }
+
+/// The epic that adopts it, while that is open. It's named after what the repository is called in the running swarm, which
+/// is something else until the next start when you've given it another name.
+priv fn Look.adopting(l: Look, project: str, repository: projects.yaml.Value) -> Option<site.data.TicketLine> needs { Looks } {
+    let name = word(repository, "name") ?? ""
+    if Running.used(project, .Project) is .Some(text) && projects.settings.says(.Project, text) is .Some(said) {
+        for one in items(said, "repositories") { if is_same_place(one, repository) { name = word(one, "name") ?? "" } }
+    }
+    let found: Option<Option<site.data.TicketLine>> = try {
+        let .Some(known) = l.known(project)? else { return .None }
+        l.with_project(known, { db => adopting_epic(db, name) catch { e => fail no(e) } })?
+    } catch { projects.Refusal { .. } => .None } // its other pages say why
+    found ?? .None
+}
+
+priv fn adopting_epic(db: lite.Db, repository: str) -> Option<site.data.TicketLine> needs { lite.Sqlite, sys.Linux, std.sys.Clock } fails { lite.Refused } {
+    let begins = "adopt-$repository-"
+    let rows = db.rows("""
+        SELECT s.ticket, substr(e.input, length(?1) + 1) FROM event e JOIN step s ON s.id = e.id JOIN ticket t ON t.id = s.ticket
+        WHERE substr(e.input, 1, length(?1)) = ?1 AND t.state NOT IN ('done', 'cancelled') ORDER BY e.id DESC
+        """, [.Text(begins)])?
+    for row in rows {
+        if number(.Some(row.text(1))).is_none() { continue } // of another repository, whose name begins with this one
+        let works = works_of(db, std.sys.Clock.wall(), true) catch { store.facts.NoTicket { .. } => Works {}, _ => ? }
+        return lines_of(db, [row.int(0)], works)?.get_cloned(0)
+    }
+    .None
+}
+
+priv fn Look.checks(l: Look, project: str, given: projects.yaml.Value) -> site.data.ChecksShown needs { Looks } fails { projects.Refusal } {
+    let of_project = projects.settings.says(.Project, as_text(content(settings_file(l.home, project, .Project))?) ?? "")
+    let adopted = l.adopted(project, of_project)? ?? []
+    let names = if of_project is .Some(its) { [word(one, "name") ?? "" for one in items(its, "repositories")] } else { [] }
+    // they say themselves how they're checked
+    let own = !names.is_empty() && names.all({ one => adopted.contains(one) })
+    let scripts: Vec<site.data.ScriptShown> = []
+    for name in projects.settings.SCRIPTS {
+        if own && !sys.exists(script_file(l.home, project, name)) { continue }
+        scripts.push(l.script(project, name, l.in_main(project, name)?)?)
+    }
+    let tools = part(given, "tools")
+    site.data.ChecksShown {
+        requirements: l.script(project, "requirements", .None)? // whoever starts to work reads it anew
+        scripts, adopted
+        check_minutes: count_of(part(given, "check"), "silence_minutes"), verify_minutes: count_of(part(given, "verify"), "silence_minutes")
+        base: word(tools, "base"), setup: words_of(part(tools, "setup"))
+        caches: [site.data.CacheSet { variable: one.0.clone(), folder: one.1.as_text() ?? "" } for one in named(part(tools, "caches"))]
+    }
+}
+
+priv fn Look.script(l: Look, project: str, name: str, used: Option<str>) -> site.data.ScriptShown needs { std.sys.Fs } fails { projects.Refusal } {
+    let there = content(script_file(l.home, project, name))?
+    let text = as_text(there)
+    site.data.ScriptShown {
+        name: name.clone(), text: text.clone() ?? "", seen: seen(there), wrong: if text.is_none() { .Some(NO_TEXT) } else { .None }
+        later: used.is_some() && used != text
+    }
+}
+
+priv fn unreadable(failed: repo.Failed) -> projects.Refusal { projects.Refusal { why: "Git can't read what is there: ${failed.why()}" } }
+
+/// A file as the epics get it: the gates are like a repository of the project. None: it isn't there, or has none of it.
+priv fn Look.in_main(l: Look, project: str, file: str) -> Option<str> needs { Looks } fails { projects.Refusal } {
+    let copy = l.home.project(project).gates_copy()
+    if !sys.exists(copy) { return .None }
+    try {
+        let git = repo.Git.new(copy, repo.GitOptions {})
+        if git.commit("refs/remotes/origin/main")? is .Some(main) { git.text_in(main, file)? } else { .None }
+    } catch { e => fail unreadable(e) }
+}
+
+/// Which of its repositories are, also when they've got another name since the swarm started. `given`: what its file says.
+/// None: nobody knows it, or it doesn't matter.
+fn Look.adopted(l: Look, project: str, given: Option<projects.yaml.Value>) -> Option<Vec<str>> needs { Looks } fails { projects.Refusal } {
+    let its = l.home.project(project)
+    let .Some(now) = given else { return .None }
+    if sys.exists(std.path.join(its.settings(), projects.takeover.OLD)) { return .None }
+    let used = now.twin() // whose names their clones have
+    if Running.used(project, .Project) is .Some(text) && projects.settings.says(.Project, text) is .Some(said) { used = said.twin() }
+    let all = items(used, "repositories")
+    let found: Vec<str> = []
+    for i in 0..all.len() {
+        let name = word(all[i], "name") ?? ""
+        let folder = if i == 0 { its.repo() } else { its.repository(name) }
+        if !sys.exists(folder) { continue }
+        let is_adopted = try {
+            let git = repo.Git.new(folder, repo.GitOptions {})
+            if git.commit("refs/remotes/origin/${branch_of(all[i])}")? is .Some(main) { git.found("$main:${repo.ADOPTED}")?.is_some() } else { false }
+        } catch { e => fail unreadable(e) }
+        if !is_adopted { continue }
+        for one in items(now, "repositories") { if is_same_place(one, all[i]) { found.push(word(one, "name") ?? "") } }
+    }
+    .Some(found)
+}
+
+// ---- what can be anything -------------------------------------------------------------------------------------------
+
+priv fn part(group: projects.yaml.Value, name: str) -> projects.yaml.Value { if group.get(name) is .Some(its) { its.twin() } else { .Null } }
+
+priv fn word(group: projects.yaml.Value, name: str) -> Option<str> { part(group, name).as_text() }
+
+priv fn count_of(group: projects.yaml.Value, name: str) -> Option<i64> { if part(group, name) is .Int(n) { .Some(n) } else { .None } }
+
+priv fn items(group: projects.yaml.Value, name: str) -> Vec<projects.yaml.Value> { if part(group, name) is .List(all) { [one.twin() for one in all] } else { [] } }
+
+priv fn words_of(list: projects.yaml.Value) -> Vec<str> { if list is .List(all) { [one.as_text() ?? "" for one in all] } else { [] } }
+
+priv fn named(group: projects.yaml.Value) -> Vec<(str, projects.yaml.Value)> {
+    let found: Vec<(str, projects.yaml.Value)> = []
+    if group is .Group(all) { for one in all { if one.0.as_text() is .Some(name) { found.push((name.clone(), one.1.twin())) } } }
+    found
+}
+
+/// Somebody can have written a password into the file, although that is refused.
+pub fn shown_address(address: str) -> str { if projects.address.has_secret(address) == .Some(false) { address.clone() } else { projects.address.shown(address) } }
