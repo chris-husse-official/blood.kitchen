@@ -1,0 +1,306 @@
+/// An agent that is in no team of a project: the assistant in `#help`, and the one that imports a project.
+///
+/// It has a container of its own, and works on one request until it's finished or its time is up. What that request is
+/// about, and what its commands do, its role says.
+namespace run.alone
+
+const LOOK_MS: i64 = 100
+const SECOND: i64 = 1000000000
+
+/// When its turn has ended.
+pub enum Stops {
+    /// It's told this, and goes on.
+    GoesOn(str)
+    Ends(run.Ending)
+}
+
+/// The swarm itself couldn't do something.
+pub struct Broke { pub why: str }
+
+/// What only one of them knows.
+pub service Role {
+    /// By which it's called in what a refusal says.
+    fn name() -> str
+    fn commands() -> Vec<str>
+    fn request() -> str fails { Broke }
+    /// What else it's told when it was halted and goes on.
+    fn again() -> str
+    fn stopped() -> Stops fails { Broke }
+    /// One of `commands`, one at a time. `files`: what is in those that the words name.
+    fn command(verb: str, words: Vec<str>, files: Vec<(str, str)>) -> run.channel.Reply fails { run.Refused, run.Misused, Broke }
+    /// Nanoseconds that don't count as its time, such as what the swarm needs to try something for it.
+    fn waited() -> i64
+}
+
+pub struct Work {
+    /// Where it begins.
+    pub folder: str
+    pub account: run.Account
+    /// What is said in it.
+    pub file: str
+    /// Minutes.
+    pub limit: i64
+    /// Where its session is while it's halted. When there is one, this goes on with it.
+    pub kept: str
+}
+
+pub struct Done { pub ending: run.Ending, pub cost: Option<f64> }
+
+pub bundle Lives = { Role, run.Docker, projects.accounts.Connected, sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+
+struct Its {
+    ending: Option<run.Ending> = .None
+    decided_at: i64
+    /// All that it worked before a pause is before this.
+    started: i64
+    /// Since a command goes on: then its time isn't up.
+    busy: bool = false
+    asked: bool = false
+    worked: bool = false
+    /// What came of a command that ran on after it was halted.
+    late: str = ""
+}
+
+struct Course {
+    work: Work
+    before: Option<run.halting.Paused>
+    record: run.record.Record
+    its: std.sync.Mutex<Its>
+}
+
+enum Wrong { Lost(str), Failed(str) }
+
+/// What was kept of the one before.
+struct Before { why: str, used: f64, late: str, worked: bool }
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.now().to_i64() }
+
+/// Returns when it's over and nothing of it is left. `lives`: its container. `stop`: nobody needs it.
+pub fn works(work: Work, lives: run.Thinker, stop: sys.Stop) -> Done needs { Lives } fails { std.sys.IoError } {
+    let record = run.record.Record.open(work.file, work.account.secret)?
+    let c = Course { work: work.clone(), before: run.halting.paused(work.kept), record: record.clone(), its: std.sync.Mutex.new(Its { decided_at: now(), started: now() }) }
+    let cost: Option<f64> = .None
+    lives.lent({ container => cost = c.works_in(lives, container, stop)? }) catch {
+        run.ContainersFailed { why } => c.decide(run.failed(why))
+        run.BuildFailed { said } => c.decide(run.failed(said))
+        Wrong.Lost(why) => c.is_lost(why)
+        Wrong.Failed(why) => c.decide(run.failed(why))
+    }
+    let Course { its, .. } = move c
+    let ending = std.sync.Mutex.into_inner(move its).ending ?? run.failed("it has no end")
+    // it hadn't begun, so it starts over
+    if ending.halts() && run.halting.paused(work.kept).is_none() { ending.reason = .Some(.Stopped) }
+    if !ending.halts() { run.halting.forget(work.kept)? }
+    record.say("ended", std.sys.Clock.wall(), [("how", run.json.text(ending.how.word())), ("why", run.json.text(ending.why))])?
+    Done { ending, cost }
+}
+
+// ---- its course -----------------------------------------------------------------------------------------------------
+
+priv fn Course.works_in(c: Course, lives: run.Thinker, container: run.Container, stop: sys.Stop) -> Option<f64> needs { Lives } fails { Wrong } {
+    let before = c.kept_before()?
+    let variables = (run.package_folders(lives.at.caches, container.image.tools) catch { e => fail of_files(e) }).1
+    if c.before is .Some(paused) && before is .Some(its) {
+        run.halting.put_back(container, paused.folder) catch { run.Lost { why } => fail Wrong.Lost(why) }
+        let at = now() - (its.used * 1000000000.0).to_i64()
+        c.its.with { mut i => i.started = at }
+        c.record.say("goes on", std.sys.Clock.wall(), []) catch { e => fail of_files(e) }
+    } else {
+        let at = now()
+        c.its.with { mut i => i.started = at }
+    }
+    let request = run.Request { name: container.name.clone(), account: c.work.account.clone(), folder: c.work.folder.clone(), variables, goes_on: c.before.is_some() }
+    let session = run.Session.start(container, request, c.record) catch { run.ContainersFailed { why } => fail Wrong.Failed(why) }
+    let teller = session.teller()
+    let asked: std.sync.Channel<run.channel.Asked> = std.sync.Channel.unbounded()
+    let cost: Option<f64> = .None
+    scope {
+        let commands = fork { c.answers(asked, teller) }
+        let broke = c.watches(mut session, asked, teller, before, stop)
+        cost = session.cost
+        let code = session.end()
+        if broke { c.decide(run.failed("its container broke, with exit code $code")) }
+        asked.close()
+        commands.join_ok() // it waits for a command that goes on
+    }
+    teller.close()
+    std.sync.Channel.release(move asked)
+    if c.halts() && (c.its.with { mut i => i.asked }) { c.keeps(container) catch {
+        std.sys.IoError { path, kind } => fail Wrong.Failed("$path: $kind")
+        run.Lost { why } => fail Wrong.Lost(why)
+    } }
+    cost
+}
+
+/// All that `keeps` writes, if there is something.
+priv fn Course.kept_before(c: Course) -> Option<Before> fails { Wrong } {
+    let .Some(paused) = c.before else { return .None }
+    let there: view std.json.Value = paused.state
+    try {
+        .Some(Before {
+            why: run.halting.text_in(there, "why")?, used: run.halting.number_in(there, "used")?, late: run.halting.text_in(there, "late")?
+            worked: run.halting.flag_in(there, "worked")?
+        })
+    } catch { run.Lost { .. } => fail Wrong.Lost("what was kept of it can't be read") }
+}
+
+priv fn of_files(e: std.sys.IoError) -> Wrong { Wrong.Failed("${e.path}: ${e.kind}") }
+
+/// Before the container is emptied.
+priv fn Course.keeps(c: Course, container: run.Container) needs { Lives } fails { std.sys.IoError, run.Lost } {
+    run.halting.keep_session(container, c.work.kept, c.work.account.secret)?
+    let waited = Role.waited()
+    let (why, late, worked, used) = c.its.with { mut i => (if i.ending is .Some(its) { its.why.clone() } else { "" }, i.late.clone(), i.worked, i.decided_at - i.started - waited) }
+    let state = run.json.object([
+        ("why", run.json.text(why)), ("used", run.json.number(std.num.max(used, 0).to_f64() / 1000000000.0)), ("late", run.json.text(late)), ("worked", run.json.flag(worked))
+    ])
+    run.halting.keep_state(c.work.kept, state)?
+}
+
+/// Until it has to end, or its container has: then it's true.
+priv fn Course.watches(
+    c: Course
+    mut session: run.Session
+    asked: std.sync.Channel<run.channel.Asked>
+    teller: sys.Teller
+    before: Option<Before>
+    stop: sys.Stop
+) -> bool needs { Lives } {
+    let account: view run.Account = c.work.account
+    while true {
+        let at = now()
+        let (ended, since, busy, used) = c.its.with { mut i => (i.ending.is_some(), at - i.decided_at, i.busy, at - i.started) }
+        if ended {
+            if stop.is_set() || since > run.agent.LAST_WORDS * SECOND { return false }
+        } else if stop.is_set() {
+            c.decide(run.interrupted("the swarm was stopped", .Stopped))
+        } else if projects.accounts.Connected.refuses(account.provider.name, account.secret) is .Some(reason) {
+            c.decide(if reason == .UsedUp { run.halted() } else { run.sign_in_refused() })
+            return false
+        } else if !busy && used - Role.waited() > c.work.limit * 60 * SECOND {
+            c.decide(run.failed("the time was up after ${c.work.limit} minutes"))
+        }
+        let next = session.next(LOOK_MS) catch { std.sys.IoError { path, kind } => {
+            c.decide(run.failed("$path: $kind"))
+            return false
+        } }
+        match next {
+            .Said(_) => {
+                c.its.with { mut i => i.worked = session.worked }
+                if session.began_new && c.before.is_some() { c.is_lost("the agent began a new one") }
+            }
+            .Asked(one) => if c.answers_at_once(mut session, one, before) is .Some(reply) { tells(teller, one.number, reply) } else { let _ = asked.try_send(one.clone()) }
+            .Nothing => {}
+            .Ended => return true
+        }
+    }
+    false
+}
+
+priv fn tells(teller: sys.Teller, to: i64, reply: run.channel.Reply) needs { sys.Linux } { teller.tells(std.bytes.of_str("${reply.line(to)}\n")) }
+
+// ---- what comes from its container ----------------------------------------------------------------------------------
+
+/// What needs no other command to be done first. None: it's a command.
+priv fn Course.answers_at_once(c: Course, mut session: run.Session, one: run.channel.Asked, before: Option<Before>) -> Option<run.channel.Reply> needs { Lives } {
+    if one.own {
+        return .Some(match one.verb {
+            "request" => {
+                c.its.with { mut i => i.asked = true }
+                c.request(before) catch { Broke { why } => return .Some(c.broke(why)) }
+            }
+            "turn-ended" => c.turn_ended(mut session, one.code) catch { Broke { why } => c.broke(why) }
+            _ => run.channel.Reply { ok: false, text: "There is nothing to do with ${one.verb} here." }
+        })
+    }
+    let there = Role.commands()
+    if one.verb == "help" {
+        return .Some(run.channel.Reply { ok: true, text: "The commands are ${run.commands.listed(there)}. Your instructions have an example of each." })
+    }
+    if run.commands.refusal(Role.name(), one.verb, there) is .Some(why) { return .Some(run.channel.Reply { ok: false, text: why }) }
+    .None
+}
+
+priv fn Course.request(_c: Course, before: Option<Before>) -> run.channel.Reply needs { Role } fails { Broke } {
+    let text = if before is .Some(its) && its.worked {
+        "${"${run.halting.goes_on(its.why, its.late)}\n${Role.again()}".trim_end()}\n"
+    } else { Role.request()? }
+    run.channel.Reply { ok: true, text }
+}
+
+/// It has stopped by itself. Whether it goes on is the answer.
+priv fn Course.turn_ended(c: Course, mut session: run.Session, code: i64) -> run.channel.Reply needs { Lives } fails { Broke } {
+    if c.has_ended() { return run.channel.over() }
+    if code == 0 {
+        match Role.stopped()? {
+            .Ends(ending) => c.decide(ending)
+            .GoesOn(said) => {
+                session.trouble = .None
+                return run.channel.Reply { ok: true, text: said.clone() }
+            }
+        }
+    } else if session.trouble.clone() is .Some(trouble) {
+        let ending = run.because_of(trouble)
+        c.decide(ending)
+        if ending.halts() {
+            let account: view run.Account = c.work.account
+            projects.accounts.Connected.was_refused(account.provider.name, trouble, .Some(account.model.clone()), .Some(account.secret.clone()))
+        }
+    } else if c.before.is_some() && !session.worked {
+        c.is_lost("the agent couldn't load it, with exit code $code")
+    } else { c.decide(run.failed("the agent broke, with exit code $code. The end of its file says more")) }
+    run.channel.over()
+}
+
+priv fn Course.broke(c: Course, why: str) -> run.channel.Reply needs { std.sys.Clock } {
+    c.decide(run.failed(why))
+    run.channel.Reply { ok: false, text: "The swarm couldn't do that, so this run is over: $why", ends: true }
+}
+
+/// The other thread: its commands, one at a time, since they work on the same files.
+priv fn Course.answers(c: Course, asked: std.sync.Channel<run.channel.Asked>, teller: sys.Teller) needs { Lives } {
+    while true {
+        let one = asked.recv() catch { std.sync.ChannelClosed { .. } => break }
+        c.its.with { mut i => i.busy = true }
+        let reply = c.command(one)
+        c.its.with { mut i =>
+            i.busy = false
+            if i.halts() && reply != run.channel.over() { i.late = "`swarm ${one.verb}` said:\n\n${reply.text}" }
+        }
+        tells(teller, one.number, reply)
+    }
+}
+
+priv fn Course.command(c: Course, one: run.channel.Asked) -> run.channel.Reply needs { Lives } {
+    if c.has_ended() { return run.channel.over() }
+    let files = [(c.record.clean(file.0), c.record.clean(file.1)) for file in one.files]
+    Role.command(one.verb, [c.record.clean(word) for word in one.words], files) catch {
+        run.Refused { problems, usage } => run.channel.Reply { ok: false, text: run.Refused { problems, usage }.said() }
+        run.Misused { usage } => run.channel.Reply { ok: false, text: usage }
+        Broke { why } => c.broke(why)
+    }
+}
+
+// ---- how it ends ----------------------------------------------------------------------------------------------------
+
+priv fn Its.halts(i: Its) -> bool { if i.ending is .Some(ending) { ending.halts() } else { false } }
+
+priv fn Course.halts(c: Course) -> bool { c.its.with { mut i => i.halts() } }
+
+priv fn Course.has_ended(c: Course) -> bool { c.its.with { mut i => i.ending.is_some() } }
+
+/// The first one counts.
+priv fn Course.decide(c: Course, ending: run.Ending) needs { std.sys.Clock } { c.ends_with(ending, false) }
+
+/// It starts over, as after a crash, however it has ended.
+priv fn Course.is_lost(c: Course, why: str) needs { std.sys.Clock } {
+    c.ends_with(run.interrupted("its session couldn't be continued, so it starts over: $why", .Crashed), true)
+}
+
+priv fn Course.ends_with(c: Course, ending: run.Ending, always: bool) needs { std.sys.Clock } {
+    let (its, at) = (run.Ending { why: c.record.clean(ending.why), ..ending.clone() }, now())
+    c.its.with { mut i => if always || i.ending.is_none() {
+        i.ending = .Some(its.clone())
+        i.decided_at = at
+    } }
+}

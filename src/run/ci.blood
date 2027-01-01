@@ -1,0 +1,368 @@
+/// What plain code does in CI: the whole suite on the machine, and opening the merge requests.
+///
+/// All of CI is in one worktree, so an epic and the tasks that ask for CI take turns there. An agent only starts when
+/// something failed on an epic. Only a pass that the swarm saw itself counts, on exactly what is merged. What a repository on
+/// GitHub has to pass there comes afterwards (project_ci.blood), and then the merge (release.blood).
+namespace run
+
+pub const RENEWED: str = "The epic was changed since it was approved, so it needs a new approval."
+
+// ---- also for the CI agent ------------------------------------------------------------------------------------------
+
+/// Of opening its merge request in this visit of CI. What is saved with it is where the swarm has the branch, also before the
+/// suite has passed and it's opened.
+pub fn open_id(epic: i64, visit: i64) -> str { "epic-$epic-visit-$visit-open" }
+
+/// Where the swarm has the epic's branch, for the start after a crash. Gives back the ID of its merge request.
+pub fn Shop.save_place(s: Shop, epic: i64, commit: str, base: str) -> str needs { lite.Sqlite, sys.Linux, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    s.desk.ask() { mut o =>
+        let id = open_id(epic, o.core.visit(epic)?)
+        let is_saved = if o.core.saved(id)? is .Some(before) { before.text("commit") == commit && before.text("base") == base } else { false }
+        if !is_saved { let _ = o.core.send_again(id, "open", epic, [("commit", .Text(commit.clone())), ("base", .Text(base.clone()))])? }
+        id
+    }?
+}
+
+/// The repositories on GitHub that this version of an epic changes, so that a CI of their own can look at it.
+pub fn Shop.goes_there(s: Shop, commit: str, base: str) -> Vec<str> needs { repo.Here } fails { repo.Failed } {
+    let moved = s.w().moved(base, commit)?
+    [name.clone() for name in s.service.on_github() if s.w().has_one() || moved.contains(name)]
+}
+
+/// The repositories whose own CI has to pass before anything else is merged. What needs another repository can only pass once
+/// that one is merged, so its CI is looked at then.
+pub fn Shop.watched(s: Shop, epic: i64, commit: str, base: str) -> Vec<str> needs { repo.Here, lite.Sqlite } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let there = s.goes_there(commit, base)?
+    if s.w().has_one() { return there }
+    let alone = s.desk.ask({ mut o => o.core.merges(epic)?.on_their_own })?
+    [name.clone() for name in there if alone.contains(name)]
+}
+
+/// The failed jobs in the CI of each of these repositories.
+pub fn run_again(commit: str, names: Vec<str>) needs { hub.MergeRequests } fails { hub.Failed, lite.Refused } {
+    for name in names {
+        if names.len() == 1 || hub.MergeRequests.checks(name, commit)?.state == .Failed { hub.MergeRequests.run_again(name, commit)? }
+    }
+}
+
+/// Opens the epic's merge request in each repository that it changes, or updates it to this commit, on which the suite has
+/// passed. One in a repository that the epic doesn't change any more is closed.
+///
+/// When somebody has changed the epic since it was there last, the approvals are withdrawn first. So none of them is ever heard
+/// as one of what is pushed now. A new version of main alone changes nothing about them.
+pub fn Shop.open_request(s: Shop, epic: i64, commit: str, base: str) needs { Works } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let names = s.w().moved(base, commit)?
+    if names.is_empty() { names.push(s.service.repository()) }
+    let id = s.save_place(epic, commit, base)?
+    let seen = "epic-$epic-seen"
+    let .Some(there) = s.desk.ask({ mut o => o.core.shown(epic)? })? else { fail store.facts.NoTicket { ticket: epic } }
+    let fixes = store.json.list(all_fixes(s.w().fixes(base, commit)?))
+    let (built, before) = s.desk.ask({ mut o => (o.core.built_since(epic)?, o.core.saved(seen)?) })?
+    if before is .Some(its) && (its.int("built") != built || !is_same_list(its.text("fixes"), store.json.value(fixes))) {
+        for name in names {
+            // else it's new there
+            if names.len() == 1 || hub.MergeRequests.pushed(name, epic)?.is_some() { hub.MergeRequests.renew_approvals(name, epic, RENEWED)? }
+        }
+        sys.Points.reached("approvals are withdrawn")
+    }
+    let (waits, merges) = s.desk.ask({ mut o => (o.core.waits_for_colleagues(epic)?, o.core.merges(epic)?) })?
+    let said: Vec<str> = []
+    for name in names {
+        let text = s.with_the_others(epic, name, names, there.text)?
+        said.push(text.clone())
+        s.opens(id, epic, name, there.title, text, commit, base, names, waits, merges)?
+    }
+    for i in 0..names.len() { // what was opened after it had no number before
+        let name = names[i].clone()
+        let text = s.with_the_others(epic, name, names, there.text)?
+        if text != said[i] { s.opens(id, epic, name, there.title, text, commit, base, names, waits, merges)? }
+    }
+    for name in s.service.on_github() {
+        if !names.contains(name) && merges.left.contains(name) && hub.MergeRequests.pushed(name, epic)?.is_some() { hub.MergeRequests.close(name, epic)? }
+    }
+    s.desk.ask({ mut o =>
+        let _ = o.core.send_again(seen, "seen", epic, [("built", .Int(built)), ("fixes", fixes.clone()), ("commit", .Text(commit.clone()))])?
+        o.core.sent(seen)?
+        o.core.sent(id)?
+    })?
+    sys.Points.reached("epic is open")
+}
+
+priv fn Shop.opens(
+    s: Shop
+    id: str
+    epic: i64
+    name: str
+    title: str
+    text: str
+    commit: str
+    base: str
+    names: Vec<str>
+    waits: bool
+    merges: core.Merges
+) needs { hub.MergeRequests, sys.Points } fails { hub.Failed, lite.Refused } {
+    // with several, each says so when it needs no approval. Else nobody knew when all are there
+    let given = hub.Opening {
+        title: title.clone(), text: text.clone(), commit: commit.clone(), base: base.clone()
+        waits_for_approval: waits || names.len() > 1, anew: merges.again.contains(name)
+    }
+    let _ = hub.MergeRequests.open(name, id, epic, given)?
+    if names.len() > 1 { sys.Points.reached("one is open") }
+}
+
+/// The text of the epic, with where the rest of it is, for whoever looks at only one of them.
+priv fn Shop.with_the_others(s: Shop, epic: i64, repository: str, names: Vec<str>, text: str) -> str needs { hub.MergeRequests } fails { lite.Refused } {
+    let links: Vec<str> = []
+    for name in names { if name != repository && hub.MergeRequests.link(name, epic)? is .Some(link) { links.push(link.clone()) } }
+    if links.is_empty() { text.clone() } else { "$text\n\nThis belongs together with ${run.commands.listed(links)}." }
+}
+
+/// The first version, and SQLite, put spaces elsewhere.
+priv fn is_same_list(one: str, other: str) -> bool { one == other || words_of(one) is .Some(a) && words_of(other) is .Some(b) && a == b }
+
+priv fn words_of(list: str) -> Option<Vec<str>> { (try std.json.decode<Vec<str>>(list)).ok() }
+
+/// Whether the epic is there as it is now, with the latest main. Then only the project's own CI is missing.
+pub fn is_pushed(c: core.Core, epic: i64, commit: str) -> bool needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let id = open_id(epic, c.visit(epic)?)
+    let .Some(saved) = c.saved(id)? else { return false }
+    if saved.text("commit") != commit || c.main()? != saved.maybe_text("base") { return false }
+    !(c.sending("open")?.any { one => one.id == id })
+}
+
+/// Those of all repositories. One that needed several of them is in each, and counts once.
+pub fn all_fixes(there: Vec<repo.Fixes>) -> Vec<str> {
+    let found: Vec<str> = []
+    for its in there { found.append_cloned(not_in(its.fixes, found)) }
+    found
+}
+
+/// What isn't in `known`, where each of those counts once.
+priv fn not_in(all: Vec<str>, known: Vec<str>) -> Vec<str> {
+    let left = known.clone()
+    let found: Vec<str> = []
+    for one in all {
+        if left.find_index({ its => its == one }) is .Some(at) { let _ = left.swap_remove(at) ?? "" } else { found.push(one.clone()) }
+    }
+    found
+}
+
+/// What CI fixed on the epic's branch, and in which repositories. No result says so yet: a run can end between the two.
+pub fn Shop.unlisted_fixes(s: Shop, epic: i64, commit: str, base: str) -> (Vec<str>, Vec<str>) needs { repo.Here, lite.Sqlite } fails { repo.Failed, lite.Refused } {
+    let known = s.desk.ask({ mut o => o.core.listed_fixes(epic)? })?
+    let there = s.w().fixes(base, commit)?
+    (not_in(all_fixes(there), known), [one.repository.clone() for one in there if !not_in(one.fixes, known).is_empty()])
+}
+
+/// Whether the swarm has seen the whole suite pass on exactly this content.
+pub fn Shop.has_passed(s: Shop, tree: str) -> bool needs { repo.Here, lite.Sqlite } fails { repo.Failed, lite.Refused } {
+    let there = s.gates_at(tree) catch {
+        projects.settings.Wrong { .. } => return false
+        _ => ?
+    }
+    let .Some(command) = there.verify else { return false }
+    s.desk.ask({ mut o => o.core.passed(VERIFY, command, tree)? })?
+}
+
+// ---- the suite ------------------------------------------------------------------------------------------------------
+
+/// `output`, `seconds`: none when it had passed before. `left_out`: it changed files, which only a task can pass with.
+struct Ran { ok: bool, output: Option<str> = .None, seconds: Option<f64> = .None, left_out: bool = false }
+
+/// On this commit, in CI's worktree. None: it was stopped.
+priv fn Doing.suite(d: Doing, s: Shop, commit: str) -> Option<Ran> needs { Works } fails { GateBroke, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let wanted = GateFor { gate: VERIFY, ticket: d.work.ticket, tree: s.w().content(commit)?, files: .Ci(commit.clone()), order: d.order }
+    let result = s.gate(wanted, d.stop)?
+    if d.stop.is_set() { return .None }
+    let .Some(its) = result else { return .Some(Ran { ok: true }) }
+    if its.why == STOPPED { return .None }
+    if its.why == BROKE { fail GateBroke { why: "the whole suite couldn't run to its end. ${output(its)}" } }
+    .Some(Ran { ok: its.ok, output: .Some(output(its)), seconds: .Some(its.seconds), left_out: its.left_out })
+}
+
+/// `tested`: what it ran on.
+priv fn Doing.passed(d: Doing, s: Shop, given: core.CiResult, ran: Ran, tested: str) needs { Works } fails { GateBroke, repo.Failed, lite.Refused, store.facts.NoTicket } {
+    sys.Points.reached("suite passed")
+    if !ran.left_out && !s.has_passed(s.w().content(tested)?)? { fail GateBroke { why: "nobody has seen the suite pass on this commit" } }
+    let _ = d.hands_in(s, [.CiResult(given.clone())])?
+    d.says("the whole suite passes")
+}
+
+/// With what every result of this work has.
+pub fn Doing.ci_result(d: Doing, ok: bool, sha: str) -> core.CiResult {
+    core.CiResult {
+        id: "work-${d.work.id}-ci", ticket: d.work.ticket, role: SWARM, employee: .Some(d.work.employee.clone()), work: .Some(d.work.id), ok, sha: sha.clone()
+    }
+}
+
+// ---- an epic --------------------------------------------------------------------------------------------------------
+
+/// It becomes one commit on the latest main, check and the suite run, and then the merge request is opened. On a service, it
+/// then waits for the project's CI, and this work ends.
+///
+/// While the service is away, it ends and is tried again later, so that others get CI's worktree meanwhile. The suite doesn't
+/// run again then, unless main has moved.
+pub fn Doing.tests(d: Doing, s: Shop) needs { Works } fails { GateBroke, hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let epic = d.work.ticket
+    let away = try {
+        d.tests_epic(s)?
+        ""
+    } catch {
+        repo.Failed.Unreachable { why } | hub.Failed.Unreachable { why } => why.clone()
+        repo.Failed.SignInRefused { why, .. } | hub.Failed.SignInRefused { why, .. } => why.clone()
+        _ => ?
+    }
+    if away == "" { return s.service.went_through(epic) }
+    s.service.put_off(epic)
+    d.moves_on(s, away)?
+}
+
+priv fn Doing.tests_epic(d: Doing, s: Shop) needs { Works } fails { GateBroke, hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let epic = d.work.ticket
+    let .Some((commit, base)) = d.on_main(s)? else { return }
+    let _ = s.save_place(epic, commit, base)?
+    let goes = !s.goes_there(commit, base)?.is_empty()
+    let here = !goes || s.suite_runs_here(commit)?
+    let ran = d.check_of_all(s, commit)?
+    if here && ran is .Some(its) && its.ok { ran = d.suite(s, commit)? }
+    let .Some(its) = ran else { return d.was_stopped(s)? }
+    if !its.ok {
+        d.moves_on(s, "something failed, and the CI agent goes on")?
+        return d.says("it failed on this machine, so a CI agent looks at it")
+    }
+    if !d.opens(s, commit, base)? { return }
+    if goes { return d.moves_on(s, "it's pushed, and the project's CI goes on")? }
+    let (small_fixes, fixed_in) = s.unlisted_fixes(epic, commit, base)?
+    let given = core.CiResult { base: .Some(base), small_fixes, fixed_in, output: its.output.clone(), seconds: its.seconds, ..d.ci_result(true, commit) }
+    d.passed(s, given, its, commit)?
+}
+
+/// Also when the settings leave it to the project's CI, but main requires no check there. Then nothing would guarantee that it
+/// ran at all.
+priv fn Shop.suite_runs_here(s: Shop, commit: str) -> bool needs { hub.MergeRequests } fails { hub.Failed } {
+    if !s.only_there() || s.service.is_only_here(commit) { return true }
+    hub.MergeRequests.needs(s.service.repository())?.checks.is_empty()
+}
+
+/// In the epic's own worktree. Mostly it has passed on the same content before, and doesn't run again.
+priv fn Doing.check_of_all(d: Doing, s: Shop, commit: str) -> Option<Ran> needs { Works } fails { GateBroke, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let tree = s.w().content(commit)?
+    let said = d.checks(s, commit, tree)?
+    if d.stop.is_set() { return .None }
+    // its pass doesn't count, which isn't the epic's fault
+    if said is .Some(why) && s.desk.ask({ mut o => o.core.failed_suite(d.work.ticket, tree)? })?.is_none() { fail GateBroke { why: why.clone() } }
+    .Some(Ran { ok: said.is_none(), output: said.clone() })
+}
+
+/// Whether the merge request is there. If not, this work has ended.
+priv fn Doing.opens(d: Doing, s: Shop, commit: str, base: str) -> bool needs { Works } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket } {
+    if !d.stop.is_set() {
+        s.open_request(d.work.ticket, commit, base) catch {
+            hub.Failed.SomebodyPushed { why } => {
+                d.waits_for_news(s, why)?
+                return false
+            }
+            _ => ?
+        }
+        return true
+    }
+    d.was_stopped(s)?
+    false
+}
+
+/// The news about it blocks the ticket, and that stops this.
+pub fn Doing.waits_for_news(d: Doing, s: Shop, pushed: str) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    if d.stop.waits(s.service.pauses.news) { d.was_stopped(s)? } else { d.moves_on(s, pushed)? }
+}
+
+/// The epic as one commit on the latest main, and that main. None: it doesn't fit, or it was stopped.
+priv fn Doing.on_main(d: Doing, s: Shop) -> Option<(str, str)> needs { Works } fails { hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let epic = d.work.ticket
+    while !d.stop.is_set() {
+        let base = s.latest_main()?
+        let there = s.epics.bring_in(epic, base, .None)?
+        let .Some(commit) = there.commit else {
+            let files = [sys.shown(name) for name in there.conflicts]
+            let protected = [sys.shown(name) for name in there.conflicts if repo.matches(name, s.settings.protected)]
+            let findings = d.conflicts(s, base, files, protected)?
+            let (small_fixes, fixed_in) = s.unlisted_fixes(epic, there.onto, base)?
+            let _ = d.hands_in(s, [.CiResult(core.CiResult { base: .Some(base), findings, small_fixes, fixed_in, ..d.ci_result(false, there.onto) })])?
+            d.says("main doesn't fit in ${std.text.join(files, ", ")}")
+            return .None
+        }
+        let its = s.desk.ask({ mut o => o.core.contents(epic)? })?
+        let built = [repo.Built { title: one.0.clone(), repository: one.1.clone() ?? "" } for one in its.built]
+        let one = s.epics.as_one(epic, commit, base, its.title, built)?
+        if s.w().advance(epic, there.onto, one, true)? { return .Some((one, base)) }
+    }
+    d.was_stopped(s)?
+    .None
+}
+
+/// One for each repository once a part of the epic is merged, since each becomes a task there.
+priv fn Doing.conflicts(d: Doing, s: Shop, base: str, files: Vec<str>, protected: Vec<str>) -> Vec<core.Problem> needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let half_way = s.desk.ask({ mut o => o.core.merges(d.work.ticket)?.half_way })?
+    let names: Vec<Option<str>> = []
+    let found: Vec<core.Problem> = []
+    for file in files {
+        let name: Option<str> = if half_way { .Some(s.w().repository_with(file)) } else { .None }
+        if names.contains(name) { continue }
+        names.push(name.clone())
+        let there = [one.clone() for one in files if !half_way || Option.Some(s.w().repository_with(one)) == name]
+        found.push(core.Problem {
+            what: "There is a conflict with main in ${std.text.join(there, ", ")}"
+            place: "main at ${s.w().called(base, there)?}"
+            fix: "Bring main in and solve the conflict"
+            protected: [one.clone() for one in there if protected.contains(one)]
+            conflicts: there
+            repository: name
+        })
+    }
+    found
+}
+
+// ---- a task ---------------------------------------------------------------------------------------------------------
+
+/// A task that asks for CI. A failure goes to its coder, with the output.
+///
+/// What a suite that passed changed is left out: the epic's own suite decides before anything gets into main. When main has
+/// only got a suite since the epic began, the task is tested together with main, and stays as it is.
+pub fn Doing.tests_task(d: Doing, s: Shop) needs { Works } fails { GateBroke, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let sha = d.commit(s)?
+    let (tested, conflicts) = d.to_test(s, sha)?
+    let ran = if tested is .Some(commit) { d.suite(s, commit)? } else { Option.Some(Ran { ok: false, output: .Some(conflicts) }) }
+    let .Some(its) = ran else { return d.was_stopped(s)? }
+    let given = core.CiResult { output: its.output.clone(), seconds: its.seconds, ..d.ci_result(its.ok, sha) }
+    if its.ok && tested is .Some(commit) { return d.passed(s, given, its, commit)? }
+    let _ = d.hands_in(s, [.CiResult(given)])?
+    d.says("the whole suite failed, so it goes back to a coder")
+}
+
+/// Of the task. It passed check, else it wouldn't be here.
+pub fn Doing.commit(d: Doing, s: Shop) -> str needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    let there = s.desk.ask({ mut o => o.core.shown(d.work.ticket)? })?
+    if there is .Some(its) && its.commit is .Some(sha) { return sha.clone() }
+    fail store.facts.NoTicket { ticket: d.work.ticket }
+}
+
+/// The epic of the task.
+pub fn Doing.epic(d: Doing, s: Shop) -> i64 needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(place) = s.desk.ask({ mut o => o.core.place(d.work.ticket)? })? else { fail store.facts.NoTicket { ticket: d.work.ticket } }
+    place.epic
+}
+
+/// What the suite runs on. None: main doesn't fit, and why.
+priv fn Doing.to_test(d: Doing, s: Shop, commit: str) -> (Option<str>, str) needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let main = s.w().main()?
+    if main is .Some(its) && !s.has_suite(commit)? && s.has_suite(its)? {
+        let epic = d.epic(s)?
+        let there = s.epics.bring_in(epic, its, .Some(commit.clone()))?
+        let .Some(both) = there.commit else {
+            let files = std.text.join([sys.shown(name) for name in there.conflicts], ", ")
+            return (.None, "Only main says what the whole suite is, and there is a conflict with main in $files")
+        }
+        s.w().keep(epic, both)?
+        return (.Some(both), "")
+    }
+    (.Some(commit.clone()), "")
+}

@@ -1,0 +1,197 @@
+/// Brings the pushed branch into main: `just merge`.
+///
+/// It opens the pull request, tells GitHub to merge it once every job of CI has passed, and waits until the branch is
+/// in main. The full run and the release follow by themselves. It changes nothing in the checkout: what is needed next
+/// is said, and shown by the exit code.
+namespace tools.merge
+
+pub const MERGED: u8 = 0
+/// Main has changed the same lines: rebase.
+pub const CONFLICT: u8 = 3
+/// A gate failed on the pull request.
+pub const FAILED: u8 = 4
+
+/// Seconds between two looks. GitHub limits how often it can be asked.
+const PAUSE: u64 = 30
+/// Three hours, longer than all jobs may take.
+const LOOKS: u64 = 360
+/// Looks in a row that may fail, for example without a connection.
+const PATIENCE: u64 = 10
+
+const FIELDS: str = "state,mergeable,headRefOid,url,statusCheckRollup,autoMergeRequest"
+const GENERATED: str = "🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+
+pub fn merge() -> u8 needs { tools.github.Outside } fails { tools.Failed, tools.github.Refused, tools.github.NotDone } {
+    let branch = git(["branch", "--show-current"])?
+    if branch.is_empty() || branch == "main" {
+        fail tools.github.Refused { why: "Start this on the branch that should be merged, not on main or a single commit." }
+    }
+    if !git(["status", "--porcelain"])?.is_empty() {
+        fail tools.github.Refused { why: "There are changes that aren't in a commit. Only what is pushed gets merged." }
+    }
+    let head = git(["rev-parse", "HEAD"])?
+    let name = tools.github.repository()?
+    let one = Waiting { number: pull_request(name, branch, head)?, name, branch, head }
+    one.to_the_end()?
+}
+
+priv fn git(words: Vec<str>) -> str needs { tools.github.Outside } fails { tools.github.NotDone } {
+    let all: Vec<str> = ["git"]
+    all.append_cloned(words)
+    tools.github.Outside.call(all, .None)?.trim()
+}
+
+priv fn gh(name: str, words: Vec<str>, given: Option<str> = .None) -> str needs { tools.github.Outside } fails { tools.github.NotDone } {
+    let all: Vec<str> = ["gh"]
+    all.append_cloned(words)
+    all.push("--repo")
+    all.push(name.clone())
+    tools.github.Outside.call(all, given)?
+}
+
+/// The commit GitHub has for the branch, or nothing.
+priv fn pushed(branch: str) -> str needs { tools.github.Outside } fails { tools.github.NotDone } {
+    git(["ls-remote", "origin", "refs/heads/$branch"])?.split("\t")[0].clone()
+}
+
+/// The number of the open one, of the one that has brought exactly this commit into main, or of a new one.
+priv fn pull_request(name: str, branch: str, head: str) -> str needs { tools.github.Outside } fails { tools.Failed, tools.github.Refused, tools.github.NotDone } {
+    let words: Vec<str> = ["pr", "list", "--head", branch.clone(), "--base", "main", "--state", "all", "--json", "number,state,headRefOid,isCrossRepository"]
+    let found: Vec<std.json.Value> = []
+    // a stranger's branch can have the same name
+    for one in tools.json.all(tools.json.parse(gh(name, words)?)?) { if !tools.json.flag(one, "isCrossRepository") { found.push(one.clone()) } }
+    for one in found {
+        if tools.json.text(one, "state") == "MERGED" && tools.json.text(one, "headRefOid") == head { return "${tools.json.number(one, "number")}" }
+    }
+    if pushed(branch)? != head { fail tools.github.Refused { why: "GitHub has another state of $branch. Check it and push it first, with /audit." } }
+    for one in found { if tools.json.text(one, "state") == "OPEN" { return "${tools.json.number(one, "number")}" } }
+    let message = tools.github.Outside.call(["git", "log", "-1", "--format=%B"], .None)?
+    let lines = message.lines()
+    let title = if lines.is_empty() { "" } else { lines[0].clone() }
+    let rest: Vec<str> = []
+    let by_claude = false
+    for i in 1..lines.len() {
+        if lines[i].contains("Co-Authored-By: Claude") { by_claude = true }
+        if !lines[i].starts_with("Co-Authored-By: ") { rest.push(lines[i].clone()) }
+    }
+    let text = std.text.join(rest, "\n").trim()
+    if by_claude { text = "$text\n\n$GENERATED".trim() }
+    let made = gh(name, ["pr", "create", "--base", "main", "--head", branch.clone(), "--title", title, "--body-file", "-"], .Some("$text\n"))?
+    last_of(made.trim())
+}
+
+/// What is behind the last slash.
+priv fn last_of(address: str) -> str { sys.parts(address).1 }
+
+struct Waiting {
+    name: str
+    number: str
+    branch: str
+    head: str
+    /// Whether GitHub was told to merge.
+    asked: bool = false
+    /// Looks in a row at which it no longer wanted to.
+    without: u64 = 0
+}
+
+/// The exit code. Without a merge, GitHub doesn't merge by itself any more: a later push hasn't been checked here yet.
+priv fn Waiting.to_the_end(mut w: Waiting) -> u8 needs { tools.github.Outside } fails { tools.Failed, tools.github.Refused, tools.github.NotDone } {
+    let ended = w.until_it_ends() catch {
+        tools.github.Refused { why } => {
+            w.give_up()
+            fail tools.github.Refused { why }
+        }
+        other => fail other
+    }
+    if ended != MERGED { w.give_up() }
+    ended
+}
+
+priv fn Waiting.until_it_ends(mut w: Waiting) -> u8 needs { tools.github.Outside } fails { tools.Failed, tools.github.Refused, tools.github.NotDone } {
+    let failures = 0u64
+    for _ in 0..LOOKS {
+        let decided = try {
+            let now = w.look()?
+            failures = 0
+            now
+        } catch {
+            tools.github.NotDone { words, code, out, errors } => {
+                failures += 1
+                if failures > PATIENCE { fail tools.github.NotDone { words, code, out, errors } }
+                .None
+            }
+            other => fail other
+        }
+        if decided is .Some(code) { return code }
+        tools.github.Outside.wait(PAUSE)
+    }
+    fail tools.github.Refused { why: "GitHub has taken too long. Start this again to go on waiting." }
+}
+
+/// `.None`: it isn't over.
+priv fn Waiting.look(mut w: Waiting) -> Option<u8> needs { tools.github.Outside } fails { tools.Failed, tools.github.Refused, tools.github.NotDone } {
+    let now = tools.json.parse(gh(w.name, ["pr", "view", w.number.clone(), "--json", FIELDS])?)?
+    let url = tools.json.text(now, "url")
+    let state = tools.json.text(now, "state")
+    let mergeable = tools.json.text(now, "mergeable")
+    if tools.json.text(now, "headRefOid") != w.head {
+        if pushed(w.branch)? == w.head { return .None } // right after a push, a pull request still shows the commit before
+        fail tools.github.Refused { why: "Somebody has pushed something else to $url. Ask the owner." }
+    }
+    if state == "MERGED" {
+        tools.github.Outside.say("Merged: $url")
+        return .Some(MERGED)
+    }
+    if state == "CLOSED" { fail tools.github.Refused { why: "Somebody has closed $url. Ask the owner." } }
+    if mergeable == "CONFLICTING" {
+        tools.github.Outside.say("$url is in conflict with main. Run /audit, which rebases and pushes. Then start this again.")
+        return .Some(CONFLICT)
+    }
+    let failed = failed_in(tools.json.list(now, "statusCheckRollup"))
+    if !failed.is_empty() {
+        tools.github.Outside.say("Not merged: $url")
+        for one in failed {
+            let job = last_of(tools.json.text(one, "detailsUrl"))
+            let ended = tools.json.text(one, "conclusion").lower()
+            tools.github.Outside.say("${tools.json.text(one, "name")} ended with $ended. Its log: gh run view --log-failed --job $job --repo ${w.name}")
+        }
+        return .Some(FAILED)
+    }
+    if w.asked {
+        w.without = if tools.json.field(now, "autoMergeRequest").is_null() { w.without + 1 } else { 0 }
+        // it's also gone for a moment while GitHub merges
+        if w.without >= 3 { fail tools.github.Refused { why: "Somebody has told GitHub not to merge $url. Ask the owner." } }
+    } else if mergeable == "MERGEABLE" {
+        let _ = gh(w.name, ["pr", "merge", w.number.clone(), "--auto", "--merge", "--match-head-commit", w.head.clone()])?
+        let all = tools.setup.required_checks()
+        let others = [all[i].clone() for i in 0..all.len() - 1]
+        tools.github.Outside.say("$url gets merged as soon as ${std.text.join(others, ", ")} and ${all[all.len() - 1]} have passed.")
+        w.asked = true
+    }
+    .None
+}
+
+priv fn Waiting.give_up(w: Waiting) needs { tools.github.Outside } {
+    // it may not have been on, or the pull request is closed
+    let _ = gh(w.name, ["pr", "merge", w.number.clone(), "--disable-auto"]) catch { tools.github.NotDone { .. } => return }
+}
+
+/// The required gates whose newest run failed, by their names, once none is running. So all failures are known at once,
+/// and GitHub only shows logs when everything has ended.
+priv fn failed_in(checks: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let required = tools.setup.required_checks()
+    required.sort()
+    let out: Vec<std.json.Value> = []
+    for name in required {
+        let newest: std.json.Value = .Null
+        for one in checks {
+            if tools.json.text(one, "workflowName") != "ci" || tools.json.text(one, "name") != name { continue }
+            if newest.is_null() || tools.json.text(one, "startedAt") >= tools.json.text(newest, "startedAt") { newest = one.clone() }
+        }
+        if newest.is_null() { continue }
+        if tools.json.text(newest, "status") != "COMPLETED" { return [] }
+        let passed: Vec<str> = ["SUCCESS", "NEUTRAL", "SKIPPED"] // GitHub merges with these
+        if !passed.contains(tools.json.text(newest, "conclusion")) { out.push(newest) }
+    }
+    out
+}

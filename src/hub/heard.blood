@@ -1,0 +1,611 @@
+/// What the GitHub connector has heard and done, in a small file of its own.
+///
+/// The thread that asks GitHub writes here, and the swarm's loop reads it without ever waiting for the network. What is
+/// about to be written on GitHub is saved here before, so after a crash it's known what to look for.
+namespace hub.heard
+
+pub const TABLES: str = """
+    -- the pull request of an epic, or of a task as a draft
+    CREATE TABLE IF NOT EXISTS request (
+      repository TEXT NOT NULL,              -- its name in the project
+      ticket INTEGER NOT NULL,
+      draft INTEGER NOT NULL CHECK (draft IN (0, 1)),
+      number INTEGER,                        -- GitHub's; null until it's known
+      branch TEXT NOT NULL,
+      "commit" TEXT NOT NULL,                -- what the swarm wants on the branch
+      pushed TEXT,                           -- what it has put there last
+      pushing TEXT,                          -- what it's putting there now, or was when it was killed
+      state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'merged')),
+      version INTEGER NOT NULL DEFAULT 1,    -- a higher one after everything that the swarm does to it
+      told TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(told)),  -- how it isn't as the swarm left it, as told last
+      approvals TEXT CHECK (json_valid(approvals)),   -- as told last
+      waits INTEGER NOT NULL DEFAULT 0 CHECK (waits IN (0, 1)),  -- for an approval, or to hear that none is needed
+      only_after INTEGER NOT NULL DEFAULT 0, -- approvals up to this review don't count
+      ask_again TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(ask_again)),  -- people who still have to be asked
+      has_ended INTEGER NOT NULL DEFAULT 0 CHECK (has_ended IN (0, 1)),  -- a draft that has left nothing there
+      PRIMARY KEY (repository, ticket),
+      UNIQUE (repository, number)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS news (
+      number INTEGER PRIMARY KEY AUTOINCREMENT,
+      repository TEXT NOT NULL,
+      ticket INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      what TEXT NOT NULL CHECK (json_valid(what)),
+      FOREIGN KEY (repository, ticket) REFERENCES request (repository, ticket)
+    ) STRICT;
+    -- GitHub's IDs of all that was looked at. What doesn't count is here too, without a word of it
+    CREATE TABLE IF NOT EXISTS dealt (
+      repository TEXT NOT NULL,
+      source TEXT NOT NULL CHECK (source IN ('comment', 'line', 'review')),
+      id INTEGER NOT NULL,
+      ticket INTEGER NOT NULL,
+      news INTEGER REFERENCES news (number),
+      asks_for_changes INTEGER NOT NULL DEFAULT 0 CHECK (asks_for_changes IN (0, 1)),  -- and isn't withdrawn
+      PRIMARY KEY (repository, source, id),
+      FOREIGN KEY (repository, ticket) REFERENCES request (repository, ticket)
+    ) STRICT;
+    -- what the swarm says there itself
+    CREATE TABLE IF NOT EXISTS written (
+      repository TEXT NOT NULL,
+      id TEXT NOT NULL,
+      ticket INTEGER NOT NULL,
+      comment INTEGER,                       -- null until GitHub has it
+      PRIMARY KEY (repository, id),
+      FOREIGN KEY (repository, ticket) REFERENCES request (repository, ticket)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS merge (
+      repository TEXT NOT NULL,
+      id TEXT NOT NULL,
+      ticket INTEGER NOT NULL,
+      "commit" TEXT,                         -- what the swarm has asked to merge; null when it has only found the merge
+      landed TEXT,                           -- what main became; null while nobody knows
+      PRIMARY KEY (repository, id),
+      FOREIGN KEY (repository, ticket) REFERENCES request (repository, ticket)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS checks (
+      repository TEXT NOT NULL,
+      "commit" TEXT NOT NULL,
+      state TEXT NOT NULL,
+      failed TEXT NOT NULL CHECK (json_valid(failed)),
+      since TEXT NOT NULL,
+      seen TEXT NOT NULL CHECK (json_valid(seen)),      -- each check with its state, to notice a change
+      started_again TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(started_again)),  -- failed ones that run again
+      looked TEXT,                           -- when GitHub said so last
+      required TEXT CHECK (json_valid(required)),       -- the checks that main required then
+      before TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(before)),  -- those from before it was pushed again
+      PRIMARY KEY (repository, "commit")
+    ) STRICT;
+    """
+
+/// Where a piece of news comes from.
+@derive(Copy, Eq, Show)
+pub enum Source { Comment, Line, Review }
+
+@derive(Copy, Eq, Show)
+pub enum State { Open, Closed, Merged }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub ticket: i64
+    pub draft: bool
+    pub number: Option<i64>
+    pub branch: str
+    pub commit: str
+    pub pushed: Option<str>
+    pub pushing: Option<str>
+    pub state: State
+    pub version: i64
+    pub told: Vec<str>
+    pub only_after: i64
+    pub ask_again: Vec<str>
+}
+
+/// What can be on the branch without anybody else having done something: during a push, the old commit too.
+pub fn Request.ours(r: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.pushed is .Some(one) { out.push(one.clone()) }
+    if r.pushing is .Some(one) && !out.contains(one) { out.push(one.clone()) }
+    out
+}
+
+pub struct Found { pub source: Source, pub id: i64, pub what: hub.What }
+
+/// The file, for all repositories. Each thread opens it for itself.
+pub linear struct Heard { priv db: lite.Db }
+
+/// `:memory:` is one that nobody else has. `first`: the name of the project's first repository.
+pub fn open(path: str, first: str) -> Heard needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused, std.sys.IoError } {
+    Heard { db: hub.file.open(path, TABLES, first)? }
+}
+
+pub fn Heard.close(move h: Heard) needs { lite.Sqlite } {
+    let Heard { db } = move h
+    db.close()
+}
+
+/// Nothing else is read or written meanwhile. For tests, too.
+pub fn Heard.alone<T>(h: Heard, work: lite.Db -> T from {} fails E) -> T needs { lite.Sqlite } fails { lite.Refused, E } {
+    h.db.transaction() { work(h.db)? }?
+}
+
+priv fn t(s: str) -> lite.Val { .Text(s.clone()) }
+
+priv fn rows(h: Heard, sql: str, args: Vec<lite.Val>) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    h.db.rows(sql, args)?
+}
+
+/// `2026-12-27T12:00:00+00:00`, with six digits of a second when it isn't a whole one.
+pub fn time_text(at: std.time.Timestamp) -> str {
+    let whole = std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%S")
+    let micros = at.ns % 1000000000 / 1000
+    if micros == 0 { return "$whole+00:00" }
+    let digits = "${1000000 + micros}"
+    "$whole.${digits[1..7]}+00:00"
+}
+
+priv fn time_in(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) catch { std.Malformed { .. } => std.time.Timestamp { ns: 0 } } }
+
+pub fn words(all: Vec<str>) -> str { "[${std.text.join([store.json.text(one) for one in all], ", ")}]" }
+
+priv fn words_in(text: str) -> Vec<str> {
+    let there = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<str> = []
+    for i in 0..there.len() { if there.at_view(i) is .Some(one) && one.as_str() is .Some(word) { out.push(word) } }
+    out
+}
+
+priv fn sorted(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in all { if !out.contains(one) { out.push(one.clone()) } }
+    out.sort()
+    out
+}
+
+// ---- requests -------------------------------------------------------------------------------------------------------
+
+priv fn requests(h: Heard, repository: str, which: str, args: Vec<lite.Val>) -> Vec<Request> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT ticket, draft, number, branch, "commit", pushed, pushing, state, version, told, only_after, ask_again
+        FROM request WHERE repository = ? AND $which ORDER BY ticket
+        """
+    let given: Vec<lite.Val> = [t(repository)]
+    given.append_cloned(args)
+    [
+        Request {
+            ticket: row.int(0)
+            draft: row.bool(1)
+            number: row.maybe_int(2)
+            branch: row.text(3)
+            commit: row.text(4)
+            pushed: row.maybe_text(5)
+            pushing: row.maybe_text(6)
+            state: match row.text(7) { "open" => State.Open, "closed" => State.Closed, _ => State.Merged }
+            version: row.int(8)
+            told: words_in(row.text(9))
+            only_after: row.int(10)
+            ask_again: words_in(row.text(11))
+        }
+        for row in rows(h, query, given)?
+    ]
+}
+
+pub fn Heard.request(h: Heard, repository: str, ticket: i64) -> Option<Request> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = requests(h, repository, "ticket = ?", [.Int(ticket)])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// Those with something to ask about. Without a number, there is only a branch so far.
+pub fn Heard.watched(h: Heard, repository: str) -> Vec<Request> needs { lite.Sqlite } fails { lite.Refused } {
+    requests(h, repository, "state = 'open'", [])?
+}
+
+/// What is on the branch then counts as ours, whether the push ends well or not.
+pub fn Heard.will_push(h: Heard, repository: str, ticket: i64, draft: bool, branch: str, commit: str, now: std.time.Timestamp) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        INSERT INTO request (repository, ticket, draft, branch, "commit", pushing, state)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'open') ON CONFLICT (repository, ticket) DO UPDATE SET
+          "commit" = excluded."commit", pushing = excluded.pushing, state = 'open', has_ended = 0, version = version + 1
+        """
+    h.alone() { db =>
+        db.change(query, [t(repository), .Int(ticket), .Int(if draft { 1 } else { 0 }), t(branch), t(commit)])?
+        let checks = """
+            INSERT INTO checks (repository, "commit", state, failed, since, seen)
+            VALUES (?, ?, 'none', '[]', ?, '[]') ON CONFLICT DO NOTHING
+            """
+        db.change(checks, [t(repository), t(commit), .Text(time_text(now))])?
+    }?
+}
+
+/// `how`: what is changed, with its values.
+priv fn change(h: Heard, repository: str, ticket: i64, how: str, values: Vec<lite.Val>) needs { lite.Sqlite } fails { lite.Refused } {
+    let given = values.clone()
+    given.append_move([t(repository), .Int(ticket)])
+    let _ = rows(h, "UPDATE request SET $how, version = version + 1 WHERE repository = ? AND ticket = ?", given)?
+}
+
+/// What GitHub has on the branch, and it's ours.
+pub fn Heard.is_there(h: Heard, repository: str, ticket: i64, commit: Option<str>) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "pushed = ?", [maybe(commit)])?
+}
+
+priv fn maybe(text: Option<str>) -> lite.Val { if text is .Some(it) { .Text(it.clone()) } else { .Null } }
+
+pub fn Heard.pushed(h: Heard, repository: str, ticket: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "pushed = pushing, pushing = NULL, told = '[]'", [])?
+}
+
+/// Somebody else's commits are there, so nothing was pushed.
+pub fn Heard.refused(h: Heard, repository: str, ticket: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "pushing = NULL, \"commit\" = coalesce(pushed, \"commit\")", [])?
+}
+
+/// It's looked at from now on, unless it's merged.
+pub fn Heard.numbered(h: Heard, repository: str, ticket: i64, number: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "number = ?, state = iif(state = 'merged', state, 'open')", [.Int(number)])?
+}
+
+/// It's closed, which is no news then. One that is merged stays so.
+///
+/// A push whose answer was lost stays known, since its commit can be on the branch when it's opened again. So does what
+/// was told about somebody else's commits.
+pub fn Heard.ended(h: Heard, repository: str, ticket: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    let how = """
+        state = iif(state = 'merged', state, 'closed'), told = (SELECT json_group_array(value) FROM (
+          SELECT value FROM json_each(told) WHERE value != 'closed' UNION ALL SELECT 'closed'))
+        """
+    change(h, repository, ticket, how, [])?
+}
+
+pub fn Heard.has_ended(h: Heard, repository: str, task: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, task, "has_ended = 1", [])?
+}
+
+/// The tasks whose draft hasn't ended.
+pub fn Heard.drafts(h: Heard, repository: str) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    [one.ticket for one in requests(h, repository, "draft AND NOT has_ended", [])?]
+}
+
+pub fn Heard.only_later_approvals(h: Heard, repository: str, ticket: i64, after: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "only_after = ?", [.Int(after)])?
+}
+
+/// So it's also told when none is needed, once more after each time that this is called.
+pub fn Heard.waits_for_approval(h: Heard, repository: str, ticket: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "waits = 1", [])?
+}
+
+pub fn Heard.ask_again(h: Heard, repository: str, ticket: i64, people: Vec<str>) needs { lite.Sqlite } fails { lite.Refused } {
+    change(h, repository, ticket, "ask_again = ?", [.Text(words(sorted(people)))])?
+}
+
+// ---- news -----------------------------------------------------------------------------------------------------------
+
+/// What came after the news with this number, in all repositories, the oldest first.
+pub fn Heard.listen(h: Heard, after: i64) -> Vec<hub.News> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT number, ticket, repository, kind, what FROM news WHERE number > ? ORDER BY number"
+    [hub.News { number: row.int(0), epic: row.int(1), repository: row.text(2), what: what_in(row.text(3), row.text(4)) } for row in rows(h, query, [.Int(after)])?]
+}
+
+priv fn what_in(kind: str, text: str) -> hub.What {
+    let its = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let (author, says, commit) = (word(its, "author") ?? "", word(its, "text") ?? "", word(its, "commit"))
+    match kind {
+        "comment" => .Comment(.{ author, text: says, lines: word(its, "lines") ?? "" })
+        "changes_requested" => .ChangesRequested { author, text: says }
+        "withdrawn" => .Withdrawn { author }
+        "approvals" => .Approvals(approvals_in(text))
+        "merged" => .Merged { commit: commit ?? "", by: word(its, "by"), head: word(its, "head") }
+        _ => {
+            let what = match word(its, "what") ?? "" { "commits" => hub.Interference.Commits, "closed" => hub.Interference.Closed, _ => hub.Interference.BranchDeleted }
+            let titles = if its.get_view("commits") is .Some(all) { words_in(all.encode()) } else { [] }
+            .Interfered(.{ what, by: word(its, "by") ?? "", commit, commits: titles })
+        }
+    }
+}
+
+priv fn word(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(one) { one.as_str() } else { .None } }
+
+priv fn approvals_in(text: str) -> hub.Approvals {
+    let its = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let ok = if its.get_view("ok") is .Some(one) { one.as_bool() ?? false } else { false }
+    let needed = if its.get_view("needed") is .Some(one) { one.as_bool() ?? true } else { true }
+    hub.Approvals { commit: word(its, "commit") ?? "", ok, needed }
+}
+
+priv fn approvals_text(a: hub.Approvals) -> str { "{\"commit\": ${store.json.text(a.commit)}, \"ok\": ${a.ok}, \"needed\": ${a.needed}}" }
+
+priv fn kind_and_text(what: hub.What) -> (str, str) {
+    match what {
+        .Comment(c) => ("comment", store.json.object([("author", t(c.author)), ("text", t(c.text)), ("lines", t(c.lines))]))
+        .ChangesRequested { author, text } => ("changes_requested", store.json.object([("author", t(author)), ("text", t(text))]))
+        .Withdrawn { author } => ("withdrawn", store.json.object([("author", t(author))]))
+        .Approvals(a) => ("approvals", approvals_text(a))
+        .Merged { commit, by, head } => ("merged", store.json.object([("commit", t(commit)), ("by", maybe(by)), ("head", maybe(head))]))
+        .Interfered(i) => {
+            let name = name_of(i.what)
+            let first = "\"what\": \"$name\", \"by\": ${store.json.text(i.by)}, \"commit\": ${store.json.value(maybe(i.commit))}"
+            ("interfered", "{$first, \"commits\": ${words(i.commits)}}")
+        }
+    }
+}
+
+pub fn name_of(what: hub.Interference) -> str { match what { .Commits => "commits", .Closed => "closed", .BranchDeleted => "branch_deleted" } }
+
+priv fn add(db: lite.Db, repository: str, ticket: i64, what: hub.What) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    let its = kind_and_text(what)
+    let query = "INSERT INTO news (repository, ticket, kind, what) VALUES (?, ?, ?, ?) RETURNING number"
+    db.rows(query, [t(repository), .Int(ticket), t(its.0), t(its.1)])?[0].int(0)
+}
+
+priv fn source_name(s: Source) -> str { match s { .Comment => "comment", .Line => "line", .Review => "review" } }
+
+/// The IDs of all that was dealt with, such as `line 17`.
+pub fn Heard.dealt(h: Heard, repository: str, ticket: i64) -> Set<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let out: Set<str> = Set.new()
+    for row in rows(h, "SELECT source || ' ' || id FROM dealt WHERE repository = ? AND ticket = ?", [t(repository), .Int(ticket)])? { let _ = out.insert(row.text(0)) }
+    out
+}
+
+pub fn dealt_name(source: Source, id: i64) -> str { "${source_name(source)} $id" }
+
+/// Nothing comes twice, whatever becomes of it there. Without `what`, it's no news.
+///
+/// `with_lines`: comments on lines that this review consists of.
+pub fn Heard.deal(h: Heard, repository: str, ticket: i64, source: Source, id: i64, what: Option<hub.What>, with_lines: Vec<i64>) needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        let known = db.rows("SELECT 1 FROM dealt WHERE repository = ? AND source = ? AND id = ?", [t(repository), .Text(source_name(source)), .Int(id)])?
+        if known.is_empty() {
+            let (news, changes) = (lite.Val.Null, 0i64)
+            if what is .Some(it) {
+                news = .Int(add(db, repository, ticket, it)?)
+                if it is .ChangesRequested { .. } { changes = 1 }
+            }
+            let query = "INSERT INTO dealt VALUES (?, ?, ?, ?, ?, ?)"
+            db.change(query, [t(repository), .Text(source_name(source)), .Int(id), .Int(ticket), news.clone(), .Int(changes)])?
+            for line in with_lines {
+                let its = "INSERT INTO dealt VALUES (?, 'line', ?, ?, ?, 0) ON CONFLICT DO NOTHING"
+                db.change(its, [t(repository), .Int(line), .Int(ticket), news.clone()])?
+            }
+        }
+    }?
+}
+
+/// The reviews that do, as far as it was told.
+pub fn Heard.asking_for_changes(h: Heard, repository: str, ticket: i64) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT id FROM dealt WHERE repository = ? AND ticket = ? AND source = 'review' AND asks_for_changes"
+    [row.int(0) for row in rows(h, query, [t(repository), .Int(ticket)])?]
+}
+
+pub fn Heard.withdrawn(h: Heard, repository: str, ticket: i64, author: str, reviews: Vec<i64>) needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        for id in reviews {
+            db.change("UPDATE dealt SET asks_for_changes = 0 WHERE repository = ? AND source = 'review' AND id = ?", [t(repository), .Int(id)])?
+        }
+        let _ = add(db, repository, ticket, .Withdrawn { author: author.clone() })?
+    }?
+}
+
+pub fn Heard.origin(h: Heard, news: i64) -> Option<Found> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT source, id, kind, what FROM dealt JOIN news ON news.number = dealt.news
+        WHERE dealt.news = ? ORDER BY source = 'review' DESC
+        """
+    let found = rows(h, query, [.Int(news)])?
+    if found.is_empty() { return .None }
+    let source = match found[0].text(0) { "comment" => Source.Comment, "line" => Source.Line, _ => Source.Review }
+    .Some(Found { source, id: found[0].int(1), what: what_in(found[0].text(2), found[0].text(3)) })
+}
+
+/// Whether the swarm has done nothing to it since it was `seen`. Else what GitHub said is outdated.
+priv fn unchanged(db: lite.Db, repository: str, seen: Request) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let now = db.rows("SELECT version FROM request WHERE repository = ? AND ticket = ?", [t(repository), .Int(seen.ticket)])?
+    !now.is_empty() && now[0].int(0) == seen.version
+}
+
+/// Only told when it's something new. When none are needed, that's only new after some were, or when the epic waits for
+/// one.
+///
+/// False: the swarm has done something to the request since it was `seen`, so the answer is outdated.
+pub fn Heard.approvals(h: Heard, repository: str, seen: Request, what: hub.Approvals) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        if unchanged(db, repository, seen)? {
+            let row = db.rows("SELECT approvals, waits FROM request WHERE repository = ? AND ticket = ?", [t(repository), .Int(seen.ticket)])?[0].clone()
+            let told: Option<hub.Approvals> = if row.maybe_text(0) is .Some(before) { .Some(approvals_in(before)) } else { .None }
+            let none_was_needed = if told is .Some(before) { !before.needed } else { true }
+            let known = if what.needed { told == .Some(what.clone()) } else { !row.bool(1) && none_was_needed }
+            if !known {
+                let query = "UPDATE request SET approvals = ?, waits = waits AND ? WHERE repository = ? AND ticket = ?"
+                db.change(query, [.Text(approvals_text(what)), .Int(if what.needed { 1 } else { 0 }), t(repository), .Int(seen.ticket)])?
+                let _ = add(db, repository, seen.ticket, .Approvals(what.clone()))?
+            }
+            true
+        } else {
+            false
+        }
+    }?
+}
+
+/// As told last, when that is about the commit that the swarm wants there now.
+pub fn Heard.approved(h: Heard, repository: str, ticket: i64) -> Option<hub.Approvals> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = rows(h, "SELECT approvals, \"commit\" FROM request WHERE repository = ? AND ticket = ? AND approvals IS NOT NULL", [t(repository), .Int(ticket)])?
+    if found.is_empty() { return .None }
+    let told = approvals_in(found[0].text(0))
+    if told.commit == found[0].text(1) { .Some(told) } else { .None }
+}
+
+/// `seen`: as it was before GitHub was asked. When the swarm has done something to it since, the answer is outdated.
+/// `there`: all in which it isn't as the swarm left it. Only what is new of that is told.
+pub fn Heard.interfered(h: Heard, repository: str, seen: Request, there: Vec<hub.Interfered>) needs { lite.Sqlite } fails { lite.Refused } {
+    let now = ["${name_of(one.what)} ${one.commit ?? ""}".trim() for one in there]
+    if now == seen.told { return }
+    h.alone() { db =>
+        if unchanged(db, repository, seen)? {
+            db.change("UPDATE request SET told = ? WHERE repository = ? AND ticket = ?", [.Text(words(now)), t(repository), .Int(seen.ticket)])?
+            for i in 0..there.len() {
+                if !seen.told.contains(now[i]) { let _ = add(db, repository, seen.ticket, .Interfered(there[i].clone()))? }
+            }
+        }
+    }?
+}
+
+// ---- what the swarm writes there ------------------------------------------------------------------------------------
+
+/// False: GitHub has it already.
+pub fn Heard.will_write(h: Heard, repository: str, id: str, ticket: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        db.change("INSERT INTO written VALUES (?, ?, ?, NULL) ON CONFLICT DO NOTHING", [t(repository), t(id), .Int(ticket)])?
+        db.rows("SELECT comment FROM written WHERE repository = ? AND id = ?", [t(repository), t(id)])?[0].maybe_int(0).is_none()
+    }?
+}
+
+pub fn Heard.wrote(h: Heard, repository: str, id: str, source: Source, comment: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        db.change("UPDATE written SET comment = ? WHERE repository = ? AND id = ?", [.Int(comment), t(repository), t(id)])?
+        let query = """
+            INSERT INTO dealt SELECT repository, ?, ?, ticket, NULL, 0 FROM written
+            WHERE repository = ? AND id = ? ON CONFLICT DO NOTHING
+            """
+        db.change(query, [.Text(source_name(source)), .Int(comment), t(repository), t(id)])?
+    }?
+}
+
+/// Whether this comment is what the swarm has written with the ID, or is writing just now.
+pub fn Heard.is_written(h: Heard, repository: str, id: str, comment: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let found = rows(h, "SELECT comment FROM written WHERE repository = ? AND id = ?", [t(repository), t(id)])?
+    !found.is_empty() && (found[0].maybe_int(0) ?? comment) == comment
+}
+
+// ---- merges ---------------------------------------------------------------------------------------------------------
+
+pub fn Heard.will_merge(h: Heard, repository: str, id: str, ticket: i64, commit: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        INSERT INTO merge VALUES (?, ?, ?, ?, NULL)
+        ON CONFLICT (repository, id) DO UPDATE SET "commit" = excluded."commit" WHERE landed IS NULL
+        """
+    let _ = rows(h, query, [t(repository), t(id), .Int(ticket), t(commit)])?
+}
+
+pub fn Heard.not_merged(h: Heard, repository: str, id: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let _ = rows(h, "DELETE FROM merge WHERE repository = ? AND id = ? AND landed IS NULL", [t(repository), t(id)])?
+}
+
+pub fn Heard.landed(h: Heard, repository: str, id: str) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = rows(h, "SELECT landed FROM merge WHERE repository = ? AND id = ?", [t(repository), t(id)])?
+    if found.is_empty() { .None } else { found[0].maybe_text(0) }
+}
+
+/// Told once. `id`: that of our merge. `head`: the commit that was merged.
+///
+/// `can_be_ours`: the swarm may have done it. It has when it had begun to merge that commit.
+pub fn Heard.merged(
+    h: Heard, repository: str, ticket: i64, commit: str, by: Option<str>, id: Option<str>, head: Option<str>, can_be_ours: bool
+) needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        if id is .Some(its) {
+            let query = """
+                INSERT INTO merge VALUES (?, ?, ?, NULL, ?) ON CONFLICT (repository, id) DO UPDATE SET landed = excluded.landed
+                """
+            db.change(query, [t(repository), t(its), .Int(ticket), t(commit)])?
+        }
+        let who = by.clone()
+        if can_be_ours {
+            let began = "SELECT 1 FROM merge WHERE repository = ? AND ticket = ? AND \"commit\" = ?"
+            if !db.rows(began, [t(repository), .Int(ticket), maybe(head)])?.is_empty() { who = .None }
+        }
+        // it can have been told just before the swarm noted that it opens the request again
+        let told = db.rows("SELECT 1 FROM news WHERE repository = ? AND ticket = ? AND kind = 'merged' AND what ->> 'commit' = ?", [t(repository), .Int(ticket), t(commit)])?
+        let query = "UPDATE request SET state = 'merged', version = version + 1 WHERE repository = ? AND ticket = ? AND state != 'merged' RETURNING 1"
+        let changed = db.rows(query, [t(repository), .Int(ticket)])?
+        if !changed.is_empty() && told.is_empty() {
+            let _ = add(db, repository, ticket, .Merged { commit: commit.clone(), by: who.clone(), head: head.clone() })?
+        }
+    }?
+}
+
+// ---- checks ---------------------------------------------------------------------------------------------------------
+
+pub fn state_name(s: hub.CheckState) -> str { match s { .None => "none", .Running => "running", .Passed => "passed", .Failed => "failed" } }
+
+pub fn Heard.checks(h: Heard, repository: str, commit: str) -> Option<hub.Checks> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = rows(h, "SELECT state, failed, since, looked, required FROM checks WHERE repository = ? AND \"commit\" = ?", [t(repository), t(commit)])?
+    if found.is_empty() { return .None }
+    let row = found[0].clone()
+    let looked: Option<std.time.Timestamp> = if row.maybe_text(3) is .Some(at) { .Some(time_in(at)) } else { .None }
+    let required: Option<Vec<str>> = if row.maybe_text(4) is .Some(names) { .Some(words_in(names)) } else { .None }
+    let state = match row.text(0) { "none" => hub.CheckState.None, "running" => hub.CheckState.Running, "passed" => hub.CheckState.Passed, _ => hub.CheckState.Failed }
+    .Some(hub.Checks { commit: commit.clone(), state, failed: words_in(row.text(1)), since: time_in(row.text(2)), looked, required })
+}
+
+priv fn ids(h: Heard, repository: str, column: str, commit: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = rows(h, "SELECT $column FROM checks WHERE repository = ? AND \"commit\" = ?", [t(repository), t(commit)])?
+    if found.is_empty() { [] } else { words_in(found[0].text(0)) }
+}
+
+pub fn Heard.started_again(h: Heard, repository: str, commit: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } { ids(h, repository, "started_again", commit)? }
+
+/// The checks that don't count any more, since the commit was pushed again after them.
+pub fn Heard.before(h: Heard, repository: str, commit: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } { ids(h, repository, "before", commit)? }
+
+/// What its CI has said so far doesn't count from now on.
+pub fn Heard.will_push_again(h: Heard, repository: str, commit: str, before: Vec<str>, now: std.time.Timestamp) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        UPDATE checks SET state = 'none', failed = '[]', since = ?, seen = '[]', started_again = '[]', before = ?
+        WHERE repository = ? AND "commit" = ?
+        """
+    let _ = rows(h, query, [.Text(time_text(now)), .Text(words(sorted(before))), t(repository), t(commit)])?
+}
+
+/// Those from before, since no others have come.
+pub fn Heard.count_again(h: Heard, repository: str, commit: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let _ = rows(h, "UPDATE checks SET before = '[]' WHERE repository = ? AND \"commit\" = ?", [t(repository), t(commit)])?
+}
+
+/// `since` only counts when something about the checks is new. `seen`: each check with its state. `again` and `before`:
+/// what `started_again` and `before` said earlier. When the swarm has started some since, or has pushed it again, this is
+/// outdated.
+pub fn Heard.checked(h: Heard, repository: str, now: hub.Checks, seen: Vec<(str, str)>, again: Vec<str>, before: Vec<str>) needs { lite.Sqlite } fails { lite.Refused } {
+    let pairs = [words([one.0.clone(), one.1.clone()]) for one in seen]
+    pairs.sort()
+    let there = "[${std.text.join(pairs, ", ")}]"
+    let looked: lite.Val = if now.looked is .Some(at) { .Text(time_text(at)) } else { .Null }
+    let required: lite.Val = if now.required is .Some(names) { .Text(words(names)) } else { .Null }
+    h.alone() { db =>
+        let found = db.rows("SELECT started_again, before FROM checks WHERE repository = ? AND \"commit\" = ?", [t(repository), t(now.commit)])?
+        let (since_again, since_before) = if found.is_empty() { ("[]", "[]") } else { (found[0].text(0), found[0].text(1)) }
+        if sorted(words_in(since_again)) == sorted(again) && sorted(words_in(since_before)) == sorted(before) {
+            let query = """
+                INSERT INTO checks (repository, "commit", state, failed, since, seen, looked, required)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (repository, "commit") DO UPDATE SET state = excluded.state, failed = excluded.failed,
+                  since = iif(seen = excluded.seen, since, excluded.since), seen = excluded.seen,
+                  looked = excluded.looked, required = excluded.required
+                """
+            let given: Vec<lite.Val> = [t(repository), t(now.commit), .Text(state_name(now.state)), .Text(words(now.failed)), .Text(time_text(now.since)), t(there)]
+            given.append_move([looked.clone(), required.clone()])
+            db.change(query, given)?
+        }
+    }?
+}
+
+/// From now on, as long as none has appeared.
+pub fn Heard.waits_for_checks(h: Heard, repository: str, commit: str, now: std.time.Timestamp) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "UPDATE checks SET since = ? WHERE repository = ? AND \"commit\" = ? AND state = 'none'"
+    let _ = rows(h, query, [.Text(time_text(now)), t(repository), t(commit)])?
+}
+
+/// Until GitHub shows the new ones, these don't count as failed.
+pub fn Heard.will_run_again(h: Heard, repository: str, commit: str, checks: Vec<str>, now: std.time.Timestamp) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "UPDATE checks SET state = 'running', failed = '[]', since = ?, started_again = ? WHERE repository = ? AND \"commit\" = ?"
+    let _ = rows(h, query, [.Text(time_text(now)), .Text(words(sorted(checks))), t(repository), t(commit)])?
+}
+
+/// The same for all that had failed when GitHub was asked last. A look that began before is outdated.
+pub fn Heard.has_run_again(h: Heard, repository: str, commit: str, now: std.time.Timestamp) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        UPDATE checks SET state = 'running', failed = '[]', since = ?, started_again = (
+          SELECT json_group_array(value ->> 0 ORDER BY value ->> 0) FROM json_each(seen) WHERE value ->> 1 = 'failed')
+        WHERE repository = ? AND "commit" = ? AND state = 'failed'
+        """
+    let _ = rows(h, query, [.Text(time_text(now)), t(repository), t(commit)])?
+}

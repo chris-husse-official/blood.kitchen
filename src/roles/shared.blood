@@ -1,0 +1,250 @@
+/// What several roles do: the commands that everybody has, reviews, and answers to questions.
+namespace roles.shared
+
+const ASK: str = "Use `swarm ask <role> \"<question>\"`. You can ask the {}."
+const REVIEW: str = "Use `swarm review [--findings <file>] [--changed-test <name>]… --text \"<what you looked at>\"`."
+const NOTE: str = "Use `swarm note \"<text>\"`, or `swarm note <number> \"<text>\"` for another ticket."
+const ANSWER: str = "Use `swarm answer \"<your answer>\"`."
+const PASS: str = "Use `swarm pass <role> \"<why somebody else has to answer it>\"`. You can pass it on to the {}."
+
+pub fn ok(text: str) -> run.channel.Reply { run.channel.Reply { ok: true, text: text.clone() } }
+pub fn no(text: str) -> run.channel.Reply { run.channel.Reply { ok: false, text: text.clone() } }
+/// The last thing that it hears.
+pub fn finished(text: str) -> run.channel.Reply { run.channel.Reply { ok: true, text: "$text You're finished, so stop now.", ends: true } }
+
+pub fn handed_in(why: str) -> run.Ending { run.Ending { how: .HandedIn, why: why.clone() } }
+
+// ---- what is handed in ----------------------------------------------------------------------------------------------
+
+/// The last thing that a run does.
+pub fn hands_in(given: core.Input, ending: run.Ending, said: str) -> run.channel.Reply needs { run.Run } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    run.Run.hand_in(given, ending, said) catch { core.NotAllowed { problems } => fail run.Refused { problems }, _ => ? }
+}
+
+/// Something that doesn't end it, unless the ticket moves on because of it.
+pub fn hands_on(given: core.Input, ending: run.Ending = run.moved_on()) -> run.HandedOn needs { run.Run } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    run.Run.hand_on(given, ending) catch { core.NotAllowed { problems } => fail run.Refused { problems }, _ => ? }
+}
+
+/// All that stands there, as one text.
+pub fn together(words: [str]) -> str { roles.texts.stripped(std.text.join([word.clone() for word in words], " ")) }
+
+// ---- the words of a command -----------------------------------------------------------------------------------------
+
+/// The one file that a command takes.
+pub fn only_file(words: Vec<str>, usage: str) -> str fails { run.Misused } {
+    if words.len() != 1 { fail run.Misused { usage: usage.clone() } }
+    words[0].clone()
+}
+
+/// The last one counts.
+pub fn the_message(mut wrong: run.commands.Problems, given: run.commands.Words) -> str {
+    let all = given.values("--message")
+    if all.is_empty() {
+        if !given.has("--message") { wrong.is_misused("The message is missing") } // else it's said already that nothing comes after it
+        return ""
+    }
+    let message = roles.texts.stripped(all[all.len() - 1])
+    if message.is_empty() { wrong.is_misused("The message is missing") }
+    message
+}
+
+/// The file of an option that can be left out.
+pub fn one_file(mut wrong: run.commands.Problems, given: run.commands.Words, option: str) -> Option<str> {
+    let files = given.values(option)
+    if files.len() > 1 { wrong.is_misused("$option is there ${files.len()} times, but only one file can be handed in") }
+    if files.len() == 1 && !files[0].is_empty() { .Some(files[0].clone()) } else { .None }
+}
+
+/// Another role and what is said to it.
+pub fn somebody(job: roles.Job, words: Vec<str>, usage: str) -> (str, str) fails { run.Misused } {
+    let others: Vec<str> = [role.clone() for role in run.commands.ASKED if role != job.work.role]
+    let role = if words.is_empty() { "" } else { words[0].replace("-", "_") }
+    let text = if words.len() < 2 { "" } else { together(words[1..words.len()]) }
+    if !others.contains(role) || text.is_empty() { fail run.Misused { usage: usage.replace("{}", std.text.join(others, ", ")) } }
+    (role, text)
+}
+
+// ---- what everybody has in the work on a ticket ---------------------------------------------------------------------
+
+pub fn ticket(desk: run.Desk, job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { lite.Refused } {
+    let given = if words.is_empty() { Option.Some(job.ticket.id) } else { run.commands.as_number(words[0]) }
+    let .Some(number) = given else { return no("Use `swarm ticket`, or `swarm ticket <number>` for another one of your epic.") }
+    if words.len() > 1 { return no("Use `swarm ticket`, or `swarm ticket <number>` for another one of your epic.") }
+    if desk.ask({ mut o => o.core.shown(number)? })? is .Some(there) { if sees(job, there.epic) { return ok(roles.request.ticket(there)) } }
+    no("There is no ticket $number in your epic.")
+}
+
+/// Only the product manager has to do with all epics.
+priv fn sees(job: roles.Job, epic: i64) -> bool { epic == job.ticket.epic || job.work.role == core.PRODUCT_MANAGER }
+
+pub fn note(desk: run.Desk, job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    let is_named = words.len() > 1 && are_digits(words[0])
+    let said = if is_named { words[0].clone() } else { "${job.ticket.id}" }
+    let text = together(if is_named { words[1..words.len()] } else { words[0..words.len()] })
+    let wrong = run.commands.Problems.of(NOTE)
+    if text.is_empty() { wrong.is_misused("the text is missing") }
+    let number = run.commands.as_number(said) ?? 0
+    let place = desk.ask({ mut o => o.core.place(number)? })?
+    if !(if place is .Some(its) { sees(job, its.epic) } else { false }) { wrong.add("there is no ticket $said in your epic") }
+    wrong.done()?
+    keep_note(job.employee, number, text)?
+}
+
+pub fn are_digits(word: str) -> bool {
+    if word.is_empty() { return false }
+    for i in 0..word.len() { if !std.text.is_ascii_digit(word.byte(i)) { return false } }
+    true
+}
+
+pub fn keep_note(employee: projects.settings.Employee, ticket: i64, text: str) -> run.channel.Reply needs { run.Run } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    let given = core.Note { id: run.Run.id("note"), ticket, role: employee.role.clone(), employee: .Some(employee.name.clone()), text: text.clone() }
+    if hands_on(.Note(given))?.event.is_none() { return run.channel.over() }
+    ok("It's noted on ticket $ticket. Everybody who works on it sees it.")
+}
+
+pub fn ask(job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Refused, run.Misused, lite.Refused, store.facts.NoTicket } {
+    let (role, text) = somebody(job, words, ASK)?
+    let given = core.Ask {
+        id: "work-${job.work.id}-ask"
+        ticket: job.ticket.id
+        role: job.work.role.clone()
+        employee: .Some(job.work.employee.clone())
+        work: .Some(job.work.id)
+        asked: role.clone()
+        text: text.clone()
+    }
+    let reply = hands_in(.Ask(given), run.Ending { how: .Asked, why: "it asked the $role: $text" }, "The question is asked")?
+    sys.Points.reached("asked")
+    reply
+}
+
+/// What a role has to do before it asks somebody, since asking ends the run too.
+pub fn ask_after(job: roles.Job, words: Vec<str>, left: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Refused, run.Misused, lite.Refused, store.facts.NoTicket } {
+    if left.is_empty() { return ask(job, words)? }
+    let _ = somebody(job, words, ASK) catch { run.Misused { usage } => fail run.Refused { problems: left.clone(), usage } }
+    fail run.Refused { problems: left.clone() }
+}
+
+// ---- check ----------------------------------------------------------------------------------------------------------
+
+pub fn check(shop: run.Shop, job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+    if !words.is_empty() { return no("`swarm check` takes nothing else. It always runs on all files as they are.") }
+    let tree = shop.w().tree(job.ticket.epic)?
+    let (done, now) = run.Run.gate(run.CHECK, tree)?
+    let .Some(result) = done else { return ok("Check has passed on exactly these files before.") }
+    if result.has_no_result() { return no_result(result, "Check") }
+    if !result.ok { return no("Check failed.\n\n${run.output(result)}${also_changed(shop, tree, now)?}") }
+    if now != tree { return files_changed(shop, "Check passed, but that doesn't count", tree, now, "run it again")? }
+    ok("Check passed.\n\n${run.output(result)}".trim_end())
+}
+
+pub fn files_changed(shop: run.Shop, said: str, before: str, now: str, todo: str) -> run.channel.Reply needs { repo.Here } fails { repo.Failed } {
+    no("$said. These files changed while check ran, so $todo:\n${changed(shop, before, now)?}")
+}
+
+/// What comes after the output of a check that failed.
+pub fn also_changed(shop: run.Shop, before: str, now: str) -> str needs { repo.Here } fails { repo.Failed } {
+    if now == before { "" } else { "\n\nThese files changed while check ran:\n${changed(shop, before, now)?}" }
+}
+
+priv fn changed(shop: run.Shop, before: str, now: str) -> str needs { repo.Here } fails { repo.Failed } {
+    std.text.join(["- $file" for file in shop.w().changed(before, now)?], "\n")
+}
+
+pub fn no_result(result: run.GateRun, gate: str) -> run.channel.Reply {
+    if result.why == run.STOPPED { return run.channel.over() }
+    no("$gate couldn't run to its end, so there is no result. Try again.\n\n${run.output(result)}")
+}
+
+// ---- reviews --------------------------------------------------------------------------------------------------------
+
+/// Of a task or an epic.
+pub fn review_request(shop: run.Shop, job: roles.Job, commit: str) -> str needs { repo.Here } fails { repo.Failed } {
+    let (w, me) = (shop.w(), job.ticket.clone())
+    let is_task = me.level == .Task
+    let last: Option<roles.request.Before> = .None
+    if me.reviewed.find({ one => one.0 == job.work.role }) is .Some(its) {
+        let before = its.1.clone()
+        let changed = w.changed_since(me.epic, before, commit, is_task)?
+        last = .Some(roles.request.Before { commit: w.called(before, [])?, changed, since: w.compare(before, commit)? })
+    }
+    let all_of_it = w.compare(w.base(me.epic, commit, is_task)?, commit)?
+    roles.request.review(job.employee, me, w.called(commit, [])?, all_of_it, last)
+}
+
+/// `left`: what has to be done before the review, and only this role knows about.
+pub fn review(job: roles.Job, commit: str, words: Vec<str>, left: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    let wrong = run.commands.Problems.of(REVIEW)
+    let given = run.commands.split(mut wrong, words, ["--findings", "--changed-test", "--text"], [])
+    wrong.unknown(given.alone)
+    let text = together(given.values("--text")[..])
+    if text.is_empty() { wrong.is_misused("the text is missing") }
+    let found: Vec<core.Problem> = []
+    if one_file(mut wrong, given, "--findings") is .Some(file) {
+        found = try { roles.forms.findings(run.Run.file(file)?)? } catch { run.Refused { problems, .. } => {
+            wrong.add_all(problems)
+            []
+        } }
+    }
+    wrong.add_all(left)
+    let work = job.work.clone()
+    let its = core.Review {
+        id: "work-${work.id}-review"
+        ticket: job.ticket.id
+        role: work.role.clone()
+        employee: .Some(work.employee.clone())
+        work: .Some(work.id)
+        sha: commit.clone()
+        findings: found.clone()
+        changed_tests: given.values("--changed-test")
+        text: .Some(text)
+    }
+    wrong.add_all(run.Run.refusals(.Review(its.clone()))?)
+    wrong.done()?
+    let what = if found.is_empty() { "approved it" } else if found.len() == 1 { "has 1 finding" } else { "has ${found.len()} findings" }
+    let reply = hands_in(.Review(its), handed_in("the ${roles.texts.role(work.role)} $what"), "It's reviewed")?
+    sys.Points.reached("reviewed")
+    reply
+}
+
+/// Keeps the commit of this role's last accepted review, if there is one. Only that counts for the next one. A killed run
+/// gets here with the next start.
+pub fn keep_reviewed(w: repo.Worktrees, there: core.Shown, role: str) needs { repo.Here } fails { repo.Failed } {
+    if there.reviewed.find({ one => one.0 == role }) is .Some(its) { w.keep_reviewed(there.id, role, its.1)? }
+}
+
+// ---- questions ------------------------------------------------------------------------------------------------------
+
+pub fn answer(job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { run.Run } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    let wrong = run.commands.Problems.of(ANSWER)
+    let given = run.commands.split(mut wrong, words, [], [])
+    let text = together(given.alone[..])
+    if text.is_empty() { wrong.is_misused("the answer is missing") }
+    wrong.done()?
+    answered(an_answer(job, text))?
+}
+
+pub fn an_answer(job: roles.Job, text: str) -> core.Reply {
+    let who = Option.Some(job.work.employee.clone())
+    core.Reply { id: "work-${job.work.id}-answer", ticket: job.ticket.id, role: job.work.role.clone(), text: text.clone(), employee: who }
+}
+
+pub fn answered(given: core.Reply) -> run.channel.Reply needs { run.Run } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    hands_in(.Reply(given.clone()), handed_in("the ${roles.texts.role(given.role)} answered: ${given.text}"), "It's answered")?
+}
+
+pub fn pass(job: roles.Job, words: Vec<str>) -> run.channel.Reply needs { run.Run } fails { run.Refused, run.Misused, lite.Refused, store.facts.NoTicket } {
+    let (to, why) = somebody(job, words, PASS)?
+    let work = job.work.clone()
+    let given = core.PassOn {
+        id: "work-${work.id}-pass"
+        ticket: job.ticket.id
+        role: work.role.clone()
+        to: to.clone()
+        text: why.clone()
+        work: .Some(work.id)
+        employee: .Some(work.employee.clone())
+    }
+    hands_in(.PassOn(given), handed_in("the ${roles.texts.role(work.role)} passed the question on to the $to: $why"), "It's passed on")?
+}

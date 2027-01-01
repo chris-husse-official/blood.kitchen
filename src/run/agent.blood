@@ -1,0 +1,903 @@
+/// One run of an agent: from its workplace being prepared until nothing of it is left and what it did is saved.
+///
+/// What a role does in it is its `Part`. Two threads work on a run: one hears its container and says when it has to end, and
+/// the other carries out the agent's commands, one after the other.
+namespace run.agent
+
+const LOOK_MS: i64 = 100 // between two looks at whether it has to stop
+/// Seconds that an agent has to end its turn after it handed in. What it cost comes at the very end.
+pub const LAST_WORDS: i64 = 30
+const SECOND: i64 = 1000000000
+
+/// Whatever went wrong here, of all kinds. A shared value passes on only one.
+pub enum Broken {
+    Repo(repo.Failed)
+    Files(std.sys.IoError)
+    Core(lite.Refused)
+    NoTicket(i64)
+    NotAllowed(Vec<str>)
+    Newer(Vec<chat.Message>)
+    Containers(str)
+}
+
+pub fn Broken.why(b: Broken) -> str {
+    match b {
+        .Repo(e) => e.why()
+        .Files(e) => "${e.path}: ${e.kind}"
+        .Containers(why) => why.clone()
+        .Core(e) => "${core.BUG}: the database refused something: ${e.why}"
+        .NoTicket(ticket) => "${core.BUG}: there is no ticket $ticket"
+        .NotAllowed(problems) => "${core.BUG}: ${std.text.join(problems, ", and ")}"
+        .Newer(_) => "${core.BUG}: there are newer messages"
+    }
+}
+
+/// What it's for.
+pub enum About {
+    /// `order`: of its gates. `kind`: of its work, for whoever goes on with it.
+    Work { ticket: core.Shown, work: core.Work, order: (i64, i64, i64), kind: str }
+    /// Its employee was woken up in the chat by these messages. It ends when nothing is left to do or to say.
+    Chat { messages: Vec<i64> }
+}
+
+/// The parts of a request that every role has. The roles know them.
+pub shareable service Phrases {
+    fn with_requirements(request: str, required: str) -> str
+    fn with_instructions(request: str, wanted: Vec<str>) -> str
+    fn meanwhile(ticket: core.Shown, said: Vec<chat.Message>, me: str, team: chat.Team) -> str
+}
+
+/// `paused`: a session that was halted, and goes on in this run.
+pub struct Facts { pub run: run.RunFacts, pub about: About, pub paused: Option<run.halting.Paused> = .None }
+
+struct Its {
+    ending: Option<run.Ending> = .None
+    decided_at: i64
+    /// How others want it to end.
+    wish: Option<run.Ending> = .None
+    /// All that it worked before a pause is before this.
+    started: i64
+    /// For a slot.
+    waited: i64 = 0
+    waiting: Option<i64> = .None
+    /// Who held them while the agent's command waited, as it may see that.
+    slots: Vec<str> = []
+    names: i64 = 0
+    /// What came of a gate that ran on after it was halted.
+    late: Vec<str> = []
+    /// What the words of the current command name.
+    files: Vec<(str, str)> = []
+    reminded: bool = false
+    /// What was written on its ticket up to this event.
+    read_until: i64
+    request: str = ""
+    /// The agent has its request.
+    asked: bool = false
+    worked: bool = false
+    cost: Option<f64> = .None
+    checkout: Option<repo.Checkout> = .None
+    /// As long as it has one.
+    container: Option<run.Container> = .None
+    /// Where its session is, when it's halted.
+    kept: Option<str> = .None
+}
+
+/// A run, for all who have to do with it. `over`: nothing in it may go on, also no gate.
+pub struct Course {
+    shop: std.sync.Shared<run.Shop>
+    pub facts: Facts
+    pub record: run.record.Record
+    deciding: sys.Turn // it ends in one way only
+    over: sys.Stop
+    its: std.sync.Mutex<Its>
+}
+
+/// All that a run needs, but for its part.
+pub bundle Runs = {
+    repo.Here, lite.Sqlite, run.Voice, run.Docker, run.Turnstile, projects.accounts.Connected, Phrases
+}
+
+/// What the threads of a run need.
+pub bundle Lives = { Runs, run.Part, std.tasks.Tasks }
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.now().to_i64() }
+
+/// `shop`: its share of it, which it gives back at the end.
+pub fn begun(move shop: std.sync.Shared<run.Shop>, facts: Facts) -> std.sync.Shared<Course> needs { sys.Linux, std.sys.Fs, std.sys.Clock, lite.Sqlite } fails { std.sys.IoError } {
+    let record = run.record.Record.open(facts.run.file, facts.run.account.secret) catch { std.sys.IoError { path, kind } => {
+        run.let_go(move shop)
+        fail std.sys.IoError { path, kind }
+    } }
+    let kept: Option<str> = if facts.paused is .Some(before) { .Some(before.folder.clone()) } else { .None }
+    let its = Its { decided_at: now(), started: now(), read_until: facts.run.number, kept }
+    std.sync.Shared.new(move Course {
+        shop
+        facts: facts.clone()
+        record
+        deciding: sys.Turn.new()
+        over: sys.Stop.new()
+        its: std.sync.Mutex.new(move its)
+    })
+}
+
+/// Whoever got a share of it gives that back.
+pub fn let_go(move course: std.sync.Shared<Course>) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    std.sync.Shared.release_with(move course) { move c =>
+        let Course { shop, over, its, .. } = move c
+        let _ = std.sync.Mutex.into_inner(move its)
+        over.close()
+        run.let_go(move shop)
+    }
+}
+
+// ---- for the loop ---------------------------------------------------------------------------------------------------
+
+/// Doesn't wait for it. When it's halted, a gate that runs for it goes on, but not after any other end.
+pub fn Course.stop(c: Course, ending: run.Ending) needs { sys.Linux } {
+    let halts = c.its.with { mut i =>
+        if i.wish.is_none() { i.wish = .Some(ending.clone()) }
+        i.halts()
+    }
+    if halts && !ending.halts() { c.over.set() }
+}
+
+/// Where it works. None: that isn't ready yet.
+pub fn Course.checkout(c: Course) -> Option<repo.Checkout> { c.its.with { mut i => i.checkout.clone() } }
+
+pub fn Course.ending(c: Course) -> Option<run.Ending> { c.its.with { mut i => i.ending.clone() } }
+
+/// As you read it.
+pub fn Course.name(c: Course) -> str {
+    match c.facts.about {
+        .Work { ticket, .. } => "${ticket.level.word()} ${ticket.id}"
+        .Chat { .. } => "${c.facts.run.employee.name} in the chat"
+    }
+}
+
+/// In a thread of its own. Returns when it's over and everything is saved. What fails here couldn't be saved.
+pub fn works(course: std.sync.Shared<Course>) needs { Lives } fails { Broken } {
+    std.sync.Shared.with(course) { c => std.sync.Shared.with(c.shop) { shop => try c.goes(shop) } }?
+}
+
+// ---- its course -----------------------------------------------------------------------------------------------------
+
+priv fn Course.goes(c: Course, shop: run.Shop) needs { Lives } fails { Broken } {
+    c.works_on_it(shop) catch {
+        run.Lost { why } => c.is_lost(why)
+        e => c.decide(run.failed(e.why()))
+    }
+    c.finishes(shop)?
+}
+
+priv fn Course.works_on_it(c: Course, shop: run.Shop) needs { Lives } fails { run.Lost, Broken } {
+    let checkout = if c.facts.paused is .Some(before) { c.continues(shop, before)? } else { c.begins(shop)? }
+    if (c.its.with { mut i => i.wish.clone() }) is .Some(wish) { return c.decide(wish) }
+    let image = shop.image_at(checkout.folder) catch {
+        run.ContainersFailed { why } => fail Broken.Containers(why)
+        e => fail Broken.Repo(e)
+    }
+    shop.crew.agent(c.facts.run.employee.name, .Some(image), run.Part.in_ci()) { container =>
+        c.its.with { mut i => i.container = .Some(container.clone()) }
+        defer c.its.with { mut i => i.container = .None }
+        if c.facts.paused is .Some(before) { run.halting.put_back(container, before.folder)? }
+        c.works_in(shop, container, checkout)?
+    } catch {
+        run.ContainersFailed { why } => fail Broken.Containers(why)
+        run.BuildFailed { said } => fail Broken.Containers(said)
+        _ => ?
+    }
+}
+
+priv fn Course.begins(c: Course, shop: run.Shop) -> repo.Checkout needs { Runs, run.Part } fails { Broken } {
+    let checkout = run.Part.workplace() catch {
+        std.sys.IoError { path, kind } => fail Broken.Files(std.sys.IoError { path, kind })
+        lite.Refused { code, why, name } => fail Broken.Core(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+        e => fail Broken.Repo(e)
+    }
+    c.its.with { mut i => i.checkout = .Some(checkout.clone()) }
+    let wanted = shop.desk.ask({ mut o => chat.reading.instructions(o.core.store.db)? }) catch { e => fail Broken.Core(e) }
+    let said = run.Part.request() catch {
+        std.sys.IoError { path, kind } => fail Broken.Files(std.sys.IoError { path, kind })
+        lite.Refused { code, why, name } => fail Broken.Core(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+        e => fail Broken.Repo(e)
+    }
+    let role = c.facts.run.employee.role.clone()
+    if role == core.DEV_LEAD || role == core.CODER { // as they're saved now, if they are
+        said = Phrases.with_requirements(said, sys.read_text(shop.home.requirements()) ?? "")
+    }
+    let request = Phrases.with_instructions(said, wanted)
+    c.its.with { mut i => i.request = request.clone() }
+    checkout
+}
+
+/// Its workplace is as it was.
+priv fn Course.continues(c: Course, shop: run.Shop, before: run.halting.Paused) -> repo.Checkout needs { Runs, run.Part } fails { run.Lost, Broken } {
+    let there: view std.json.Value = before.state
+    let at = run.halting.needed(there, "checkout")?
+    let places = run.halting.needed(at, "repositories")?
+    let repositories: Vec<repo.Place> = []
+    if places is .Object { keys, values } {
+        for n in 0..keys.len() {
+            let .Some(path) = values.get(n).as_str() else { fail run.halting.unreadable("a repository has no folder") }
+            repositories.push(repo.Place { name: keys.get(n).clone(), path: path.clone() })
+        }
+    } else { fail run.halting.unreadable("repositories is no group") }
+    let checkout = repo.Checkout {
+        path: run.halting.text_in(at, "path")?, folder: run.halting.text_in(at, "folder")?, repositories, conflicts: run.halting.texts_in(at, "conflicts")?
+    }
+    c.its.with { mut i => i.checkout = .Some(checkout.clone()) }
+    if !shop.w().is_still_there(checkout.folder) { fail run.Lost { why: "its worktree is gone" } }
+    run.Part.go_on(run.halting.needed(there, "part")?, checkout) catch {
+        run.Lost { why } => fail run.Lost { why }
+        e => fail run.Lost { why: "its workplace couldn't be checked: ${e.why()}" }
+    }
+    let own = run.halting.needed(there, "own")?
+    let reminded = run.halting.flag_in(own, "reminded")?
+    let read_until = if c.facts.about is .Work { .. } { run.halting.whole_in(own, "read_until")? } else { c.facts.run.number }
+    let names = run.halting.whole_in(there, "names")?
+    let used = (run.halting.number_in(there, "used")? * 1000000000.0).to_i64()
+    let again = run.halting.goes_on(run.halting.text_in(there, "why")?, std.text.join(run.halting.texts_in(there, "late")?, "\n\n"))
+    let first = run.halting.needed(there, "request")?.as_str() ?? ""
+    c.its.with { mut i =>
+        i.reminded = reminded
+        i.read_until = read_until
+        i.names = names
+        i.started -= used
+        i.request = if first.is_empty() { again.clone() } else { first.clone() }
+    }
+    c.says("goes on", [("run", run.json.whole(c.facts.run.number))])?
+    checkout
+}
+
+/// Returns when it has ended, with everything that it started here.
+priv fn Course.works_in(c: Course, shop: run.Shop, container: run.Container, checkout: repo.Checkout) needs { Lives } fails { run.Lost, Broken } {
+    let caches = if run.Part.in_ci() { shop.home.ci_caches() } else { shop.home.caches() }
+    let (_, variables) = run.package_folders(caches, container.image.tools) catch { e => fail Broken.Files(e) }
+    let request = run.Request {
+        name: "run-${c.facts.run.number}"
+        account: c.facts.run.account.clone()
+        folder: checkout.path.clone()
+        variables
+        goes_on: c.facts.paused.is_some()
+    }
+    let session = run.Session.start(container, request, c.record) catch { run.ContainersFailed { why } => fail Broken.Containers(why) }
+    sys.Points.reached("container started")
+    let teller = session.teller()
+    let asked: std.sync.Channel<run.channel.Asked> = std.sync.Channel.unbounded()
+    scope {
+        let commands = fork { c.answers(shop, asked, teller) }
+        let has_ended = c.watches(mut session, shop, asked, teller)
+        let code = session.end()
+        if has_ended { c.decide(run.failed("its container broke, with exit code $code")) }
+        if !c.halts() { c.over.set() }
+        asked.close()
+        commands.join_ok() // it waits for a gate that goes on
+    }
+    teller.close()
+    std.sync.Channel.release(move asked)
+    if c.halts() && (c.its.with { mut i => i.asked }) { c.keeps(shop, container, checkout)? }
+}
+
+/// Before the container is emptied.
+priv fn Course.keeps(c: Course, shop: run.Shop, container: run.Container, checkout: repo.Checkout) needs { Runs, run.Part } fails { run.Lost, Broken } {
+    let folder = std.path.join(shop.home.halted(), "${c.facts.run.number}")
+    c.its.with { mut i => i.kept = .None }
+    try {
+        run.halting.keep_session(container, folder, c.facts.run.account.secret)?
+        run.halting.keep_state(folder, c.state(checkout, run.Part.pause()))?
+    } catch {
+        std.sys.IoError { path, kind } => fail Broken.Files(std.sys.IoError { path, kind })
+        _ => ?
+    }
+    c.its.with { mut i => i.kept = .Some(folder.clone()) }
+    sys.Points.reached("session kept")
+}
+
+/// What it has to know to go on.
+priv fn Course.state(c: Course, checkout: repo.Checkout, part: std.json.Value) -> std.json.Value {
+    let place = run.json.object([
+        ("path", run.json.text(checkout.path))
+        ("folder", run.json.text(checkout.folder))
+        ("conflicts", run.json.list([run.json.text(one) for one in checkout.conflicts]))
+        ("repositories", run.json.object([(one.name.clone(), run.json.text(one.path)) for one in checkout.repositories]))
+    ])
+    c.its.with { mut i =>
+        let own = match c.facts.about {
+            .Work { kind, .. } => run.json.object([("reminded", run.json.flag(i.reminded)), ("read_until", run.json.whole(i.read_until)), ("kind", run.json.text(kind))])
+            .Chat { messages } => run.json.object([("reminded", run.json.flag(i.reminded)), ("messages", run.json.list([run.json.whole(one) for one in messages]))])
+        }
+        run.json.object([
+            ("why", run.json.text(if i.ending is .Some(ending) { ending.why.clone() } else { "" }))
+            ("used", run.json.number(i.used(i.decided_at).to_f64() / 1000000000.0))
+            ("names", run.json.whole(i.names))
+            ("late", run.json.list([run.json.text(one) for one in i.late]))
+            ("request", if i.worked { std.json.Value.Null } else { run.json.text(i.request) }) // it may not know it yet
+            ("checkout", place.clone())
+            ("part", part.clone())
+            ("own", own)
+        ])
+    }
+}
+
+priv fn Course.finishes(c: Course, shop: run.Shop) needs { Runs, run.Part } fails { Broken } {
+    let (ending, kept, cost) = c.its.with { mut i =>
+        let how = i.ending.clone() ?? run.failed("${core.BUG}: nothing has ended it")
+        if how.halts() && i.kept.is_none() { how.reason = .Some(.Stopped) } // its agent hadn't begun, so there is nothing to go on with
+        i.ending = .Some(how.clone())
+        (how, i.kept.clone(), i.cost)
+    }
+    let (name, halted) = (c.name(), ending.halts())
+    if !halted {
+        run.Part.over(ending) catch {
+            std.sys.IoError { path, kind } => run.Voice.say("$name: what it left in its worktree couldn't be put away. $path: $kind")
+            e => run.Voice.say("$name: what it left in its worktree couldn't be put away. ${e.why()}")
+        }
+    }
+    c.says("ended", [("how", run.json.text(ending.how.word())), ("why", run.json.text(ending.why))]) catch { e => {
+        run.Voice.say("$name: the end of its run couldn't be written. ${e.why()}")
+    } }
+    let number = c.facts.run.number
+    let given = if halted {
+        core.RunEnded { id: "run-$number-halted", ticket: c.ticket(), run: number, how: ending.how, cost, why: .Some(ending.why.clone()), halted: kept.clone() }
+    } else {
+        match c.facts.about {
+            .Work { work, .. } => ended(number, work, ending, cost)
+            .Chat { .. } => ended_without_work(number, .None, ending, cost)
+        }
+    }
+    let is_chat = c.facts.about is .Chat { .. }
+    shop.desk.ask({ mut o => if is_chat { o.chat.end_session(mut o.core, number, given)? } else { let _ = o.hand_in(.RunEnded(given.clone()))? } }) catch {
+        lite.Refused { code, why, name: its } => fail Broken.Core(lite.Refused { code, why, name: its })
+        core.NotAllowed { problems } => fail Broken.NotAllowed(problems)
+        store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+    }
+    if is_chat { sys.Points.reached("session saved") }
+    if halted { sys.Points.reached("halted") }
+    if c.facts.paused is .Some(before) && !(halted && kept == .Some(before.folder.clone())) {
+        // the next start tries it again
+        run.halting.forget(before.folder) catch { std.sys.IoError { path, kind } => run.Voice.say("$name: what was kept of its session couldn't be removed. $path: $kind") }
+    }
+    run.Voice.say("$name: ${said(ending)}")
+}
+
+/// For you.
+priv fn said(ending: run.Ending) -> str {
+    match ending.how {
+        .HandedIn | .Asked => ending.why.clone()
+        .Failed => "failed, ${ending.why}"
+        .Interrupted => "${if ending.halts() { "halted" } else { "interrupted" }}, ${ending.why}"
+    }
+}
+
+priv fn Course.ticket(c: Course) -> Option<i64> { if c.facts.about is .Work { ticket, .. } { .Some(ticket.id) } else { .None } }
+
+/// A line in its file.
+priv fn Course.says(c: Course, what: str, values: Vec<(str, std.json.Value)>) needs { sys.Linux, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    c.record.say(what, std.sys.Clock.wall(), values) catch { e => fail Broken.Files(e) }
+}
+
+// ---- what the core gets, also after a crash -------------------------------------------------------------------------
+
+pub fn ended(number: i64, work: core.Work, ending: run.Ending, cost: Option<f64>) -> core.RunEnded {
+    let (ticket, role, employee, text) = (work.ticket, work.role.clone(), Option.Some(work.employee.clone()), ending.why.clone())
+    let then: Option<core.Then> = if ending.how == .Failed {
+        .Some(.FailedTry(core.FailedTry { id: "", ticket, role, employee, text }))
+    } else if ending.reason is .Some(why) && why != .Halted {
+        let reason: core.Reason = match why { .Stopped => .Stopped, .Crashed => .Crashed, _ => .MovedOn }
+        .Some(.Interrupted(core.Interrupted { id: "", ticket, role, employee, reason, text }))
+    } else { .None }
+    core.RunEnded { id: "work-${work.id}-ended", ticket: .Some(ticket), run: number, how: ending.how, cost, then }
+}
+
+/// Of a run in the chat, or of a model that had to decide something about a ticket.
+pub fn ended_without_work(number: i64, ticket: Option<i64>, ending: run.Ending, cost: Option<f64>) -> core.RunEnded {
+    core.RunEnded { id: "run-$number-ended", ticket, run: number, how: ending.how, cost, why: if ending.how == .HandedIn { .None } else { .Some(ending.why.clone()) } }
+}
+
+// ---- how it ends ----------------------------------------------------------------------------------------------------
+
+priv fn Its.halts(i: Its) -> bool { if i.ending is .Some(ending) { ending.halts() } else { false } }
+
+/// How long it has worked. Waiting for a slot doesn't count, and neither does a pause.
+priv fn Its.used(i: Its, at: i64) -> i64 { at - i.started - i.waited - (if i.waiting is .Some(since) { at - since } else { 0 }) }
+
+priv fn Course.halts(c: Course) -> bool { c.its.with { mut i => i.halts() } }
+
+priv fn Course.has_ended(c: Course) -> bool { c.its.with { mut i => i.ending.is_some() } }
+
+/// Whoever calls it has `deciding`.
+priv fn Course.ends_with(c: Course, ending: run.Ending) needs { std.sys.Clock } {
+    let (its, at) = (run.Ending { why: c.record.clean(ending.why), ..ending.clone() }, now())
+    c.its.with { mut i =>
+        i.ending = .Some(its.clone())
+        i.decided_at = at
+    }
+}
+
+/// The first one counts.
+priv fn Course.decide(c: Course, ending: run.Ending) needs { sys.Linux, std.sys.Clock } {
+    c.deciding.take()
+    defer c.deciding.give()
+    if c.has_ended() { return }
+    c.ends_with(ending)
+    // a gate that only waits for its turn doesn't go on for one that is halted
+    let waits = c.its.with { mut i => i.waiting.is_some() }
+    if ending.how == .Failed || ending.how == .Interrupted && (!ending.halts() || waits) { c.over.set() }
+}
+
+/// Its work starts over, as after a crash, however it has ended. What is in the worktree stays.
+priv fn Course.is_lost(c: Course, why: str) needs { sys.Linux, std.sys.Clock } {
+    c.deciding.take()
+    defer c.deciding.give()
+    c.its.with { mut i => i.kept = .None }
+    c.ends_with(run.interrupted("its session couldn't be continued, so the work starts over: $why", .Crashed))
+    c.over.set()
+}
+
+/// Until it has to end, or has ended: then it's true.
+priv fn Course.watches(
+    c: Course
+    mut session: run.Session
+    shop: run.Shop
+    asked: std.sync.Channel<run.channel.Asked>
+    teller: sys.Teller
+) -> bool needs { Runs, run.Part } {
+    let limit = run.Part.limit()
+    while true {
+        let at = now()
+        let (ending, wish, since, used) = c.its.with { mut i => (i.ending.clone(), i.wish.clone(), at - i.decided_at, i.used(at)) }
+        if ending.is_some() {
+            // one whose ticket has moved on because of what it handed in still ends its turn
+            let leaves = if wish is .Some(how) { how.reason != .Some(.MovedOn) } else { false }
+            if leaves || c.over.is_set() || since > LAST_WORDS * SECOND { return false }
+        } else if wish is .Some(how) { c.decide(how) } else if used > limit * 60 * SECOND {
+            c.decide(run.failed("the time was up after $limit minutes"))
+        }
+        let next = session.next(LOOK_MS) catch { std.sys.IoError { path, kind } => {
+            c.decide(run.failed("$path: $kind"))
+            return false
+        } }
+        match next {
+            .Said(_) => c.has_said(session)
+            .Asked(one) => if c.answers_at_once(mut session, shop, one) is .Some(reply) { tells(teller, one.number, reply) } else { let _ = asked.try_send(one.clone()) }
+            .Nothing => {}
+            .Ended => return true
+        }
+    }
+    false
+}
+
+priv fn tells(teller: sys.Teller, to: i64, reply: run.channel.Reply) needs { sys.Linux } { teller.tells(std.bytes.of_str("${reply.line(to)}\n")) }
+
+priv fn Course.has_said(c: Course, session: run.Session) needs { sys.Linux, sys.Points, std.sys.Clock } {
+    let first = c.its.with { mut i =>
+        let first = session.worked && !i.worked
+        i.worked = session.worked
+        i.cost = session.cost
+        first
+    }
+    if session.began_new && c.facts.paused.is_some() && c.its.with({ mut i => i.ending is .None || i.halts() }) { c.is_lost("the agent began a new one") }
+    if first { sys.Points.reached("agent works") }
+}
+
+// ---- what comes from its container ----------------------------------------------------------------------------------
+
+/// What needs no other command to be done first. None: it's a command.
+priv fn Course.answers_at_once(c: Course, mut session: run.Session, shop: run.Shop, one: run.channel.Asked) -> Option<run.channel.Reply> needs { Runs, run.Part } {
+    if one.own {
+        return .Some(match one.verb {
+            "request" => run.channel.Reply { ok: true, text: c.its.with { mut i =>
+                i.asked = true
+                i.request.clone()
+            } }
+            "turn-ended" => c.turn_ended(mut session, shop, one.code) catch { e => c.broke(e.why()) }
+            _ => run.channel.Reply { ok: false, text: "There is nothing to do with ${one.verb} here." }
+        })
+    }
+    let there = run.Part.commands()
+    if one.verb == "help" {
+        return .Some(run.channel.Reply { ok: true, text: "The commands are ${run.commands.listed(there)}. Your instructions have an example of each." })
+    }
+    if run.commands.refusal(c.facts.run.employee.role, one.verb, there) is .Some(why) { return .Some(run.channel.Reply { ok: false, text: why }) }
+    .None
+}
+
+/// It has stopped by itself. Whether it goes on is the answer.
+priv fn Course.turn_ended(c: Course, mut session: run.Session, shop: run.Shop, code: i64) -> run.channel.Reply needs { Runs, run.Part } fails { Broken } {
+    c.deciding.take()
+    defer c.deciding.give()
+    if c.has_ended() { return run.channel.over() }
+    if code == 0 { return c.stopped_by_itself(mut session, shop)? }
+    if session.trouble.clone() is .Some(trouble) {
+        let ending = run.because_of(trouble)
+        if ending.halts() {
+            let account: view run.Account = c.facts.run.account
+            projects.accounts.Connected.was_refused(account.provider.name, trouble, .Some(account.model.clone()), .Some(account.secret.clone()))
+        }
+        c.decide(ending)
+    } else if c.facts.paused.is_some() && !session.worked {
+        c.is_lost("the agent couldn't load it, with exit code $code")
+    } else { c.decide(run.failed("the agent broke, with exit code $code. The end of its file says more")) }
+    run.channel.over()
+}
+
+/// Its turn has ended, and it hasn't said that it's finished.
+priv fn Course.stopped_by_itself(c: Course, mut session: run.Session, shop: run.Shop) -> run.channel.Reply needs { Runs, run.Part } fails { Broken } {
+    let number = c.facts.run.number
+    let left: Vec<i64> = []
+    if c.facts.about is .Chat { .. } {
+        left = shop.desk.ask({ mut o => [one.id for one in o.chat.unanswered(o.core, number)?] }) catch { e => fail Broken.Core(e) }
+        if left.is_empty() {
+            c.decide(run.Ending { how: .HandedIn, why: "went through what is new" })
+            return run.channel.over()
+        }
+    }
+    if c.its.with({ mut i => i.reminded }) {
+        let which = run.commands.listed(["$one" for one in left])
+        c.decide(run.failed(if left.is_empty() { "it stopped without handing in or asking, also after a reminder" } else { "it stopped without an answer to message $which, also after a reminder" }))
+        return run.channel.over()
+    }
+    c.its.with { mut i => i.reminded = true }
+    session.trouble = .None
+    c.says("reminded", [])?
+    run.channel.Reply { ok: true, text: if left.is_empty() { run.commands.reminder(run.Part.commands()) } else { run.commands.answer_reminder(left) } }
+}
+
+/// The other thread: its commands, one at a time, since they work on the same files.
+priv fn Course.answers(c: Course, shop: run.Shop, asked: std.sync.Channel<run.channel.Asked>, teller: sys.Teller) needs { Runs, run.Part } {
+    while true {
+        let one = asked.recv() catch { std.sync.ChannelClosed { .. } => break }
+        tells(teller, one.number, c.command(shop, one))
+    }
+}
+
+/// The swarm itself couldn't do something.
+priv fn Course.broke(c: Course, why: str) -> run.channel.Reply needs { sys.Linux, std.sys.Clock } {
+    c.decide(run.failed(why))
+    run.channel.Reply { ok: false, text: "The swarm couldn't do that, so this run is over: $why", ends: true }
+}
+
+priv fn Course.command(c: Course, shop: run.Shop, one: run.channel.Asked) -> run.channel.Reply needs { Runs, run.Part } {
+    if c.has_ended() { return run.channel.over() }
+    let files = [(c.record.clean(file.0), c.record.clean(file.1)) for file in one.files]
+    c.its.with { mut i =>
+        i.files = files.clone()
+        i.slots.clear()
+    }
+    let reply = run.Part.command(one.verb, [c.record.clean(word) for word in one.words]) catch {
+        run.Refused { problems, usage } => run.channel.Reply { ok: false, text: run.Refused { problems, usage }.said() }
+        run.Misused { usage } => run.channel.Reply { ok: false, text: usage }
+        std.sys.IoError { path, kind } => c.broke("$path: $kind")
+        lite.Refused { code, why, name } => c.broke(Broken.Core(lite.Refused { code, why, name }).why())
+        store.facts.NoTicket { ticket } => c.broke(Broken.NoTicket(ticket).why())
+        e => run.channel.Reply { ok: false, text: "The files can't be read as they are. ${e.why()}" }
+    }
+    let slots = c.its.with { mut i => i.slots.clone() }
+    if !slots.is_empty() { reply.text = "${std.text.join(slots, "\n")}\n\n${reply.text}" }
+    if reply.ends || c.has_ended() { return reply }
+    c.with_news(shop, reply) catch { e => c.broke(e.why()) }
+}
+
+/// What others have written on the ticket meanwhile. Another session answers that, and each message is taken once.
+priv fn Course.with_news(c: Course, shop: run.Shop, reply: run.channel.Reply) -> run.channel.Reply needs { Runs } fails { Broken } {
+    let .Work { ticket, .. } = c.facts.about else { return reply.clone() }
+    let (after, me) = (c.its.with({ mut i => i.read_until }), c.facts.run.employee.name.clone())
+    let new = shop.desk.ask({ mut o => chat.reading.written_on(o.core.store.db, ticket.id, after, me)? }) catch { e => fail Broken.Core(e) }
+    if new.is_empty() { return reply.clone() }
+    c.its.with { mut i => for one in new { i.read_until = std.num.max(i.read_until, one.id) } }
+    let said = Phrases.meanwhile(ticket, new, me, shop.settings.team)
+    run.channel.Reply { text: if reply.text.is_empty() { said } else { "${reply.text}\n\n$said" }, ..reply.clone() }
+}
+
+// ---- for its part ---------------------------------------------------------------------------------------------------
+
+/// What a run gives its part. `course`: a share of it.
+pub layer run.Run.Of(move course: std.sync.Shared<Course>): run.Run needs { Runs } {
+    let all: std.sync.Shared<Course> = move course
+    defer let_go(move all)
+    fn id(what: str) -> str { id_in(all, what) }
+    fn file(name: str) -> str fails { run.Refused } { file_in(all, name) ?? fail run.refused("there is no file $name, or it's larger than 1 MB") }
+    fn is_over() -> bool { std.sync.Shared.with(all) { c => c.over.is_set() || c.halts() } }
+    fn over() -> sys.Stop { std.sync.Shared.with(all) { c => c.over } }
+    fn hold() -> bool { std.sync.Shared.with(all) { c => c.holds() } }
+    fn let_go() -> () { std.sync.Shared.with(all) { c => c.deciding.give() } }
+    fn leave_the_rest(why: str) -> run.channel.Reply { leave_in(all, why) }
+    fn hand_in(given: core.Input, ending: run.Ending, said: str) -> run.channel.Reply fails { run.Refused, core.NotAllowed, lite.Refused, store.facts.NoTicket } {
+        taken(given, hand_in_in(all, given, ending, said))?
+    }
+    fn hand_on(given: core.Input, ending: run.Ending) -> run.HandedOn fails { run.Refused, core.NotAllowed, lite.Refused, store.facts.NoTicket } {
+        taken(given, hand_on_in(all, given, ending))?
+    }
+    fn write(given: chat.Given) -> Option<i64> fails { core.NotAllowed, chat.Newer, lite.Refused, store.facts.NoTicket } {
+        match write_in(all, given) {
+            .Ok(it) => it
+            .Err(.Newer(messages)) => fail chat.Newer { messages }
+            .Err(e) => fail_of_core(e)?
+        }
+    }
+    fn read(place: core.Place) -> Vec<chat.Message> fails { lite.Refused, store.facts.NoTicket } {
+        match read_in(all, place) {
+            .Ok(it) => it
+            .Err(.Core(e)) => fail e
+            .Err(.NoTicket(ticket)) => fail store.facts.NoTicket { ticket }
+            .Err(_) => []
+        }
+    }
+    fn refusals(given: core.Input) -> Vec<str> fails { lite.Refused } { refusals_in(all, given)? }
+    fn gate(name: str, tree: str) -> (Option<run.GateRun>, str) fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+        match runs_gate(all, name, tree) {
+            .Ok(it) => it
+            .Err(.Files(e)) => fail e
+            .Err(.Core(e)) => fail e
+            .Err(.NoTicket(ticket)) => fail store.facts.NoTicket { ticket }
+            .Err(.Repo(e)) => fail e
+            .Err(e) => fail repo.Failed.Git { why: e.why() }
+        }
+    }
+    fn note(what: str, values: Vec<(str, std.json.Value)>) -> () fails { std.sys.IoError } { note_in(all, what, values)? }
+}
+
+priv fn id_in(all: std.sync.Shared<Course>, what: str) -> str { std.sync.Shared.with(all) { c => c.id(what) } }
+
+priv fn file_in(all: std.sync.Shared<Course>, name: str) -> Option<str> { std.sync.Shared.with(all) { c => c.file(name) } }
+
+priv fn leave_in(all: std.sync.Shared<Course>, why: str) -> run.channel.Reply needs { sys.Linux, std.sys.Clock } { std.sync.Shared.with(all) { c => c.leaves_the_rest(why) } }
+
+priv fn hand_in_in(all: std.sync.Shared<Course>, given: core.Input, ending: run.Ending, said: str) -> Result<run.channel.Reply, Broken> needs { sys.Linux, lite.Sqlite, std.sys.Clock } {
+    std.sync.Shared.with(all) { c => try c.hands_in(given, ending, said) }
+}
+
+priv fn hand_on_in(all: std.sync.Shared<Course>, given: core.Input, ending: run.Ending) -> Result<run.HandedOn, Broken> needs { sys.Linux, lite.Sqlite, std.sys.Clock } {
+    std.sync.Shared.with(all) { c => try c.hands_on(given, ending) }
+}
+
+priv fn write_in(all: std.sync.Shared<Course>, given: chat.Given) -> Result<Option<i64>, Broken> needs { sys.Linux, lite.Sqlite, std.sys.Clock } {
+    std.sync.Shared.with(all) { c => try c.writes(given) }
+}
+
+priv fn read_in(all: std.sync.Shared<Course>, place: core.Place) -> Result<Vec<chat.Message>, Broken> needs { sys.Linux, lite.Sqlite } {
+    std.sync.Shared.with(all) { c => try c.reads(place) }
+}
+
+priv fn refusals_in(all: std.sync.Shared<Course>, given: core.Input) -> Vec<str> needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    std.sync.Shared.with(all) { c => try c.why_not(given) }?
+}
+
+priv fn note_in(all: std.sync.Shared<Course>, what: str, values: Vec<(str, std.json.Value)>) needs { sys.Linux, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sync.Shared.with(all) { c => try c.record.say(what, std.sys.Clock.wall(), values) }?
+}
+
+/// What the core said about something that was handed in. A commit is on the branch already, so that can't be put right in the
+/// session.
+priv fn taken<T>(given: core.Input, move done: Result<T, Broken>) -> T fails { run.Refused, core.NotAllowed, lite.Refused, store.facts.NoTicket } {
+    match done {
+        .Ok(it) => it
+        .Err(.NotAllowed(problems)) => if given is .Commit(_) { fail core.NotAllowed { problems } } else { fail run.Refused { problems } }
+        .Err(e) => fail_of_core(e)?
+    }
+}
+
+priv fn fail_of_core<T>(e: Broken) -> T fails { core.NotAllowed, lite.Refused, store.facts.NoTicket } {
+    match e {
+        .Core(its) => fail its.clone()
+        .NoTicket(ticket) => fail store.facts.NoTicket { ticket }
+        .NotAllowed(problems) => fail core.NotAllowed { problems: problems.clone() }
+        other => fail core.NotAllowed { problems: [other.why()] }
+    }
+}
+
+priv fn Course.id(c: Course, what: str) -> str {
+    let n = c.its.with { mut i =>
+        i.names += 1
+        i.names
+    }
+    match c.facts.about {
+        .Work { work, .. } => "work-${work.id}-$what-$n"
+        .Chat { .. } => "${chat.waking.handed_in_by(c.facts.run.number)}$what-$n"
+    }
+}
+
+priv fn Course.file(c: Course, name: str) -> Option<str> {
+    c.its.with { mut i =>
+        let found: Option<str> = .None
+        for one in i.files { if one.0 == name { found = .Some(one.1.clone()) } }
+        found
+    }
+}
+
+/// Whether it still goes on.
+priv fn Course.holds(c: Course) -> bool needs { sys.Linux } {
+    c.deciding.take()
+    !c.has_ended()
+}
+
+priv fn Course.leaves_the_rest(c: Course, why: str) -> run.channel.Reply needs { sys.Linux, std.sys.Clock } {
+    let goes_on = c.holds()
+    defer c.deciding.give()
+    if goes_on { c.ends_with(run.interrupted(why, .MovedOn)) }
+    run.channel.over()
+}
+
+/// Whether what it does still counts. Nothing that happens to a ticket ends a run in the chat.
+priv fn Course.is_mine(c: Course, o: run.Office) -> bool needs { lite.Sqlite } fails { Broken } {
+    let .Work { ticket, work, .. } = c.facts.about else { return true }
+    let now = o.core.work(ticket.id) catch { e => fail Broken.Core(e) }
+    if now is .Some(one) { one.id == work.id } else { false }
+}
+
+/// Also when it comes too late.
+priv fn is_kept(given: core.Input) -> bool {
+    given is .Commit(_) | .Review(_) | .Ask(_) | .CheckedAgainstMain(_) | .CheckResult(_) | .CiResult(_)
+}
+
+priv fn saved(mut o: run.Office, given: core.Input) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { Broken } {
+    o.hand_in(given) catch {
+        lite.Refused { code, why, name } => fail Broken.Core(lite.Refused { code, why, name })
+        core.NotAllowed { problems } => fail Broken.NotAllowed(problems)
+        store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+    }
+}
+
+priv fn Course.ask<T>(c: Course, work: (mut run.Office) -> Result<T, Broken> from { work }) -> T needs { sys.Linux } fails { Broken } {
+    std.sync.Shared.with(c.shop) { shop => shop.desk.ask(work) }?
+}
+
+priv fn Course.hands_in(c: Course, given: core.Input, ending: run.Ending, said: str) -> run.channel.Reply needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { Broken } {
+    let goes_on = c.holds()
+    defer c.deciding.give()
+    if !goes_on { return run.channel.over() }
+    if c.ask({ mut o => try c.saves_end(mut o, given, ending) })? {
+        return run.channel.Reply { ok: true, text: "$said. You're finished, so stop now.", ends: true }
+    }
+    c.over.set()
+    run.channel.over()
+}
+
+/// Nobody ever sees the one without the other. Whether it was its own work still.
+priv fn Course.saves_end(c: Course, mut o: run.Office, given: core.Input, ending: run.Ending) -> bool needs { lite.Sqlite, std.sys.Clock } fails { Broken } {
+    let mine = c.is_mine(o)?
+    if mine || is_kept(given) { let _ = saved(mut o, given)? }
+    c.ends_with(if mine { ending.clone() } else { run.moved_on() })
+    mine
+}
+
+priv fn Course.hands_on(c: Course, given: core.Input, ending: run.Ending) -> run.HandedOn needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { Broken } {
+    let goes_on = c.holds()
+    defer c.deciding.give()
+    if goes_on { c.ask({ mut o => try c.saves(mut o, given, ending) })? } else { run.HandedOn { event: .None, goes_on: false } }
+}
+
+priv fn Course.saves(c: Course, mut o: run.Office, given: core.Input, ending: run.Ending) -> run.HandedOn needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { Broken } {
+    let event: Option<i64> = .None
+    if c.is_mine(o)? || is_kept(given) {
+        event = .Some(saved(mut o, given)?)
+        let _ = o.core.run_until_quiet() catch {
+            lite.Refused { code, why, name } => fail Broken.Core(lite.Refused { code, why, name })
+            store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+        }
+    }
+    if !c.is_mine(o)? {
+        let how = if event.is_some() { ending.clone() } else { run.moved_on() }
+        c.ends_with(how)
+        if how == run.moved_on() { c.over.set() } // else it has ended by itself, and still ends its turn
+    }
+    run.HandedOn { event, goes_on: !c.has_ended() }
+}
+
+priv fn Course.writes(c: Course, given: chat.Given) -> Option<i64> needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { Broken } {
+    let goes_on = c.holds()
+    defer c.deciding.give()
+    if goes_on { c.ask({ mut o => try c.posts(mut o, given) })? } else { .None }
+}
+
+priv fn Course.posts(c: Course, mut o: run.Office, given: chat.Given) -> Option<i64> needs { lite.Sqlite, std.sys.Clock } fails { Broken } {
+    if !c.is_mine(o)? { return .None }
+    let number = o.chat.hand_in(mut o.core, given) catch {
+        lite.Refused { code, why, name } => fail Broken.Core(lite.Refused { code, why, name })
+        core.NotAllowed { problems } => fail Broken.NotAllowed(problems)
+        store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+        chat.Newer { messages } => fail Broken.Newer(messages)
+    }
+    .Some(number)
+}
+
+/// In the chat it has seen it then, and has to answer what is for it there.
+priv fn Course.reads(c: Course, place: core.Place) -> Vec<chat.Message> needs { sys.Linux, lite.Sqlite } fails { Broken } { c.ask({ mut o => try c.reads_in(o, place) })? }
+
+priv fn Course.reads_in(c: Course, o: run.Office, place: core.Place) -> Vec<chat.Message> needs { lite.Sqlite } fails { Broken } {
+    if c.facts.about is .Work { .. } { return chat.reading.messages(o.core.store.db, place) catch { e => fail Broken.Core(e) } }
+    o.chat.read(o.core, c.facts.run.number, place) catch {
+        lite.Refused { code, why, name } => fail Broken.Core(lite.Refused { code, why, name })
+        core.NotAllowed { problems } => fail Broken.NotAllowed(problems)
+        store.facts.NoTicket { ticket } => fail Broken.NoTicket(ticket)
+    }
+}
+
+priv fn Course.why_not(c: Course, given: core.Input) -> Vec<str> needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    std.sync.Shared.with(c.shop) { shop => try c.why_not_in(shop, given) }?
+}
+
+priv fn Course.why_not_in(c: Course, shop: run.Shop, given: core.Input) -> Vec<str> needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    shop.desk.ask({ mut o =>
+        if c.facts.about is .Work { ticket, work, .. } {
+            let now = o.core.work(ticket.id)?
+            if (if now is .Some(one) { one.id != work.id } else { true }) { return [] }
+        }
+        o.core.refusals(given)?
+    })?
+}
+
+// ---- its gates ------------------------------------------------------------------------------------------------------
+
+/// Tells the run when a gate waits, and for whom.
+layer run.GateNews.OfRun(move course: std.sync.Shared<Course>): run.GateNews needs { sys.Linux, lite.Sqlite, std.sys.Fs, std.sys.Clock } {
+    let all: std.sync.Shared<Course> = move course
+    defer let_go(move all)
+    fn waits(begins: bool) -> () { waits_in(all, begins) }
+    fn held(held: run.Held) -> () { sees_in(all, held) }
+}
+
+priv fn waits_in(all: std.sync.Shared<Course>, begins: bool) needs { sys.Linux, std.sys.Clock } { std.sync.Shared.with(all) { c => c.waits(begins) } }
+
+priv fn sees_in(all: std.sync.Shared<Course>, held: run.Held) needs { sys.Linux, std.sys.Fs, std.sys.Clock } { std.sync.Shared.with(all) { c => c.sees(held) } }
+
+priv fn Course.waits(c: Course, begins: bool) needs { sys.Linux, std.sys.Clock } {
+    let at = now()
+    let halts = c.its.with { mut i =>
+        if begins { i.waiting = .Some(at) } else if i.waiting is .Some(since) {
+            i.waited += at - since
+            i.waiting = .None
+        }
+        i.halts()
+    }
+    if begins && halts { c.over.set() }
+}
+
+priv fn Course.sees(c: Course, held: run.Held) needs { sys.Linux, std.sys.Fs, std.sys.Clock } {
+    c.says("waiting", [("text", run.json.text(held.said()))]) ?? ()
+    let seen = held.for_agent()
+    c.its.with { mut i => if i.slots.is_empty() || i.slots[i.slots.len() - 1] != seen { i.slots.push(seen.clone()) } }
+}
+
+priv fn runs_gate(all: std.sync.Shared<Course>, name: str, tree: str) -> Result<(Option<run.GateRun>, str), Broken> needs { Runs } {
+    provide { run.GateNews.OfRun(std.sync.Shared.share(all)) } {
+        std.sync.Shared.with(all) { c => std.sync.Shared.with(c.shop) { shop => try c.gate(shop, name, tree) } }
+    }
+}
+
+/// With the tree of the files afterwards, unless the gate has no result: then it's the one given.
+priv fn Course.gate(c: Course, shop: run.Shop, name: str, tree: str) -> (Option<run.GateRun>, str) needs { Runs, run.GateNews } fails { Broken } {
+    let .Work { ticket, order, .. } = c.facts.about else { fail Broken.Containers("${core.BUG}: a run in the chat has no gate") }
+    if c.halts() { c.over.set() } // no other one begins
+    let (checkout, container) = c.its.with { mut i => (i.checkout.clone(), i.container.clone()) }
+    let .Some(place) = checkout else { fail Broken.Containers("${core.BUG}: it has no workplace yet") }
+    let wanted = run.GateFor { gate: name.clone(), ticket: ticket.id, tree: tree.clone(), files: .There(place.clone()), order, run: .Some(c.facts.run.number), container }
+    let result = shop.gate(wanted, c.over) catch {
+        lite.Refused { code, why, name: its } => fail Broken.Core(lite.Refused { code, why, name: its })
+        core.NotAllowed { problems } => fail Broken.NotAllowed(problems)
+        store.facts.NoTicket { ticket: which } => fail Broken.NoTicket(which)
+        e => fail Broken.Repo(e)
+    }
+    let .Some(ran) = result else { return (.None, shop.w().tree_of(place.folder) catch { e => fail Broken.Repo(e) }) }
+    if ran.has_no_result() {
+        c.has_run(name, tree, tree, ran)?
+        return (.Some(ran), tree.clone())
+    }
+    let after = shop.w().tree_of(place.folder) catch { e => if ran.ok { fail Broken.Repo(e) } else { tree.clone() } } // that it failed counts more
+    c.has_run(name, tree, after, ran)?
+    if c.halts() {
+        let said = "`$name` ${if ran.ok { "passed" } else { "failed" }} on the files as they were when it began."
+        let output = run.output(ran)
+        c.its.with { mut i => i.late.push(if output.is_empty() { said.clone() } else { "$said\n\n$output" }) }
+    }
+    (.Some(ran), after)
+}
+
+priv fn Course.has_run(c: Course, name: str, tree: str, after: str, ran: run.GateRun) needs { sys.Linux, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    c.says(name, [
+        ("tree", run.json.text(tree)), ("after", run.json.text(after)), ("file", run.json.text(ran.file)), ("ok", run.json.flag(ran.ok)), ("why", run.json.text(ran.why))
+        ("waited", run.json.number(ran.waited)), ("seconds", run.json.number(ran.seconds))
+    ])?
+}

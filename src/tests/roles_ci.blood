@@ -1,0 +1,242 @@
+/// What the CI agent does when the whole suite of an epic has failed: on CI's own worktree, with its commands on the machine.
+namespace tests.roles
+
+const PROBLEM: str = "{\"what\": \"It's broken\", \"tests\": [\"test_all\"], \"place\": \"broken\", \"fix\": \"Remove it\", \"check\": \"Look for it\"}"
+const VERIFIED: str = "SELECT ok FROM gate_run WHERE gate = 'verify' ORDER BY id"
+
+/// The merge requests. It notes what is opened, and can't be reached while there is a file `away`.
+layer roles.ci_agent.Requests.Noted(files: str): roles.ci_agent.Requests needs { std.sys.Fs, sys.Linux } {
+    fn open(epic: i64, commit: str, _base: str) -> () fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket } {
+        if sys.exists("$files/away") { fail hub.Failed.Unreachable { why: "GitHub can't be reached" } }
+        run.append("$files/opened", "$epic $commit\n") ?? ()
+    }
+    fn run_again(commit: str, names: Vec<str>) -> () fails { hub.Failed, lite.Refused } {
+        if sys.exists("$files/away") { fail hub.Failed.Unreachable { why: "GitHub can't be reached" } }
+        run.append("$files/again", "$commit ${std.text.join(names, ",")}\n") ?? ()
+    }
+}
+
+/// An epic in CI with this in it, on which this gate has just failed.
+fn Bench.has_failed(mut b: Bench, files: Vec<(str, str)>, gate: str = "verify") needs { Needed, std.test.Asserts } fails { repo.Failed, std.sys.IoError, core.NotAllowed } {
+    let all: Vec<(str, str)> = [("swarm.yaml", "{}\n")]
+    all.append_cloned(files)
+    let _ = b.m.builds(1, 3, 30, all)?
+    let _ = b.m.finishes(1, 3)?
+    let tree = b.m.w.content(b.tip()?)?
+    let file = "${b.files}/first.log"
+    sys.write(file, std.bytes.of_str("$gate of $tree: just verify\nbroken is there\n"))?
+    let its = core.GateEnded { id: "first", ticket: 1, gate: gate.clone(), command: "just verify", tree, ok: false, waited: 0.0, seconds: 0.5, file }
+    let _ = b.hands(.GateEnded(its))?
+}
+
+/// The CI agent works on it. As in `Bench.does`.
+fn Bench.fixes(mut b: Bench, script: str) -> Vec<str> needs { Needed, sys.Points, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+    core.NotAllowed
+} {
+    b.runs += 1
+    let settings = b.settings()
+    let .Some(employee) = settings.employees.find({ one => one.role == core.CI_AGENT }) else { return [] }
+    let _ = b.hands(.TakeWork(core.TakeWork { id: "take-${b.runs}", ticket: 1, role: core.CI_AGENT, employee: employee.name.clone() })) catch { core.NotAllowed { problems } => {
+        std.test.assert_eq_str("the CI agent takes it", std.text.join(problems, "\n"), "")
+        0i64
+    } }
+    let work = std.sync.Shared.with(b.shop) { shop => shop.desk.ask({ mut o => o.core.work(1)? }) ?? .None } ?? core.Work { id: 0, ticket: 0, role: "", employee: "" }
+    let started = core.RunStarted { id: "run-${b.runs}", ticket: 1, work: .Some(work.id), provider: "scripted", model: "script", file: "${b.files}/record" }
+    let number = b.hands(.RunStarted(started))?
+    let .Some(there) = b.shown(1) else { return [] }
+    let job = roles.Job { does: .Fixes, work: work.clone(), ticket: there, employee, number }
+    let at = At { files: b.files.clone(), key: "work-${work.id}", work: .Some(work.clone()), number }
+    let said = provide { roles.ci_agent.Requests.Noted(b.files), tests.local.Local(tests.suites.docker(b.files), []), run.Run.Bench(std.sync.Shared.share(b.shop), at) } {
+        provide { run.Part.InCi(std.sync.Shared.share(b.shop), job) } { played(b.files, core.CI_AGENT, script)? }
+    }
+    b.decides()?
+    said
+}
+
+/// What CI said, and what was fixed.
+fn Bench.results(b: Bench) -> Vec<str> needs { Needed } { b.all("SELECT ok, small_fixes FROM result WHERE ticket = 1 AND kind = 'ci' ORDER BY id") }
+
+fn with_problems(before: str) -> str { "$before\ngive p.json '{\"problems\": [${PROBLEM.replace("It's", "It is")}]}'\nproblems p.json" }
+
+fn in_ci(work: (mut Bench) -> () from {} fails E) needs { Needed, std.sys.Process, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    E
+} { benched(tests.play.in_ci(1), work)? }
+
+@tag("slow")
+test "[R7.3-2] a minor fix is listed and the suite runs again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            let said = b.fixes("rm broken\nhand-in --fix 'Removed what  was broken'")?
+            has(said[0], ["broken is there"])
+            assert said[1] == "The suite passes. You're finished, so stop now." && b.all(VERIFIED) == ["0", "1"]
+            assert b.results() == ["1|[\"Removed what was broken\"]"]
+            assert !b.m.files(b.tip()?).contains("broken")
+            assert b.m.show(["show", "-s", "--format=%B", b.tip()?]).contains("Swarm-Fix: Removed what was broken")
+            assert sys.read_text("${b.files}/opened")? == "1 ${b.tip()?}\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "after three failed fixes problems are all that is left" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            let tries = std.text.join(["put try-$n $n\nhand-in --fix 'Try $n'" for n in 1..5], "\n")
+            let said = b.fixes(with_problems(tries))?
+            let last = [one.contains("Hand in what is left with `swarm problems`") for one in said.slice(1, 5)]
+            for one in said.slice(1, 4) { has(one, ["broken is there", "What you handed in is on the epic's branch, but it still fails"]) }
+            assert last == [false, false, true, true] && said[5].starts_with("It's handed in")
+            assert b.all(VERIFIED) == ["0", "0", "0", "0"] && b.results() == ["0|[\"Try 1\", \"Try 2\", \"Try 3\"]"]
+            let there = b.m.files(b.tip()?)
+            assert there.contains("try-3") && !there.contains("try-4")
+            assert b.all("SELECT count(*) FROM finding WHERE what LIKE '%These tests failed: test_all%'") == ["1"]
+        }?
+    }
+}
+
+@tag("slow")
+test "an agent can't claim a pass" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            let script = """
+                run true
+                hand-in
+                hand-in --fix 'It passes now'
+                put x x
+                hand-in
+                hand-in --fix 'It passes now'
+                verify
+                verify now
+                again
+                """
+            let said = b.fixes(with_problems(script))?
+            assert said[1] == "(exit code 0)" && said[2].contains("hasn't passed") && said[3].contains("nothing changed") && said[4].contains("--fix")
+            assert said[5].contains("broken is there") && said[6].contains("The suite failed") && said[7].contains("takes nothing else")
+            assert b.results() == ["0|[\"It passes now\"]"] && !b.all(VERIFIED).contains("1")
+            has(said[8], ["verify, run, hand-in, problems, ticket"]) // `again` is only there after the project's CI
+        }?
+    }
+}
+
+@tag("slow")
+test "a suite that passes the second time needs no fix, and a pass on changed files doesn't count" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("fine", "yes\n")])?
+            let said = b.fixes("hand-in\nleaves\nverify\nrun 'rm left-over'")?
+            assert said[1].contains("hasn't passed") && said[2].contains("- these files changed while verify ran, so its pass doesn't count: left-over. Hand in again")
+            assert said[3] == "(exit code 0)" && b.all(VERIFIED) == ["0"]
+        }?
+        in_ci() { mut b =>
+            b.has_failed([("fine", "yes\n")])?
+            let said = b.fixes("hand-in\nverify\nhand-in")?
+            assert said[1].contains("hasn't passed") && said[2].starts_with("The suite passed.") && said[3].starts_with("The suite passes")
+            assert b.results() == ["1|[]"] && b.all(VERIFIED) == ["0", "1"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a merge request that can't be opened now is opened later" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            sys.write("${b.files}/away", [])?
+            let said = b.fixes("rm broken\nhand-in --fix Removed")?
+            assert said[1] == "the suite passes, and the merge request is opened later. GitHub can't be reached"
+            assert b.results().is_empty() && !b.m.files(b.tip()?).contains("broken") && b.state(1) == "ci"
+        }?
+    }
+}
+
+@tag("slow")
+test "a fix on a branch that moved says how to put it back" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            let (before, branch) = (b.tip()?, "refs/heads/swarm/epic-1")
+            let commits = "git add --all && git -c user.name=Cy -c user.email=cy@example.com commit --quiet -m Mine; git update-ref $branch HEAD"
+            let script = "rm broken\nrun '$commits'\nhand-in --fix 'Removed what was broken'\nrun 'git update-ref $branch $before'\nhand-in --fix 'Removed what was broken'"
+            let said = b.fixes(script)?
+            has(said[2], ["the epic's branch was moved with Git, and only the swarm may do that", before])
+            assert said[4].starts_with("The suite passes") && b.results() == ["1|[\"Removed what was broken\"]"]
+            assert !b.m.show(["log", "--format=%s", b.tip()?]).contains("Mine")
+        }?
+        in_ci() { mut b => // whatever comes after that, nothing of it is in what the coders get
+            b.has_failed([("broken", "no\n")])?
+            let (before, branch) = (b.tip()?, "refs/heads/swarm/epic-1")
+            let _ = b.fixes("put mine mine\nrun 'git add --all && git -c user.name=Cy -c user.email=cy@example.com commit --quiet -m Mine; git update-ref $branch HEAD'")?
+            assert b.tip()? == before
+        }?
+    }
+}
+
+@tag("slow")
+test "a protected file isn't for the CI agent, and problems are refused with all that is wrong" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            let script = """
+                rm broken
+                put docs/design/T1.md no
+                hand-in --fix Both
+                give w.json '{"problems": [{"what": "", "tests": [], "place": "x", "fix": "y", "ticket": 3}]}'
+                problems w.json
+                problems
+                """
+            let said = b.fixes(with_problems(script))?
+            has(said[1], ["docs/design/T1.md is protected"])
+            has(said[2], ["problems[0].what: is empty", "problems[0].tests: ", "problems[0].check: is missing", "problems[0].ticket: there is no such key"])
+            has(said[3], ["Use `swarm problems <file>`"])
+            assert said[4].starts_with("It's handed in") && b.results() == ["0|[]"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a command runs on the machine and is recorded" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n")])?
+            let away = "nohup setsid sleep 1000 >/dev/null 2>&1 & echo $$! > pid; pwd; exit 4"
+            let said = b.fixes(with_problems("run '$away'\nsee pid\nrun"))?
+            assert said[1] == "${b.home().ci_worktree()}/shop\n(exit code 4)" && said[3].contains("Use `swarm run")
+            assert !sys.exists("/proc/${said[2].trim()}")
+            let line = std.json.Value.parse(sys.read_text("${b.files}/record")?.lines()[0])?
+            assert roles.json.text_at(line, "command") == away && roles.json.number_at(line, "code") == 4
+            assert sys.read_text(roles.json.text_at(line, "file"))?.contains("${b.home().ci_worktree()}/shop\n")
+        }?
+    }
+}
+
+@tag("slow")
+test "the CI agent runs the job of the project's CI again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        for away in [false, true] {
+            in_ci() { mut b =>
+                b.has_failed([("fine", "yes\n")], core.PROJECT_CI)?
+                if away { sys.write("${b.files}/away", [])? }
+                let before = b.tip()?
+                let said = b.fixes("hand-in\nagain now\nput x x\nagain\nrm x\nagain")?
+                has(said[0], ["the project's own CI failed on it", "use `swarm again`", "The whole suite has passed on the machine"])
+                has(said[1], ["the project's CI failed on these files. Fix what's wrong, or use `swarm again` if it isn't here"])
+                has(said[2], ["`swarm again` takes nothing else"])
+                has(said[3], ["files are changed. Hand them in with `swarm hand-in`"])
+                assert said[4] == "They run again. You're finished, so stop now."
+                assert b.all("SELECT kind, sent_at IS NOT NULL FROM outbox WHERE kind = 'again'") == [if away { "again|0" } else { "again|1" }]
+                assert sys.exists("${b.files}/again") == !away && b.tip()? == before && b.results().is_empty()
+            }?
+        }
+    }
+}

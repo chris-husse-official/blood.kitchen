@@ -1,0 +1,702 @@
+/// What the swarm says to the outside: two recordings of it, and what is different.
+///
+/// tests/said has what the first version said. None of it is ever deleted or changed.
+namespace tools.said
+
+const SAID: str = "tests/said"
+const ALLOWED: str = "allowed.toml"
+/// So many differences are printed, and of each line so many bytes.
+const SHOWN: u64 = 30
+const LONGEST: u64 = 300
+/// How alike two have to be, from 0 to 1, to be the same one that has changed.
+const PAIRED: f64 = 0.6
+/// So many pairs are looked at to find the most similar ones.
+const AT_ONCE: u64 = 10000
+/// Characters that are shown before and after a change.
+const NEAR: u64 = 40
+/// Around what is shown so that people find a change. It's the same in both, so nothing allows it.
+const FROM: str = "\u{4}"
+const TO: str = "\u{5}"
+/// Around a name that has lost its number. Nothing else has these two.
+const NAME: str = "\u{2}"
+const NAMED: str = "\u{3}"
+
+bundle Files = { std.sys.Fs, sys.Linux }
+
+/// What is only allowed in recordings with a name like `where`, when the difference is like `says`.
+struct Allowed { where: tools.Pattern, says: tools.Pattern }
+
+struct Tools { patterns: tools.saying.Patterns, around: tools.Pattern, another: tools.Pattern }
+
+/// A difference. `of`: the row, or what is only looked at.
+struct Found { of: str, text: str }
+
+priv fn Tools.of(root: str, home: str) -> Tools fails { tools.Failed } {
+    Tools {
+        patterns: tools.saying.Patterns.of(root, if home.is_empty() { root } else { home })?, around: tools.Pattern.of("$FROM[^$TO]*$TO")?,
+        // another recording of the same test, of which only one can happen at a time, such as which epic is first
+        another: tools.Pattern.of("~\\d+(?=\\.jsonl$$)")?,
+    }
+}
+
+priv fn allowed(file: str) -> Vec<Allowed> needs { Files } fails { tools.Failed } {
+    let out: Vec<Allowed> = []
+    if !tools.is_file(file) { return out }
+    for one in tools.json.list(tools.json.toml(tools.text_in(file)?)?, "allowed") {
+        if tools.json.text(one, "reason").is_empty() {
+            fail tools.Failed { why: "${std.path.file_name(file) ?? file}: a difference that is allowed needs its reason" }
+        }
+        out.push(Allowed { where: tools.Pattern.of(tools.json.text(one, "in"))?, says: tools.Pattern.of(tools.json.text(one, "says"))? })
+    }
+    out
+}
+
+// ---- the files --------------------------------------------------------------------------------------------------------
+
+/// All recordings in it, named from there. What is written by hand isn't one.
+pub fn recorded(folder: str) -> Vec<str> needs { Files } fails { tools.Failed } {
+    let all = tools.stamp.files(folder, ["**/*"])?
+    all.filter { one =>
+        let name = std.path.file_name(one) ?? one
+        name != "README.md" && name != ALLOWED
+    }
+}
+
+/// Also of one that is packed.
+pub fn text_of(file: str) -> str needs { std.sys.Fs } fails { tools.Failed } {
+    if !file.ends_with(".gz") { return tools.text_in(file)? }
+    let bytes = sys.read(file) catch { e => fail tools.failed(e) }
+    let there = std.compress.gzip.decompress(bytes, 1_000_000_000) catch { e => fail tools.Failed { why: "$file couldn't be unpacked: $e" } }
+    std.text.from_utf8(there) catch { std.Malformed { .. } => fail tools.Failed { why: "$file is no text" } }
+}
+
+/// Each name with its recordings: the same test can go in more than one way.
+priv fn by_name(t: Tools, folder: str) -> std.BTreeMap<str, Vec<str>> needs { Files } fails { tools.Failed } {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for file in recorded(folder)? {
+        let name = t.another.replace(file, "")?
+        let there: Vec<str> = out.get_cloned(name) ?? []
+        there.push(std.path.join(folder, file))
+        out.insert(name, there)
+    }
+    out
+}
+
+// ---- two recordings ---------------------------------------------------------------------------------------------------
+
+/// Two recordings, or two folders of them.
+pub struct Two {
+    pub old: str
+    pub new: str
+    /// The file with the differences that are meant to be there.
+    pub known: str
+    /// Of the repository, whose folder is in no recording.
+    pub root: str
+}
+
+pub fn differences(two: Two) -> Vec<str> needs { Files, std.sys.Env } fails { tools.Failed } {
+    let t = Tools.of(two.root, std.sys.Env.var("HOME") ?? "")?
+    let meant = allowed(two.known)?
+    let (old, new) = (two.old.clone(), two.new.clone())
+    let out: Vec<str> = []
+    if tools.is_file(old) {
+        for one in t.between(std.path.file_name(old) ?? old, old, new, meant)? { out.push(one.text.clone()) }
+        return once(out)
+    }
+    let before = by_name(t, old)?
+    let after = by_name(t, new)?
+    for name in before.keys_cloned() {
+        if after.get_cloned(name).is_none() { t.unless_meant(mut out, name, "$name: it isn't recorded any more", meant)? }
+    }
+    for name in after.keys_cloned() {
+        if before.get_cloned(name).is_none() { t.unless_meant(mut out, name, "$name: nothing like it was recorded before", meant)? }
+    }
+    for name in before.keys_cloned() {
+        let ways = before.get_cloned(name) ?? []
+        for file in after.get_cloned(name) ?? [] { out.append_cloned(t.of_all_ways(name, ways, file, meant)?) }
+    }
+    out
+}
+
+priv fn Tools.unless_meant(t: Tools, mut out: Vec<str>, name: str, text: str, meant: Vec<Allowed>) fails { tools.Failed } {
+    if !t.is_meant(name, text, meant)? { out.push(text.clone()) }
+}
+
+/// Only what is different from each way in which it went before.
+priv fn Tools.of_all_ways(t: Tools, name: str, ways: Vec<str>, file: str, meant: Vec<Allowed>) -> Vec<str> needs { std.sys.Fs } fails {
+    tools.Failed
+} {
+    let now = text_of(file)?
+    for way in ways { if text_of(way)? == now { return [] } }
+    let each: Vec<Vec<Found>> = []
+    for way in ways { each.push(t.between(name, way, file, meant)?) }
+    let of: Vec<str> = []
+    for one in each[0] { if !of.contains(one.of) && each.all({ way => way.any({ other => other.of == one.of }) }) { of.push(one.of.clone()) } }
+    let out: Vec<str> = []
+    for what in of { for one in each[0] { if one.of == what { out.push(one.text.clone()) } } }
+    once(out)
+}
+
+priv fn once(all: Vec<str>) -> Vec<str> {
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let out: Vec<str> = []
+    for one in all {
+        if seen.get_cloned(one).is_some() { continue }
+        seen.insert(one.clone(), true)
+        out.push(one.clone())
+    }
+    out
+}
+
+/// What is allowed hides nothing beside it.
+priv fn Tools.between(t: Tools, name: str, old: str, new: str, meant: Vec<Allowed>) -> Vec<Found> needs { std.sys.Fs } fails { tools.Failed } {
+    let out: Vec<Found> = []
+    for one in t.compared(old, new)? {
+        let text = "$name: ${one.text}"
+        if !t.is_meant(name, text, meant)? { out.push(Found { of: one.of.clone(), text: text.replace(FROM, "").replace(TO, "") }) }
+    }
+    out
+}
+
+priv fn Tools.is_meant(t: Tools, name: str, text: str, meant: Vec<Allowed>) -> bool fails { tools.Failed } {
+    if meant.is_empty() { return false }
+    let changed = t.around.replace(text, "")?
+    for one in meant { if one.where.fits(name)? && one.says.fits(changed)? { return true } }
+    false
+}
+
+priv fn around(text: str) -> str { if text.is_empty() { "" } else { "$FROM$text$TO" } }
+
+priv fn Tools.compared(t: Tools, old: str, new: str) -> Vec<Found> needs { std.sys.Fs } fails { tools.Failed } {
+    let ending = std.path.extension(old) ?? ""
+    if ending != "jsonl" && ending != "" { // nothing in it is chance
+        return [Found { of: "", text: one.clone() } for one in in_text(text_of(old)?, text_of(new)?)]
+    }
+    let before = tools.saying.lines(t.patterns, text_of(old)?)?
+    let after = tools.saying.lines(t.patterns, text_of(new)?)?
+    let out = looks(before, after)
+    let same = Same {}
+    let pairs = paired(before, rows(before), after, rows(after))
+    // what has no order is told apart by what it points to, so by then it's known which event is which
+    for last in [false, true] {
+        for pair in pairs {
+            let (one, other) = pair
+            if (one.has_no_order(before) || other.has_no_order(after)) != last { continue }
+            // of two rows that say the same it's chance which is which, and so are their names
+            let found = if one.is_chance() {
+                let own = Same {}
+                in_order(before, one, after, other, mut own)
+            } else { in_order(before, one, after, other, mut same) }
+            // each of the two is missing on the other side, and another recording can have only one of them
+            let keys: Vec<str> = []
+            if !one.does.is_empty() { keys.push(one.key(before)) }
+            if !other.does.is_empty() && !keys.contains(other.key(after)) { keys.push(other.key(after)) }
+            for text in found { for key in keys { out.push(Found { of: key.clone(), text: text.clone() }) } }
+        }
+    }
+    out
+}
+
+/// Every difference between two files whose lines are JSON, or else only text.
+priv fn in_text(old: str, new: str) -> Vec<str> {
+    let before: Vec<str> = [one.clone() for one in old.split("\n")]
+    let after: Vec<str> = [one.clone() for one in new.split("\n")]
+    let pairs: Vec<Pair> = if before.len() == after.len() {
+        [Pair { old: .Some(i), new: .Some(i) } for i in 0..before.len()]
+    } else { aligned(before, after, { one, other => tools.likeness.of(before[one], after[other]) }) }
+    let out: Vec<str> = []
+    for pair in pairs {
+        if pair.old is .Some(one) && pair.new is .Some(other) {
+            if before[one] == after[other] { continue }
+            let found = in_parts(parts(json_or_text(before[one])), parts(json_or_text(after[other])))
+            for each in if found.is_empty() { in_whole(before[one], after[other]) } else { found } { out.push("line ${one + 1}$each") }
+        } else if pair.old is .Some(one) { out.push("line ${one + 1} isn't there any more\n  - ${before[one]}") } else if pair.new is .Some(other) {
+            out.push("line ${other + 1} wasn't there before\n  + ${after[other]}")
+        }
+    }
+    out
+}
+
+priv fn json_or_text(line: str) -> tools.saying.Thing { tools.saying.read(line) ?? .Text(line.clone()) }
+
+// ---- what is only looked at -------------------------------------------------------------------------------------------
+
+/// All that was looked at or made ready, by its shape: where the last one of them is.
+priv fn looked(lines: Vec<tools.saying.Line>) -> std.BTreeMap<str, u64> {
+    let out: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..lines.len() { if lines[i].is_free() { out.insert(lines[i].shape.clone(), i) } }
+    out
+}
+
+priv fn looks(before: Vec<tools.saying.Line>, after: Vec<tools.saying.Line>) -> Vec<Found> {
+    let old = looked(before)
+    let new = looked(after)
+    let more = new.keys_cloned().filter { one => old.get_cloned(one).is_none() }
+    let out: Vec<Found> = []
+    let gone: Vec<Found> = []
+    for shape in old.keys_cloned() {
+        if new.get_cloned(shape).is_some() { continue }
+        let line = before[old.get_cloned(shape) ?? 0]
+        // what is asked in another way than before shows how
+        let best: Option<(f64, u64)> = .None
+        for i in 0..more.len() {
+            if after[new.get_cloned(more[i]) ?? 0].called != line.called { continue }
+            let how = tools.likeness.of(shape, more[i])
+            if best is .Some(it) { if how <= it.0 { continue } }
+            best = .Some((how, i))
+        }
+        let .Some(it) = best else {
+            gone.push(Found { of: shape.clone(), text: "it never does this any more\n  - ${in_short(line)}" })
+            continue
+        }
+        let other = more.remove(it.1) ?? ""
+        let there = after[new.get_cloned(other) ?? 0]
+        for text in in_parts(parts(line.all), parts(there.all)) {
+            for key in [shape.clone(), other.clone()] { out.push(Found { of: key.clone(), text: "it looks in another way: ${line.called}$text" }) }
+        }
+    }
+    out.append_cloned(gone)
+    for shape in more {
+        out.push(Found { of: shape.clone(), text: "it never did this before\n  + ${in_short(after[new.get_cloned(shape) ?? 0])}" })
+    }
+    out
+}
+
+// ---- what has an order ------------------------------------------------------------------------------------------------
+
+/// What was said one after the other: the places of its lines. Which row it was is chance, when its name is only a number.
+struct Row { name: str, does: Vec<u64> = [] }
+
+/// An agent begins anew each time, and what a run does on this machine nobody else waits for.
+priv fn rows(lines: Vec<tools.saying.Line>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let begun: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let where: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_free() { continue }
+        let name = line.run.clone()
+        if line.to == "agent" || line.to == "model" {
+            let times = (begun.get_cloned(line.run) ?? 0) + if line.what.text("method") == "initialize" { 1u64 } else { 0u64 }
+            begun.insert(line.run.clone(), times)
+            name = "$name, start $times"
+        } else if line.is_here() { name = "$name, on this machine" }
+        let at = where.get_cloned(name) ?? out.len()
+        if at == out.len() {
+            where.insert(name.clone(), at)
+            out.push(Row { name })
+        }
+        out[at].does.push(i)
+    }
+    out
+}
+
+priv fn Row.is_chance(r: Row) -> bool { r.name.starts_with("<") }
+
+/// Rows of a database that belong to no ticket. Which of them came first is chance.
+priv fn Row.has_no_order(r: Row, lines: Vec<tools.saying.Line>) -> bool {
+    if r.does.is_empty() { return false }
+    let line = lines[r.does[0]]
+    line.to == "database" && r.name.ends_with(", ${line.what.text("table")}")
+}
+
+priv fn Row.shapes(r: Row, lines: Vec<tools.saying.Line>) -> Vec<str> { [lines[i].shape.clone() for i in r.does] }
+
+priv fn Row.key(r: Row, lines: Vec<tools.saying.Line>) -> str {
+    if r.is_chance() { std.text.join(r.shapes(lines), "\n") } else { r.name.clone() }
+}
+
+/// Each row with the same one of the other recording, or with an empty one.
+priv fn paired(old: Vec<tools.saying.Line>, before: Vec<Row>, new: Vec<tools.saying.Line>, after: Vec<Row>) -> Vec<(Row, Row)> {
+    let out: Vec<(Row, Row)> = []
+    let found: Vec<bool> = [false for _ in 0..before.len()]
+    let taken: Vec<bool> = [false for _ in 0..after.len()]
+    let shapes: Vec<Vec<str>> = [row.shapes(old) for row in before]
+    let others: Vec<Vec<str>> = [row.shapes(new) for row in after]
+    for step in 0..3 {
+        for i in 0..before.len() {
+            if found[i] || before[i].is_chance() != (step > 0) { continue }
+            let best: Option<u64> = .None
+            let most = (0u64, 0.0f64)
+            for j in 0..after.len() {
+                if taken[j] || after[j].is_chance() != before[i].is_chance() { continue }
+                if step < 2 {
+                    if if step == 0 { after[j].name == before[i].name } else { others[j] == shapes[i] } {
+                        best = .Some(j)
+                        break
+                    }
+                    continue
+                }
+                // what is left has changed. The one that has the most in common shows what
+                let how = common(shapes[i], others[j])
+                if best.is_none() || how.0 > most.0 || how.0 == most.0 && how.1 > most.1 {
+                    best = .Some(j)
+                    most = how
+                }
+            }
+            if best is .Some(j) {
+                found[i] = true
+                taken[j] = true
+                out.push((before[i].clone(), after[j].clone()))
+            }
+        }
+    }
+    for i in 0..before.len() { if !found[i] { out.push((before[i].clone(), Row { name: before[i].name.clone() })) } }
+    for j in 0..after.len() { if !taken[j] { out.push((Row { name: after[j].name.clone() }, after[j].clone())) } }
+    out
+}
+
+priv fn common(one: Vec<str>, other: Vec<str>) -> (u64, f64) {
+    let there: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for shape in other { there.insert(shape.clone(), true) }
+    let both = once(one).filter({ shape => there.get_cloned(shape).is_some() }).len()
+    (both, tools.likeness.of(last(one), last(other)))
+}
+
+priv fn last(all: Vec<str>) -> str { if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+/// Which name in the one recording is which in the other one.
+///
+/// A commit only counts where others see it. Two that say the same are one when they are made in the same second, so how
+/// many there are is chance.
+struct Same { there: std.BTreeMap<str, str> = std.BTreeMap.new(), back: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+/// `shown`: whether others see which commit it is. `.None`: they fit to those before.
+priv fn Same.pair(mut s: Same, one: str, other: str, shown: bool) -> Option<str> {
+    if one.starts_with("<commit") && !shown { return .None }
+    if s.there.get_cloned(one).is_none() { s.there.insert(one.clone(), other.clone()) }
+    let before = s.there.get_cloned(one) ?? ""
+    if before == other {
+        if s.back.get_cloned(other).is_none() { s.back.insert(other.clone(), one.clone()) }
+        if (s.back.get_cloned(other) ?? "") == one { return .None }
+    }
+    .Some("$one was $before before, and is $other here")
+}
+
+/// Two lines of the same shape, whose names don't fit to those before.
+priv fn wrong(old: tools.saying.Line, new: tools.saying.Line, mut same: Same) -> Vec<str> {
+    let before = parts(old.all)
+    let after = parts(new.all)
+    let shown = old.shows_commits()
+    let out: Vec<str> = []
+    for i in 0..std.num.min(before.len(), after.len()) {
+        for j in 0..std.num.min(before[i].names.len(), after[i].names.len()) {
+            if same.pair(before[i].names[j], after[i].names[j], shown && before[i].path.starts_with("what")) is .Some(wrong) { out.push(wrong) }
+        }
+    }
+    out
+}
+
+/// The new ones that point to the same come in the order of the old ones, and all others where there is room.
+priv fn sorted_as(old: Vec<tools.saying.Line>, before: Row, new: Vec<tools.saying.Line>, after: Row, same: Same) -> Row {
+    let names = [one.0.clone() for one in same.back.entries_cloned()]
+    let itself: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for name in names { itself.insert(name.clone(), name.clone()) }
+    let left: Vec<(str, u64)> = []
+    for i in after.does { left.push((known(new[i], itself), i)) }
+    let placed: Vec<Option<u64>> = []
+    for i in before.does {
+        let what = known(old[i], same.there)
+        let at: Option<u64> = .None
+        for j in 0..left.len() {
+            if left[j].0 == what {
+                at = .Some(j)
+                break
+            }
+        }
+        placed.push(if at is .Some(there) { .Some((left.remove(there) ?? ("", 0u64)).1) } else { .None })
+    }
+    // those that say the same stay together
+    let others: Vec<u64> = []
+    let seen: Vec<str> = []
+    for one in left {
+        if seen.contains(one.0) { continue }
+        seen.push(one.0.clone())
+        for other in left { if other.0 == one.0 { others.push(other.1) } }
+    }
+    let does: Vec<u64> = []
+    let next = 0u64
+    for one in placed {
+        if one is .Some(i) { does.push(i) } else if next < others.len() {
+            does.push(others[next])
+            next += 1
+        }
+    }
+    for i in next..others.len() { does.push(others[i]) }
+    Row { name: after.name.clone(), does }
+}
+
+/// What a line says, with the names that are known.
+priv fn known(line: tools.saying.Line, there: std.BTreeMap<str, str>) -> str {
+    tools.saying.uncounted(tools.saying.renamed(line.what.line(), { name, kind, short => there.get_cloned(name) ?? "<$kind$short>" }))
+}
+
+/// Every difference between two rows, each on its own.
+priv fn in_order(old: Vec<tools.saying.Line>, before: Row, new: Vec<tools.saying.Line>, after: Row, mut same: Same,
+) -> Vec<str> {
+    let now = if before.has_no_order(old) || after.has_no_order(new) { sorted_as(old, before, new, after, same) } else { after.clone() }
+    let shapes = before.shapes(old)
+    let others = now.shapes(new)
+    let pairs = aligned(shapes, others, { one, other =>
+        if old[before.does[one]].called == new[now.does[other]].called { tools.likeness.of(shapes[one], others[other]) } else { 0.0 }
+    })
+    let out: Vec<str> = []
+    for pair in pairs {
+        if pair.old is .Some(one) && pair.new is .Some(other) {
+            let line = old[before.does[one]]
+            let another = new[now.does[other]]
+            let where = "${before.name}, number ${one + 1}"
+            if shapes[one] == others[other] {
+                for wrong in wrong(line, another, mut same) { out.push("$where: $wrong${around("\n  ${in_short(line)}")}") }
+                continue
+            }
+            let found = in_parts_of(line, another, mut same)
+            for text in if found.is_empty() { in_whole(shapes[one], others[other]) } else { found } { out.push("$where: ${line.called}$text") }
+        } else if pair.old is .Some(one) {
+            out.push("${before.name}, number ${one + 1} isn't there any more\n  - ${in_short(old[before.does[one]])}")
+        } else if pair.new is .Some(other) {
+            out.push("${now.name}, number ${other + 1} wasn't there before\n  + ${in_short(new[now.does[other]])}")
+        }
+    }
+    out
+}
+
+/// Without what is the same in many, so that a pattern for one of those doesn't allow that a whole line is gone.
+priv fn in_short(line: tools.saying.Line) -> str {
+    let usual: Vec<str> = ["method", "path", "headers", "options", "variables", "without_others", "program", "table"]
+    let what: tools.saying.Thing = .Fields([("what", line.what.but(usual, []))])
+    "${line.called} ${tools.saying.uncounted(tools.saying.nameless(what.line()))}"
+}
+
+// ---- one line against another -----------------------------------------------------------------------------------------
+
+/// One value in a line, or one line of a longer text. `text`: without the numbers of its names. `names`: with them.
+struct Part { path: str, text: str, names: Vec<str> }
+
+/// Places of what is the same or has only changed. `.None`: only the other one has it.
+@derive(Copy)
+struct Pair { old: Option<u64>, new: Option<u64> }
+
+priv fn parts(value: tools.saying.Thing) -> Vec<Part> {
+    let out: Vec<Part> = []
+    take(mut out, value, "")
+    out
+}
+
+priv fn take(mut out: Vec<Part>, value: tools.saying.Thing, path: str) {
+    match value {
+        .Fields(all) if !all.is_empty() => {
+            let named: Vec<(str, str, u64)> = []
+            for i in 0..all.len() { named.push((key_shape(all[i].0, all[i].1), all[i].0.clone(), i)) }
+            named.sort_by_key { one => (one.0.clone(), one.1.clone()) }
+            for one in named {
+                if path.is_empty() && (one.0 == "run" || one.0 == "to") { continue }
+                take(mut out, all[one.2].1, if path.is_empty() { one.0.clone() } else { "$path.${one.0}" })
+            }
+        }
+        .List(all) if !all.is_empty() => for one in all { take(mut out, one, "$path[]") }
+        .Text(text) => for line in text.split("\n") { out.push(part(path, line)) }
+        _ => out.push(part(path, value.line()))
+    }
+}
+
+priv fn part(path: str, text: str) -> Part {
+    let bare = tools.saying.renamed(text, { _, kind, short => "$NAME$kind$short$NAMED" })
+    Part { path: path.clone(), text: tools.saying.uncounted(bare), names: tools.saying.names_in(text) }
+}
+
+priv fn key_shape(name: str, value: tools.saying.Thing) -> str {
+    // a model sorts messages by their numbers
+    if value is .List(_) && tools.number_in(name).is_some() { return "<n>" }
+    tools.saying.nameless(name)
+}
+
+/// Of two lines of a recording, where names have to fit to those before.
+priv fn in_parts_of(old: tools.saying.Line, new: tools.saying.Line, mut same: Same) -> Vec<str> {
+    let one = parts(old.all)
+    let other = parts(new.all)
+    let out: Vec<str> = []
+    let shown = old.shows_commits()
+    for pair in part_pairs(one, other) {
+        if only_one(one, other, pair) is .Some(text) { out.push(text) } else {
+            let a = one[pair.old ?? 0]
+            let named = shown && a.path.starts_with("what")
+            for each in in_part(a, other[pair.new ?? 0]) {
+                match each {
+                    .Changed(text) => out.push(text.clone())
+                    .Names(name, another) => if same.pair(name, another, named) is .Some(wrong) { out.push(", ${a.path}: $wrong") }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Each difference on its own, with the place of it, and never with another one beside it.
+priv fn in_parts(old: Vec<Part>, new: Vec<Part>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in part_pairs(old, new) {
+        if only_one(old, new, pair) is .Some(text) { out.push(text) } else {
+            for each in in_part(old[pair.old ?? 0], new[pair.new ?? 0]) { if each is .Changed(text) { out.push(text.clone()) } }
+        }
+    }
+    out
+}
+
+priv fn part_pairs(old: Vec<Part>, new: Vec<Part>) -> Vec<Pair> {
+    aligned(["${one.path}\n${one.text}" for one in old], ["${one.path}\n${one.text}" for one in new], { one, other =>
+        if old[one].path == new[other].path { PAIRED + tools.likeness.of(old[one].text, new[other].text) } else { 0.0 }
+    })
+}
+
+priv fn only_one(old: Vec<Part>, new: Vec<Part>, pair: Pair) -> Option<str> {
+    if pair.old is .Some(one) {
+        if pair.new.is_some() { return .None }
+        return .Some("\n  - ${old[one].path}: ${readable(old[one].text)}")
+    }
+    let one = new[pair.new ?? 0]
+    .Some("\n  + ${one.path}: ${readable(one.text)}")
+}
+
+/// Of two lines whose values are the same as text, such as `0` and `"0"`.
+priv fn in_whole(old: str, new: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = "the line"
+    for each in in_part(Part { path: whole.clone(), text: old.clone(), names: [] }, Part { path: whole, text: new.clone(), names: [] }) {
+        if each is .Changed(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+/// `Names`: two names at the same place, which only a whole recording can tell apart.
+enum Change { Changed(str), Names(str, str) }
+
+priv fn in_part(old: Part, new: Part) -> Vec<Change> {
+    let before = tokens(old.text)
+    let after = tokens(new.text)
+    let steps = tools.likeness.steps(before, after)
+    let out: Vec<Change> = []
+    let (a, b) = (0u64, 0u64)
+    for at in 0..steps.len() {
+        let step = steps[at]
+        let here = names_among(before, step.old, step.old_end)
+        let there = names_among(after, step.new, step.new_end)
+        if step.is_same {
+            for i in 0..here { if a + i < old.names.len() && b + i < new.names.len() { out.push(.Names(old.names[a + i].clone(), new.names[b + i].clone())) } }
+        } else {
+            let first = if at > 0 { joined(before, steps[at - 1].old, steps[at - 1].old_end) } else { "" }
+            let last = if at + 1 < steps.len() { joined(before, steps[at + 1].old, steps[at + 1].old_end) } else { "" }
+            let (first, last) = (shortened_start(first, at > 1), shortened_end(last, at + 2 < steps.len()))
+            let text = ""
+            for side in [("-", joined(before, step.old, step.old_end)), ("+", joined(after, step.new, step.new_end))] {
+                text.push("\n  ${side.0} ${old.path}: ${readable("${around(first)}${side.1}${around(last)}")}")
+            }
+            out.push(.Changed(text))
+        }
+        a += here
+        b += there
+    }
+    out
+}
+
+priv fn names_among(all: Vec<str>, from: u64, to: u64) -> u64 {
+    let out = 0u64
+    for i in from..to { if all[i].starts_with(NAME) { out += 1 } }
+    out
+}
+
+priv fn joined(all: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push(all[i]) }
+    out
+}
+
+/// Only its end. `more`: there is something before it.
+priv fn shortened_start(text: str, more: bool) -> str {
+    let all: Vec<str> = characters(text)
+    if all.len() <= NEAR && !more { return text.clone() }
+    "…${joined(all, all.len() - std.num.min(all.len(), NEAR), all.len())}"
+}
+
+priv fn shortened_end(text: str, more: bool) -> str {
+    let all: Vec<str> = characters(text)
+    if all.len() <= NEAR && !more { return text.clone() }
+    "${joined(all, 0, std.num.min(all.len(), NEAR))}…"
+}
+
+priv fn characters(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in text.chars() {
+        let one = ""
+        one.push_char(c)
+        out.push(one)
+    }
+    out
+}
+
+/// Names, words, spaces, and every other character on its own.
+priv fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = 0u64
+    let one = ""
+    for c in text.chars() {
+        let now = if kind == 1 { 1u64 } else if c == 2 { 1u64 } else if c == '_' || std.text.is_alphanumeric(c) { 2u64 } else if std.text.is_whitespace(c) { 3u64 } else { 4u64 }
+        if (now != kind || now == 4) && !one.is_empty() {
+            out.push(one.clone())
+            one = ""
+        }
+        one.push_char(c)
+        kind = if c == 3 { 0 } else { now }
+    }
+    if !one.is_empty() { out.push(one) }
+    out
+}
+
+priv fn readable(text: str) -> str { text.replace(NAME, "<").replace(NAMED, ">") }
+
+/// The places of what is the same or has only changed. `alike`: how much two places have in common.
+priv fn aligned(old: Vec<str>, new: Vec<str>, alike: (u64, u64) -> f64) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for step in tools.likeness.steps(old, new) {
+        if step.is_same {
+            for i in 0..step.old_end - step.old { out.push(Pair { old: .Some(step.old + i), new: .Some(step.new + i) }) }
+            continue
+        }
+        let next = step.new
+        let few = (step.old_end - step.old) * (step.new_end - step.new) <= AT_ONCE
+        for one in step.old..step.old_end {
+            let best: Option<(f64, u64)> = .None
+            if few {
+                for other in next..step.new_end {
+                    let how = alike(one, other)
+                    if best is .Some(it) { if how <= it.0 { continue } }
+                    best = .Some((how, other))
+                }
+            }
+            let at = if best is .Some(it) { if it.0 < PAIRED { step.new_end } else { it.1 } } else { step.new_end }
+            if at == step.new_end {
+                out.push(Pair { old: .Some(one), new: .None })
+                continue
+            }
+            for i in next..at { out.push(Pair { old: .None, new: .Some(i) }) }
+            out.push(Pair { old: .Some(one), new: .Some(at) })
+            next = at + 1
+        }
+        for i in next..step.new_end { out.push(Pair { old: .None, new: .Some(i) }) }
+    }
+    out
+}
+
+// ---- the command ------------------------------------------------------------------------------------------------------
+
+/// `tests/said` against another folder of recordings.
+pub fn compare(root: str, folder: str) -> u8 needs { Files, std.sys.Env, std.sys.Stdio } fails { tools.Failed } {
+    if sys.leads_to(folder) != .Folder { fail tools.Failed { why: "$folder is no folder" } }
+    let said = std.path.join(root, SAID)
+    let found = differences(Two { old: said.clone(), new: folder.clone(), known: std.path.join(said, ALLOWED), root: root.clone() })?
+    for i in 0..std.num.min(found.len(), SHOWN) {
+        tools.say("${std.text.join([if line.len() > LONGEST { "${tools.first(line, LONGEST)}…" } else { line.clone() } for line in found[i].split("\n")], "\n")}\n")
+    }
+    tools.say(if found.is_empty() { "no differences" } else { "${found.len()} differences" })
+    if found.is_empty() { 0 } else { 1 }
+}

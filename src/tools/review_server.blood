@@ -1,0 +1,235 @@
+/// Delivers the review page and saves the owner's answers. It only listens on this machine.
+///
+/// `serve` starts it as a process of its own, which ends by itself once the owner is done. All it knows is in the folder
+/// of the round (tools.reviews), so nothing is lost when it dies.
+namespace tools.review_server
+
+pub const PORT: u16 = 8765
+const PORTS: u16 = 100 // from there on, so many are tried
+const LARGEST: u64 = 1000000 // bytes of a request
+
+pub struct Served {
+    /// The folder of the round.
+    pub folder: str
+    /// The built page.
+    pub page: str
+    pub storybook: str
+    pub port: u16
+}
+
+/// `is_over`: the owner is done, and nothing comes after it.
+pub struct Said { pub status: u64, pub kind: str = "application/json", pub body: Vec<u8>, pub is_over: bool = false }
+
+priv fn json(status: u64, content: std.json.Value) -> Said { Said { status, body: std.bytes.of_str(tools.json.line(content)) } }
+
+priv fn refused(status: u64, why: str) -> Said { json(status, tools.json.object([("error", tools.json.of_text(why))])) }
+
+priv fn nothing() -> Said { refused(404, "There is nothing here") }
+
+/// Answers until the owner is done.
+pub fn run(server: lite.serve.Server, s: Served) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    while true {
+        let asked = server.next(60000000000) catch { e => fail tools.failed(e) }
+        let .Some(one) = asked else { continue }
+        let said = answer(s, one) catch { tools.Failed { why } => refused(500, why) }
+        let headers: Vec<(str, str)> = [("Content-Type", said.kind.clone()), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
+        server.answer(one.id, lite.web.Response { status: said.status, headers, body: said.body.clone() }, false)
+        if said.is_over { return }
+    }
+}
+
+priv fn header(a: lite.serve.Asked, name: str) -> Option<str> {
+    for one in a.headers { if std.text.eq_ignore_ascii_case(one.0, name) { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Other websites can send requests here too, and can have their name lead to this machine.
+priv fn is_foreign(a: lite.serve.Asked, port: u16) -> bool {
+    let own: Vec<str> = ["localhost:$port", "127.0.0.1:$port"]
+    if !own.contains(header(a, "Host") ?? "") { return true }
+    if header(a, "Origin") is .Some(origin) && !own.any({ host => origin == "http://$host" }) { return true }
+    // browsers leave out the origin when a website only loads something, like a picture or a frame, but say this. A link
+    // may lead here
+    let opened = header(a, "Sec-Fetch-Mode") == .Some("navigate") && header(a, "Sec-Fetch-Dest") == .Some("document")
+    header(a, "Sec-Fetch-Site") == .Some("cross-site") && !opened
+}
+
+pub fn answer(s: Served, a: lite.serve.Asked) -> Said needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    if a.body.len() > LARGEST { return refused(413, "The request is too large") }
+    if is_foreign(a, s.port) { return refused(403, "This is only for the review page itself") }
+    match a.method {
+        "GET" => delivered(s, a.url)?
+        "PUT" => if a.url == "/api/answers" { answered(s.folder, a.body) } else { nothing() }
+        "POST" => {
+            if a.url != "/api/done" { return nothing() }
+            let open = tools.reviews.done(s.folder)?
+            Said { is_over: open.is_empty(), ..json(if open.is_empty() { 200 } else { 409 }, tools.json.object([("open", tools.json.of_texts(open))])) }
+        }
+        _ => refused(501, "Nobody asks like this")
+    }
+}
+
+priv fn delivered(s: Served, url: str) -> Said needs { std.sys.Fs, sys.Linux } fails { tools.Failed } {
+    let whole = tools.cut(url, 0, tools.place(url, "?") ?? url.len())
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, whole)
+    if path == "/api/review" { return json(200, tools.reviews.review(s.folder)?) }
+    if tools.after(path, "/pictures/") is .Some(name) && is_picture(name) { return file(std.path.join(s.folder, "pictures"), name) }
+    if tools.after(path, "/storybook/") is .Some(name) { return file(s.storybook, name) }
+    file(s.page, tools.after(path, "/") ?? path)
+}
+
+priv fn is_picture(name: str) -> bool {
+    name.len() == 68 && name.ends_with(".png") && std.bytes.of_str(tools.cut(name, 0, 64)).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
+}
+
+/// Only what is in the folder, also behind links.
+priv fn file(folder: str, name: str) -> Said needs { std.sys.Fs, sys.Linux } {
+    if name.contains("\0") { return nothing() }
+    let wanted = if name.is_empty() { "index.html" } else { name.clone() }
+    let bytes = try {
+        let inside = std.sys.Fs.resolve(folder)?
+        let there = std.sys.Fs.resolve("$folder/$wanted")?
+        if !there.starts_with("$inside/") || sys.leads_to(there) != .File { return nothing() }
+        sys.read(there)?
+    } catch { std.sys.IoError { .. } => return nothing() }
+    Said { status: 200, kind: kind_of(wanted), body: bytes }
+}
+
+priv fn kind_of(name: str) -> str {
+    match std.path.extension(name) ?? "" {
+        "html" => "text/html; charset=utf-8"
+        "js" | "mjs" => "text/javascript; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "txt" => "text/plain; charset=utf-8"
+        "json" | "map" => "application/json"
+        "png" => "image/png"
+        "svg" => "image/svg+xml"
+        "ico" => "image/x-icon"
+        "woff2" => "font/woff2"
+        _ => "application/octet-stream"
+    }
+}
+
+priv fn answered(folder: str, body: [u8]) -> Said needs { std.sys.Fs } {
+    try {
+        let (pairs, given) = read(std.text.from_utf8_lossy(body)) ?? return refused(400, "This isn't an answer")
+        tools.reviews.answer(folder, pairs, given)?
+        json(200, tools.json.object([]))
+    } catch {
+        tools.reviews.Late { why, done } => json(409, tools.json.object([("error", tools.json.of_text(why)), ("done", .Bool(done))]))
+        tools.Failed { why } => refused(400, why)
+    }
+}
+
+priv fn is_text(v: std.json.Value, key: str, or_null: bool) -> bool {
+    let .Some(its) = v.get_view(key) else { return false }
+    its.is_str() || (or_null && its.is_null())
+}
+
+/// `.None`: it isn't an answer.
+priv fn read(text: str) -> Option<(Vec<tools.changes.Pair>, Option<tools.reviews.Answer>)> {
+    let whole = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if whole.get_view("answer").is_none() || !tools.json.field(whole, "screens").is_array() { return .None }
+    let pairs: Vec<tools.changes.Pair> = []
+    for one in tools.json.list(whole, "screens") {
+        if !is_text(one, "story", false) || !is_text(one, "before", true) || !is_text(one, "after", true) { return .None }
+        pairs.push(tools.reviews.pair_in(one))
+    }
+    let given = tools.json.field(whole, "answer")
+    if given.is_null() { return .Some((pairs, .None)) }
+    if !is_text(given, "answer", false) || !is_text(given, "comment", false) || !is_text(given, "group", true) { return .None }
+    let kind = tools.json.text(given, "answer")
+    if kind != "approved" && kind != "commented" { return .None }
+    .Some((pairs, .Some(tools.reviews.Answer { answer: kind, comment: tools.json.text(given, "comment"), group: tools.json.maybe(given, "group") })))
+}
+
+// ---- the commands ---------------------------------------------------------------------------------------------------
+
+/// Starts the server, unless it's running already.
+pub fn serve(p: tools.Places, root: str, first: u16 = PORT) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let folder = tools.reviews.current(root)?
+    let lock = tools.reviews.locked(folder)? // until it runs, so that another `serve` finds it, and `prepare` changes nothing
+    defer lock.release()
+    tools.reviews.servable(folder)?
+    let about = std.path.join(folder, "server.json")
+    if !tools.reviews.runs(folder)? {
+        let port = tools.json.number(read_about(about)?, "port") // the one before, which an open page and a tunnel still use
+        tools.remove(about)?
+        let words: Vec<str> = [p.at(".cache/blood/tools"), "review-server", root.clone(), folder.clone(), "${if port == 0 { first.to_u64() } else { port }}"]
+        words.push("$first")
+        let log = std.path.join(folder, "server.log")
+        let c = sys.Command { alone: .Session, variables: tools.variables(p.said()), ..tools.command(words, p.root) }
+        let job = tools.Job.start(c, log, true)?
+        let end = std.sys.Clock.now() + 20000000000
+        while !tools.is_file(about) {
+            if job.ended().is_some() || std.sys.Clock.now() > end {
+                job.end()
+                fail tools.Failed { why: "The server didn't start, see $log" }
+            }
+            tools.rest(20)
+        }
+    }
+    let its = read_about(about)?
+    let port = tools.json.number(its, "port")
+    let host = std.sys.Env.hostname() catch { std.sys.IoError { .. } => "localhost" }
+    let me = std.sys.Env.var("USER") ?? std.sys.Env.var("LOGNAME") ?? "me"
+    tools.json.object([
+        ("url", tools.json.of_text("http://localhost:$port/")), ("ssh", tools.json.of_text("ssh -N -L $port:localhost:$port $me@$host"))
+        ("pid", std.json.Value.from_u64(tools.json.number(its, "pid")))
+    ])
+}
+
+/// Stops the server. The answers stay, and `serve` starts it again.
+pub fn stop(root: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let folder = tools.reviews.current(root)?
+    if !tools.reviews.runs(folder)? { return tools.json.object([("stopped", .Bool(false))]) }
+    let pid = tools.json.number(read_about(std.path.join(folder, "server.json"))?, "pid")
+    let _ = sys.Linux.signal_one(pid.to_i32(), sys.TERM)
+    let end = std.sys.Clock.now() + 10000000000
+    while tools.reviews.runs(folder)? {
+        if std.sys.Clock.now() > end { fail tools.Failed { why: "The server doesn't stop" } }
+        tools.rest(20)
+    }
+    tools.json.object([("stopped", .Bool(true))])
+}
+
+priv fn read_about(file: str) -> std.json.Value needs { std.sys.Fs } fails { tools.Failed } {
+    tools.json.parse((sys.maybe_text(file) catch { e => fail tools.failed(e) }) ?? "{}")?
+}
+
+/// The process of the server. `first`: the port to try first, and `from`: those after it.
+pub fn process(root: str, folder: str, first: u16, from: u16) needs { tools.Machine } fails { tools.Failed } {
+    let lock = the_lock(folder)?
+    defer lock.release()
+    let server = listens(first, from)?
+    defer server.close()
+    let port = server.port
+    let about = tools.json.object([("pid", std.json.Value.from_u64(std.sys.Process.pid().to_u64())), ("port", std.json.Value.from_u64(port.to_u64()))])
+    let _ = tools.write_changed(std.path.join(folder, "server.json"), tools.json.line(about))?
+    let page = tools.website.Website.of(tools.Places.found()?.root)
+    run(server, Served { folder: folder.clone(), page: std.path.join(page.cache, "page"), storybook: std.path.join(root, tools.reviews.STORYBOOK), port })?
+}
+
+/// The lock that says a server is running. It's given back when this process ends.
+priv fn the_lock(folder: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { tools.Failed } {
+    while true {
+        let got = std.sys.Fs.try_lock_path(std.path.join(folder, "server.lock")) catch { e => fail tools.failed(e) }
+        match move got {
+            .Some(lock) => return lock
+            .None => { if tools.reviews.runs(folder)? { fail tools.Failed { why: "A server is running already" } } }
+        }
+        tools.rest(10) // somebody only looked whether one is running
+    }
+    fail tools.Failed { why: "it never ends" }
+}
+
+priv fn listens(first: u16, from: u16) -> lite.serve.Server needs { std.sys.Net, std.sys.Poll } fails { tools.Failed } {
+    let all: Vec<u16> = [first]
+    for i in 0..PORTS { all.push(from + i) }
+    for port in all {
+        let server = lite.serve.open_at(port) catch { std.sys.IoError { .. } => continue }
+        return server
+    }
+    fail tools.Failed { why: "No port from $from to ${from + PORTS - 1} is free" }
+}

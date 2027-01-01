@@ -1,0 +1,249 @@
+/// What the chat takes, what it refuses and why, and that nothing is saved twice.
+namespace tests.chat
+
+/// Who else is in #dev there.
+priv fn with_ada() -> chat.Team {
+    let roles: Vec<(str, str)> = [(PM.clone(), core.PRODUCT_MANAGER.clone()), (LEAD.clone(), core.DEV_LEAD.clone()), (ADA.clone(), core.CODER.clone()), (QA.clone(), core.QA_LEAD.clone())]
+    chat.Team.of(roles, [("product", [PM.clone()]), ("dev", [LEAD.clone(), ADA.clone(), QA.clone()])], chat.THREAD_MESSAGES)
+}
+
+priv fn in_channel(name: str) -> core.Place { core.Place { channel: .Some(name.clone()) } }
+priv fn in_thread(name: str, thread: i64) -> core.Place { core.Place { channel: .Some(name.clone()), thread: .Some(thread) } }
+priv fn on_ticket(ticket: i64) -> core.Place { core.Place { ticket: .Some(ticket) } }
+
+/// Why this message isn't taken.
+fn Talk.wrong(mut t: Talk, author: str, place: core.Place, text: str) -> str needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    t.refused(.Post(post(author, place, text)))?
+}
+
+test "[R3.1-3] saving: you can write in every channel" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        for channel in ["general", "product", "dev", "instructions"] {
+            let thread = t.you("#$channel", "Hello")?
+            assert t.messages("$thread")?[0].place == in_thread(channel, thread)
+        }
+    }
+}
+
+test "saving: an empty message" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        assert t.wrong(chat.HUMAN, in_channel("dev"), " \n")? == "the message is empty. It needs a text"
+    }
+}
+
+test "saving: an unknown channel" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let to_you = "there is no channel #sales, only #general, #product, #dev, #instructions"
+        assert t.wrong(chat.HUMAN, in_channel("sales"), "Hello")? == to_you
+        assert t.wrong(ADA, in_channel("sales"), "Hello")? == "there is no channel #sales, and Ada starts threads only in #general, #dev"
+    }
+}
+
+test "saving: a channel that is no longer declared" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#product", "A wish")?
+        t.starts_with(another_team([CODER.clone()], [(ADA.clone(), core.CODER.clone())], [("dev", [LEAD.clone(), ADA.clone(), QA.clone()])]))?
+        for place in [in_channel("product"), in_thread("product", thread)] {
+            let said = t.wrong(chat.HUMAN, place, "Hello")?
+            assert said.starts_with("#product isn't in the settings any more, so it can only be read and searched")
+            assert said.contains("#general, #dev, #instructions")
+        }
+        assert texts(t.messages("$thread")?) == ["A wish"]
+    }
+}
+
+test "saving: an unknown thread" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#dev", "Hello")?
+        let answer = t.you("$thread", "Is anyone there?")?
+        assert t.wrong(chat.HUMAN, in_thread("dev", 999), "Hello")? == "there is no thread 999. A new one starts in a channel"
+        assert t.wrong(chat.HUMAN, in_thread("dev", answer), "Hello")? == "message $answer is in thread $thread of #dev"
+        assert t.wrong(chat.HUMAN, in_thread("product", thread), "Hello")? == "message $thread is in thread $thread of #dev"
+        let comment = t.you("ticket", "Hello")?
+        assert t.wrong(chat.HUMAN, in_thread("dev", comment), "Hello")? == "message $comment is on ticket ${t.task}"
+    }
+}
+
+test "saving: an unknown ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        assert t.wrong(chat.HUMAN, on_ticket(99), "Hello")? == "there is no ticket 99, the last one is ${t.task}"
+    }
+}
+
+test "saving: an unknown tag" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let dev = in_channel("dev")
+        let said = "nobody has the tag @cook, only @human, @product-manager, @dev-lead, @ada, @qa-lead"
+        assert t.wrong(chat.HUMAN, dev, "@ada and @cook")?.starts_with(said)
+        assert t.wrong(chat.HUMAN, dev, "@engineering-manager")?.starts_with("nobody has the tag")
+        assert t.wrong(chat.HUMAN, dev, "@cook")?.contains("`@cook`") // how to write it when it's no tag
+    }
+}
+
+test "[R3.2-4] saving: an employee starts threads in its own channels" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let said = "Ada isn't in #product, and starts threads only in #general, #dev. It can answer in any thread"
+        assert t.wrong(ADA, in_channel("product"), "Hello")? == said
+        let _ = t.says(ADA, "#dev", "Hello")?
+        let _ = t.says(ADA, "#general", "Hello")?
+        let _ = t.says(PM, "#general", "Hello")?
+    }
+}
+
+test "saving: an employee answers in any thread and writes on any ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#product", "A wish")?
+        let _ = t.says(ADA, "$thread", "That's quick to build")?
+        let _ = t.says(PM, "ticket", "How is it going?")?
+        assert [one.author.clone() for one in t.messages("$thread")?] == [chat.HUMAN, ADA]
+        assert [one.author.clone() for one in t.messages("ticket")?] == [PM]
+    }
+}
+
+test "[R3.4-2] saving: only you write in instructions" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#instructions", "Use British English")?
+        for place in [in_channel("instructions"), in_thread("instructions", thread)] {
+            let said = "only the human writes in #instructions. Ada starts threads only in #general, #dev"
+            assert t.wrong(ADA, place, "Hello")? == said
+        }
+    }
+}
+
+test "saving: somebody who isn't in the team" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        assert t.wrong("Bob", in_channel("dev"), "Hello")?.starts_with("there is no employee Bob, only product manager,")
+        let reaction = chat.React { id: "refused", author: "Bob", message: 1, emoji: "👍" }
+        assert t.refused(.React(reaction))?.starts_with("there is no employee Bob")
+    }
+}
+
+test "saving: a message is in one place" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        for place in [
+            core.Place {}
+            core.Place { channel: .Some("dev"), ticket: .Some(1) }
+            core.Place { thread: .Some(1) }
+            core.Place { thread: .Some(1), ticket: .Some(1) }
+        ] { assert t.wrong(chat.HUMAN, place, "Hello")? == "a message is in a channel, in a thread of one, or on a ticket" }
+    }
+}
+
+test "[R3.3-3] saving: a correction replaces your own message in its thread" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.you("#dev", "Use Postgres")?
+        let other = t.you("#dev", "Something else")?
+        let wrong = t.says(ADA, "$thread", "Done")?
+        let given = post(chat.HUMAN, in_thread("dev", thread), "Hello")
+        given.replaces = .Some(wrong)
+        assert t.refused(.Post(given.clone()))? == "message $wrong is from Ada, and only Ada can correct it"
+        for place in [in_thread("dev", other), in_channel("dev"), on_ticket(t.task)] {
+            given.place = place.clone()
+            given.replaces = .Some(thread)
+            assert t.refused(.Post(given.clone()))? == "message $thread is in thread $thread of #dev, and is only corrected there"
+        }
+        given.place = in_channel("dev")
+        given.replaces = .Some(999)
+        assert t.refused(.Post(given.clone()))? == "there is no message 999 to correct. Without it, this is a new message"
+        let right = t.corrects(thread, "$thread", "Use SQLite")?
+        let there = t.messages("$thread")?
+        assert there.len() == 3
+        assert there[0].text == "Use Postgres" && there[0].replaced_by == .Some(right)
+        assert there[2].id == right && there[2].replaces == .Some(thread)
+    }
+}
+
+test "saving: the same message twice is one" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let given = post(chat.HUMAN, in_channel("dev"), "@ada, look")
+        let first = t.hand(.Post(given.clone()))?
+        let before = tests.outside.rows_of(t.c.store.db)?
+        assert t.hand(.Post(given.clone()))? == first
+        assert tests.outside.rows_of(t.c.store.db)? == before
+        assert t.messages("$first")?.len() == 1
+    }
+}
+
+test "[R3.5-1] saving: reactions" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let message = t.says(ADA, "#dev", "Done")?
+        for (author, emoji) in [(chat.HUMAN, "👍"), (chat.HUMAN, "👍"), (chat.HUMAN, "🎉"), (LEAD, "👍")] { t.reacts(author, message, emoji)? }
+        let there = ["${one.0} ${one.1}" for one in t.messages("$message")?[0].reactions]
+        there.sort()
+        assert there == ["dev lead 👍", "human 🎉", "human 👍"]
+        let given = chat.React { id: "refused", author: chat.HUMAN.clone(), message: 999, emoji: "👍" }
+        assert t.refused(.React(given.clone()))? == "there is no message 999 to react to"
+        given.message = message
+        for text in ["", "ok", "👍 👍", "é", "привет", "👍ok"] {
+            given.emoji = text.clone()
+            assert t.refused(.React(given.clone()))? == "'$text' isn't an emoji, such as 👍"
+        }
+        for emoji in ["ℹ️", "1️⃣", "❤️", "👩‍💻", "🇪🇸"] { t.reacts(chat.HUMAN, message, emoji)? }
+    }
+}
+
+/// Not you, and nobody with their own message.
+test "saving: tags are saved with whom they wake" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let _ = t.says(ADA, "#dev", "@human, @QA-lead and @ada: `@cook` is done")?
+        assert t.all("SELECT employee, wakes FROM chat_tag ORDER BY employee")? == ["Ada|0", "QA lead|1", "human|0"]
+    }
+}
+
+test "saving: what is read is a message that is there" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let thread = t.says(ADA, "#dev", "Hello")?
+        let other = t.says(ADA, "#dev", "Hello")?
+        for until in [other, 999] {
+            let given = chat.Seen { id: "refused", place: in_thread("dev", thread), until }
+            assert t.refused(.Seen(given))? == "message $until isn't in thread $thread of #dev"
+        }
+        let given = chat.Seen { id: "refused", place: in_channel("dev"), until: thread }
+        assert t.refused(.Seen(given))? == "only a thread or a ticket is read up to a message"
+    }
+}
+
+/// Before anything is saved, it's refused in the same words.
+test "saving: what is refused at first" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let s = store.Store.empty()?
+        defer s.close()
+        let given = chat.Given.Post(post(chat.HUMAN, on_ticket(1), "Hello"))
+        assert chat.saving.refusal(s.db, with_ada(), given)? == .Some("there is no ticket 1, there are none yet")
+        assert chat.saving.refusal(s.db, with_ada(), .Post(post(chat.HUMAN, in_channel("dev"), "Hello")))?.is_none()
+    }
+}

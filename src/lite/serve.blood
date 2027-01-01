@@ -1,0 +1,152 @@
+/// A small HTTP server on this machine alone, for few requests: the page of a sign-in, and tests.
+///
+/// Whoever has it asks for the next request, and answers it. A browser can open connections that it says nothing on, and
+/// none of them keeps another one waiting.
+namespace lite.serve
+
+const HEAD_END: str = "\r\n\r\n"
+const LARGEST: u64 = 16777216 // bytes of a request
+const LISTENER: u64 = 0
+
+linear struct Talk { id: u64, fd: std.os.Fd, got: std.bytes.Bytes, given: bool }
+
+linear struct Inside { listener: std.os.Fd, poller: std.sys.Poller, talks: Vec<Talk>, last: u64 }
+
+pub struct Server { priv inside: std.sync.Mutex<Inside>, pub port: u16 }
+
+/// `id`: for `answer`.
+pub struct Asked { pub id: u64, pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// On 127.0.0.1, so no other computer gets there. `port` is a free one.
+pub fn open() -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } { open_at(0)? }
+
+/// The same at this port. It fails when somebody else has it.
+pub fn open_at(wanted: u16) -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(wanted), .{})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), .{ raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let inside = Inside { listener, poller, talks: Vec.new_linear<Talk>(), last: LISTENER }
+    Server { inside: std.sync.Mutex.new(move inside), port }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { inside, .. } = move s
+    let Inside { listener, poller, talks, .. } = std.sync.Mutex.into_inner(move inside)
+    talks.drain_with { move talk =>
+        let Talk { fd, .. } = move talk
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => return } // it's gone in any case
+}
+
+/// None: nobody has asked anything in this time. It can also be a bit less.
+pub fn Server.next(s: Server, within_ns: u64) -> Option<Asked> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    s.inside.with { mut i => try waits(mut i, within_ns) }?
+}
+
+/// `cut`: only half of it is sent, as when the connection breaks.
+pub fn Server.answer(s: Server, to: u64, move given: lite.web.Response, cut: bool) needs { std.sys.Net } {
+    s.inside.with { mut i => i.says(to, given, cut) }
+}
+
+priv fn waits(mut i: Inside, within_ns: u64) -> Option<Asked> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while true {
+        if i.whole() is .Some(asked) { return .Some(asked) }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut i.poller, mut events, .Some(within_ns))?
+        if events.is_empty() { return .None }
+        for one in events { if one.token.raw == LISTENER { i.lets_in()? } else { i.hears(one.token.raw) } }
+    }
+    .None
+}
+
+priv fn Inside.lets_in(mut i: Inside) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept_nonblocking(i.listener) catch { std.sys.IoError { .. } => return } // it's gone already
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    i.last += 1
+    std.sys.Poll.register_fd(mut i.poller, fd.borrow(), .{ raw: i.last }, std.sys.Interest.of(.Readable))?
+    i.talks.push_linear(Talk { id: i.last, fd, got: std.bytes.Bytes.new(), given: false })
+}
+
+priv fn Inside.at(i: Inside, id: u64) -> Option<u64> {
+    let all = i.talks.view_linear()
+    for k in 0..all.len() { if all[k].id == id { return .Some(k) } }
+    .None
+}
+
+priv fn Inside.hears(mut i: Inside, id: u64) needs { std.sys.Net } {
+    let .Some(k) = i.at(id) else { return }
+    let part = std.bytes.Bytes.new()
+    let size: Option<u64> = try std.sys.Net.recv_upto(i.talks[k].fd, mut part, 65536)
+    i.talks[k].got.push_bytes(part.view_of())
+    if (size ?? 0u64) == 0 || i.talks[k].got.len() > LARGEST { i.ends(k) }
+}
+
+priv fn Inside.ends(mut i: Inside, k: u64) needs { std.sys.Net } {
+    let .Some(talk) = i.talks.try_remove(k) else { return }
+    let Talk { fd, .. } = move talk
+    std.sys.Net.close_quiet(move fd) // which the poller sees by itself
+}
+
+/// The first request that has come to its end.
+priv fn Inside.whole(mut i: Inside) -> Option<Asked> {
+    for k in 0..i.talks.len_linear() {
+        if i.talks[k].given { continue }
+        if read(i.talks[k].id, i.talks[k].got.view_of()) is .Some(asked) {
+            i.talks[k].given = true
+            return .Some(asked)
+        }
+    }
+    .None
+}
+
+priv fn read(id: u64, got: [u8]) -> Option<Asked> {
+    let .Some(end) = end_of_head(got) else { return .None }
+    let lines = std.text.from_utf8_lossy(got[0..end]).split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let headers: Vec<(str, str)> = []
+    let size: u64 = 0
+    for line in lines[1..lines.len()] {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let (name, value) = (line[0..colon].trim(), line[colon + 1..line.len()].trim())
+        if std.text.eq_ignore_ascii_case(name, "content-length") { size = std.text.parse_u64(value) catch { std.Malformed { .. } | std.Overflow => return .None } }
+        headers.push((name, value))
+    }
+    let from = end + HEAD_END.len()
+    if got.len() < from + size { return .None }
+    .Some(Asked { id, method: first[0].clone(), url: first[1].clone(), headers, body: got[from..from + size].to_vec() })
+}
+
+priv fn end_of_head(got: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= got.len() {
+        if got[i] == '\r' && got[i + 1] == '\n' && got[i + 2] == '\r' && got[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn Inside.says(mut i: Inside, id: u64, given: lite.web.Response, cut: bool) needs { std.sys.Net } {
+    let .Some(k) = i.at(id) else { return } // it's gone
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${given.status} ${if given.status < 400 { "OK" } else { "No" }}\r\n")
+    for h in given.headers { out.push_str("${h.0}: ${h.1}\r\n") }
+    out.push_str("Content-Length: ${given.body.len()}\r\nConnection: close$HEAD_END")
+    out.push_bytes(given.body)
+    let size = if cut { out.len() - given.body.len() / 2 - 1 } else { out.len() }
+    sends(i.talks[k].fd, out.view_of()[0..size])
+    i.ends(k)
+}
+
+priv fn sends(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, bytes)?
+    } catch { std.sys.IoError { .. } => return } // whoever asked doesn't wait any more
+}

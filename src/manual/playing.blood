@@ -1,0 +1,239 @@
+/// A team on a shop, with real roles and scripted ones: in a case of one role only that one is real. All others are
+/// scripted (src/scripted), so it's the only one that costs anything, and what it gets to see is the same each time.
+namespace manual
+
+/// The recipes of a project need it in the image.
+pub const JUST: str = "apt-get update && apt-get install -y --no-install-recommends just && rm -rf /var/lib/apt/lists/*"
+
+pub fn just() -> Vec<str> { [JUST.clone()] }
+
+/// `folder`: where all of a run is. `real`: the provider of whoever is real, with its sign-in. `model` and `low`: its model
+/// for the work, and the one for decisions. `scripted`: the program of the others. `base`: of the image.
+pub struct Stage {
+    pub folder: str
+    pub swarm: str
+    pub real: projects.providers.Provider
+    pub secret: str
+    pub model: str = "sonnet medium"
+    pub low: str = "sonnet low"
+    pub scripted: str
+    pub program: Vec<str>
+    pub variables: Vec<(str, str)>
+    pub base: str = manual.shop.BASE
+    pub setup: Vec<str> = just()
+}
+
+pub const TEAM: [(str, str); 5] = [("Pam", "product_manager"), ("Dev", "dev_lead"), ("Quinn", "qa_lead"), ("Cy", "ci_agent"), ("Ada", "coder")]
+
+/// A provider whose agent is src/scripted/agent.blood. Its errors read like Claude's. `folder`: where its program is, and all
+/// that it writes for itself: `SCRIPTED` of the project's tools.
+pub fn scripted(name: str, folder: str) -> projects.providers.Provider {
+    // the CI agent's container has other package folders, and the one for questions to a model has none of a project
+    let either = "\"$folder/scripted\" \"$$SCRIPTED/scripted\""
+    let own = "export SCRIPTED=\"$${SCRIPTED:-$folder}\""
+    projects.providers.Provider {
+        name: name.clone()
+        models: ["one"]
+        efforts: ["low", "high"]
+        secret_variable: "SCRIPTED_SIGN_IN"
+        cheapest: projects.providers.Model { provider: name.clone(), name: "one", effort: .Some("low") }
+        starts: "sh -c '$own; exec \"$$(ls $either 2>/dev/null | head -n 1)\" agent'"
+    }
+}
+
+/// Puts that program there. `folder` as in `scripted`.
+pub fn puts(folder: str, program: str) needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.make_folders(folder)?
+    let to = std.path.join(folder, "scripted")
+    if !sys.exists(to) { sys.write_new(to, sys.read(program)?, 0o755)? }
+}
+
+// ---- a project ------------------------------------------------------------------------------------------------------
+
+/// Whoever uses Git on this machine, without its settings.
+priv fn owners_git(folder: str, words: Vec<str>) -> str needs { Runs } fails { Wrong } {
+    let all: Vec<str> = ["-c", "user.name=Owner", "-c", "user.email=owner@example.com"]
+    all.append_cloned(words)
+    git(folder, all)?
+}
+
+/// An ordinary repository, and the remote too: what is pushed there is in its files at once.
+pub fn project(folder: str, files: Vec<(str, str)>, message: str) needs { Runs, std.sys.Fs } fails { Wrong } {
+    try {
+        sys.make_folders(folder)?
+        let _ = owners_git(folder, ["init", "--quiet", "--initial-branch=main"])?
+        let _ = owners_git(folder, ["config", "receive.denyCurrentBranch", "updateInstead"])?
+        let _ = owners_git(folder, ["config", "daemon.receivepack", "true"])? // to this machine only
+        for (name, text) in files {
+            let file = std.path.join(folder, name)
+            sys.make_folders(std.path.parent(file) ?? folder)?
+            sys.write(file, std.bytes.of_str(text))?
+        }
+        let _ = owners_git(folder, ["add", "--all"])?
+        let _ = owners_git(folder, ["commit", "--quiet", "-m", message.clone()])?
+    } catch { std.sys.IoError { path, kind } => fail no("$path: $kind"), _ => ? }
+}
+
+/// The settings of a shop at this address. `is_real`: which roles are. `decides`: a real model decides too.
+priv fn Stage.settings(s: Stage, address: str, is_real: Vec<str>, decides: bool) -> str {
+    let people = ""
+    for (name, role) in TEAM {
+        let (provider, model) = if is_real.contains(role) { (s.real.name.clone(), s.model.clone()) } else { ("scripted", "one") }
+        people.push("  - {name: $name, role: $role, provider: $provider, model: $model}\n")
+    }
+    let (usual, low) = if decides { (s.real.name.clone(), s.low.clone()) } else { ("scripted", "one low") }
+    let lines: Vec<str> = [
+        "repositories: [{name: shop, address: '$address', branch: main}]", "author: {name: Olive Owner, address: olive@example.com}"
+        "default_provider: $usual", "transitions: $low", "providers: {}", "protected: [${manual.shop.PAGE}]"
+        "channels: {product: [Pam], dev: [Dev, Ada, Quinn, Cy]}", "employees:"
+    ]
+    "${std.text.join(lines, "\n")}\n$people"
+}
+
+/// The settings of all projects: a real model answers in `#help` and imports.
+fn Stage.shared(s: Stage) -> str { "importer: {provider: ${s.real.name}, model: ${s.model}}\nassistant: {provider: ${s.real.name}, model: ${s.model}}\n" }
+
+fn Stage.tools(s: Stage) -> str {
+    "tools: {base: '${s.base}', setup: [${std.text.join([std.json.encode(one) for one in s.setup], ", ")}], caches: {SCRIPTED: scripted}}\n"
+}
+
+/// The name of a case as that of a folder.
+fn as_folder(name: str) -> str { name.replace(" ", "-").replace("'", "").replace("#", "").replace(",", "") }
+
+/// Plays this in a swarm on the shop, from its start to its end.
+pub fn Stage.plays(s: Stage, name: str, is_real: Vec<str>, decides: bool) needs { Ground } fails { Wrong } {
+    let folder = std.path.join(s.folder, as_folder(name))
+    let shop = std.path.join(folder, "shop")
+    let files = manual.shop.files()
+    files.push(("swarm.yaml", "check: {}\nverify: {}\n${s.tools()}"))
+    project(shop, files, "a shop")?
+    let daemon = Daemon.serves(folder)?
+    defer daemon.close()
+    let home = sys.Home.new(std.path.join(folder, "home"), s.swarm) catch { sys.BadName { why } => fail no(why) }
+    let its = home.project("shop")
+    try {
+        let _ = home.create(s.shared())?
+        projects.settings.write_project(its, s.settings(daemon.address(shop), is_real, decides), .Some(s.tools()), [])?
+        for caches in [its.caches(), its.ci_caches(), std.path.join(home.trials(), "cache")] { puts(std.path.join(caches, "scripted"), s.scripted)? }
+    } catch { std.sys.IoError { path, kind } => fail no("$path: $kind") }
+    saves(home, "scripted", "a sign-in of nobody", true)?
+    saves(home, s.real.name, s.secret, false)?
+    let given = Given {
+        home: home.clone(), project: "shop", providers: [scripted("scripted", std.path.join(its.caches(), "scripted")), s.real.clone()], program: s.program.clone()
+        holder: "a case of `just e2e-tests`", variables: s.variables.clone(), secret: .Some((s.real.name.clone(), s.secret.clone()))
+    }
+    defer s.puts_away(home)
+    let _ = given.plays(.Case(manual.cases.Case { name: name.clone(), shop: shop.clone(), provider: s.real.name.clone(), model: s.model.clone() }))?
+}
+
+/// Nobody uses its images again.
+fn Stage.puts_away(s: Stage, home: sys.Home) needs { run.Docker } {
+    let _ = run.Docker.remove_images(run.Whose { swarm: home.name.clone() }) catch { run.ContainersFailed { .. } => Vec<str>.new() }
+}
+
+// ---- you and the others ---------------------------------------------------------------------------------------------
+
+/// In the chat, as `swarmcafe chat write` does: `#general`, `#12` for ticket 12, or `42` for that thread.
+pub fn Table.you(t: Table, place: str, text: str) needs { Plays } fails { Wrong } {
+    let id = id()
+    let post = chat.Given.Post(chat.Post { id: id.clone(), author: core.HUMAN.clone(), place: t.place(place)?, text: text.clone() })
+    projects.letters.put(t.home.chat(), projects.letters.packed(post, false), id) catch { std.sys.IoError { path, kind } => fail no("$path: $kind") }
+}
+
+pub fn Table.place(t: Table, place: str) -> core.Place needs { lite.Sqlite } fails { Wrong } {
+    if !place.starts_with("#") {
+        let number = std.num.parse_i64(place) ?? 0
+        return core.Place { channel: .Some(t.texts("SELECT channel FROM chat_message WHERE id = ?", [.Int(number)])?[0].clone()), thread: .Some(number) }
+    }
+    let name = place[1..place.len()].clone()
+    let number: Option<i64> = try std.num.parse_i64(name)
+    if number is .Some(_) { core.Place { ticket: number } } else { core.Place { channel: .Some(name) } }
+}
+
+/// Who wrote what there, the first message first.
+pub fn Table.said(t: Table, place: str) -> Vec<(str, str)> needs { lite.Sqlite } fails { Wrong } {
+    let at = t.place(place)?
+    let all = chat.reading.messages(t.c.store.db, at) catch { lite.Refused { why, .. } => fail no(why) }
+    [(one.author.clone(), one.text.clone()) for one in all]
+}
+
+pub fn Table.epics(t: Table) -> Vec<i64> needs { lite.Sqlite } fails { Wrong } { t.numbers("SELECT id FROM ticket WHERE level = 'epic' ORDER BY id", [])? }
+
+pub fn Table.stories(t: Table, epic: i64) -> Vec<i64> needs { lite.Sqlite } fails { Wrong } { t.numbers("SELECT id FROM ticket WHERE parent = ? ORDER BY id", [.Int(epic)])? }
+
+/// What this role does for a ticket, without anything about it in the ticket's text.
+pub fn Table.script(t: Table, role: str, ticket: i64, lines: str) needs { sys.Linux, std.sys.Fs } fails { Wrong } {
+    for caches in [t.home.caches(), t.home.ci_caches()] {
+        sys.write(std.path.join(caches, "scripted/script-$ticket-$role"), std.bytes.of_str(lines)) catch { std.sys.IoError { path, kind } => fail no("$path: $kind") }
+    }
+}
+
+/// An epic in Backlog that waits for your yes, and its stories.
+pub fn Table.written(mut t: Table, title: str, text: str, stories: Vec<core.StoryText>) -> (i64, Vec<i64>) needs { Plays } fails { Wrong } {
+    let event = t.hands(.WriteEpic(core.WriteEpic { id: id(), title: title.clone(), text: text.clone(), stories: stories.clone(), approval: t.settings.approval }))?
+    t.quiet()?
+    let epic = t.created(event)?[0]
+    (epic, t.stories(epic)?)
+}
+
+/// One that you've agreed to and that has started. No agent did that.
+pub fn Table.begun(mut t: Table, title: str, text: str, stories: Vec<core.StoryText>) -> (i64, Vec<i64>) needs { Plays } fails { Wrong } {
+    let (epic, its) = t.written(title, text, stories)?
+    t.begins(epic)?
+    (epic, its)
+}
+
+/// Gives back their numbers.
+pub fn Table.planned(mut t: Table, story: i64, tasks: Vec<core.TaskPlan>) -> Vec<i64> needs { Plays } fails { Wrong } {
+    let event = t.hands(.Plan(core.Plan { id: id(), ticket: story, tasks: tasks.clone() }))?
+    t.quiet()?
+    t.created(event)?
+}
+
+// ---- what there is --------------------------------------------------------------------------------------------------
+
+/// How the runs of this role for a ticket ended. Empty: it's going on.
+pub fn Table.ends(t: Table, ticket: i64, role: str) -> Vec<str> needs { lite.Sqlite } fails { Wrong } {
+    t.texts("SELECT coalesce(how, '') FROM run WHERE ticket = ? AND role = ? ORDER BY id", [.Int(ticket), .Text(role.clone())])?
+}
+
+/// The transitions it took.
+pub fn Table.moves(t: Table, ticket: i64) -> Vec<str> needs { lite.Sqlite } fails { Wrong } { t.texts("SELECT name FROM move WHERE ticket = ? ORDER BY step", [.Int(ticket)])? }
+
+/// What the last run of a coder for the ticket wrote down.
+pub fn Table.record(t: Table, ticket: i64) -> str needs { lite.Sqlite, std.sys.Fs } fails { Wrong } {
+    let files = t.texts("SELECT file FROM run WHERE ticket = ? AND role = 'coder' ORDER BY id DESC LIMIT 1", [.Int(ticket)])?
+    if files.is_empty() { "" } else { sys.read_text(files[0]) ?? "" }
+}
+
+/// What this role found: the ticket that each is on, and all that it says.
+pub fn Table.findings(t: Table, role: str) -> Vec<(i64, str)> needs { lite.Sqlite } fails { Wrong } {
+    let sql = "SELECT f.ticket, f.what || char(10) || f.place || char(10) || f.fix FROM finding f JOIN result r ON r.id = f.event WHERE r.role = ? ORDER BY f.id"
+    [(row.int(0), row.text(1)) for row in t.rows(sql, [.Text(role.clone())])?]
+}
+
+/// Nobody has asked you anything, or passed it on to you.
+pub fn Table.never_asks_you(t: Table) needs { lite.Sqlite } fails { Wrong } {
+    let asked = t.texts("SELECT text FROM result WHERE kind = 'question' AND asked = ?", [.Text(core.OWNER.clone())])?
+    asked.append_move(t.texts("SELECT text FROM passed_on WHERE to_role = ?", [.Text(core.OWNER.clone())])?)
+    sure(asked.is_empty(), "you were asked: ${std.text.join(asked, "\n")}")?
+}
+
+/// What the first run of this role for the ticket was for. None: it's one in the chat.
+pub fn Table.until_handed_in(mut t: Table, role: str, ticket: Option<i64>) needs { Plays } fails { Wrong } {
+    let sql = "SELECT how, file FROM run WHERE role = ? AND ticket IS ? ORDER BY id LIMIT 1"
+    let given: Vec<lite.Val> = [.Text(role.clone()), chat.reading.maybe(ticket)]
+    t.until("the $role hands in", MINUTES) { mut t => try {
+        let rows = t.rows(sql, given)?
+        !rows.is_empty() && rows[0].maybe_text(0).is_some()
+    } }?
+    let row = t.rows(sql, given)?
+    sure(row[0].text(0) == "handed_in", "the run of the $role ended with ${row[0].text(0)}: ${row[0].text(1)}")?
+}
+
+/// What a real agent may take for one thing.
+pub const MINUTES: i64 = 20
+
+pub fn Table.until_state(mut t: Table, ticket: i64, state: str, minutes: i64) needs { Plays } fails { Wrong } {
+    t.until("ticket $ticket is $state", minutes) { mut t => try { t.state(ticket)? == state } }?
+}

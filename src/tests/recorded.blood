@@ -1,0 +1,396 @@
+/// The decisions that the first version of the swarm made when it was recorded.
+namespace tests.recorded
+
+pub struct Decision { pub facts: flow.Facts, pub outcome: Outcome }
+
+pub struct Outcome {
+    /// None: nothing applied. `clash`: several did, and nothing said which comes first.
+    pub taken: Option<str>
+    /// Where it leads, or `back` to the state the ticket came from. Empty when nothing was taken.
+    pub to: str
+    pub effects: Vec<str>
+    pub new_visit: bool
+    /// Empty when something was taken.
+    pub waits_for: str
+    pub asked: Vec<(str, flow.Answer)>
+}
+
+/// Every one of them whose number leaves `rest` when it's divided by `parts`, so that several tests share them.
+pub fn part(rest: u64, parts: u64) -> Vec<Decision> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let all = lines("decisions.jsonl.gz")?
+    [decision(std.json.Cursor.new(std.bytes.of_str(all[i])))? for i in 0..all.len() if i % parts == rest]
+}
+
+/// Those that took a transition with this name.
+pub fn that_took(name: str) -> Vec<Decision> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let all = lines("decisions.jsonl.gz")?
+    [decision(std.json.Cursor.new(std.bytes.of_str(line)))? for line in all if line.contains("\"taken\": \"$name\"")]
+}
+
+/// What the recorded decisions show of the transitions, each as `epic ci: merged`.
+pub struct Seen {
+    pub taken: Set<str>
+    pub not_applying: Set<str>
+    /// Two that applied at the same time: the state, such as `epic ci`, and both names.
+    pub together: Set<(str, str, str)>
+}
+
+/// Of all of them. It reads no more of a decision than that.
+pub fn seen() -> Seen needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let found = Seen { taken: Set.new(), not_applying: Set.new(), together: Set.new() }
+    for line in lines("decisions.jsonl.gz")? {
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes)
+        let its = c.field("facts")?.field("ticket")?.as_i64()?
+        let tickets = c.field("facts")?.field("tickets")?
+        let place = ""
+        while tickets.next_elem()? is .Some(one) {
+            if one.field("id")?.as_i64()? == its { place = "${one.str_or("level", "")?} ${one.str_or("state", "")?}" }
+        }
+        if c.opt_str("taken")? is .Some(name) { found.taken.insert("$place: $name") }
+        let applying: Vec<str> = []
+        let answers = c.field("asked")?
+        while answers.next_field()? is .Some(one) {
+            let applies = one.value.index(0)?
+            if applies.kind()? is .Null { continue }
+            let name = one.key_str()?
+            if applies.as_bool()? {
+                for other in applying { found.together.insert((place.clone(), other.clone(), name.clone())) }
+                applying.push(name)
+            } else {
+                found.not_applying.insert("$place: $name")
+            }
+        }
+    }
+    found
+}
+
+fn lines(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.compress.gzip.Error
+} {
+    let file = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/tests/$name")
+    std.compress.gzip.decompress(std.sys.Fs.read(file)?, 100_000_000)?.to_str()?.lines()
+}
+
+fn decision(c: std.json.Cursor) -> Decision fails { std.json.Bad } {
+    Decision { facts: facts(c.field("facts")?)?, outcome: outcome(c)? }
+}
+
+fn outcome(c: std.json.Cursor) -> Outcome fails { std.json.Bad } {
+    let asked: Vec<(str, flow.Answer)> = []
+    let answers = c.field("asked")?
+    while answers.next_field()? is .Some(one) {
+        let applies = one.value.index(0)?
+        let said: Option<bool> = if applies.kind()? is .Null { .None } else { .Some(applies.as_bool()?) }
+        asked.push((one.key_str()?, flow.Answer { applies: said, reason: one.value.index(1)?.as_str()? }))
+    }
+    Outcome {
+        taken: c.opt_str("taken")?
+        to: c.str_or("to", "")?
+        effects: texts(c, "effects")?
+        new_visit: c.bool_or("new_visit", false)?
+        waits_for: c.str_or("waits_for", "")?
+        asked
+    }
+}
+
+/// What `tests/support/every_case.py` wrote down.
+pub struct Cases<O> {
+    /// Each with its name, and facts that are empty but for it.
+    priv parts: Vec<(str, flow.Facts)>
+    pub outcomes: Vec<O>
+    /// The number of its outcome, and those of its parts.
+    priv cases: Vec<str>
+}
+
+pub fn cases() -> Cases<Outcome> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} { cases_of("cases.txt.gz") { one => outcome(one)? }? }
+
+/// What the next merge of an epic still needs, and what it needs once it's in main.
+pub struct Needs { pub missing: Option<str>, pub landed: Option<str> }
+
+pub fn merges() -> Cases<Needs> needs { std.sys.Env, std.sys.Fs } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} { cases_of("merges.txt.gz") { one => Needs { missing: one.opt_str("missing")?, landed: one.opt_str("landed")? } }? }
+
+fn cases_of<O>(file: str, read: std.json.Cursor -> O fails E) -> Cases<O> needs { std.sys.Env, std.sys.Fs } fails {
+    E
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let all = Cases<O> { parts: [], outcomes: [], cases: [] }
+    let place: u64 = 0
+    for line in lines(file)? {
+        if line.is_empty() {
+            place += 1
+        } else if place == 0 {
+            let c = std.json.Cursor.new(std.bytes.of_str(line))
+            let fields = c
+            let .Some(one) = fields.next_field()? else { continue }
+            all.parts.push((one.key_str()?, facts(c)?))
+        } else if place == 1 {
+            all.outcomes.push(read(std.json.Cursor.new(std.bytes.of_str(line)))?)
+        } else {
+            all.cases.push(line.clone())
+        }
+    }
+    all
+}
+
+pub fn Cases.len<O>(all: Cases<O>) -> u64 { all.cases.len() }
+
+/// The facts of a case, and the number of its outcome.
+pub fn Cases.at<O>(all: Cases<O>, i: u64) -> (flow.Facts, u64) {
+    let f = flow.Facts { ticket: only(0), tickets: [] }
+    let its: i64 = 0
+    let outcome: Option<u64> = .None
+    for number in all.cases[i].split(" ") {
+        let n = std.num.parse_u64(number) ?? 0
+        if outcome.is_none() {
+            outcome = .Some(n)
+            continue
+        }
+        let one = all.parts[n].1
+        match all.parts[n].0 {
+            "tickets" => f.tickets = one.tickets.clone()
+            "ticket" => its = one.ticket.id
+            "results" => f.results = one.results.clone()
+            "question" => f.question = one.question.clone()
+            "passed_on" => f.passed_on = one.passed_on
+            "replies" => f.replies = one.replies.clone()
+            "requests" => f.requests = one.requests.clone()
+            "reviews" => f.reviews = one.reviews.clone()
+            "wanted" => f.wanted = one.wanted.clone()
+            "interference" => f.interference = one.interference.clone()
+            "merged_by_hand" => f.merged_by_hand = one.merged_by_hand.clone()
+            "merge_begun" => f.merge_begun = one.merge_begun
+            "merging" => f.merging = one.merging
+            "findings" => f.findings = one.findings.clone()
+            "judgement" => f.judgement = one.judgement.clone()
+            "passed" => f.passed = one.passed.clone()
+            "on_merge_request" => f.on_merge_request = one.on_merge_request.clone()
+            "missing" => f.missing = one.missing.clone()
+            "cancelling" => f.cancelling = one.cancelling.clone()
+            "answered" => f.answered = one.answered.clone()
+            "worker" => f.worker = one.worker.clone()
+            "main" => f.main = one.main.clone()
+            "tested_too" => f.tested_too = one.tested_too.clone()
+            "in_main" => f.in_main = one.in_main.clone()
+            "in_order" => f.in_order = one.in_order.clone()
+            "unmerged" => f.unmerged = one.unmerged.clone()
+            "at_once" => f.at_once = one.at_once
+            "import_first" => f.import_first = one.import_first
+            "written" => f.written = one.written
+            "answers" => f.answers = one.answers.clone()
+            "counts" => f.counts = one.counts
+            name => assert "a part that this test knows" == name
+        }
+    }
+    f.ticket = f.at(its).to_owned()
+    (f, outcome ?? 0)
+}
+
+/// The elements of a list, read one by one, or none when it isn't there.
+fn each<T>(c: std.json.Cursor, key: str, read: std.json.Cursor -> T fails E) -> Vec<T> fails { E, std.json.Bad } {
+    let found: Vec<T> = []
+    let .Some(all) = c.opt_field(key)? else { return found }
+    while all.next_elem()? is .Some(one) { found.push(read(one)?) }
+    found
+}
+
+fn texts(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } { each(c, key) { one => one.as_str()? }? }
+
+fn numbers(c: std.json.Cursor, key: str) -> Vec<i64> fails { std.json.Bad } { each(c, key) { one => one.as_i64()? }? }
+
+/// A ticket of which nothing is known but its number.
+fn only(id: i64) -> flow.Ticket { flow.Ticket { id, level: .Task, epic: 0, state: .Ready, visit: 0, step: 0, entered: 0, version: 0 } }
+
+fn facts(c: std.json.Cursor) -> flow.Facts fails { std.json.Bad } {
+    let tickets = each(c, "tickets") { one => ticket(one)? }?
+    let its = c.i64_or("ticket", 0)?
+    let f = flow.Facts { ticket: only(its), tickets }
+    f.ticket = f.at(its).to_owned()
+    f.results = each(c, "results") { one => result(one)? }?
+    if c.opt_field("question")? is .Some(one) { f.question = .Some(result(one)?) }
+    f.passed_on = c.bool_or("passed_on", false)?
+    f.replies = each(c, "replies") { one => result(one)? }?
+    f.requests = each(c, "requests") { one => flow.Request { id: one.index(0)?.as_i64()?, text: one.index(1)?.as_str()? } }?
+    f.small = numbers(c, "small")?
+    f.reviews = each(c, "reviews") { one => review(one)? }?
+    f.wanted = each(c, "wanted") { one => wanted(one)? }?
+    f.interference = each(c, "interference") { one => interference(one)? }?
+    f.merged_by_hand = c.opt_str("merged_by_hand")?
+    f.merge_begun = c.bool_or("merge_begun", false)?
+    f.merging = c.bool_or("merging", false)?
+    f.findings = each(c, "findings") { one => finding(one)? }?
+    if c.opt_field("judgement")? is .Some(one) {
+        f.judgement = .Some(flow.Judgement { review: one.i64_or("review", 0)?, found: numbers(one, "found")? })
+    }
+    if c.opt_field("passed")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(one) { f.passed.insert(one.key_str()?, result(one.value)?) }
+    }
+    if c.opt_field("on_merge_request")? is .Some(one) { f.on_merge_request = .Some(result(one)?) }
+    f.missing = c.opt_str("missing")?
+    f.cancelling = numbers(c, "cancelling")?
+    f.answered = numbers(c, "answered")?
+    f.asks_you = numbers(c, "asks_you")?
+    f.worker = c.opt_str("worker")?
+    f.main = c.opt_str("main")?
+    f.tested_too = texts(c, "tested_too")?
+    f.planned_merges = numbers(c, "planned_merges")?
+    f.in_main = texts(c, "in_main")?
+    f.in_order = texts(c, "in_order")?
+    f.unmerged = texts(c, "unmerged")?
+    f.ever_merged = texts(c, "ever_merged")?
+    f.at_once = c.bool_or("at_once", false)?
+    f.import_first = c.opt_i64("import_first")?
+    f.about = c.i64_or("about", 0)?
+    f.written = c.i64_or("written", 0)?
+    if c.opt_field("answers")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(one) { f.answers.insert(one.key_str()?, one.value.as_bool()?) }
+    }
+    if c.opt_field("counts")? is .Some(one) {
+        f.counts = flow.Counts {
+            tries: one.i64_or("tries", 0)?
+            merges: one.i64_or("merges", 0)?
+            checks: one.i64_or("checks", 0)?
+            reviews: one.i64_or("reviews", 0)?
+            follow_ups: one.i64_or("follow_ups", 0)?
+        }
+    }
+    f
+}
+
+fn ticket(c: std.json.Cursor) -> flow.Ticket fails { std.json.Bad } {
+    let came_from: Option<flow.State> = .None
+    if c.opt_str("came_from")? is .Some(word) { came_from = .Some(state(word)) }
+    flow.Ticket {
+        id: c.field("id")?.as_i64()?
+        level: match c.str_or("level", "")? { "epic" => .Epic, "story" => .Story, _ => .Task }
+        parent: c.opt_i64("parent")?
+        epic: c.field("epic")?.as_i64()?
+        state: state(c.str_or("state", "")?)
+        came_from
+        blocked_by: c.opt_str("blocked_by")?
+        question: c.opt_i64("question")?
+        visit: c.i64_or("visit", 0)?
+        step: c.i64_or("step", 0)?
+        entered: c.i64_or("entered", 0)?
+        priority: c.i64_or("priority", 0)?
+        from_improvement: c.bool_or("from_improvement", false)?
+        approval: match c.str_or("approval", "none")? { "owner" => .Owner, "merge_request" => .MergeRequest, _ => .Nobody }
+        turn: c.bool_or("turn", false)?
+        requires_ci: c.bool_or("requires_ci", false)?
+        version: c.i64_or("version", 0)?
+        agreed: c.bool_or("agreed", false)?
+        rules: numbers(c, "rules")?
+        builds_on: numbers(c, "builds_on")?
+        covers: numbers(c, "covers")?
+        fixes: numbers(c, "fixes")?
+        kind: match c.str_or("kind", "work")? { "merge" => .Merge, "wait" => .Wait, "change" => .Change, _ => .Work }
+        repository: c.str_or("repository", "")?
+    }
+}
+
+pub fn state(word: str) -> flow.State {
+    match word {
+        "backlog" => .Backlog
+        "ready" => .Ready
+        "in_progress" => .InProgress
+        "product_review" => .ProductReview
+        "code_review" => .CodeReview
+        "qa_review" => .QaReview
+        "ci" => .Ci
+        "release" => .Release
+        "blocked" => .Blocked
+        "done" => .Done
+        _ => .Cancelled
+    }
+}
+
+fn size(word: str) -> flow.Size { match word { "small" => .Small, "large" => .Large, _ => .Unclear } }
+
+fn result(c: std.json.Cursor) -> flow.Result fails { std.json.Bad } {
+    flow.Result {
+        id: c.field("id")?.as_i64()?
+        kind: c.str_or("kind", "")?
+        version: c.opt_i64("version")?
+        role: c.opt_str("role")?
+        ok: c.opt_bool("ok")?
+        sha: c.opt_str("sha")?
+        base: c.opt_str("base")?
+        text: c.opt_str("text")?
+        asked: c.opt_str("asked")?
+        question: c.opt_i64("question")?
+        place: c.opt_str("place")?
+        needs_plan: c.bool_or("needs_plan", false)?
+    }
+}
+
+fn review(c: std.json.Cursor) -> flow.ChangeReview fails { std.json.Bad } {
+    let its: Option<flow.Size> = .None
+    if c.opt_str("size")? is .Some(word) { its = .Some(size(word)) }
+    flow.ChangeReview { id: c.i64_or("id", 0)?, author: c.str_or("author", "")?, text: c.str_or("text", "")?, size: its }
+}
+
+fn wanted(c: std.json.Cursor) -> flow.WantedChange fails { std.json.Bad } {
+    flow.WantedChange {
+        id: c.i64_or("id", 0)?
+        author: c.str_or("author", "")?
+        text: c.str_or("text", "")?
+        size: size(c.str_or("size", "")?)
+        asked: c.bool_or("asked", false)?
+        decided: c.opt_i64("decided")?
+        repository: c.opt_str("repository")?
+    }
+}
+
+fn interference(c: std.json.Cursor) -> flow.Interference fails { std.json.Bad } {
+    flow.Interference {
+        id: c.i64_or("id", 0)?
+        what: c.str_or("what", "")?
+        by: c.str_or("by", "")?
+        commits: texts(c, "commits")?
+        asked: c.bool_or("asked", false)?
+        repository: c.opt_str("repository")?
+    }
+}
+
+fn finding(c: std.json.Cursor) -> flow.Finding fails { std.json.Bad } {
+    flow.Finding {
+        id: c.i64_or("id", 0)?
+        ticket: c.i64_or("ticket", 0)?
+        text: c.str_or("text", "")?
+        lost: c.bool_or("lost", false)?
+        unsolved: c.bool_or("unsolved", false)?
+        repository: c.opt_str("repository")?
+    }
+}

@@ -1,0 +1,358 @@
+/// The server of the review page: what it answers and refuses, asked without a connection, and as a process of its own.
+namespace tests.tools_review_server
+
+const PORT: u16 = 4711
+
+/// Two screens are open: button--main and sidebar--empty.
+priv fn judged(folder: str) -> tests.tools_reviews.Repo needs { tools.Machine } fails { tools.Failed } {
+    let r = tests.tools_reviews.Repo.create(folder)?
+    r.draw("button--main", "ours")?
+    r.draw("sidebar--empty", "ours too")?
+    r.judge()?
+    r
+}
+
+/// The page and the Storybook, and beside them what nobody may get.
+priv fn served(folder: str, r: tests.tools_reviews.Repo) -> tools.review_server.Served needs { tools.Machine } fails { tools.Failed } {
+    for one in [("page", "the page"), ("storybook", "the Storybook")] {
+        tools.make_folders(std.path.join(folder, one.0))?
+        tools.write(std.path.join(folder, "${one.0}/index.html"), one.1)?
+        tools.write(std.path.join(folder, "${one.0}/app.js"), "1")?
+    }
+    tools.write(std.path.join(folder, "secret.txt"), "secret")?
+    sys.make_link(std.path.join(folder, "secret.txt"), std.path.join(folder, "page/link.txt")) catch { e => fail tools.failed(e) }
+    tools.review_server.Served { folder: tools.reviews.current(r.root)?, page: std.path.join(folder, "page"), storybook: std.path.join(folder, "storybook"), port: PORT }
+}
+
+/// The status and what is said, with these headers beside `Host`.
+priv fn ask(s: tools.review_server.Served, method: str, url: str, body: str = "", headers: Vec<(str, str)> = []) -> (u64, str) needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<(str, str)> = headers.clone()
+    if !all.any({ one => one.0 == "Host" }) { all.push(("Host", "localhost:$PORT")) }
+    let said = tools.review_server.answer(s, lite.serve.Asked { id: 1, method: method.clone(), url: url.clone(), headers: all, body: std.bytes.of_str(body) })?
+    (said.status, std.text.from_utf8_lossy(said.body))
+}
+
+priv fn pair(story: str, before: str, after: str) -> str { "{\"story\": \"$story\", \"before\": $before, \"after\": $after}" }
+
+priv fn named(look: str) -> str { "\"${tests.tools_reviews.name_of(look)}\"" }
+
+priv fn button() -> str { pair("button--main", named("button--main on main"), named("ours")) }
+
+priv fn sidebar() -> str { pair("sidebar--empty", named("sidebar--empty on main"), named("ours too")) }
+
+const APPROVED: str = "{\"answer\": \"approved\", \"comment\": \"\", \"group\": null}"
+
+priv fn body(screens: str, answer: str = APPROVED) -> str { "{\"screens\": [$screens], \"answer\": $answer}" }
+
+/// The answers of both screens, as JSON.
+priv fn answers(s: tools.review_server.Served) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    [tools.json.line(tools.json.field(one, "answer")) for one in tools.json.list(tools.json.parse(ask(s, "GET", "/api/review")?.1)?, "screens")]
+}
+
+@tag("slow")
+test "another host and another website are refused" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = served(folder, judged(folder)?)?
+            for host in ["evil.example", "evil.example:$PORT", "localhost", "localhost:1", "0.0.0.0:$PORT"] {
+                assert ask(s, "GET", "/api/review", "", [("Host", host.clone())])?.0 == 403
+            }
+            for origin in ["https://evil.example", "http://localhost:1", "https://localhost:$PORT", "null"] {
+                for one in [("GET", "/api/review"), ("PUT", "/api/answers"), ("POST", "/api/done")] {
+                    assert ask(s, one.0, one.1, body(button()), [("Origin", origin.clone())])?.0 == 403
+                }
+            }
+            assert answers(s)? == ["null", "null"]
+            // browsers send no Origin for these
+            for one in [("no-cors", "image"), ("navigate", "iframe"), ("cors", "empty"), ("no-cors", "document")] {
+                let headers: Vec<(str, str)> = [("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", one.0.clone()), ("Sec-Fetch-Dest", one.1.clone())]
+                for path in ["/", "/api/review", "/pictures/${tests.tools_reviews.name_of("ours")}.png"] { assert ask(s, "GET", path, "", headers)?.0 == 403 }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a link on another website opens the page, and the page itself is not refused" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = served(folder, judged(folder)?)?
+            assert ask(s, "GET", "/", "", [("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "document")])? == (200, "the page")
+            for site in ["same-origin", "none"] {
+                let headers: Vec<(str, str)> = [("Sec-Fetch-Site", site.clone()), ("Sec-Fetch-Mode", "no-cors"), ("Sec-Fetch-Dest", "image")]
+                assert ask(s, "GET", "/pictures/${tests.tools_reviews.name_of("ours")}.png", "", headers)?.0 == 200
+            }
+            for name in ["localhost", "127.0.0.1"] {
+                assert ask(s, "PUT", "/api/answers", body(button()), [("Host", "$name:$PORT"), ("Origin", "http://$name:$PORT")])?.0 == 200
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "it delivers the page, the Storybook and the pictures, and nothing else" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = served(folder, judged(folder)?)?
+            for path in ["/", "/?a=b", "/index.html"] { assert ask(s, "GET", path)? == (200, "the page") }
+            for path in ["/storybook/", "/storybook/index.html?path=/story/button--main"] { assert ask(s, "GET", path)? == (200, "the Storybook") }
+            let picture = "/pictures/${tests.tools_reviews.name_of("ours")}.png"
+            assert ask(s, "GET", picture)? == (200, "PNG ours\n")
+            let kinds: Vec<str> = []
+            for path in ["/", "/app.js", picture.clone(), "/api/review"] {
+                let asked = lite.serve.Asked { id: 1, method: "GET", url: path.clone(), headers: [("host", "localhost:$PORT")], body: [] }
+                kinds.push(tools.review_server.answer(s, asked)?.kind.clone())
+            }
+            assert kinds == ["text/html; charset=utf-8", "text/javascript; charset=utf-8", "image/png", "application/json"]
+            let others: Vec<str> = [
+                "/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/storybook/../../secret.txt", "/storybook/%2e%2e/%2e%2e/secret.txt"
+                "/pictures/../round.json", "/pictures/..%2Fround.json", "/pictures/round.png", "//etc/passwd", "/%2Fetc/passwd", "/link.txt", "/a%00b"
+                "/storybook/gone.js", "/api/gone"
+            ]
+            for path in others { assert ask(s, "GET", path)?.0 == 404 }
+            assert ask(s, "PUT", "/api/gone")?.0 == 404 && ask(s, "POST", "/api/answers")?.0 == 404
+            assert ask(s, "DELETE", "/")?.0 == 501 && ask(s, "PUT", "/api/answers", " ".repeat(1000001))?.0 == 413
+        }?
+    }
+}
+
+@tag("slow")
+test "answers are saved and taken back" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = served(folder, judged(folder)?)?
+            let comment = "{\"answer\": \"commented\", \"comment\": \"<b>Too dark</b>\", \"group\": \"Accent\"}"
+            assert ask(s, "PUT", "/api/answers", body("${button()}, ${sidebar()}", comment))? == (200, "{}")
+            assert answers(s)? == [comment.clone(), comment.clone()]
+            assert ask(s, "PUT", "/api/answers", body(button(), "null"))?.0 == 200
+            assert answers(s)? == ["null", comment]
+        }?
+    }
+}
+
+@tag("slow")
+test "an answer that makes no sense, or is for other pictures, saves nothing" {
+    let no_answers: Vec<str> = [
+        "{", "[]", "{\"stories\": [\"button--main\"], \"answer\": $APPROVED}", "{\"screens\": ${button()}, \"answer\": $APPROVED}", body("")
+        body("\"button--main\""), body("{\"story\": \"button--main\", \"after\": ${named("ours")}}"), body(pair("button--main", "1", named("ours")))
+        "{\"screens\": [${button()}]}", body(button(), "\"approved\""), body(button(), APPROVED.replace("approved", "maybe"))
+        body(button(), APPROVED.replace("null", "1")), body(button(), "{\"answer\": \"commented\", \"comment\": \" \", \"group\": null}")
+    ]
+    let others: Vec<str> = [
+        pair("sidebar--empty", named("sidebar--empty on main"), named("before it changed")), pair("sidebar--empty", "null", named("ours too"))
+        pair("sidebar--empty", named("sidebar--empty on main"), "null"), pair("button--plain", "null", named("ours"))
+    ]
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = served(folder, judged(folder)?)?
+            for one in no_answers {
+                let (status, said) = ask(s, "PUT", "/api/answers", one)?
+                assert status == 400 && !tools.json.text(tools.json.parse(said)?, "error").is_empty()
+            }
+            for one in others {
+                let (status, said) = ask(s, "PUT", "/api/answers", body("${button()}, $one"))?
+                assert status == 409 && !tools.json.text(tools.json.parse(said)?, "error").is_empty() && said.contains("\"done\": false")
+            }
+            assert answers(s)? == ["null", "null"]
+        }?
+    }
+}
+
+@tag("slow")
+test "done is refused while a screen is open, and an answer after it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = served(folder, judged(folder)?)?
+            assert ask(s, "PUT", "/api/answers", body(button()))?.0 == 200
+            assert ask(s, "POST", "/api/done")? == (409, "{\"open\": [\"sidebar--empty\"]}")
+            assert ask(s, "PUT", "/api/answers", body(sidebar()))?.0 == 200
+            assert ask(s, "POST", "/api/done")? == (200, "{\"open\": []}")
+            let (status, said) = ask(s, "PUT", "/api/answers", body(button(), "null"))?
+            assert status == 409 && said.contains("\"done\": true") && ask(s, "GET", "/api/review")?.1.contains("\"finished\": true")
+            assert answers(s)? == [APPROVED, APPROVED]
+        }?
+    }
+}
+
+// ---- as a process of its own ----------------------------------------------------------------------------------------
+
+/// A port that no server of another test takes: those begin elsewhere.
+priv fn free_port() -> u16 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let one = lite.serve.open()?
+    let port = one.port
+    one.close()
+    port
+}
+
+/// Ends the server when the test is over, however it ends.
+priv fn stopped(r: tests.tools_reviews.Repo) needs { tools.Machine } { let _ = try tools.review_server.stop(r.root) }
+
+priv fn request(served: std.json.Value, method: str, path: str, body: str = "") -> (u64, str) needs { lite.web.Curl } fails { lite.web.NoAnswer } {
+    let its = lite.web.ask(lite.web.Request { method: method.clone(), url: "${tools.json.text(served, "url")}$path", body: std.bytes.of_str(body), authorities: "" })?
+    (its.status, std.text.from_utf8_lossy(its.body))
+}
+
+priv fn state(r: tests.tools_reviews.Repo) -> str needs { tools.Machine } fails { tools.Failed } { tools.json.line(tools.reviews.status(r.root)?) }
+
+/// Until it says this, for 20 seconds at most.
+priv fn waits_for(r: tests.tools_reviews.Repo, wanted: str) -> bool needs { tools.Machine } fails { tools.Failed } {
+    for _ in 0..1000 {
+        if tools.json.text(tools.reviews.status(r.root)?, "state") == wanted { return true }
+        tools.rest(20)
+    }
+    false
+}
+
+@tag("slow")
+test "answers are there again after it was killed" {
+    provide { std.sys.Host, sys.Machine, lite.web.Curl } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = judged(folder)?
+            defer stopped(r)
+            let p = tests.tools_blood.places()?
+            let first = tools.review_server.serve(p, r.root, free_port()?)?
+            let port = tools.cut(tools.json.text(first, "url"), 17, tools.json.text(first, "url").len() - 1)
+            assert tools.json.text(first, "ssh").starts_with("ssh -N -L $port:localhost:$port ")
+            assert tools.review_server.serve(p, r.root)? == first // it's running already
+            assert state(r)? == "{\"state\": \"open\", \"answered\": 0, \"total\": 2}"
+            assert request(first, "PUT", "api/answers", body(button()))?.0 == 200
+            let _ = sys.Linux.signal_one(tools.json.number(first, "pid").to_i32(), sys.KILL)
+            assert waits_for(r, "stopped")? && state(r)? == "{\"state\": \"stopped\", \"answered\": 1, \"total\": 2}"
+            let second = tools.review_server.serve(p, r.root)?
+            // the tunnel still fits
+            assert tools.json.text(second, "url") == tools.json.text(first, "url") && tools.json.number(second, "pid") != tools.json.number(first, "pid")
+            assert request(second, "GET", "api/review")?.1.contains("\"answer\": $APPROVED")
+            // a second process ends at once
+            let words: Vec<str> = [p.at(".cache/blood/tools"), "review-server", r.root.clone(), tools.reviews.current(r.root)?, "0", "8765"]
+            let more = tools.run(tools.command(words, p.root))?
+            assert more.code == 1 && more.said_wrong().contains("running already") && tools.review_server.serve(p, r.root)? == second
+        }?
+    }
+}
+
+@tag("slow")
+test "it ends by itself after done" {
+    provide { std.sys.Host, sys.Machine, lite.web.Curl } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = judged(folder)?
+            defer stopped(r)
+            let p = tests.tools_blood.places()?
+            let its = tools.review_server.serve(p, r.root, free_port()?)?
+            assert request(its, "PUT", "api/answers", body("${button()}, ${sidebar()}"))?.0 == 200
+            assert request(its, "POST", "api/done")? == (200, "{\"open\": []}")
+            for _ in 0..1000 { if tools.reviews.runs(tools.reviews.current(r.root)?)? { tools.rest(20) } }
+            assert !tools.reviews.runs(tools.reviews.current(r.root)?)? && state(r)? == "{\"state\": \"done\", \"answered\": 2, \"total\": 2}"
+            let why = try {
+                let _ = tools.review_server.serve(p, r.root)?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert why.contains("done")
+        }?
+    }
+}
+
+@tag("slow")
+test "a taken port is passed over, and the screens do not change while the owner looks at them" {
+    provide { std.sys.Host, sys.Machine, lite.web.Curl } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = judged(folder)?
+            defer stopped(r)
+            let p = tests.tools_blood.places()?
+            let taken = lite.serve.open()?
+            defer taken.close()
+            let its = tools.review_server.serve(p, r.root, taken.port)?
+            assert tools.json.text(its, "url") != "http://localhost:${taken.port}/" && request(its, "GET", "api/review")?.0 == 200
+            assert tools.json.number(tools.reviews.prepare(r.root)?, "round") == 1 // nothing has changed
+            r.draw("button--main", "changed meanwhile")?
+            let why = try {
+                let _ = tools.reviews.prepare(r.root)?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert why.contains("Run stop first")
+            assert tools.json.line(tools.review_server.stop(r.root)?) == "{\"stopped\": true}" && tools.json.line(tools.review_server.stop(r.root)?) == "{\"stopped\": false}"
+            // a page from before approves nothing
+            r.judge()?
+            let again = tools.review_server.serve(p, r.root)?
+            assert tools.json.text(again, "url") == tools.json.text(its, "url")
+            assert request(again, "PUT", "api/answers", body("${button()}, ${sidebar()}"))?.0 == 409
+            assert state(r)? == "{\"state\": \"open\", \"answered\": 0, \"total\": 2}"
+        }?
+    }
+}
+
+@tag("slow")
+test "two started at the same moment are one, and a look at the lock keeps neither from starting" {
+    provide { std.sys.Host, sys.Machine, lite.web.Curl } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = judged(folder)?
+            defer stopped(r)
+            let p = tests.tools_blood.places()?
+            let lock = std.path.join(tools.reviews.current(r.root)?, "server.lock")
+            // as a look does for an instant
+            let looks = tools.Job.start(tools.command(["flock", "--shared", lock.clone(), "sleep", "0.5"], folder), std.path.join(folder, "look.log"), false)?
+            while !sys.exists(lock) { tools.rest(5) }
+            let set = ["${one.0}=${one.1}" for one in p.said()]
+            let words: Vec<str> = ["env"]
+            words.append_cloned(set)
+            words.append_cloned([p.at(".cache/blood/tools"), "reviews", "serve", "--root", r.root.clone()])
+            let both = tools.side_by_side([words.clone(), words], tools.Places { root: folder.clone(), ..p.clone() }, 2)?
+            assert both.len() == 2 && both[0] == both[1] && request(tools.json.parse(both[0])?, "GET", "api/review")?.0 == 200
+            while looks.ended().is_none() { tools.rest(5) }
+        }?
+    }
+}
+
+@tag("slow")
+test "a round is only served with all its verdicts" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = tests.tools_reviews.Repo.create(folder)?
+            let p = tests.tools_blood.places()?
+            for wanted in ["Run prepare first", "button--main has no verdict"] {
+                let why = try {
+                    let _ = tools.review_server.serve(p, r.root)?
+                    ""
+                } catch { tools.Failed { why } => why }
+                assert why.contains(wanted)
+                r.draw("button--main", "ours")?
+                let _ = tools.reviews.prepare(r.root)?
+            }
+        }?
+    }
+}
+
+/// `./tools.sh reviews …`: what it prints, or why it doesn't.
+priv fn command(p: tools.Places, r: tests.tools_reviews.Repo, words: Vec<str>) -> str needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<str> = [p.at(".cache/blood/tools"), "reviews"]
+    all.append_cloned(words)
+    all.push("--root")
+    all.push(r.root.clone())
+    let done = tools.run(sys.Command { variables: tools.variables(p.said()), ..tools.command(all, r.root) })?
+    assert (done.code == 0) == done.said_wrong().is_empty()
+    "${done.said()}${done.said_wrong()}".trim()
+}
+
+@tag("slow")
+test "a review with the commands" {
+    provide { std.sys.Host, sys.Machine, lite.web.Curl } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let r = tests.tools_reviews.Repo.create(folder)?
+            defer stopped(r)
+            let p = tests.tools_blood.places()?
+            r.draw("button--main", "ours")?
+            let prepared = command(p, r, ["prepare"])?
+            assert prepared.starts_with("{\"round\": 1, \"unexpected\": 0, \"expected\": 0, \"to_judge\": [{\"story\": \"button--main\"")
+            let verdicts = std.path.join(folder, "verdicts.json")
+            tools.write(verdicts, "[{\"story\": \"button--main\", \"bucket\": \"unexpected\", \"reason\": \"?\", \"group\": null}]")?
+            assert command(p, r, ["verdicts", verdicts])? == "{\"round\": 1, \"unexpected\": 1, \"expected\": 0}"
+            let its = tools.json.parse(command(p, r, ["serve"])?)?
+            assert request(its, "PUT", "api/answers", body(button(), "{\"answer\": \"commented\", \"comment\": \"Why?\", \"group\": null}"))?.0 == 200
+            assert request(its, "POST", "api/done")?.0 == 200
+            assert command(p, r, ["status"])? == "{\"state\": \"done\", \"answered\": 1, \"total\": 1}"
+            assert command(p, r, ["finish"])? == "{\"round\": 1, \"findings\": [{\"stories\": [\"button--main\"], \"comment\": \"Why?\"}]}"
+            assert command(p, r, ["close", "button--main", "--outcome", "As planned"])? == "{\"closed\": [\"button--main\"]}"
+            assert command(p, r, ["close", "button--main", "--outcome", "Again"])? == "button--main has no open comment"
+            assert command(p, r, ["prepare"])?.contains("\"outcome\": \"As planned\"") && command(p, r, ["stop"])? == "{\"stopped\": false}"
+        }?
+    }
+}

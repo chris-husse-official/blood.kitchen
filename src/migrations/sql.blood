@@ -1,0 +1,119 @@
+/// The SQL of a plan. It runs in one transaction with foreign keys switched off, and whoever runs it sees to both.
+namespace migrations
+
+/// Something that a schema creates.
+struct Part { kind: str, name: str, table: str, sql: str, shape: str }
+
+fn Part.what(p: Part) -> str { "${p.kind} ${p.name}" }
+
+/// A table can also have a column of that name.
+fn Part.is_virtual(p: Part) -> bool { p.sql.starts_with("CREATE VIRTUAL") }
+
+pub fn script(p: Plan, old: str, new: str) -> str needs { lite.Sqlite } fails { Refused } {
+    let (before, after) = (parts(old)?, parts(new)?)
+    let known: Map<str, str> = Map.new()
+    for part in before { known.insert(part.what(), part.shape.clone()) }
+    let there: Map<str, str> = Map.new()
+    for part in after { there.insert(part.what(), part.shape.clone()) }
+    let texts: Map<str, str> = Map.new()
+    for part in after { if part.kind == "table" { texts.insert(part.name.clone(), part.sql.clone()) } }
+    let (made, gone): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for change in p.changes {
+        made.insert(change.new.name.clone())
+        if change.old is .Some(table) { gone.insert(table.name.clone()) }
+    }
+
+    let lines: Vec<str> = []
+    for part in before {
+        if part.kind == "trigger" || part.kind == "view" { lines.push("DROP ${std.text.ascii_upper_str(part.kind)} ${store.in_quotes(part.name)}") }
+    }
+    for part in before { // those of a table that is made anew go with it
+        if part.kind == "index" && !gone.contains(part.table) && there.lookup(part.what()) != .Some(part.shape.clone()) { lines.push("DROP INDEX ${store.in_quotes(part.name)}") }
+    }
+    for change in p.changes {
+        let .Some(table) = change.old else { continue }
+        lines.push(created_as(texts.lookup(change.new.name) ?? "", "new ${change.new.name}"))
+        lines.push(copied(change, table))
+    }
+    // only when all are copied, since two tables can swap their names
+    for change in p.changes { if change.old is .Some(table) { lines.push("DROP TABLE ${store.in_quotes(table.name)}") } }
+    for change in p.changes {
+        if change.old.is_some() { lines.push("ALTER TABLE ${store.in_quotes("new ${change.new.name}")} RENAME TO ${store.in_quotes(change.new.name)}") }
+    }
+    for change in p.changes { if change.old.is_none() { lines.push(texts.lookup(change.new.name) ?? "") } }
+    for part in after {
+        if part.kind == "index" && (made.contains(part.table) || known.lookup(part.what()) != .Some(part.shape.clone())) { lines.push(part.sql.clone()) }
+    }
+    for part in after {
+        if !part.is_virtual() || known.lookup(part.what()) == .Some(part.shape.clone()) { continue }
+        if known.contains(part.what()) { lines.push("DROP TABLE ${store.in_quotes(part.name)}") }
+        lines.push(part.sql.clone())
+    }
+    for kind in ["view", "trigger"] { for part in after { if part.kind == kind { lines.push(part.sql.clone()) } } }
+    std.text.join(["$line;\n" for line in lines], "")
+}
+
+/// In the order of the schema.
+priv fn parts(schema: str) -> Vec<Part> needs { lite.Sqlite } fails { Refused } {
+    let shapes = shape_of(schema)?
+    let rows = try {
+        let db = lite.open(":memory:")?
+        defer db.close()
+        db.script(schema)?
+        db.rows("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid", [])?
+    } catch { lite.Refused { why, .. } => fail Refused { reasons: ["SQLite can't read the schema: $why"] } }
+    let out: Vec<Part> = []
+    for row in rows {
+        let .Some(shape) = shapes.lookup("${row.text(0)} ${row.text(1)}") else { continue }
+        out.push(Part { kind: row.text(0), name: row.text(1), table: row.text(2), sql: row.text(3), shape })
+    }
+    out
+}
+
+/// Creates the table under another name.
+priv fn created_as(sql: str, name: str) -> str {
+    let at = std.text.skip_bytes(sql, "CREATE TABLE".len()) { b => std.text.is_ascii_space(b) }
+    let old = store.tokens(sql[at..])[0].clone()
+    "CREATE TABLE ${store.in_quotes(name)}${sql[at + old.len()..]}"
+}
+
+priv fn copied(change: Change, old: Table) -> str {
+    let (to, values): (Vec<str>, Vec<str>) = ([], [])
+    if number_of(old) is .Some(before) {
+        // nothing else says which row is which, or in which order they came
+        if number_of(change.new) is .Some(now) {
+            to.push(now)
+            values.push(before)
+        }
+    }
+    for (name, value) in change.columns.entries() {
+        to.push(store.in_quotes(name))
+        values.push(match value {
+            .Old(column) => store.in_quotes(column)
+            .Constant(constant) => constant.in_sql()
+        })
+    }
+    let new = store.in_quotes("new ${change.new.name}")
+    "INSERT INTO $new (${std.text.join(to, ", ")})\n  SELECT ${std.text.join(values, ", ")} FROM ${store.in_quotes(old.name)}"
+}
+
+/// What SQLite calls the number of a row, where no column has it.
+pub fn number_of(table: Table) -> Option<str> {
+    if table.without_rowid { return .None }
+    if table.key.len() == 1 { if table.column(table.key[0]) is .Some(column) { if column.type_ == "INTEGER" { return .None } } }
+    let taken = [std.text.ascii_lower_str(column.name) for column in table.columns]
+    for name in ["rowid", "_rowid_", "oid"] { if !taken.contains(name) { return .Some(name.clone()) } }
+    .None
+}
+
+fn Value.in_sql(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Text(text) => {
+            // SQL would end at a NUL, and a file changes the ends of lines
+            if !projects.yaml.is_printable(text) { return "CAST(x'${std.enc.hex_str(std.bytes.of_str(text))}' AS TEXT)" }
+            "'${text.replace("'", "''")}'"
+        }
+        _ => v.shown()
+    }
+}

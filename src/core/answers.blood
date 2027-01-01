@@ -1,0 +1,88 @@
+/// What somebody answers: to the question of a blocked ticket, or when you're asked to approve or to say that something
+/// is there.
+namespace core.answers
+
+pub fn approval(mut w: board.step.Writer, f: flow.Facts, text: str) fails { board.Refused, core.NotAllowed } {
+    let waits = f.ticket.is_blocked_by("needs-approval") && f.epic().approval == .Owner
+    core.need(waits, "the epic doesn't wait for your approval")?
+    w.hands_in(f.ticket, "reply", board.Result { role: .Some(core.OWNER.clone()), text: .Some(text.clone()), question: f.ticket.question, ..core.nothing() })?
+}
+
+pub fn reply(mut w: board.step.Writer, f: flow.Facts, given: core.Reply, r: flow.order.Repositories) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    let question = if f.question is .Some(one) && me.state == .Blocked { one.id } else {
+        fail core.not_allowed("${core.called(me)} doesn't wait for an answer")
+    }
+    let asked = core.work.who_is_asked(f)
+    core.need_role(given.role, if asked == core.OWNER { [asked.clone()] } else { [asked.clone(), core.OWNER.clone()] })?
+    w.hands_in(me, "reply", board.Result {
+        role: .Some(given.role.clone()), employee: given.employee.clone(), text: .Some(given.text.clone()), question: .Some(question), ..core.nothing()
+    })?
+    w.does(.WorkEnds(me.id, w.id))?
+    if given.plan is .Some(plan) { core.plans.change(mut w, f, given.role, asked, plan, r)? }
+}
+
+pub fn pass_on(mut w: board.step.Writer, f: flow.Facts, given: core.PassOn) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    let name = core.called(me)
+    let question = if f.question is .Some(one) && me.state == .Blocked { one.id } else {
+        fail core.not_allowed("$name doesn't wait for an answer")
+    }
+    if core.own_way_out(me.blocked_by) is .Some(waits_for) {
+        fail core.not_allowed("$name waits for $waits_for, and that isn't passed on")
+    }
+    core.need(!f.answered.contains(me.id), "the question of $name is settled already")?
+    if given.work is .Some(work) {
+        let goes_on = w.rows.work.any { one => one.id == work && one.ticket == me.id && one.ended.is_none() }
+        core.need(goes_on, "work $work on $name has ended")?
+    }
+    core.need_role(given.role, [core.work.who_is_asked(f)])?
+    let known = [one.clone() for one in core.EMPLOYEES]
+    known.push(core.OWNER.clone())
+    known.sort()
+    core.need(known.contains(given.to), "nobody is a ${given.to}: pass it on to one of ${std.text.join(known, ", ")}")?
+    core.need(given.to != given.role, "the ${given.to} is asked already")?
+    core.need(!given.text.trim().is_empty(), "say why somebody else has to answer it")?
+    // you can always be asked, and ask anybody
+    if given.role != core.OWNER && given.to != core.OWNER {
+        let has_before = w.rows.passed_on.any { one => one.question == question && one.by_role == given.to }
+        core.need(!has_before, "the ${given.to} has passed this question on, so ask somebody else, or the owner")?
+    }
+    passed_on(mut w, f, given.role, given.to, given.text)?
+    w.does(.WorkEnds(me.id, w.id))?
+}
+
+/// `by`: who was asked until now, or the swarm itself.
+pub fn passed_on(mut w: board.step.Writer, f: flow.Facts, by: str, to: str, why: str) fails { board.Refused } {
+    let me = f.ticket
+    let .Some(question) = f.question else { return }
+    let text = question.text.clone() ?? ""
+    w.does(.PassesOn(board.PassedOn { id: w.id, question: question.id, by_role: by.clone(), to_role: to.clone(), why: why.clone() }))?
+    w.does(.WaitsFor(me.id, "an answer from the $to: $text", w.id))?
+    w.sends("question-${question.id}-${w.id}", "question", [
+        ("ticket", .Int(me.id))
+        ("asked", .Text(to.clone()))
+        ("text", .Text(text.clone()))
+        ("by", .Text(by.clone()))
+        ("why", .Text(why.clone()))
+    ])?
+    w.does(.PauseEnds(me.id))?
+}
+
+pub fn wait_over(mut w: board.step.Writer, f: flow.Facts, given: core.WaitOver) fails { board.Refused, core.NotAllowed } {
+    let me = f.ticket
+    core.need_role(given.role, [core.SWARM.clone(), core.OWNER.clone()])?
+    core.need(me.level == .Task && me.kind == .Wait, "ticket ${me.id} is no task that waits")?
+    core.need_open(f)?
+    core.need(f.latest("waited").is_none(), "what task ${me.id} waits for has happened already")?
+    let early = "task ${me.id} builds on one that isn't done yet"
+    if given.role == core.OWNER { // a model decides what it means, once the epic is in Release
+        core.need(f.is_free(me), early)?
+        core.need(!given.text.trim().is_empty(), "it has to say what you said")?
+        w.hands_in(me, "agreement", board.Result { role: .Some(core.OWNER.clone()), text: .Some(given.text.clone()), ..core.nothing() })?
+        return
+    }
+    core.need(f.epic().state == .Release, "epic ${f.epic().id} isn't in Release")?
+    core.need(f.is_free(me), early)?
+    w.hands_in(me, "waited", board.Result { role: .Some(given.role.clone()), ..core.nothing() })?
+}

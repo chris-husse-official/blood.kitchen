@@ -1,0 +1,142 @@
+/// The version of a release and how it is made, with stand-ins for git, gh and the build.
+namespace tests.tools_release
+
+service Ran { fn all() -> Vec<Vec<str>> }
+
+/// How often the program was built.
+service Builds { fn count() -> u64 }
+
+/// It writes this as the program. `.None`: the build fails. Empty: it leaves no file.
+layer Built(move content: Option<str>): tools.release.Builder, Builds needs { std.sys.Fs } {
+    let times: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn count() -> u64 { times.with { mut n => n } }
+    fn build(file: str) -> () fails { tools.Failed } {
+        times.with { mut n => n += 1 }
+        let program = content ?? fail tools.Failed { why: "it doesn't compile" }
+        if !program.is_empty() { tools.write(file, program)? }
+    }
+}
+
+/// This commit, contained in these tags, and the other tags that there are.
+/// `refused`: gh fails, as it does after a failed upload.
+layer Commands(move tags: Vec<str>, move others: Vec<str>, refused: bool): tools.github.Outside, Ran {
+    let ran: std.sync.Mutex<Vec<Vec<str>>> = std.sync.Mutex.new([])
+    fn all() -> Vec<Vec<str>> { ran.with { mut all => all.clone() } }
+    fn wait(seconds: u64) -> () { assert seconds == 0 }
+    fn say(line: str) -> () { assert line.is_empty() }
+    fn call(words: Vec<str>, given: Option<str>) -> str fails { tools.github.NotDone } {
+        assert given.is_none()
+        ran.with { mut all => all.push(words.clone()) }
+        match std.text.join(words, " ") {
+            "git rev-parse HEAD" => "abc123\n"
+            "git tag --contains HEAD" => std.text.join(tags, "\n")
+            "git tag" => "${std.text.join(tags, "\n")}\n${std.text.join(others, "\n")}"
+            other => {
+                assert other.starts_with("gh release create ")
+                if refused { fail tools.github.NotDone { words: words.clone(), code: 1, errors: "the upload failed" } }
+                ""
+            }
+        }
+    }
+}
+
+priv fn day() -> std.time.Date { std.time.Date { year: 2026, month: 12, day: 26 } }
+
+const PROGRAM: str = "swarmcafe-linux-x86_64"
+
+/// What came of one release.
+struct Came {
+    /// What it says, or why it failed.
+    said: str
+    failed: bool
+    /// The last command, without the folder in the names of the files.
+    last: Vec<str>
+    builds: u64
+    /// The checksum's file. Empty: there is none.
+    sum: str
+}
+
+priv fn released(move tags: Vec<str>, move others: Vec<str> = [], move content: Option<str> = .Some("abc"), refused: bool = false) -> Came needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.with_temp_dir("release") { folder =>
+        provide { Commands(tags, others, refused), Built(content) } {
+            let failed = false
+            let said = tools.release.release(day(), 43, folder) catch {
+                tools.Failed { why } => { failed = true; why }
+                tools.github.NotDone { errors, .. } => { failed = true; errors }
+            }
+            let all = Ran.all()
+            let file = std.path.join(folder, "$PROGRAM.sha256")
+            Came {
+                said, failed
+                last: [one.replace("$folder/", "") for one in all[all.len() - 1]]
+                builds: Builds.count()
+                sum: if (sys.maybe_text(file) ?? .None) is .Some(text) { text.clone() } else { "" }
+            }
+        }
+    }?
+}
+
+test "the version is the day and the number of the run" {
+    assert tools.release.version(day(), 43) == "v2026.12.26.43"
+    assert tools.release.version(std.time.Date { year: 2027, month: 1, day: 5 }, 1) == "v2027.01.05.1"
+}
+
+test "the tested commit is released as the latest, with the program, its checksum and notes" {
+    provide { std.sys.Host } {
+        let came = released([])?
+        assert !came.failed && came.said == "v2026.12.26.43" && came.builds == 1
+        assert came.last == [
+            "gh", "release", "create", "v2026.12.26.43", PROGRAM, "$PROGRAM.sha256", "--target", "abc123", "--title", "swarm.cafe v2026.12.26.43"
+            "--notes", "The program runs on Linux, on x86-64 processors from about 2013 and later (x86-64-v3).", "--generate-notes", "--latest"
+        ]
+    }
+}
+
+test "the checksum is written as sha256sum does it, with the bare name" {
+    provide { std.sys.Host } {
+        assert released([])?.sum == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  $PROGRAM\n"
+    }
+}
+
+test "nothing is released when the program can't be built" {
+    provide { std.sys.Host } {
+        let came = released([], [], .None)?
+        assert came.failed && came.said == "it doesn't compile"
+        assert came.last[0] == "git" && came.sum.is_empty()
+    }
+}
+
+test "nothing is released without a checksum" {
+    provide { std.sys.Host } {
+        let came = released([], [], .Some(""))?
+        assert came.failed && came.builds == 1 && came.last[0] == "git" && came.sum.is_empty()
+    }
+}
+
+/// gh keeps the release as a draft until every file is there, and removes the draft when one fails. So one command with the
+/// files is enough, and nothing may come after it.
+test "a failed upload fails the release" {
+    provide { std.sys.Host } {
+        let came = released([], [], .Some("abc"), true)?
+        assert came.failed && came.said == "the upload failed"
+        assert came.last[2] == "create" && came.last.contains(PROGRAM) && came.last.contains("$PROGRAM.sha256")
+    }
+}
+
+test "the notes start at the last release of swarm.cafe" { // not at CQL's, and not at one that only comes last in the alphabet
+    provide { std.sys.Host } {
+        let came = released([], ["tools-cql-20261207", "v2026.12.26.9", "v2026.12.26.41", "v2026.12.25.50", "v2026.12.27.1-test"])?
+        assert std.text.join(came.last, " ").contains(" --notes-start-tag v2026.12.26.41 ")
+    }
+}
+
+test "a commit that a release contains is neither built nor released again" {
+    provide { std.sys.Host } {
+        let came = released(["v2026.12.26.41"])?
+        assert came.said == "nothing to release: v2026.12.26.41 already contains this commit" && came.last[0] == "git" && came.builds == 0
+    }
+}
+
+test "a tag that is no version doesn't count as released" {
+    provide { std.sys.Host } { assert released(["something", "v2026.12.26.1-test"])?.said == "v2026.12.26.43" }
+}

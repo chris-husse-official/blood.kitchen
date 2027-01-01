@@ -1,0 +1,356 @@
+/// How the parts of a gate run side by side, and which of them.
+namespace tests.tools_gate
+
+/// What a gate told.
+pub service Heard {
+    fn lines() -> Vec<str>
+    fn recorded() -> Vec<str>
+}
+
+pub layer Listening: tools.gate.Told, Heard {
+    let said: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let told: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn line(text: str) -> () { said.with { mut all => all.push(text.clone()) } }
+    fn passed(part: str) -> () { told.with { mut all => all.push(part.clone()) } }
+    fn lines() -> Vec<str> { said.with { mut all => all.clone() } }
+    fn recorded() -> Vec<str> { told.with { mut all => all.clone() } }
+}
+
+priv fn part(name: str, script: str) -> tools.gate.Part {
+    tools.gate.Part { name: name.clone(), words: ["sh", "-c", script.clone()], lane: .Tests, seconds: 1, gates: ["check"], cores: .AtMost(1) }
+}
+
+/// It takes so many cores.
+priv fn big(name: str, lane: tools.gate.Lane, cores: u64, seconds: u64) -> tools.gate.Part {
+    tools.gate.Part { name: name.clone(), words: [], lane, seconds, gates: ["check"], cores: .Fixed(cores, cores) }
+}
+
+priv fn how(folder: str, cores: u64) -> tools.gate.How { tools.gate.How { root: folder.clone(), logs: std.path.join(folder, "logs"), cores } }
+
+priv fn time_out(line: str) -> str { // `good passed in 0 s` on a slow machine too
+    let words = line.split(" ")
+    for i in 0..words.len() { if i > 0 && words[i - 1] == "in" { words[i] = "?" } }
+    std.text.join(words, " ")
+}
+
+/// The gate listens for signals itself, and what it starts must not have them blocked because of that.
+@tag("slow")
+test "what a part starts can be asked to end" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            assert tools.gate.run([part("polite", "trap 'exit 0' TERM; kill -TERM $$$$; exit 1")], how(folder, 4))? == 0
+        }?
+    }
+}
+
+@tag("slow")
+test "all parts run even when one fails" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            let parts: Vec<tools.gate.Part> = [
+                part("bad", "echo the reason; exit 3"), part("worse", "echo its reason >&2; exit 1"), part("good", "echo all is well")
+                tools.gate.Part { words: ["no-such-command"], ..part("missing", "") }
+            ]
+            assert tools.gate.run(parts, how(folder, 4))? == 1
+            let lines = [time_out(line) for line in Heard.lines()]
+            assert lines.contains("good passed in ? s: all is well") && lines.contains("missing failed in ? s")
+            let end = lines.len() - 1
+            assert [lines[i].clone() for i in end - 5..end] == [
+                "bad failed with exit code 3:", "the reason", "worse failed with exit code 1:", "its reason"
+                "No such file or directory: no-such-command"
+            ]
+            assert lines[end].starts_with("Red after ")
+            // all that a part printed is there afterwards
+            assert tools.text_in(std.path.join(folder, "logs/bad.log"))? == "the reason\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "a current part is skipped and named, and one that passes is told" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            tools.write(std.path.join(folder, "input"), "1")?
+            let old = tools.gate.Part { inputs: ["input"], ..part("old", "touch ran-old") }
+            let new = tools.gate.Part { inputs: ["input"], ..part("new", "touch ran-new") }
+            assert tools.gate.run([old, new, part("light", "touch ran-light")], tools.gate.How { current: ["old"], ..how(folder, 2) })? == 0
+            assert tools.names_in(folder)? == ["input", "logs", "ran-light", "ran-new"] && Heard.recorded() == ["new"]
+            assert Heard.lines().contains("old skipped, nothing it reads has changed")
+        }?
+    }
+}
+
+@tag("slow")
+test "a part isn't recorded after it failed, or its inputs changed while it ran" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            tools.write(std.path.join(folder, "input"), "1")?
+            let fails = tools.gate.Part { inputs: ["input"], ..part("fails", "exit 1") }
+            assert tools.gate.run([fails], how(folder, 1))? == 1
+            let changes = tools.gate.Part { inputs: ["input"], ..part("changes", "echo 2 > input") }
+            assert tools.gate.run([changes], how(folder, 1))? == 0
+            assert Heard.recorded().is_empty()
+        }?
+    }
+}
+
+/// Starts and ends all parts, always the one that began first. What ran at the same time.
+priv fn planned(parts: Vec<tools.gate.Part>, cores: u64) -> Vec<Vec<str>> fails { tools.Failed } {
+    let plan = tools.gate.Plan.new(parts, cores)
+    let seen: Vec<Vec<str>> = []
+    while true {
+        let _ = plan.starts()?
+        if plan.running.is_empty() { break }
+        seen.push([parts[i].name.clone() for i in plan.running])
+        let first = plan.running[0]
+        plan.ended(first)
+    }
+    seen
+}
+
+test "each lane keeps to the cores on its own" {
+    let sizes: Vec<u64> = [5, 5, 5, 2, 12, 1, 6, 6]
+    let parts: Vec<tools.gate.Part> = []
+    for i in 0..sizes.len() {
+        parts.push(big("t$i", .Tests, sizes[i], 1))
+        parts.push(big("c$i", .Computation, sizes[i], 1))
+    }
+    let most = (0u64, 0u64, 0u64)
+    for together in planned(parts, 12)? {
+        let used = (0u64, 0u64)
+        for name in together {
+            for i in 0..sizes.len() {
+                if name == "t$i" { used.0 += sizes[i] }
+                if name == "c$i" { used.1 += sizes[i] }
+            }
+        }
+        most = (std.num.max(most.0, used.0), std.num.max(most.1, used.1), std.num.max(most.2, used.0 + used.1))
+    }
+    assert most.0 == 12 && most.1 == 12 && most.2 > 12 // one lane takes nothing away from the other
+}
+
+test "with fewer cores all parts still run, and a big one runs alone" {
+    let all = planned([big("big", .Tests, 8, 1), big("bigger", .Tests, 12, 1), big("small", .Tests, 1, 1), big("smaller", .Tests, 1, 1)], 3)?
+    let ran: Vec<str> = []
+    for together in all {
+        for name in together { if !ran.contains(name) { ran.push(name.clone()) } }
+        assert together.len() == 1 || !(together.contains("big") || together.contains("bigger"))
+    }
+    ran.sort()
+    assert ran == ["big", "bigger", "small", "smaller"] && all.contains(["small", "smaller"])
+}
+
+test "the longest part starts first" {
+    assert planned([big("short", .Tests, 2, 1), big("longest", .Tests, 2, 30), big("long", .Tests, 2, 20)], 2)? == [["longest"], ["long"], ["short"]]
+}
+
+test "short parts start at once and count nowhere" {
+    let parts: Vec<tools.gate.Part> = [big("tests", .Tests, 1, 1), big("computation", .Computation, 1, 1)]
+    for i in 0..3 { parts.push(big("short$i", .Short, 1, 1)) }
+    assert planned(parts, 1)?[0].len() == 5
+}
+
+test "a part that waits for another lane starts after it" {
+    let replay = tools.gate.Part { after: ["tests", "not in this gate"], ..big("replay", .Computation, 1, 9) }
+    let all = planned([replay, big("tests", .Tests, 1, 1), big("other", .Computation, 1, 1)], 2)?
+    assert !all[0].contains("replay") && all[all.len() - 1] == ["replay"]
+    for together in all { assert !(together.contains("replay") && together.contains("tests")) }
+}
+
+test "parts that wait for each other are refused" {
+    let a = tools.gate.Part { after: ["b"], ..big("a", .Tests, 1, 1) }
+    let b = tools.gate.Part { after: ["a"], ..big("b", .Tests, 1, 1) }
+    let why = match try planned([a, b], 2) { .Ok(_) => "", .Err(e) => e.why }
+    assert why == "a, b wait for each other"
+}
+
+@tag("slow")
+test "what a part runs first has to pass too, and computation has the lowest priority" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            let good = tools.gate.Part { first: ["sh", "-c", "echo first; nice"], lane: .Computation, ..part("good", "nice") }
+            let bad = tools.gate.Part { first: ["sh", "-c", "echo first; exit 4"], ..part("bad", "echo never") }
+            assert tools.gate.run([good, bad], how(folder, 2))? == 1
+            assert tools.text_in(std.path.join(folder, "logs/good.log"))? == "first\n19\n19\n"
+            let lines = Heard.lines()
+            assert lines.contains("bad failed with exit code 4:") && !lines.contains("never")
+        }?
+    }
+}
+
+/// Somebody ends the gate, as soon as it listens.
+layer Ends: std.sys.Signals needs { std.sys.Signals } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } { std.sys.Signals.open(signals)? }
+    fn poll_fd(_w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { .None }
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> { .Some(.Term) }
+    fn wait(_w: std.sys.SignalWatcher, _timeout_ns: Option<u64>) -> Option<std.sys.Signal> { .None }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } { std.sys.Signals.close(move w)? }
+}
+
+test "a gate that is ended says so, and ends its parts" {
+    provide { std.sys.Host, sys.Machine, Listening, Ends } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            let begun = std.sys.Clock.now()
+            let parts: Vec<tools.gate.Part> = [part("long", "sleep 20 & sleep 20")]
+            let why = match try tools.gate.run(parts, how(folder, 1)) { .Ok(_) => "", .Err(e) => e.why }
+            assert why == "Stopped before it was done. If it ran out of time, see the limit in omc/bin."
+            assert std.sys.Clock.now() - begun < 10000000000
+        }?
+    }
+}
+
+@tag("slow")
+test "a quiet part still shows progress, and a gate that is stopped says so" {
+    provide { std.sys.Host, sys.Machine, Listening, Later } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            assert tools.gate.run([part("quiet", "echo still at it; sleep 0.3")], how(folder, 1))? == 0
+            let shown: Vec<u64> = []
+            for line in Heard.lines() {
+                if line.starts_with("quiet … ") && line.ends_with(" s: still at it") { shown.push(tools.number_in(line.split(" ")[2]) ?? 0) }
+            }
+            assert shown.len() >= 3
+            for i in 1..shown.len() { assert shown[i] - shown[i - 1] <= 20 }
+        }?
+    }
+}
+
+/// Every look at this clock is 5 seconds later.
+layer Later: std.sys.Clock needs { std.sys.Clock } {
+    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(1)
+    fn now() -> u64 { looks.fetch_add(1, .SeqCst) * 5000000000 }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn named(parts: Vec<tools.gate.Part>, name: str) -> tools.gate.Part {
+    for part in parts { if part.name == name { return part.clone() } }
+    part("missing", "")
+}
+
+test "the workers follow the machine" {
+    let parts = tools.parts.all()
+    for cores in [16u64, 15, 8, 4, 1] {
+        for name in ["blood-tests", "proofs-states", "proofs-finish", "proofs-through"] { assert named(parts, name).its_workers(cores) == cores }
+    }
+    assert [tools.gate.Cores.AtMost(4).of(cores) for cores in [16u64, 8, 4, 1]] == [4, 4, 4, 1]
+}
+
+test "every part has a worker and fits into its lane" {
+    let parts = tools.parts.all()
+    for cores in [1u64, 2, 4, 8, 15, 16, 64] {
+        for part in parts {
+            assert part.its_workers(cores) >= 1
+            let takes = part.takes(cores)
+            assert if part.lane == .Short { takes == 0 } else { takes >= 1 && takes <= cores }
+            let words = std.text.join(part.command(cores), " ")
+            assert !words.contains(tools.gate.WORKERS) && words.starts_with("nice -n 19 ") == (part.lane == .Computation)
+        }
+    }
+}
+
+test "core 0 stays free, but not in CI" {
+    let all = [i for i in 0u64..16]
+    assert tools.gate.to_use(all, 16, false).len() == 15 && tools.gate.to_use(all, 16, true).len() == 16
+    // `just omc gate run` leaves it free in CI too
+    assert tools.gate.to_use([i for i in 1u64..16], 16, true).len() == 16
+    assert tools.gate.to_use([3, 4], 16, false) == [3, 4] && tools.gate.to_use([0], 1, false) == [0]
+}
+
+// ---- the two gates --------------------------------------------------------------------------------------------------
+
+priv fn noted(name: str, gates: Vec<str>, inputs: Vec<str>) -> tools.gate.Part {
+    tools.gate.Part { gates: gates.clone(), inputs: inputs.clone(), ..part(name, "touch ran-$name") }
+}
+
+/// Gates with parts that only note that they ran.
+priv fn gates(folder: str) -> Vec<tools.gate.Part> needs { std.sys.Fs } fails { tools.Failed } {
+    tools.write(std.path.join(folder, "input"), "1")?
+    let heavy: Vec<str> = ["input"]
+    [
+        noted("light", ["check", "verify"], []), noted("heavy", ["check", "verify"], heavy), noted("some", ["check"], heavy)
+        tools.gate.Part { covers: "some", ..noted("all", ["verify"], heavy) }
+    ]
+}
+
+/// The code, and the parts that ran. What passes is recorded.
+priv fn ran(folder: str, gate: str, mode: tools.gate.Mode) -> (u8, str) needs { tools.Machine, tools.gate.Told, Heard } fails { tools.Failed } {
+    let parts = gates(folder)?
+    let before = Heard.recorded().len()
+    let code = tools.gate.gate(gate, mode, parts, how(folder, 1))?
+    let passed = Heard.recorded()
+    for i in before..passed.len() {
+        let names: Vec<str> = if passed[i] == "all" { ["all", "some"] } else { [passed[i].clone()] }
+        tools.records.save(folder, names, tools.gate.heavy(parts))?
+    }
+    let out: Vec<str> = []
+    for name in tools.names_in(folder)? {
+        let .Some(one) = tools.after(name, "ran-") else { continue }
+        out.push(one)
+        tools.remove(std.path.join(folder, name))?
+    }
+    (code, std.text.join(out, " "))
+}
+
+@tag("slow")
+test "check runs the light parts and doesn't ask for records" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            tools.write(std.path.join(folder, tools.records.LOCK), "<<<<<<< ours\n")? // which would fail
+            assert ran(folder, "check", .Usual)? == (0, "light")
+            // and records that can't be read fail before anything runs
+            for mode in [tools.gate.Mode.Full, tools.gate.Mode.Recorded] {
+                let why = match try ran(folder, "check", mode) { .Ok(_) => "", .Err(e) => e.why }
+                assert why.contains("take either side")
+            }
+            assert !tools.names_in(folder)?.contains("ran-light")
+        }?
+    }
+}
+
+@tag("slow")
+test "a pull request says what is outdated, a full gate runs everything, and verify only what is outdated" {
+    provide { std.sys.Host, sys.Machine, Listening } {
+        std.r#test.with_temp_dir("gate") { folder =>
+            assert ran(folder, "check", .Recorded)? == (1, "light")
+            let said = Heard.lines()
+            assert said.contains("some is outdated: it has no record yet") && said.contains("Before you push, run `just verify` and commit passed.lock.")
+            assert !said.contains("all is outdated: it has no record yet") // that one is for verify
+            assert ran(folder, "verify", .Usual)? == (0, "all heavy light")
+            assert ran(folder, "verify", .Usual)? == (0, "light")
+            assert ran(folder, "verify", .Recorded)? == (0, "light")
+            assert ran(folder, "check", .Recorded)? == (0, "light") // one that runs all cases has run the few of check too
+            assert ran(folder, "verify", .Full)? == (0, "all heavy light")
+            assert ran(folder, "check", .Full)? == (0, "heavy light some")
+        }?
+    }
+}
+
+test "check compares the migrations with main, and verify looks at their proofs" { // only `just prove-all-migrations` makes proofs
+    let parts = tools.parts.all()
+    assert named(parts, "migrations").gates == ["check"] && !named(parts, "migrations").is_heavy()
+    assert named(parts, "migration-proofs").gates == ["verify"] && !named(parts, "migration-proofs").is_heavy()
+}
+
+test "every input of a part exists, and one that covers another reads the same" {
+    provide { std.sys.Host, sys.Machine } {
+        let root = tests.outside.setting("SWARM_TEST_ROOT")
+        let parts = tools.parts.all()
+        for part in parts {
+            for pattern in part.inputs {
+                assert !pattern.starts_with(".cache/") // a pull request has only what is committed
+                if tools.stamp.files(root, [pattern.clone()])?.is_empty() { assert "${part.name} reads it" == pattern }
+            }
+            for other in parts { if other.name == part.covers { assert other.inputs == part.inputs } }
+        }
+    }
+}
+
+test "the scheduler is no input of a heavy part" { // how many workers there are changes no result
+    provide { std.sys.Host, sys.Machine } {
+        let patterns: Vec<str> = []
+        for part in tools.parts.all() { patterns.append_cloned(part.inputs) }
+        let files = tools.stamp.files(tests.outside.setting("SWARM_TEST_ROOT"), patterns)?
+        assert files.contains("src/tools/proofs.blood") && !files.contains("src/tools/gate.blood") && !files.contains("src/tools/parts.blood")
+    }
+}

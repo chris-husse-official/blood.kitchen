@@ -23,6 +23,8 @@
   (owner 2026-12-27)
 - [R1.2-6] Docker is required to start the swarm. Without it, `serve` refuses.
   (owner 2026-12-27)
+- [R1.2-7] swarm.cafe runs on Linux with an Intel or AMD processor. Macs with Apple chips come later.
+  (owner 2026-12-30)
 
 ### T1.3 Stopping
 

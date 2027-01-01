@@ -1,0 +1,57 @@
+/// A gate that outlives its swarm: the slot is its own until it has ended. This test's own program is the swarm that is killed.
+namespace tests.slots
+
+const PLAYS: str = "SWARM_TEST_PLAYS" // the folder, for the swarm that is killed
+const LASTS: str = "touch begun; while [ ! -e go ]; do echo goes on; sleep 0.1; done; touch ended"
+
+/// The swarm that is killed: it runs a gate, for longer than it lives.
+pub fn plays(s: tests.suites.Suite) needs { tests.suites.Docker_and_more } {
+    let crew = run.Crew.new(s.home, s.settings)
+    defer crew.close()
+    let _ = s.runs(crew, "6-1", .New, true)
+}
+
+/// Kills it, once its gate has begun and it's known who has the slot.
+pub fn killed(s: tests.suites.Suite, variables: Vec<(str, str)>) needs { sys.Linux, sys.Processes, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, sys.NotStarted } {
+    let swarm = tests.outside.again(variables)?
+    defer { let _ = swarm.kill() }
+    let holder = std.path.join(s.home.of.holders(), "check/1.holder")
+    tests.suites.until({ => sys.exists(std.path.join(s.folder(), "begun")) && sys.exists(holder) })
+}
+
+pub fn lock(root: str) -> str { std.path.join(root, "slots/check/1.lock") }
+
+@tag("slow")
+test "a gate that outlives its swarm keeps its slot" {
+    provide { tests.suites.Stage } {
+        if std.sys.Env.var(PLAYS) is .Some(root) {
+            provide { tests.local.Local(std.path.join(root, "killed-docker"), tests.suites.path()), run.Turnstile.Kept(projects.settings.ONE_EACH) } {
+                plays(tests.suites.Suite.new(root, "killed", LASTS, 1)?)
+            }
+            return
+        }
+        std.r#test.with_temp_dir("slots") { root =>
+            let first = tests.suites.Suite.new(root, "killed", LASTS, 1)?
+            let ended = std.path.join(first.folder(), "ended")
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let second = tests.suites.Suite.new(root, "default", "test -e '$ended' && echo begun", 1)?
+                let crew = run.Crew.new(second.home, second.settings)
+                defer crew.close()
+                killed(first, [(PLAYS.clone(), root.clone())])?
+                let out = std.path.join(first.home.gates(), "6-1.out")
+                let size = sys.read_text(out)?.len()
+                tests.suites.until({ => (sys.read_text(out) ?? "").len() > size + 20 }) // it goes on, and nobody has to hear it
+                assert tests.suites.taken(lock(root))?
+                let result = scope {
+                    let waits = fork { second.alone(crew, "7-1") }
+                    tests.suites.until({ => !second.lines("7-1").is_empty() })
+                    run.rests(1500) // it tries once a second
+                    assert second.lines("7-1") == ["waiting for a slot of check, held by killed, shop, task 6"]
+                    first.goes()
+                    waits.join_ok()
+                }
+                assert result.ok && result.waited >= 1.5 && sys.exists(ended) && !tests.suites.taken(lock(root))?
+            }
+        }?
+    }
+}

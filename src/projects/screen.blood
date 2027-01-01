@@ -1,0 +1,283 @@
+/// What a terminal shows after some output, as far as programs that draw lines of text need it.
+namespace projects.screen
+
+pub struct Screen {
+    pub width: u64
+    pub height: u64
+    priv lines: Vec<Vec<u32>> = []
+    priv row: u64 = 0
+    priv column: u64 = 0
+    priv top: u64 = 0 // the first row that's on the screen. Those above it are kept
+    priv saved_row: u64 = 0
+    priv saved_column: u64 = 0
+    priv rest: Vec<u8> = [] // the beginning of an escape sequence or of a letter
+}
+
+/// What is looked for.
+@derive(Copy, Eq)
+pub enum Wanted { Token, Link }
+
+const ESC: u8 = 27
+const BELL: u8 = 7
+const USUAL: [u64; 3] = [80, 100, 120] // columns of a terminal, at which a program can break lines by itself
+const MARGIN: u64 = 4 // columns that it can leave free there
+const TOKEN: str = "sk-ant-oat"
+
+pub fn Screen.new(width: u64, height: u64) -> Screen { Screen { width, height } }
+
+pub fn is_control(b: u8) -> bool { b < 32 || b == 127 }
+
+// ---- what is shown --------------------------------------------------------------------------------------------------
+
+/// Without what is empty at the end of a row, and without empty rows at the end.
+pub fn Screen.rows(s: Screen) -> Vec<str> {
+    let out = [text_of(line) for line in s.lines]
+    while out.len() > 0 && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn text_of(line: Vec<u32>) -> str {
+    let out = ""
+    for c in line { out.push(std.text.from_scalar(c)) }
+    std.text.trim_end(out).clone()
+}
+
+/// The last one. When its line is broken at its end, it goes on in the next one, if that is only one word.
+pub fn Screen.find(s: Screen, wanted: Wanted) -> Option<str> {
+    let rows = s.rows()
+    for back in 0..rows.len() {
+        let at = rows.len() - 1 - back
+        let .Some((from, to)) = first(wanted, rows[at]) else { continue }
+        let found = rows[at][from..to].clone()
+        if to < rows[at].len() { return .Some(found) }
+        for next in at + 1..rows.len() {
+            let more = std.text.trim(rows[next]).clone()
+            if !is_broken(rows[next - 1]) || more.is_empty() || !is_whole(wanted, "$found$more") { break }
+            found.push(more)
+        }
+        return .Some(found)
+    }
+    .None
+}
+
+/// Whether it's as long as a line that goes on in the next one. A shorter or longer one just ends.
+priv fn is_broken(line: str) -> bool {
+    let long = std.text.char_count(line)
+    for width in USUAL { if long + MARGIN >= width && long <= width { return true } }
+    false
+}
+
+priv fn is_whole(wanted: Wanted, text: str) -> bool { first(wanted, text) == .Some((0u64, text.len())) }
+
+/// Where the first one begins and ends.
+priv fn first(wanted: Wanted, text: str) -> Option<(u64, u64)> {
+    let start = match wanted { .Token => TOKEN, .Link => "https://" }
+    let from = 0u64
+    while from < text.len() {
+        let on = text[from..text.len()].find(start) ?? return .None
+        let at = from + on
+        let begins = at + start.len()
+        let end = begins
+        match wanted {
+            .Token => {
+                while end < text.len() && is_of_token(text.byte(end)) { end += 1 }
+                // two digits, a dash and at least 20 more
+                if end >= begins + 23 && std.text.is_ascii_digit(text.byte(begins)) && std.text.is_ascii_digit(text.byte(begins + 1)) && text.byte(begins + 2) == '-' {
+                    return .Some((at, end))
+                }
+            }
+            .Link => {
+                while end < text.len() && text.byte(end) > ' ' { end += 1 }
+                if end > begins && text[begins + 1..end].contains("/oauth/") {
+                    let there = text[begins + 1..end].find("/oauth/") ?? 0
+                    if begins + 1 + there + "/oauth/".len() < end { return .Some((at, end)) }
+                }
+            }
+        }
+        from = begins
+    }
+    .None
+}
+
+priv fn is_of_token(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+// ---- what is drawn --------------------------------------------------------------------------------------------------
+
+enum Piece {
+    /// Text, up to here.
+    Text(u64)
+    Control(u8)
+    /// What a sequence gives and what it does, and where it ends.
+    Move(str, u8, u64)
+    /// Saves the place or goes back to it, or nothing that counts here.
+    Short(u8, u64)
+    /// Nothing that shows, up to here.
+    Hidden(u64)
+    /// It goes on in what comes next.
+    Begun
+}
+
+pub fn Screen.feed(mut s: Screen, output: [u8]) {
+    let there = std.mem.take(mut s.rest)
+    there.append_copy(output.to_vec())
+    let at = 0u64
+    while at < there.len() {
+        match piece(there, at) {
+            .Text(end) => {
+                s.write(std.text.from_utf8_lossy(there.view_of()[at..end]))
+                at = end
+            }
+            .Control(which) => {
+                s.control(which)
+                at += 1
+            }
+            .Move(given, which, end) => {
+                s.moves(which, given)
+                at = end
+            }
+            .Short(which, end) => {
+                if which == '7' { s.keeps() }
+                if which == '8' { s.goes_back() }
+                at = end
+            }
+            .Hidden(end) => at = end
+            .Begun => break
+        }
+    }
+    s.rest = there.view_of()[at..there.len()].to_vec()
+}
+
+priv fn piece(all: Vec<u8>, at: u64) -> Piece {
+    let end = at
+    if all[at] != ESC {
+        if is_control(all[at]) { return .Control(all[at]) }
+        while end < all.len() && !is_control(all[end]) { end += 1 }
+        let whole = if end == all.len() { whole_letters(all, at) } else { end }
+        return if whole == at { .Begun } else { .Text(whole) }
+    }
+    end = at + 1
+    if end == all.len() { return .Begun }
+    let kind = all[end]
+    if kind == ']' || kind == 'P' || kind == '^' || kind == '_' || kind == 'X' { // titles and the targets of links
+        end += 1
+        while end < all.len() && all[end] != ESC && (kind != ']' || all[end] != BELL) { end += 1 }
+        if end == all.len() || all[end] == ESC && end + 1 == all.len() { return .Begun }
+        return .Hidden(if all[end] == BELL { end + 1 } else if all[end + 1] == '\\' { end + 2 } else { end })
+    }
+    if kind == '[' {
+        end += 1
+        while end < all.len() && all[end] >= '0' && all[end] <= '?' { end += 1 }
+        let given = std.text.from_utf8_lossy(all.view_of()[at + 2..end])
+        while end < all.len() && all[end] >= ' ' && all[end] <= '/' { end += 1 }
+        if end == all.len() { return .Begun }
+        return if all[end] >= '@' && all[end] <= '~' { .Move(given, all[end], end + 1) } else { .Hidden(end) }
+    }
+    if kind >= ' ' && kind <= '/' {
+        while end < all.len() && all[end] >= ' ' && all[end] <= '/' { end += 1 }
+        if end == all.len() { return .Begun }
+        return .Hidden(if is_control(all[end]) { end } else { end + 1 })
+    }
+    if is_control(kind) || kind >= 128 { .Hidden(end) } else { .Short(kind, end + 1) }
+}
+
+/// Where the last letter ends that is there with all its bytes.
+priv fn whole_letters(all: Vec<u8>, from: u64) -> u64 {
+    for back in 1u64..4 {
+        if back > all.len() - from { break }
+        let at = all.len() - back
+        let b = all[at]
+        if b < 128 { break }
+        if b >= 0xC0 {
+            let long: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+            return if long > back { at } else { all.len() }
+        }
+    }
+    all.len()
+}
+
+priv fn Screen.write(mut s: Screen, text: str) {
+    for c in text.chars() {
+        if s.column >= s.width {
+            s.column = 0
+            s.down()
+        }
+        while s.lines.len() <= s.row { s.lines.push([]) }
+        while s.lines[s.row].len() <= s.column { s.lines[s.row].push(' ') }
+        let letter: u32 = c
+        s.lines[s.row][s.column] = letter
+        s.column += 1
+    }
+}
+
+priv fn Screen.keeps(mut s: Screen) {
+    s.saved_row = s.row
+    s.saved_column = s.column
+}
+
+priv fn Screen.goes_back(mut s: Screen) {
+    s.row = s.saved_row
+    s.column = s.saved_column
+}
+
+priv fn Screen.down(mut s: Screen) {
+    s.row += 1
+    if s.row + 1 > s.top + s.height { s.top = s.row + 1 - s.height }
+}
+
+priv fn Screen.control(mut s: Screen, which: u8) {
+    match which {
+        '\n' => s.down()
+        '\r' => s.column = 0
+        8 => s.column = less(s.column, 1)
+        '\t' => s.column = std.num.min(s.width - 1, s.column / 8 * 8 + 8)
+        _ => {}
+    }
+}
+
+priv fn less(from: u64, many: u64) -> u64 { if many > from { 0 } else { from - many } }
+
+priv fn Screen.moves(mut s: Screen, which: u8, given: str) {
+    if !given.is_empty() && given.byte(0) >= '<' { return } // settings of the terminal
+    let numbers = [std.num.min(std.num.parse_u64(one) ?? 0, 100000) for one in given.split(";")]
+    let kind = if numbers.is_empty() { 0u64 } else { numbers[0] }
+    let many = std.num.max(1u64, kind)
+    let bottom = s.top + s.height - 1
+    match which {
+        'A' | 'F' => s.row = std.num.max(s.top, less(s.row, many))
+        'B' | 'E' => s.row = std.num.min(bottom, s.row + many)
+        'C' => s.column = std.num.min(s.width - 1, s.column + many)
+        'D' => s.column = less(std.num.min(s.column, s.width - 1), many)
+        'G' | '`' => s.column = std.num.min(s.width, many) - 1
+        'd' => s.row = std.num.min(bottom, s.top + many - 1)
+        'H' | 'f' => {
+            s.row = std.num.min(bottom, s.top + many - 1)
+            s.column = std.num.min(s.width, std.num.max(1u64, if numbers.len() > 1 { numbers[1] } else { 1 })) - 1
+        }
+        'J' => s.erase_rows(kind)
+        'K' => s.erase_cells(kind)
+        'X' => s.blank(s.row, s.column, s.column + many)
+        's' => s.keeps()
+        'u' => s.goes_back()
+        _ => {} // colours
+    }
+    if which == 'E' || which == 'F' { s.column = 0 }
+}
+
+priv fn Screen.blank(mut s: Screen, row: u64, from: u64, to: u64) {
+    if row >= s.lines.len() { return }
+    for column in from..std.num.min(to, s.lines[row].len()) { s.lines[row][column] = ' ' }
+}
+
+/// 0: from here on, 1: until here, 2: the screen, 3: what is above it.
+priv fn Screen.erase_rows(mut s: Screen, which: u64) {
+    let from = if which == 0 { s.row + 1 } else if which == 1 || which == 2 { s.top } else { 0 }
+    let to = if which == 1 { s.row } else if which == 3 { s.top } else { s.lines.len() }
+    for row in from..std.num.min(to, s.lines.len()) { s.lines[row] = [] }
+    if which < 2 { s.erase_cells(which) }
+}
+
+/// 0: from here on, 1: until here, 2: the line.
+priv fn Screen.erase_cells(mut s: Screen, which: u64) {
+    if which > 2 { return }
+    s.blank(s.row, if which == 0 { s.column } else { 0 }, if which == 1 { s.column + 1 } else { s.width })
+}

@@ -1,0 +1,384 @@
+/// Signs in to GitHub, as an app that is made for the swarm, or with your own account.
+///
+/// GitHub makes an app from a manifest, which a browser has to send it. So there is a page on this machine that does it.
+/// GitHub then sends the browser back to that page with a code, and the app's key is what the code is exchanged for.
+namespace hub.login
+
+const WEB: str = "https://github.com"
+const LIKE_THIS: str = "Type it as owner/name, or give its address."
+const WRITE: str = "contents pull_requests workflows actions"
+const READ: str = "checks statuses metadata administration"
+const SECOND: u64 = 1000000000
+
+/// Seconds. `limit`: that signing in may take. `between`: two looks whether the app is installed. `returns`: that the
+/// browser gets to come back once the app is installed, so it doesn't find nobody.
+@derive(Copy)
+pub struct Times { pub limit: u64 = 600, pub between: u64 = 3, pub returns: u64 = 10 }
+
+/// What is wrong, and what to do.
+@derive(Eq, Show)
+pub struct NoLogin { pub why: str }
+
+/// The page's side of the browser. It's only there for this machine, and only as long as the sign-in lasts.
+pub service Browser {
+    fn port() -> u16
+    /// The next thing it asks for. None: nothing came in this time, or a bit less.
+    fn next(within_ns: u64) -> Option<Visit> fails { std.sys.IoError }
+    fn answer(to: u64, given: Page) -> ()
+}
+
+/// `url`: the path with its query.
+pub struct Visit { pub id: u64, pub url: str }
+
+/// `to`: where to go on, or empty.
+@derive(Eq, Show)
+pub struct Page { pub status: u64 = 200, pub text: str = "", pub to: str = "" }
+
+pub layer Browser.Live: Browser needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let server: lite.serve.Server = lite.serve.open()?
+    defer lite.serve.Server.close(move server)
+    fn port() -> u16 { server.port }
+    fn next(within_ns: u64) -> Option<Visit> fails { std.sys.IoError } { visit(server, within_ns)? }
+    fn answer(to: u64, given: Page) -> () { server.answer(to, shown(given), false) }
+}
+
+priv fn visit(server: lite.serve.Server, within_ns: u64) -> Option<Visit> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(asked) = server.next(within_ns)? else { return .None }
+    .Some(Visit { id: asked.id, url: if asked.method == "GET" { asked.url.clone() } else { "" } })
+}
+
+priv fn shown(page: Page) -> lite.web.Response {
+    let headers: Vec<(str, str)> = [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")]
+    if page.to != "" { headers.push(("Location", page.to.clone())) }
+    let title = "<title>swarm.cafe</title><h1>The swarm on GitHub</h1>"
+    .{ status: page.status, headers, body: std.bytes.of_str("<!doctype html><html lang=\"en\">$title${page.text}</html>") }
+}
+
+/// What signing in as an app takes.
+pub bundle ForApp = {
+    lite.web.Web, lite.sign.Openssl, hub.token.SignIns, hub.token.Gh, Browser
+    std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio
+}
+
+/// What signing in with your account takes.
+pub bundle ForAccount = { lite.web.Web, lite.sign.Openssl, hub.token.SignIns, hub.token.Gh, std.sys.Clock, std.sys.Stdio }
+
+/// One line for you. When nobody reads it any more, the sign-in goes on all the same.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { std.sys.IoError { .. } => return }
+}
+
+// ---- what you want --------------------------------------------------------------------------------------------------
+
+/// The lines that you type. `refused`: when there is no more line.
+priv fn line_of(mut lines: std.io.StdinLineReader, refused: str) -> str needs { std.sys.Stdio } fails { NoLogin } {
+    let line: Option<Option<str>> = try lines.next_line()
+    if line is .Some(there) && there is .Some(text) { return text.trim() }
+    fail NoLogin { why: refused.clone() }
+}
+
+/// `there`: whoever it belongs to is the one that an app is for. `how`: what to do when nobody answers.
+pub fn at_the_terminal(where: hub.api.Where, there: Option<str>, how: str, repository_in: str -> Option<str>, times: Times = Times {}) needs { ForApp } fails { NoLogin } {
+    let lines = std.io.StdinLineReader.new(.{})
+    if !as_an_app(mut lines, how)? { return with_account(where, there)? }
+    let repository = there.clone() ?? ask_for_a_repository(mut lines, how, repository_in)?
+    with_app(where, repository, times)?
+}
+
+/// As an app, or else with your own account. `how`: what to do when nobody answers.
+pub fn as_an_app(mut lines: std.io.StdinLineReader, how: str) -> bool needs { std.sys.Stdio } fails { NoLogin } {
+    say("How is the swarm to sign in to GitHub?")
+    say("  1  as an app of its own, for the repositories that you choose. You can approve its pull requests")
+    say("  2  with your own account, through GitHub's command `gh`. It covers all that you can reach")
+    while true {
+        say("Type 1 or 2 and press Enter. Without a number, it's 1.")
+        match std.text.lower(line_of(mut lines, "nobody chose a way. $how")?) {
+            "" | "1" | "app" => return true
+            "2" | "account" => return false
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `repository_in`: the `owner/name` in an address on GitHub.
+pub fn ask_for_a_repository(mut lines: std.io.StdinLineReader, how: str, repository_in: str -> Option<str>) -> str needs { std.sys.Stdio } fails { NoLogin } {
+    say("An app belongs to the owner of repositories. Which one is it for? $LIKE_THIS")
+    while true {
+        let text = line_of(mut lines, "nobody named a repository. $how")?
+        if repository_in(text) is .Some(its) { return its }
+        if repository_in("$WEB/$text") is .Some(its) { return its }
+        if text != "" { say("That isn't a repository on GitHub. $LIKE_THIS") }
+    }
+    ""
+}
+
+// ---- as an app ------------------------------------------------------------------------------------------------------
+
+/// The page, and what is known so far.
+struct Signing { repository: str, organization: bool, state: str, port: u16, slug: Option<str>, back: bool }
+
+/// `repository`: one that it's for. The app then belongs to the owner, who can install it for more of them. The sign-in is
+/// saved then.
+pub fn with_app(where: hub.api.Where, repository: str, times: Times) needs { ForApp } fails { NoLogin } {
+    let how = hub.token.command()
+    let until = std.sys.Clock.now() + times.limit * SECOND
+    let owner = hub.token.owner_of(repository)
+    let tokens = hub.token.Tokens.new(where)
+    defer tokens.close()
+    let made = try {
+        let before = made_before(where, owner)?
+        if before is .Some(slug) {
+            say("The app $slug is there from an earlier sign-in, so it's used again.")
+            let wrong = trouble(tokens, repository)?
+            if wrong == "" { return }
+            say("It doesn't work yet: $wrong")
+            say("Once that's done, this goes on by itself.")
+        }
+        let organization = if before.is_some() { false } else { is_organization(where, owner)? }
+        (before, organization)
+    } catch {
+        hub.Failed.Refused { .. } => fail NoLogin { why: "nobody is named $owner on GitHub. Check the address of the repository" }
+        hub.Failed.Unreachable { why } => fail NoLogin { why: "$why. Run `$how` again later" }
+        e => fail NoLogin { why: "${e.why()}. Run `$how` again" }
+    }
+    let s = Signing { repository: repository.clone(), organization: made.1, state: "", port: 0, slug: made.0.clone(), back: false }
+    if s.slug.is_some() { return wait_until_installed(mut s, tokens, where, times, until)? }
+    s.state = std.enc.base64_str(random(24)?, .UrlNoPad)
+    s.port = Browser.port()
+    how_to_get_there(s.port)
+    say("Open this page in your browser: ${s.url()}/")
+    while s.slug.is_none() {
+        if !shows(mut s, where, until)? { fail NoLogin { why: "nobody made the app within ${times.limit / 60} minutes. Run `$how` again" } }
+    }
+    say("Install the app for $repository there, if GitHub doesn't ask you: ${hub.token.install_link(s.slug ?? "")}")
+    wait_until_installed(mut s, tokens, where, times, until)?
+    let last = std.sys.Clock.now() + times.returns * SECOND
+    while !s.back && shows(mut s, where, last)? {}
+}
+
+priv fn random(bytes: u64) -> Vec<u8> needs { std.sys.Random } fails { NoLogin } {
+    std.sys.Random.bytes(bytes) catch { std.os.Errno { .. } => fail NoLogin { why: "this machine gives no random numbers" } }
+}
+
+priv fn is_organization(where: hub.api.Where, owner: str) -> bool needs { lite.web.Web } fails { hub.Failed } {
+    let path = "/users/"
+    std.enc.push_percent(mut path, owner, .Path)
+    hub.api.text(hub.api.value_in(hub.api.ask(where, "", .{ path })?.body)?, "type")? == "Organization"
+}
+
+/// What is wrong with it still, or nothing.
+priv fn trouble(tokens: hub.token.Tokens, repository: str) -> str needs { hub.token.There } fails { hub.Failed } {
+    let _ = tokens.for_repository(repository) catch { hub.Failed.SignInRefused { why, .. } => return why.clone(), _ => ? }
+    ""
+}
+
+/// The name in addresses of one that is there from before. A private app can only be installed by its owner. And one that
+/// was deleted is of no use.
+priv fn made_before(where: hub.api.Where, owner: str) -> Option<str> needs { ForApp } fails { hub.Failed } {
+    for name in [hub.token.name_for(owner), hub.token.GITHUB] { // the other one is from when there was only one app
+        let .Some(app) = app_saved(name)? else { continue }
+        let its = hub.token.owner_of_app(where, app) catch { hub.Failed.Refused { .. } | hub.Failed.SignInRefused { .. } => continue, _ => ? }
+        if std.text.lower(its) != std.text.lower(owner) { continue }
+        hub.token.SignIns.save(hub.token.name_for(owner), app.saved())?
+        return .Some(app.slug.clone())
+    }
+    .None
+}
+
+priv fn app_saved(name: str) -> Option<hub.token.App> needs { hub.token.SignIns } fails { hub.Failed } {
+    for one in hub.token.SignIns.all()? {
+        if one.0 == name && hub.token.way_in(one.1) is .Some(way) && way is .App(app) { return .Some(app.clone()) }
+    }
+    .None
+}
+
+/// Over SSH, the browser is on another computer, where `localhost` is that one.
+priv fn how_to_get_there(port: u16) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let given = (std.sys.Env.var("SSH_CONNECTION") ?? "").split(" ").filter { word => word != "" }
+    if given.len() != 4 { return }
+    let other = if given[3] == "22" { "" } else { " -p ${given[3]}" }
+    say("You're here over SSH. So run this on your own computer first, and leave it open:")
+    say("  ssh -L $port:localhost:$port$other ${your_name()}@${given[2]}")
+}
+
+priv fn your_name() -> str needs { std.sys.Env, std.sys.Process } {
+    for name in ["LOGNAME", "USER", "LNAME", "USERNAME"] { if std.sys.Env.var_non_empty(name) is .Some(there) { return there } }
+    let c = std.sys.command("id")
+    c.args = ["-un"]
+    let done: Option<std.sys.Output> = try std.sys.Process.run_status(c)
+    if done is .Some(there) { there.stdout.trim() } else { "" }
+}
+
+/// `s.back`: the browser came back from GitHub, so it should be installed.
+priv fn wait_until_installed(mut s: Signing, tokens: hub.token.Tokens, where: hub.api.Where, times: Times, until: u64) needs { ForApp } fails { NoLogin } {
+    while true {
+        let came_back = s.back
+        // GitHub may not know a new app everywhere yet
+        let wrong = trouble(tokens, s.repository) catch { e => e.why() }
+        if wrong == "" { return }
+        if came_back {
+            s.back = false
+            say("That isn't all yet: $wrong")
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { fail NoLogin { why: "$wrong\nThen run `${hub.token.command()}` again. It takes the same app" } }
+        let next = now + times.between * SECOND
+        if s.port == 0 {
+            std.sys.Clock.sleep(std.time.nanos(next - now)) // no page is open
+            continue
+        }
+        while !s.back && shows(mut s, where, next)? {}
+    }
+}
+
+// ---- the page -------------------------------------------------------------------------------------------------------
+
+priv fn Signing.url(s: Signing) -> str { "http://localhost:${s.port}" }
+
+/// Answers the next thing that the browser asks for, or waits for it a while. False: this time is over.
+priv fn shows(mut s: Signing, where: hub.api.Where, until: u64) -> bool needs { ForApp } fails { NoLogin } {
+    let now = std.sys.Clock.now()
+    let came = Browser.next(if until > now { until - now } else { 0 }) catch { std.sys.IoError { .. } => fail NoLogin { why: "the page for the browser doesn't work" } }
+    let .Some(visit) = came else { return std.sys.Clock.now() < until }
+    let parts = std.text.splitn(visit.url, "?", 2)
+    let query = if parts.len() == 2 { parts[1].clone() } else { "" }
+    match parts[0] {
+        "/" => Browser.answer(visit.id, .{ text: s.first() })
+        "/ready" => Browser.answer(visit.id, .{ text: s.form(hex(random(4)?)) })
+        "/installed" => {
+            Browser.answer(visit.id, .{ text: "<p>GitHub is done. Go back to your terminal, which says whether everything works.</p>" })
+            s.back = true
+        }
+        "/created" => s.created(where, visit.id, query)?
+        _ => Browser.answer(visit.id, no_page())
+    }
+    true
+}
+
+priv fn hex(bytes: Vec<u8>) -> str { std.text.to_hex(bytes) }
+
+priv fn no_page() -> Page { .{ status: 404, text: "<p>There is no such page.</p>" } }
+
+/// GitHub loses the manifest when it has to ask for a sign-in first.
+priv fn Signing.first(s: Signing) -> str {
+    let there = "$WEB/login?return_to="
+    std.enc.push_percent(mut there, "${s.url()}/ready", .Form)
+    let sign_in = "<p>First, <a href=\"${escaped(there)}\" target=\"_blank\" rel=\"noopener\">sign in to GitHub</a>.</p>"
+    "$sign_in<p>If you are signed in, or GitHub doesn't bring you back, <a href=\"/ready\">go on here</a>.</p>"
+}
+
+priv fn Signing.form(s: Signing, unique: str) -> str {
+    let action = WEB.clone()
+    if s.organization {
+        action.push("/organizations/")
+        std.enc.push_percent(mut action, hub.token.owner_of(s.repository), .Path)
+    }
+    action.push("/settings/apps/new?state=")
+    std.enc.push_percent(mut action, s.state, .Form)
+    let says = "<p>GitHub makes an app for the swarm. Then choose the repository ${escaped(s.repository)}.</p>"
+    let hidden = "<input type=\"hidden\" name=\"manifest\" value=\"${escaped(s.manifest(unique))}\">"
+    "$says<form method=\"post\" action=\"${escaped(action)}\">$hidden<button>Make the app on GitHub</button></form>"
+}
+
+priv fn Signing.manifest(s: Signing, unique: str) -> str {
+    let rights = ["\"$name\": \"write\"" for name in WRITE.split(" ")]
+    for name in READ.split(" ") { rights.push("\"$name\": \"read\"") }
+    let its: Vec<(str, str)> = [
+        ("name", store.json.text("swarm-cafe-$unique")) // names are unique on all of GitHub
+        ("url", store.json.text("$WEB/${s.repository}")), ("public", "false")
+        ("redirect_url", store.json.text("${s.url()}/created")), ("setup_url", store.json.text("${s.url()}/installed"))
+        ("setup_on_update", "true"), ("default_permissions", "{${std.text.join(rights, ", ")}}")
+    ]
+    "{${std.text.join(["\"${one.0}\": ${one.1}" for one in its], ", ")}}"
+}
+
+/// GitHub gives the key only once, so it's saved at once.
+priv fn Signing.created(mut s: Signing, where: hub.api.Where, id: u64, query: str) needs { ForApp } fails { NoLogin } {
+    let (state, code) = (asked_for(query, "state"), asked_for(query, "code"))
+    if code == "" || s.slug.is_some() || !std.crypto.ct_eq(std.bytes.of_str(state), std.bytes.of_str(s.state)) { return Browser.answer(id, no_page()) }
+    let slug = make(where, hub.token.owner_of(s.repository), code) catch {
+        e => {
+            let why = e.why()
+            Browser.answer(id, .{ status: 502, text: "<p>That didn't work: ${escaped(why)}. Go back to your terminal.</p>" })
+            fail NoLogin { why: "the app's key didn't arrive: $why\nRun the same command again" }
+        }
+    }
+    s.slug = .Some(slug.clone())
+    Browser.answer(id, .{ status: 302, to: hub.token.install_link(slug) })
+}
+
+priv fn make(where: hub.api.Where, owner: str, code: str) -> str needs { lite.web.Web, hub.token.SignIns } fails { hub.Failed } {
+    let path = "/app-manifests/"
+    std.enc.push_percent(mut path, code, .Component)
+    path.push("/conversions")
+    let made = hub.api.value_in(hub.api.ask(where, "", .{ method: "POST", path })?.body)?
+    let .Some(app) = hub.token.app_in(made) else { fail hub.api.odd("app") }
+    hub.token.SignIns.save(hub.token.name_for(owner), app.saved())?
+    app.slug.clone()
+}
+
+/// The first value with this name, or nothing.
+priv fn asked_for(query: str, name: str) -> str {
+    for part in query.split("&") {
+        if !part.starts_with("$name=") { continue }
+        let out = ""
+        std.enc.push_percent_decode_form_lossy(mut out, part[name.len() + 1..part.len()])
+        return out
+    }
+    ""
+}
+
+priv fn escaped(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+// ---- with your own account ------------------------------------------------------------------------------------------
+
+/// The one token that your account has now.
+layer hub.api.SignIn.This(its: str): hub.api.SignIn {
+    fn token(_: str) -> str { its.clone() }
+    fn forget(_: str) -> () {}
+    fn noted(_there: str, _wrong: Option<hub.Failed>) -> () {}
+}
+
+/// `repository`: one that it has to be able to write to. It covers every other one that it can reach too.
+pub fn with_account(where: hub.api.Where, repository: Option<str>) needs { ForAccount } fails { NoLogin } {
+    let how = hub.token.command()
+    let no_gh = NoLogin { why: "${hub.token.INSTALL_GH}. Then run `$how` again, or sign in as an app" }
+    let before = hub.token.Gh.token() catch { hub.token.NoGh => fail no_gh.clone() }
+    say("The pull requests will be your own, so you can't approve them on GitHub yourself.")
+    if before == "" {
+        say("`gh` isn't signed in yet, so it asks you now.")
+        let agreed = hub.token.Gh.login() catch { hub.token.NoGh => fail no_gh.clone() }
+        if !agreed { fail NoLogin { why: "`gh auth login` ended without a sign-in. Run `$how` again" } }
+    }
+    try {
+        let token = hub.token.of_account()?
+        if repository is .Some(its) {
+            provide { hub.api.SignIn.This(token) } { hub.token.account_may(.{ sign_in: "gh auth login", ..where.clone() }, its)? }
+        }
+        keep_the_first_app(where)?
+        hub.token.SignIns.save(hub.token.GITHUB, "{\"way\": \"account\"}")?
+        let apps = [one.0[hub.token.GITHUB.len() + 1..one.0.len()].clone() for one in hub.token.SignIns.all()? if one.0 != hub.token.GITHUB && hub.token.is_github(one.0)]
+        if apps.is_empty() { return }
+        apps.sort()
+        say("It's used from now on also where an app was: for ${std.text.join(apps, ", ")}. The apps stay saved.")
+    } catch {
+        hub.Failed.SignInRefused { why, how: .LacksRights { .. }, .. } => fail NoLogin { why: "$why\nThen run `$how` again" }
+        hub.Failed.Unreachable { why } => fail NoLogin { why: "$why. Run `$how` again later" }
+        e => fail NoLogin { why: e.why() }
+    }
+}
+
+/// From when there was only one sign-in. Your own account is saved in its place, and its key would be gone.
+priv fn keep_the_first_app(where: hub.api.Where) needs { ForAccount } fails { hub.Failed } {
+    for one in hub.token.SignIns.all()? {
+        if one.0 != hub.token.GITHUB { continue }
+        let there = std.json.Value.parse(one.1) catch { std.json.Bad { .. } => return }
+        if hub.api.maybe_text(there, "way") != .Some("app") { return }
+        let owner: Option<str> = if hub.token.app_in(there) is .Some(app) { try hub.token.owner_of_app(where, app) } else { .None }
+        let id = if hub.api.in_it(there, "id") is .Some(it) { "${it.as_i64() ?? 0}" } else { "" }
+        return hub.token.SignIns.save(hub.token.name_for(owner ?? "#$id"), one.1)? // no owner's name can have that in it
+    }
+}

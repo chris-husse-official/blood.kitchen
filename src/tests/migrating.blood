@@ -1,0 +1,494 @@
+/// An older database is copied, and then migrated completely or not at all.
+namespace tests.migrating
+
+const ONE: str = """
+    CREATE TABLE ticket (id INTEGER PRIMARY KEY, source TEXT, first INTEGER REFERENCES note (id)) STRICT;
+    CREATE TABLE note (id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES ticket (id), text TEXT NOT NULL) STRICT;
+    CREATE INDEX note_ticket ON note (ticket);
+    CREATE VIRTUAL TABLE words USING fts5 (text);
+    CREATE TRIGGER note_stays BEFORE DELETE ON note BEGIN SELECT RAISE (ABORT, 'a-note-stays'); END;
+    """
+const TO_TWO: str = "ALTER TABLE ticket RENAME COLUMN source TO origin;\nCREATE TABLE shelf (id INTEGER PRIMARY KEY) STRICT;\n"
+const TO_THREE: str = """
+    -- a table is made anew; its trigger too
+    DROP TRIGGER note_stays;
+    CREATE TABLE new_note (id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES ticket (id), text TEXT NOT NULL,
+      size TEXT NOT NULL) STRICT;
+    INSERT INTO new_note SELECT id, ticket, text, 'normal; as before' FROM note;
+    DROP TABLE note;
+    ALTER TABLE new_note RENAME TO note;
+    CREATE INDEX note_ticket ON note (ticket);
+    CREATE TRIGGER note_stays BEFORE DELETE ON note BEGIN SELECT RAISE (ABORT, 'a-note-stays'); END;
+    """
+const NOW: str = "2026-01-05-093000"
+
+/// The number of version 2 was withdrawn once, so it's called 3, and the last one 4.
+priv fn chain() -> store.Chain { ending("") }
+
+/// The last migration does this too.
+priv fn ending(more: str) -> store.Chain {
+    let two = "${ONE.replace("source TEXT", "origin TEXT")}CREATE TABLE shelf (id INTEGER PRIMARY KEY) STRICT;"
+    let three = two.replace("text TEXT NOT NULL", "text TEXT NOT NULL, size TEXT NOT NULL")
+    store.Chain {
+        versions: [
+            store.Version { number: 1, from: 0, snapshot: ONE.clone(), run: "" }
+            store.Version { number: 3, from: 1, snapshot: two, run: TO_TWO.clone() }
+            store.Version { number: 4, from: 3, snapshot: three.clone(), run: "$TO_THREE$more" }
+        ]
+        schema: three
+    }
+}
+
+priv fn moment(minutes: i64) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: (1767605400 + minutes * 60) * 1000000000 }) }
+
+/// As the swarm of version 1 left it.
+priv fn write(path: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(path)?
+    defer db.close()
+    db.script("PRAGMA journal_mode = WAL; BEGIN; $ONE PRAGMA user_version = 1; COMMIT")?
+    db.script("""
+        BEGIN; PRAGMA defer_foreign_keys = ON;
+        INSERT INTO ticket VALUES (1, 'Ada', 1), (2, NULL, NULL);
+        INSERT INTO note VALUES (1, 1, 'one'), (2, 1, 'two');
+        INSERT INTO words VALUES ('one'); COMMIT
+        """)?
+}
+
+/// The version, and all that is saved, with each value as SQL writes it.
+priv fn content(path: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(path)?
+    defer db.close()
+    let all = ["version ${db.rows("PRAGMA user_version", [])?[0].int(0)}"]
+    all.append_move(tests.outside.rows_of(db)?)
+    all
+}
+
+const NEW: [str; 6] = ["version 4", "note: 1, 1, 'one', 'normal; as before'", "note: 2, 1, 'two', 'normal; as before'", "ticket: 1, 'Ada', 1", "ticket: 2, NULL, NULL", "words: 'one'"]
+
+/// What it was brought to, or why it wasn't.
+priv fn migrate(path: str, chain: store.Chain, minutes: i64) -> str needs { lite.Sqlite, std.sys.Fs } fails { std.sys.IoError } {
+    let copies = std.path.join(std.path.parent(path) ?? "", "copies")
+    try {
+        let done = store.migrate.bring_up_to_date(path, copies, moment(minutes), chain) { _ => () }?
+        if done is .Some(done) {
+            "from ${done.before} to ${done.after}, ${named(done.copy)}"
+        } else { "nothing to do" }
+    } catch {
+        store.migrate.MigrationFailed { why, copy } => "$why (${named(copy)})".replace("$path ", "It ")
+        store.migrate.NoCopy { why } => why.replace("$path ", "It ")
+        store.NewerSchema { why } | store.WithdrawnSchema { why } | store.OtherSchema { why } => why
+        lite.Refused { why, .. } => why
+        _ => ?
+    }
+}
+
+priv fn named(path: str) -> str { std.path.file_name(path) ?? "" }
+
+priv fn names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = [file.name.clone() for file in std.sys.Fs.list(folder)?]
+    all.sort()
+    all
+}
+
+const FAILS: str = "It couldn't be brought from version 1 to 4: "
+
+test "a database is migrated over several versions at once, and its copy is what it was" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            write(path)?
+            let before = content(path)?
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+            assert content(path)? == NEW.to_vec()
+            assert names(std.path.join(folder, "copies"))? == ["$NOW-version-1.db"]
+            assert content(std.path.join(folder, "copies/$NOW-version-1.db"))? == before
+            store.Store.open_as(path, store.Lock.take(path, "")?, chain())?.close()
+            assert migrate(path, chain(), 0)? == "nothing to do"
+        }?
+    }
+}
+
+test "a migration that goes wrong changes nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            write(path)?
+            let before = content(path)?
+            let wrong = [
+                ("INSERT INTO nowhere VALUES (1);", "no such table: nowhere")
+                ("UPDATE note SET ticket = 7 WHERE id = 2;", "note refers to rows of ticket that are missing")
+                ("DROP INDEX note_ticket;", "the index note_ticket isn't as this version has it")
+                ("CREATE TABLE extra (id); DROP INDEX note_ticket;", "the index note_ticket isn't as this version has it; the table extra isn't as this version has it")
+                ("DROP TABLE", "incomplete input") // the file was cut off
+            ]
+            for one in wrong {
+                std.test.assert_eq_str(one.0, migrate(path, ending(one.0), 0)?, "$FAILS${one.1}. Nothing in it has changed ($NOW-version-1.db)")
+                assert content(path)? == before
+                // the copy of the first time is still the same as the database
+                assert names(std.path.join(folder, "copies"))? == ["$NOW-version-1.db"]
+            }
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+        }?
+    }
+}
+
+/// Every file of a database as it is now, as a process leaves them that is killed at this moment.
+priv fn left_behind(folder: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(to, "copies"))?
+    for sub in [".", "copies"] {
+        let from = std.path.join(folder, sub)
+        if !std.sys.Fs.exists(from)? { continue }
+        for file in std.sys.Fs.list(from)? {
+            let path = std.path.join(from, file.name)
+            if std.sys.Fs.stat(path)?.kind != .File { continue }
+            std.sys.Fs.copy_file(path, std.path.join(std.path.join(to, sub), file.name))?
+        }
+    }
+}
+
+test "a process killed at any step leaves the old or the new database, and its copy" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let home = std.path.join(folder, "home")
+            std.sys.Fs.make_dir_all(home)?
+            let path = std.path.join(home, "swarm.db")
+            write(path)?
+            let before = content(path)?
+            let steps: Vec<str> = []
+            store.migrate.bring_up_to_date(path, std.path.join(home, "copies"), moment(0), chain()) { step =>
+                left_behind(home, std.path.join(folder, "killed-${steps.len()}"))?
+                steps.push(step.clone())
+            }?
+            assert steps.len() == 12 && steps[0] == "copied" && steps[11] == "saved"
+            for i in 0..steps.len() {
+                let there = std.path.join(folder, "killed-$i")
+                let copies = std.path.join(there, "copies")
+                let found = content(std.path.join(there, "swarm.db"))?
+                assert if steps[i] == "saved" { found == NEW.to_vec() } else { found == before }
+                assert names(copies)? == ["$NOW-version-1.db"]
+                assert content(std.path.join(copies, "$NOW-version-1.db"))? == before
+                // the next start does it, with the copy that is there
+                let done = migrate(std.path.join(there, "swarm.db"), chain(), 5)?
+                assert done == if steps[i] == "saved" { "nothing to do" } else { "from 1 to 4, $NOW-version-1.db" }
+                assert content(std.path.join(there, "swarm.db"))? == NEW.to_vec()
+            }
+        }?
+    }
+}
+
+test "what is only in the write-ahead log is in the copy and stays" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let killed = std.path.join(folder, "killed.db")
+            write(killed)?
+            let path = std.path.join(folder, "swarm.db")
+            let db = lite.open(killed)?
+            db.script("INSERT INTO note VALUES (3, 2, 'the latest')")?
+            for end in ["", "-wal"] { std.sys.Fs.copy_file("$killed$end", "$path$end")? }
+            db.close()
+            let file = std.sys.Fs.read(path)?
+            assert std.bytes.find(file, 0, file.len(), std.bytes.of_str("the latest")) == file.len()
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+            assert content(path)?.contains("note: 3, 2, 'the latest', 'normal; as before'")
+            assert names(std.path.join(folder, "copies"))? == ["$NOW-version-1.db"] // it's one file, and needs no other
+            assert content(std.path.join(folder, "copies/$NOW-version-1.db"))?.contains("note: 3, 2, 'the latest'")
+        }?
+    }
+}
+
+test "a reader sees the old state to its end" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            write(path)?
+            let all = chain()
+            let old = store.Chain { versions: [all.versions[0].clone()], schema: ONE.clone() }
+            let reader = store.reading(path, old)?
+            defer reader.close()
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+            assert reader.db.rows("SELECT source FROM ticket WHERE id = 1", [])?[0].text(0) == "Ada"
+        }?
+    }
+}
+
+test "no copy takes the place of another, and the same content is copied once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            let copies = std.path.join(folder, "copies")
+            write(path)?
+            let bad = ending("INSERT INTO nowhere VALUES (1);")
+            for number in 1..12u64 {
+                let name = if number == 1 { "$NOW-version-1.db" } else { "$NOW-version-1-$number.db" }
+                // a second later it's the same database still, so it has the same copy
+                for minutes in [0i64, 0, 1] { assert migrate(path, bad, if number == 11 { minutes } else { 0 })?.ends_with(" ($name)") }
+                assert content(std.path.join(copies, name))? == content(path)?
+                assert store.migrate.latest_copy(copies, [1])? == .Some(std.path.join(copies, name))
+                tests.store.changed(path, "INSERT INTO note VALUES (${number + 2}, 1, 'more')")?
+            }
+            assert migrate(path, bad, 3)?.ends_with(" (2026-01-05-093300-version-1.db)")
+            assert names(copies)?.len() == 12
+            assert store.migrate.latest_copy(copies, [3, 4])? == .None
+        }?
+    }
+}
+
+test "a disk that gets full in the middle of a migration changes nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            write(path)?
+            tests.store.changed(path, "INSERT INTO note VALUES (3, 1, '${"long".repeat(50000)}')")?
+            let before = content(path)?
+            // from here on the file can't grow any more
+            let full = ending("")
+            full.versions[2].run = "PRAGMA max_page_count = 1;\n${full.versions[2].run}"
+            std.test.assert_eq_str("why", migrate(path, full, 0)?, "${FAILS}database or disk is full. Nothing in it has changed ($NOW-version-1.db)")
+            assert content(path)? == before
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+        }?
+    }
+}
+
+/// One whose search index has other words in between, and is at the end what it was.
+priv fn back_and_forth() -> store.Chain {
+    let messages = "CREATE TABLE chat_message (id INTEGER PRIMARY KEY, text TEXT NOT NULL) STRICT;"
+    let index = "CREATE VIRTUAL TABLE chat_search USING fts5 (title, text);"
+    let other = index.replace("text)", "text, tokenize = 'porter')")
+    let anew = "DROP TABLE chat_search;\n"
+    let shelf = "CREATE TABLE shelf (id INTEGER PRIMARY KEY) STRICT;"
+    store.Chain {
+        versions: [
+            store.Version { number: 1, from: 0, snapshot: "$messages$index", run: "" }
+            store.Version { number: 2, from: 1, snapshot: "$messages$other", run: "$anew$other" }
+            store.Version { number: 3, from: 2, snapshot: "$messages$index", run: "$anew$index" }
+            store.Version { number: 4, from: 3, snapshot: "$messages$index$shelf", run: shelf.clone() }
+        ]
+        schema: "$messages$index$shelf"
+    }
+}
+
+test "a search index that changes back is filled again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            let chain = back_and_forth()
+            tests.store.changed(path, "${chain.versions[0].snapshot} PRAGMA user_version = 1; INSERT INTO chat_message VALUES (7, 'A cart')")?
+            assert migrate(path, chain, 0)? == "from 1 to 4, $NOW-version-1.db"
+            assert content(path)? == ["version 4", "chat_message: 7, 'A cart'", "chat_search: '', 'A cart'"]
+        }?
+    }
+}
+
+test "without a copy nothing changes" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            let copies = std.path.join(folder, "copies")
+            write(path)?
+            let before = content(path)?
+            std.sys.write_text(copies, "")? // there can't be a folder with this name
+            let said = migrate(path, chain(), 0)?
+            assert said.starts_with("It couldn't be copied to $copies: ") && said.ends_with(". Nothing in it has changed")
+            assert content(path)? == before
+            std.sys.Fs.remove(copies)?
+            // half a copy of a start that was killed
+            std.sys.Fs.create_dir(copies)?
+            std.sys.write_text(std.path.join(copies, "unfinished.db"), "half")?
+            std.sys.write_text(std.path.join(copies, "unfinished.db-journal"), "half")?
+            assert store.migrate.latest_copy(copies, [1])? == .None
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+            assert names(copies)? == ["$NOW-version-1.db"]
+        }?
+    }
+}
+
+test "a copy can be put back" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            write(path)?
+            let before = content(path)?
+            let done = migrate(path, chain(), 0)?
+            tests.store.changed(path, "INSERT INTO shelf VALUES (1)")?
+            std.sys.Fs.copy_file(std.path.join(folder, "copies/$NOW-version-1.db"), path)?
+            for end in ["-wal", "-shm"] { if std.sys.Fs.exists("$path$end")? { std.sys.Fs.remove("$path$end")? } }
+            assert content(path)? == before
+            assert migrate(path, chain(), 9)? == done // with the copy that is there already
+            assert content(path)? == NEW.to_vec()
+        }?
+    }
+}
+
+test "a new database and one of another program aren't copied" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            assert migrate(path, chain(), 0)? == "nothing to do" && !std.sys.Fs.exists(path)?
+            std.sys.write_text(path, "")? // it was killed before it had any table
+            assert migrate(path, chain(), 0)? == "nothing to do"
+            store.Store.open_as(path, store.Lock.take(path, "")?, chain())?.close()
+            assert migrate(path, chain(), 0)? == "nothing to do"
+            let wanted = [
+                ("2", "$path was brought to version 2 of the tables, which was wrong and has been withdrawn. Put back the copy that was made before that, and remove $path-wal and $path-shm")
+                ("5", "$path was made by a newer version of swarm.cafe. Update swarm.cafe")
+                ("0", "$path was made with other tables than this version of swarm.cafe has.")
+            ]
+            for one in wanted {
+                tests.store.changed(path, "PRAGMA user_version = ${one.0}")?
+                assert migrate(path, chain(), 0)? == one.1
+            }
+            assert !std.sys.Fs.exists(std.path.join(folder, "copies"))?
+        }?
+    }
+}
+
+test "a database from before the versions had numbers has version 1" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            write(path)?
+            tests.store.changed(path, "PRAGMA user_version = 1946379707")?
+            let all = chain()
+            let first = store.Chain { versions: [all.versions[0].clone()], schema: ONE.clone() }
+            store.Store.open_as(path, store.Lock.take(path, "")?, first)?.close()
+            assert content(path)?[0] == "version 1"
+            tests.store.changed(path, "PRAGMA user_version = 1946379707")?
+            assert migrate(path, chain(), 0)? == "from 1 to 4, $NOW-version-1.db"
+        }?
+    }
+}
+
+test "the way leaves out a withdrawn version" {
+    let c = chain()
+    assert c.way(1) == .Some([3, 4]) && c.way(3) == .Some([4]) && c.way(4) == .Some([])
+    assert c.way(2) == .None && c.way(0) == .None && c.way(5) == .None
+}
+
+test "the statements of a script are taken apart" {
+    provide { lite.Sqlite } {
+        let statements: Vec<str> = [
+            "DROP TABLE note;"
+            "-- a comment; with a semicolon\nINSERT INTO a VALUES ('x;y');"
+            "CREATE TRIGGER t BEFORE INSERT ON a BEGIN\n  SELECT CASE WHEN 1 THEN 2 END;\n  SELECT 1;\nEND;"
+        ]
+        let version = store.Version { number: 1, from: 0, snapshot: "", run: "${std.text.join(statements, "\n")}\n-- the end; really\n" }
+        let c = store.Chain { versions: [version], schema: "" }
+        assert c.script(1) == statements
+        assert c.script(2).is_empty()
+    }
+}
+
+test "a comment or a space is no other schema" {
+    provide { lite.Sqlite } {
+        let plain = """
+            CREATE TABLE note (id INTEGER PRIMARY KEY, text TEXT CHECK (text <> '-- no comment' AND text<>'a  b')) STRICT;
+            CREATE UNIQUE INDEX "one-text" ON note (text) WHERE id > 1;
+            CREATE TRIGGER note_d BEFORE DELETE ON note BEGIN SELECT RAISE (ABORT, 'x'); END;
+            CREATE VIRTUAL TABLE words USING fts5 (text);
+            """
+        let other = """
+            CREATE TABLE "note" ( -- it's kept
+              id INTEGER PRIMARY KEY, /* its number; */ [text] TEXT CHECK(text<>'-- no comment' AND "text" <> 'a  b')
+            )STRICT;
+            CREATE UNIQUE INDEX "one-text" ON note(text)
+              WHERE id>1;
+            CREATE TRIGGER note_d BEFORE DELETE ON note BEGIN
+              SELECT RAISE(ABORT, 'x'); -- never
+            END;
+            CREATE VIRTUAL TABLE words USING fts5(text);
+            """
+        let first = shape_of(plain)?
+        assert first == shape_of(other)?
+        // without the tables that SQLite makes behind the search
+        assert first.len() == 4 && first.contains("table words") && first.contains("index one-text") && first.contains("trigger note_d")
+        assert first != shape_of(plain.replace("a  b", "a b"))?
+        assert first != shape_of(plain.replace("'x'", "'y'"))?
+    }
+}
+
+priv fn shape_of(schema: str) -> Map<str, str> needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(":memory:")?
+    defer db.close()
+    db.script(schema)?
+    store.shape(db)?
+}
+
+test "a new database of each kind has the tables of its last version" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for chain in [store.project(), store.shared()] {
+            let .Some(last) = chain.at(chain.last()) else { return }
+            assert shape_of(chain.schema)? == shape_of(last.snapshot)?
+        }
+        assert store.project().last() == 3 && store.shared().last() == 1
+        // databases from before the versions had numbers have the checksum of their tables, which are those of version 1
+        let first = std.bytes.of_str(tests.outside.file("src/store/sql/migrations/0001.sql")?)
+        assert std.hash.crc32(first).to_i64() & 0x7fffffff == 1946379707
+    }
+}
+
+/// The databases in a folder of the repository, unpacked into this one, and their names.
+priv fn unpacked(from: str, to: str, before: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.compress.gzip.Error } {
+    let out: Vec<str> = []
+    let folder = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), from)
+    for name in names(folder)? {
+        if !name.ends_with(".db.gz") { continue }
+        let its = "$before${name[0..name.len() - 3]}"
+        std.sys.Fs.write(std.path.join(to, its), std.compress.gzip.decompress(std.sys.Fs.read(std.path.join(folder, name))?, 100_000_000)?)?
+        out.push(its)
+    }
+    out
+}
+
+/// The tables of the first one with rows that the other one doesn't have. Columns that only one of them has don't count.
+priv fn lost(db: lite.Db, from: str, to: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT o.name, group_concat('"' || c.name || '"') FROM pragma_table_list o, pragma_table_info(o.name, o.schema) c
+        WHERE o.schema = ? AND o.name NOT LIKE 'sqlite%' AND o.type <> 'shadow'
+          AND (c.name IN (SELECT name FROM pragma_table_info(o.name, ?)) OR NOT EXISTS (SELECT 1 FROM pragma_table_info(o.name, ?)))
+        GROUP BY o.name
+        """
+    let tables = db.rows(query, [.Text(from.clone()), .Text(to.clone()), .Text(to.clone())])?
+    let found: Vec<str> = []
+    for row in tables {
+        let (table, columns) = (row.text(0), row.text(1))
+        let many = "(SELECT count(*) FROM $to.\"$table\") < (SELECT count(*) FROM $from.\"$table\")"
+        let other = "EXISTS (SELECT $columns FROM $from.\"$table\" EXCEPT SELECT $columns FROM $to.\"$table\")"
+        if db.rows("SELECT $many OR $other", [])?[0].bool(0) { found.push(table) }
+    }
+    found
+}
+
+@tag("slow")
+test "every recorded database has the same content as after the migration of the first version, and all that it had" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("migrating") { folder =>
+            for name in ["old", "before", "new"] { std.sys.Fs.create_dir(std.path.join(folder, name))? }
+            let (old, new) = (std.path.join(folder, "old"), std.path.join(folder, "new"))
+            // what the first version made of them is kept in tests/migrations/migrated
+            let _ = unpacked("tests/migrations/migrated", std.path.join(folder, "before"), "")?
+            let all = unpacked("tests/projects/databases", old, "")?
+            for version in ["0001", "0002", "0003"] { all.append_cloned(unpacked("tests/migrations/recorded/$version", old, "$version-")?) }
+            assert all.len() == 26
+            for name in all {
+                let path = std.path.join(new, name)
+                let old = std.path.join(std.path.join(folder, "old"), name)
+                std.sys.Fs.copy_file(old, path)?
+                let done = store.migrate.bring_up_to_date(path, std.path.join(new, "copies"), moment(0), store.project()) { _ => () }?
+                assert done.is_some() == !name.starts_with("0003-")
+                store.Store.open(path, "")?.close()
+                let db = lite.open(path)?
+                defer db.close()
+                let before = std.path.join(std.path.join(folder, "before"), name)
+                db.change("ATTACH ? AS old", [.Text(old)])?
+                db.change("ATTACH ? AS before", [.Text(before.clone())])?
+                assert lost(db, "old", "main")?.is_empty()
+                assert lost(db, "before", "main")?.is_empty() && lost(db, "main", "before")?.is_empty()
+                assert db.rows("SELECT count(*) FROM event", [])?[0].int(0) > 5
+                let other = lite.open(before)?
+                defer other.close()
+                assert store.shape(db)? == store.shape(other)?
+            }
+        }?
+    }
+}

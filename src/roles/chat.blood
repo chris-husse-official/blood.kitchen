@@ -1,0 +1,124 @@
+/// The chat: its commands, which every run has, and the session of an employee that was woken up in it.
+namespace roles.chatting
+
+const MESSAGE: str = "Use `swarm message <where> \"<text>\"`. Where is a channel such as \"#dev\" for a new thread, the number of a message such as 42 for an answer in its thread, or a ticket such as \"#12\". `--replaces <number>` corrects one of yours."
+const THREAD: str = "Use `swarm thread 42` for the thread of message 42, or `swarm thread \"#12\"` for what is written on ticket 12."
+const SEARCH: str = "Use `swarm search \"<words>\"`. It finds messages and tickets that have all of them."
+const REACT: str = "Use `swarm react <message> <emoji>`."
+const TICKET: str = "Use `swarm ticket <number>`."
+const NOTE: str = "Use `swarm note <number> \"<text>\"`."
+const FOUND: i64 = 20 // so many messages and tickets of a search
+const END: u64 = 6000 // characters of what its other session has said and done
+
+/// Who writes: the name, and the number of the run.
+pub struct Me { pub name: str, pub number: i64, pub team: chat.Team }
+
+/// One of the four commands that everybody has.
+pub fn command(desk: run.Desk, me: Me, verb: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Misused, lite.Refused, store.facts.NoTicket } {
+    match verb {
+        "message" => message(desk, me, words)?
+        "thread" => thread(desk, me, words)?
+        "search" => {
+            let text = roles.shared.together(words[..])
+            if text.is_empty() { fail run.Misused { usage: SEARCH } }
+            let there = desk.ask({ mut o => chat.search.find(o.core.store.db, text, FOUND)? })?
+            roles.shared.ok(roles.request.found(there, me.name, me.team))
+        }
+        _ => react(me, words)?
+    }
+}
+
+priv fn message(desk: run.Desk, me: Me, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { lite.Refused, store.facts.NoTicket } {
+    let wrong = run.commands.Problems.of(MESSAGE)
+    let given = run.commands.split(mut wrong, words, ["--replaces"], [])
+    let alone = given.alone
+    let text = if alone.len() < 2 { "" } else { roles.shared.together(alone[1..alone.len()]) }
+    if text.is_empty() { wrong.is_misused("the text is missing") }
+    let place = core.Place {}
+    if !alone.is_empty() {
+        place = place_of(desk, alone[0]) catch {
+            run.Refused { problems, .. } => {
+                for one in problems { wrong.is_misused(one) }
+                core.Place {}
+            }
+            _ => ?
+        }
+    }
+    let replaces: Option<i64> = .None
+    if given.last("--replaces") is .Some(value) {
+        replaces = run.commands.as_number(value)
+        if replaces.is_none() { wrong.is_misused("${sys.quoted(value)} isn't the number of a message") }
+    }
+    wrong.done() catch { run.Refused { problems, usage } => return not_sent(problems, usage) }
+    // with the number of a message, it answers that one
+    let answers = run.commands.as_number(alone[0])
+    let post = chat.Post { id: run.Run.id("message"), author: me.name.clone(), place, text, replaces, run: .Some(me.number), answers }
+    let event = run.Run.write(.Post(post)) catch {
+        chat.Newer { messages } => return meanwhile(desk, me, messages)?
+        core.NotAllowed { problems } => return not_sent(problems, "")
+        _ => ?
+    }
+    let .Some(number) = event else { return run.channel.over() }
+    sys.Points.reached("message sent")
+    roles.shared.ok("It's sent, as message $number.")
+}
+
+/// Others were faster, so it decides again.
+priv fn meanwhile(desk: run.Desk, me: Me, messages: Vec<chat.Message>) -> run.channel.Reply needs { roles.Here } fails { lite.Refused, store.facts.NoTicket } {
+    let said = roles.request.messages(messages, outcomes(desk, messages)?, me.name, me.team)
+    let todo = "If your message still fits, send it again as it is. Otherwise change it, or leave it."
+    roles.shared.no("Nothing is sent yet. This was written meanwhile:\n\n$said\n\n$todo")
+}
+
+/// What they settled, for those that say something about it.
+priv fn outcomes(desk: run.Desk, messages: Vec<chat.Message>) -> Vec<(i64, str)> needs { roles.Here } fails { lite.Refused, store.facts.NoTicket } {
+    desk.ask({ mut o => settled(o.core.store.db, messages)? })?
+}
+
+pub fn settled(db: lite.Db, messages: Vec<chat.Message>) -> Vec<(i64, str)> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let found: Vec<(i64, str)> = []
+    for one in messages { if chat.settling.outcome(db, one)? is .Some(text) { if !text.is_empty() { found.push((one.id, text)) } } }
+    found
+}
+
+priv fn thread(desk: run.Desk, me: Me, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Misused, lite.Refused, store.facts.NoTicket } {
+    if words.len() != 1 || words[0].starts_with("#") && run.commands.as_number(without_sign(words[0])).is_none() { fail run.Misused { usage: THREAD } }
+    let place = place_of(desk, words[0]) catch { run.Refused { problems, .. } => return roles.shared.no("${problems[0]}. $THREAD"), _ => ? }
+    let title = ""
+    if place.ticket is .Some(ticket) {
+        let .Some(there) = desk.ask({ mut o => o.core.shown(ticket)? })? else { return roles.shared.no("there is no ticket $ticket. $THREAD") }
+        title = there.title.clone()
+    }
+    let said = run.Run.read(place)?
+    let done = outcomes(desk, [one.clone() for one in said if one.used_as.is_some()])?
+    roles.shared.ok(roles.request.thread(place, title, said, done, me.name, me.team))
+}
+
+priv fn react(me: Me, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Misused, lite.Refused, store.facts.NoTicket } {
+    if words.len() != 2 { fail run.Misused { usage: REACT } }
+    let .Some(number) = run.commands.as_number(words[0]) else { fail run.Misused { usage: REACT } }
+    let given = chat.React { id: run.Run.id("react"), author: me.name.clone(), message: number, emoji: words[1].clone() }
+    let event = run.Run.write(.React(given)) catch {
+        core.NotAllowed { problems } => return roles.shared.no(std.text.join(problems, ", and "))
+        chat.Newer { .. } => return run.channel.over() // only a message can be too early
+        _ => ?
+    }
+    if event.is_none() { run.channel.over() } else { roles.shared.ok("${words[1]} is on message $number.") }
+}
+
+priv fn without_sign(word: str) -> str { word.strip_prefix("#") ?? word.clone() }
+
+/// `#dev` is a channel, `#12` a ticket, and a number is where that message is.
+priv fn place_of(desk: run.Desk, where_: str) -> core.Place needs { roles.Here } fails { run.Refused, lite.Refused } {
+    if where_.starts_with("#") {
+        let name = without_sign(where_)
+        return if run.commands.as_number(name) is .Some(ticket) { core.Place.on(ticket) } else { core.Place { channel: .Some(name) } }
+    }
+    let .Some(message) = run.commands.as_number(where_) else { fail run.refused("${sys.quoted(where_)} is no place in the chat") }
+    desk.ask({ mut o => chat.reading.place_of(o.core.store.db, message)? })? ?? fail run.refused("there is no message $message")
+}
+
+priv fn not_sent(problems: Vec<str>, usage: str) -> run.channel.Reply {
+    let said = "Nothing is sent:\n${std.text.join(["- $problem" for problem in problems], "\n")}"
+    roles.shared.no(if usage.is_empty() { said } else { "$said\n\n$usage" })
+}

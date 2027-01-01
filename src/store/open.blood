@@ -1,0 +1,126 @@
+/// A database: one file, opened by one process, changed only in transactions.
+namespace store
+
+/// How a ticket comes into being. Every other move is a transition of its machine.
+const CREATED: [(str, str, str, str); 3] = [
+    ("epic", "", "created", "backlog")
+    ("story", "", "created", "backlog")
+    ("task", "", "created", "ready")
+]
+
+pub linear struct Store {
+    pub db: lite.Db
+    /// None: it's only read, or in memory.
+    priv lock: Option<Lock>
+}
+
+/// The database of a project. `holder`: what others are told who find it open.
+pub fn Store.open(path: str, holder: str) -> Store needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails {
+    InUse
+    NewerSchema
+    OlderSchema
+    WithdrawnSchema
+    OtherSchema
+    lite.Refused
+    std.sys.IoError
+} { Store.open_as(path, Lock.take(path, holder)?, project())? }
+
+/// `lock`: from `Lock.take`, for all that has to be done before it's opened. It's let go with the store, or when this fails.
+pub fn Store.open_as(path: str, move lock: Lock, chain: Chain) -> Store needs { lite.Sqlite, std.sys.Fs } fails {
+    NewerSchema
+    OlderSchema
+    WithdrawnSchema
+    OtherSchema
+    lite.Refused
+} {
+    errdefer lock.release()
+    let db = lite.open(path)?
+    errdefer db.close()
+    let (found, last) = (version_of(db, chain)?, chain.last())
+    if found != 0 && found != last { fail older(path) }
+    db.script("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL")?
+    if found == 0 {
+        db.transaction() { filled(db, chain)? }?
+    } else {
+        db.script("PRAGMA user_version = $last")? // one from before the versions had numbers has another one
+    }
+    Store { db, lock: .Some(move lock) }
+}
+
+priv fn older(path: str) -> OlderSchema {
+    OlderSchema { why: "$path doesn't have the tables of this version of swarm.cafe yet." }
+}
+
+priv fn filled(db: lite.Db, chain: Chain) needs { lite.Sqlite } fails { lite.Refused } {
+    db.script(chain.schema)?
+    db.script("PRAGMA user_version = ${chain.last()}")?
+}
+
+/// Everything as it is at one moment, also while another process has it open. Nothing can be changed.
+pub fn reading(path: str, chain: Chain) -> Store needs { lite.Sqlite } fails {
+    NewerSchema
+    OlderSchema
+    WithdrawnSchema
+    OtherSchema
+    lite.Refused
+} {
+    let db = lite.open_to_read(path)?
+    errdefer db.close()
+    db.script("BEGIN")?
+    if version_of(db, chain)? != chain.last() { fail older(path) }
+    Store { db, lock: .None }
+}
+
+/// Another way into the database of a project that this program has open already, so with its lock.
+pub fn beside(path: str, chain: Chain) -> Store needs { lite.Sqlite } fails {
+    NewerSchema
+    OlderSchema
+    WithdrawnSchema
+    OtherSchema
+    lite.Refused
+} {
+    let db = lite.open(path)?
+    errdefer db.close()
+    if version_of(db, chain)? != chain.last() { fail older(path) }
+    Store { db, lock: .None }
+}
+
+/// What the database of a project has before the first start, in memory.
+pub fn Store.empty() -> Store needs { lite.Sqlite } fails { lite.Refused } { Store.empty_of(project())? }
+
+pub fn Store.empty_of(chain: Chain) -> Store needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(":memory:")?
+    filled(db, chain)?
+    Store { db, lock: .None }
+}
+
+/// A copy in memory, for tests. What happens to one of them doesn't touch the other.
+pub fn Store.twin(s: Store) -> Store needs { lite.Sqlite } fails { lite.Refused } {
+    Store { db: s.db.twin()?, lock: .None }
+}
+
+pub fn Store.close(move s: Store) needs { lite.Sqlite, std.sys.Fs } {
+    let Store { db, lock, .. } = move s
+    db.close()
+    if move lock is .Some(its) { its.release() }
+}
+
+/// Everything inside is saved together, or nothing of it. What a constraint refuses fails as a `lite.Refused` whose
+/// `name` is the assumption.
+pub fn Store.transaction<T>(s: Store, work: lite.Db -> T from {} fails E) -> T needs { lite.Sqlite } fails { lite.Refused, E } {
+    s.db.transaction() { work(s.db)? }?
+}
+
+/// Only the moves of these machines can be saved from now on, and how tickets come into being.
+pub fn Store.allow(s: Store, moves: Vec<(str, str, str, str)>) needs { lite.Sqlite } fails { lite.Refused } {
+    s.transaction() { db =>
+        db.script("DELETE FROM defined_move")?
+        for move_ in CREATED { allow_one(db, move_)? }
+        for move_ in moves { allow_one(db, move_)? }
+    }?
+}
+
+priv fn allow_one(db: lite.Db, one: (str, str, str, str)) needs { lite.Sqlite } fails { lite.Refused } {
+    let values: Vec<lite.Val> = [.Text(one.0.clone()), .Text(one.1.clone()), .Text(one.2.clone()), .Text(one.3.clone())]
+    db.change("INSERT INTO defined_move VALUES (?, ?, ?, ?)", values)?
+}

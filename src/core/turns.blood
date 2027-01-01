@@ -1,0 +1,202 @@
+/// Which ticket is asked next, who has the turn, and who has to act.
+namespace core.turns
+
+/// The open tickets in the order they are asked, each with its epic.
+///
+/// First the ticket where something happened last, then its parent, its children, the tasks that build on it, the other
+/// tasks of its epic, the other epics in CI, and then all others. It only depends on what is saved, so it's the same
+/// after a crash.
+pub fn order(db: lite.Db) -> Vec<(i64, i64)> needs { lite.Sqlite } fails { lite.Refused } {
+    let last = db.rows("SELECT id, ticket FROM step UNION ALL SELECT id, ticket FROM result ORDER BY id DESC LIMIT 1", [])?
+    if last.is_empty() { return [] }
+    let rows = db.rows("""
+        SELECT t.id, t.epic FROM ticket t JOIN ticket e ON e.id = t.epic JOIN ticket l ON l.id = ?
+        WHERE t.state NOT IN ('done', 'cancelled')
+        ORDER BY CASE
+          WHEN t.id = l.id THEN 0
+          WHEN t.id = l.parent THEN 1
+          WHEN t.parent = l.id THEN 2
+          WHEN EXISTS (SELECT 1 FROM current_builds_on WHERE task = t.id AND other = l.id) THEN 3
+          WHEN t.epic = l.epic AND t.level = 'task' THEN 4
+          WHEN t.level = 'epic' AND t.state = 'release' THEN 5
+          WHEN t.level = 'epic' AND t.state = 'ci' THEN 6
+          ELSE 7
+        END, e.priority, e.id, t.id
+        """, [last[0].values[1].clone()])?
+    [(row.int(0), row.int(1)) for row in rows]
+}
+
+// ---- the turn -------------------------------------------------------------------------------------------------------
+
+/// What an epic in Release waits for, so that others go first. None: it has something to do itself.
+pub fn waits_outside(f: flow.Facts) -> Option<str> {
+    if f.ticket.state != .Release || f.is_all_merged() { return .None }
+    if f.merging || f.worker.is_some() { return .None } // what comes of it only counts in its turn
+    let next: Vec<i64> = []
+    for t in f.tickets {
+        if t.level != .Task || !t.in_release() || t.state.is_final() || !f.is_free(t) { continue }
+        if core.releasing.comes_first(f, t).is_none() { next.push(t.id) }
+    }
+    // no merge can begin before what was asked for is done, or while the suite or colleagues wait for a change
+    let there = f.passed.contains("approval") || (if f.on_merge_request is .Some(said) { said.is_ok() } else { false })
+    let held = flow.facts.untested(f).is_some() || f.unexplained().is_some() || (f.epic().approval != .Nobody && !there)
+    if f.open_change().is_some() || (f.next_change().is_some() && held) { next.retain { id => f.at(id).kind != .Merge } }
+    let waits = !next.is_empty()
+    for id in next { if f.at(id).kind != .Wait && !f.asks_you.contains(id) { waits = false } }
+    if waits {
+        return .Some(if f.asks_you.contains(next[0]) { "your answer on task ${next[0]}" } else { "what task ${next[0]} waits for" })
+    }
+    if !f.is_half_way() || f.next_change().is_some() { return .None }
+    if f.unexplained().is_some() { return .Some("what a review wants changed") }
+    if f.epic().approval == .MergeRequest && flow.facts.untested(f).is_none() && !there {
+        return .Some("an approval on the merge request")
+    }
+    .None
+}
+
+/// What matters about an open epic for whose turn it is.
+@derive(Eq)
+pub struct Place {
+    pub epic: i64
+    pub state: flow.State
+    pub has_turn: bool
+    /// It waits for something outside of the swarm, in Release.
+    pub waits: bool
+    /// What it changes, and what of that it still has to merge once a part of it is merged.
+    pub changes: Vec<str>
+    pub left: Vec<str>
+}
+
+pub fn place_of(f: flow.Facts, r: flow.order.Repositories) -> Place {
+    Place {
+        epic: f.ticket.id
+        state: f.ticket.state
+        has_turn: f.ticket.turn
+        waits: waits_outside(f).is_some()
+        changes: board.step.changed(f, r, [])
+        left: if f.is_half_way() && !f.ticket.state.is_final() { core.releasing.left(f, r) } else { [] }
+    }
+}
+
+/// An epic that waits in the middle of its release gives up its turn, and takes the next one that is free.
+///
+/// Otherwise the first one in CI gets it, unless it changes what one that has merged a part still has to merge.
+/// `all`: those in CI and Release, and those that have merged a part, in the order of their priority. None: nothing
+/// changes for this one, else whether it has its turn now.
+pub fn decided(all: Vec<Place>, epic: i64, refused: Set<i64>) -> Option<bool> {
+    let me = 0u64
+    while me < all.len() && all[me].epic != epic { me += 1 }
+    if me == all.len() || !(all[me].state is .Ci | .Release) { return .None }
+    if all[me].has_turn { return if all[me].waits { .Some(false) } else { .None } }
+    if all.any({ one => one.has_turn }) || next(all, refused) != .Some(epic) { return .None }
+    .Some(true)
+}
+
+priv fn next(all: Vec<Place>, refused: Set<i64>) -> Option<i64> {
+    for one in all { if one.state == .Release && !one.waits && !refused.contains(one.epic) { return .Some(one.epic) } }
+    for one in all {
+        if one.state != .Ci { continue }
+        let is_free = true
+        for other in all { if other.epic != one.epic { for name in other.left { if one.changes.contains(name) { is_free = false } } } }
+        if is_free { return .Some(one.epic) }
+    }
+    .None
+}
+
+/// Gives this epic its turn, or takes it back. Whether it gave it up.
+pub fn give(
+    db: lite.Db
+    ticket: i64
+    now: str
+    refused: Set<i64>
+    r: flow.order.Repositories
+) -> bool needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let rows = db.rows("SELECT level, state, turn FROM ticket WHERE id = ?", [.Int(ticket)])?
+    if rows.is_empty() || rows[0].text(0) != "epic" || !(rows[0].text(1) is "ci" | "release") { return false }
+    let ids: Vec<i64> = [ticket]
+    if !rows[0].bool(2) {
+        if !db.rows("SELECT 1 FROM ticket WHERE turn = 1", [])?.is_empty() { return false }
+        ids = [row.int(0) for row in db.rows("""
+            SELECT id FROM ticket WHERE level = 'epic' AND state NOT IN ('done', 'cancelled')
+              AND (state IN ('ci', 'release') OR id IN (SELECT epic FROM half_way))
+            ORDER BY priority, id
+            """, [])?]
+    }
+    let all: Vec<Place> = []
+    for id in ids { all.push(place_of(store.facts.load(db, id, r.names)?, r)) }
+    let .Some(has_turn) = decided(all, ticket, refused) else { return false }
+    store.given.turn(db, store.save.new_event(db, now, .None)?, ticket, has_turn)?
+    !has_turn
+}
+
+// ---- who has to act -------------------------------------------------------------------------------------------------
+
+/// The role that brings a ticket forward, or the swarm itself. None: it waits for other tickets.
+pub fn has_to_act(f: flow.Facts) -> Option<str> {
+    let who = match f.ticket.level {
+        .Epic => epic_role(f)
+        .Story => {
+            let me = f.ticket.id
+            let plans = core.tasks_of(f, me).is_empty() || !core.findings_of(f, me).is_empty()
+            if f.ticket.state == .InProgress && plans { "dev_lead" } else { "" }
+        }
+        .Task => task_role(f)
+    }
+    if f.ticket.state == .Blocked {
+        // a settled one only waits for the worktree
+        if f.answered.contains(f.ticket.id) { return .None }
+        return if f.question is .Some(question) { question.asked.clone() } else { .None }
+    }
+    if who.is_empty() { .None } else { .Some(who) }
+}
+
+priv fn epic_role(f: flow.Facts) -> str {
+    let me = f.ticket
+    match me.state {
+        .CodeReview => "dev_lead"
+        .QaReview => "qa_lead"
+        .Ci => if me.turn { "ci_agent" } else { "" }
+        .Release => {
+            if !me.turn { return "" }
+            // its merges are tasks of their own. Half way, the rest may have to be tested again
+            if f.has_release_tasks() {
+                let tests = f.is_half_way() && f.next_change().is_none() && flow.facts.untested(f).is_some()
+                return if tests && !f.is_all_merged() && !f.merging { "ci_agent" } else { "" }
+            }
+            // a merge that has begun is finished first, but none begins before a model has said how much a review wants
+            if f.merging || f.unsorted().is_none() { "ci_agent" } else { "" }
+        }
+        .Ready => if f.latest("room").is_some() { "product_manager" } else { "swarm" }
+        .InProgress => {
+            if core.has_protected_conflict(f) || f.to_write().is_some() { return "product_manager" }
+            if !core.findings_of(f, me.id).is_empty() { return "dev_lead" }
+            if flow.facts.unbuilt(f).is_none() { "swarm" } else { "" }
+        }
+        _ => "product_manager"
+    }
+}
+
+priv fn task_role(f: flow.Facts) -> str {
+    let me = f.ticket
+    match me.state {
+        .ProductReview => "product_manager"
+        .CodeReview => "dev_lead"
+        .QaReview => "qa_lead"
+        .Release => "swarm"
+        .Ci => "ci_agent"
+        .Ready => {
+            if me.kind is .Merge | .Wait {
+                let ready = f.epic().turn && f.missing.is_none() && core.releasing.comes_first(f, me).is_none()
+                let goes = f.epic().state == .Release && f.is_free(me) && (me.kind == .Wait || ready)
+                return if goes { "swarm" } else { "" }
+            }
+            let goes = flow.facts.worktree(f).is_none() && f.is_free(me) && flow.facts.too_early(f).is_none()
+            if goes { "coder" } else { "" }
+        }
+        _ => {
+            let last = ""
+            for one in f.results { if one.kind == "commit" || one.kind == "check" { last = one.kind.clone() } }
+            if last == "commit" { "swarm" } else { "coder" }
+        }
+    }
+}

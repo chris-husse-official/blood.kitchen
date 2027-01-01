@@ -1,0 +1,84 @@
+/// Reading the tables of a schema.
+namespace migrations
+
+test "our schema is read completely" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let schema = our_schema()?
+        let ours = tables(schema)?
+        assert ours.len() == 52
+        assert !ours.contains("chat_search")
+        let ticket = ours.get("ticket")?
+        assert [one.name.clone() for one in ticket.columns if one.generated] == ["counts_as"]
+        assert ours.get("chat_seen")?.key.is_empty() && ours.get("chat_holds")?.key.is_empty()
+        assert ours.get("version")?.key == ["ticket", "number"]
+        assert ours.get("rule")?.references.contains(Reference { columns: ["story", "version"], table: "version", to: ["ticket", "number"] })
+        let names: Set<str> = Set.new()
+        let count: u64 = 0
+        let only: Map<str, Unique> = Map.new()
+        for table in ours.values_view() {
+            count += table.rules.len()
+            for rule in table.rules { names.insert(rule.name.clone() ?? "") }
+            for one in table.unique { only.insert(one.name.clone(), one.clone()) }
+        }
+        assert count == store.tokens(schema).filter({ one => one == "CHECK" }).len()
+        let found = names.items()
+        found.sort()
+        assert found == ["", "BlockedKnowsTheWayBack", "OneEpicAtATime", "TaskWorksInOneRepository", "a-message-has-one-place"]
+        assert ticket.rules.contains(Rule { name: .None, text: "level IN ('epic', 'story', 'task')", column: .Some("level") })
+        let session = "one-session-in-a-thread"
+        assert only.lookup(session) == .Some(Unique { name: session, columns: ["employee", "place"], where_: .None })
+        assert only.lookup("OneAgentAtATime") == .Some(Unique { name: "OneAgentAtATime", columns: ["ticket"], where_: .Some("ended IS NULL") })
+    }
+}
+
+test "a table is read with all its parts" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let both = tables("""
+            CREATE TABLE "one thing" (
+              id INTEGER PRIMARY KEY, -- CHECK (nothing)
+              name TEXT NOT NULL UNIQUE DEFAULT 'a, b' CHECK (name NOT IN (')', '(', 'CHECK')),
+              size REAL CONSTRAINT "has-a-size" CHECK (size > 0) CHECK (size < (2 + 3) * 4),
+              twice REAL GENERATED ALWAYS AS (size * 2) STORED,
+              CHECK (name <> '' OR size IS NULL)
+            ) STRICT;
+            CREATE TABLE part (
+              thing INTEGER REFERENCES "one thing", place TEXT, PRIMARY KEY (place, thing)
+            ) STRICT, WITHOUT ROWID;
+            """)?
+        let thing = both.get("one thing")?
+        assert ["${one.name} ${one.type_} ${one.required} ${one.generated}" for one in thing.columns] == [
+            "id INTEGER true false", "name TEXT true false", "size REAL false false", "twice REAL false true"
+        ]
+        assert thing.key == ["id"] && !thing.without_rowid
+        assert ["${one.name ?? "-"}, ${one.column ?? "-"}: ${one.text}" for one in thing.rules] == [
+            "-, name: name NOT IN (')', '(', 'CHECK')"
+            "has-a-size, size: size > 0"
+            "-, size: size < (2 + 3) * 4"
+            "-, -: name <> '' OR size IS NULL"
+        ]
+        assert thing.unique.len() == 1 && thing.unique[0].columns == ["name"]
+        let part = both.get("part")?
+        assert ["${one.name} ${one.type_} ${one.required} ${one.generated}" for one in part.columns] == ["thing INTEGER true false", "place TEXT true false"]
+        assert part.key == ["place", "thing"] && part.without_rowid && part.rules.is_empty() && part.unique.is_empty()
+        assert part.references == [Reference { columns: ["thing"], table: "one thing", to: ["id"] }]
+    }
+}
+
+test "what nobody could prove is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let cases: Vec<(str, str, str)> = [
+            ("CREATE TABLE a (", "", "incomplete")
+            ("CREATE TABLE a (b TEXT) STRICT; CREATE UNIQUE INDEX i ON a (lower(b));", "i: ", "columns")
+            ("CREATE TABLE a (b TEXT) STRICT; CREATE UNIQUE INDEX i ON a (b COLLATE NOCASE);", "i: ", "COLLATE")
+            ("CREATE TABLE a (b INTEGER PRIMARY KEY AUTOINCREMENT) STRICT;", "a: ", "AUTOINCREMENT")
+            ("CREATE TABLE a (b TEXT);", "a: ", "STRICT")
+            ("CREATE TABLE a (b TEXT REFERENCES c) STRICT;", "a: ", "refers to c")
+        ]
+        for one in cases {
+            match try tables(one.0) {
+                .Ok(_) => assert one.0 == "refused"
+                .Err(refused) => assert some_says(refused.reasons, [one.1.clone(), one.2.clone()])
+            }
+        }
+    }
+}

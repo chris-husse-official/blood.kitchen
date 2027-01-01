@@ -1,0 +1,344 @@
+/// The project's own CI, on GitHub, beside the suite on this machine.
+namespace tests.shops
+
+/// Its checks are made by the test.
+priv fn quietly(t: There) needs { Needed } { tests.hub_fake.tell() { mut f => f.passes = .None } }
+
+@tag("slow")
+test "[R7.3-1] both have to pass" {
+    provide { Ground } {
+        opened(How { on_github: true }, tests.play.in_ci(1)) { mut t =>
+            quietly(t)
+            t.built(1, [("b.txt", "b\n")])?
+            assert t.turn(1)?
+            same("on the machine", t.gates(1, "verify"), ["1"])
+            assert t.state(1) == "ci" && t.results(1, "ci", "ok") == [] && t.next(1)? == "wait there"
+            t.ends("verify", "success", "")
+            t.until_done(1)?
+            assert t.state(1) == "done"
+            same("results", t.results(1, "ci", "ok || tested"), ["1machine"])
+            same("gates", t.all("SELECT gate, ok FROM gate_run ORDER BY id"), ["check|1", "verify|1", "the project's CI|1"])
+        }?
+    }
+}
+
+@tag("slow")
+test "red there starts the CI agent" {
+    provide { Ground } {
+        opened(How { on_github: true }, tests.play.in_ci(1)) { mut t =>
+            quietly(t)
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_open()?
+            t.ends("verify", "failure", "only-there is there")
+            t.until_done(1)?
+            assert t.state(1) == "ci" && t.next(1)? == "an agent" && t.results(1, "ci", "ok") == []
+            let file = t.all("SELECT file FROM gate_run WHERE gate <> 'check' AND gate <> 'verify' AND ok = 0")
+            assert file.len() == 1
+            let log = sys.read_text(file[0])?
+            assert log.contains("verify:") && log.contains("only-there is there")
+            // somebody has it run again there, and then it passes
+            tests.hub_fake.tell() { mut f =>
+                let job = f.newest("verify")
+                f.rerun(job)
+                let again = f.newest("verify")
+                f.ends(again, "success")
+            }
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.results(1, "failure", "text") == []
+        }?
+    }
+}
+
+/// What the CI agent wants when it isn't the epic's fault. The check isn't one of GitHub's own jobs, so that can't be done.
+@tag("slow")
+test "nothing can run again" {
+    provide { Ground } {
+        opened(How { on_github: true }, tests.play.in_ci(1)) { mut t =>
+            quietly(t)
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_open()?
+            tests.hub_fake.tell() { mut f =>
+                let head = f.requests[0].head.clone()
+                let _ = f.check("verify", head, "failure", "no space left", false)
+            }
+            t.wants_again(t.m.w.tip(1)?)?
+            t.until_done(1)?
+            let file = t.all("SELECT file FROM gate_run WHERE gate <> 'check' AND gate <> 'verify' AND ok = 0")
+            assert file.len() == 1 && sys.read_text(file[0])?.contains("The failed jobs can't run again: ")
+            same("wishes", t.all("SELECT id FROM outbox WHERE kind = 'again' AND sent_at IS NULL"), [])
+        }?
+    }
+}
+
+@tag("slow")
+test "with where project only check runs here" {
+    provide { Ground } {
+        opened(How { on_github: true, only_there: true }, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_done(1)?
+            assert t.state(1) == "done"
+            same("gates", t.all("SELECT DISTINCT gate FROM gate_run ORDER BY gate"), ["check", "the project's CI"])
+            same("results", t.results(1, "ci", "ok || tested"), ["1project"])
+        }?
+    }
+}
+
+/// Main stopped requiring them after the start, so nothing guarantees that verify runs there.
+@tag("slow")
+test "where GitHub requires no check the suite runs here" {
+    provide { Ground } {
+        opened(How { on_github: true, only_there: true }, tests.play.in_ci(1)) { mut t =>
+            tests.hub_fake.tell() { mut f => f.required_checks = [] }
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_open()?
+            same("verify", t.gates(1, "verify"), ["1"])
+        }?
+    }
+}
+
+/// Verify never ran there, so it runs here. What did run there doesn't say anything about it.
+@tag("slow")
+test "main stops requiring checks during the wait" {
+    provide { std.sim.SimClockStore() } { provide { Ground } { provide { tests.suites.Ahead } {
+        for passes in [true, false] {
+            opened(How { on_github: true, only_there: true }, tests.play.in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f =>
+                    f.requests = []
+                    f.passes = .None
+                }
+                t.built(1, [("b.txt", "b\n")])?
+                t.until_open()?
+                if passes { t.ends("lint", "success", "") }
+                assert t.gates(1, "verify") == []
+                tests.hub_fake.tell() { mut f => f.required_checks = [] }
+                assert t.turn(1)? && t.next(1)? == "test" && t.turn(1)?
+                same("verify", t.gates(1, "verify"), ["1"])
+                assert t.state(1) == "ci" && t.results(1, "ci", "ok") == []
+                t.looks()?
+                tests.suites.later(11)
+                t.until_done(1)?
+                assert t.state(1) == "done"
+                same("results", t.results(1, "ci", "ok || tested"), ["1machine"])
+                assert t.written(1, "on your machine").len() == (if passes { 0u64 } else { 1u64 })
+            }?
+        }
+    } } }
+}
+
+/// The pass on the machine is enough once no check has started for 10 minutes, and the epic says so.
+@tag("slow")
+test "nothing ran there" {
+    provide { std.sim.SimClockStore() } { provide { Ground } { provide { tests.suites.Ahead } {
+        opened(How { on_github: true }, tests.play.in_ci(1)) { mut t =>
+            tests.hub_fake.tell() { mut f =>
+                f.required_checks = []
+                f.passes = .None
+            }
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_open()?
+            t.looks()?
+            tests.suites.later(11)
+            t.until_done(1)?
+            assert t.state(1) == "done"
+            let said = t.written(1, "No check has started")
+            assert said.len() == 1 && said[0].contains("on your machine")
+            assert t.said().contains("for you: #1: ${said[0]}")
+            same("results", t.results(1, "ci", "ok || tested"), ["1machine"])
+        }?
+    } } }
+}
+
+/// Also when the work that found out starts again.
+@tag("slow")
+test "the terminal says it once" {
+    provide { Ground } {
+        opened(How { on_github: true }, tests.play.in_ci(1)) { mut t =>
+            provide { run.Voice.Written("${t.root}/said") } { for _ in 0..2 { t.shop.tell(1, "slow-ci-1", "It takes long.")? } }
+            same("said", t.said(), ["for you: #1: It takes long."])
+            assert t.written(1, "It takes long.").len() == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "skipped and neutral checks have passed" {
+    provide { Ground } {
+        opened(How { on_github: true }, tests.play.in_ci(1)) { mut t =>
+            tests.hub_fake.tell() { mut f =>
+                f.required_checks = ["verify", "docs"]
+                f.passes = .None
+            }
+            t.built(1, [("b.txt", "b\n")])?
+            t.until_open()?
+            t.ends("verify", "neutral", "")
+            t.ends("docs", "skipped", "")
+            t.until_done(1)?
+            assert t.state(1) == "done"
+        }?
+    }
+}
+
+/// It runs again in CI, and nothing is pushed before it passes.
+@tag("slow")
+test "check fails with the main that CI brings in" {
+    provide { Ground } {
+        opened(How { on_github: true, check: "test ! -e left || test ! -e right || { echo left and right are there; exit 1; }" }, tests.play.in_ci(1)) { mut t =>
+            t.built(1, [("left", "left\n")])?
+            t.project.save([("right", "right\n")], "Right")?
+            t.until_done(1)?
+            assert t.state(1) == "ci" && t.next(1)? == "an agent" && t.gates(1, "verify") == []
+            same("check", t.gates(1, "check"), ["0"])
+            assert tests.hub_fake.tell() { mut f => f.requests.is_empty() }
+        }?
+    }
+}
+
+/// What GitHub has doesn't change after these points.
+@tag("slow")
+test "killed while it waits" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let points: Vec<str> = ["epic is open", "the project's CI has ended"]
+            let how = How { on_github: true, copies: points.clone() }
+            first_start(root, how, tests.play.in_ci(1)) { mut t =>
+                t.built(1, [("b.txt", "b\n")])?
+                t.until_open()?
+                assert t.turn(1)? && t.state(1) == "release"
+            }?
+            for i in 0..points.len() {
+                next_start(root, how, points[i]) { mut t =>
+                    if i > 0 { t.until_done(1)? } else { assert t.turn(1)? }
+                    same(points[i], t.results(1, "ci", "ok || tested"), ["1machine"])
+                    same(points[i], t.gates(1, "verify"), ["1"])
+                    assert t.results(1, "failure", "text") == [] && tests.hub_fake.tell() { mut f => f.requests.len() } == 1
+                }?
+            }
+        }?
+    }
+}
+
+// ---- a task that asks for CI ----------------------------------------------------------------------------------------
+
+/// It has passed its reviews, with this file. Gives back its commit.
+priv fn There.task_in_ci(t: There, file: str) -> str needs { Needed } fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let _ = t.m.builds(1, 3, 30, [(file.clone(), "b\n")])?
+    let sha = t.m.w.newest(1, .Some(3))?
+    t.reviewed(3, sha)?
+    sha
+}
+
+pub fn tagged() -> tests.constraints.World { tests.play.a_task(tests.constraints.Ticket { state: "in_progress", requires_ci: true }) }
+
+priv fn only_there() -> How { How { on_github: true, only_there: true } }
+
+@tag("slow")
+test "a task runs there as a draft" {
+    provide { Ground } {
+        opened(only_there(), tagged()) { mut t =>
+            let sha = t.task_in_ci("b.txt")?
+            t.project.save([("yours.txt", "yours\n")], "Yours")?
+            assert t.next(3)? == "test the task there"
+            t.until_its_draft(3)?
+            let draft = tests.hub_fake.tell() { mut f => f.requests[0].clone() }
+            assert draft.title.starts_with("Not for merging: ") && draft.branch == "swarm/ci-3" && draft.draft && draft.merged_as.is_none()
+            let files = t.m.files(draft.head)
+            assert files.contains("b.txt") && files.contains("yours.txt") && !t.m.files(sha).contains("yours.txt")
+            // it goes on with the same draft
+            t.until_done(3)?
+            same("results", t.results(3, "ci", "ok || tested || sha"), ["1project$sha"])
+            assert t.gates(3, "verify") == [] && t.state(3) != "ci" && tests.hub_fake.tell() { mut f => f.requests.len() } == 1
+        }?
+    }
+}
+
+@tag("slow")
+test "a task that fails there goes back to a coder" {
+    provide { Ground } {
+        opened(only_there(), tagged()) { mut t =>
+            quietly(t)
+            let _ = t.task_in_ci("b.txt")?
+            t.until_its_draft(3)?
+            t.ends("verify", "failure", "broken is there")
+            t.until_done(3)?
+            same("results", t.results(3, "ci", "ok || tested"), ["0project"])
+            assert t.state(3) == "in_progress" && t.gates(3, "verify") == []
+            assert t.results(3, "ci", "output")[0].contains("broken is there")
+        }?
+    }
+}
+
+@tag("slow")
+test "a draft that conflicts with main runs here" {
+    provide { Ground } {
+        opened(only_there(), tagged()) { mut t =>
+            let _ = t.task_in_ci("two")?
+            t.project.save([("two", "yours\n")], "Yours")?
+            assert t.turn(3)?
+            assert tests.hub_fake.tell() { mut f => f.requests.is_empty() } && t.next(3)? == "test the task"
+            t.until_done(3)?
+            same("verify", t.gates(3, "verify"), ["1"])
+            same("results", t.results(3, "ci", "ok || tested"), ["1machine"])
+            let said = t.written(3, "on your machine")
+            assert said.len() == 1 && said[0].contains("conflict") && said[0].contains("two")
+        }?
+    }
+}
+
+@tag("slow")
+test "a draft runs here once main requires no checks" {
+    provide { Ground } {
+        opened(only_there(), tagged()) { mut t =>
+            quietly(t)
+            let _ = t.task_in_ci("two")?
+            t.until_its_draft(3)?
+            t.ends("lint", "success", "")
+            tests.hub_fake.tell() { mut f => f.required_checks = [] }
+            t.until_done(3)?
+            same("results", t.results(3, "ci", "ok || tested"), ["1machine"])
+            let said = t.written(3, "on your machine")
+            assert said.len() == 1 && said[0].contains("requires no checks")
+        }?
+    }
+}
+
+@tag("slow")
+test "comments on a draft don't count" {
+    provide { Ground } {
+        opened(only_there(), tagged()) { mut t =>
+            quietly(t)
+            let _ = t.task_in_ci("two")?
+            t.until_its_draft(3)?
+            tests.hub_fake.tell() { mut f =>
+                let number = f.requests[0].number
+                let _ = f.comment("bob", number, "Use three instead")
+                let _ = f.review("bob", number, "CHANGES_REQUESTED", "Not like this", [])
+            }
+            t.hears()?
+            assert t.state(3) == "ci" && t.all("SELECT 1 FROM change_request") == []
+            assert t.written(3, "three") == [] && t.written(3, "Not like this") == []
+        }?
+    }
+}
+
+/// The swarm goes on with the draft that it had opened.
+@tag("slow")
+test "killed with a draft" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let points: Vec<str> = ["pushed", "draft is open"]
+            let how = How { copies: points.clone(), ..only_there() }
+            first_start(root, how, tagged()) { mut t =>
+                let _ = t.task_in_ci("two")?
+                t.until_its_draft(3)?
+            }?
+            for point in points {
+                next_start(root, how, point) { mut t =>
+                    t.until_its_draft(3)?
+                    t.until_done(3)?
+                    same(point, t.results(3, "ci", "ok || tested"), ["1project"])
+                    assert tests.hub_fake.tell() { mut f => f.requests.len() } == 1
+                }?
+            }
+        }?
+    }
+}

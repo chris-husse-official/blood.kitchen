@@ -1,0 +1,300 @@
+/// `just migration`, with stand-ins for CQL and for the recorded epic.
+namespace migrations
+
+const ROLE: str = "  role TEXT NOT NULL,\n"
+const A_LABEL: str = "CREATE TABLE label (id INTEGER PRIMARY KEY, name TEXT) STRICT;\n"
+const A_COLOR: str = "CREATE TABLE color (id INTEGER PRIMARY KEY, name TEXT) STRICT;\n"
+const SAVED: [str; 4] = ["0002.proof.json", "0002.run.sql", "0002.sql", "0002.yaml"]
+
+priv fn with_size() -> str { changed(SMALL, [(ROLE.clone(), "$ROLE  size TEXT NOT NULL,\n")]) }
+
+/// `wrong`: what goes wrong.
+layer Tests.StandIn(wrong: str): Tests needs { lite.Sqlite, sys.Linux, std.sys.Fs, Notebook } {
+    fn prove(c: Chain, number: i64) -> str fails { NotProved, ToolsFailed, Halted } {
+        if wrong == "proof" { fail NotProved { reasons: ["note: a row could get lost"] } }
+        for kind in ["yaml", "sql", "run.sql"] { assert sys.exists(c.file(number, kind)) } // it sees everything that the proof is about
+        "{\"from\": ${c.before(number) ?? -1}, \"tables\": ${(shape_of(c.snapshot(number) ?? "") ?? Map.new()).len()}}\n"
+    }
+    fn try_out(old: str, new: str, p: Plan, script: str, folder: str, seed: u64) -> Vec<str> {
+        if wrong == "trial" { ["seed $seed: note: 1 rows are gone"] } else { migrations.try_out(old, new, p, script, folder, seed) }
+    }
+    fn record(_c: Chain, number: i64) fails { NotRecorded } {
+        if wrong == "record" { fail NotRecorded { why: "the epic doesn't go on" } }
+        Notebook.note("recorded $number")
+    }
+}
+
+/// Somebody who changes the schema and runs the command.
+struct Coder { chain: Chain, in_main: Vec<i64> = [1], wrong: str = "" }
+
+/// What a run said, and what it recorded.
+struct Ran { code: u8, said: str, recorded: bool }
+
+priv fn Coder.new(folder: str) -> Coder needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Coder { chain: Chain.in_folder(folder) }
+    sys.write(c.chain.file(1, "sql"), std.bytes.of_str(SMALL))?
+    c.changes(SMALL)?
+    c
+}
+
+priv fn Coder.runs(c: Coder) -> Ran needs { std.sys.Host, sys.Machine, lite.Sqlite } {
+    provide { Notebook.Here, lite.web.Web.Nobody, Halts.Never, Git.In(c.chain.folder.clone()) } {
+        provide { Says.Noted, Tests.StandIn(c.wrong.clone()) } {
+            let code = here().make(c.chain, .These(c.in_main.clone())) catch { Halted { .. } => 9 }
+            Ran { code, said: heard_so_far(), recorded: Notebook.notes().any({ line => line.starts_with("recorded ") }) }
+        }
+    }
+}
+
+priv fn Coder.changes(c: Coder, schema: str) needs { std.sys.Fs } fails { std.sys.IoError } { sys.write(c.chain.schema, std.bytes.of_str(schema))? }
+
+priv fn Coder.lists(c: Coder, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { sys.write(c.chain.file(2, "yaml"), std.bytes.of_str(text))? }
+
+priv fn Coder.text(c: Coder, kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { sys.read_text(c.chain.file(2, kind))? }
+
+/// All but what was there before.
+priv fn Coder.files(c: Coder) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = sys.names_in(c.chain.folder)?.filter({ name => name != "0001.sql" && name != "schema.sql" })
+    all.sort()
+    all
+}
+
+priv fn Coder.texts(c: Coder) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [c.text(kind)? for kind in KINDS] }
+
+test "without a change it says so and ends with 0" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes(changed(SMALL, [("-- where it comes from", "-- from where")]))?
+            let ran = c.runs()
+            assert ran.code == 0 && ran.said.contains("hasn't changed") && c.files()?.is_empty()
+        }?
+    }
+}
+
+test "a schema that sqlite cant read is refused" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes(changed(SMALL, [(ROLE.clone(), "  role TEXT NOT NULL\n")]))?
+            let ran = c.runs()
+            assert ran.code == 1 && ran.said.contains("SQLite can't read the schema: near")
+            assert ran.said.contains("Correct ${c.chain.schema}, and run this again.") && c.files()?.is_empty()
+        }?
+    }
+}
+
+test "what is missing is named and the draft stays to be completed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes(with_size())?
+            let ran = c.runs()
+            assert ran.code == 1 && ran.said.contains("note.size: which value do old rows get? Set `start`") && ran.said.contains(c.chain.file(2, "yaml"))
+            assert c.files()? == ["0002.yaml"] && c.text("yaml")?.contains("add_column: {table: note, column: size}")
+        }?
+    }
+}
+
+@tag("slow")
+test "what is gone has to be put back or renamed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes(changed(SMALL, [(ROLE.clone(), "  author TEXT NOT NULL,\n")]))?
+            let ran = c.runs()
+            assert ran.code == 1 && ran.said.contains("nothing may be removed") && ran.said.contains("- rename: {table: note, from: role, to: <its new name>}")
+            assert c.files()? == ["0002.yaml"]
+            c.lists("from: 1\noperations:\n  - rename: {table: note, from: role, to: author}\n")?
+            assert c.runs().code == 0 && c.files()? == SAVED.to_vec()
+        }?
+    }
+}
+
+test "a list that cant be read stays as it is" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes(with_size())?
+            let listed = "from: 1\noperations:\n  - drop: {table: note}\n"
+            c.lists(listed)?
+            let ran = c.runs()
+            assert ran.code == 1 && ran.said.contains("there is no `drop`") && c.text("yaml")? == listed && c.files()? == ["0002.yaml"]
+        }?
+    }
+}
+
+@tag("slow")
+test "run again with the start it saves the version" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes(with_size())?
+            assert c.runs().code == 1
+            c.lists("# a comment that stays\n${changed(c.text("yaml")?, [("column: size}", "column: size, start: normal}")])}")?
+            let ran = c.runs()
+            assert ran.code == 0 && ran.recorded && c.files()? == SAVED.to_vec() && c.text("sql")? == with_size()
+            assert c.text("yaml")?.contains("start: normal") && c.text("run.sql")?.contains("'normal'") && c.text("proof.json")?.starts_with("{\"from\": 1")
+            let seeds: Set<str> = Set.new()
+            for line in ran.said.split("\n") { if line.starts_with("Trying it on fuzzed data with seed ") { seeds.insert(line.clone()) } }
+            assert seeds.len() == SEEDS
+            let done = Coder { in_main: [1, 2], ..c }
+            let again = done.runs()
+            assert again.code == 0 && again.said.contains("hasn't changed") && !again.recorded
+        }?
+    }
+}
+
+@tag("slow")
+test "run again after another change it replaces the version" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes("$SMALL$A_LABEL")?
+            assert c.runs().code == 0
+            let before = c.texts()?
+            c.changes("$SMALL$A_LABEL$A_COLOR")?
+            let ran = c.runs()
+            assert ran.code == 0 && ran.recorded && c.files()? == SAVED.to_vec() && c.chain.before(2)? == 1
+            let after = c.texts()?
+            for i in 0..after.len() { assert before[i] != after[i] }
+        }?
+    }
+}
+
+@tag("slow")
+test "a version or a list that isnt needed any more has to go" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            // the first run left only the list, and then the schema was put back
+            c.changes(with_size())?
+            assert c.runs().code == 1
+            c.changes(SMALL)?
+            let left = c.runs()
+            assert left.code == 1 && left.said.contains("hasn't changed since version 1") && left.said.contains("Remove ${c.chain.file(2, "yaml")}")
+            assert c.files()? == ["0002.yaml"]
+            sys.remove_file(c.chain.file(2, "yaml"))?
+            assert c.runs().code == 0
+            c.changes("$SMALL$A_LABEL")?
+            assert c.runs().code == 0
+            c.changes(SMALL)?
+            let ran = c.runs()
+            assert ran.code == 1 && ran.said.contains("the schema is that of version 1 again") && ran.said.contains("0002.*")
+        }?
+    }
+}
+
+@tag("slow")
+test "a version in main is never replaced" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Coder.new(folder)?
+            c.changes("$SMALL$A_LABEL")?
+            assert c.runs().code == 0
+            let before = c.texts()?
+            c.changes("$SMALL$A_LABEL$A_COLOR")?
+            assert Coder { in_main: [1, 2], ..c.clone() }.runs().code == 0
+            assert c.texts()? == before && c.chain.numbers() == [1, 2, 3] && c.chain.before(3)? == 2
+        }?
+    }
+}
+
+@tag("slow")
+test "the number of a withdrawn version is never used again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            // it was in main, and its files are gone now
+            let c = Coder { in_main: [1, 2], ..Coder.new(folder)? }
+            for schema in ["$SMALL$A_LABEL", "$SMALL$A_LABEL$A_COLOR"] {
+                c.changes(schema)?
+                assert c.runs().code == 0 && c.chain.numbers() == [1, 3] && c.chain.before(3)? == 1
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "nothing is saved when the proof or the trial fails" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        for one in [("proof", "a row could get lost"), ("trial", "note: 1 rows are gone"), ("record", "the epic doesn't go on")] {
+            std.r#test.with_temp_dir("make") { folder =>
+                let c = Coder { wrong: one.0.clone(), ..Coder.new(folder)? }
+                c.changes("$SMALL$A_LABEL")?
+                let ran = c.runs()
+                assert ran.code == 1 && ran.said.contains(one.1) && ran.said.contains("Nothing but the list was saved") && !ran.recorded
+                assert c.files()? == ["0002.yaml"]
+            }?
+        }
+    }
+}
+
+test "a first version that isnt in main is only a snapshot" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("make") { folder =>
+            // no swarm has a database with it
+            let c = Coder { in_main: [], ..Coder.new(folder)? }
+            c.changes(with_size())?
+            let ran = c.runs()
+            assert ran.code == 0 && ran.said.contains("Version 1 is saved") && !ran.recorded && c.files()?.is_empty() && c.chain.snapshot(1)? == with_size()
+            let again = c.runs()
+            assert again.code == 0 && again.said.contains("hasn't changed")
+        }?
+    }
+}
+
+@tag("slow")
+test "main is looked at where the branch left it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let c = Chain { folder: "$folder/versions", schema: "$folder/schema.sql" }
+            sys.make_folders(c.folder)?
+            let _ = git_there(folder, ["init", "-b", "main"])?
+            // a version that was there once counts too, and one that came to main later doesn't
+            for step in ["1", "2", "gone", "feature", "3", "main", "4"] {
+                if step == "feature" || step == "main" {
+                    let _ = git_there(folder, if step == "main" { ["checkout", "main"] } else { ["checkout", "-b", "feature"] })?
+                    continue
+                }
+                if step == "gone" { sys.remove_file(c.file(2, "sql"))? } else { sys.write(c.file(std.text.parse_i64(step)?, "sql"), std.bytes.of_str(SMALL))? }
+                let _ = git_there(folder, ["add", "--all"])?
+                let _ = git_there(folder, ["commit", "-m", "version $step"])?
+            }
+            let _ = git_there(folder, ["update-ref", "refs/remotes/origin/main", "main"])?
+            let _ = git_there(folder, ["checkout", "feature"])?
+            let p = Places { root: folder.clone() }
+            provide { Git.In(folder.clone()) } {
+                let .Some(main) = p.in_main(c) else {
+                    assert "there is no main" == ""
+                    return
+                }
+                let has: Vec<i64> = []
+                for number in 1i64..6 { if main.has(c, number)? { has.push(number) } }
+                assert has == [1, 2]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "the command makes versions of both schemas" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, Notebook.Here, lite.web.Web.Nobody, Halts.Never } {
+        std.r#test.with_temp_dir("make") { folder =>
+            let p = Places { root: folder.clone() }
+            for c in [p.project(), p.shared()] {
+                sys.make_folders(c.folder)?
+                sys.write(c.file(1, "sql"), std.bytes.of_str(SMALL))?
+                sys.write(c.schema, std.bytes.of_str("$SMALL$A_LABEL"))?
+            }
+            let _ = git_there(folder, ["init", "-b", "main"])?
+            provide { Says.Noted, Git.In(folder.clone()), Tests.StandIn("") } {
+                assert p.make_all(.None)? == 1 && heard_so_far() == NO_MAIN
+                let _ = git_there(folder, ["add", "--all"])?
+                let _ = git_there(folder, ["commit", "-m", "both"])?
+                let _ = git_there(folder, ["update-ref", "refs/remotes/origin/main", "main"])?
+                assert p.make_all(.None)? == 0
+                assert p.project().numbers() == [1, 2] && p.shared().numbers() == [1, 2]
+            }
+        }?
+    }
+}

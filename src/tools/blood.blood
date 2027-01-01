@@ -1,0 +1,249 @@
+/// Blood itself: the product's tests, its machines and proofs, and its release.
+namespace tools.blood
+
+const TARGET: str = "x86_64-unknown-linux-musl"
+const SILENT_MS: u64 = 60000 // after which a test is ended
+/// The tags of the tests that only `migrations prove-all` runs.
+const PROVING: [str; 2] = ["migrations", "proofs"]
+
+/// For `blood`: its own home folder, and musl for everything that it builds. No settings of yours.
+pub fn environment(p: tools.Places, workers: Option<u64>) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } fails { tools.Failed } {
+    let home = std.path.join(p.cache(), "home")
+    tools.make_folders(home)?
+    let out = [one.clone() for one in tools.variables([
+        ("HOME", home.clone())
+        ("XDG_CACHE_HOME", std.path.join(home, ".cache"))
+        ("NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING", "1")
+    ]) if !one.0.starts_with("BLOOD_")]
+    out.push(("BLOOD_NATIVE_TARGET", TARGET))
+    out.push(("BLOOD_MUSL_SYSROOT", p.musl.clone()))
+    out.push(("BLOOD_DEV_BACKEND", "x64")) // with --dev, and for tests: much faster than Clang
+    out.push(("BLOOD_JOBS", "${workers ?? cores()?}"))
+    out
+}
+
+/// As many as this program may use, which can be fewer than the machine has.
+pub fn cores() -> u64 needs { std.sys.Fs } fails { tools.Failed } { allowed()?.len() }
+
+/// Their numbers.
+pub fn allowed() -> Vec<u64> needs { std.sys.Fs } fails { tools.Failed } {
+    for line in tools.text_in("/proc/self/status")?.lines() {
+        if line.starts_with("Cpus_allowed_list:") { return numbers(line[18..line.len()].trim()) }
+    }
+    fail tools.Failed { why: "Linux doesn't say which cores there are" }
+}
+
+/// Of `0,2-4`.
+pub fn numbers(list: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for piece in list.split(",") {
+        let ends = piece.split("-")
+        let .Some(from) = tools.number_in(ends[0].trim()) else { continue }
+        let .Some(to) = tools.number_in(ends[ends.len() - 1].trim()) else { continue }
+        for one in from..=to { out.push(one) }
+    }
+    out
+}
+
+/// `blood` with these words, in this workspace.
+pub fn command(p: tools.Places, words: Vec<str>, workspace: str, workers: Option<u64>) -> sys.Command needs { std.sys.Env, std.sys.Fs } fails { tools.Failed } {
+    let all: Vec<str> = [p.blood.clone()]
+    all.append_cloned(words)
+    sys.Command { words: all, variables: environment(p, workers)?, folder: workspace.clone(), alone: .No }
+}
+
+// ---- tests ----------------------------------------------------------------------------------------------------------
+
+pub struct Wanted {
+    /// A file in src/tests/, or a part of the tests' names.
+    pub only: Option<str> = .None
+    /// So many side by side.
+    pub workers: Option<u64> = .None
+    /// Without those that have `@tag("slow")`.
+    pub quick: bool = false
+    /// Only those with this one.
+    pub tag: Option<str> = .None
+    /// Without this one: src/.
+    pub workspace: Option<str> = .None
+    pub limit_ms: u64 = SILENT_MS
+}
+
+/// What came of them: what is red, and the last line.
+pub struct Tested { pub red: Vec<str>, pub last: str }
+
+/// Runs them side by side, each on its own: one that ends its process or never ends takes no other with it.
+pub fn tests(p: tools.Places, w: Wanted) -> Tested needs { tools.Machine } fails { tools.Failed } {
+    let begun = std.sys.Clock.now()
+    let workspace = w.workspace ?? p.sources()
+    let words: Vec<str> = ["test", "--json", "--slot", "tests", "--dev", "--all-reaching"]
+    if w.quick { words.append_cloned(["--skip-tag", "slow"]) }
+    if w.tag is .Some(tag) { words.append_cloned(["--tag", tag.clone()]) } else if w.only.is_none() {
+        for one in PROVING { words.append_cloned(["--skip-tag", one.clone()]) }
+    }
+    if w.only is .Some(only) {
+        let file = "tests/$only.blood"
+        if sys.kind(std.path.join(workspace, file)) == .File { words.push(file) } else { words.append_cloned(["-k", only.clone()]) }
+    }
+    let c = command(p, words, workspace, w.workers)?
+    // another workspace has no tests that start the swarm. Runs at the same time would only wait for each other's builds
+    let starts_swarm = !w.quick && w.workspace.is_none()
+    c.variables = tools.with(c.variables, [
+        // they never need or show the Git identity of the machine
+        ("GIT_CONFIG_GLOBAL", p.at("tests/support/gitconfig"))
+        ("GIT_CONFIG_NOSYSTEM", "1")
+        ("BLOOD_TEST_TIMEOUT_MS", "${w.limit_ms}")
+        // what they start themselves
+        ("SWARM_TEST_ROOT", p.root.clone())
+        ("SWARM_TEST_OPENSSL", std.path.join(p.libraries, "openssl"))
+        ("SWARM_TEST_SCRIPTED", tools.made.scripted(p)?)
+        // only slow ones start the whole swarm as a program
+        ("SWARM_TEST_STAND", if starts_swarm { program(p, "tests.stand.main", "stand", "--dev")? } else { "" })
+        // and one or two the real one
+        ("SWARM_TEST_PROGRAM", if starts_swarm { program(p, "app.main.main", "program", "--dev")? } else { "" })
+    ])
+    if w.quick { c.variables = tools.with(c.variables, [("SWARM_TEST_QUICK", "1")]) } // src/tests/quick.c
+    // in memory they don't wait for the disk
+    let folder = std.path.join(if sys.is_folder("/dev/shm") { "/dev/shm" } else { sys.temporary(c.variables) }, "bt-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    c.variables = tools.with(c.variables, [("TMPDIR", folder.clone())])
+    let kept = kept_until_the_end(folder)?
+    let ran = try tools.run(c)
+    let _ = kept.done()
+    let done = ran?
+    let all = "${done.said()}${done.said_wrong()}"
+    let report = std.json.Value.parse(done.said()) catch { _ => fail tools.Failed { why: all } } // it didn't come as far as the tests
+    if tools.json.field(report, "passed") is .Null { fail tools.Failed { why: all } }
+    let red = red_in(report)
+    let green = tools.json.flag(report, "ok") && done.code == 0
+    if !green && red.is_empty() { red.push(all) }
+    Tested { red, last: "${tools.json.number(report, "passed")} passed, ${red.len()} failed in ${tools.seconds_since(begun)}" }
+}
+
+/// Makes the folder for all that these tests write. Once this program doesn't hold the input of the one that waits there any
+/// more, so also when it was killed, what these tests have started and that still runs is ended, and the folder is gone. A
+/// test that was ended leaves its files, and memory is limited.
+priv fn kept_until_the_end(folder: str) -> sys.Running needs { tools.Machine } fails { tools.Failed } {
+    std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail tools.failed(e) }
+    let waits = """
+        read -r _
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          its=$$(grep -lsF "TMPDIR=$$1" /proc/[0-9]*/environ)
+          [ "$$its" ] || break
+          for one in $$its; do one=$${one%/environ}; kill -KILL "$${one#/proc/}"; done
+          sleep 0.1
+        done
+        rm -rf "$$1" && exit
+        chmod -R u+rwX "$$1" # some tests make folders read-only
+        rm -rf "$$1"
+        """
+    let c = sys.Command { words: ["sh", "-c", waits, "sh", folder.clone()], variables: std.sys.Env.vars(), input: .Open, output: .Nowhere, errors: .Nowhere, alone: .Session }
+    sys.Processes.start(c) catch { sys.NotStarted { why, .. } => fail tools.Failed { why } }
+}
+
+/// One line about each test that ran and isn't green, about what the compiler says, and about what was skipped. That is
+/// red too, since each test counts as a test of its rule.
+pub fn red_in(report: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in tools.json.list(report, "choices") {
+        let refused = !tools.json.text(one, "refusal").is_empty()
+        let seen = tools.json.field(one, "observation")
+        let stop = tools.json.text(seen, "stop")
+        if refused || stop == "Complete" { continue }
+        let detail = tools.json.text(seen, "detail")
+        let why = if !detail.is_empty() { detail } else if !stop.is_empty() { stop } else { "it didn't run" }
+        let told = [line.trim() for line in why.split("\nbacktrace:")[0].lines() if !line.trim().is_empty()]
+        out.push("${tools.json.text(one, "name")} (${tools.json.text(one, "path")}): ${std.text.join(told, " | ")}")
+    }
+    let reasons: Vec<(str, Vec<str>)> = []
+    for one in tools.json.list(report, "refusals") {
+        let why = tools.json.text(one, "why")
+        let there = false
+        for i in 0..reasons.len() {
+            if reasons[i].0 == why {
+                reasons[i].1.push(tools.json.text(one, "name"))
+                there = true
+            }
+        }
+        if !there { reasons.push((why, [tools.json.text(one, "name")])) }
+    }
+    for one in reasons { out.push("${one.0}\n  so these didn't run: ${std.text.join(one.1, ", ")}") }
+    for one in tools.json.list(report, "exclusions") { out.push("${tools.json.text(one, "name")}: skipped, ${tools.json.text(one, "why")}") }
+    out
+}
+
+// ---- the product, its machines and its proofs -----------------------------------------------------------------------
+
+/// One static program.
+pub fn release(p: tools.Places, file: str) -> u8 needs { tools.Machine } fails { tools.Failed } {
+    tools.make_folders(sys.parts(file).0)?
+    tools.shows(command(p, ["build", "app.main.main", "--release", "--slot", "release", "-o", file.clone()], p.sources(), .None)?)?
+}
+
+/// Makes src/flow/made/ and what is between the marks of this page, the ticket workflow, from the machine files, or only
+/// looks whether it fits. It checks them too, in every case that they can meet, and writes only what isn't there like that
+/// yet.
+///
+/// The generator is built in a workspace of its own. In src/ it couldn't be while what it makes doesn't compile, or isn't
+/// there.
+pub fn machines(p: tools.Places, flow: str, page: str, only_check: bool) -> sys.Done needs { tools.Machine } fails { tools.Failed } {
+    let alone = std.path.join(p.cache(), "machines")
+    let lock = taken("$alone.lock")?
+    defer lock.release()
+    tools.remove(std.path.join(alone, "machines"))?
+    tools.copy_folder(std.path.join(p.sources(), "machines"), std.path.join(alone, "machines"))?
+    let whole = tools.text_in(std.path.join(p.sources(), "workspace.blood"))?
+    tools.write(std.path.join(alone, "workspace.blood"), "Workspace { members: [\"machines\", \"machines/main\"], ${toolchain(whole)} }\n")?
+    let words: Vec<str> = ["run", "machines.main.main", "--dev", "--", flow.clone(), page.clone()]
+    if only_check { words.push("--check") }
+    tools.run(command(p, words, alone, .None)?)?
+}
+
+pub fn toolchain(workspace: str) -> str {
+    let from = workspace.find("toolchain: \"") catch { NotFound { .. } => return "" }
+    let end = workspace.find_from("\"", from + 12) catch { NotFound { .. } => return "" }
+    workspace[from..end + 1].clone()
+}
+
+/// Several parts of a gate can want the same at the same time.
+pub fn taken(path: str) -> sys.Lock needs { std.sys.Fs } fails { tools.Failed } {
+    let got = sys.Lock.take(path, true) catch { e => fail tools.failed(e) }
+    match move got {
+        .Some(lock) => lock
+        .None => fail tools.Failed { why: "$path is taken" }
+    }
+}
+
+/// The program that searches the machines, optimized.
+pub fn proofs(p: tools.Places) -> str needs { tools.Machine } fails { tools.Failed } { program(p, "proof.main", "proof", "--release")? }
+
+/// The tool for the migrations, with these words. It starts tests of the repository too, with this program.
+pub fn migrations(p: tools.Places, words: Vec<str>) -> u8 needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<str> = [program(p, "migrations.main", "migrations", "--dev")?]
+    all.append_cloned(words)
+    let own = std.path.join(p.cache(), "tools")
+    let c = tools.command(all, p.root)
+    c.variables = tools.with(c.variables, [("SWARM_TESTS", "$own\ntests")])
+    tools.shows(c)?
+}
+
+/// What somebody starts by hand and the product never has.
+pub fn manual(p: tools.Places) -> str needs { tools.Machine } fails { tools.Failed } { program(p, "manual.main.main", "manual", "--dev")? }
+
+/// It's built again whenever something in it has changed.
+priv fn program(p: tools.Places, name: str, slot: str, how: str) -> str needs { tools.Machine } fails { tools.Failed } {
+    let file = std.path.join(p.cache(), slot)
+    let lock = taken("$file.lock")?
+    defer lock.release()
+    let new = "$file.new" // another one may be running the old one
+    let c = command(p, ["build", name.clone(), how.clone(), "--slot", slot.clone(), "-o", new.clone()], p.sources(), .None)?
+    let _ = tools.answer(c)?
+    sys.move_to(new, file) catch { e => fail tools.failed(e) }
+    file
+}
+
+/// `prove`, `finishes`, `epics`, `broken` and `through`: what came of it, as JSON.
+pub fn search(p: tools.Places, words: Vec<str>) -> u8 needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<str> = [proofs(p)?]
+    all.append_cloned(words)
+    tools.shows(tools.command(all, p.root))?
+}
+

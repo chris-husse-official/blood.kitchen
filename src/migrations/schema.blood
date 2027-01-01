@@ -1,0 +1,245 @@
+/// The tables of a schema: what SQLite says about them, and their rules, which only their text says.
+namespace migrations
+
+/// A schema or a migration that can't be used, with everything that's wrong with it.
+@derive(Eq, Show)
+pub struct Refused { pub reasons: Vec<str> }
+
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub type_: str
+    pub required: bool
+    pub generated: bool
+    /// Of a generated one.
+    pub formula: Option<str>
+    /// How its texts are compared, when it says so.
+    pub collation: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Reference { pub columns: Vec<str>, pub table: str, pub to: Vec<str> }
+
+/// A CHECK.
+@derive(Eq, Show)
+pub struct Rule {
+    pub name: Option<str>
+    pub text: str
+    /// The one it's written in. None: it's one of the whole table.
+    pub column: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Unique { pub name: str, pub columns: Vec<str>, pub where_: Option<str> }
+
+@derive(Eq, Show)
+pub struct Table {
+    pub name: str
+    pub columns: Vec<Column>
+    pub key: Vec<str>
+    pub without_rowid: bool
+    pub references: Vec<Reference>
+    pub rules: Vec<Rule>
+    pub unique: Vec<Unique>
+}
+
+pub fn Table.column(t: Table, name: str) -> Option<view Column> {
+    for i in 0..t.columns.len() { if t.columns[i].name == name { return .Some(t.columns[i]) } }
+    .None
+}
+
+/// The columns that are written. What is calculated follows from the rest.
+pub fn Table.written(t: Table) -> Vec<str> { [one.name.clone() for one in t.columns if !one.generated] }
+
+/// In the order of the schema, without virtual tables and what belongs to them.
+pub fn tables(sql: str) -> Map<str, Table> needs { lite.Sqlite } fails { Refused } {
+    let found = tables_in(sql) catch {
+        lite.Refused { why, .. } => fail Refused { reasons: ["SQLite can't read the schema: $why"] }
+        Refused { reasons } => fail Refused { reasons }
+    }
+    found
+}
+
+priv fn tables_in(sql: str) -> Map<str, Table> needs { lite.Sqlite } fails { Refused, lite.Refused } {
+    let db = lite.open(":memory:")?
+    defer db.close()
+    db.script(sql)?
+    let kinds: Map<str, (str, bool, bool)> = Map.new()
+    for row in db.rows("PRAGMA main.table_list", [])? { kinds.insert(row.text(1), (row.text(2), row.bool(4), row.bool(5))) }
+    let found: Map<str, Table> = Map.new()
+    let wrong: Vec<str> = []
+    for row in db.rows("SELECT name, sql FROM sqlite_schema WHERE type = 'table'", [])? {
+        let name = row.text(0)
+        let .Some((kind, without_rowid, strict)) = kinds.lookup(name) else { continue }
+        if kind != "table" || name.starts_with("sqlite_") { continue }
+        if !strict { wrong.push("$name: a table has to be STRICT, or its values could have any type") }
+        let words = store.tokens(row.text(1))
+        if words.any({ word => is_word(word, "AUTOINCREMENT") }) {
+            wrong.push("$name: a migration would lose the counter of AUTOINCREMENT. Leave it out")
+        }
+        found.insert(name.clone(), table_of(db, name, words, without_rowid, mut wrong)?)
+    }
+    for table in found.values_view() {
+        for one in table.references {
+            if !found.contains(one.table) { wrong.push("${table.name}: it refers to ${one.table}, and there is no such table") }
+        }
+    }
+    if !wrong.is_empty() { fail Refused { reasons: wrong } }
+    let keys: Map<str, Vec<str>> = Map.new()
+    for table in found.values_view() { keys.insert(table.name.clone(), table.key.clone()) }
+    found.for_each_mut({ _name, mut table =>
+        for i in 0..table.references.len() {
+            if table.references[i].to.is_empty() { table.references[i].to = keys.lookup(table.references[i].table) ?? [] }
+        }
+    })
+    found
+}
+
+/// Whether a token is this keyword, however it's written.
+priv fn is_word(token: str, word: str) -> bool { std.text.eq_ignore_ascii_case(token, word) }
+
+priv fn table_of(db: lite.Db, name: str, words: Vec<str>, without_rowid: bool, mut wrong: Vec<str>) -> Table needs { lite.Sqlite } fails { lite.Refused } {
+    let parts = definitions(words).0
+    let columns: Vec<Column> = []
+    let key: Vec<(i64, str)> = []
+    let info = db.rows("PRAGMA table_xinfo(${store.in_quotes(name)})", [])?
+    let alone = info.filter({ row => row.int(5) > 0 }).len() == 1
+    for row in info {
+        let (column, kind, place, hidden) = (row.text(1), row.text(2), row.int(5), row.int(6))
+        if place > 0 { key.push((place, column.clone())) }
+        let counts_itself = place > 0 && alone && kind == "INTEGER" && !without_rowid
+        let (formula, collation): (Option<str>, Option<str>) = (.None, .None)
+        for part in parts {
+            if part.column == .Some(column.clone()) {
+                formula = part.formula.clone()
+                collation = part.collation.clone()
+            }
+        }
+        columns.push(Column { name: column, type_: kind, required: row.bool(3) || counts_itself, generated: hidden == 2 || hidden == 3, formula, collation })
+    }
+    key.sort_by { a, b => a.0.cmp(b.0) }
+    let ordered = [one.1.clone() for one in key]
+    let rules: Vec<Rule> = []
+    for part in parts { for rule in part.rules { rules.push(rule.clone()) } }
+    let unique = unique_of(db, name, columns, ordered, mut wrong)?
+    Table { name: name.clone(), columns, key: ordered, without_rowid, references: references_of(db, name)?, rules, unique }
+}
+
+/// Without `to` where the text leaves it out.
+priv fn references_of(db: lite.Db, table: str) -> Vec<Reference> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Map<i64, Reference> = Map.new()
+    // SQLite says the last one first
+    for row in db.rows("SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?) ORDER BY id DESC, seq", [.Text(table.clone())])? {
+        let one = found.lookup(row.int(0)) ?? Reference { columns: [], table: row.text(1), to: [] }
+        one.columns.push(row.text(2))
+        if row.maybe_text(3) is .Some(to) { one.to.push(to) }
+        found.insert(row.int(0), one)
+    }
+    found.values()
+}
+
+priv fn unique_of(db: lite.Db, table: str, columns: Vec<Column>, key: Vec<str>, mut wrong: Vec<str>) -> Vec<Unique> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Vec<Unique> = []
+    // the last one comes first here too
+    for row in db.rows("SELECT name, partial FROM pragma_index_list(?) WHERE \"unique\" AND origin <> 'pk' ORDER BY seq DESC", [.Text(table.clone())])? {
+        let name = row.text(0)
+        let over: Vec<str> = []
+        for one in db.rows("PRAGMA index_xinfo(${store.in_quotes(name)})", [])? {
+            if !one.bool(5) { continue }
+            if one.int(1) == -2 {
+                wrong.push("$name: a unique index can only be over columns, not over something calculated")
+                continue
+            }
+            let column = if one.int(1) == -1 { key[0].clone() } else { one.text(2) }
+            let own = "BINARY"
+            for its in columns { if its.name == column && its.collation is .Some(how) { own = how.clone() } }
+            if std.text.ascii_upper_str(one.text(4)) != own { wrong.push("$name: a unique index can't have a COLLATE of its own") }
+            over.push(column)
+        }
+        let where_: Option<str> = .None
+        if row.bool(1) {
+            let words = store.tokens(db.rows("SELECT sql FROM sqlite_schema WHERE name = ?", [.Text(name.clone())])?[0].text(0))
+            let at: u64 = 0
+            while !is_word(words[at], "WHERE") { at += 1 }
+            where_ = .Some(store.joined(words[at + 1..]))
+        }
+        found.push(Unique { name, columns: over, where_ })
+    }
+    found
+}
+
+// ---- the text of a table --------------------------------------------------------------------------------------------
+
+/// One line of a CREATE TABLE: a column, or something about the whole table.
+pub struct Definition {
+    pub column: Option<str>
+    /// Its tokens without its rules and its NOT NULL.
+    pub rest: Vec<str> = []
+    pub rules: Vec<Rule> = []
+    pub formula: Option<str> = .None
+    pub collation: Option<str> = .None
+}
+
+/// All of a CREATE TABLE, and the tokens that come after them.
+pub fn definitions(words: Vec<str>) -> (Vec<Definition>, Vec<str>) {
+    let start: u64 = 0
+    while words[start] != "(" { start += 1 }
+    let end = closing_of(words, start)
+    let found: Vec<Definition> = []
+    let (at, first) = (start + 1, start + 1)
+    while at <= end {
+        if words[at] == "(" {
+            at = closing_of(words, at)
+        } else if words[at] == "," || at == end {
+            found.push(definition(words[first..at].to_vec()))
+            first = at + 1
+        }
+        at += 1
+    }
+    (found, words[end + 1..].to_vec())
+}
+
+/// Where the parenthesis at `start` ends. SQLite has read the text before, so it does.
+pub fn closing_of(words: [str], start: u64) -> u64 {
+    let depth: u64 = 0
+    for at in start..words.len() {
+        if words[at] == "(" { depth += 1 }
+        if words[at] == ")" { depth -= 1 }
+        if depth == 0 { return at }
+    }
+    words.len() - 1
+}
+
+priv fn definition(words: Vec<str>) -> Definition {
+    let whole = false
+    for word in ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"] { if is_word(words[0], word) { whole = true } }
+    let found = Definition { column: if whole { .None } else { .Some(store.name_in(words[0])) } }
+    let name: Option<str> = .None
+    let at: u64 = if whole { 0 } else { 1 }
+    if !whole { found.rest.push(words[0].clone()) }
+    while at < words.len() {
+        let word = words[at].clone()
+        let end = if at + 1 < words.len() && words[at + 1] == "(" { closing_of(words, at + 1) } else { at }
+        let inside = if end > at { store.joined(words[at + 2..end]) } else { "" }
+        if is_word(word, "CONSTRAINT") {
+            name = .Some(store.name_in(words[at + 1]))
+            at += 2
+            continue
+        }
+        if is_word(word, "CHECK") {
+            found.rules.push(Rule { name: name.clone(), text: inside, column: found.column.clone() })
+        } else if is_word(word, "NOT") && is_word(words[at + 1], "NULL") {
+            end = at + 1
+        } else {
+            if is_word(word, "AS") && !whole {
+                found.formula = .Some(inside)
+            } else if is_word(word, "COLLATE") {
+                found.collation = .Some(std.text.ascii_upper_str(store.name_in(words[at + 1])))
+            }
+            for i in at..end + 1 { found.rest.push(words[i].clone()) }
+        }
+        name = .None
+        at = end + 1
+    }
+    found
+}

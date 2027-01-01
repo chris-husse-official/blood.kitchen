@@ -1,0 +1,117 @@
+/// A model says who has to wake up for messages without a tag: what it's asked, and how its answer is read.
+namespace roles.wake
+
+const BEFORE: u64 = 5 // so many earlier messages of a thread come along
+
+/// A message, and what the model has to know to say who wakes up for it.
+@derive(Eq, Show)
+pub struct Asked {
+    pub message: chat.Message
+    /// In the same thread.
+    pub before: Vec<chat.Message>
+    /// Without the author.
+    pub candidates: Vec<chat.Member>
+}
+
+/// `says`: who, and what.
+@derive(Eq, Show)
+pub struct Example { pub place: str, pub says: str, pub wakes: str }
+
+/// docs/architecture/chat.md §3 lists the same, and a test compares the two.
+pub fn examples() -> Vec<Example> {
+    [
+        Example { place: "`#general`", says: "you: \"The login page is slow.\"", wakes: "product manager" }
+        Example { place: "`#general`", says: "you: \"Why do we use SQLite and not Postgres?\"", wakes: "dev lead" }
+        Example { place: "`#general`", says: "you: \"Do we test what happens when the disk is full?\"", wakes: "QA lead" }
+        Example { place: "`#general`", says: "you: \"What is everyone working on?\"", wakes: "everyone in the channel" }
+        Example { place: "`#general`", says: "you: \"Nice work today, thanks!\"", wakes: "nobody" }
+        Example { place: "a thread where the dev lead just explained something to you", says: "you: \"And what if two of them run at once?\"", wakes: "dev lead" }
+        Example { place: "the same thread", says: "you: \"Ok, makes sense.\"", wakes: "nobody" }
+        Example { place: "`#dev`", says: "coder: \"The cache is in, check takes 40 seconds now.\"", wakes: "nobody" }
+        Example { place: "`#dev`", says: "coder: \"The plan says to delete the old table, but the import still reads it.\"", wakes: "dev lead" }
+        Example { place: "`#dev`", says: "coder: \"I turned off the upload test, it fails now and then.\"", wakes: "QA lead" }
+        Example { place: "a thread of the dev lead and a coder", says: "dev lead: \"Agreed, then we do it that way.\"", wakes: "nobody" }
+        Example { place: "`#dev`, with the product manager in it", says: "QA lead: \"The story doesn't say what happens to orders without an address.\"", wakes: "product manager" }
+        Example { place: "`#general`", says: "you: \"Nothing may be released here without a yes from the security team.\"", wakes: "dev lead" }
+    ]
+}
+
+/// What a thread has: who can wake up in it, and its messages, the first one first.
+pub struct There { pub place: core.Place, pub followers: Vec<chat.Member>, pub messages: Vec<chat.Message> }
+
+/// `threads`: each one that has a new message, once.
+pub fn gather(messages: Vec<chat.Message>, threads: Vec<There>) -> Vec<Asked> {
+    let found: Vec<Asked> = []
+    for one in messages {
+        for there in threads {
+            if there.place != one.place { continue }
+            let before = [earlier.clone() for earlier in there.messages if earlier.id < one.id]
+            let first = if before.len() > BEFORE { before.len() - BEFORE } else { 0 }
+            found.push(Asked {
+                message: one.clone()
+                before: before.slice(first, before.len())
+                candidates: [member.clone() for member in there.followers if member.name != one.author]
+            })
+            break
+        }
+    }
+    found
+}
+
+/// All that waits, in one request. `team` says which role somebody has.
+pub fn request(asked: Vec<Asked>, team: chat.Team) -> str {
+    let parts: Vec<str> = [roles.made.text("wake")]
+    let lines = std.text.join(["- In ${one.place}, ${one.says} wakes up: ${one.wakes}" for one in examples()], "\n")
+    parts.push("# Examples\n\n\"You\" in them is the owner. They name roles, and your answer has the tags.\n\n$lines")
+    parts.push("# The new messages")
+    let places: Vec<core.Place> = []
+    for one in asked { if !places.contains(one.message.place) { places.push(one.message.place.clone()) } }
+    for place in places { add_thread(mut parts, place, [one.clone() for one in asked if one.message.place == place], team) }
+    let form = "{${std.text.join(["\"${one.message.id}\": []" for one in asked], ", ")}}"
+    let has = "Answer with nothing but a JSON object that has the number of each new message, with a list of the tags of those who have to wake up."
+    parts.push("## Your answer\n\n$has The list is empty when it's nobody. This is its form, with nobody in it yet:\n\n$form")
+    roles.texts.joined(parts)
+}
+
+priv fn add_thread(mut parts: Vec<str>, place: core.Place, asked: Vec<Asked>, team: chat.Team) {
+    let where_ = if place.ticket is .Some(ticket) { "On ticket $ticket" } else { "Thread ${place.thread ?? 0} in #${place.channel.clone() ?? ""}" }
+    let can: Vec<chat.Member> = []
+    for one in asked { for member in one.candidates { if !can.contains(member) { can.push(member.clone()) } } }
+    let who = std.text.join(["- `${one.tag}`: ${run.commands.called(one.name, .Some(one.role.clone()))}" for one in can], "\n")
+    if can.is_empty() { who = "- nobody" }
+    parts.push("## $where_\n\nWho can wake up, but for a message of their own:\n\n$who")
+    let new = [one.message.id for one in asked]
+    // what was written between two new ones counts as earlier too, such as a message with a tag
+    let before: Vec<chat.Message> = []
+    for one in asked { for earlier in one.before {
+        if !new.contains(earlier.id) && !before.any({ there => there.id == earlier.id }) { before.push(earlier.clone()) }
+    } }
+    before.sort_by_key({ one => one.id })
+    let shown = before.slice(if before.len() > BEFORE { before.len() - BEFORE } else { 0 }, before.len())
+    for one in asked { shown.push(one.message.clone()) }
+    shown.sort_by_key({ one => one.id })
+    for one in shown {
+        let role: Option<str> = if team.named(one.author) is .Some(its) { .Some(its.role.clone()) } else { .None }
+        let author = if one.author == chat.HUMAN { "the owner" } else { run.commands.called(one.author, role) }
+        let is_new = if new.contains(one.id) { ", new" } else { "" }
+        parts.push("Message ${one.id}$is_new, from $author:\n\n${roles.texts.block(one.text)}")
+    }
+}
+
+/// The names of those who have to wake up for each message. None: it isn't what was asked for, so nobody guesses.
+pub fn answers(text: str, asked: Vec<Asked>) -> Option<Vec<(i64, Vec<str>)>> {
+    let .Some(found) = roles.decide.object_in(text) else { return .None }
+    if found.len() != asked.len() { return .None }
+    let chosen: Vec<(i64, Vec<str>)> = []
+    for one in asked {
+        let names: Vec<str> = []
+        let .Some(.List { items: tags }) = found.get_view("${one.message.id}") else { return .None }
+        for i in 0..tags.len() {
+            let .Str { value: tag } = tags[i] else { return .None }
+            let .Some(member) = one.candidates.find({ member => member.tag == tag }) else { return .None }
+            if !names.contains(member.name) { names.push(member.name.clone()) }
+        }
+        chosen.push((one.message.id, names))
+    }
+    .Some(chosen)
+}

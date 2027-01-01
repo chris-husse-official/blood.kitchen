@@ -1,0 +1,170 @@
+/// `just github-tests` without GitHub: what it may ask, what it asks first, and how it puts back what it changed.
+namespace tests.manual_github
+
+const GITHUB: str = "https://github.test"
+const RULESET: str = "{\"id\":30642947,\"name\":\"main\",\"target\":\"branch\",\"enforcement\":\"active\",\"bypass_actors\":[{\"actor_id\":null}],\"conditions\":{\"ref_name\":{\"include\":[\"refs/heads/main\"],\"exclude\":[]}},\"rules\":[{\"type\":\"pull_request\",\"parameters\":{\"required_approving_review_count\":0}}],\"updated_at\":\"NOW\"}"
+
+/// What the site was asked, and its only ruleset.
+shareable service Site {
+    fn asked() -> Vec<str>
+    fn ruleset() -> str
+    /// Somebody else changes it, or a run that was killed did.
+    fn put(ruleset: str) -> ()
+}
+
+struct Kept { asked: Vec<str> = [], ruleset: str = RULESET }
+
+/// `remote`: the folder with its repositories.
+layer Site.Here(remote: str, variables: Vec<(str, str)>): Site, lite.web.Wire, lite.web.Web needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new(Kept {})
+    fn asked() -> Vec<str> { kept.with { mut k => k.asked.clone() } }
+    fn ruleset() -> str { kept.with { mut k => k.ruleset.clone() } }
+    fn put(ruleset: str) -> () { kept.with { mut k => k.ruleset = ruleset.clone() } }
+    fn carry(r: lite.web.Request) -> lite.web.Response { answered(kept, remote, variables, r) }
+    fn ask(r: lite.web.Request) -> lite.web.Response { answered(kept, remote, variables, r) }
+}
+
+priv fn answered(kept: std.sync.Mutex<Kept>, remote: str, variables: Vec<(str, str)>, r: lite.web.Request) -> lite.web.Response needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    let path = r.url.replace(GITHUB, "")
+    kept.with { mut k => k.asked.push("${r.method} $path") }
+    let refs = "/git/matching-refs/heads/"
+    let (status, body) = if path.contains("/rulesets/") && r.method == "PUT" {
+        // its time is another one then
+        kept.with { mut k => k.ruleset = std.text.from_utf8_lossy(r.body).replace("{\"name\"", "{\"updated_at\":\"LATER\",\"name\"") }
+        (200u64, "{}")
+    } else if path.contains("/rulesets/") { (200u64, kept.with { mut k => k.ruleset.clone() }) } else if path.contains(refs) {
+        let start = path[(path.find(refs) ?? 0) + refs.len()..path.find("?") ?? path.len()].clone()
+        let words: Vec<str> = ["git", "-C", std.path.join(remote, manual.github.FIRST), "for-each-ref", "--format=%(refname)", "refs/heads/$start"]
+        let c = sys.Command { words, variables: variables.clone() }
+        let done: Option<sys.Done> = try sys.run(c)
+        let there = if done is .Some(its) && its.code == 0 { its.said() } else { "no Git" }
+        (200u64, "[${std.text.join(["{\"ref\":\"$one\"}" for one in there.lines() if !one.is_empty()], ",")}]")
+    } else if path.contains("/pulls?") { (200u64, "[]") } else { (404u64, "{\"message\":\"Not Found\"}") }
+    lite.web.Response { status, headers: [], body: std.bytes.of_str(body) }
+}
+
+layer hub.token.Gh.Yours(token: str): hub.token.Gh {
+    fn token() -> str { token.clone() }
+    fn login() -> bool { false }
+}
+
+layer hub.token.Shared.OfApp: hub.token.Shared {
+    fn token(_repository: str) -> str { "a-token" }
+    fn forget(_token: str) -> () {}
+}
+
+priv fn trial(root: str, prefix: str) -> manual.github.Trial {
+    let where = hub.api.Where { address: GITHUB, apart: 0, page: tests.real_github.PAGE }
+    manual.github.Trial { prefix: prefix.clone(), folder: "$root/run", begun: "$root/begun.json", where, git: "$root/remote" }
+}
+
+priv fn why<T>(move done: Result<T, manual.Wrong>) -> str {
+    match move done {
+        .Ok(_) => "it went well"
+        .Err(e) => e.why
+    }
+}
+
+test "no other repository is asked" {
+    let github = "https://api.github.com"
+    let (first, second) = (manual.github.FIRST, manual.github.SECOND)
+    for path in ["", "/pulls/1", "?per_page=2"] {
+        assert manual.github.is_there(github, .None, "/repos/$first$path") && manual.github.is_there(github, .None, "$github/repos/$second$path")
+    }
+    assert manual.github.is_there(github, .None, "$github/graphql") && manual.github.is_there(github, .None, "$github/repositories/1514078482/pulls?page=2")
+    assert manual.github.is_there(github, .Some(12), "$github/repositories/12/pulls") && !manual.github.is_there(github, .None, "$github/repositories/12/pulls")
+    let refused: Vec<str> = [
+        "/user", "/repos/$first-3", "/repos/${second}2", "/repos/acme/shop/pulls", "/repos/$first/../shop", "/orgs/x", "https://example.com/repos/$first"
+        "/graphql/more", "$github.example.com/graphql"
+    ]
+    for path in refused { assert !manual.github.is_there(github, .Some(12), path) }
+}
+
+test "only one run at a time" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("lock") { root =>
+            let first = manual.github.only_run("$root/cache/github-tests")?
+            assert why(match try manual.github.only_run("$root/cache/github-tests") {
+                .Ok(lock) => {
+                    lock.release()
+                    Result<(), manual.Wrong>.Ok(())
+                }
+                .Err(e) => .Err(e)
+            }).contains("is going on")
+            first.release() // as when its process ends, however it does
+            manual.github.only_run("$root/cache/github-tests")?.release()
+        }?
+    }
+}
+
+test "the ruleset is what is asked first" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("github") { root =>
+            provide { Site.Here("$root/remote", manual.variables()), hub.token.Shared.OfApp } {
+                provide { hub.token.Gh.Yours("") } { assert why(try trial(root, "trial-0a1b2c3d/").begins()).contains("`gh` isn't signed in") }
+                assert Site.asked().is_empty() // without a sign-in nothing begins
+                provide { hub.token.Gh.Yours("a-token") } {
+                    assert why(try trial(root, "main/").begins()).contains("is no prefix of a run") && Site.asked().is_empty()
+                    let its = trial(root, "trial-0a1b2c3d/").begins()?
+                    assert its.second == .None && Site.asked() == ["GET /repos/swarm-cafe/test-project/rulesets/30642947", "GET /repos/swarm-cafe/test-project-2"]
+                    assert (sys.read_text("$root/begun.json") ?? "").contains("trial-0a1b2c3d/")
+                }
+            }
+        }?
+    }
+}
+
+test "without the trial app nothing is asked" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("github") { root =>
+            let epics = manual.small_epics.Setting { scripted: "", program: [], variables: [] }
+            let s = tests.real_github.Setting { trial: trial(root, "trial-0a1b2c3d/"), app: "$root/app.json", lock: "$root/lock", epics }
+            provide { std.sys.Stdio.Capture, tests.local.Local("$root/docker", []), app.Interrupts.Nobody, manual.You.Away, manual.Later, Site.Here(root, []) } {
+                provide { run.Voice.Printed } {
+                    assert s.runs("") == 1 && Site.asked().is_empty()
+                    assert s.runs("no such case") == 2
+                    let said = std.sys.Stdio.Capture.stderr_text() ?? ""
+                    assert said.contains("SWARM_GITHUB_APP has to name the file with the trial app") && said.contains("your own account: merging twice is one merge")
+                }
+            }
+        }?
+    }
+    assert tests.real_github.all().len() == 40
+}
+
+/// It starts Git some dozens of times.
+@tag("slow")
+test "a run puts back what it changed, also one that was killed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, hub.token.Shared.OfApp, hub.token.Gh.Yours("a-token") } {
+        std.r#test.with_temp_dir("github") { root =>
+            let there = "$root/remote/${manual.github.FIRST}"
+            sys.make_folders(there)?
+            let _ = manual.git(there, ["init", "--quiet", "--bare"])?
+            provide { Site.Here("$root/remote", manual.variables()) } {
+                let killed = trial(root, "trial-0a1b2c3d/").begins()?
+                let main = killed.main("a case")?
+                let first = main.first([("a.txt", "a\n")])?
+                assert main.first([("a.txt", "a\n")])? == first && main.at()? == ""
+                main.moves(first)?
+                let second = main.commits([("b/b.txt", "b\n")], [first.clone()], "Another")?
+                main.moves(second)?
+                assert main.versions()? == [first.clone(), second.clone()] && main.about(second)?.1 == [first.clone()]
+                assert main.about(second)?.0 != main.about(first)?.0 && main.has("trial-0a1b2c3d/a-case/main")? == .Some(second)
+                assert manual.git(there, ["log", "--format=%ae", "trial-0a1b2c3d/a-case/main"])? == "${manual.github.ADDRESS}\n${manual.github.ADDRESS}"
+
+                let changed = manual.github.with_branch(manual.github.rules_of(std.json.Value.parse(Site.ruleset())?)?, main.branch)
+                assert changed.contains("[\"refs/heads/trial-0a1b2c3d/a-case/main\",\"refs/heads/main\"]") && changed.contains("review_count\":1")
+                Site.put(changed)
+                assert why(try trial("$root/elsewhere", "trial-ffffffff/").begins()).contains("a run goes on on another machine")
+
+                let next = trial(root, "trial-ffffffff/").begins()?
+                assert manual.git(there, ["for-each-ref"])? == "" && Site.ruleset().contains("review_count\":0") && !Site.ruleset().contains("trial-")
+                let _ = manual.git(there, ["update-ref", "refs/heads/main", first.clone()])?
+                let another = next.main("a case")?
+                another.moves(another.first([])?)?
+                next.puts_back()?
+                assert manual.git(there, ["for-each-ref", "--format=%(refname)"])? == "refs/heads/main" && !sys.exists("$root/begun.json")
+            }
+        }?
+    }
+}

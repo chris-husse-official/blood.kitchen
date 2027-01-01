@@ -1,0 +1,363 @@
+/// `swarmcafe login github`, with a GitHub in memory, a `gh` that says what a test wants, and a test as the browser.
+namespace tests.hub_login
+
+const LINK: str = "https://github.com/apps/swarm-cafe-1a2b/installations/new"
+const PAGE: str = "http://localhost:4711/"
+const SHOP: str = "acme/shop"
+const COMMAND: str = "`swarmcafe login github --namespace shop`"
+
+bundle There = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Capture, lite.sign.Openssl
+    tests.hub_git.Git.Memory, tests.hub_fake.Held.Here, lite.web.Web.Fake, tests.hub_desk.Held.Here, hub.token.SignIns.Desk, hub.token.Gh.Desk
+    hub.login.Browser.Desk
+}
+
+bundle Used = { hub.login.ForApp, tests.hub_desk.Held, tests.hub_fake.Held, std.sys.Stdio.CaptureControl, std.sys.Clock.TestControl, std.r#test.Asserts }
+
+/// `wrong`: why there is no sign-in, or nothing. `said`: all that was printed.
+struct Ended { wrong: str, said: str }
+
+priv fn fake<T>(work: (mut tests.hub_fake.State) -> T from { work }) -> T needs { tests.hub_fake.Held } { tests.hub_fake.tell(work) }
+priv fn desk<T>(work: (mut tests.hub_desk.Desk) -> T from { work }) -> T needs { tests.hub_desk.Held } { tests.hub_desk.desk(work) }
+
+/// Enough for these tests. The real one is in `repo`.
+priv fn repository_in(address: str) -> Option<str> {
+    let its = address.strip_prefix("https://github.com/") catch { NotFound { .. } => return .None }
+    if its.split("/").len() == 2 { .Some(its.clone()) } else { .None }
+}
+
+/// `typed`: your lines. `clicks`: what you do in the browser once the page is there.
+priv fn login_for(repository: Option<str>, typed: str, clicks: Vec<tests.hub_desk.Click>, limit: u64) -> Ended needs { Used } {
+    desk() { mut d => d.clicks = clicks.clone() }
+    std.sys.Stdio.Capture.feed_text("$typed\n")
+    std.sys.Stdio.Capture.clear_stdout()
+    let wrong = try {
+        hub.login.at_the_terminal(tests.hub_token.where_it_is(), repository, "Run it at a terminal", repository_in, .{ limit })?
+        ""
+    } catch { hub.login.NoLogin { why } => why.clone() }
+    Ended { wrong, said: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes()) }
+}
+
+priv fn login(typed: str, clicks: Vec<tests.hub_desk.Click>) -> Ended needs { Used } { login_for(.Some(SHOP), typed, clicks, 600) }
+
+/// You make the app, and install it.
+priv fn agree() -> Vec<tests.hub_desk.Click> { [.Goes("/ready"), .Comes("c0de"), .Installs] }
+
+/// Keys for the apps that are made.
+priv fn keys(count: u64) needs { Used } fails { std.sys.IoError, std.sys.Nonzero } {
+    for _ in 0..count {
+        let pem = tests.hub_keys.new()?
+        fake() { mut f => f.keys.push(pem.clone()) }
+    }
+}
+
+priv fn page(nth: u64) -> hub.login.Page needs { Used } { desk() { mut d => d.pages[nth].clone() } }
+
+/// What the page says, as the browser reads it.
+priv fn read(text: str) -> str { text.replace("&quot;", "\"").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&") }
+
+priv fn app_saved(owner: str) -> std.json.Value needs { Used } fails { std.json.Bad } { std.json.Value.parse(tests.hub_desk.saved("github:$owner"))? }
+
+priv fn key_of(owner: str) -> str needs { Used } fails { std.json.Bad } { hub.api.maybe_text(app_saved(owner)?, "pem") ?? "" }
+
+// ---- as an app ------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R1.1-1] an app is made installed and saved" {
+    provide { There } {
+        keys(1)?
+        let done = login("", agree()) // it's the first way, so Enter is enough
+        assert done.wrong == "" && done.said.contains("Open this page in your browser: $PAGE\n") && done.said.contains("if GitHub doesn't ask you: $LINK\n")
+        let its = app_saved("acme")?
+        assert hub.api.maybe_text(its, "way") == .Some("app") && hub.api.maybe_text(its, "slug") == .Some("swarm-cafe-1a2b")
+        assert its.len() == 5 && hub.token.app_in(its).is_some() && tests.hub_desk.names() == ["github:acme"]
+        assert !done.said.contains("PRIVATE KEY") && !done.said.contains("app-token")
+        assert page(1) == .{ status: 302, to: LINK } && page(2).status == 200
+        tests.hub_said.same_asked("cli/github_login/an_app_is_made_installed_and_saved")?
+    }
+}
+
+@tag("slow")
+test "the page sends you to github first" {
+    provide { There } {
+        keys(1)?
+        let clicks: Vec<tests.hub_desk.Click> = [.Goes("/"), .Goes("/else")]
+        clicks.append_move(agree())
+        assert login("1", clicks).wrong == ""
+        let first = read(page(0).text)
+        assert first.contains("href=\"https://github.com/login?return_to=http%3A%2F%2Flocalhost%3A4711%2Fready\"")
+        assert !first.contains("<form") && !first.contains("manifest") && page(1).status == 404
+        tests.hub_said.same_asked("cli/github_login/the_page_sends_you_to_github_first")?
+    }
+}
+
+@tag("slow")
+test "the manifest" {
+    for organization in [true, false] {
+        provide { There } {
+            keys(1)?
+            fake() { mut f => f.organization = organization }
+            assert login("app", agree()).wrong == ""
+            let form = page(0).text
+            let where = if organization { "/organizations/acme" } else { "" }
+            assert read(form).contains("<form method=\"post\" action=\"https://github.com$where/settings/apps/new?state=")
+            let manifest = std.json.Value.parse(read(tests.hub_desk.between(form, "name=\"manifest\" value=\"", "\"")))?
+            let rights = hub.api.the(manifest, "default_permissions")?
+            for one in ["contents", "pull_requests", "workflows", "actions"] { assert hub.api.text(rights, one)? == "write" }
+            for one in ["checks", "statuses", "metadata", "administration"] { assert hub.api.text(rights, one)? == "read" }
+            assert rights.len() == 8 && hub.api.the(manifest, "public")?.as_bool() == .Some(false)
+            let name = hub.api.text(manifest, "name")?
+            assert name.starts_with("swarm-cafe-") && name.len() == 19 // GitHub takes no more than 34
+            assert hub.api.text(manifest, "redirect_url")? == "${PAGE}created" && hub.api.text(manifest, "setup_url")? == "${PAGE}installed"
+            assert hub.api.text(manifest, "url")? == "https://github.com/acme/shop"
+            tests.hub_said.same_asked("cli/github_login/the_manifest-${tests.hub_said.b(organization)}")?
+        }
+    }
+}
+
+@tag("slow")
+test "a wrong state is refused" {
+    provide { There } {
+        keys(1)?
+        let done = login("1", [.Goes("/created"), .Goes("/created?code=c0de"), .Goes("/created?code=c0de&state=wrong"), .Goes("/created?code=c&state=%C3%A9")])
+        assert done.wrong == "nobody made the app within 10 minutes. Run $COMMAND again"
+        for i in 0u64..4 { assert page(i).status == 404 }
+        assert tests.hub_desk.names().is_empty() && fake() { mut f => f.app.is_none() }
+        tests.hub_said.same_asked("cli/github_login/a_wrong_state_is_refused")?
+    }
+}
+
+/// GitHub gives the key only once.
+@tag("slow")
+test "a code is taken only once" {
+    provide { There } {
+        keys(2)?
+        assert login("1", [.Goes("/ready"), .Comes("c0de"), .Comes("c0de"), .Installs]).wrong == ""
+        assert page(1).status == 302 && page(2).status == 404
+    }
+}
+
+test "a code that github refuses" {
+    provide { There } {
+        let done = login("1", [.Goes("/ready"), .Comes("0ther")])
+        assert done.wrong.contains("Not Found") && tests.hub_desk.names().is_empty()
+        assert page(1).status == 502 && page(1).text.contains("Not Found")
+        tests.hub_said.same_asked("cli/github_login/a_code_that_github_refuses")?
+    }
+}
+
+@tag("slow")
+test "over ssh it says how to get there" {
+    let all = [("10.0.0.2 50000 10.0.0.1 2222", " -p 2222"), ("10.0.0.2 50000 10.0.0.1 22", ""), ("", "")]
+    for one in all {
+        provide { There } {
+            keys(1)?
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("SSH_CONNECTION", one.0)?.set("LOGNAME", "nora")?) } {
+                let done = login("1", agree())
+                assert done.wrong == "" && done.said.contains("ssh") == (one.0 != "")
+                assert one.0 == "" || done.said.contains("  ssh -L 4711:localhost:4711${one.1} nora@10.0.0.1\n")
+            }
+            if one.0 == "" || one.1 != "" {
+                tests.hub_said.same_asked("cli/github_login/${if one.0 == "" { "without_ssh_it_doesnt" } else { "over_ssh_it_says_how_to_get_there" }}")?
+            }
+        }
+    }
+}
+
+@tag("slow")
+test "the app isn't installed for the repository" {
+    provide { There } {
+        keys(1)?
+        let done = login("1", [.Goes("/ready"), .Comes("c0de"), .Goes("/installed")])
+        assert done.wrong.contains("isn't installed for acme/shop") && done.wrong.contains(LINK) && done.said.contains("That isn't all yet: ")
+        assert done.wrong.ends_with("\nThen run $COMMAND again. It takes the same app")
+
+        // its key is kept, so the next try takes the same app
+        fake() { mut f => f.installed = true }
+        let again = login("1", [])
+        assert again.wrong == "" && again.said.contains("used again") && !again.said.contains("nstall") // there is nothing left to do
+        tests.hub_said.same_asked("cli/github_login/the_app_isnt_installed_for_the_repository")?
+    }
+}
+
+@tag("slow")
+test "an earlier app that isn't installed any more" {
+    provide { There } {
+        keys(1)?
+        assert login("1", agree()).wrong == ""
+        fake() { mut f => f.installed = false }
+        let done = login("1", [])
+        assert done.said.contains("isn't installed for acme/shop") && done.said.contains(LINK) && done.wrong.contains(LINK)
+        assert !done.said.contains("if GitHub doesn't ask you") // no page is open
+        tests.hub_said.same_asked("cli/github_login/an_earlier_app_that_isnt_installed_any_more")?
+    }
+}
+
+@tag("slow")
+test "an app of somebody else isn't taken again" {
+    provide { There } {
+        keys(2)?
+        assert login("1", agree()).wrong == ""
+        let first = key_of("acme")?
+        fake() { mut f => // it was deleted there
+            f.app = .None
+            f.installed = false
+        }
+        assert login("1", agree()).wrong == "" && key_of("acme")? != first
+        tests.hub_said.same_asked("cli/github_login/an_app_of_somebody_else_isnt_taken_again")?
+    }
+}
+
+/// It may be busy, or the network is gone.
+test "[R11.2-5] github is away" {
+    provide { There } {
+        fake() { mut f => f.away = true }
+        let wrong = login("1", []).wrong
+        assert wrong.starts_with("GitHub can't be reached") && wrong.ends_with(". Run $COMMAND again later")
+    }
+}
+
+// ---- with your own account ------------------------------------------------------------------------------------------
+
+test "[R1.1-1] your own account" {
+    provide { There } {
+        desk() { mut d =>
+            d.gh = .Some("")
+            d.agrees = tests.hub_fake.TOKEN
+        }
+        let done = login("2", [])
+        assert done.wrong == "" && done.said.contains("can't approve")
+        assert desk() { mut d => d.ran.clone() } == ["auth token", "auth login", "auth token"]
+        assert tests.hub_desk.saved("github") == "{\"way\": \"account\"}" && !done.said.contains(tests.hub_fake.TOKEN)
+        desk() { mut d => d.ran = [] }
+        assert login("account", []).wrong == ""
+        assert !desk() { mut d => d.ran.contains("auth login") } // it's signed in already
+        tests.hub_said.same_asked("cli/github_login/your_own_account")?
+    }
+}
+
+test "nobody agrees for the account" {
+    provide { There } {
+        desk() { mut d => d.gh = .Some("") }
+        assert login("2", []).wrong.contains("`gh auth login`") && tests.hub_desk.names().is_empty()
+        tests.hub_said.same_asked("cli/github_login/nobody_agrees_for_the_account")?
+    }
+}
+
+test "an account that may not write" {
+    provide { There } {
+        desk() { mut d => d.gh = .Some(tests.hub_fake.TOKEN) }
+        fake() { mut f =>
+            f.me = "nora"
+            f.person("nora", "read")
+        }
+        assert login("2", []).wrong.contains("may not write to acme/shop") && tests.hub_desk.names().is_empty()
+        tests.hub_said.same_asked("cli/github_login/an_account_that_may_not_write")?
+    }
+}
+
+test "an account that may not change the ci" {
+    provide { There } {
+        desk() { mut d => d.gh = .Some(tests.hub_fake.TOKEN) }
+        fake() { mut f => f.scopes = .Some("gist, repo") }
+        let done = login("2", [])
+        assert done.wrong.contains("`gh auth refresh --scopes workflow`") && done.wrong.ends_with("\nThen run $COMMAND again")
+        assert tests.hub_desk.names().is_empty()
+        fake() { mut f => f.scopes = .Some("gist, repo, workflow") }
+        assert login("2", []).wrong == ""
+        tests.hub_said.same_asked("cli/github_login/an_account_that_may_not_change_the_ci")?
+    }
+}
+
+test "without gh it says how to install it" {
+    provide { There } {
+        let done = login("2", [])
+        assert done.wrong.contains("https://cli.github.com") && done.wrong.contains(COMMAND) && tests.hub_desk.names().is_empty()
+    }
+}
+
+// ---- both -----------------------------------------------------------------------------------------------------------
+
+test "it asks again for a way that isn't there" {
+    provide { There } {
+        desk() { mut d => d.gh = .Some(tests.hub_fake.TOKEN) }
+        let done = login("3\n2", [])
+        assert done.wrong == "" && done.said.split("Type 1 or 2").len() == 3
+        tests.hub_said.same_asked("cli/github_login/it_asks_again_for_a_way_that_isnt_there")?
+    }
+}
+
+/// That it takes a terminal and the address of a repository is for the command to say.
+test "[R1.1-5] what it needs first" {
+    provide { There } {
+        assert login("1", []).wrong != "" && login_for(.Some("nobody/shop"), "1", [], 600).wrong.contains("nobody is named nobody")
+        assert tests.hub_desk.names().is_empty()
+        tests.hub_said.same_asked("cli/github_login/what_it_needs_first")?
+    }
+    provide { There } {
+        let lines = std.io.StdinLineReader.new(.{})
+        let said = try { "${hub.login.as_an_app(mut lines, "Do it")?}" } catch { hub.login.NoLogin { why } => why.clone() }
+        assert said == "nobody chose a way. Do it"
+        let whom = try { hub.login.ask_for_a_repository(mut lines, "Do it", repository_in)? } catch { hub.login.NoLogin { why } => why.clone() }
+        assert whom == "nobody named a repository. Do it"
+    }
+}
+
+/// You sign in before you add the first one, so it asks for whom the app is.
+@tag("slow")
+test "an app needs no project" {
+    provide { There } {
+        keys(1)?
+        let done = login_for(.None, "1\nsomething\nhttps://github.com/acme/shop", agree(), 600)
+        assert done.wrong == "" && done.said.split("owner/name").len() == 3 && done.said.contains("Which one is it for?")
+        assert tests.hub_desk.names() == ["github:acme"]
+        tests.hub_said.same_asked("cli/github_login/an_app_needs_no_project-None")?
+    }
+}
+
+test "your own account needs no project" {
+    provide { There } {
+        desk() { mut d => d.gh = .Some(tests.hub_fake.TOKEN) }
+        let done = login_for(.None, "2", [], 600)
+        assert done.wrong == "" && !done.said.contains("Which one is it for?") && tests.hub_desk.names() == ["github"]
+        tests.hub_said.same_asked("cli/github_login/your_own_account_needs_no_project")?
+    }
+}
+
+@tag("slow")
+test "[R9.1-9] an app for a second owner" {
+    provide { There } {
+        keys(2)?
+        assert login("1", agree()).wrong == ""
+        let first = tests.hub_desk.saved("github:acme")
+        fake() { mut f =>
+            f.apps_for = "globex/library"
+            f.app = .None
+            f.installed = false
+        }
+        let done = login_for(.Some("globex/library"), "1", agree(), 600)
+        assert done.wrong == "" && !done.said.contains("used again") && tests.hub_desk.names() == ["github:acme", "github:globex"]
+        assert tests.hub_desk.saved("github:acme") == first && key_of("globex")? != key_of("acme")?
+        tests.hub_said.same_asked("cli/github_login/an_app_for_a_second_owner")?
+    }
+}
+
+/// Its key is on this machine only, and it was saved where the account is now.
+@tag("slow")
+test "your own account keeps the app of step 6" {
+    provide { There } {
+        keys(1)?
+        assert login("1", agree()).wrong == ""
+        let app = tests.hub_desk.saved("github:acme")
+        desk() { mut d =>
+            d.sign_ins = [("github", app.clone())]
+            d.gh = .Some(tests.hub_fake.TOKEN)
+        }
+        let done = login("2", [])
+        assert done.wrong == "" && done.said.contains("where an app was: for acme. The apps stay saved.")
+        assert tests.hub_desk.saved("github:acme") == app && tests.hub_desk.saved("github") == "{\"way\": \"account\"}"
+        let again = login("1", [])
+        assert again.wrong == "" && again.said.contains("used again") && tests.hub_desk.names() == ["github", "github:acme"]
+        tests.hub_said.same_asked("cli/github_login/your_own_account_keeps_the_app_of_step_6")?
+    }
+}

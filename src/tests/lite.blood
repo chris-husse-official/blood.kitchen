@@ -1,0 +1,288 @@
+namespace tests.lite
+
+const PROJECT: str = "src/store/sql/schema.sql"
+const SHARED: str = "src/store/shared/shared.sql"
+
+/// How often each kind of thing is in it.
+priv fn count(db: lite.Db, kind: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT count(*) FROM sqlite_schema WHERE type = ?", [.Text(kind.clone())])?
+    match rows[0].values[0] { .Int(n) => n, _ => -1 }
+}
+
+priv fn with(schema: str) -> lite.Db needs { lite.Sqlite, std.sys.Env, std.sys.Fs } fails { lite.Refused, std.sys.IoError, std.Malformed } {
+    let db = lite.open(":memory:")?
+    db.script(tests.outside.file(schema)?)?
+    db
+}
+
+priv fn small() -> lite.Db needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(":memory:")?
+    db.script("CREATE TABLE word (id INTEGER PRIMARY KEY, said ANY) STRICT")?
+    db
+}
+
+priv fn why(db: lite.Db, sql: str, args: Vec<lite.Val>) -> str needs { lite.Sqlite } {
+    try { let _ = db.rows(sql, args)?; "it was accepted" } catch { lite.Refused { why, .. } => why }
+}
+
+test "it is the pinned SQLite" { provide { lite.Sqlite } { assert lite.version() == "3.55.0" } }
+
+test "both of today's schemas load" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let project = with(PROJECT)?
+        assert count(project, "table")? > 50
+        assert count(project, "trigger")? > 100
+        assert project.rows("PRAGMA foreign_key_check", [])?.len() == 0
+        let shared = with(SHARED)?
+        assert count(shared, "table")? > 5
+    }
+}
+
+test "the search over the messages is built in" {
+    provide { lite.Sqlite } {
+        let db = lite.open(":memory:")?
+        db.script("CREATE VIRTUAL TABLE t USING fts5 (words); INSERT INTO t VALUES ('one apple'), ('two pears')")?
+        assert db.rows("SELECT words FROM t WHERE t MATCH ?", [.Text("pears")])?[0].values == [lite.Val.Text("two pears")]
+    }
+}
+
+test "a refused insert names what refused it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let db = with(PROJECT)?
+        let said = why(db, "INSERT INTO ticket (id, level, epic, state, step, visit) VALUES (1, 'epic', 1, 'backlog', 1, 1)", [])
+        assert said == "no-state-without-history"
+    }
+}
+
+test "every value comes back as it was" {
+    provide { lite.Sqlite } {
+        let db = small()?
+        let long: Vec<u8> = Vec.filled<u8>(10000000, 'x')
+        let values: Vec<lite.Val> = [
+            .Null
+            .Int(std.i64.MIN)
+            .Real(0.1)
+            .Text("")
+            .Text("a zero\0byte, 🙂 and\nmore")
+            .Text(std.text.from_utf8(long)?)
+            .Bytes([])
+            .Bytes([0, 255, 0])
+        ]
+        for i in 0..values.len() {
+            let id = db.run("INSERT INTO word (said) VALUES (?)", [values[i].clone()])?
+            assert id == (i + 1).to_i64()
+            let back = db.rows("SELECT said FROM word WHERE id = ?", [.Int(id)])?
+            assert back.len() == 1 && back[0].values.len() == 1 && back[0].values[0] == values[i]
+        }
+    }
+}
+
+test "a text that isn't UTF-8 is refused, not changed" {
+    provide { lite.Sqlite } {
+        assert why(small()?, "SELECT CAST(x'ff' AS TEXT)", []) == "column 0 has a text that isn't UTF-8"
+    }
+}
+
+test "a statement has to be one, with a value for each place" {
+    provide { lite.Sqlite } {
+        let db = small()?
+        assert why(db, "SELECT 1; DROP TABLE word", []) == "only one statement can run at a time"
+        assert why(db, "SELECT 1; DROP TABLE nothing", []) == "only one statement can run at a time"
+        assert why(db, "SELECT 1; -- that's all\n", []) == "it was accepted"
+        assert why(db, " -- nothing", []) == "there is no statement"
+        assert why(db, "SELECT ?", []) == "the statement has 1 places for values, and 0 were given"
+        assert why(db, "SELECT 1\0; DROP TABLE word", []) == "a statement can't have a zero byte"
+        assert why(db, "SELECT nobody", []) == "no such column: nobody"
+        assert count(db, "table")? == 1
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Stopped { at: u64 }
+
+test "a transaction that fails leaves nothing" {
+    provide { lite.Sqlite } {
+        let db = small()?
+        let add = "INSERT INTO word (said) VALUES (1)"
+        let ended = try {
+            db.transaction() {
+                db.run(add, [])?
+                fail Stopped { at: 1 }
+            }?
+            "saved"
+        } catch {
+            Stopped { .. } => "stopped"
+            lite.Refused { why, .. } => why
+        }
+        assert ended == "stopped"
+        assert db.rows("SELECT * FROM word", [])?.len() == 0
+        // and one that SQLite itself refuses half way
+        let refused = try {
+            db.transaction() {
+                db.run(add, [])?
+                db.run("INSERT INTO word (id, said) VALUES (1, 1)", [])?
+            }?
+            "saved"
+        } catch { lite.Refused { why, .. } => why }
+        assert refused == "UNIQUE constraint failed: word.id"
+        assert db.rows("SELECT * FROM word", [])?.len() == 0
+        assert db.transaction() { db.run(add, [])? }? == 1
+        assert db.rows("SELECT * FROM word", [])?.len() == 1
+    }
+}
+
+test "a transaction in another one is refused, and the outer one goes on" {
+    provide { lite.Sqlite } {
+        let db = small()?
+        let inner = db.transaction() {
+            db.run("INSERT INTO word (said) VALUES (1)", [])?
+            try { db.transaction() { db.run("INSERT INTO word (said) VALUES (2)", [])? }?; "saved" } catch { lite.Refused { why, .. } => why }
+        }?
+        assert inner == "cannot start a transaction within a transaction"
+        assert db.rows("SELECT * FROM word", [])?.len() == 1
+    }
+}
+
+test "a file keeps what was saved, and only that" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("lite") { folder =>
+            let path = std.path.join(folder, "a file.db")
+            let db = lite.open(path)?
+            db.script("PRAGMA journal_mode = WAL; CREATE TABLE word (id INTEGER PRIMARY KEY, said TEXT); INSERT INTO word VALUES (1, 'kept')")?
+            db.script("BEGIN; INSERT INTO word VALUES (2, 'lost')")?
+            db.close()
+            let again = lite.open(path)?
+            assert again.rows("SELECT said FROM word", [])?.len() == 1
+            let twin = again.twin()? // of a file with a write-ahead log
+            twin.run("DELETE FROM word", [])?
+            assert again.rows("SELECT said FROM word", [])?[0].values == [lite.Val.Text("kept")]
+            twin.close()
+            again.close()
+        }?
+    }
+}
+
+test "a file that can't be opened is refused" {
+    provide { lite.Sqlite } {
+        let said = try { lite.open("/nobody/has/this.db")?.close(); "it was opened" } catch { lite.Refused { why, .. } => why }
+        assert said == "unable to open database file"
+    }
+}
+
+test "a twin has the same content and goes its own way" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let first = with(PROJECT)?
+        let second = first.twin()?
+        assert count(second, "trigger")? == count(first, "trigger")?
+        second.script("CREATE TABLE more (id)")?
+        assert count(second, "table")? == count(first, "table")? + 1
+        // the settings of a connection aren't in its content
+        assert second.rows("PRAGMA foreign_keys", [])?[0].values == [lite.Val.Int(1)]
+        assert second.rows("PRAGMA recursive_triggers", [])?[0].values == [lite.Val.Int(1)]
+        let empty = lite.open(":memory:")?.twin()?
+        empty.script("CREATE TABLE one (id)")?
+        assert count(empty, "table")? == 1
+    }
+}
+
+test "a twin of what can't be read is refused with the reason" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("lite") { folder =>
+            let path = std.path.join(folder, "a letter.db")
+            std.sys.write_text(path, "Dear Ana, this was never a database. ".repeat(100))?
+            let db = lite.open(path)?
+            let said = try { db.twin()?.close(); (0i32, "it has a twin") } catch { lite.Refused { code, why, .. } => (code, why) }
+            assert said == (26i32, "file is not a database")
+            db.close()
+        }?
+    }
+}
+
+test "what refuses a change is told by its name" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let db = lite.open(":memory:")?
+        db.script("""
+            CREATE TABLE word (id INTEGER PRIMARY KEY, said TEXT NOT NULL UNIQUE, CHECK (id <> 7), CONSTRAINT "not-eight" CHECK (id <> 8), CHECK (id));
+            CREATE TABLE pair (one, two, CONSTRAINT NotNine CHECK (one <> 9));
+            CREATE UNIQUE INDEX "one-pair" ON pair (two, one) WHERE one > 0;
+            CREATE TRIGGER stays BEFORE DELETE ON word BEGIN SELECT RAISE (ABORT, 'words stay'); END;
+            INSERT INTO word VALUES (1, 'a');
+            INSERT INTO pair VALUES (1, 2)
+            """)?
+        let wanted = [
+            ("DELETE FROM word", "words stay", "words stay")
+            ("INSERT INTO word VALUES (7, 'b')", "CHECK constraint failed: id <> 7", "")
+            ("INSERT INTO word VALUES (8, 'b')", "CHECK constraint failed: not-eight", "not-eight")
+            ("INSERT INTO pair VALUES (9, 1)", "CHECK constraint failed: NotNine", "NotNine")
+            ("INSERT INTO pair VALUES (1, 2)", "UNIQUE constraint failed: pair.two, pair.one", "one-pair")
+            ("INSERT INTO word VALUES (2, 'a')", "UNIQUE constraint failed: word.said", "")
+            ("INSERT INTO word VALUES (2, NULL)", "NOT NULL constraint failed: word.said", "")
+            ("INSERT INTO nowhere VALUES (2)", "no such table: nowhere", "")
+        ]
+        for one in wanted {
+            let said = try { db.change(one.0, [])?; ("it was accepted", "") } catch { lite.Refused { why, name, .. } => (why, name) }
+            std.test.assert_eq_str(one.0, said.0, one.1)
+            std.test.assert_eq_str(one.0, said.1, one.2)
+        }
+    }
+}
+
+test "a statement that is used again sees what has changed since" {
+    provide { lite.Sqlite } {
+        let db = small()?
+        let ask = "SELECT * FROM word WHERE said = ?"
+        for i in 0..3i64 {
+            db.change("INSERT INTO word (said) VALUES (?)", [.Int(i)])?
+            assert db.rows(ask, [.Int(i)])?[0].values == [lite.Val.Int(i + 1), .Int(i)]
+        }
+        assert db.rows(ask, [.Null])?.is_empty() // a value from before is gone
+        // one that failed goes on too
+        assert why(db, "INSERT INTO word VALUES (?, 1)", [.Int(1)]) == "UNIQUE constraint failed: word.id"
+        assert db.run("INSERT INTO word VALUES (?, 1)", [.Int(9)])? == 9
+        // the table has another column now
+        db.script("ALTER TABLE word ADD COLUMN more TEXT DEFAULT 'new'")?
+        assert db.rows(ask, [.Int(2)])?[0].values == [lite.Val.Int(3), .Int(2), .Text("new")]
+        db.script("DROP TABLE word")?
+        assert why(db, ask, [.Int(2)]) == "no such table: word"
+        db.close()
+    }
+}
+
+test "how many rows a statement has changed" {
+    provide { lite.Sqlite } {
+        let db = small()?
+        db.script("CREATE TABLE more (id); CREATE TRIGGER two AFTER INSERT ON word BEGIN INSERT INTO more VALUES (1), (2); END")?
+        db.change("INSERT INTO word (said) VALUES (1), (2)", [])?
+        assert db.changes() == 2
+        db.change("INSERT OR IGNORE INTO word VALUES (1, 1)", [])?
+        assert db.changes() == 0
+    }
+}
+
+test "whether a text ends with the end of a statement" {
+    provide { lite.Sqlite } {
+        assert lite.is_whole("SELECT 1;") && lite.is_whole("SELECT ';'; -- all;\n")
+        assert !lite.is_whole("SELECT 1") && !lite.is_whole("SELECT ';") && !lite.is_whole("-- all;")
+        let trigger = "CREATE TRIGGER t BEFORE INSERT ON a BEGIN SELECT 1;"
+        assert !lite.is_whole(trigger) && lite.is_whole("$trigger END;")
+    }
+}
+
+test "a copy in a file has what is only in the write-ahead log" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("lite") { folder =>
+            let path = std.path.join(folder, "a.db")
+            let db = lite.open(path)?
+            db.script("PRAGMA journal_mode = WAL; CREATE TABLE word (said); INSERT INTO word VALUES ('kept')")?
+            let to = std.path.join(folder, "copy.db")
+            db.copy_to(to)?
+            let copy = lite.open_to_read(to)?
+            assert copy.rows("SELECT said FROM word", [])?[0].text(0) == "kept"
+            assert why(copy, "DELETE FROM word", []) == "attempt to write a readonly database"
+            let said = try { db.copy_to(std.path.join(folder, "nowhere/copy.db"))?; "saved" } catch { lite.Refused { why, .. } => why }
+            assert said == "unable to open database file"
+            copy.close()
+            db.close()
+        }?
+    }
+}

@@ -1,0 +1,191 @@
+/// One ID for the commits of all repositories of a project.
+///
+/// A version is a commit in a small repository of the project's own, `versions.git`. Its tree has a link for each
+/// repository, with the commit that it's at. The content of a version is a tree of the same kind, whose links are the
+/// trees of those commits. So the workflow and the database work with one ID, however many repositories there are.
+///
+/// An ID that isn't there is one of the project's first repository. That is so for everything from before a project could
+/// have several, and for a project that needs only one.
+namespace repo
+
+priv const PUSHED: str = "refs/swarm/pushed/" // with an epic and a commit of one repository, as others see it
+priv const OF_TASKS: str = "refs/swarm/tasks/" // with a task and the commit that it made
+// the same commits after the same versions are the same version, whenever it's made
+priv const BY: str = "swarm <swarm@swarm.cafe.invalid> 0 +0000"
+
+/// What a repository has in a version: a commit, or a tree when it's a content.
+@derive(Eq, Show)
+pub struct Part { pub name: str, pub id: str }
+
+/// None: it has none of this repository.
+pub fn part_of(parts: Vec<Part>, name: str) -> Option<str> {
+    for one in parts { if one.name == name { return .Some(one.id.clone()) } }
+    .None
+}
+
+/// The part of a repository that is there for sure.
+priv fn its(parts: Vec<Part>, name: str) -> str { part_of(parts, name) ?? "" }
+
+/// These, with this one in its place, or at the end.
+priv fn with_part(parts: Vec<Part>, name: str, id: str) -> Vec<Part> {
+    let all = [one.clone() for one in parts]
+    for one in mut all {
+        if one.name == name {
+            one.id = id.clone()
+            return all
+        }
+    }
+    all.push(Part { name: name.clone(), id: id.clone() })
+    all
+}
+
+priv fn with_parts(parts: Vec<Part>, new: Vec<Part>) -> Vec<Part> {
+    let all = [one.clone() for one in parts]
+    for one in new { all = with_part(all, one.name, one.id) }
+    all
+}
+
+pub struct Versions {
+    pub git: Git
+    /// The copies of all repositories. The first one is the project's first.
+    priv centrals: Vec<Central>
+    priv lock: sys.Turn
+    priv memory: Memory
+}
+
+pub fn Versions.new(repo: str, centrals: Vec<Central>, memory: Memory) -> Versions needs { sys.Linux, std.sys.Env } {
+    Versions { git: Git.new(repo, GitOptions {}), centrals: centrals.clone(), lock: sys.Turn.new(), memory }
+}
+
+/// Creates the repository, or puts it in order after a crash.
+pub fn Versions.make_ready(v: Versions) needs { Here } fails { Failed } {
+    v.lock.take()
+    defer v.lock.give()
+    let there = sys.exists(v.git.repo)
+    v.create()?
+    if there { remove_old_locks(v.git.repo)? }
+}
+
+priv fn Versions.create(v: Versions) needs { Here } fails { Failed } {
+    files(try sys.make_folders(v.git.repo))?
+    let _ = v.git.run(["init", "--quiet", "--bare", "--template="])?
+}
+
+// ---- what a version is ----------------------------------------------------------------------------------------------
+
+/// `parents`: the versions that it comes from. One of the first repository alone is that commit itself.
+pub fn Versions.make(v: Versions, commits: Vec<Part>, parents: Vec<str>) -> str needs { Here } fails { Failed } {
+    if commits.len() == 1 && commits[0].name == v.centrals[0].name { return commits[0].id.clone() }
+    let said = "tree ${v.tree(commits)?}\n"
+    for one in parents { if v.links(one)?.is_some() { said.push("parent $one\n") } }
+    said.push("author $BY\ncommitter $BY\n\nA version\n")
+    text(v.git.with(["hash-object", "-t", "commit", "-w", "--stdin"], input: std.bytes.of_str(said))?)
+}
+
+/// By the names of the repositories. It has none of those that came into the project later.
+pub fn Versions.commits(v: Versions, version: str) -> Vec<Part> needs { Here } fails { Failed } {
+    v.links(version)? ?? [Part { name: v.centrals[0].name.clone(), id: version.clone() }]
+}
+
+/// The same for the same files in all repositories, whatever their commits.
+pub fn Versions.content(v: Versions, version: str) -> str needs { Here } fails { Failed } {
+    let trees: Vec<Part> = []
+    for one in v.commits(version)? { trees.push(Part { name: one.name.clone(), id: v.central(one.name).tree(one.id)? }) }
+    v.of_trees(trees)?
+}
+
+priv fn Versions.central(v: Versions, name: str) -> view Central {
+    for i in 0..v.centrals.len() { if v.centrals[i].name == name { return v.centrals[i] } }
+    v.centrals[0]
+}
+
+/// The content that has these. `commits` gives them back.
+pub fn Versions.of_trees(v: Versions, trees: Vec<Part>) -> str needs { Here } fails { Failed } {
+    if trees.len() == 1 && trees[0].name == v.centrals[0].name { trees[0].id.clone() } else { v.tree(trees)? }
+}
+
+/// Whether each repository's commit contains the older one's.
+pub fn Versions.contains(v: Versions, version: str, older: str) -> bool needs { Here } fails { Failed } {
+    let there = v.commits(version)?
+    for one in v.commits(older)? {
+        let .Some(now) = part_of(there, one.name) else { return false }
+        if !v.central(one.name).contains(now, one.id)? { return false }
+    }
+    true
+}
+
+priv fn Versions.tree(v: Versions, links: Vec<Part>) -> str needs { Here } fails { Failed } {
+    if !sys.exists(v.git.repo) {
+        v.lock.take()
+        defer v.lock.give()
+        v.create()?
+    }
+    let lines = std.text.join(["$LINK commit ${one.id}\t${one.name}\0" for one in links], "")
+    text(v.git.with(["mktree", "-z"], input: std.bytes.of_str(lines))?)
+}
+
+/// Of a version or a content. None: it isn't there.
+priv fn Versions.links(v: Versions, id: str) -> Option<Vec<Part>> needs { Here } fails { Failed } {
+    let key = "${v.git.repo} $id"
+    if v.memory.links(key) is .Some(known) { return .Some(known) }
+    if !sys.exists(v.git.repo) { return .None }
+    let listed = try { v.git.run(["ls-tree", "-z", "--full-tree", id.clone()])? } catch {
+        Failed.Git { .. } => return .None
+        _ => ?
+    }
+    let there: Vec<Part> = []
+    for one in names(listed) {
+        let words = words_in(first_of(one, "\t"))
+        if words.len() == 3 { there.push(Part { name: after_tab(one), id: words[2].clone() }) }
+    }
+    let found: Vec<Part> = []
+    for one in v.centrals { if part_of(there, one.name) is .Some(there_at) { found.push(Part { name: one.name.clone(), id: there_at }) } }
+    v.memory.keeps_links(key, found)
+    .Some(found)
+}
+
+// ---- which of them is kept, and where an epic is --------------------------------------------------------------------
+
+/// The version that this branch is at, over all repositories. None: it's only one of the first repository.
+pub fn Versions.at(v: Versions, branch: str) -> Option<str> needs { Here } fails { Failed } {
+    if sys.exists(v.git.repo) { v.git.commit(branch)? } else { .None }
+}
+
+/// It fails when it isn't at `expected`. None: it doesn't exist yet.
+pub fn Versions.move_to(v: Versions, branch: str, to: str, expected: Option<str>) needs { Here } fails { Failed } {
+    let _ = v.git.run(["update-ref", branch.clone(), to.clone(), expected.clone() ?? NOTHING])?
+}
+
+pub fn Versions.remove(v: Versions, branch: str) needs { Here } fails { Failed } {
+    if v.at(branch)?.is_some() { let _ = v.git.run(["update-ref", "-d", branch.clone()])? }
+}
+
+pub fn Versions.branches(v: Versions) -> Vec<str> needs { Here } fails { Failed } { v.refs("refs/heads/")? }
+
+/// Until the epic ends.
+pub fn Versions.keep(v: Versions, epic: i64, version: str) needs { Here } fails { Failed } { v.sets("$KEPT$epic/$version", version)? }
+
+pub fn Versions.drop_kept(v: Versions, epic: i64) needs { Here } fails { Failed } {
+    v.drop("$KEPT$epic/")?
+    v.drop("$PUSHED$epic/")?
+}
+
+/// This commit is on a service for that version, which only knows the commit. Until the epic ends.
+pub fn Versions.keep_pushed(v: Versions, epic: i64, commit: str, version: str) needs { Here } fails { Failed } { v.sets("$PUSHED$epic/$commit", version)? }
+
+pub fn Versions.of_pushed(v: Versions, epic: i64, commit: str) -> Option<str> needs { Here } fails { Failed } { v.at("$PUSHED$epic/$commit")? }
+
+/// `commit`: what the task made in its repository.
+pub fn Versions.keep_of_task(v: Versions, task: i64, commit: str, version: str) needs { Here } fails { Failed } { v.sets("$OF_TASKS$task/$commit", version)? }
+
+pub fn Versions.of_task(v: Versions, task: i64, commit: str) -> Option<str> needs { Here } fails { Failed } { v.at("$OF_TASKS$task/$commit")? }
+
+pub fn Versions.drop_of_task(v: Versions, task: i64) needs { Here } fails { Failed } { v.drop("$OF_TASKS$task/")? }
+
+priv fn Versions.sets(v: Versions, ref: str, to: str) needs { Here } fails { Failed } { let _ = v.git.run(["update-ref", ref.clone(), to.clone()])? }
+
+priv fn Versions.drop(v: Versions, prefix: str) needs { Here } fails { Failed } {
+    for ref in v.refs(prefix)? { let _ = v.git.run(["update-ref", "-d", ref.clone()])? }
+}
+
+priv fn Versions.refs(v: Versions, prefix: str) -> Vec<str> needs { Here } fails { Failed } { if sys.exists(v.git.repo) { v.git.refs(prefix)? } else { [] } }

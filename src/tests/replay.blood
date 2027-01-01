@@ -1,0 +1,556 @@
+/// Plays the histories again that the version before this one has left in `tests/said/core`: the same is handed in, and
+/// the same steps, reasons and rows have to come of it.
+namespace tests.replay
+
+/// What only says when something happened, which depends on the clock.
+const TIMES: [str; 6] = ["event.at", "outbox.sent_at", "run.started", "run.ended", "pause.until", "provider_wait.until"]
+/// How the reasons of a step ended, before the machines had an order for everything.
+const NO_CLASH: str = ", \\\"clash\\\": {\\\"applies\\\": false, \\\"reason\\\": \\\"at most one transition applies\\\"}"
+
+/// A row of a recording.
+priv fn values(c: std.json.Cursor) -> Vec<lite.Val> fails { std.json.Bad } {
+    let found: Vec<lite.Val> = []
+    let all = c
+    while all.next_elem()? is .Some(one) {
+        found.push(match one.kind()? {
+            .Null => .Null
+            .Str => .Text(one.as_str()?)
+            _ => {
+                let whole: Option<i64> = try { .Some(one.as_i64()?) } catch { std.json.Bad { .. } => .None }
+                if whole is .Some(n) { .Int(n) } else { .Real(one.as_f64()?) }
+            }
+        })
+    }
+    found
+}
+
+/// Puts everything there that the recording begins with. `s` has all tables, and all moves that are allowed.
+priv fn fill(db: lite.Db, tables: std.json.Cursor) needs { lite.Sqlite } fails { lite.Refused, std.json.Bad } {
+    db.script("PRAGMA foreign_keys = OFF; BEGIN")?
+    db.runs_triggers(false)
+    let all = tables
+    while all.next_field()? is .Some(table) {
+        let name = table.key_str()?
+        if name == "defined_move" { continue }
+        let columns = tests.given.texts(table.value, "columns")?
+        let sql = "INSERT INTO $name (${std.text.join(columns, ", ")}) VALUES (${std.text.join(["?" for _ in columns], ", ")})"
+        let rows = table.value.field("rows")?
+        while rows.next_elem()? is .Some(row) { db.change(sql, values(row)?)? }
+    }
+    db.runs_triggers(true)
+    db.script("COMMIT; PRAGMA foreign_keys = ON")?
+}
+
+priv fn said(row: [lite.Val]) -> str { std.text.join([if one is .Real(n) { "$n" } else { store.json.value(one) } for one in row], ", ").replace(NO_CLASH, "") }
+
+/// What isn't the same in the end, one line for each row. Without the chat, what it writes itself isn't there.
+priv fn differs(db: lite.Db, tables: std.json.Cursor, with_chat: bool) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, std.json.Bad } {
+    let wrong: Vec<str> = []
+    let known: Vec<str> = []
+    let all = tables
+    while all.next_field()? is .Some(table) {
+        let name = table.key_str()?
+        known.push(name.clone())
+        if name == "defined_move" || !with_chat && name.starts_with("chat_") && name != "chat_epic" { continue }
+        let columns = tests.given.texts(table.value, "columns")?
+        let wanted: Vec<str> = []
+        let rows = table.value.field("rows")?
+        let skipped = if name == "refusal" { columns.len() - 1 } else { columns.len() } // its facts are only for whoever looks for the bug
+        while rows.next_elem()? is .Some(row) {
+            let its = values(row)?
+            its.truncate(skipped)
+            wanted.push(said(its))
+        }
+        columns.truncate(skipped)
+        let found = [said(row.values) for row in db.rows("SELECT ${std.text.join(columns, ", ")} FROM $name", [])?]
+        for one in wanted { if !found.contains(one) { wrong.push("missing in $name: $one") } }
+        for one in found { if !wanted.contains(one) { wrong.push("too much in $name: $one") } }
+        if found.len() != wanted.len() { wrong.push("${found.len()} rows in $name, not ${wanted.len()}") }
+    }
+    for table in db.rows("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'", [])? {
+        let name = table.text(0)
+        if known.contains(name) || !with_chat && name.starts_with("chat_") || name == "schema_version" { continue }
+        if !db.rows("SELECT 1 FROM $name LIMIT 1", [])?.is_empty() { wrong.push("there is something in $name") }
+    }
+    wrong
+}
+
+/// The steps after this event, as a line has them, without the reasons.
+priv fn steps(db: lite.Db, after: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Vec<str> = []
+    for step in db.rows("SELECT id, ticket, name FROM step WHERE id > ? ORDER BY id", [.Int(after)])? {
+        let line = "${step.text(2)} of ${step.int(1)}:"
+        for one in db.rows("SELECT ticket, name, from_state, to_state FROM move WHERE step = ? ORDER BY ticket", [.Int(step.int(0))])? {
+            line.push(" ${one.int(0)} ${one.text(1)} ${one.text(2)}-${one.text(3)}")
+        }
+        found.push(line)
+    }
+    found
+}
+
+priv fn recorded_steps(line: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let found: Vec<str> = []
+    let .Some(all) = line.opt_field("steps")? else { return found }
+    while all.next_elem()? is .Some(step) {
+        let text = "${step.field("step")?.as_str()?} of ${step.field("ticket")?.as_i64()?}:"
+        let moves = step.field("moves")?
+        while moves.next_elem()? is .Some(one) {
+            text.push(" ${one.index(0)?.as_i64()?} ${one.index(1)?.as_str()?} ${one.index(2)?.as_str()?}-${one.index(3)?.as_str()?}")
+        }
+        found.push(text)
+    }
+    found
+}
+
+/// What came of a call.
+priv enum Came { Nothing, Answer(i64), Refused(Vec<str>), Broke(str) }
+
+priv fn call(mut c: core.Core, line: std.json.Cursor) -> Came needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, std.json.Bad, store.facts.NoTicket } {
+    let given = line.field("given")?
+    match line.field("call")?.as_str()? {
+        "hand_in" => {
+            let kind = line.field("kind")?.as_str()?
+            let .Some(one) = tests.given.read(kind, given.index(0)?)? else { return .Broke("nobody can read a $kind") }
+            .Answer(c.hand_in(one) catch {
+                core.NotAllowed { problems } => return .Refused(problems)
+                lite.Refused { why, name, .. } => return .Broke("$name$why")
+            })
+        }
+        "step_once" => {
+            let _ = c.step_once(given.index(0)?.as_i64()?)?
+            .Nothing
+        }
+        "run_until_quiet" => {
+            let _ = c.run_until_quiet()?
+            .Nothing
+        }
+        "send" => {
+            let more: Vec<(str, lite.Val)> = []
+            if line.opt_field("more")? is .Some(all) {
+                let each = all
+                while each.next_field()? is .Some(one) { more.push((one.key_str()?, .Text(one.value.as_str()?))) }
+            }
+            let _ = c.send(given.index(0)?.as_str()?, given.index(1)?.as_str()?, given.index(2)?.as_i64()?, more)?
+            .Nothing
+        }
+        "sent" => {
+            c.sent(given.index(0)?.as_str()?)?
+            .Nothing
+        }
+        "not_sent" => {
+            c.not_sent(given.index(0)?.as_str()?)?
+            .Nothing
+        }
+        "take_news" => {
+            let news: Option<core.Input> = .None
+            if given.index(2)?.kind()? != .Null {
+                let one = given.index(2)?
+                news = tests.given.read(if one.opt_field("needed")?.is_some() { "MrApprovals" } else { "MrComment" }, one)?
+            }
+            let (connector, number) = (given.index(0)?.as_str()?, given.index(1)?.as_i64()?)
+            c.take_news(connector, number, news) catch {
+                core.NotAllowed { problems } => return .Refused(problems)
+                lite.Refused { why, name, .. } => return .Broke("$name$why")
+            }
+            .Nothing
+        }
+        "chat.hand_in" => .Answer(writes(mut c, given.index(0)?)?)
+        other => .Broke("nobody knows the call $other")
+    }
+}
+
+/// The same call, and nothing of the core outlives a commit but what is saved. Whoever handed something in hasn't heard that it
+/// was taken, so it's handed in again.
+priv fn killed(mut c: core.Core, line: std.json.Cursor, r: flow.order.Repositories, forgets: str) -> Came needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails {
+    lite.Refused
+    std.json.Bad
+    store.facts.NoTicket
+} {
+    begins_anew(mut c, r, forgets)?
+    let kind = line.field("call")?.as_str()?
+    if kind == "run_until_quiet" { while steps_once(mut c, r, forgets)? {} }
+    let came = call(mut c, line)?
+    begins_anew(mut c, r, forgets)?
+    if kind != "hand_in" || !(came is .Answer(_)) { return came }
+    let before = c.last_event()?
+    let again = call(mut c, line)?
+    if c.last_event()? != before { return .Broke("it was taken twice") }
+    if again is .Answer(n) && came is .Answer(first) && n == first { again } else { .Broke("another answer the second time") }
+}
+
+/// Whether something moved. It dies after each ticket that it asked.
+priv fn steps_once(mut c: core.Core, r: flow.order.Repositories, forgets: str) -> bool needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    for one in core.turns.order(c.store.db)? {
+        let step = c.step_once(one.0)?
+        begins_anew(mut c, r, forgets)?
+        if step.is_some() { return true }
+    }
+    false
+}
+
+priv fn begins_anew(mut c: core.Core, r: flow.order.Repositories, forgets: str) needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let old = std.mem.replace(mut c, core.Core.new(c.store.twin()?, r.clone())?)
+    old.close()
+    if !forgets.is_empty() { c.store.db.script(forgets)? }
+}
+
+priv fn writes(mut c: core.Core, post: std.json.Cursor) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, std.json.Bad, store.facts.NoTicket } {
+    you_write(mut c, post.field("id")?.as_str()?, post.field("place")?.field("ticket")?.as_i64()?, post.field("text")?.as_str()?)?
+}
+
+/// You write something on a ticket: as much of it as the core has to do with.
+pub fn you_write(mut c: core.Core, id: str, ticket: i64, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    let at = store.times.text(std.sys.Clock.wall())
+    let event = c.store.transaction() { db =>
+        let event = store.save.new_event(db, at, .Some(id.clone()))?
+        let settled: Option<core.Use> = core.handin.settle(db, event, ticket, text, id) catch {
+            core.NotAllowed { .. } => .None
+            _ => ?
+        }
+        let used_as: lite.Val = if settled is .Some(use) && use.used_as is .Answer { .Text("answer") } else { .Null }
+        let _ = store.save.insert(db, "chat_message", [
+            ("id", .Int(event)), ("author", .Text("human")), ("ticket", .Int(ticket)), ("text", lite.text(text)), ("used_as", used_as)
+        ])?
+        store.search.index_message(db, event, text)?
+        event
+    }?
+    c.has_news()
+    event
+}
+
+/// `app: web lib, web: api`: what each repository needs, which no recording has.
+priv fn repositories(names: Vec<str>, needs_what: str) -> flow.order.Repositories {
+    let needed: Map<str, Vec<str>> = Map.new()
+    for one in needs_what.split(", ") {
+        let parts = one.split(": ")
+        if parts.len() == 2 { needed.insert(parts[0].clone(), [name.clone() for name in parts[1].split(" ") if !name.is_empty()]) }
+    }
+    flow.order.Repositories { names: names.clone(), needs: needed }
+}
+
+/// What the test of this name has said that they need.
+pub fn needs_of(name: str) -> str {
+    for (begins, what) in [
+        ("those_that_others_need", "app: web, web: api")
+        ("a_need_by_way_of", "app: web, web: api")
+        ("a_task_that_names_no_repository", "web: api")
+        ("each_that_needs_no_other_one", "app: api, web: , api: ")
+        ("the_dev_leads_plan_goes_before", "web: api")
+        ("the_swarm_plans_its_own_merges_anew", "app: web, web: api")
+        ("what_the_dev_leads_plan_lacks", "app: web lib, web: api, lib: web, doc: app")
+        ("after_the_first_merge_only", "app: web api, web: , api: ")
+        ("half_way_a_planned_merge_waits", "web: api")
+    ] {
+        if name.starts_with(begins) { return what.clone() }
+    }
+    ""
+}
+
+/// Plays one recording. Gives back what isn't as it was, or nothing. `kills`: the core dies after everything that it saves, and
+/// a new one goes on with what is there, once this has been done to the database.
+pub fn wrong_in(ready: store.Store, lines: [str], needs_what: str, kills: Option<str> = .None) -> Vec<str> needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails {
+    lite.Refused
+    std.json.Bad
+    store.facts.NoTicket
+} {
+    let wrong: Vec<str> = []
+    let names: Vec<str> = []
+    let of = ""
+    let seen: Map<str, str> = Map.new()
+    let played = core.Core.new(ready.twin()?, core.no_repositories())?
+    defer played.close()
+    for at in 0..lines.len() {
+        if lines[at].trim().is_empty() { continue }
+        let line = std.json.Cursor.new(lines[at])
+        // some have what came of a call in a line of its own
+        let after = std.json.Cursor.new(if at + 1 < lines.len() { lines[at + 1] } else { "{}" })
+        let refused = tests.given.texts(if after.opt_field("call")?.is_none() && after.opt_field("refused")?.is_some() { after } else { line }, "refused")?
+        if line.opt_str("test")? is .Some(name) { of = "$name, " }
+        if line.opt_field("core")?.is_some() {
+            names = tests.given.texts(line, "repositories")?
+            // another core goes on with the same database, or a new one comes with what is there
+            let old = std.mem.replace(mut played, core.Core.new(played.store.twin()?, repositories(names, needs_what))?)
+            old.close()
+            continue
+        }
+        if line.opt_field("there")? is .Some(tables) {
+            let old = std.mem.replace(mut played, core.Core.new(ready.twin()?, repositories(names, needs_what))?)
+            old.close()
+            fill(played.store.db, tables)?
+            continue
+        }
+        if line.opt_field("in the end")? is .Some(tables) {
+            for one in differs(played.store.db, tables, of.is_empty())? { wrong.push("${of}line ${at + 1}: $one") }
+            continue
+        }
+        if line.opt_field("reads")?.is_some() {
+            for one in tests.reads.wrong(played, line, mut seen)? { wrong.push("${of}line ${at + 1}: $one") }
+        }
+        if line.opt_field("call")?.is_none() { continue }
+        let before = played.last_event()?
+        let came = if kills is .Some(forgets) { killed(mut played, line, repositories(names, needs_what), forgets)? } else { call(mut played, line)? }
+        let (found, wanted) = (steps(played.store.db, before)?, recorded_steps(line)?)
+        let is_alone = line.opt_field("steps")?.is_some() || line.opt_field("answer")?.is_some() || line.opt_field("refused")?.is_some()
+        if is_alone && found != wanted { wrong.push("${of}line ${at + 1}: the steps are $found, not $wanted") }
+        match came {
+            .Answer(number) => {
+                if line.opt_i64("answer")? is .Some(its) && its != number { wrong.push("${of}line ${at + 1}: it got the number $number, not $its") }
+                if !refused.is_empty() { wrong.push("${of}line ${at + 1}: it wasn't refused: $refused") }
+            }
+            .Refused(why) => { if refused != why { wrong.push("${of}line ${at + 1}: it was refused for $why, not for $refused") } }
+            .Broke(why) => { if line.opt_field("answer")?.is_some() { wrong.push("${of}line ${at + 1}: it broke: $why") } }
+            .Nothing => {}
+        }
+        if wrong.len() > 5 { return wrong }
+    }
+    wrong
+}
+
+pub fn lines(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.compress.gzip.Error } {
+    std.compress.gzip.decompress(std.sys.Fs.read(file)?, 100_000_000)?.to_str()?.lines()
+}
+
+/// Those of a clash are left out: the order of the groups in the machine files decides now, as `tests.flow` tests.
+/// `tests.clashed` plays what came after the clash.
+/// All recordings in this folder of `tests/said/core` whose name begins like this. Or, with `of`, every so many
+/// of them, from this `number` on.
+priv fn all(folder: str, begins: str, kills: Option<str> = .None, number: u64 = 1, of: u64 = 1) needs { lite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    std.json.Bad
+    store.facts.NoTicket
+    std.sys.IoError
+    std.Malformed
+    std.compress.gzip.Error
+} {
+    let ready = store.Store.empty()?
+    defer ready.close()
+    ready.allow(flow.made.moves.all())?
+    let path = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/said/core/$folder")
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(path)? if entry.name.starts_with(begins) && entry.name.ends_with(".gz") && !entry.name.contains("-a-clash-of-")]
+    names.sort()
+    let (wrong, played): (Vec<str>, u64) = ([], 0)
+    for i in 0..names.len() {
+        if i % of + 1 != number { continue }
+        let name = names[i]
+        let lines = lines(std.path.join(path, name))?
+        let its: Vec<str> = wrong_in(ready, lines, needs_of(name), kills) catch {
+            lite.Refused { why, .. } => ["the database refused it: $why"].to_vec()
+            _ => ?
+        }
+        for one in its { wrong.push("$name, $one") }
+        played += 1
+    }
+    assert played > 0
+    std.test.assert_eq_str("what differs", std.text.join(wrong, "\n"), "")
+}
+
+/// Plays every fourth of the tests that are recorded in this file of `src/tests`, from this one on.
+pub fn every_fourth(file: str, from: u64) needs { lite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    std.json.Bad
+    store.facts.NoTicket
+    std.sys.IoError
+    std.Malformed
+    std.compress.gzip.Error
+} {
+    let ready = store.Store.empty()?
+    defer ready.close()
+    ready.allow(flow.made.moves.all())?
+    let lines = lines(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/tests/$file"))?
+    let begins = [i for i in 0..lines.len() if lines[i].starts_with("{\"test\"")]
+    begins.push(lines.len())
+    let wrong: Vec<str> = []
+    for number in 0..begins.len() - 1 {
+        if number % 4 != from { continue }
+        let name = std.json.Cursor.new(lines[begins[number]]).field("test")?.as_str()?
+        wrong.append_move(wrong_in(ready, lines[begins[number]..begins[number + 1]], needs_of(name.replace("release_tasks-", "")))?)
+    }
+    std.test.assert_eq_str("what differs", std.text.join(wrong, "\n"), "")
+}
+
+// What the tests in `tests/core` did when `tests/support/core_recorder.py` watched them. Those of releases are in
+// `tests/said`, and those that write in the chat are left to the chat.
+
+@tag("slow")
+test "what the tests of the core did is done the same, the first quarter" { provide { std.sys.Host, lite.Sqlite } { every_fourth("core.jsonl.gz", 0)? } }
+
+@tag("slow")
+test "what the tests of the core did is done the same, the second quarter" { provide { std.sys.Host, lite.Sqlite } { every_fourth("core.jsonl.gz", 1)? } }
+
+@tag("slow")
+test "what the tests of the core did is done the same, the third quarter" { provide { std.sys.Host, lite.Sqlite } { every_fourth("core.jsonl.gz", 2)? } }
+
+@tag("slow")
+test "what the tests of the core did is done the same, the last quarter" { provide { std.sys.Host, lite.Sqlite } { every_fourth("core.jsonl.gz", 3)? } }
+
+@tag("slow")
+test "the recorded epics are played the same" { provide { std.sys.Host, lite.Sqlite } { all("epics/main_epic", "")? } }
+
+@tag("slow")
+test "the recorded detours are played the same" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "")? } }
+
+@tag("slow")
+test "several recorded epics are played the same" { provide { std.sys.Host, lite.Sqlite } { all("epics/several_epics", "")? } }
+
+@tag("slow")
+test "the recorded releases are played the same" { provide { std.sys.Host, lite.Sqlite } { all("release_tasks", "")? } }
+
+@tag("slow")
+test "recorded releases with random news are played the same" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "")? } }
+
+@tag("slow")
+test "every recorded decision is made the same" { provide { std.sys.Host, lite.Sqlite } { all("", "small")? } }
+
+// ---- killed after everything ----------------------------------------------------------------------------------------
+
+// Each script of the core: it dies after every commit, and ends with the same rows. What is outside of it dies in
+// `tests.survives_kills`.
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] an epic ends the same after a crash at any commit" { provide { std.sys.Host, lite.Sqlite } { all("epics/main_epic", "", .Some(""))? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] every detour ends the same after a crash at any commit, 1 of 6" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "", .Some(""), 1, 6)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] every detour ends the same after a crash at any commit, 2 of 6" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "", .Some(""), 2, 6)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] every detour ends the same after a crash at any commit, 3 of 6" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "", .Some(""), 3, 6)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] every detour ends the same after a crash at any commit, 4 of 6" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "", .Some(""), 4, 6)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] every detour ends the same after a crash at any commit, 5 of 6" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "", .Some(""), 5, 6)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] every detour ends the same after a crash at any commit, 6 of 6" { provide { std.sys.Host, lite.Sqlite } { all("epics/detours", "", .Some(""), 6, 6)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] several epics end the same after a crash at any commit, 1 of 3" { provide { std.sys.Host, lite.Sqlite } { all("epics/several_epics", "", .Some(""), 1, 3)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] several epics end the same after a crash at any commit, 2 of 3" { provide { std.sys.Host, lite.Sqlite } { all("epics/several_epics", "", .Some(""), 2, 3)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] several epics end the same after a crash at any commit, 3 of 3" { provide { std.sys.Host, lite.Sqlite } { all("epics/several_epics", "", .Some(""), 3, 3)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases end the same after a crash at any commit, 1 of 3" { provide { std.sys.Host, lite.Sqlite } { all("release_tasks", "", .Some(""), 1, 3)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases end the same after a crash at any commit, 2 of 3" { provide { std.sys.Host, lite.Sqlite } { all("release_tasks", "", .Some(""), 2, 3)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases end the same after a crash at any commit, 3 of 3" { provide { std.sys.Host, lite.Sqlite } { all("release_tasks", "", .Some(""), 3, 3)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 1 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 1, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 2 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 2, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 3 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 3, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 4 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 4, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 5 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 5, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 6 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 6, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 7 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 7, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 8 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 8, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 9 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 9, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 10 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 10, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 11 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 11, 12)? } }
+
+@tag("slow")
+@tag("kills")
+@timeout(ms: 400000)
+test "[R11.1-1, R11.1-2] releases with random news end the same after a crash at any commit, 12 of 12" { provide { std.sys.Host, lite.Sqlite } { all("random_releases", "", .Some(""), 12, 12)? } }
+
+test "every recording that is split is in one of the tests" {
+    provide { std.sys.Host } {
+        let its = std.sys.Fs.read_text(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/tests/replay.blood"))?
+        for (folder, of) in [("epics/detours", 6u64), ("epics/several_epics", 3), ("release_tasks", 3), ("random_releases", 12)] {
+            for one in 1..=of { assert its.contains("commit, $one of $of\" {") && its.contains("all(\"$folder\", \"\", .Some(\"\"), $one, $of)?") }
+        }
+    }
+}
+
+@tag("slow")
+test "a crash that changes the end is found" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let ready = store.Store.empty()?
+        defer ready.close()
+        ready.allow(flow.made.moves.all())?
+        let path = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/said/core/epics/detours")
+        let its = lines("$path/it_ends_as_its_script_says-a-question-from-every-state-of-a-task.jsonl.gz")?
+        assert wrong_in(ready, its, "", .Some(""))?.is_empty()
+        for forgets in ["DELETE FROM llm_question", "DELETE FROM outbox", "DELETE FROM result"] {
+            assert !(wrong_in(ready, its, "", .Some(forgets.clone())) ?? ["it does not go on"]).is_empty()
+        }
+    }
+}

@@ -1,0 +1,668 @@
+/// An epic from CI until it's in main, with real repositories and gates, and without agents. GitHub is the one in memory of
+/// `tests.hub_fake`, over the commits of the real repository.
+namespace tests.shops
+
+const NAME: str = "shop"
+
+/// What every test here provides.
+pub bundle Ground = { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, tests.hub_fake.Held.Here, lite.sign.Openssl }
+
+pub bundle Needed = { tests.project.Needed, tests.hub_fake.Held, lite.sign.Openssl }
+
+/// Tests change these before anything runs.
+pub struct How {
+    pub on_github: bool = false
+    /// More lines of its settings.
+    pub settings: str = ""
+    /// The whole suite only runs in the project's CI.
+    pub only_there: bool = false
+    /// Its scripts, in the repository.
+    pub check: str = "test ! -e bad"
+    pub verify: str = "test ! -e broken || { echo broken is there; exit 1; }"
+    /// Everything is copied when one of these is reached the first time, as a kill leaves it.
+    pub copies: Vec<str> = []
+    /// As in the settings.
+    pub merge: str = "rebase"
+    /// The project has two repositories, `api` and `web`, which needs `api`. Only `web` can be on GitHub. The gates are in `api`.
+    pub two: bool = false
+    /// `api` is there too.
+    pub both_there: bool = false
+}
+
+/// `happens`: what is done in your clone when a point is reached the first time, as shell commands.
+pub struct There {
+    pub root: str
+    pub project: tests.project.Project
+    /// The first repository of two. Else the same one.
+    pub api: tests.project.Project
+    pub m: tests.project.Manager
+    pub shop: run.Shop
+    pub requests: run.Requests
+    pub g: hub.github.GitHub
+    pub stop: sys.Stop
+    pub happens: Vec<(str, str)>
+    /// The work is stopped when this point is reached.
+    pub stops_at: str
+    /// The transitions that a model says no to. It says yes to all others.
+    pub no: Vec<str>
+    /// How often moving main fails, before and after it was moved.
+    pub fails_before: i64
+    pub fails_after: i64
+    copies: Vec<str>
+    /// No container is left of an earlier start. Ending those is the loop's.
+    docker: str
+    /// The approvals that the core didn't take.
+    refused: Map<i64, (i64, str, bool)>
+    on_github: bool
+    name: str
+    number: i64
+}
+
+/// A folder where a project begins.
+pub fn begin(root: str, how: How) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let folders: Vec<str> = if how.two { ["project", "api"] } else { ["project"] }
+    for one in folders { tests.project.Project.new("$root/all/$one")?.save([("swarm.yaml", "check: {}\n"), ("check.sh", "${how.check}\n"), ("verify.sh", "${how.verify}\n"), ("docs/design/rules.md", "# Rules\n")], "The gates")? }
+    let bin = "$root/bin"
+    sys.make_folders(bin)?
+    sys.write_new("$bin/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+}
+
+/// `w`: the tickets, when it's the first start.
+pub fn There.new(root: str, how: How, w: Option<tests.constraints.World>) -> There needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    sys.BadName
+} {
+    let project = tests.project.Project { path: "$root/all/project" }
+    let home = sys.Home.new("$root/all/home", "default")?.project(NAME)
+    sys.make_folders(home.folder())?
+    // what the swarm pushes is there at once
+    sys.write("$root/all/project/.git/objects/info/alternates", std.bytes.of_str("${home.folder()}/${if how.two { "repo-web" } else { "repo" }}.git/objects\n"))?
+    if how.two { sys.write("$root/all/api/.git/objects/info/alternates", std.bytes.of_str("${home.folder()}/repo.git/objects\n"))? }
+    let api = tests.project.Project { path: if how.two { "$root/all/api" } else { project.path.clone() } }
+    let m = if how.two { both(home.folder(), project.path, api.path) } else { tests.project.Manager.new(home.folder(), project.path) }
+    let name = if how.two { "web" } else { NAME.clone() }
+    let first = if how.two { "{name: api, address: 'https://${if how.both_there { "github" } else { "git.example" }}.com/acme/api', needs: []}, " } else { "" }
+    let needs = if how.two { ", needs: [api]" } else { "" }
+    let settings = tests.settings.made_of("repositories: [$first{name: $name, address: 'https://github.com/acme/shop', merge: ${how.merge}$needs}]\nprotected: [\"${if how.two { "web/" } else { "" }}docs/design/**\"]\n${how.settings}", "", "") catch { projects.settings.Wrong { problems } => {
+        same("the settings are wrong", problems, [])
+        fail projects.settings.Wrong { problems }
+    } }
+    if how.only_there { settings.gates.verify.place = .Project }
+    let database = "$root/all/core.db"
+    if w is .Some(world) {
+        let names: Vec<str> = if how.two { ["api", "web"] } else { [] }
+        let first = tests.play.with_repositories(world, names)?
+        let saved = try first.c.store.db.rows("VACUUM INTO ?", [lite.text(database)])
+        first.close()
+        let _ = saved?
+    }
+    let github: Vec<(str, str)> = if how.on_github { [(name.clone(), tests.hub_fake.OURS.clone())] } else { [] }
+    if how.both_there { github.push(("api", "acme/api")) }
+    let service = run.Service.new(run.there_of(settings, github, false), run.Pauses { first: 20, longest: 100, news: 100 })
+    errdefer service.close()
+    let requests = service.open(home)?
+    errdefer requests.close()
+    let its = core.Core.new(store.Store.open(database, "a test") catch { _ => fail lite.Refused { code: 0, why: "the store can't be opened", name: "" } }, flow.order.Repositories { names: [one.name.clone() for one in settings.repositories if how.two], needs: settings.needs() })?
+    let talk = chat.Chat.new(its, settings.team) catch { e => {
+        its.close()
+        fail e
+    } }
+    let g = hub.github.GitHub.new(tests.hub_there.where_it_is(), run.repositories_of(service, settings))
+    run.append("$root/starts", "one\n") ?? ()
+    let docker = "$root/docker-${(sys.read_text("$root/starts") ?? "").len()}"
+    let program: Vec<str> = ["sh", "-c", "\"$$@\"; code=$$?; [ $$code = 0 ] || { echo \"it ended with exit code $$code\"; exit 10; }", "gate"]
+    There {
+        root: root.clone()
+        project
+        api
+        name
+        shop: run.Shop {
+            desk: run.Desk.new(move its, talk), settings: settings.clone(), home: home.clone(), epics: m.follow(), service, crew: run.Crew.new(home, settings)
+            gates: run.Gates { machine: run.machine.Machine { folder: home.folder(), base: programs(root) }, program, slots: projects.settings.ONE_EACH }
+        }
+        m
+        requests
+        g
+        stop: sys.Stop.new()
+        happens: []
+        stops_at: ""
+        no: []
+        fails_before: 0
+        fails_after: 0
+        copies: how.copies.clone()
+        docker
+        refused: Map.new()
+        on_github: how.on_github
+        number: 0
+    }
+}
+
+/// `just` is the stand-in first, which runs the script of the repository.
+priv fn programs(root: str) -> Vec<(str, str)> needs { std.sys.Env } { [("PATH", "$root/bin:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")] }
+
+/// In a folder of its own, with these tickets.
+pub fn opened(how: How, w: tests.constraints.World, work: (mut There) -> () from {} fails E) needs { Needed, std.test.Asserts, std.sys.Process, std.sys.Random } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    sys.BadName
+    E
+} { std.r#test.with_temp_dir("shops") { root => first_start(root, how, w, work)? }? }
+
+/// The same in a folder that the caller has, for more starts.
+pub fn first_start(root: str, how: How, w: tests.constraints.World, work: (mut There) -> () from {} fails E) needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    sys.BadName
+    E
+} {
+    begin(root, how)?
+    if how.on_github {
+        tests.hub_fake.tell() { mut f =>
+            f.required_checks = ["verify"]
+            f.passes = .Some("verify")
+        }
+    }
+    if how.both_there {
+        tests.hub_fake.has_too("api")
+        tests.hub_fake.tell_of("api") { mut f =>
+            f.required_checks = ["verify"]
+            f.passes = .Some("verify")
+        }
+    }
+    let t = There.new(root, how, .Some(w.clone()))?
+    defer t.close()
+    work(mut t)?
+}
+
+pub fn There.close(move t: There) needs { Needed } {
+    let There { shop, requests, g, stop, .. } = move t
+    stop.close()
+    g.close()
+    requests.close()
+    shop.close().close()
+}
+
+/// Each line that you read in the terminal.
+layer run.Voice.Written(file: str): run.Voice needs { std.sys.Fs } {
+    fn say(line: str) -> () { run.append(file, "$line\n") ?? () }
+}
+
+/// Keeps each point in a file, and does what a test wants when it's reached the first time.
+layer sys.Points.Happens(root: str, all: Vec<(str, str)>, copies: Vec<str>, stops_at: str, stop: sys.Stop): sys.Points needs { std.sys.Fs, std.sys.Process, sys.Linux } {
+    fn reached(point: str) -> () {
+        happens(root, all, copies, point)
+        if point == stops_at { stop.set() }
+    }
+}
+
+priv fn happens(root: str, all: Vec<(str, str)>, copies: Vec<str>, point: str) needs { std.sys.Fs, std.sys.Process } {
+    let before = sys.read_text("$root/points") ?? ""
+    run.append("$root/points", "$point\n") ?? ()
+    if before.lines().any({ one => one == point }) { return }
+    let all = all.clone()
+    if copies.contains(point) { all.push((point.clone(), "cp -a ../../all \"../../copy $point\"")) }
+    for one in all {
+        if one.0 != point { continue }
+        let c = std.sys.command("sh")
+        c.args = ["-ec", one.1.clone()]
+        c.cwd = "$root/all/project"
+        let done: Option<std.sys.Output> = try std.sys.Process.run(c)
+        assert done.is_some()
+    }
+}
+
+/// `what` is done for the ticket, as the loop starts it. Then all that moves by itself.
+pub fn There.does(mut t: There, ticket: i64, what: run.Does) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let work = t.takes(ticket)?
+    t.goes_on(work, what)?
+}
+
+/// The swarm has this work now.
+pub fn There.takes(mut t: There, ticket: i64) -> core.Work needs { Needed, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.number += 1
+    let after = (t.all("SELECT max(id) FROM event").get(0) ?? "").clone()
+    let take = core.TakeWork { id: "take-$after-$ticket", ticket, role: tests.play.SWARM.clone(), employee: tests.play.SWARM.clone() }
+    let work = t.shop.desk.ask() { mut o =>
+        let _ = o.hand_in(.TakeWork(take.clone()))?
+        let _ = o.core.run_until_quiet()?
+        o.core.work(ticket)?
+    }?
+    if work.is_none() { same("work on $ticket, ${t.state(ticket)}, ${std.text.join(t.said(), "; ")}", t.all("SELECT substr(input, 1, 90) FROM event ORDER BY id DESC LIMIT 4"), []) }
+    let .Some(its) = work else { fail store.facts.NoTicket { ticket } }
+    its
+}
+
+/// The same with work that was begun before.
+pub fn There.goes_on(mut t: There, work: core.Work, what: run.Does) needs { Needed } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let _ = t.acts(.Works { work: work.clone(), what: what.clone() })?
+}
+
+/// What the loop does with a project, one after the other.
+pub enum Act {
+    Works { work: core.Work, what: run.Does }
+    /// It hears what is new on the merge requests.
+    Listens
+    /// What you've decided about the commits of somebody else.
+    Deals(core.Sending)
+    Combines
+    /// What comes next for this one.
+    Asks(i64)
+    LooksAtItsCi { merge: core.Task, commit: str }
+    Waits(core.Task)
+    /// Another epic needs the newest main.
+    NeedsMain
+    /// Nothing of it stays there.
+    Leaves { epic: i64, merged: bool }
+}
+
+/// With everything there that it needs. `.Asks` gives back what comes next, if anything does.
+pub fn There.acts(mut t: There, act: Act) -> Option<run.Next> needs { Needed } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let next: Option<run.Next> = .None
+    provide {
+        sys.Points.Happens(t.root, t.happens, t.copies, t.stops_at, t.stop), run.Voice.Written("${t.root}/said"), run.Contact.Kept, run.Turnstile.Kept(projects.settings.ONE_EACH), run.NoNews
+        tests.local.Local(t.docker, programs(t.root)), hub.api.SignIn.Fixed, tests.hub_git.Git.Real(t.project.path, std.sys.Env.var("PATH") ?? "")
+    } {
+        provide { lite.web.Web.Fake, hub.Remote.Either(t.shop.service, t.shop.w(), t.root, t.fails_before, t.fails_after) } {
+            provide { hub.MergeRequests.OfProject(t.shop.service, t.shop.w(), t.g, t.requests) } { next = acted(t.shop, t.stop, mut t.refused, act)? }
+        }
+    }
+    if t.stop.unset() { t.stops_at = "" }
+    t.quiet()?
+    next
+}
+
+priv fn acted(s: run.Shop, stop: sys.Stop, mut refused: Map<i64, (i64, str, bool)>, act: Act) -> Option<run.Next> needs { run.Works } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    match act {
+        .Works { work, what } => s.does(work, what, (0, 0, work.ticket), stop)?
+        .Listens => {
+            for source in hub.MergeRequests.sources() {
+                let heard = s.desk.ask({ mut o => o.core.read_until(source)? })?
+                s.listen(source, mut heard)?
+            }
+        }
+        .Deals(one) => s.deal_with(one, stop)?
+        .Combines => s.combine_approvals(mut refused)?
+        .LooksAtItsCi { merge, commit } => s.look_at_its_ci(merge, commit, stop)?
+        .Waits(task) => s.look_whether_its_there(task, stop)?
+        .Leaves { epic, merged } => { let _ = s.service.leave(s.w(), epic, merged)? }
+        .NeedsMain => { let _ = s.latest_main()? }
+        .Asks(ticket) => return next_of(s, ticket)?
+    }
+    .None
+}
+
+priv fn next_of(s: run.Shop, ticket: i64) -> Option<run.Next> needs { run.Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let (task, place) = s.desk.ask({ mut o => (o.core.task(ticket)?, o.core.place(ticket)?) })?
+    if place is .Some(its) && its.state == .Ci { return .Some(if its.level == .Epic { s.epic_in_ci(ticket)? } else { .Plain(s.task_in_ci(ticket)?) }) }
+    if task is .Some(its) { return s.before_a_merge(its)? }
+    if place is .Some(its) && its.state == .Release {
+        return .Some(if s.desk.ask({ mut o => o.core.merges(ticket)?.alone })? { .Plain(.Release { part: .None }) } else { s.epic_in_ci(ticket)? })
+    }
+    .None
+}
+
+/// What people did there is heard, and what you decided about it is done.
+pub fn There.hears(mut t: There) needs { Needed } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.looks()?
+    let _ = t.acts(.Listens)?
+    let _ = t.acts(.Combines)?
+    for one in t.shop.desk.ask({ mut o => o.core.sending("theirs")? })? { let _ = t.acts(.Deals(one.clone()))? }
+}
+
+/// One thing that plain code does for this ticket. False: there is none now.
+pub fn There.turn(mut t: There, ticket: i64) -> bool needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.hears()?
+    let who = [one.ticket for one in t.shop.desk.ask({ mut o => o.core.waiting()? })? if one.role.is_some()]
+    let (at, part) = (ticket, false)
+    if !who.contains(ticket) {
+        // a release has a task for each of its merges
+        let tasks = t.all("SELECT id FROM ticket WHERE epic = $ticket AND level = 'task' ORDER BY id")
+        for one in tasks {
+            let id = std.num.parse_i64(one) ?? 0
+            let task = t.shop.desk.ask({ mut o => o.core.task(id)? })?
+            if task is .Some(its) && its.kind == .Merge && who.contains(id) {
+                at = id
+                part = true
+                break
+            }
+        }
+        if !part { return false }
+    }
+    let .Some(next) = t.acts(.Asks(at))? else { return false }
+    match next {
+        .Plain(what) => t.does(ticket, what)?
+        .ItsCiFailed { merge, commit } => { let _ = t.acts(.LooksAtItsCi { merge, commit })? }
+        .CiAgent | .Waits | .Slow(_) => return false
+    }
+    true
+}
+
+/// All of it, until it's in main or somebody else has to do something.
+pub fn There.until_done(mut t: There, ticket: i64) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let turns: i64 = 0
+    while turns < 15 && t.turn(ticket)? { turns += 1 }
+}
+
+/// All that moves by itself. A model answers at once.
+pub fn There.quiet(t: There) needs { Needed } fails { lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.shop.desk.ask({ mut o =>
+        let _ = o.core.run_until_quiet()?
+        while true {
+            let questions = o.core.questions()?
+            if questions.is_empty() { break }
+            let one = questions[0].clone()
+            let answers = [(name.clone(), !t.no.contains(name)) for name in one.transitions]
+            let _ = o.hand_in(.LlmAnswer(core.LlmAnswer { id: "says-${one.id}", ticket: one.ticket, question: one.id, answers }))?
+            let _ = o.core.run_until_quiet()?
+        }
+    })?
+}
+
+/// A line for each row: `a|b`.
+pub fn There.all(t: There, sql: str) -> Vec<str> needs { Needed } {
+    t.shop.desk.ask({ mut o => [std.text.join([tests.play.word(one) for one in row.values], "|") for row in o.core.store.db.rows(sql, [])?] }) ?? ["it can't be read"]
+}
+
+pub fn There.state(t: There, ticket: i64) -> str needs { Needed } { t.all("SELECT state FROM ticket WHERE id = $ticket")[0].clone() }
+
+/// What you have read in the terminal.
+pub fn There.said(t: There) -> Vec<str> needs { Needed } { (sys.read_text("${t.root}/said") ?? "").lines() }
+
+pub fn There.points(t: There) -> Vec<str> needs { Needed } { (sys.read_text("${t.root}/points") ?? "").lines() }
+
+/// The epics in main, the last one first. Each is there with one commit.
+pub fn There.landed(t: There) -> Vec<str> needs { Needed } {
+    [line.replace("Swarm-Ticket: ", "") for line in t.project.git(["log", "--first-parent", "--format=%B", "main"]).lines() if line.starts_with("Swarm-Ticket: ")]
+}
+
+/// A story and its task are built in these epics, with these files.
+pub fn There.built(t: There, epic: i64, files: Vec<(str, str)>) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = t.m.builds(epic, epic + 2, epic * 10, files)?
+    let _ = t.m.finishes(epic, epic + 2)?
+}
+
+/// What GitHub says about its merge requests is heard.
+pub fn There.looks(t: There) needs { Needed } fails { hub.Failed, lite.Refused } {
+    if t.shop.service.on_github().is_empty() { return }
+    provide { hub.api.SignIn.Fixed, tests.hub_git.Git.Real(t.project.path, std.sys.Env.var("PATH") ?? "") } { provide { lite.web.Web.Fake } {
+        for name in t.shop.service.on_github() { hub.github.look(t.g, t.requests.heard, name)? }
+    } }
+}
+
+/// Somebody pushes one more commit there.
+pub fn There.pushes(t: There, login: str, branch: str, file: str, text: str) -> str needs { Needed } {
+    provide { tests.hub_git.Git.Real(t.project.path, std.sys.Env.var("PATH") ?? "") } { tests.hub_fake.tell() { mut f => f.push(login, branch, file, text, "One thing") } }
+}
+
+// ---- GitHub's repository --------------------------------------------------------------------------------------------
+
+layer hub.Remote.Either(s: view run.Service, w: view repo.Worktrees, root: str, fails_before: i64, fails_after: i64): hub.Remote needs { repo.Here, tests.hub_fake.Held, tests.hub_git.Git, sys.Points } {
+    fn land(repository: str, commit: str, base: str) -> Option<hub.NotMoved> fails { hub.Failed } {
+        let before = (sys.read_text("$root/lands") ?? "").lines().len().to_i64()
+        run.append("$root/lands", "$commit\n") ?? ()
+        if before < fails_before { fail hub.refused("no space left") }
+        let done = provide { hub.Remote.OfProject(s, w) } { hub.Remote.land(repository, commit, base)? }
+        sys.Points.reached("landed")
+        if before < fails_after { fail hub.refused("no space left") }
+        done
+    }
+    fn push(repository: str, commit: str, branch: str, expected: Option<str>) -> () fails { hub.Failed } {
+        if s.is_on_github(repository) { provide { hub.Remote.Fake } { hub.Remote.push(repository, commit, branch, expected)? } } else {
+            provide { hub.Remote.OfProject(s, w) } { hub.Remote.push(repository, commit, branch, expected)? }
+        }
+        sys.Points.reached("pushed")
+    }
+}
+
+/// The commits of a real repository. All others are beside its folder. It finds those of the swarm there where the swarm has them.
+layer tests.hub_git.Git.Real(folder: str, path: str): tests.hub_git.Git needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    fn branches(at: str) -> Vec<(str, str)> {
+        let found: Vec<(str, str)> = []
+        for line in git(place(folder, at), path, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]).lines() {
+            let parts = line.split(" ")
+            if parts.len() == 2 { found.push((parts[0].clone(), parts[1].clone())) }
+        }
+        found
+    }
+    fn set(at: str, branch: str, to: Option<str>) -> () {
+        let _ = git(place(folder, at), path, if to is .Some(commit) { ["update-ref", "refs/heads/$branch", commit.clone()] } else { ["update-ref", "-d", "refs/heads/$branch"] })
+        if branch == "main" { let _ = git(place(folder, at), path, ["reset", "--quiet", "--hard"]) }
+    }
+    fn commit(at: str, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str { commit_with(place(folder, at), path, files, parents, message) }
+    fn commit_tree(at: str, tree: str, parents: Vec<str>, message: str) -> str { commit_of(place(folder, at), path, tree, parents, message) }
+    fn commit_of(at: str, name: str) -> Option<tests.hub_git.Commit> {
+        let parts = git(place(folder, at), path, ["show", "--no-patch", "--format=%T%n%P%n%an%n%B", "$name^{commit}"]).split("\n")
+        if parts.len() < 4 { return .None }
+        let parents = [one.clone() for one in parts[1].split(" ") if one != ""]
+        .Some(tests.hub_git.Commit { tree: parts[0].clone(), parents, author: parts[2].clone(), message: std.text.join(parts.slice(3, parts.len()), "\n").trim() })
+    }
+    fn both(at: str, ours: str, theirs: str, base: Option<str>) -> Option<str> {
+        let words: Vec<str> = ["merge-tree", "--write-tree", "--no-messages"]
+        if base is .Some(its) { words.push("--merge-base=$its") }
+        words.append_cloned([ours.clone(), theirs.clone()])
+        let said = git(place(folder, at), path, words)
+        if said == "" { .None } else { .Some(said) }
+    }
+}
+
+priv fn place(folder: str, at: str) -> str { if at == "shop" { folder.clone() } else { std.path.join(std.path.parent(folder) ?? "", at) } }
+
+/// What Git prints. Empty when it doesn't work.
+priv fn git(folder: str, path: str, words: Vec<str>) -> str needs { sys.Processes, sys.Linux, std.sys.Clock } { git_with(folder, path, words, "") }
+
+/// With an index of its own.
+priv fn git_with(folder: str, path: str, words: Vec<str>, input: str) -> str needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    let all: Vec<str> = ["git", "-c", "user.name=Somebody", "-c", "user.email=somebody@example.com"]
+    all.append_cloned(words)
+    let variables: Vec<(str, str)> = [("PATH", path.clone()), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]
+    if words[0] != "reset" { variables.push(("GIT_INDEX_FILE", "$folder/.git/index-of-github")) }
+    let done = tests.project.ran(sys.Command { words: all, variables, folder: folder.clone(), input: .Bytes(std.bytes.of_str(input)) })
+    if done.code == 0 { sys.text_of(done.out).trim() } else { "" }
+}
+
+priv fn commit_of(folder: str, path: str, tree: str, parents: Vec<str>, message: str) -> str needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    let words: Vec<str> = ["commit-tree", tree.clone(), "-m", message.clone()]
+    for one in parents { words.append_cloned(["-p", one.clone()]) }
+    git(folder, path, words)
+}
+
+/// These files on top of what the first parent has.
+priv fn commit_with(folder: str, path: str, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    let _ = git(folder, path, ["read-tree", parents[0].clone()])
+    for one in files {
+        let blob = git_with(folder, path, ["hash-object", "-w", "--stdin"], one.1)
+        let _ = git(folder, path, ["update-index", "--add", "--cacheinfo", "100644,$blob,${one.0}"])
+    }
+    commit_of(folder, path, git(folder, path, ["write-tree"]), parents, message)
+}
+
+/// The swarm was killed when this was reached, and starts again.
+pub fn next_start(root: str, how: How, point: str, work: (mut There) -> () from {} fails E) needs { Needed, std.test.Asserts } fails {
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    projects.settings.Wrong
+    sys.BadName
+    store.facts.NoTicket
+    core.NotAllowed
+    hub.Failed
+    E
+} {
+    sys.remove_folder("$root/all")?
+    sys.move_to("$root/copy $point", "$root/all")?
+    sys.write("$root/said", [])?
+    let t = There.new(root, How { copies: [], ..how.clone() }, .None)?
+    defer t.close()
+    t.goes_on_after_a_kill()?
+    work(mut t)?
+}
+
+/// As the start does it: a merge that had begun goes on, and all other work is no try.
+pub fn There.goes_on_after_a_kill(mut t: There) needs { Needed } fails { hub.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed, repo.Failed } {
+    let (work, merges) = t.shop.desk.ask({ mut o =>
+        // it was killed right after it was handed in
+        for merge in o.core.sending("merge")? { if o.core.is_known("${merge.id}-done")? { o.core.sent(merge.id)? } }
+        (o.core.open_work()?, o.core.sending("merge")?)
+    })?
+    for one in work {
+        if merges.find({ its => its.ticket == one.ticket }) is .Some(merge) { t.goes_on(one, .GoOnMerging(merge.clone()))? } else {
+            t.hands(run.not_finished(one, .Crashed, "the swarm was killed"))?
+        }
+    }
+    t.quiet()?
+}
+
+pub fn There.hands(t: There, given: core.Input) needs { Needed } fails { lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let _ = t.shop.desk.ask({ mut o => o.hand_in(given)? })?
+    t.quiet()?
+}
+
+/// The commit of main, as the project has it.
+pub fn There.main(t: There) -> str needs { Needed } { t.project.git(["rev-parse", "main"]) }
+
+/// The names of the ways that it took, in their order.
+pub fn There.moves(t: There, ticket: i64) -> Vec<str> needs { Needed } { t.all("SELECT name FROM step WHERE ticket = $ticket ORDER BY id") }
+
+/// Whether each run of this gate has passed.
+pub fn There.gates(t: There, ticket: i64, gate: str) -> Vec<str> needs { Needed } { t.all("SELECT ok FROM gate_run WHERE ticket = $ticket AND gate = '$gate' ORDER BY id") }
+
+pub fn There.results(t: There, ticket: i64, kind: str, what: str) -> Vec<str> needs { Needed } { t.all("SELECT $what FROM result WHERE ticket = $ticket AND kind = '$kind' ORDER BY id") }
+
+pub fn same(what: str, found: Vec<str>, wanted: Vec<str>) needs { std.test.Asserts } { std.test.assert_eq_str(what, std.text.join(found, "\n"), std.text.join(wanted, "\n")) }
+
+/// The same in what is only kept here about merge requests.
+pub fn There.here(t: There, sql: str) -> Vec<str> needs { Needed } {
+    let found: Option<Vec<lite.Row>> = try t.requests.here.rows(sql, [])
+    [std.text.join([tests.play.word(one) for one in row.values], "|") for row in found ?? []]
+}
+
+/// A task in In Progress has this commit, which passes check and its reviews.
+pub fn There.reviewed(t: There, task: i64, commit: str) needs { Needed } fails { lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.hands(.TakeWork(core.TakeWork { id: "take-$commit", ticket: task, role: "coder", employee: "Ada" }))?
+    t.hands(.Commit(core.Commit { id: "commit-$commit", ticket: task, sha: commit.clone(), branch: "swarm/task-$task", tests: [(1, ["t"])] }))?
+    t.hands(.CheckResult(core.CheckResult { id: "check-$commit", ticket: task, ok: true, sha: .Some(commit.clone()) }))?
+    for role in ["dev_lead", "qa_lead"] { t.hands(.Review(core.Review { id: "$role-$commit", ticket: task, role: role.clone(), sha: commit.clone(), findings: [] }))? }
+}
+
+/// What you say to its question.
+pub fn There.answers(t: There, ticket: i64, text: str) needs { Needed } fails { lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let id = "answer-${t.all("SELECT max(id) FROM event")[0]}"
+    t.hands(.Reply(core.Reply { id, ticket, role: "owner", text: text.clone() }))?
+}
+
+/// Whether each merge has arrived, and whether it was given up.
+pub fn There.merges(t: There) -> Vec<str> needs { Needed } {
+    t.all("SELECT sent_at IS NOT NULL, given_up IS NOT NULL FROM outbox WHERE kind = 'merge' ORDER BY event")
+}
+
+/// Somebody merges the only merge request there, whatever main requires.
+pub fn There.merges_by_hand(t: There, login: str) needs { Needed } {
+    provide { tests.hub_git.Git.Real(t.project.path, std.sys.Env.var("PATH") ?? "") } {
+        tests.hub_fake.tell() { mut f =>
+            let required = std.mem.take(mut f.required_checks)
+            let _ = f.merge_by_hand(login, f.requests[0].number)
+            f.required_checks = required
+        }
+    }
+}
+
+pub fn There.has_branch(t: There, login: str, branch: str, commit: str) needs { Needed } {
+    provide { tests.hub_git.Git.Real(t.project.path, std.sys.Env.var("PATH") ?? "") } { tests.hub_fake.tell() { mut f => f.move_to(login, branch, .Some(commit.clone())) } }
+}
+
+/// GitHub's own CI ends like this for what the epic's merge request, or the draft of a task, has now.
+pub fn There.ends(t: There, name: str, how: str, log: str) needs { Needed } {
+    tests.hub_fake.tell() { mut f =>
+        let commit = f.requests[f.requests.len() - 1].head.clone()
+        let _ = f.check(name, commit, how, log, true)
+    }
+}
+
+/// What has to be done next. None: nothing now.
+pub fn There.next(mut t: There, ticket: i64) -> str needs { Needed } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let .Some(next) = t.acts(.Asks(ticket))? else { return "nothing" }
+    match next {
+        .CiAgent => "an agent"
+        .Plain(what) => match what {
+            .Test => "test"
+            .TestTask => "test the task"
+            .WaitThere { .. } => "wait there"
+            .TestTaskThere => "test the task there"
+            .Release { .. } => "release"
+            _ => "something else"
+        }
+        .Waits | .Slow(_) => "waits"
+        .ItsCiFailed { .. } => "its CI failed"
+    }
+}
+
+/// What was said about this ticket in the chat, with these words in it.
+pub fn There.written(t: There, ticket: i64, words: str) -> Vec<str> needs { Needed } {
+    [one.clone() for one in t.all("SELECT text FROM chat_message WHERE ticket = $ticket ORDER BY id") if one.contains(words)]
+}
+
+/// Everything before its merge request is there.
+pub fn There.until_open(mut t: There) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    assert t.turn(1)?
+    assert tests.hub_fake.tell() { mut f => f.requests.len() } == 1
+}
+
+/// The CI agent wants the failed jobs of this commit to run again, and it couldn't be done at once.
+pub fn There.wants_again(t: There, commit: str) needs { Needed } fails { lite.Refused } {
+    t.shop.desk.ask({ mut o => let _ = o.core.send("again-1", "again", 1, [("commit", .Text(commit.clone()))])? })?
+}
+
+/// The task's draft is opened, and the work on it ends there. What was heard about it counts when it goes on.
+pub fn There.until_its_draft(mut t: There, task: i64) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    t.stops_at = "draft is open"
+    assert t.turn(task)?
+    assert tests.hub_fake.tell() { mut f => f.requests.len() } == 1
+}
+
+pub fn There.loses_its_branch(t: There, login: str, branch: str) needs { Needed } {
+    provide { tests.hub_git.Git.Real(t.project.path, std.sys.Env.var("PATH") ?? "") } { tests.hub_fake.tell() { mut f => f.move_to(login, branch, .None) } }
+}
+
+// ---- two repositories -----------------------------------------------------------------------------------------------
+
+/// The copies are where the settings of a project have them.
+priv fn both(folder: str, web: str, api: str) -> tests.project.Manager needs { sys.Linux, std.sys.Env } {
+    let sources: Vec<repo.Source> = [
+        repo.Source { name: "api", repo: "$folder/repo.git", address: api.clone(), branch: "main" }
+        repo.Source { name: "web", repo: "$folder/repo-web.git", address: web.clone(), branch: "main" }
+    ]
+    let at = repo.WorktreesAt { folder: "$folder/worktrees", owners: "$folder/worktree-owners", versions: "$folder/versions.git", prefix: "swarm/" }
+    tests.project.Manager { folder: folder.clone(), w: repo.Worktrees.new(sources, at, repo.GitOptions {}) }
+}
+
+/// Such epics in CI, each with a finished task in both repositories. The first one has the numbers 1 to 4, and the next one 5.
+pub fn two_in_ci(epics: i64) -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    for number in 0..epics {
+        let story = w.story(w.epic(tests.constraints.Ticket { state: "ci", turn: .Some(number == 0) }), tests.play.at("done"))
+        for name in ["api", "web"] { let _ = w.task(story, tests.constraints.Ticket { state: "done", repository: .Some(name.clone()) }) }
+    }
+    w
+}
+
+/// Both of its tasks are built, with this file in the repository of each.
+pub fn There.both_built(t: There, epic: i64, file: str) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = t.shop.epics.begin(epic)?
+    let task = epic + 2
+    for name in ["api", "web"] {
+        tests.project.write(t.m.w.prepare(epic, task, name, true, repo.Extra {})?.folder, [("$name/$file", "$file\n")])?
+        let _ = t.m.hand_in(epic, task, task * 10)?
+        let _ = t.m.finishes(epic, task)?
+        task += 1
+    }
+}
+
+/// The repositories that are merged, in their order.
+pub fn There.merged(t: There) -> Vec<str> needs { Needed } { t.all("SELECT repository FROM repository_merged ORDER BY id") }

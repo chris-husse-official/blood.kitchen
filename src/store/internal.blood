@@ -1,0 +1,57 @@
+/// `swarmcafe internal`: what `migrations/` asks the program about its databases. `--help` doesn't name it.
+///
+/// schema [shared]                     the SQL that a new database is made from
+/// chain [shared]                      the versions that it knows and the one each starts from, as JSON
+/// migrate <file> <copies> [shared]    brings a database to the last version, and says where the copy from before is
+///
+/// It's about the database of a project, and with `shared` about the one that all projects share.
+namespace store.internal
+
+const USAGE: str = "usage: swarmcafe internal schema | chain | migrate <file> <copies>, each also with shared"
+
+@derive(Eq, Show)
+pub struct Ended { pub code: u8, pub out: str, pub err: str }
+
+@derive(Copy, std.Json)
+priv struct Known { number: i64, from: i64 }
+
+/// `words`: those after `internal`.
+pub fn run(words: Vec<str>) -> Ended needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } {
+    let its = [word.clone() for word in words]
+    let is_shared = !its.is_empty() && its[its.len() - 1] == "shared"
+    if is_shared { its.truncate(its.len() - 1) }
+    let chain = if is_shared { store.shared() } else { store.project() }
+    if its == ["schema"] { return said(chain.schema) }
+    if its == ["chain"] {
+        let all = [Known { number: one.number, from: one.from } for one in chain.versions]
+        return said("${std.json.encode(all)}\n")
+    }
+    if its.len() == 3 && its[0] == "migrate" { return migrated(its[1], its[2], chain) }
+    Ended { code: 2, out: "", err: "$USAGE\n" }
+}
+
+priv fn said(text: str) -> Ended { Ended { code: 0, out: text.clone(), err: "" } }
+
+priv fn migrated(file: str, copies: str, chain: store.Chain) -> Ended needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } {
+    try {
+        if !std.sys.Fs.exists(file)? { return failed("there is no $file") }
+        let lock = store.Lock.take(file, "swarmcafe internal migrate")?
+        defer lock.release()
+        let now = std.time.utc(std.sys.Clock.wall())
+        let .Some(done) = store.migrate.bring_up_to_date(file, copies, now, chain, { _ => () })? else {
+            return said("$file has the last version already\n")
+        }
+        said("$file was brought from version ${done.before} to ${done.after}. The copy from before is ${done.copy}\n")
+    } catch {
+        store.InUse { why, .. } => failed(why)
+        store.NewerSchema { why } => failed(why)
+        store.WithdrawnSchema { why } => failed(why)
+        store.OtherSchema { why } => failed(why)
+        store.migrate.NoCopy { why } => failed(why)
+        store.migrate.MigrationFailed { why, copy } => failed("$why. The copy from before is $copy")
+        lite.Refused { why, .. } => failed("$file can't be opened: $why")
+        std.sys.IoError { .. } => failed("$file can't be read")
+    }
+}
+
+priv fn failed(why: str) -> Ended { Ended { code: 1, out: "", err: "$why\n" } }

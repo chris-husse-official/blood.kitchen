@@ -1,0 +1,167 @@
+/// Answers of GitHub that aren't what was asked for. None of them is ever taken for an empty list, or says anything about
+/// an epic.
+namespace tests.hub_odd
+
+const OURS: str = "acme/shop"
+
+priv fn fake<T>(work: (mut tests.hub_fake.State) -> T from { work }) -> T needs { tests.hub_fake.Held } { tests.hub_fake.tell(work) }
+
+/// Its answer from now on.
+priv fn answers(status: u64, message: str, wait: str) needs { tests.hub_fake.Held } {
+    fake() { mut f =>
+        let headers: Vec<(str, str)> = if wait == "" { [] } else { [("Retry-After", wait.clone())] }
+        f.fails = .Some(.{ status, message: message.clone(), headers })
+    }
+}
+
+/// `wrong`: what GitHub does from now on.
+priv fn goes_wrong(wrong: str) needs { tests.hub_fake.Held } {
+    match wrong {
+        "limit" => answers(403, "You have been too fast", "60")
+        "limit without a time" => answers(403, "You have exceeded a secondary rate limit", "")
+        "slow down" => answers(429, "Slow down", "60")
+        "slow down without a time" => answers(429, "Slow down", "")
+        "problem" => answers(500, "Server Error", "")
+        "away" => fake() { mut f => f.away = true }
+        "half" => fake() { mut f => f.cuts_off = true }
+        "a page" => fake() { mut f => f.says_html = true }
+        _ => {}
+    }
+}
+
+priv fn goes_right() needs { tests.hub_fake.Held } {
+    fake() { mut f =>
+        f.fails = .None
+        f.away = false
+        f.cuts_off = false
+        f.says_html = false
+        f.leaves_out = ""
+        f.loses_pages = false
+    }
+}
+
+test "no answer says nothing about the epic" {
+    for wrong in ["limit", "limit without a time", "slow down", "slow down without a time", "problem", "away", "half", "a page"] {
+        provide { tests.hub_there.There } {
+            tests.hub_suite.begin()
+            let _ = tests.hub_suite.open(1)?
+            let _ = fake() { mut f => f.comment("bob", 1, "Blue, please") }
+            let before = tests.hub_suite.news()?
+            let saved = tests.hub_there.Swarm.saved()?
+            goes_wrong(wrong)
+            for _ in 0..3 { for what in [tests.hub_there.Do.Look, tests.hub_there.Do.Merge] { assert tests.hub_there.is_away(tests.hub_there.tried(what)) } }
+            assert hub.MergeRequests.listen("github", 0)?.len() == before.len()
+            assert tests.hub_there.Swarm.rows("SELECT 1 FROM news")?.len() == saved.filter({ row => row.starts_with("news: ") }).len()
+            goes_right()
+            assert tests.hub_suite.news()? == before && tests.hub_there.tried(.Merge).starts_with("as ")
+            let said = tests.hub_said.Talk {}
+            said.takes_all()?
+            if ["limit", "slow down", "problem", "away", "half"].any({ one => one == wrong }) {
+                tests.hub_said.same_at_all("connectors/odd_answers/no_answer_says_nothing_about_the_epic-_${wrong.replace(" ", "_")}", said)?
+            }
+        }
+    }
+}
+
+test "fields that nobody knows change nothing" {
+    provide { tests.hub_there.There } {
+        tests.hub_suite.begin()
+        fake() { mut f => f.adds_fields = true }
+        let _ = tests.hub_suite.open(1)?
+        let _ = fake() { mut f => f.comment("bob", 1, "Blue, please") }
+        assert tests.hub_suite.news()?.len() == 1 && tests.hub_there.tried(.Merge).starts_with("as ")
+        tests.hub_said.same("odd_answers/fields_that_nobody_knows_change_nothing")?
+    }
+}
+
+/// Else a comment would be gone, or a check that failed.
+test "an answer without something that belongs there is none" {
+    for field in ["number", "head", "sha", "state", "user", "body", "id", "check_runs", "conclusion"] {
+        provide { tests.hub_there.There } {
+            tests.hub_suite.begin()
+            let _ = tests.hub_suite.open(1)?
+            let commit = tests.hub_suite.work(1)
+            let _ = fake() { mut f =>
+                let _ = f.comment("bob", 1, "Blue, please")
+                f.check("check", commit, "failure", "", true)
+            }
+            fake() { mut f => f.leaves_out = field.clone() }
+            assert tests.hub_there.is_away(tests.hub_there.tried(.Look))
+            goes_right()
+            assert tests.hub_there.next_state()? == "failed: check" && tests.hub_suite.news()?.len() == 1
+        }
+    }
+}
+
+/// What the first pages say isn't all of it, so nothing of it counts.
+test "a page that is missing makes the whole list none" {
+    provide { tests.hub_there.There } {
+        tests.hub_suite.begin()
+        let _ = tests.hub_suite.open(1)?
+        for n in 0..5 { let _ = fake() { mut f => f.comment("bob", 1, "Number $n") } }
+        fake() { mut f => f.loses_pages = true }
+        assert tests.hub_there.is_away(tests.hub_there.tried(.Look)) && hub.MergeRequests.listen("github", 0)?.is_empty()
+        goes_right()
+        assert tests.hub_suite.news()?.len() == 5
+    }
+}
+
+/// Our sign-in stays with GitHub.
+test "a next page on another host isn't asked for" {
+    provide { std.sys.Clock.Test } {
+        provide { lite.web.Web.Elsewhere, hub.api.SignIn.Fixed } {
+            let api = hub.api.Api.new(.{ apart: 0 })
+            defer api.close()
+            let said = try { "${api.comments(OURS, 1)?.len()}" } catch { e => e.why() }
+            assert said == "GitHub's answer has no page with an address of its own"
+        }
+    }
+}
+
+layer lite.web.Web.Elsewhere: lite.web.Web {
+    fn ask(r: lite.web.Request) -> lite.web.Response { sends_away(r) }
+}
+
+priv fn sends_away(r: lite.web.Request) -> lite.web.Response {
+    if !r.url.starts_with("https://api.github.com/") { return lite.web.Response { status: 200, headers: [], body: std.bytes.of_str("[]") } }
+    lite.web.Response { status: 200, headers: [("Link", "<https://api.github.com.example.com/x?page=2>; rel=\"next\"")], body: std.bytes.of_str("[]") }
+}
+
+test "a repository that isn't seen is a refusal" {
+    provide { tests.hub_there.There } {
+        let api = hub.api.Api.new(.{ address: tests.hub_fake.URL, apart: 0 })
+        defer api.close()
+        let said = try { "${api.may_push("acme/nothing")?}" } catch { hub.Failed.Refused { status, said, .. } => "$status $said", e => e.why() }
+        assert said == "404 Not Found"
+    }
+}
+
+/// GitHub and this machine can differ by a minute.
+@tag("slow")
+test "a clock that is a minute wrong still gives a token that counts" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, lite.sign.Openssl, std.sys.Clock.Test } {
+        let app = tests.hub_fake.App { pem: tests.hub_keys.new()?, owner: "acme" }
+        let ours = hub.token.App { id: 77, slug: app.slug.clone(), client_id: app.client_id.clone(), pem: app.pem.clone() }
+        let now = std.sys.Clock.wall()
+        for seconds in [-60i64, 0, 60] {
+            let signed = hub.token.signed_by(ours, .{ ns: now.ns + seconds * 1000000000 })?
+            assert tests.hub_keys.is_signed("Bearer $signed", app)
+        }
+        let old = hub.token.signed_by(ours, .{ ns: now.ns - 600000000000 })?
+        assert !tests.hub_keys.is_signed("Bearer $old", app)
+    }
+}
+
+/// Two writes one right after another make GitHub refuse the second one.
+test "a second is between two writes" {
+    provide { tests.hub_there.There } {
+        tests.hub_suite.begin()
+        let _ = tests.hub_suite.open(1)?
+        let api = hub.api.Api.new(.{ address: tests.hub_fake.URL })
+        defer api.close()
+        let start = std.sys.Clock.now()
+        for n in 0..3 { let _ = api.comment(OURS, 1, "Number $n")? }
+        let _ = api.comments(OURS, 1)?
+        assert std.sys.Clock.now() - start == 2000000000
+    }
+}

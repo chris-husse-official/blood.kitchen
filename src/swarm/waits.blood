@@ -1,0 +1,257 @@
+/// What waits for somebody, as the scheduler wants to know it, and how each of that is started.
+namespace swarm
+
+const OF_KINDS: [(roles.Kind, core.plan.Group); 17] = [
+    (.Decision, .Model), (.Wake, .Model), (.Session, .Review), (.Task, .New), (.Review, .Review)
+    (.Question, .Review) // work that was begun waits for the answer
+    (.Conflict, .Returned), (.Stories, .Returned), (.Main, .Ci), (.Suite, .Ci), (.ProjectCi, .Ci), (.Draft, .Ci), (.Ci, .Ci), (.Release, .Ci), (.Merge, .Ci)
+    (.Plan, .Plan), (.Start, .Start)
+]
+
+fn group_of(kind: roles.Kind) -> core.plan.Group {
+    for one in OF_KINDS { if one.0 == kind { return one.1 } }
+    .Ci
+}
+
+fn later(all: Vec<Option<std.time.Timestamp>>) -> Option<std.time.Timestamp> {
+    let last = Option<std.time.Timestamp>.None
+    for one in all { if one is .Some(its) { if last.is_none() || last is .Some(before) && its.ns > before.ns { last = .Some(its) } } }
+    last
+}
+
+/// How a ticket goes on, and who does that.
+struct Step { kind: roles.Kind, can: Can, role: str }
+
+fn by_swarm(kind: roles.Kind, what: run.Does) -> Option<Step> { .Some(Step { kind, can: .Plain(what.clone()), role: core.SWARM.clone() }) }
+
+fn of_plain(what: run.Does) -> Option<Step> {
+    let kind: roles.Kind = match what {
+        .Begin => .Start
+        .BringIn => .Main
+        .Release { part } => if part.is_some() { .Merge } else { .Release }
+        .GoOnMerging(_) => .Release
+        .Test | .TestTask => .Suite
+        .WaitThere { .. } => .ProjectCi
+        .TestTaskThere => .Draft
+    }
+    by_swarm(kind, what)
+}
+
+/// `ticket`: in whose thread it's told that the project's CI takes long.
+fn Now.of_next(mut n: Now, s: run.Shop, epic: i64, next: run.Next) -> Option<Step> needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    match next {
+        .CiAgent => .Some(Step { kind: .Ci, can: .Agent(.Ci), role: core.CI_AGENT.clone() })
+        .Plain(what) => of_plain(what)
+        .Waits => .None
+        .Slow(key) => {
+            if n.told.insert(key.clone()) { s.tell_that_its_slow(epic, key)? }
+            .None
+        }
+        .ItsCiFailed { merge, commit } => {
+            let key = "its-ci-$epic"
+            if !n.is_active(key) { n.does(wait_for(key, epic, .None, false), .LooksAtItsCi { merge: merge.clone(), commit: commit.clone() }) }
+            .None
+        }
+    }
+}
+
+/// None: it isn't started now.
+fn Now.step(mut n: Now, s: run.Shop, one: core.Waiting, there: core.Standing, can_start: bool) -> Option<Step> needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(role) = one.role.clone() else { return .None }
+    let ticket = one.ticket
+    if role == core.SWARM && there.level == .Task && there.state == .Release {
+        let .Some(task) = s.desk.ask({ mut o => o.core.task(ticket)? })? else { return .None }
+        return .Some(Step { kind: .Merge, can: .Merges(task), role })
+    }
+    let kind = roles.kind_of(role, there.level, there.state) ?? return .None
+    match kind {
+        .Main => return by_swarm(.Main, .BringIn)
+        // the branch comes first, or is brought up to date
+        .Start => if can_start && !s.desk.ask({ mut o => o.begun.contains(ticket) }) { return by_swarm(.Start, .Begin) }
+        .Conflict => if s.desk.ask({ mut o => o.core.conflict(ticket)? })?.is_none() { kind = .Stories }
+        .Suite => {
+            let found = if there.level == .Epic { n.of_next(s, ticket, s.epic_in_ci(ticket)?)? } else { of_plain(s.task_in_ci(ticket)?) }
+            if found is .Some(step) {
+                if step.kind == .Suite && n.has_no_suite(s, ticket, there.epic)? { return .None }
+                if step.kind == .Draft && n.is_active("draft-$ticket") { return .None } // the one from before is being closed
+            }
+            return found
+        }
+        .Release => {
+            if s.desk.ask({ mut o => o.core.merges(ticket)?.alone })? { return by_swarm(.Release, .Release { part: .None }) }
+            // each repository has a task for its merge, and this is between two
+            let found = n.of_next(s, ticket, s.epic_in_ci(ticket)?)?
+            if found is .Some(step) && step.kind == .Suite && n.has_no_suite(s, ticket, there.epic)? { return .None }
+            return found
+        }
+        _ => {}
+    }
+    .Some(Step { kind, can: .Agent(kind), role })
+}
+
+/// When it can start, as far as services say so.
+fn not_before(s: run.Shop, kind: roles.Kind, ticket: i64) -> Option<std.time.Timestamp> {
+    if kind.is_in_ci() { return s.service.not_before(ticket) }
+    if kind == .Release || kind == .Merge { return s.service.merge_not_before(ticket) }
+    .None
+}
+
+fn Now.snapshot(mut n: Now, s: run.Shop, free: i64) -> core.plan.Snapshot needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let epics = s.desk.ask({ mut o => o.core.open_epics()? })?
+    let places: Map<i64, i64> = Map.new()
+    for one in epics { places.insert(one.id, one.place) }
+    let people: Vec<core.plan.Person> = []
+    for one in s.settings.employees {
+        people.push(core.plan.Person { name: one.name.clone(), role: one.role.clone(), usable: projects.accounts.Connected.usable(one.model.provider).is_some() })
+    }
+    let can_start = people.any { one => one.usable && one.role == core.PRODUCT_MANAGER }
+    n.can = Map.new()
+    n.to_look_for = []
+    let waits: Vec<core.plan.Wait> = []
+    for one in s.desk.ask({ mut o => o.core.waiting()? })? {
+        let .Some(there) = s.desk.ask({ mut o => o.core.place(one.ticket)? })? else { continue }
+        if one.role.is_none() || n.theirs.contains(one.ticket) { continue }
+        if one.role == .Some(core.SWARM.clone()) && there.level == .Task && there.state == .Ready { // it's part of a release
+            if n.part_of_release(s, one.ticket, places)? is .Some(wait) { waits.push(wait) }
+            continue
+        }
+        let .Some(step) = n.step(s, one, there, can_start)? else { continue }
+        let merges = step.can is .Merges(_)
+        let asked = step.kind == .Question
+        let person: Option<str> = if asked { s.desk.ask({ mut o => o.chat.asked(o.core, one.ticket)? })? } else { .None }
+        let wait = core.plan.Wait {
+            key: "ticket-${one.ticket}"
+            group: if step.kind == .Task && there.state == .InProgress { .Returned } else { group_of(step.kind) }
+            role: step.role.clone(), place: places.get_cloned(there.epic) ?? 0, ticket: one.ticket, epic: .Some(there.epic)
+            worktree: if merges { .Some(there.epic) } else { worktree_for(step.kind, there.epic) }
+            not_before: if merges { one.not_before } else { later([one.not_before, not_before(s, step.kind, one.ticket)]) }
+            person, counts: !asked
+        }
+        n.can.insert(wait.key.clone(), step.can.clone())
+        waits.push(wait)
+    }
+    n.who_woke_up(s, mut waits)?
+    n.who_wakes_up(s, mut waits)?
+    n.to_decide(s, places, mut waits)?
+    n.who_goes_on(s, places, mut waits)?
+    core.plan.Snapshot {
+        now: std.sys.Clock.wall(), waits
+        busy: [core.plan.Busy {
+            key: one.wait.key.clone(), role: one.wait.role.clone(), employee: one.employee.clone(), worktree: one.wait.worktree, counts: one.wait.counts && !one.halted
+        } for one in n.active]
+        people, coders: n.coders() + free
+        ready: [one.id for one in epics if one.needs_room]
+        starting: epics.any { one => one.starting }
+        can_decide: projects.accounts.Connected.usable(s.settings.transitions.provider).is_some()
+        kept: n.kept_worktrees(s)?
+    }
+}
+
+/// A merge that can begin now, or what comes before it. For a wait nothing is started here.
+fn Now.part_of_release(mut n: Now, s: run.Shop, ticket: i64, places: Map<i64, i64>) -> Option<core.plan.Wait> needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(task) = s.desk.ask({ mut o => o.core.task(ticket)? })? else { return .None }
+    let epic = task.epic
+    if n.theirs.contains(epic) { return .None }
+    if task.kind == .Wait {
+        n.to_look_for.push(task)
+        return .None
+    }
+    let key = "ticket-$epic"
+    if n.is_active(key) { return .None }
+    let .Some(next) = s.before_a_merge(task)? else { return .None }
+    let .Some(step) = n.of_next(s, epic, next)? else { return .None }
+    n.can.insert(key.clone(), step.can.clone())
+    .Some(core.plan.Wait {
+        key, group: group_of(step.kind), role: step.role.clone(), place: places.get_cloned(epic) ?? 0, ticket: epic, epic: .Some(epic)
+        worktree: if step.kind.is_in_ci() { .Some(CI) } else { .None }
+        not_before: if step.kind.is_in_ci() { s.service.not_before(epic) } else { s.service.merge_not_before(epic) }
+    })
+}
+
+/// Each employee with something new in the chat, but for threads where another session of it is.
+fn Now.who_woke_up(mut n: Now, s: run.Shop, mut waits: Vec<core.plan.Wait>) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    for one in s.desk.ask({ mut o => o.chat.sessions(o.core)? })? {
+        let .Some(member) = s.settings.employees.find({ its => its.name == one.employee }) else { continue }
+        let key = "session-${one.employee}-${one.messages[0].id}" // it can have several, and no two are about the same message
+        waits.push(core.plan.Wait {
+            key: key.clone(), group: if one.by_you { .Answer } else { .Review }, role: member.role.clone(), place: 0, ticket: 0
+            not_before: one.not_before, person: .Some(one.employee.clone()), counts: false
+        })
+        n.can.insert(key, .Session(one.clone()))
+    }
+}
+
+/// One call for all messages that wait for that.
+fn Now.who_wakes_up(mut n: Now, s: run.Shop, mut waits: Vec<core.plan.Wait>) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let .Some(call) = s.desk.ask({ mut o => o.chat.call(o.core)? })? else { return }
+    n.can.insert(WAKE.clone(), .Wakes)
+    waits.push(core.plan.Wait { key: WAKE.clone(), group: .Model, role: core.SWARM.clone(), place: 0, ticket: 0, not_before: call.not_before })
+}
+
+/// For a model, which is no employee.
+fn Now.to_decide(mut n: Now, s: run.Shop, places: Map<i64, i64>, mut waits: Vec<core.plan.Wait>) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    for question in s.desk.ask({ mut o => o.core.questions()? })? {
+        let (after, there) = s.desk.ask({ mut o => (o.core.next_try(question.id)?, o.core.place(question.ticket)?) })?
+        if after.given_up {
+            // so you decide yourself, and it isn't waited for any more
+            if question.review && question.comment is .Some(comment) {
+                let _ = s.desk.ask({ mut o => o.hand_in(.Sorted(core.Sorted { id: "question-${question.id}-given-up", ticket: question.ticket, comment, size: .Unclear }))? })?
+            }
+            continue
+        }
+        let (key, epic) = ("question-${question.id}", if there is .Some(its) { its.epic } else { question.ticket })
+        waits.push(core.plan.Wait {
+            key: key.clone(), group: .Model, role: core.SWARM.clone()
+            place: places.get_cloned(epic) ?? 0 // it's over, and somebody asks about it
+            ticket: question.ticket, epic: .Some(epic), not_before: after.not_before
+        })
+        n.can.insert(key, .Decision(question.clone()))
+    }
+}
+
+/// Each halted session, in any container of the same employee.
+fn Now.who_goes_on(mut n: Now, s: run.Shop, places: Map<i64, i64>, mut waits: Vec<core.plan.Wait>) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    for (key, one, paused) in n.goes_on.clone() {
+        let .Some(employee) = s.settings.employees.find({ its => its.name == one.employee }) else { continue }
+        let there: Option<core.Standing> = if one.ticket is .Some(ticket) { s.desk.ask({ mut o => o.core.place(ticket)? })? } else { .None }
+        let wait = core.plan.Wait { key: key.clone(), group: .Halted, role: employee.role.clone(), place: 0, ticket: 0, person: .Some(one.employee.clone()), counts: false }
+        if one.ticket is .Some(ticket) && there is .Some(its) {
+            if n.theirs.contains(ticket) { continue }
+            wait.place = places.get_cloned(its.epic) ?? 0
+            wait.ticket = ticket
+            wait.epic = .Some(its.epic)
+            wait.worktree = worktree_in(paused, its.epic)
+            wait.counts = kind_in(paused) != .Some(.Question)
+        }
+        waits.push(wait)
+        n.can.insert(key.clone(), .GoesOn(one.clone(), paused.clone()))
+    }
+}
+
+// ---- the gates of a version -----------------------------------------------------------------------------------------
+
+/// None: they're wrong, and its check says why.
+fn Now.gates_at(mut n: Now, s: run.Shop, version: str) -> Option<run.GatesThere> needs { Does } fails { repo.Failed } {
+    if n.gates.get_view(version) is .Some(known) { return known.to_owned() }
+    let its: Option<run.GatesThere> = .Some(s.gates_at(version) catch {
+        projects.settings.Wrong { .. } => {
+            n.gates.insert(version.clone(), .None)
+            return .None
+        }
+        _ => ?
+    })
+    n.gates.insert(version.clone(), its.clone())
+    its
+}
+
+/// Nobody has said yet what the whole suite is. Then it waits in CI.
+///
+/// It goes on once main has one: that comes in first, and when the epic has removed it, its check fails.
+fn Now.has_no_suite(mut n: Now, s: run.Shop, ticket: i64, epic: i64) -> bool needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let version = s.w().newest(epic, if ticket == epic { .None } else { .Some(ticket) })?
+        let there = n.gates_at(s, version)?
+        if there.is_none() || there is .Some(its) && its.verify.is_some() { return false }
+        let .Some(main) = s.w().main()? else { return true }
+        let its = n.gates_at(s, main)?
+        its.is_none() || its is .Some(gates) && gates.verify.is_none()
+}

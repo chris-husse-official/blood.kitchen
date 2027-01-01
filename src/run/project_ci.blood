@@ -1,0 +1,288 @@
+/// Waiting for the project's own CI, once an epic or a task is pushed.
+///
+/// It holds nothing on this machine: no slot, and no worktree. What it says is read from what the connector has heard.
+namespace run
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Passed, Failed, NothingRan, NoneRequired, Stopped }
+
+/// How the project's CI is waited for. `merges`: whether this commit is to be merged, which takes the required checks.
+/// `only_there`: the suite hasn't passed on this machine. Once main requires no checks, nothing guarantees that it runs there
+/// either, so nobody waits any longer.
+pub struct Waiting { pub merges: bool = true, pub only_there: bool = false }
+
+const SETTLED: i64 = 60 // seconds: so long no check is new or changes, and then those are all
+const SLOW_AFTER: i64 = 1800 // seconds
+const SLOW: str = "The project's CI hasn't finished after 30 minutes. The swarm goes on waiting for it. If that's unusual, look at the checks there: one that has to pass may never start."
+const NOTHING_RAN: str = "No check has started in the project's CI within 10 minutes, so what counts is that the whole suite passes on your machine. If the project has a CI, look there why it doesn't run for this pull request."
+const LONGEST_PAUSE: i64 = 60000 // milliseconds until the next try to run failed jobs again
+const LOOK: i64 = 200 // milliseconds between two looks at what was heard
+
+// ---- waiting --------------------------------------------------------------------------------------------------------
+
+/// What the checks say now. None: it isn't over.
+///
+/// What main requires can change meanwhile. What counts is what it required when the checks were looked at.
+///
+/// How long nothing has happened is only counted until the service was last heard. While it's away, nobody knows.
+pub fn outcome_of(there: hub.Checks, how: Waiting) -> Option<Outcome> {
+    let quiet = heard_at(there) - there.since.ns
+    let requires_none = if there.required is .Some(its) { its.is_empty() } else { false }
+    let asks_for = if there.required is .Some(its) { !its.is_empty() } else { false }
+    if how.only_there && requires_none { return .Some(.NoneRequired) }
+    let settled = asks_for || quiet >= SETTLED * 1000000000
+    if there.state == .Passed && settled { return .Some(.Passed) }
+    if there.state == .Failed && settled { return .Some(.Failed) }
+    if there.state == .None && quiet >= hub.NONE_COMES * 1000000000 && !(how.merges && asks_for) { return .Some(.NothingRan) }
+    .None
+}
+
+/// When the service was last heard, in nanoseconds.
+priv fn heard_at(there: hub.Checks) -> i64 { if there.looked is .Some(at) { at.ns } else { there.since.ns } }
+
+/// You're told once, when it takes long.
+priv fn Doing.waits_for_ci(d: Doing, s: Shop, name: str, commit: str, how: Waiting) -> Outcome needs { Works } fails { lite.Refused, core.NotAllowed } {
+    let began = std.sys.Clock.wall().ns
+    let is_long = false
+    while !d.stop.is_set() {
+        let there = hub.MergeRequests.checks(name, commit)?
+        if outcome_of(there, how) is .Some(its) {
+            sys.Points.reached("the project's CI has ended")
+            return its
+        }
+        if !is_long && heard_at(there) - began >= SLOW_AFTER * 1000000000 {
+            is_long = true
+            s.tell(d.work.ticket, "slow-ci-$commit", SLOW)?
+        }
+        let _ = d.stop.waits(LOOK)
+    }
+    sys.Points.reached("the project's CI has ended")
+    .Stopped
+}
+
+/// It's kept like a run of a gate here, with its log in a file.
+priv fn Doing.ended(d: Doing, s: Shop, commit: str, ok: bool, began: std.time.Timestamp, log: str) -> core.GateEnded needs { repo.Here } fails { repo.Failed } {
+    let file = std.path.join(s.home.gates(), "${d.work.ticket}-project-${d.work.id}.log")
+    of_files(try sys.make_folders(s.home.gates()))?
+    of_files(try sys.write(file, std.bytes.of_str("${core.PROJECT_CI} on $commit\n$log")))?
+    core.GateEnded {
+        id: "work-${d.work.id}-project-ci", ticket: d.work.ticket, gate: core.PROJECT_CI, command: core.PROJECT_CI, tree: s.w().content(commit)?, ok, waited: 0.0
+        seconds: (std.sys.Clock.wall().ns - began.ns).to_f64() / 1000000000.0, file
+    }
+}
+
+priv fn has_passed_there(name: str, commit: str) needs { hub.MergeRequests } fails { GateBroke, lite.Refused } {
+    if hub.MergeRequests.checks(name, commit)?.state != .Passed { fail GateBroke { why: "nobody has seen the project's CI pass on this commit" } }
+}
+
+/// The suite only runs in the project's CI.
+pub fn Shop.only_there(s: Shop) -> bool { s.settings.gates.verify.place == .Project }
+
+// ---- an epic --------------------------------------------------------------------------------------------------------
+
+/// An epic that is pushed. When something fails, a CI agent looks at it, and may want the failed jobs to run again.
+///
+/// With several repositories, it waits for the CI of each that needs no other one of the epic.
+///
+/// When main moves meanwhile, the loop stops it: what is tested there can't be merged any more.
+pub fn Doing.waits_there(d: Doing, s: Shop, base: str) needs { Works } fails { GateBroke, hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let (epic, began) = (d.work.ticket, std.sys.Clock.wall())
+    let commit = s.w().tip(epic)?
+    let names = s.watched(epic, commit, base)?
+    let .Some(refused) = d.runs_again(s, commit, names)? else { return d.no_end(s, base)? }
+    let ran: Vec<str> = []
+    let outcome: Outcome = .NothingRan
+    let at = s.service.repository()
+    for name in names {
+        at = name.clone()
+        outcome = if refused != "" { Outcome.Failed } else { d.waits_for_ci(s, name, commit, Waiting { only_there: !s.passed_here(commit)? })? }
+        if outcome == .Passed { ran.push(name.clone()) } else if outcome != .NothingRan { break }
+    }
+    match outcome {
+        .Stopped => d.no_end(s, base)?
+        .NoneRequired => d.runs_here(s, commit)? // main has stopped requiring them since it was pushed
+        .Failed => {
+            let .Some(log) = s.log_of(at, commit, d.stop)? else { return d.no_end(s, base)? }
+            let first = if names.len() == 1 { refused } else { "The CI of $at:\n\n$refused" }
+            let its = d.ended(s, commit, false, began, "$first$log")?
+            let _ = d.hands_in(s, [.GateEnded(its), not_finished(d.work, .MovedOn, "the project's CI failed, and the CI agent goes on")])?
+            d.says("the project's CI failed, so a CI agent looks at it")
+        }
+        _ => d.passes(s, commit, base, began, names, ran)?
+    }
+}
+
+/// `names`: the repositories whose CI has to pass. `ran`: those of them where it did.
+priv fn Doing.passes(d: Doing, s: Shop, commit: str, base: str, began: std.time.Timestamp, names: Vec<str>, ran: Vec<str>) needs { Works } fails {
+    GateBroke
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let passed_here = s.passed_here(commit)?
+    if ran.is_empty() {
+        if !names.is_empty() { s.tell(d.work.ticket, "no-ci-$commit", NOTHING_RAN)? }
+        if !passed_here { fail GateBroke { why: "no check ran for this commit, and nobody has seen the suite pass on this machine" } }
+    } else if !passed_here && !s.only_there() { fail GateBroke { why: "nobody has seen the suite pass on this commit" } }
+    for name in ran { has_passed_there(name, commit)? }
+    let (small_fixes, fixed_in) = s.unlisted_fixes(d.work.ticket, commit, base)?
+    let all: Vec<core.Input> = []
+    if !ran.is_empty() { all.push(.GateEnded(d.ended(s, commit, true, began, "")?)) }
+    let tested: core.Suite = if passed_here { .Machine } else { .Project }
+    all.push(.CiResult(core.CiResult { base: .Some(base.clone()), tested, small_fixes, fixed_in, ..d.ci_result(true, commit) }))
+    let _ = d.hands_in(s, all)?
+    d.says(if ran.is_empty() { "no check ran in the project's CI, and the suite passes here" } else { "the project's CI passes" })
+}
+
+priv fn Shop.passed_here(s: Shop, commit: str) -> bool needs { repo.Here, lite.Sqlite } fails { repo.Failed, lite.Refused } { s.has_passed(s.w().content(commit)?)? }
+
+/// Else nothing would guarantee that the suite ran at all.
+priv fn Doing.runs_here(d: Doing, s: Shop, commit: str) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    s.service.runs_only_here(commit)
+    d.moves_on(s, "the whole suite runs on this machine")?
+}
+
+/// What the CI agent wanted, if it couldn't be done at once. Empty when nothing is in the way of waiting, else why it's
+/// refused. None: it was stopped.
+priv fn Doing.runs_again(d: Doing, s: Shop, commit: str, names: Vec<str>) -> Option<str> needs { Works } fails { hub.Failed, lite.Refused } {
+    for wish in s.desk.ask({ mut o => o.core.sending("again")? })? {
+        if wish.ticket != d.work.ticket { continue }
+        let refused = if wish.payload.text("commit") == commit {
+            let .Some(why) = d.until_it_runs(s, commit, names)? else { return .None }
+            why
+        } else { "" }
+        s.desk.ask({ mut o => o.core.sent(wish.id)? })?
+        if refused != "" { return .Some("The failed jobs can't run again: $refused\n\n") }
+    }
+    .Some("")
+}
+
+priv fn Doing.until_it_runs(d: Doing, s: Shop, commit: str, names: Vec<str>) -> Option<str> needs { Works } fails { hub.Failed, lite.Refused } {
+    let wait = s.service.pauses.first
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        run_again(commit, names) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            hub.Failed.NotYet { .. } => { // another job of the same run goes on
+                let _ = d.stop.waits(wait)
+                wait = std.num.min(wait * 2, LONGEST_PAUSE)
+                p = s.service.patience(d.stop)
+                continue
+            }
+            hub.Failed.Refused { why, .. } => return .Some(why.clone())
+            _ => ?
+        }
+        return .Some("")
+    }
+    .None
+}
+
+priv fn Doing.no_end(d: Doing, s: Shop, base: str) needs { Works } fails { lite.Refused, store.facts.NoTicket } {
+    if s.desk.ask({ mut o => o.core.main()? })? == .Some(base.clone()) { return d.was_stopped(s)? }
+    d.moves_on(s, "main has moved, so it's tested again with that")?
+}
+
+// ---- a task ---------------------------------------------------------------------------------------------------------
+
+/// A task that asks for CI, where the whole suite only runs in the project's. It's there as a draft, together with the latest
+/// main, and only for that. The loop ends the draft, whatever becomes of the task.
+///
+/// What can't run there runs on this machine.
+pub fn Doing.tests_task_there(d: Doing, s: Shop) needs { Works } fails { GateBroke, hub.Failed, repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let (task, began, at) = (d.work.ticket, std.sys.Clock.wall(), s.service.repository())
+    let .Some(there) = s.desk.ask({ mut o => o.core.shown(task)? })? else { fail store.facts.NoTicket { ticket: task } }
+    let sha = d.commit(s)?
+    let .Some(needs) = d.needs_there(s, at)? else { return d.was_stopped(s)? }
+    let .Some(base) = d.latest_main(s)? else { return d.was_stopped(s)? }
+    let main = s.settings.repositories[0].branch.clone()
+    let none_required = "$main requires no checks, so nothing guarantees that it runs in the project's CI"
+    if needs.checks.is_empty() { return d.runs_here_since(s, sha, none_required)? }
+    let id = "task-$task-visit-${s.desk.ask({ mut o => o.core.visit(task)? })?}-draft"
+    let (with_main, conflicts) = d.with_main(s, id, sha, base)?
+    let .Some(commit) = with_main else { return d.runs_here_since(s, sha, "the task has a conflict with $main in ${std.text.join(conflicts, ", ")}")? }
+    if !d.opens_draft(s, id, "Not for merging: ${there.title}", commit)? { return }
+    s.desk.ask({ mut o => o.core.sent(id)? })?
+    sys.Points.reached("draft is open")
+    match d.waits_for_ci(s, at, commit, Waiting { merges: false, only_there: true })? {
+        .Stopped => d.was_stopped(s)?
+        .NoneRequired => d.runs_here_since(s, sha, none_required)?
+        .NothingRan => d.runs_here_since(s, sha, "no check has started in the project's CI within 10 minutes")?
+        .Passed => d.ends(s, sha, commit, began, true)?
+        .Failed => d.ends(s, sha, commit, began, false)?
+    }
+}
+
+/// None: it was stopped.
+priv fn Doing.needs_there(d: Doing, s: Shop, at: str) -> Option<hub.Needs> needs { Works } fails { hub.Failed } {
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        return .Some(hub.MergeRequests.needs(at) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            _ => ?
+        })
+    }
+    .None
+}
+
+/// Whether it's open. If not, this work has ended.
+priv fn Doing.opens_draft(d: Doing, s: Shop, id: str, title: str, commit: str) -> bool needs { Works } fails { hub.Failed, lite.Refused, store.facts.NoTicket } {
+    let p = s.service.patience(d.stop)
+    while p.goes_on() {
+        let _ = hub.MergeRequests.draft(s.service.repository(), id, d.work.ticket, title, commit) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            hub.Failed.SomebodyPushed { why } => {
+                d.waits_for_news(s, why)?
+                return false
+            }
+            _ => ?
+        }
+        return true
+    }
+    d.was_stopped(s)?
+    false
+}
+
+priv fn Doing.ends(d: Doing, s: Shop, sha: str, commit: str, began: std.time.Timestamp, ok: bool) needs { Works } fails {
+    GateBroke
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let at = s.service.repository()
+    let log = ""
+    if ok { has_passed_there(at, commit)? } else {
+        let .Some(its) = s.log_of(at, commit, d.stop)? else { return d.was_stopped(s)? }
+        log = its
+    }
+    let ended = d.ended(s, commit, ok, began, log)?
+    let output: Option<str> = if log == "" { .None } else { .Some(log) }
+    let given = core.CiResult { tested: .Project, output, seconds: .Some(ended.seconds), ..d.ci_result(ok, sha) }
+    let _ = d.hands_in(s, [.GateEnded(ended), .CiResult(given)])?
+    d.says(if ok { "the project's CI passes" } else { "the project's CI failed, so it goes back to a coder" })
+}
+
+/// The commit for the draft, which is the same one after a crash, or the files with conflicts.
+priv fn Doing.with_main(d: Doing, s: Shop, id: str, sha: str, base: str) -> (Option<str>, Vec<str>) needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let (task, at, epic) = (d.work.ticket, s.service.repository(), d.epic(s)?)
+    if s.desk.ask({ mut o => o.core.saved(id)? })? is .Some(saved) { return (.Some(saved.text("commit")), []) }
+    let central: view repo.Central = s.w().one(at).central // the draft is only there
+    let (ours, theirs) = (s.w().commit_in(sha, at)?, s.w().commit_in(base, at)?)
+    let commit = sha.clone()
+    if !central.contains(ours, theirs)? {
+        let its = central.merge_trees(ours, theirs, central.common(ours, theirs)?)?
+        if !its.conflicts.is_empty() { return (.None, [central.shown(name) for name in its.conflicts]) }
+        let new = central.save(its.tree, [ours.clone(), theirs.clone()], "Bring in main for CI", store.Made { ticket: task })?
+        commit = s.w().together(epic, sha, [repo.Part { name: at.clone(), id: new }])?
+    }
+    s.w().keep(epic, commit)?
+    let _ = s.desk.ask({ mut o => o.core.send(id, "draft", task, [("commit", .Text(commit.clone()))])? })?
+    (.Some(commit), [])
+}
+
+priv fn Doing.runs_here_since(d: Doing, s: Shop, sha: str, why: str) needs { Works } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    s.tell(d.work.ticket, "suite-here-$sha", "The whole suite runs on your machine for this task, since $why.")?
+    d.runs_here(s, sha)?
+}

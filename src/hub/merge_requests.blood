@@ -1,0 +1,261 @@
+/// Merge requests: what the swarm needs from a service that has them, a stand-in for one, and GitHub.
+///
+/// Every write carries an ID of ours: with the same one again, as after a crash, nothing happens twice. Only `open` can
+/// come again with something new, and then that counts.
+namespace hub
+
+/// Seconds after which no check comes any more, so there is no CI that would run.
+pub const NONE_COMES: i64 = 600
+
+/// Why something didn't happen.
+@derive(Eq, Show)
+pub enum Failed {
+    /// The service can't be reached now. It says nothing about the epic.
+    Unreachable { why: str }
+    /// The sign-in doesn't work any more. `why` says which command fixes it, or `fix` has that or a link alone.
+    SignInRefused { why: str, fix: Option<str>, how: Refusal }
+    /// The service has answered, and the answer is no. `why` is what it said. `status`: the number of its answer, such as
+    /// 404, and `said` its words alone. Without an answer of its own, they are 0 and empty.
+    Refused { why: str, status: u64, said: str }
+    /// It's refused too, but the same will be possible soon, so it's worth another try.
+    NotYet { why: str }
+    /// The branch has commits of somebody else, so nothing was pushed over them. `listen` says whose they are.
+    SomebodyPushed { why: str }
+    /// The swarm has never opened what this is about, so it has a mistake.
+    NeverOpened { why: str }
+}
+
+/// What is wrong with a sign-in.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// There is none, or it isn't accepted.
+    Wrong
+    /// The file with all of them is, so it says nothing about the one for this service.
+    AllDamaged
+    /// The app is there, but not for this repository. `why` has the link.
+    NotInstalled
+    /// It's accepted, but it may not do all that the swarm needs. `everywhere`: in each repository, not only in this one.
+    LacksRights { everywhere: bool }
+}
+
+pub fn Failed.why(f: Failed) -> str {
+    match f {
+        .Unreachable { why } | .NotYet { why } | .SomebodyPushed { why } | .NeverOpened { why } => why.clone()
+        .SignInRefused { why, .. } => why.clone()
+        .Refused { why, .. } => why.clone()
+    }
+}
+
+/// A refusal of our own, without an answer of the service.
+pub fn refused(why: str) -> Failed { .Refused { why: why.clone(), status: 0, said: "" } }
+
+pub fn never_opened(epic: i64) -> Failed { .NeverOpened { why: "there is no merge request of epic $epic" } }
+
+@derive(Eq, Show)
+pub struct Comment {
+    pub author: str
+    pub text: str
+    /// The file and the lines it's about, such as `shop/cart.py:3-5`.
+    pub lines: str = ""
+}
+
+/// Whether all approvals that are needed are there for this commit.
+@derive(Eq, Show)
+pub struct Approvals {
+    pub commit: str
+    pub ok: bool
+    /// Whether the service requires any.
+    pub needed: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Interference { Commits, Closed, BranchDeleted }
+
+/// Somebody else changed the branch, or closed the merge request.
+@derive(Eq, Show)
+pub struct Interfered {
+    pub what: Interference
+    pub by: str
+    /// What the branch is now, after commits.
+    pub commit: Option<str> = .None
+    /// Their titles, the oldest first.
+    pub commits: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub enum What {
+    Comment(Comment)
+    /// A review that requests changes, with what it says about single lines. Without any words, the text is empty.
+    ChangesRequested { author: str, text: str }
+    /// This author's review doesn't request changes any more: it was dismissed, or they have approved since.
+    Withdrawn { author: str }
+    Approvals(Approvals)
+    /// `commit`: what main became. `by`: nobody else when it was the swarm. `head`: what the branch was then, when that's
+    /// known.
+    Merged { commit: str, by: Option<str>, head: Option<str> }
+    Interfered(Interfered)
+}
+
+@derive(Eq, Show)
+pub struct News {
+    /// Later news of the same source has a higher one.
+    pub number: i64
+    /// Or the task of a draft, which only has news about what somebody did to it.
+    pub epic: i64
+    pub what: What
+    /// The name of the one it's in, in the project.
+    pub repository: str
+}
+
+@derive(Eq, Show)
+pub enum Merge {
+    /// What main is with it.
+    As(str)
+    /// It can't be merged as it is, and trying again doesn't change that. `by_service`: the service itself refuses it, which
+    /// can go on doing so whatever the swarm does.
+    Blocked { why: str, by_service: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckState {
+    /// No check has appeared.
+    None
+    /// Also while a required one is missing.
+    Running
+    Passed
+    /// One that counts has, and none that counts is running. A required one can still be missing then, and one that doesn't
+    /// count can still run.
+    Failed
+}
+
+/// What the project's CI says about a commit. When main requires some checks, only those count.
+@derive(Eq, Show)
+pub struct Checks {
+    pub commit: str
+    pub state: CheckState
+    /// Their names.
+    pub failed: Vec<str> = []
+    /// When a check came or changed last. Without any, since when the swarm waits for one.
+    pub since: std.time.Timestamp
+    /// When the service said so last. None: never.
+    pub looked: Option<std.time.Timestamp> = .None
+    /// What main required then, so what `state` is about. None: nobody knows yet.
+    pub required: Option<Vec<str>> = .None
+}
+
+/// How a commit gets into main.
+@derive(Copy, Eq, Show)
+pub enum Method { Merge, Rebase, Squash }
+
+/// What main requires before something is merged into it.
+@derive(Eq, Show)
+pub struct Needs {
+    pub approvals: i64
+    pub checks: Vec<str>
+    /// Nothing is merged that wasn't tested with the latest main.
+    pub up_to_date: bool
+    /// Every push ends the approvals.
+    pub stale_dismissed: bool
+    pub methods: Vec<Method>
+    /// False: this account may not read all of it.
+    pub known: bool
+}
+
+/// The merge request of an epic, as it's opened or updated.
+pub struct Opening {
+    pub title: str
+    pub text: str
+    pub commit: str
+    pub base: str
+    /// The epic isn't merged without an approval there, so `listen` also says when the service requires none.
+    pub waits_for_approval: bool = false
+    /// It was merged, and the epic has changed again, so it gets another one.
+    pub anew: bool = false
+}
+
+/// The branch of an epic or of a draft on the remote.
+pub struct Branch {
+    pub name: str
+    /// What can be on it without anybody else having done something.
+    pub ours: Vec<str>
+}
+
+/// All merge requests of a project. `repository` is always the name that it has in the project. What reaches the service
+/// can fail as `Unreachable`, `SignInRefused` or `Refused`, whatever else is said here. A `lite.Refused` means that the
+/// swarm's own file can't be used.
+pub service MergeRequests {
+    /// Gives back its number. An epic has one, so what is there already is updated to what is given now.
+    ///
+    /// Also with the same ID: after a fix in CI it comes again with the new commit. One that was closed is opened again.
+    /// It can fail as `SomebodyPushed`.
+    fn open(repository: str, id: str, epic: i64, given: Opening) -> str fails { Failed, lite.Refused }
+    /// What gives news. Each counts its news for itself, and it's known by its name how far it was read.
+    fn sources() -> Vec<str>
+    /// What came after the news with this number, in all repositories of this source, the oldest first.
+    fn listen(source: str, after: i64) -> Vec<News> fails { lite.Refused }
+    /// Answers the comment with this number.
+    fn reply(repository: str, id: str, epic: i64, to: i64, text: str) -> () fails { Failed, lite.Refused }
+    /// `commit` gets into main, but only while that's still at `base`. What was merged with this ID stays merged.
+    ///
+    /// What main becomes has the same content, and can be another commit.
+    fn merge(repository: str, id: str, epic: i64, commit: str, base: str) -> Merge fails { Failed, lite.Refused }
+    /// The swarm was killed during `merge`, and has found that main has this commit. For a service that doesn't see that
+    /// itself.
+    fn merged(repository: str, id: str, epic: i64, commit: str) -> () fails { lite.Refused }
+    /// What main became, when the service has merged what was opened last, for the time after a crash. With commits of
+    /// somebody else in it, that's something else, and `listen` tells about it.
+    fn landed(repository: str, epic: i64) -> Option<str> fails { Failed, lite.Refused }
+    /// What `listen` told last, when that is about what was opened last. Never over the network.
+    fn approved(repository: str, epic: i64) -> Option<Approvals> fails { lite.Refused }
+    /// Without a merge. Again, it changes nothing.
+    fn close(repository: str, epic: i64) -> () fails { Failed, lite.Refused }
+    /// Withdraws the approvals, and asks the same people again, also those who had requested changes.
+    ///
+    /// Where it may not withdraw them, it says so there, and only later ones count.
+    fn renew_approvals(repository: str, epic: i64, why: str) -> () fails { Failed, lite.Refused }
+    /// As heard last, never over the network.
+    fn checks(repository: str, commit: str) -> Checks fails { lite.Refused }
+    /// The ends of the failed jobs' logs.
+    fn log(repository: str, commit: str) -> str fails { Failed, lite.Refused }
+    /// Only the failed jobs. It fails as `NotYet` while others of the same run go on.
+    fn run_again(repository: str, commit: str) -> () fails { Failed, lite.Refused }
+    /// A merge request that is only for the project's CI, on a branch of its own. Gives back its number.
+    ///
+    /// A task has one, and it's updated like that of an epic. Its comments and approvals don't count.
+    fn draft(repository: str, id: str, task: i64, title: str, commit: str) -> str fails { Failed, lite.Refused }
+    /// Closes it and removes its branch. Again, it changes nothing.
+    fn end_draft(repository: str, task: i64) -> () fails { Failed, lite.Refused }
+    /// The tasks whose draft hasn't ended yet, also from before a crash. Never over the network.
+    fn drafts(repository: str) -> Vec<i64> fails { lite.Refused }
+    /// What the swarm has put on the branch of an epic or of a task's draft last, or has accepted there. None: nothing so
+    /// far. Never over the network.
+    fn pushed(repository: str, ticket: i64) -> Option<str> fails { lite.Refused }
+    /// This commit of somebody else is on the branch and may be: the ticket has it, or doesn't need it. So the next push
+    /// goes over it, but not over anything newer.
+    fn accept(repository: str, ticket: i64, theirs: str) -> () fails { lite.Refused }
+    /// The branch is at `ours` again instead of this commit of somebody else, and its merge request is open. Without
+    /// `ours`, the next push does that. Again, it changes nothing.
+    ///
+    /// False: there is something newer of somebody else, so nothing has changed, and `listen` tells about it.
+    fn put_back(repository: str, ticket: i64, theirs: str, ours: Option<str>) -> bool fails { Failed, lite.Refused }
+    fn needs(repository: str) -> Needs fails { Failed }
+    /// The merge request of an epic, as people find it from another one, such as `acme/shop#7`. None: there is none, or
+    /// nobody else sees it.
+    fn link(repository: str, epic: i64) -> Option<str> fails { lite.Refused }
+    /// The branch that it has on the remote. None: it has none there.
+    fn branch(repository: str, ticket: i64) -> Option<Branch> fails { lite.Refused }
+}
+
+/// Why main can't become a commit. `by_service`: it's the remote's own no.
+@derive(Eq, Show)
+pub struct NotMoved { pub why: str, pub by_service: bool = false }
+
+/// What a merge request needs of Git. `repository` is the name that it has in the project.
+pub service Remote {
+    /// `commit` becomes main while that's still at `base`. Again, it changes nothing. None: it's there. Else it's why it
+    /// can't.
+    fn land(repository: str, commit: str, base: str) -> Option<NotMoved> fails { Failed }
+    /// Puts a commit on a branch, which has to be at `expected` still, or be new when that is None. Else it fails as
+    /// `SomebodyPushed`. Pushing again what is there already changes nothing.
+    fn push(repository: str, commit: str, branch: str, expected: Option<str>) -> () fails { Failed }
+}

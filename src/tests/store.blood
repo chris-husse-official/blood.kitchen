@@ -1,0 +1,254 @@
+/// How a database is opened, locked, changed and read.
+namespace tests.store
+
+priv fn event(db: lite.Db) needs { lite.Sqlite } fails { lite.Refused } { db.change("INSERT INTO event (at) VALUES ('2026')", [])? }
+
+priv fn events(db: lite.Db) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT count(*) FROM event", [])?[0].int(0)
+}
+
+priv fn with_open(path: str, holder: str, work: store.Store -> () from {} fails E) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails {
+    store.InUse
+    store.NewerSchema
+    store.OlderSchema
+    store.WithdrawnSchema
+    store.OtherSchema
+    lite.Refused
+    std.sys.IoError
+    E
+} {
+    let s = store.Store.open(path, holder)?
+    defer s.close()
+    work(s)?
+}
+
+priv fn with_reading(path: str, work: lite.Db -> () from {} fails E) needs { lite.Sqlite, std.sys.Fs } fails {
+    store.NewerSchema
+    store.OlderSchema
+    store.WithdrawnSchema
+    store.OtherSchema
+    lite.Refused
+    E
+} {
+    let s = store.reading(path, store.project())?
+    defer s.close()
+    work(s.db)?
+}
+
+/// Somebody asks at the same moment whether it's locked.
+priv fn looks_at(path: str, work: () -> () from {} fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .Shared)?
+    work()?
+}
+
+/// Why it can't be opened, or empty.
+pub fn why_not(path: str) -> str needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        store.Store.open(path, "")?.close()
+        ""
+    } catch {
+        store.InUse { why, .. } => "in use: $why"
+        store.NewerSchema { why } => "newer: $why"
+        store.OlderSchema { why } => "older: $why"
+        store.WithdrawnSchema { why } => "withdrawn: $why"
+        store.OtherSchema { why } => "other: $why"
+        lite.Refused { why, .. } => "refused: $why"
+        _ => ?
+    }
+}
+
+/// The same for somebody who only wants to read it.
+pub fn why_not_read(path: str) -> str needs { lite.Sqlite, std.sys.Fs } {
+    try {
+        store.reading(path, store.project())?.close()
+        ""
+    } catch {
+        store.NewerSchema { why } => "newer: $why"
+        store.OlderSchema { why } => "older: $why"
+        store.WithdrawnSchema { why } => "withdrawn: $why"
+        store.OtherSchema { why } => "other: $why"
+        lite.Refused { why, .. } => "refused: $why"
+    }
+}
+
+/// Changes a file that nobody has open.
+pub fn changed(path: str, sql: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(path)?
+    defer db.close()
+    db.script(sql)?
+}
+
+test "one that is open is refused to others, and the first one goes on" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let path = std.path.join(folder, "home/swarm.db") // its folder is made too
+            with_open(path, "the first") { s =>
+                let said = "in use: $path is already open in another process (the first). Only one can use it at a time."
+                assert why_not(path)? == said
+                assert store.is_in_use(path)?
+                s.transaction() { db => event(db)? }?
+                assert events(s.db)? == 1
+            }?
+            assert !store.is_in_use(path)?
+            assert why_not(path)? == ""
+            // nobody has said who it is
+            with_open(path, "") { s =>
+                assert why_not(path)? == "in use: $path is already open in another process. Only one can use it at a time."
+                assert events(s.db)? == 1
+            }?
+        }?
+    }
+}
+
+test "a look at whether it's in use neither makes a file nor keeps anybody out" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            assert !store.is_in_use(path)?
+            assert std.sys.Fs.list(folder)?.is_empty()
+            looks_at("$path.lock") {
+                assert !store.is_in_use(path)? // two can look at the same time
+                assert why_not(path)?.starts_with("in use: ") // but it's only waited for an instant
+            }?
+            assert why_not(path)? == ""
+        }?
+    }
+}
+
+test "a look at the lock keeps nobody out" {
+    provide { std.sys.Host, sys.Machine, std.tasks.PoolTasks, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            assert why_not(path)? == ""
+            scope {
+                let looking = fork { looks_at("$path.lock") {
+                    std.sys.write_text("$folder/looks", "")?
+                    run.rests(20)
+                } ?? () }
+                while !(std.sys.Fs.exists("$folder/looks") ?? false) {}
+                assert (why_not(path) ?? "no file") == "" // somebody opens it just then, and waits for that
+                looking.join_ok()
+            }
+        }?
+    }
+}
+
+test "a database of another version is refused, and isn't left locked" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            assert why_not(path)? == ""
+            let last = store.project().last()
+            let others = [
+                ("999", "newer: $path was made by a newer version of swarm.cafe. Update swarm.cafe")
+                ("1", "older: $path doesn't have the tables of this version of swarm.cafe yet.")
+                ("1946379707", "older: $path doesn't have the tables of this version of swarm.cafe yet.")
+                ("0", "other: $path was made with other tables than this version of swarm.cafe has.")
+                ("-5", "other: $path was made with other tables than this version of swarm.cafe has.")
+                ("1000000", "other: $path was made with other tables than this version of swarm.cafe has.")
+            ]
+            for one in others {
+                changed(path, "PRAGMA user_version = ${one.0}")?
+                for _ in 0..2 { assert why_not(path)? == one.1 }
+                assert why_not_read(path) == one.1
+            }
+            changed(path, "PRAGMA user_version = $last")?
+            assert why_not(path)? == ""
+            assert why_not_read(path) == ""
+        }?
+    }
+}
+
+test "what isn't a database is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            std.sys.write_text(path, "Dear Ana, this was never a database. ".repeat(100))?
+            for _ in 0..2 { assert why_not(path)? == "refused: file is not a database" }
+            assert why_not_read(std.path.join(folder, "nothing.db")) == "refused: unable to open database file"
+            assert !std.sys.Fs.exists(std.path.join(folder, "nothing.db"))?
+        }?
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Stopped { at: u64 }
+
+test "what fails in a transaction leaves nothing, and what refused it has a name" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let s = store.Store.empty()?
+        defer s.close()
+        // something that has nothing to do with the database
+        let ended = try { s.transaction() { db => event(db)?; fail Stopped { at: 1 } }?; "saved" } catch {
+            Stopped { .. } => "stopped"
+            lite.Refused { why, .. } => why
+        }
+        assert ended == "stopped"
+        assert events(s.db)? == 0
+        let wanted = [
+            // a trigger, a check with a name, and what has none
+            ("DELETE FROM event", "refused by history-only-grows")
+            ("INSERT INTO event (at) VALUES (NULL)", "NOT NULL constraint failed: event.at")
+            ("INSERT INTO event VALUES (7, '2026', NULL)", "UNIQUE constraint failed: event.id")
+            ("INSERT INTO task_place VALUES (1, 1, NULL, 'work', NULL)", "refused by TaskWorksInOneRepository")
+            ("INSERT INTO task_place VALUES (1, 1, 'web', 'song', NULL)", "CHECK constraint failed: kind IN (")
+            ("INSERT INTO main_version VALUES (99, 'c1')", "FOREIGN KEY constraint failed")
+        ]
+        s.db.change("INSERT INTO event VALUES (7, '2026', NULL)", [])?
+        for one in wanted {
+            let said = try { s.transaction() { db => event(db)?; db.change(one.0, [])? }?; "saved" } catch {
+                lite.Refused { why, name, .. } => if name.is_empty() { why } else { "refused by $name" }
+            }
+            std.test.assert_eq_str(one.0, said.split("\n")[0], one.1)
+            assert events(s.db)? == 1
+        }
+        assert s.transaction() { db => event(db)?; events(db)? }? == 2
+    }
+}
+
+test "the settings of the connection" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let s = store.Store.open(std.path.join(folder, "swarm.db"), "")?
+            defer s.close()
+            let wanted = [("foreign_keys", lite.Val.Int(1)), ("recursive_triggers", .Int(1)), ("synchronous", .Int(2)), ("journal_mode", .Text("wal"))]
+            for one in wanted { assert s.db.rows("PRAGMA ${one.0}", [])?[0].values == [one.1.clone()] }
+            assert s.db.rows("SELECT name FROM pragma_table_list WHERE type = 'table' AND name NOT LIKE 'sqlite%' AND strict = 0", [])?.is_empty()
+        }?
+    }
+}
+
+test "somebody who reads sees one moment, and changes nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        std.r#test.with_temp_dir("store") { folder =>
+            let path = std.path.join(folder, "swarm.db")
+            with_open(path, "") { s =>
+                s.transaction() { db => event(db)? }?
+                with_reading(path) { db =>
+                    assert events(db)? == 1
+                    s.transaction() { its => event(its)? }?
+                    assert events(db)? == 1
+                    let said = try { event(db)?; "saved" } catch { lite.Refused { why, .. } => why }
+                    assert said == "attempt to write a readonly database"
+                }?
+                with_reading(path) { db => assert events(db)? == 2 }?
+            }?
+        }?
+    }
+}
+
+test "only the moves of the last start are defined" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let s = store.Store.empty()?
+        defer s.close()
+        let all = flow.made.moves.all()
+        for _ in 0..2 { s.allow(all)? }
+        let count = "SELECT count(*) FROM defined_move"
+        assert s.db.rows(count, [])?[0].int(0) == all.len().to_i64() + 3
+        s.allow([])?
+        assert s.db.rows("SELECT level, to_state FROM defined_move WHERE from_state = '' AND name = 'created'", [])?.len() == 3
+        assert s.db.rows(count, [])?[0].int(0) == 3
+    }
+}

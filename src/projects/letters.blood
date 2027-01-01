@@ -1,0 +1,104 @@
+/// What you write, on its way to the swarm: files that a command leaves in a folder, and the swarm takes in.
+namespace projects.letters
+
+/// `file`: where it is, which whoever has saved it removes.
+pub struct Letter { pub id: str, pub what: std.json.Value, pub file: str }
+
+/// The folder has a file that is no letter.
+@derive(Eq, Show)
+pub struct NoLetter { pub why: str }
+
+/// All of it or nothing. It comes after every letter that is still there. `what`: a JSON object.
+pub fn put(folder: str, what: str, id: str) needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    std.sys.IoError
+} {
+    sys.make_folders(folder)?
+    let half = sys.beside(folder, "half")
+    errdefer remove_quietly(half)
+    sys.write_new(half, std.bytes.of_str("{\"id\": ${std.json.encode(id)}, \"what\": $what}"), 0o600)?
+    // the file system knows when it was written. Two letters of one moment or a clock put back don't matter
+    let time = std.sys.Fs.stat(half)?.modified.ns
+    for name in files(folder)? {
+        let last = std.num.parse_i64(std.text.splitn(name, "-", 2)[0]) catch { std.Malformed { .. } => continue, std.Overflow => continue }
+        if time <= last { time = last + 1 }
+    }
+    let number = "$time"
+    sys.move_to(half, "$folder/${"0".repeat(20 - number.len())}$number-$id.json")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(sys.bytes_of(folder)))? // else its name can be lost with the machine's power
+}
+
+priv fn remove_quietly(path: str) needs { sys.Linux } { let _ = try sys.remove_file(path) }
+
+/// In the order they were written.
+pub fn read(folder: str) -> Vec<Letter> needs { std.sys.Fs } fails { NoLetter, std.sys.IoError } {
+    let found: Vec<Letter> = []
+    for name in files(folder)? {
+        let file = "$folder/$name"
+        let .Some(text) = sys.maybe_text(file)? else { continue } // the swarm has taken it in just now
+        let one = try {
+            let there = std.json.Value.parse(text)?
+            Letter { id: there.get("id")?.as_str() ?? "", what: there.get("what")?, file }
+        } catch { _ => fail NoLetter { why: "$file is no letter" } }
+        found.push(one)
+    }
+    found
+}
+
+/// Without those that are only half written.
+priv fn files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    for name in sys.names_in(folder)? {
+        if !name.is_empty() && std.text.is_ascii_digit(name.byte(0)) && name.contains("-") && name.ends_with(".json") { all.push(name.clone()) }
+    }
+    all
+}
+
+// ---- what the chat gets ---------------------------------------------------------------------------------------------
+
+/// For `put`, which gets its ID beside it. `taken_out`: there was a secret in it.
+pub fn packed(given: chat.Given, taken_out: bool) -> str {
+    let text = match given {
+        .Post(one) => {
+            let start = "\"kind\": \"post\", \"author\": ${std.json.encode(one.author)}, \"place\": ${place(one.place)}"
+            "$start, \"text\": ${std.json.encode(one.text)}, \"replaces\": ${number(one.replaces)}, \"run\": ${number(one.run)}, \"answers\": ${number(one.answers)}"
+        }
+        .React(one) => "\"kind\": \"react\", \"author\": ${std.json.encode(one.author)}, \"message\": ${one.message}, \"emoji\": ${std.json.encode(one.emoji)}"
+        .Seen(one) => "\"kind\": \"seen\", \"place\": ${place(one.place)}, \"until\": ${one.until}"
+    }
+    if taken_out { "{$text, \"taken_out\": true}" } else { "{$text}" }
+}
+
+priv fn number(n: Option<i64>) -> str { if n is .Some(its) { "$its" } else { "null" } }
+
+priv fn place(p: core.Place) -> str {
+    let channel = if p.channel is .Some(name) { std.json.encode(name) } else { "null" }
+    "{\"channel\": $channel, \"thread\": ${number(p.thread)}, \"ticket\": ${number(p.ticket)}}"
+}
+
+/// None: it's something else.
+pub fn unpacked(letter: Letter) -> Option<chat.Given> {
+    let what = letter.what
+    let id = letter.id.clone()
+    let its = core.Place {}
+    if what.get_view("place") is .Some(there) {
+        its = core.Place { channel: maybe_word(there, "channel"), thread: whole(there, "thread"), ticket: whole(there, "ticket") }
+    }
+    let author = maybe_word(what, "author") ?? ""
+    match maybe_word(what, "kind") ?? "" {
+        "post" => .Some(.Post(chat.Post {
+            id, author, place: its, text: maybe_word(what, "text") ?? ""
+            replaces: whole(what, "replaces"), run: whole(what, "run"), answers: whole(what, "answers")
+        }))
+        "react" => .Some(.React(chat.React { id, author, message: whole(what, "message") ?? 0, emoji: maybe_word(what, "emoji") ?? "" }))
+        "seen" => .Some(.Seen(chat.Seen { id, place: its, until: whole(what, "until") ?? 0 }))
+        _ => .None
+    }
+}
+
+priv fn maybe_word(group: std.json.Value, name: str) -> Option<str> {
+    if group.get_view(name) is .Some(there) { there.as_str() } else { .None }
+}
+
+priv fn whole(group: std.json.Value, name: str) -> Option<i64> {
+    if group.get_view(name) is .Some(there) { there.as_i64() } else { .None }
+}

@@ -1,0 +1,441 @@
+/// What all projects share: who gets a coder, the accounts of the providers, the outages of services, and `#help`.
+namespace tests.sharing
+
+test "what looks like a secret is taken out of any text" {
+    provide { std.sys.Host } {
+        let file = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/tests/secrets.jsonl.gz")
+        let count: u64 = 0
+        for line in std.compress.gzip.decompress(std.sys.Fs.read(file)?, 100_000_000)?.to_str()?.lines() {
+            let one = std.json.decode<Vec<str>>(line)?
+            std.test.assert_eq_str(line, projects.secrets.without(one[0]), one[1])
+            assert projects.secrets.looks_like_one(one[0]) == (one[0] != one[1]) || one[0].contains(projects.secrets.HIDDEN)
+            std.test.assert_eq_str(line, if projects.secrets.has_a_known_one(one[0]) { "1" } else { "0" }, one[2])
+            count += 1
+        }
+        assert count >= 600
+    }
+}
+
+/// Who gets a coder, one after the other. `work`: how many could start in each project. None of them ends.
+priv fn plays(mut turns: projects.turns.Turns, work: Vec<(str, i64)>, rounds: u64) -> str {
+    let left = work.clone()
+    let got: Vec<str> = []
+    for _ in 0..rounds {
+        for i in 0..left.len() {
+            let project = left[i].0.clone()
+            let free = turns.free(project)
+            let starts = if free < left[i].1 { free } else { left[i].1 }
+            left[i].1 -= starts
+            for _ in 0..starts { got.push(project.clone()) }
+            turns.looked(project, work[i].1 - left[i].1, left[i].1 > 0, starts > 0)
+        }
+    }
+    std.text.join(got, " ")
+}
+
+test "[R8.3-1] [R8.3-2] round robin" {
+    let turns = projects.turns.Turns.of(5, ["api", "shop", "web"])
+    assert plays(mut turns, [("api", 9), ("shop", 9), ("web", 9)], 20) == "api shop web api shop"
+    assert turns.free("web") == 0 // the maximum counts for all of them together
+    // one ends, and it's still the turn of whoever comes after the last one, whoever had it
+    turns.looked("shop", 1, true, false)
+    assert turns.free("api") == 0 && turns.free("shop") == 0 && turns.free("web") == 1
+    assert turns.next(["api", "shop", "web"]) == .Some("web") && turns.next(["api", "shop"]) == .Some("api")
+    assert turns.next([]).is_none()
+}
+
+test "[R8.3-2] one alone gets everything" {
+    let one = projects.turns.Turns.of(3, ["shop"])
+    assert plays(mut one, [("shop", 9)], 1) == "shop shop shop"
+    let turns = projects.turns.Turns.of(3, ["api", "shop"])
+    turns.gone("api") // such as one that is archived
+    assert turns.free("shop") == 3
+}
+
+test "[R8.3-2] a project without work is passed over" {
+    let turns = projects.turns.Turns.of(4, ["api", "shop", "web"])
+    assert plays(mut turns, [("api", 1), ("shop", 0), ("web", 9)], 20) == "api web web web"
+    turns.looked("shop", 0, true, false)
+    turns.looked("web", 2, true, false)
+    assert turns.free("web") == 0 && turns.free("shop") == 1
+}
+
+// ---- the accounts ---------------------------------------------------------------------------------------------------
+
+const NOW: i64 = 1798794000000000000 // 2027-01-01T09:00:00Z
+
+/// So many minutes later.
+priv fn at(minutes: i64) -> std.time.Timestamp { std.time.Timestamp { ns: NOW + minutes * 60000000000 } }
+
+priv fn used_up(until: Option<std.time.Timestamp>) -> projects.providers.Trouble {
+    projects.providers.Trouble { kind: .UsageLimit, text: "Quota exceeded", until }
+}
+
+const REFUSED: projects.providers.Trouble = projects.providers.Trouble { kind: .SignIn, text: "Authentication required", until: .None }
+
+priv fn opus() -> projects.providers.Model { projects.providers.Model { provider: "claude", name: "opus", effort: .Some("high") } }
+
+/// A namespace of its own, where somebody has signed in to Claude, with its shared database.
+priv fn with_account(work: (sys.Home, store.Store) -> () from {} fails E) needs {
+    lite.Sqlite
+    std.sys.Env
+    std.sys.Fs
+    sys.Linux
+    sys.Points
+    std.sys.Process
+    std.sys.Clock
+} fails { lite.Refused, std.sys.IoError, sys.BadName, sys.Damaged, E } {
+    std.r#test.with_temp_dir("sharing") { folder =>
+        let home = sys.Home.new(folder, "default")?
+        home.save_sign_in("claude", "one")?
+        let shared = store.Store.empty_of(store.shared())?
+        defer shared.close()
+        work(home, shared)?
+    }?
+}
+
+priv fn told(shared: store.Store) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    [one.text.clone() for one in store.swarm.help(shared.db)?]
+}
+
+test "[R11.2-2] one message in help for all, and it goes on after the reset" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            let a = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            assert a.usable("claude")? && a.refuses("claude", "one").is_none()
+            a.was_refused("claude", used_up(.Some(at(120))), .Some(opus()), .Some("one"), at(0))?
+            a.was_refused("claude", used_up(.Some(at(180))), .Some(opus()), .Some("one"), at(1))? // it resets later
+            assert a.refuses("claude", "one") == .Some(.UsedUp) && !a.usable("claude")?
+            let (lines, small) = a.look(shared, at(1))?
+            assert lines.len() == 1 && small.is_empty()
+            let text = told(shared)?[0].clone()
+            assert text.starts_with("The account for claude is used up since ") && text.contains("in all projects")
+            assert text.contains("It goes on by itself when the limit resets, at ") && text.contains("`swarmcafe login claude`")
+            // the same after a restart
+            let again = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            assert again.look(shared, at(2))?.0.is_empty() && !again.usable("claude")?
+            assert again.look(shared, at(180))?.0 == ["claude: its account can be used again, and everything goes on"]
+            assert again.usable("claude")? && store.swarm.accounts(shared.db)?.is_empty() && told(shared)?.len() == 1
+        }?
+    }
+}
+
+test "[R11.2-2] [R1.2-5] it goes on after another sign-in" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            let a = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            a.was_refused("claude", used_up(.None), .None, .None, at(0))?
+            home.save_sign_in("claude", "one")? // the same one again
+            let _ = a.look(shared, at(1))?
+            assert !a.usable("claude")?
+            home.save_sign_in("claude", "two")?
+            assert a.usable("claude")?
+            a.was_refused("claude", REFUSED, .None, .Some("one"), at(1))? // which comes too late
+            assert a.look(shared, at(2))?.0.len() == 1 && a.usable("claude")?
+        }?
+    }
+}
+
+test "[R11.2-2] it goes on after loading up, which a small request notices" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            let a = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            a.was_refused("claude", used_up(.None), .Some(opus()), .Some("one"), at(0))?
+            assert a.look(shared, at(14))?.1.is_empty()
+            let small = a.look(shared, at(15))?.1
+            assert small == [projects.accounts.Small { model: opus(), secret: "one" }]
+            assert a.look(shared, at(40))?.1.is_empty() // only one at a time
+            a.answered(small[0], .Refused(used_up(.None)), at(41))?
+            assert a.look(shared, at(55))?.1.is_empty() && !a.usable("claude")?
+            let next = a.look(shared, at(56))?.1
+            a.answered(next[0], .Fine, at(57))?
+            assert a.look(shared, at(57))?.0.len() == 1 && a.usable("claude")? && told(shared)?.len() == 1
+        }?
+    }
+}
+
+test "[R11.2-2] a refused sign-in needs a new one" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            let a = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            a.was_refused("claude", used_up(.Some(at(60))), .None, .None, at(0))?
+            a.was_refused("claude", REFUSED, .None, .None, at(1))? // the limit is no reason any more
+            let (_, small) = a.look(shared, at(3000))?
+            assert small.is_empty() && a.needs_sign_in("claude")?
+            let text = told(shared)?[0].clone()
+            assert text.starts_with("The sign-in for claude is refused since ") && text.contains("`swarmcafe login claude`")
+            let why = try {
+                let _ = a.for_one(opus(), at(1))?
+                ""
+            } catch { projects.accounts.NotNow { why } => why, _ => ? }
+            assert why == "claude doesn't accept the sign-in any more. Sign in again with `swarmcafe login claude`"
+            home.save_sign_in("claude", "two")?
+            assert a.for_one(opus(), at(1))?.secret == "two"
+        }?
+    }
+}
+
+test "[R1.2-5] a logout counts at once" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            let a = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            assert a.for_one(opus(), at(0))?.secret != ""
+            assert projects.commands.sign_out(home, "claude", .None)? == ["claude"]
+            let why = try {
+                let _ = a.for_one(opus(), at(0))?
+                ""
+            } catch { projects.accounts.NotNow { why } => why, _ => ? }
+            assert why.contains("no account is connected for claude") && !a.usable("claude")?
+        }?
+    }
+}
+
+test "damaged sign-ins are told once for all, and so is an account that is missing" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            let a = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            assert a.lacks(shared, "claude", at(0))?.is_empty()
+            assert a.lacks(shared, "other", at(0))?.len() == 1 && a.lacks(shared, "other", at(0))?.is_empty()
+            assert told(shared)?[0].starts_with("No account is connected for other, and there is work that waits for it.")
+            sys.write_whole("${home.folder()}/sign-ins.json", std.bytes.of_str("{"), 0o600)?
+            assert a.look(shared, at(1))?.0.len() == 1 && a.look(shared, at(2))?.0.is_empty()
+            assert told(shared)?[1].contains("sign-ins.json is damaged") && !a.usable("claude")?
+        }?
+    }
+}
+
+// ---- outages --------------------------------------------------------------------------------------------------------
+
+test "an outage is told once in help and once when over" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let shared = store.Store.empty_of(store.shared())?
+        defer shared.close()
+        let o = projects.outages.Outages.of(shared)?
+        let both: Vec<projects.outages.Reached> = [projects.outages.Reached { contact: projects.outages.Contact {}, name: "GitHub" } for _ in 0..2]
+        for i in 0..2 { both[i].contact.noted("git", .Away("no route to host"), .None, at(0)) }
+        assert o.look(shared, both, at(0))?.is_empty() // it can be over in a moment
+        for i in 0..2 { both[i].contact.noted("git", .Away("no route to host"), .None, at(11)) }
+        assert o.look(shared, both, at(11))?.len() == 1 && o.look(shared, both, at(11))?.is_empty()
+        assert told(shared)?[0].starts_with("GitHub can't be reached since ")
+        both[0].contact.noted("git", .Yes, .None, at(12))
+        o = projects.outages.Outages.of(shared)? // as after a restart
+        assert o.look(shared, both, at(12))?.is_empty() // the other project still can't
+        both[1].contact.noted("git", .Yes, .None, at(13))
+        assert o.look(shared, both, at(13))? == ["for you: GitHub can be reached again, so everything goes on."]
+        assert o.look(shared, both, at(14))?.is_empty() && told(shared)?.len() == 2
+    }
+}
+
+test "a sign-in that doesn't work is told at once, but not a damaged file" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let shared = store.Store.empty_of(store.shared())?
+        defer shared.close()
+        let o = projects.outages.Outages.of(shared)?
+        let one: Vec<projects.outages.Reached> = [projects.outages.Reached { contact: projects.outages.Contact {}, name: "example.com" }]
+        one[0].contact.noted("api web", .Damaged("the file is damaged"), .Some("GitHub"), at(0))
+        assert o.look(shared, one, at(0))?.is_empty()
+        one[0].contact.noted("git web", .SignIn("the token has expired"), .Some("GitHub"), at(1))
+        assert o.look(shared, one, at(1))?[0].starts_with("for you: The sign-in for GitHub doesn't work: the token has expired. Until then")
+    }
+}
+
+// ---- letters and #help ----------------------------------------------------------------------------------------------
+
+const TOKEN: str = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz"
+
+priv fn post(text: str) -> chat.Given {
+    .Post(chat.Post { id: "1", author: "human", place: core.Place { channel: .Some("help") }, text: text.clone(), replaces: .Some(4) })
+}
+
+test "[R2.1-10] no letter has a token in it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            projects.help.leave(home, post("Use this one please: $TOKEN for claude"))?
+            let there = projects.help.coming(home)?
+            assert there.len() == 1 && there[0].taken_out && there[0].given == post("Use this one please: ••• for claude")
+            assert !std.sys.Fs.read_text(there[0].file)?.contains(TOKEN)
+        }?
+    }
+}
+
+/// Each file that is saved, also the temporary one before it.
+layer sys.Points.Reads(folder: str): sys.Points needs { sys.Linux, std.sys.Fs } {
+    fn reached(_name: str) -> () {
+        for name in sys.all_in(folder) { assert !(sys.read_text(std.path.join(folder, name)) ?? "").contains(TOKEN) }
+        sys.write("$folder-seen", std.bytes.of_str(std.text.join(sys.all_in(folder), "\n"))) ?? ()
+    }
+}
+
+test "[R2.1-10] at no moment is a token in a file" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            provide { sys.Points.Reads("$folder/home") } {
+                let home = sys.Home.new("$folder/home", "default")?
+                projects.help.leave(home, post("Use this one please: $TOKEN for claude"))?
+                assert !sys.read_text("$folder/home-seen")?.is_empty()
+            }
+        }?
+    }
+}
+
+test "every letter comes out as it went in, in their order" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            let all: Vec<chat.Given> = [
+                post("Zwei \"Zeilen\"\n🙂")
+                .React(chat.React { id: "3", author: "human", message: 5, emoji: "👍" })
+                .Seen(chat.Seen { id: "2", place: core.Place { channel: .Some("dev"), thread: .Some(3) }, until: 9 })
+                .Post(chat.Post { id: "0", author: "human", place: core.Place.on(7), text: "Hello" })
+            ]
+            for one in all { projects.help.leave(home, one)? }
+            assert [one.given.clone() for one in projects.help.coming(home)?] == all
+            // one that isn't finished isn't read
+            sys.write("${home.help_letters()}/.half-1", std.bytes.of_str("{\"text\": \"He"))?
+            assert projects.help.coming(home)?.len() == 4
+            assert sys.there(projects.help.coming(home)?[0].file)?.mode & 0o777 == 0o600
+        }?
+    }
+}
+
+test "letters keep their order, whatever the clock does" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            sys.write_whole("$folder/99999999999999999-0.json", std.bytes.of_str("{}"), 0o600)?
+            sys.write_whole("$folder/09000000000000000000-0.json", std.bytes.of_str("{\"id\": \"0\", \"what\": {}}"), 0o600)?
+            sys.remove_file("$folder/99999999999999999-0.json")?
+            for id in ["c", "b", "a"] { projects.letters.put(folder, "{}", id)? }
+            assert [one.id.clone() for one in projects.letters.read(folder)?] == ["0", "c", "b", "a"]
+            assert projects.letters.read("$folder/none")?.is_empty()
+            // the swarm can take one in while a command looks at them: its name is there, and nothing behind it
+            sys.make_link("$folder/taken", "$folder/00000000000000000001-9.json")?
+            assert sys.names_in(folder)?.contains("00000000000000000001-9.json") && projects.letters.read(folder)?.len() == 4
+        }?
+    }
+}
+
+test "[R3.1-4] [R11.2-6] without an account code answers, once" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, shared =>
+            assert projects.help.says_that_none_is_connected(home, both(), shared, at(0))?.is_none()
+            home.remove_sign_ins(["claude"])?
+            let said = projects.help.says_that_none_is_connected(home, both(), shared, at(0))? ?? ""
+            assert said.contains("Run `swarmcafe login claude` or `swarmcafe login scripted` in a terminal of the machine")
+            assert projects.help.says_that_none_is_connected(home, both(), shared, at(1))?.is_none()
+        }?
+    }
+}
+
+priv fn both() -> Vec<projects.providers.Provider> { tests.settings.both() }
+
+test "[R2.1-10] it knows which accounts cannot be used" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        with_account() { home, _ =>
+            let used: Vec<(str, str)> = [("claude", "used up since 09:00")]
+            let said = projects.help.accounts(home, both(), used, [("GitHub", "expired")])?
+            assert said.lines() == [
+                "- claude: used up since 09:00, so everybody who works with it is halted. The owner signs in again with `swarmcafe login claude`, or loads it up. It also goes on by itself when the limit resets"
+                "- scripted: not connected. The owner signs in with `swarmcafe login scripted`"
+                "- github: not connected. It's only needed for projects on GitHub: `swarmcafe login github`"
+                "- the sign-in for GitHub doesn't work now: expired"
+            ]
+            home.save_sign_in("github:acme", "agreed")?
+            let now = projects.help.accounts(home, both(), [], [])?
+            assert now.contains("- claude: connected\n") && now.ends_with("- github:acme: connected") && !now.contains("agreed")
+        }?
+    }
+}
+
+// ---- archiving and the backup ---------------------------------------------------------------------------------------
+
+test "the caches of an archived project go, and the rest stays" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            let shop = sys.Home.new(folder, "default")?.project("shop")
+            for one in [shop.caches(), shop.agents(), shop.worktrees(), shop.importing().caches(), shop.importing().repo()] {
+                sys.write_whole("$one/a/file", [1], 0o600)?
+            }
+            projects.archive.tidy(shop)?
+            projects.archive.tidy(shop)? // again, it changes nothing
+            assert !sys.exists(shop.caches()) && !sys.exists(shop.agents()) && !sys.exists(shop.importing().caches())
+            assert sys.exists("${shop.worktrees()}/a/file") && sys.exists("${shop.importing().repo()}/a/file")
+        }?
+    }
+}
+
+test "nothing is left, but what a link leads to" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            let shop = home.project("shop")
+            for one in [shop.runs(), home.project("api").runs(), "$folder/aside"] { sys.write_whole("$one/mine", [1], 0o600)? }
+            sys.make_link("projects/shop/runs", "${home.folder()}/runs")? // as a namespace from before has them
+            sys.make_link("projects/api/runs", "${home.folder()}/gates")?
+            sys.make_link("$folder/aside", "${shop.folder()}/a link")?
+            projects.archive.delete(shop)?
+            assert !sys.exists(shop.folder()) && !sys.exists("${home.folder()}/runs")
+            assert sys.exists("${home.folder()}/gates") && sys.exists("${home.project("api").runs()}/mine")
+            assert sys.exists("$folder/aside/mine")
+        }?
+    }
+}
+
+test "only what is noted down about this project goes, and nothing while somebody has the slot" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            let notes: Vec<(str, str)> = [
+                ("check/1", "default, shop, task 3"), ("check/2", "default, shop, task 3")
+                ("verify/1", "another, shop, task 3"), ("verify/2", "default, shop-2, task 3")
+            ]
+            for (slot, text) in notes {
+                sys.write_whole(std.path.join(home.slots(), "$slot.lock"), [], 0o600)?
+                sys.write_whole(std.path.join(home.holders(), "$slot.holder"), std.bytes.of_str(text), 0o600)?
+            }
+            // killed while it was written
+            sys.write_whole(std.path.join(home.holders(), "check/.1.holder-12-34"), std.bytes.of_str("default, shop, task 2"), 0o600)?
+            let shop = home.project("shop")
+            if sys.Lock.take(std.path.join(home.slots(), "check/1.lock"), false)? is .Some(lock) {
+                defer lock.release()
+                run.forget_holders(shop)?
+            }
+            let left = [one.clone() for one in sys.all_in(home.holders()) if one.contains("holder")]
+            left.sort()
+            assert left == ["check/.1.holder-12-34", "check/1.holder", "verify/1.holder", "verify/2.holder"]
+            run.forget_holders(shop)?
+            assert !(sys.all_in(home.holders()).any { one => one.starts_with("check/") && one.contains("holder") })
+        }?
+    }
+}
+
+test "a folder that is a link is left alone" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("sharing") { folder =>
+            let shop = sys.Home.new(folder, "default")?.project("shop")
+            sys.write_whole("$folder/aside/swarm.db", [1], 0o600)?
+            sys.make_folders("${shop.of.folder()}/projects")?
+            sys.make_link("$folder/aside", shop.folder())?
+            let why = try {
+                projects.archive.delete(shop)?
+                ""
+            } catch { projects.archive.LeftAlone { why } => why, _ => ? }
+            assert why.contains("is a link, and what it leads to is left alone") && sys.exists("$folder/aside/swarm.db")
+        }?
+    }
+}
+
+test "no text about the backup has a token of its address in it" {
+    let token = "verysecret"
+    for address in [
+        "https://example.com/x.git?private_token=$token", "https://$token@example.com/x", "https://me:$token@example.com/x"
+        "https://me:a/$token@example.com/x", "https://me:a?$token@example.com/x", "ssh://me:$token@example.com/x", "https://example.com/x#$token"
+    ] {
+        assert !projects.backup.named(address).contains(token)
+        assert !projects.backup.refused(address, "fatal: repository '$address' not found").contains(token)
+        let failed = projects.backup.without(address, "The settings couldn't be pushed to $address: fatal: '$address' not found")
+        assert !failed.contains(token) && failed.contains("couldn't be pushed to ") && failed.contains("example.com")
+    }
+    let plain = "ssh://git@example.com/x.git"
+    assert projects.backup.named(plain) == "Every change of the settings is pushed to $plain. That one has to be private."
+}

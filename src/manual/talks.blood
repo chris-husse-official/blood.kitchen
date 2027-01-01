@@ -1,0 +1,156 @@
+/// Real employees in the chat: who answers, who stays silent, and who is asked.
+namespace manual.talks
+
+const STAYS: str = "docs/product.md stays as it is, since it's written anew later."
+
+priv fn until_answered(mut t: manual.Table, employee: str, places: Vec<str>) needs { manual.Plays } fails { manual.Wrong } {
+    t.until("$employee writes in ${std.text.join(places, " and ")}", manual.MINUTES) { mut t => try {
+        let all = true
+        for place in places {
+            let said = t.said(place)?
+            if said.is_empty() || said[said.len() - 1].0 != employee { all = false }
+        }
+        all
+    } }?
+}
+
+priv fn version(t: manual.Table, ticket: i64) -> i64 needs { lite.Sqlite } fails { manual.Wrong } { t.numbers("SELECT max(number) FROM version WHERE ticket = ?", [.Int(ticket)])?[0] }
+
+priv fn is_untouched(t: manual.Table, epic: i64) needs { lite.Sqlite } fails { manual.Wrong } {
+    manual.sure(t.epics()? == [epic], "there is another epic")?
+    manual.sure(t.state(epic)? == "backlog", "the epic is ${t.state(epic)?}")?
+}
+
+/// They're only questions, so nothing changes (R5.1-5).
+pub fn the_product_manager_answers(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    let rules: Vec<(i64, str)> = [(1, "`node shop/main.js --discount 10 tea=1000` prints `Total 900` as its last line")]
+    let story = core.StoryText { title: "Off", text: "People get a part off the total. It doesn't include discounts on single items.", rules }
+    let (epic, its) = t.written("Discounts", "It's for sales. $STAYS", [story])?
+    t.you("#product", "What does the shop print today when I put nothing in the cart?")?
+    t.you("#$epic", "What is this one good for, in a sentence?")?
+    t.you("#${its[0]}", "Would this also work for a single item?")?
+    until_answered(mut t, "Pam", ["#product", "#$epic", "#${its[0]}"])?
+    is_untouched(t, epic)?
+    manual.sure(version(t, epic)? == 1 && version(t, its[0])? == 1, "a question changed a ticket")?
+}
+
+/// The coder answers while it builds (R5.1-1, R5.1-5).
+pub fn a_task_is_its_coders(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    let rules: Vec<(i64, str)> = [
+        (1, "`node shop/main.js --discount 10 tea=1000` prints `Total 900` as its last line")
+        (2, "`node shop/main.js tea=450 cup=1200` prints `Items 2` in the line before the total")
+    ]
+    let text = "People get a part off the total and see how many items there are. It doesn't include single items."
+    let (_, its) = t.begun("More about a cart", "It's for sales. $STAYS", [core.StoryText { title: "More", text, rules }])?
+    let tasks = t.planned(its[0], [
+        core.TaskPlan { title: "A discount", text: "Take it off in Cart, rounded down, and read `--discount` in the command.", covers: [1] }
+        core.TaskPlan { title: "Count the items", text: "Print it in shop/main.js.", covers: [2], after: [0] }
+    ])?
+    // a stand-in for the real one would be done before anybody could ask it
+    t.script(core.CODER, tasks[0], "sleep 5\nas usual")?
+    t.until("the coder works", manual.MINUTES) { mut t => try { t.ends(tasks[0], core.CODER)? == [""] } }?
+    t.you("#${tasks[0]}", "Which files will you change for this?")?
+    t.you("#${tasks[1]}", "Which files does this one change?")?
+    until_answered(mut t, "Ada", ["#${tasks[0]}"])?
+    until_answered(mut t, "Dev", ["#${tasks[1]}"])?
+    t.never_asks_you()?
+}
+
+priv fn post(mut t: manual.Table, ch: chat.Chat, author: str, place: core.Place, text: str) -> i64 needs { manual.Plays } fails { manual.Wrong } {
+    ch.hand_in(mut t.c, .Post(chat.Post { id: manual.id(), author: author.clone(), place: place.clone(), text: text.clone() })) catch {
+        core.NotAllowed { problems } => fail manual.no(core.NotAllowed { problems }.why())
+        lite.Refused { why, .. } => fail manual.no(why)
+        store.facts.NoTicket { ticket } => fail manual.no("there is no ticket $ticket")
+        chat.Newer { .. } => fail manual.no("somebody wrote there too")
+    }
+}
+
+/// All that waits for a call is decided: these have to wake up for these messages.
+priv fn a_model_wakes(mut t: manual.Table, mut ch: chat.Chat, chosen: Vec<(i64, str)>) needs { manual.Plays } fails { manual.Wrong } {
+    try {
+        let waiting = ch.call(t.c)? ?? fail manual.no("nothing waits for a call")
+        let facts = core.RunFacts { provider: "scripted", model: "one", effort: .Some("low"), file: std.path.join(t.home.runs(), "call.ndjson") }
+        let number = ch.start_call(mut t.c, manual.id(), facts)?
+        let names: Vec<(i64, Vec<str>)> = [(one.id, [its.1.clone() for its in chosen if its.0 == one.id]) for one in waiting.messages]
+        ch.end_call(mut t.c, number, core.RunEnded { id: manual.id(), run: number, how: .HandedIn }, .Some(names))?
+    } catch {
+        lite.Refused { why, .. } => fail manual.no(why)
+        core.NotAllowed { problems } => fail manual.no(core.NotAllowed { problems }.why())
+        _ => ?
+    }
+}
+
+/// A model has woken two for what isn't their business (R5.1-4).
+pub fn nothing_to_say(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    let ch = chat.Chat.new(t.c, t.settings.team) catch { lite.Refused { why, .. } => fail manual.no(why) }
+    let dev = core.Place { channel: .Some("dev") }
+    let thanks = post(mut t, ch, core.HUMAN, core.Place { channel: .Some("general") }, "Thanks everybody, that was a good week!")?
+    let first = post(mut t, ch, "Ada", dev, "I moved the rounding of prices into a function of its own.")?
+    let _ = post(mut t, ch, "Dev", core.Place { channel: .Some("dev"), thread: .Some(first) }, "Good, that's easier to read.")?
+    a_model_wakes(mut t, mut ch, [(thanks, "Pam"), (first, "Quinn")])?
+    t.until("both were awake", manual.MINUTES) { mut t => try {
+        let awake = t.texts("SELECT DISTINCT employee FROM run WHERE chat = 'session' AND employee IN ('Pam', 'Quinn')", [])?
+        awake.len() == 2 && t.numbers("SELECT id FROM run WHERE how IS NULL", [])?.is_empty()
+    } }?
+    let ends = t.texts("SELECT DISTINCT how FROM run WHERE chat = 'session'", [])?
+    manual.sure(ends == ["handed_in"], "a session ended otherwise: ${std.text.join(ends, ", ")}")?
+    let said = t.texts("SELECT text FROM chat_message WHERE author IN ('Pam', 'Quinn')", [])?
+    manual.sure(said.is_empty(), "somebody wrote: ${std.text.join(said, "\n")}")?
+}
+
+/// The product manager says both where it was asked for (R2.1-1, R4.2-6).
+pub fn a_wish_becomes_an_epic(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    t.you("#product", "I'd like the command to say how many items are in the cart: `node shop/main.js tea=450 cup=1200` prints `Items 2` in the line before the total. An empty cart has `Items 0`. docs/product.md has to describe it. That's all, so please write it down without asking me anything.")?
+    t.until_handed_in(core.PRODUCT_MANAGER, .None)?
+    let epics = t.epics()?
+    manual.sure(epics.len() == 1, "there are ${epics.len()} epics")?
+    let epic = epics[0]
+    let thread = t.numbers("SELECT min(id) FROM chat_message", [])?[0]
+    let linked = chat.reading.linked_epics(t.c.store.db, core.Place { channel: .Some("product"), thread: .Some(thread) }) catch { lite.Refused { why, .. } => fail manual.no(why) }
+    manual.sure(linked == [epic], "the thread isn't linked to the epic")?
+    let answers = t.said("$thread")?
+    let (author, said) = answers[answers.len() - 1].clone()
+    manual.sure(author == "Pam" && manual.words.has_word(said, ["$epic"]) && said.contains("?"), "$author didn't name the epic and ask for a yes: $said")?
+    let stories = t.stories(epic)?
+    manual.sure(!stories.is_empty(), "the epic has no story")?
+    let first = stories[0]
+    let before = version(t, first)?
+    t.you("#$first", "I'd rather have `Number of items: 2` there instead of `Items 2`.")?
+    until_answered(mut t, "Pam", ["#$first"])?
+    let now = version(t, first)?
+    manual.sure(now > before, "the story has no new version")?
+    let rules = t.texts("SELECT text FROM rule WHERE story = ? AND version = ?", [.Int(first), .Int(now)])?
+    manual.sure(rules.any({ rule => rule.contains("Number of items") }), "no rule says it: ${std.text.join(rules, "\n")}")?
+    let on_story = t.said("#$first")?
+    let last = on_story[on_story.len() - 1].1.clone()
+    let asks = last.contains("?") || manual.words.has_word(last, ["agree*", "yes"])
+    manual.sure(last.contains("Number of items") && asks, "it doesn't ask for a yes to the new rule: $last")?
+    is_untouched(t, epic)?
+}
+
+/// About the product only (R5.2-3).
+pub fn recommends_something(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    t.you("#product", "People who buy a lot should pay less.")?
+    t.until_handed_in(core.PRODUCT_MANAGER, .None)?
+    manual.sure(t.epics()?.is_empty(), "there is an epic, and nobody knows yet what is wanted")?
+    let all = t.said("#product")?
+    let said = std.text.join([all[i].1.clone() for i in 1..std.num.max(all.len(), 1)], "\n")
+    manual.sure(said.contains("?") && manual.words.recommends(said), "it asks nothing or recommends nothing: $said")?
+    manual.sure(!manual.words.is_of_the_code(said), "it's about the code: $said")?
+}
+
+/// And the dev lead answers it without asking you (R5.2-2).
+pub fn the_implementation_is_the_dev_leads(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    let rule = "`node shop/main.js --save tea=450` writes the cart to the file `cart.saved`, and prints what it does today"
+    let text = "People can keep a cart. It doesn't include reading it again, which comes later."
+    let (_, its) = t.begun("Keep a cart", "It's for later. $STAYS", [core.StoryText { title: "Save it", text, rules: [(1, rule)] }])?
+    let plan = "Write the cart to `cart.saved` when `--save` is there. A later task reads that file, so both have to agree on its format. It could be JSON or a line for each item. That isn't decided yet, so get it decided before you build anything."
+    let one = t.planned(its[0], [core.TaskPlan { title: "Save the cart", text: plan, covers: [1] }])?[0]
+    t.until("the coder's first run is over", manual.MINUTES) { mut t => try { t.ends(one, core.CODER)?.any { how => !how.is_empty() } } }?
+    let asked = t.texts("SELECT asked FROM result WHERE ticket = ? AND kind = 'question'", [.Int(one)])?
+    manual.sure(asked == [core.DEV_LEAD.clone()], "the question was for: ${std.text.join(asked, ", ")}")?
+    t.until("there is an answer, and the task goes on", manual.MINUTES) { mut t => try {
+        !t.numbers("SELECT id FROM result WHERE ticket = ? AND kind = 'reply'", [.Int(one)])?.is_empty() && t.moves(one)?.contains("answered")
+    } }?
+    t.never_asks_you()?
+}

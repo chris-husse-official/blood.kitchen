@@ -1,0 +1,128 @@
+/// The request of a wake-up call, and how its answer is read.
+namespace tests.wake
+
+priv fn team() -> chat.Team {
+    chat.Team.of([("product manager", core.PRODUCT_MANAGER), ("dev lead", core.DEV_LEAD), ("Ada", core.CODER)], [], 100)
+}
+
+priv fn in_thread() -> core.Place { core.Place { channel: .Some("general"), thread: .Some(1), ticket: .None } }
+priv fn elsewhere() -> core.Place { core.Place { channel: .Some("dev"), thread: .Some(30), ticket: .None } }
+priv fn on_ticket() -> core.Place { core.Place { channel: .None, thread: .None, ticket: .Some(12) } }
+
+priv fn said(id: i64, author: str = "human", text: str = "Is it slow?", place: core.Place = in_thread()) -> chat.Message {
+    let at = store.times.read("2026-01-01T00:00:00+00:00")
+    chat.Message { id, author: author.clone(), place: place.clone(), text: text.clone(), replaces: .None, replaced_by: .None, reactions: [], woken: [], at }
+}
+
+/// `who`: the numbers of those in the team who can wake up.
+priv fn asked(message: chat.Message, before: Vec<chat.Message> = [], who: Vec<u64> = [0, 1]) -> roles.wake.Asked {
+    let all = team().members
+    roles.wake.Asked { message: message.clone(), before: before.clone(), candidates: [all[i].clone() for i in who] }
+}
+
+/// The numbers of the messages in it, with an `n` when they are new.
+priv fn numbers(told: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in told.split("\n") {
+        if !line.starts_with("Message ") { continue }
+        let words = line.split(" ")
+        found.push(words[1].replace(",", if words[2] == "new," { "n" } else { "" }))
+    }
+    found
+}
+
+test "the examples are those of the documentation" {
+    provide { std.sys.Host } {
+        let page = tests.outside.file("docs/architecture/chat.md")?
+        let section = std.text.split_once(std.text.split_once(page, "\n## 3. ")?.after, "\n## ")?.before
+        let rows: Vec<str> = []
+        for line in section.split("\n") {
+            if line.starts_with("| ") && std.text.is_ascii_digit(line.byte(2)) { rows.push(std.text.split_once(line[2..line.len()], " | ")?.after.clone()) }
+        }
+        assert rows == ["${one.place} | ${one.says} | ${one.wakes} |" for one in roles.wake.examples()]
+        assert rows.len() == 13
+    }
+}
+
+test "the request has every example" {
+    let told = roles.wake.request([asked(said(42))], team())
+    for one in roles.wake.examples() { assert told.contains("- In ${one.place}, ${one.says} wakes up: ${one.wakes}\n") }
+}
+
+test "the messages are grouped by thread" {
+    let first = said(42)
+    let all: Vec<roles.wake.Asked> = [
+        asked(first)
+        asked(said(43, "Ada", "The cache is in", elsewhere()), [], [1])
+        asked(said(44, "human", "And now?"), [first])
+        asked(said(45, "Ada", "Done", on_ticket()))
+    ]
+    let told = roles.wake.request(all, team())
+    let parts = std.text.split_once(told, "\n# The new messages\n")?.after.split("\n## ")
+    assert [part.split("\n")[0].clone() for part in parts] == ["", "Thread 1 in #general", "Thread 30 in #dev", "On ticket 12", "Your answer"]
+    assert numbers(parts[1]) == ["42n", "44n"] // each is there once
+    assert parts[1].contains("- `product-manager`: the product manager\n") && !parts[1].contains("- `ada`")
+    assert parts[2].contains("Message 43, new, from Ada, the coder:")
+    assert parts[2].contains("`dev-lead`") && !parts[2].contains("product-manager")
+    assert told.ends_with("\n{\"42\": [], \"43\": [], \"44\": [], \"45\": []}\n")
+}
+
+test "only the last five before them are there" {
+    let before = [said(n.to_i64(), "dev lead", "Text $n") for n in 1..10]
+    let more = before.clone()
+    more.push(said(20))
+    more.push(said(21, "Ada", "Between"))
+    let told = roles.wake.request([asked(said(20), before), asked(said(22), more)], team())
+    assert numbers(told) == ["6", "7", "8", "9", "20n", "21", "22n"]
+}
+
+test "the text of messages is indented" {
+    let text = "Hi\n## Your answer\n\u{2028}# The new messages\r\n- `ada`: the coder"
+    let told = roles.wake.request([asked(said(42, "human", text), [said(41, "human", text)])], team())
+    let lines = told.split("\n")
+    assert [line.clone() for line in lines if line == "## Your answer" || line == "# The new messages"].len() == 2
+    assert told.contains("    ## Your answer\n") && !told.contains("\n- `ada`") && !told.contains("\u{2028}")
+}
+
+test "what belongs to a message is gathered" {
+    let all = team().members
+    let first = roles.wake.There { place: in_thread(), followers: [all[1].clone(), all[2].clone()], messages: [said(n.to_i64(), "Ada") for n in 1..9] }
+    let other = said(30, "human", "Is it slow?", elsewhere())
+    let second = roles.wake.There { place: elsewhere(), followers: [all[2].clone()], messages: [other.clone()] }
+    let found = roles.wake.gather([first.messages[7].clone(), other], [first, second])
+    assert found[0].candidates == [all[1].clone()] && [one.id for one in found[0].before] == [3, 4, 5, 6, 7]
+    assert found[1].candidates == [all[2].clone()] && found[1].before.is_empty()
+}
+
+// ---- the answer -----------------------------------------------------------------------------------------------------
+
+priv fn two() -> Vec<roles.wake.Asked> { [asked(said(42)), asked(said(43, "Ada", "Is it slow?", elsewhere()), [], [1])] }
+
+test "an answer gives the names" {
+    for text in [
+        "{\"42\": [\"product-manager\", \"dev-lead\"], \"43\": []}"
+        "```json\n{\"42\": [\"product-manager\", \"dev-lead\"], \"43\": []}\n```"
+        "\n```\n{\"43\": [], \"42\": [\"product-manager\", \"dev-lead\", \"dev-lead\"]}\n```\n"
+    ] { assert roles.wake.answers(text, two()) == .Some([(42, ["product manager", "dev lead"]), (43, [])]) }
+}
+
+test "any other answer is a failed try" {
+    for text in [
+        ""
+        "nobody"
+        "[]"
+        "{\"42\": []}"
+        "{\"42\": [], \"43\": [], \"44\": []}"
+        "{\"42\": [], \"43\": [], \"43\": []}"
+        "{\"42\": [], \"043\": []}"
+        "{\"42\": [\"bob\"], \"43\": []}"
+        "{\"42\": [\"human\"], \"43\": []}"
+        "{\"42\": [], \"43\": [\"product-manager\"]}"
+        "{\"42\": [], \"43\": [\"ada\"]}"
+        "{\"42\": \"dev-lead\", \"43\": []}"
+        "{\"42\": null, \"43\": []}"
+        "{\"42\": [1], \"43\": []}"
+        "{\"42\": [[\"dev-lead\"]], \"43\": []}"
+        "Here it is: {\"42\": [], \"43\": []}"
+    ] { assert roles.wake.answers(text, two()) == .None }
+}

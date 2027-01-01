@@ -1,0 +1,1172 @@
+/// Goes through the loops of all projects, and does what they share.
+///
+/// Its thread is the only one that uses the shared database and the loops. So whatever waits for a network, for Docker or
+/// for many files to be removed is a `Job`: it's done beside the loop, and `Projects.hears` gets what came of it. So one
+/// project never holds up the others. An error in the loop of one project ends only that one, and `#help` says so. The
+/// shared database knows the state of each project, and the settings which projects there are.
+namespace outer.loop
+
+const FAILED: str = "import_failed " // how the key of what you're told about one begins
+const DELETED: str = "deleted " // and of one that is gone
+const FIRST: i64 = 5 * 1000000000 // ns before a project that can't start is tried again. Each pause is twice the last one
+const LONGEST: i64 = 300 * 1000000000
+
+/// A project that can't start now.
+struct Out {
+    why: outer.starting.KeepsOut
+    /// So that `Outages` hears of the services.
+    contact: projects.outages.Contact = projects.outages.Contact {}
+    /// What was saved of the sign-ins when it was tried last.
+    sign_ins: Option<(u64, i64)>
+    pause: i64 = FIRST
+    /// When it's tried again.
+    due: i64 = 0
+}
+
+struct Importing { i: outer.importing.Import, job: Option<u64> = .None }
+
+/// Use `Projects.new`.
+pub struct Projects {
+    pub home: sys.Home
+    pub looks: outer.looking.Looks
+    pub settings: projects.settings.Shared
+    /// The way to the shared database, also for the assistant.
+    pub desk: std.sync.Shared<run.Desk>
+    holder: str
+    chain: store.Chain
+    turns: projects.turns.Turns
+    outages: projects.outages.Outages
+    backup: outer.backup.Backup
+    imports: Map<str, Importing> = Map.new()
+    /// And what you're told, once nothing of the project runs.
+    saving: Map<str, (outer.importing.Import, str)> = Map.new()
+    /// Imports that wait for your answer to this message, by its key.
+    asked_you: Map<str, str> = Map.new()
+    /// The projects that have a loop, and whether that only ends what runs. What comes after that is up to the project's
+    /// state.
+    open: Map<str, bool> = Map.new()
+    out: Map<str, Out> = Map.new()
+    /// Those that weren't tried yet. None: you know that all were.
+    starting: Option<Set<str>> = .Some(Set.new())
+    /// Those with a loop that were archived, until what runs has ended.
+    finishing: Set<str> = Set.new()
+    /// What is done beside the loop, or waits for that, in order.
+    beside: Vec<Job> = []
+    number: u64 = 0
+    /// What came of it, and hasn't been looked at.
+    came: Vec<(u64, Came)> = []
+    /// So whoever says something says which project it's about.
+    several: bool = false
+    /// Somebody has started a coder or an epic, so others may be next.
+    pub took_turn: bool = false
+}
+
+// ---- what is done beside the loop -----------------------------------------------------------------------------------
+
+pub enum What {
+    Start { before: Option<outer.starting.KeepsOut>, sign_ins: Option<(u64, i64)>, only_finishes: bool }
+    /// Whether an archived project's remotes can be used.
+    AskRemotes { asked: Vec<projects.adding.Asked>, others: Vec<projects.adding.Known>, since: str }
+    Tidy
+    Delete { settings: repo.SettingsRepository, since: str, remotes: str }
+    /// What was asked for isn't added. `new`: so the project goes too.
+    TakeAway { settings: repo.SettingsRepository, new: bool }
+    Save { i: outer.importing.Import, text: str }
+    Work(outer.importing.Import)
+    Push(repo.SettingsRepository)
+    Small(projects.accounts.Small)
+    Answer(outer.answering.Session)
+    /// Whoever was at work isn't needed any more, and nothing comes in its place.
+    Nothing
+}
+
+/// One after the other in each `lane`, and of the last one there `Projects` uses what came of it.
+pub struct Job { pub number: u64, lane: str, pub project: str, pub stop: sys.Stop, pub what: What, begun: bool = false, has_ended: bool = false }
+
+pub enum Came {
+    Started(Result<outer.starting.Ready, outer.starting.NotReady>)
+    /// Why not, if it went wrong.
+    Went(Option<str>)
+    Worked(outer.importing.Import)
+    NotSaved(outer.importing.NotSaved)
+    Answered(projects.accounts.Answer)
+    /// The assistant.
+    Ended(run.alone.Done)
+}
+
+/// What a job knows of the loop.
+pub struct Beside { looks: outer.looking.Looks, holder: str, chain: store.Chain, several: bool }
+
+pub bundle Does = { outer.starting.Starts, outer.removing.Removes, outer.importing.Works, outer.requests.Small, outer.answering.Answers }
+
+pub fn Projects.for_jobs(p: Projects) -> Beside { Beside { looks: p.looks.clone(), holder: p.holder.clone(), chain: p.chain.clone(), several: p.several } }
+
+/// In any thread. It can take long, but not after its `stop` is set.
+pub fn Job.done(j: Job, b: Beside, desk: std.sync.Shared<run.Desk>) -> Came needs { Does } {
+    let project = b.looks.home.project(j.project)
+    match j.what {
+        .Start { before, .. } => {
+            let looks = b.looks.until(j.stop)
+            let its = outer.starting.Start { looks, project, holder: b.holder.clone(), chain: b.chain.clone(), before: before.clone(), stop: j.stop, several: b.several }
+            .Started(try its.ready())
+        }
+        .AskRemotes { asked, others, .. } => provide { projects.adding.Reach.Online(b.looks.until(j.stop).network) } {
+            try {
+                let _ = projects.adding.try_out(asked, others)?
+                Came.Went(.None)
+            } catch { cannot => .Went(.Some(cannot.said())) }
+        }
+        .Tidy => went(try outer.removing.tidy(project))
+        .Delete { settings, .. } => went(try outer.removing.delete(project, settings))
+        .TakeAway { settings, new } => went(if new { try outer.removing.delete(project, settings) } else { try thrown_away(project) })
+        .Save { i, .. } => match try outer.importing.Works.save(i) {
+            .Ok(_) => .Went(.None)
+            .Err(why) => .NotSaved(why.clone())
+        }
+        .Work(i) => .Worked(outer.importing.Works.work(i, j.stop))
+        .Push(settings) => .Went(outer.backup.push(settings))
+        .Small(small) => .Answered(outer.requests.Small.ask(small, j.stop))
+        .Answer(session) => .Ended(outer.answering.Answers.answer(session, desk, j.stop))
+        .Nothing => .Went(.None)
+    }
+}
+
+priv fn went(how: Result<(), outer.removing.CannotRemove>) -> Came { .Went(if how is .Err(one) { .Some(one.why.clone()) } else { .None }) }
+
+/// What an import has of its own.
+priv fn thrown_away(project: sys.ProjectHome) needs { sys.Linux, sys.Points } fails { outer.removing.CannotRemove } {
+    let its = project.importing()
+    try {
+        its.remove_leftover()?
+        its.throw_away()?
+        its.remove_leftover()?
+    } catch { std.sys.IoError { path, kind } => fail outer.removing.CannotRemove { why: "$path: $kind" } }
+}
+
+priv fn of_project(name: str) -> str { "project $name" }
+
+priv fn of_import(name: str) -> str { "import $name" }
+
+const OF_BACKUP: str = "backup"
+const OF_HELP: str = "help"
+
+/// After what is still done in this lane. Nobody needs that any more, so it's told to end.
+priv fn Projects.does(mut p: Projects, lane: str, name: str, move what: What) -> u64 needs { sys.Linux } {
+    for one in p.beside { if one.lane == lane { one.stop.set() } }
+    p.number += 1
+    p.beside.push(Job { number: p.number, lane: lane.clone(), project: name.clone(), stop: sys.Stop.new(), what })
+    p.number
+}
+
+/// What is done for this project isn't needed any more.
+priv fn Projects.forget_beside(mut p: Projects, name: str) needs { sys.Linux } {
+    if p.is_beside(of_project(name)) { let _ = p.does(of_project(name), name, .Nothing) }
+}
+
+priv fn Projects.is_beside(p: Projects, lane: str) -> bool { p.beside.any { one => one.lane == lane } }
+
+/// Those that can begin now. Somebody has to do each of them, and to tell `hears` what came of it.
+pub fn Projects.begin(mut p: Projects) -> Vec<Job> {
+    let (now, busy): (Vec<Job>, Vec<str>) = ([], [])
+    for i in 0..p.beside.len() {
+        let one: view Job = p.beside[i]
+        let lane = one.lane.clone()
+        let removes = one.what is .Tidy | .Delete { .. } | .TakeAway { .. } // it waits until nothing of an import is at work there
+        let goes = !one.begun && !busy.contains(lane) && !(removes && p.is_beside(of_import(one.project)))
+        busy.push(lane)
+        if goes {
+            p.beside[i].begun = true
+            now.push(p.beside[i].clone())
+        }
+    }
+    now
+}
+
+/// What came of a job. The next `tick` uses it.
+pub fn Projects.hears(mut p: Projects, job: u64, came: Came) { p.came.push((job, came.clone())) }
+
+/// Nothing is done beside the loop, and nothing will be at once.
+pub fn Projects.is_quiet(p: Projects) -> bool {
+    for name in p.imports.keys_view() { if p.imports.get_cloned(name) is .Some(one) && one.i.waits.is_none() { return false } }
+    p.beside.is_empty() && p.saving.is_empty()
+}
+
+/// All that is done beside the loop is for one of these.
+pub fn Projects.waits_only_for(p: Projects, names: Vec<str>) -> bool { !(p.beside.any { one => !names.contains(one.project) }) && p.came.is_empty() }
+
+priv fn Projects.look_beside(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    let came = std.mem.take(mut p.came)
+    for one in came {
+        let .Some(job) = p.beside.find({ j => j.number == one.0 }) else { continue }
+        p.beside.retain { j => j.number != one.0 }
+        job.stop.close()
+        if !p.is_beside(job.lane) || job.what is .Small(_) { p.goes_on(job, one.1)? }
+    }
+}
+
+// ---- its beginning --------------------------------------------------------------------------------------------------
+
+pub bundle Loops = { outer.starting.Starts, projects.accounts.Connected, outer.Swarms, outer.importing.Works, outer.wishes.Window, std.sys.Env, std.sys.Random }
+
+/// `shared`: the shared database, with its lock. `holder`: what the lock of each database says about this process.
+pub fn Projects.new(looks: outer.looking.Looks, move shared: store.Store, holder: str, chain: store.Chain) -> Projects needs { Loops } fails {
+    projects.settings.Wrong
+    std.sys.IoError
+    lite.Refused
+} {
+    let given = projects.settings.shared_of(looks.home, looks.providers) catch { e => {
+        shared.close()
+        fail e
+    } }
+    let outages = projects.outages.Outages.of(shared) catch { e => {
+        shared.close()
+        fail e
+    } }
+    let its = core.Core.of_help(move shared)?
+    let talk = chat.Chat.new(its, chat.Team.in_help()) catch { e => {
+        its.close()
+        fail e
+    } }
+    Projects {
+        home: looks.home.clone()
+        looks: looks.clone()
+        settings: given
+        desk: std.sync.Shared.new(move run.Desk.new(move its, talk))
+        holder: holder.clone()
+        chain: chain.clone()
+        turns: projects.turns.Turns.of(given.limits.coders, [])
+        outages
+        backup: outer.backup.Backup.new(looks, given.backup)
+    }
+}
+
+pub fn Projects.close(move p: Projects) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    for one in p.beside { one.stop.close() }
+    let Projects { desk, .. } = move p
+    let_go(move desk)
+}
+
+/// Whoever wants something from the shared database.
+pub fn Projects.ask<T>(p: Projects, work: (mut run.Office) -> Result<T, lite.Refused> from { work }) -> T needs { sys.Linux } fails { lite.Refused } {
+    std.sync.Shared.with(p.desk) { d => d.ask(work) }?
+}
+
+/// Gives back a share of it. The last one closes the database.
+pub fn let_go(move desk: std.sync.Shared<run.Desk>) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    std.sync.Shared.release_with(move desk) { move d => d.close().close() }
+}
+
+/// Ends what a killed swarm left behind, and gets each project ready that can work. Before anything else.
+pub fn Projects.recover(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    let _ = run.Docker.clean(run.Whose { swarm: p.home.name.clone() }) catch { run.ContainersFailed { .. } => Vec<str>.new() } // the next start does it
+    let _ = run.machine.Machine { folder: p.home.folder(), base: [] }.clean()
+    for one in p.backup.begin() { p.tell(one.key, one.text)? }
+    p.ask { mut o => try outer.answering.end_what_was_open(mut o) }?
+    let names = p.names()?
+    let known = p.saved()?
+    p.several = names.len() > 1
+    let tries: Set<str> = Set.new()
+    for name in names {
+        let its = known.find { one => one.name == name }
+        let importing = p.home.project(name).importing()
+        let has_failed = sys.exists(importing.failed())
+        let state = if its is .Some(one) { one.state.clone() } else { "" }
+        let why = if its is .Some(one) { one.why.clone() } else { Option<str>.None }
+        if !projects.register.is_closed(state) {
+            let _ = tries.insert(name.clone())
+            // that one is only saved, and before anything of the project runs
+            if sys.exists(importing.done()) && !has_failed { p.imports_it(name)? } else { p.get_ready(name, .None) }
+        } else if state == "archived" {
+            p.rests(name, why == .Some(projects.register.COMES_BACK.clone()))?
+        } else if state == "deleting" {
+            if why is .Some(text) { p.is_not_added(name, text, true)? } else { p.deletes(name)? }
+        } else if has_failed {
+            p.wait_for_you(name)?
+        } else {
+            p.comes_to(name, "importing", .None)?
+            p.imports_it(name)?
+        }
+    }
+    p.starting = .Some(tries)
+}
+
+/// Every project's loop once, and the shared work. False: nothing runs, and nothing can. It never waits.
+pub fn Projects.tick(mut p: Projects) -> bool needs { Loops } fails { lite.Refused } {
+    p.took_turn = false
+    let works = false
+    p.look_at_accounts()?
+    p.do_what_you_asked_for()?
+    for name in p.open_ones() { if p.one_turn(name)? { works = true } }
+    p.try_again()
+    p.look_for_answers()?
+    p.look_beside()?
+    p.go_on_importing()?
+    p.grants()
+    p.answers()?
+    if !p.beside.is_empty() { works = true }
+    p.say_that_it_runs()
+    let (now, reached) = (std.sys.Clock.wall(), p.reached())
+    let outages = p.outages.clone()
+    let lines = p.ask { mut o => try outages.look(o.core.store, reached, now) }?
+    p.outages = outages
+    for line in lines { run.Voice.say(line) }
+    if !p.is_beside(OF_BACKUP) && p.backup.look() is .Some(settings) { let _ = p.does(OF_BACKUP, "", .Push(settings)) }
+    works
+}
+
+/// Ends everything that runs. The caller does so again until it's false: then nothing of any project does. What is done
+/// beside the loop, the next start does again.
+pub fn Projects.stops(mut p: Projects) -> bool needs { Loops } {
+    for one in p.beside { one.stop.set() }
+    let works = false
+    for name in p.open_ones() { if outer.Swarms.halt(name) == .Gone { p.leave(name) } else { works = true } }
+    works
+}
+
+// ---- `#help` --------------------------------------------------------------------------------------------------------
+
+priv fn Projects.has_answered(p: Projects, session: outer.answering.Session, done: run.alone.Done) needs { Loops } fails { lite.Refused } {
+    if p.ask({ mut o => try outer.answering.ends(mut o, session, done) })? is .Some(line) { run.Voice.say(line) }
+}
+
+/// Takes in what you wrote, and lets the assistant answer it.
+priv fn Projects.answers(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    p.takes_in()?
+    if p.is_beside(OF_HELP) { return }
+    let (home, providers, now) = (p.home.clone(), p.looks.providers.clone(), std.sys.Clock.wall())
+    if p.ask({ mut o => try outer.answering.none_is_connected(o, home, providers, now) })? is .Some(line) { run.Voice.say(line) }
+    let (assistant, limit) = (p.settings.assistant.clone(), p.settings.limits.answer)
+    if p.ask({ mut o => try outer.answering.begins(mut o, home, providers, assistant, limit) })? is .Some(session) { let _ = p.does(OF_HELP, "", .Answer(session)) }
+}
+
+priv fn Projects.takes_in(p: Projects) needs { Loops } fails { lite.Refused } {
+    let all = projects.help.coming(p.home) catch {
+        projects.letters.NoLetter { why } => return run.Voice.say(why)
+        std.sys.IoError { path, kind } => return run.Voice.say("$path can't be read: $kind")
+    }
+    for one in all {
+        if p.ask({ mut o => try outer.answering.write(mut o, one.given, one.taken_out) })? is .Some(why) { run.Voice.say("what you wrote in #${chat.HELP} isn't taken: $why") }
+        sys.remove_file(one.file) catch { std.sys.IoError { path, kind } => run.Voice.say("$path can't be removed: $kind") }
+    }
+}
+
+/// What the commands of the assistant want.
+priv fn Projects.grants(mut p: Projects) needs { Loops } {
+    while outer.wishes.Window.next() is .Some((number, wish)) { outer.wishes.Window.answer(number, p.granted(wish)) }
+}
+
+priv fn Projects.granted(mut p: Projects, wish: outer.wishes.Wish) -> outer.wishes.Answer needs { Loops } {
+    try {
+        match wish {
+            .Projects => outer.wishes.Answer.Said(in_words(p.list()?))
+            .Accounts => .Said(projects.help.accounts(p.home, p.looks.providers, projects.accounts.Connected.troubles(), p.refused())?)
+            .Known => .Known(p.all_known()?)
+            .Added { found, name } => .Said(p.added(found, name)?)
+            .Extended { to, found } => .Named(p.extended(to, found)?)
+            .Adopt { project, repository } => .Epic(p.adopt(project, repository)?)
+        }
+    } catch {
+        projects.Refusal { why } => .No(why)
+        lite.Refused { why, .. } => .No(why)
+        std.sys.IoError { path, kind } => .No("$path: $kind")
+        e => .No(e.why())
+    }
+}
+
+priv fn in_words(all: Vec<projects.register.ProjectShown>) -> str {
+    let lines: Vec<str> = []
+    for one in all {
+        lines.push("- ${one.name}: ${one.state.replace("_", " ")}")
+        if one.why is .Some(why) { for line in why.lines() { lines.push("  $line") } }
+        for repository in one.repositories {
+            lines.push("  repository ${repository.name}, ${if repository.adopted { "adopted" } else { "imported" }}: ${repository.address}")
+        }
+    }
+    if lines.is_empty() { "There are no projects yet." } else { std.text.join(lines, "\n") }
+}
+
+const IDLE: i64 = 1000 // ms that it waits while nothing runs
+const WAIT: i64 = 200 // ms until it looks at what runs again
+const PATIENCE: i64 = 10000 // ms that what is done beside the loop gets when the swarm stops, such as building an image
+
+pub shareable service Impatient {
+    /// Something beside the loop doesn't end. The next start does it again, so the program can end without it.
+    fn gives_up() -> ()
+    /// Whoever watches the program is gone, as after a second Ctrl-C. So it ends at once.
+    fn is_alone() -> ()
+}
+
+/// Until `stop` is set. Then it stops everything, and returns when that is saved. `wakes`: whoever sets it has news for
+/// the loop, so it doesn't wait any longer.
+pub fn Projects.run(mut p: Projects, stop: sys.Stop, wakes: sys.Stop) needs { Loops, Does, Impatient, std.tasks.Tasks } fails { lite.Refused } {
+    let done: std.sync.Channel<(u64, Came)> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move done)
+    let todo: std.sync.Channel<(Job, Beside)> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move todo)
+    let desk = std.sync.Shared.share(p.desk)
+    defer let_go(move desk)
+    scope {
+        let at_work: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let how = try {
+            while !stop.is_set() {
+                let _ = wakes.unset()
+                p.hears_all(done)
+                let works = p.tick()?
+                let count = at_work.len()
+                for i in 0..count { // those that have ended
+                    let at = count - 1 - i // the last one first, so whatever takes its place was looked at
+                    if at_work[at].is_finished() { (at_work.swap_remove(at) ?? continue).join_ok() }
+                }
+                for job in p.begin() {
+                    let _ = todo.send((job.clone(), p.for_jobs()))
+                    at_work.push(fork { does_next(todo, done, wakes, desk) })
+                }
+                if !works || !p.took_turn { let _ = wakes.waits(if works { WAIT } else { IDLE }) }
+            }
+        }
+        while p.stops() {
+            p.grants() // the commands of the assistant wait for this thread
+            let _ = wakes.unset()
+            let _ = wakes.waits(20)
+        }
+        let left = PATIENCE
+        while p.is_at_work() {
+            p.hears_all(done)
+            p.grants()
+            if left <= 0 { Impatient.gives_up() }
+            left -= 50
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        std.Vec.drain_with(move at_work) { move one => one.join_ok() }
+        how?
+        p.saves_the_last()?
+    }
+}
+
+/// How the assistant's session has ended, and what is known of the accounts. All else the next start does again.
+priv fn Projects.saves_the_last(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    for one in std.mem.take(mut p.came) {
+        let .Some(job) = p.beside.find({ j => j.number == one.0 }) else { continue }
+        match job.what {
+            .Answer(session) => if one.1 is .Ended(done) { p.has_answered(session, done)? }
+            .Small(small) => if one.1 is .Answered(answer) { projects.accounts.Connected.answered(small, answer) }
+            _ => {}
+        }
+    }
+    for line in p.ask({ mut o => try projects.accounts.Connected.save(o.core.store) })? { run.Voice.say(line) }
+}
+
+priv fn does_next(todo: std.sync.Channel<(Job, Beside)>, done: std.sync.Channel<(u64, Came)>, wakes: sys.Stop, desk: std.sync.Shared<run.Desk>) needs { Does } {
+    let .Ok((job, about)) = todo.try_recv() else { return }
+    sys.works_for(job.project)
+    defer sys.works_for("")
+    let _ = done.send((job.number, job.done(about, desk)))
+    wakes.set()
+}
+
+priv fn Projects.hears_all(mut p: Projects, done: std.sync.Channel<(u64, Came)>) {
+    while done.try_recv() is .Ok(one) {
+        for i in 0..p.beside.len() { if p.beside[i].number == one.0 { p.beside[i].has_ended = true } }
+        p.came.push(one)
+    }
+}
+
+/// Somebody does something beside the loop.
+priv fn Projects.is_at_work(p: Projects) -> bool { p.beside.any { one => one.begun && !one.has_ended } }
+
+priv fn Projects.open_ones(p: Projects) -> Vec<str> {
+    let names = [name.clone() for name in p.open.keys_view()]
+    names.sort()
+    names
+}
+
+/// Whether something of it runs.
+priv fn Projects.one_turn(mut p: Projects, name: str) -> bool needs { Loops } fails { lite.Refused } {
+    let finishes = p.finishing.contains(name)
+    if p.open.get_cloned(name) == .Some(true) { return p.halts(name)? }
+    let came = try { if finishes { outer.Swarms.finish(name, outer.removing.archived())? } else { outer.Swarms.tick(name, p.turns.free(name))? } } catch {
+        outer.Broke { why } => {
+            if finishes { could_not_stop(name, why) } else { p.is_wrong(name, "its loop ended with an error: $why")? } // it's archived all the same
+            p.open.insert(name.clone(), true)
+            return true
+        }
+    }
+    if finishes {
+        if came.works {
+            p.turns.looked(name, came.coders, false, false)
+            return true
+        }
+        p.open.insert(name.clone(), true)
+        return p.halts(name)?
+    }
+    p.turns.looked(name, came.coders, came.wants_more, came.took_turn)
+    for provider in came.lacks {
+        for line in p.ask({ mut o => try projects.accounts.Connected.lacks(o.core.store, provider) })? { run.Voice.say(line) }
+    }
+    if came.took_turn { p.took_turn = true }
+    // a repository that isn't adopted any more has no gates, so its project is imported again
+    if came.taken_out && !sys.exists(p.home.project(name).importing().wanted()) { p.wants(name, [])? }
+    came.works
+}
+
+priv fn could_not_stop(name: str, why: str) needs { run.Voice } { run.Voice.say("The project $name couldn't be stopped well: $why") }
+
+/// Once each project has started or has said why it can't.
+priv fn Projects.say_that_it_runs(mut p: Projects) needs { run.Voice } {
+    let .Some(tries) = p.starting.clone() else { return }
+    for one in p.beside { if one.lane == of_project(one.project) && tries.contains(one.project) { return } }
+    p.starting = .None
+    run.Voice.say("The swarm ${p.home.name} is running.")
+}
+
+// ---- the shared database --------------------------------------------------------------------------------------------
+
+priv fn Projects.saved(p: Projects) -> Vec<store.swarm.Known> needs { lite.Sqlite, sys.Linux } fails { lite.Refused } {
+    p.ask { mut o => try store.swarm.projects(o.core.store.db) }?
+}
+
+priv fn Projects.known(p: Projects, name: str) -> Option<store.swarm.Known> needs { lite.Sqlite, sys.Linux } fails { lite.Refused } {
+    p.saved()?.find { one => one.name == name }
+}
+
+priv fn Projects.is_in(p: Projects, name: str, state: str) -> bool needs { lite.Sqlite, sys.Linux } fails { lite.Refused } {
+    if p.known(name)? is .Some(its) { its.state == state } else { false }
+}
+
+/// Since when.
+priv fn Projects.comes_to(p: Projects, name: str, state: str, why: Option<str>) -> str needs { lite.Sqlite, sys.Linux, sys.Points, std.sys.Clock } fails { lite.Refused } {
+    let now = store.times.text(std.sys.Clock.wall())
+    p.ask { mut o => try { o.core.store.transaction() { db => store.swarm.comes_to(db, name, state, why, now)? }? } }?
+    sys.Points.reached("$name is $state")
+    if p.known(name)? is .Some(its) { its.since.clone() } else { now }
+}
+
+priv fn Projects.forget(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    p.ask { mut o => try { o.core.store.transaction() { db => store.swarm.forget(db, name)? }? } }?
+    sys.Points.reached("$name is forgotten")
+    p.several = p.names()?.len() > 1
+}
+
+/// Once for each key.
+priv fn Projects.tell(p: Projects, key: str, text: str) needs { lite.Sqlite, sys.Linux, std.sys.Clock, run.Voice } fails { lite.Refused } {
+    let now = store.times.text(std.sys.Clock.wall())
+    let _ = p.ask { mut o => try { o.core.store.transaction() { db => store.swarm.tell(db, key, text, now)? }? } }?
+    run.Voice.say("for you: $text")
+}
+
+/// You're told once, for as long as it stays the same.
+priv fn Projects.comes_and_tells(p: Projects, name: str, state: str, why: str, text: str) needs { Loops } fails { lite.Refused } {
+    let since = p.comes_to(name, state, .Some(why.clone()))?
+    p.tell("$state $name since $since", text)?
+}
+
+priv fn Projects.is_wrong(p: Projects, name: str, why: str) needs { Loops } fails { lite.Refused } {
+    p.comes_and_tells(name, "wrong", why, "The project $name doesn't run:\n$why\nThe others go on. The next start tries it again.")?
+}
+
+/// After `recover`: this start does nothing for it.
+pub fn Projects.leaves_out(mut p: Projects, name: str, why: str) needs { Loops } fails { lite.Refused } {
+    let _ = p.imports.remove(name)
+    let _ = p.saving.remove(name)
+    for lane in [of_project(name), of_import(name)] { if p.is_beside(lane) { let _ = p.does(lane, name, .Nothing) } }
+    p.is_wrong(name, why)?
+}
+
+priv fn Projects.register(p: Projects) -> projects.register.Register needs { lite.Sqlite, sys.Linux, std.sys.Fs } fails { lite.Refused } {
+    let saved = p.saved()?
+    projects.register.Register.now(p.home, p.looks.providers, saved, []) catch {
+        // then those of which something is saved are all that can be known
+        std.sys.IoError { path, kind } => fail lite.Refused { code: 10, why: "$path can't be read: $kind", name: "" }
+    }
+}
+
+priv fn Projects.names(p: Projects) -> Vec<str> needs { lite.Sqlite, sys.Linux, std.sys.Fs } fails { lite.Refused } { p.register()?.names }
+
+// ---- the accounts ---------------------------------------------------------------------------------------------------
+
+priv fn Projects.look_at_accounts(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    let (lines, small) = p.ask { mut o => try projects.accounts.Connected.look(o.core.store) }?
+    for line in lines { run.Voice.say(line) }
+    for one in small { let _ = p.does("account ${one.model.provider}", "", .Small(one.clone())) }
+}
+
+// ---- what you ask for with a command --------------------------------------------------------------------------------
+
+priv fn no(why: str) -> projects.Refusal { projects.Refusal { why: why.clone() } }
+
+/// What can't be done yet stays for the next time, with all that comes after it for the same project.
+priv fn Projects.do_what_you_asked_for(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    let all = projects.orders.waiting(p.home) catch { // whatever it is, the others go on
+        projects.letters.NoLetter { why } => {
+            run.Voice.say(why)
+            return
+        }
+        std.sys.IoError { path, kind } => {
+            run.Voice.say("$path can't be read: $kind")
+            return
+        }
+    }
+    let waits: Vec<str> = []
+    for one in all {
+        let order = one.order.clone()
+        if waits.contains(order.project) || order.what == .Adopt && p.is_starting(order.project)? {
+            waits.push(order.project.clone())
+            continue
+        }
+        let now = store.times.text(std.sys.Clock.wall())
+        let is_first = p.ask { mut o => try { o.core.store.transaction() { db => store.swarm.begins(db, order.id, now)? }? } }?
+        let said: Option<str> = try { if !is_first && p.was_done(order)? { .None } else { p.does_order(order)? } } catch {
+            // whatever it is, it would stop the next start too
+            projects.Refusal { why } => .Some("You asked to ${order.said()}. That can't be done: $why")
+            _ => ?
+        }
+        if said is .Some(text) { p.tell("order ${order.id}", text)? }
+        sys.remove_file(one.file) catch { std.sys.IoError { path, kind } => run.Voice.say("$path can't be removed: $kind") }
+    }
+}
+
+/// What you're told about it at once.
+priv fn Projects.does_order(mut p: Projects, order: projects.orders.Order) -> Option<str> needs { Loops } fails { lite.Refused, projects.Refusal } {
+    match order.what {
+        .Add => { let _ = p.added(order.repositories, .Some(order.project.clone()))? }
+        .AddRepository => { let _ = p.extended(order.project, order.repositories)? }
+        .Adopt => return .Some(projects.commands.says_adopted(p.adopt(order.project, order.repository)?, order.project))
+        .Archive => p.archive(order.project)?
+        .Unarchive => p.unarchive(order.project)?
+        .Delete => p.delete(order.project, order.typed)?
+        .Backup => p.backs_up(order.address)?
+    }
+    .None
+}
+
+priv fn Projects.backs_up(mut p: Projects, address: str) needs { Loops } fails { lite.Refused, projects.Refusal } {
+    let file = p.home.shared()
+    try { sys.write_whole(file, projects.yaml.changed(std.sys.Fs.read_text(file)?, "backup", .Text(address.clone())), 0o644)? } catch {
+        std.sys.IoError { path, kind } => fail no("$path: $kind")
+        std.Malformed { .. } => fail no("$file isn't text")
+    }
+    for one in p.backup.name(address) { p.tell(one.key, one.text)? }
+}
+
+/// Of one that was begun before the swarm was killed. The others can be done again.
+priv fn Projects.was_done(p: Projects, order: projects.orders.Order) -> bool needs { Loops } fails { lite.Refused, projects.Refusal } {
+    let known = p.known(order.project)?
+    let state = if known is .Some(its) { its.state.clone() } else { "" }
+    match order.what {
+        .Add => known.is_some()
+        .AddRepository => {
+            if sys.exists(p.home.project(order.project).importing().wanted()) { return true }
+            let there = p.register()?.asked(order.project)?
+            let asked = projects.register.asked_of(order.repositories)
+            !(asked.any { one => !there.contains(one) })
+        }
+        .Unarchive => state != "archived"
+        .Delete => known.is_none() || state == "deleting"
+        _ => false
+    }
+}
+
+/// It gets ready beside the loop, so its own can begin at any moment. The loop of one that is unarchived can still finish
+/// a merge.
+priv fn Projects.is_starting(p: Projects, name: str) -> bool needs { Loops } fails { lite.Refused } {
+    match p.open.get_cloned(name) {
+        .None => p.is_beside(of_project(name))
+        .Some(true) => true
+        .Some(false) => if p.known(name)? is .Some(its) { its.why == .Some(projects.register.COMES_BACK.clone()) } else { false }
+    }
+}
+
+// ---- adding ---------------------------------------------------------------------------------------------------------
+
+/// The repositories of all projects, for whoever wants to add another one.
+pub fn Projects.all_known(p: Projects) -> Vec<projects.adding.Known> needs { Loops } fails { lite.Refused } { p.register()?.others("") }
+
+/// A new project with these repositories, which `try_out` has found to be good. It's imported first. Gives back its name,
+/// which is that of the first one unless `name` says it.
+pub fn Projects.added(mut p: Projects, found: Vec<projects.settings.Repository>, name: Option<str>) -> str needs { Loops } fails {
+    lite.Refused
+    projects.Refusal
+} {
+    let its = p.register()?.name_for(found, name)?
+    projects.register.check_that_git_knows_you()?
+    // first, as settings without it would be those of one that is ready
+    let _ = p.comes_to(its, "importing", .None)?
+    projects.settings.write_project(p.home.project(its), projects.settings.project_text(found, .None), .None, []) catch {
+        std.sys.IoError { path, kind } => fail no("$path: $kind")
+    }
+    p.several = p.names()?.len() > 1
+    p.imports_it(its)?
+    its
+}
+
+/// These repositories come into a project that is there. It's imported again for that, and works on meanwhile. Gives back
+/// how they're called in it.
+pub fn Projects.extended(mut p: Projects, name: str, found: Vec<projects.settings.Repository>) -> Vec<str> needs { Loops } fails {
+    lite.Refused
+    projects.Refusal
+} {
+    let new = p.register()?.new_in(name, found)?
+    p.wants(name, new)?
+    [one.name.clone() for one in new]
+}
+
+/// A repository of it is adopted with an epic, whose number it gives back. `repository`: None for the only one.
+pub fn Projects.adopt(p: Projects, name: str, repository: Option<str>) -> i64 needs { Loops } fails { lite.Refused, projects.Refusal } {
+    let known = p.register()?.known(name)?
+    if p.open.get_cloned(name) != .Some(false) || known.state == "archived" {
+        fail no("$name doesn't run now: ${known.why.clone() ?? known.state.replace("_", " ")}. Try it again when it does")
+    }
+    outer.Swarms.adopt(name, repository)?
+}
+
+/// A project that is there is imported again, and these come into it. That is kept until it's done.
+priv fn Projects.wants(mut p: Projects, name: str, repositories: Vec<projects.settings.Repository>) needs { Loops } fails { lite.Refused } {
+    let text = projects.yaml.written(projects.settings.repositories_of(repositories))
+    sys.write_whole(p.home.project(name).importing().wanted(), text, 0o644) catch {
+        std.sys.IoError { path, kind } => return p.is_wrong(name, "$path: $kind")?
+    }
+    p.imports_it(name)?
+}
+
+// ---- importing ------------------------------------------------------------------------------------------------------
+
+/// What it needs to know is on the disk, so the next start does the same.
+priv fn Projects.imports_it(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    let project = p.home.project(name)
+    let wanted = projects.register.wanted(project) catch { projects.Refusal { why } => return p.import_failed(name, why)? }
+    if wanted.is_none() {
+        let read = try p.looks.read(project, false)
+        if read is .Err(wrong) {
+            if !sys.exists("${project.settings()}/project.yaml") { return p.forget(name)? } // it was killed before anything was written
+            return p.import_failed(name, wrong.said())?
+        }
+    }
+    let talked = p.ask { mut o => try store.swarm.talked(o.core.store.db, "$FAILED$name since ", "$DELETED$name since ") }?
+    let i = outer.importing.Import { project, comes: wanted.clone() ?? [], new: wanted.is_none(), talked }
+    p.imports.insert(name.clone(), Importing { i: outer.importing.Works.found(i) })
+}
+
+priv fn Projects.go_on_importing(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    let names = [name.clone() for name in p.imports.keys_view()]
+    names.sort()
+    for name in names {
+        let .Some(one) = p.imports.get_cloned(name) else { continue }
+        if one.job.is_some() { continue }
+        if one.i.is_due(p.settings.importer) {
+            let i = outer.importing.Import { waits: .None, ..one.i }
+            let job = p.does(of_import(name), name, .Work(i.clone()))
+            p.imports.insert(name.clone(), Importing { i: i.clone(), job: .Some(job) })
+            one.i = i
+        }
+        if one.i.end.clone() is .Some(end) {
+            let _ = p.imports.remove(name)
+            p.is_imported(name, one.i, end)?
+            continue
+        }
+        let why: Option<str> = if one.i.waits is .Some(its) { .Some(its.why.clone()) } else { .None }
+        if one.i.new && (if p.known(name)? is .Some(its) { its.why != why } else { false }) { let _ = p.comes_to(name, "importing", why)? }
+    }
+}
+
+priv fn Projects.is_imported(mut p: Projects, name: str, i: outer.importing.Import, end: outer.importing.End) needs { Loops } fails { lite.Refused } {
+    match end {
+        .Imported { text, .. } => {
+            p.saving.insert(name.clone(), (i.clone(), text.clone()))
+            if p.open.contains(name) {
+                p.forget_beside(name)
+                p.open.insert(name.clone(), true) // and then it's saved
+            } else { p.saves_import(name) }
+        }
+        .NeedsYourMachine(text) | .GaveUp(text) => p.import_failed(name, text)?
+        .NotAdded(text) => p.is_not_added(name, text, i.new)?
+    }
+}
+
+priv fn Projects.import_failed(mut p: Projects, name: str, text: str) needs { Loops } fails { lite.Refused } {
+    let key = "$FAILED$name since ${store.times.text(std.sys.Clock.wall())}"
+    sys.write_whole(p.home.project(name).importing().failed(), "$key\n$text", 0o644) catch {
+        std.sys.IoError { path, kind } => run.Voice.say("$path can't be written: $kind")
+    }
+    p.waits_for_you(name, key, text)?
+}
+
+/// For your answer in `#help` about an import that failed. Again, nothing changes.
+priv fn Projects.wait_for_you(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    let text = std.sys.Fs.read_text(p.home.project(name).importing().failed()) ?? ""
+    let cut = std.text.split_once(text, "\n") ?? return p.imports_it(name)?
+    p.waits_for_you(name, cut.before, cut.after)?
+}
+
+priv fn Projects.waits_for_you(mut p: Projects, name: str, key: str, text: str) needs { Loops } fails { lite.Refused } {
+    p.tell(key, text)?
+    // else the project works without it
+    if p.is_in(name, "importing")? { let _ = p.comes_to(name, "import_failed", .Some(first_part(text)))? }
+    p.asked_you.insert(name.clone(), key.clone())
+}
+
+priv fn first_part(text: str) -> str {
+    let cut = std.text.split_once(text, "\n\n") ?? return text.clone()
+    cut.before.clone()
+}
+
+/// Again after a crash, it ends in the same way.
+priv fn Projects.is_not_added(mut p: Projects, name: str, text: str, new: bool) needs { Loops } fails { lite.Refused } {
+    let wanted = p.home.project(name).importing().wanted()
+    // the project stays as it is, but what was asked for is written anew each time
+    let since = if new { p.comes_to(name, "deleting", .Some(text.clone()))? } else { changed_at(wanted) }
+    p.tell("not added $name since $since: $text", text)?
+    let _ = p.does(of_project(name), name, .TakeAway { settings: p.backup.settings.clone(), new })
+}
+
+priv fn changed_at(file: str) -> str needs { std.sys.Fs } {
+    let there = std.sys.Fs.stat(file) ?? return ""
+    "${there.modified.ns}"
+}
+
+/// Nothing of the project runs.
+priv fn Projects.saves_import(mut p: Projects, name: str) needs { sys.Linux } {
+    let .Some(one) = p.saving.remove(name) else { return }
+    let _ = p.does(of_project(name), name, .Save { i: one.0.clone(), text: one.1.clone() })
+}
+
+priv fn Projects.is_saved(mut p: Projects, name: str, i: outer.importing.Import, text: str, wrong: Option<outer.importing.NotSaved>) needs { Loops } fails { lite.Refused } {
+    match wrong {
+        .Some(.ChangedMeanwhile) => p.imports_it(name)? // and the project works on, if it did
+        .Some(.Failed(why)) => p.import_failed(name, "What the import found couldn't be saved. $why")?
+        .None => if i.end is .Some(.Imported { id, .. }) { p.tell("imported $name $id", text)? }
+    }
+    if wrong.is_some() && i.new { return }
+    let _ = p.out.remove(name)
+    let _ = p.comes_to(name, "ready", .None)?
+    // and only now, since the next start does all of this again until then
+    if wrong.is_none() { p.home.project(name).importing().throw_away() catch { std.sys.IoError { path, kind } => run.Voice.say("$path can't be removed: $kind") } }
+    p.get_ready(name, .None)
+}
+
+/// What you say about an import that failed begins it again.
+priv fn Projects.look_for_answers(mut p: Projects) needs { Loops } fails { lite.Refused } {
+    for name in [name.clone() for name in p.asked_you.keys_view()] {
+        let key = p.asked_you.get_cloned(name) ?? ""
+        if p.ask({ mut o => try store.swarm.answers(o.core.store.db, key) })?.is_empty() { continue }
+        let _ = p.asked_you.remove(name)
+        if p.is_in(name, "import_failed")? { let _ = p.comes_to(name, "importing", .None)? }
+        sys.remove_file(p.home.project(name).importing().failed()) ?? ()
+        p.imports_it(name)?
+    }
+}
+
+/// What a start finds of repositories that were being added to a project that works.
+priv fn Projects.go_on_adding(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    let importing = p.home.project(name).importing()
+    if p.imports.contains(name) || p.asked_you.contains(name) || !sys.exists(importing.wanted()) { return }
+    if sys.exists(importing.failed()) { p.wait_for_you(name)? } else { p.imports_it(name)? }
+}
+
+/// Its project is archived or deleted. Whoever removes its files waits for its end.
+priv fn Projects.stop_importing(mut p: Projects, name: str) needs { sys.Linux } {
+    let _ = p.asked_you.remove(name)
+    let _ = p.saving.remove(name)
+    let _ = p.imports.remove(name)
+    for one in p.beside { if one.lane == of_import(name) { one.stop.set() } }
+}
+
+// ---- archiving and deleting -----------------------------------------------------------------------------------------
+
+/// A merge that is running is finished, and everything else is halted.
+pub fn Projects.archive(mut p: Projects, name: str) needs { Loops } fails { lite.Refused, projects.Refusal } {
+    let known = p.register()?.known(name)?
+    if known.state == "archived" && known.why != .Some(projects.register.COMES_BACK.clone()) { return }
+    let _ = p.comes_to(name, "archived", .None)?
+    p.stop_importing(name)
+    let _ = p.out.remove(name)
+    let .Some(halting) = p.open.get_cloned(name) else {
+        p.tidies(name)
+        return
+    }
+    p.forget_beside(name)
+    if !halting { let _ = p.finishing.insert(name.clone()) }
+}
+
+/// It goes on where it was, once its remotes have said that they can be used, and its image is there again. When they
+/// haven't, it stays archived, and `#help` says why. What can be said without asking them, it fails with.
+pub fn Projects.unarchive(mut p: Projects, name: str) needs { Loops } fails { lite.Refused, projects.Refusal } {
+    let r = p.register()?
+    r.can_come_back(name) catch {
+        projects.adding.CanNot { address, why, how } => fail no(projects.adding.CanNot { address, why, how }.said())
+        _ => ?
+    }
+    if r.known(name)?.why == .Some(projects.register.COMES_BACK.clone()) { return }
+    let _ = p.comes_to(name, "archived", .Some(projects.register.COMES_BACK.clone()))?
+    p.come_back(name)?
+}
+
+/// For good, with everything that is here of it. `typed`: its name, as you typed it.
+pub fn Projects.delete(mut p: Projects, name: str, typed: str) needs { Loops } fails { lite.Refused, projects.Refusal } {
+    p.register()?.can_be_deleted(name, .Some(typed.clone()))?
+    let _ = p.comes_to(name, "deleting", .None)?
+    if !p.open.contains(name) { return p.deletes(name)? }
+    p.forget_beside(name)
+    p.open.insert(name.clone(), true)
+}
+
+/// An archived project whose remotes can be used.
+priv fn Projects.come_back(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    let (r, since) = (p.register()?, p.since(name)?)
+    let asked = r.asked(name) catch { projects.Refusal { why } => return p.stays_archived(name, why, since)? }
+    let _ = p.does(of_project(name), name, .AskRemotes { asked, others: r.others(name), since })
+}
+
+priv fn Projects.since(p: Projects, name: str) -> str needs { lite.Sqlite, sys.Linux } fails { lite.Refused } { if p.known(name)? is .Some(its) { its.since.clone() } else { "" } }
+
+priv fn Projects.stays_archived(mut p: Projects, name: str, why: str, since: str) needs { Loops } fails { lite.Refused } {
+    let how = "Unarchive it again once that is put right"
+    p.tell("still archived $name since $since", "The project $name stays archived, since it can't go on:\n$why\n$how.")?
+    let _ = p.comes_to(name, "archived", .Some(why.clone()))?
+    if !p.open.contains(name) { p.rests(name, false)? }
+}
+
+priv fn Projects.can_come_back(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    p.several = p.names()?.len() > 1
+    let (project, importing) = (p.home.project(name), p.home.project(name).importing())
+    let half = sys.exists(importing.done()) && !sys.exists(importing.wanted())
+    if half || !sys.exists(project.database()) { // it was archived before it was imported
+        sys.remove_file(importing.failed()) ?? ()
+        let _ = p.comes_to(name, "importing", .None)?
+        return p.imports_it(name)?
+    }
+    let _ = p.comes_to(name, "ready", .None)?
+    if p.open.contains(name) { // a merge still runs. What it doesn't finish now, the project does afterwards
+        let _ = p.finishing.remove(name)
+        p.open.insert(name.clone(), true)
+    } else { p.get_ready(name, .None) }
+}
+
+/// An archived project that has no loop. Whatever the last start left of it is finished.
+priv fn Projects.rests(mut p: Projects, name: str, comes_back: bool) needs { Loops } fails { lite.Refused } {
+    let merges = p.stays_readable(name)?
+    if comes_back { p.come_back(name)? } else if merges { p.starts(name, .None, true) } else { p.tidies(name) }
+}
+
+/// The commands of this version need its tables. Gives back whether the swarm ended in the middle of a merge.
+priv fn Projects.stays_readable(p: Projects, name: str) -> bool needs { Loops } fails { lite.Refused } {
+    let project = p.home.project(name)
+    if !sys.exists(project.database()) { return false }
+    let why = try {
+        let there = outer.starting.migrated(project, outer.starting.locked(project, p.holder)?, p.chain, .None)?
+        let merges = try core.shown.sending(there.db, "merge")
+        there.close()
+        return !merges?.is_empty()
+    } catch {
+        outer.starting.NotReady.Out(why) => why.said()
+        lite.Refused { why, .. } => why
+        outer.starting.NotReady.TakenOut(_) | outer.starting.NotReady.Stopped => return false
+    }
+    p.tell("unreadable $name: $why", "The archived project $name can't be read now. $why")?
+    false
+}
+
+/// Whether something of a loop that has to end still runs. The others don't wait for it, since a merge can be asking a
+/// remote, and an agent can have written many files. Afterwards the project does what its state says.
+priv fn Projects.halts(mut p: Projects, name: str) -> bool needs { Loops } fails { lite.Refused } {
+    match outer.Swarms.halt(name) {
+        .Works(coders) => {
+            p.turns.looked(name, coders, false, false)
+            return true
+        }
+        .Closing => {
+            p.turns.looked(name, 0, false, false) // the others don't wait for what is left
+            return true
+        }
+        .Gone => {}
+    }
+    p.leave(name)
+    if p.saving.contains(name) {
+        p.saves_import(name)
+        return false
+    }
+    let .Some(known) = p.known(name)? else { return false }
+    if known.state == "ready" { p.get_ready(name, .None) }
+    else if known.state == "deleting" { p.deletes(name)? }
+    else if known.state == "archived" && known.why != .Some(projects.register.COMES_BACK.clone()) { p.tidies(name) } // else it's decided once its remotes answer
+    false
+}
+
+/// Nothing of its loop runs any more.
+priv fn Projects.leave(mut p: Projects, name: str) {
+    let _ = p.open.remove(name)
+    let _ = p.finishing.remove(name)
+    p.turns.gone(name)
+}
+
+priv fn Projects.tidies(mut p: Projects, name: str) needs { sys.Linux } { let _ = p.does(of_project(name), name, .Tidy) }
+
+/// Its state is saved before, so the next start finishes it.
+priv fn Projects.deletes(mut p: Projects, name: str) needs { Loops } fails { lite.Refused } {
+    let settings = (try p.looks.read(p.home.project(name), true)).ok()
+    let remotes = if settings is .Some(its) { " (${projects.listed([one.address.clone() for one in its.repositories])})" } else { "" }
+    let since = p.since(name)?
+    let _ = p.does(of_project(name), name, .Delete { settings: p.backup.settings.clone(), since, remotes })
+}
+
+priv fn Projects.is_deleted(mut p: Projects, name: str, since: str, remotes: str, wrong: Option<str>) needs { Loops } fails { lite.Refused } {
+    if wrong is .Some(why) {
+        return p.tell("not deleted $name since $since: $why", "The project $name couldn't be deleted completely. The next start goes on with it. $why")?
+    }
+    let what = "The project $name is deleted, with everything that the swarm had of it on this machine. Its remote$remotes wasn't touched"
+    p.tell("$DELETED$name since $since", "$what. Older versions of its settings stay in the history of ${p.home.settings()}, and in its backup if you've named one.")?
+    p.forget(name)?
+}
+
+// ---- a project ------------------------------------------------------------------------------------------------------
+
+/// Then its loop begins, or what keeps it from that is told. That never keeps the others from theirs. `before`: what did so
+/// the last time.
+priv fn Projects.get_ready(mut p: Projects, name: str, before: Option<outer.starting.KeepsOut>) needs { sys.Linux, std.sys.Fs } { p.starts(name, before, false) }
+
+/// `only_finishes`: its loop only runs until a merge has ended. Then it's tidied up.
+priv fn Projects.starts(mut p: Projects, name: str, before: Option<outer.starting.KeepsOut>, only_finishes: bool) needs { sys.Linux, std.sys.Fs } {
+    let _ = p.does(of_project(name), name, .Start { before: before.clone(), sign_ins: p.home.sign_ins_saved(), only_finishes })
+}
+
+/// With what came of the last job for this project.
+priv fn Projects.goes_on(mut p: Projects, job: Job, came: Came) needs { Loops } fails { lite.Refused } {
+    let name = job.project.clone()
+    let wrong: Option<str> = if came is .Went(its) { its.clone() } else { .None }
+    match job.what {
+        .Start { sign_ins, only_finishes, .. } => {
+            let .Started(how) = came else { return }
+            let opened: Result<(), outer.starting.NotReady> = match how {
+                .Ok(ready) => try p.opens(name, ready)
+                .Err(why) => .Err(why.clone())
+            }
+            if only_finishes { p.finishes_merging(name, opened) } else { p.has_started(name, opened, sign_ins)? }
+        }
+        .AskRemotes { since, .. } => if wrong is .Some(why) { p.stays_archived(name, why, since)? } else { p.can_come_back(name)? }
+        .Tidy => if wrong is .Some(why) {
+            let what = "not everything that it doesn't need any more could be removed. The next start tries it again"
+            run.Voice.say("The project $name is archived, but $what. $why")
+        }
+        .Delete { since, remotes, .. } => p.is_deleted(name, since, remotes, wrong)?
+        .TakeAway { new, .. } => {
+            if wrong is .Some(why) { run.Voice.say("Not everything of what wasn't added to $name could be removed. $why") }
+            if new { p.forget(name)? } else if !p.open.contains(name) && !p.out.contains(name) { p.get_ready(name, .None) } // it was still starting
+        }
+        .Save { i, text } => p.is_saved(name, i, text, if came is .NotSaved(why) { .Some(why.clone()) } else { .None })?
+        .Work(_) => if came is .Worked(i) && p.imports.get_cloned(name) is .Some(one) && one.job == .Some(job.number) {
+            p.imports.insert(name, Importing { i: i.clone() })
+        }
+        .Push(_) => if p.backup.pushed(wrong) is .Some(one) { p.tell(one.key, one.text)? }
+        .Small(small) => if came is .Answered(answer) { projects.accounts.Connected.answered(small, answer) }
+        .Answer(session) => if came is .Ended(done) { p.has_answered(session, done)? }
+        .Nothing => {}
+    }
+}
+
+/// It asks no remote, and builds nothing.
+priv fn Projects.opens(mut p: Projects, name: str, ready: outer.starting.Ready) needs { Loops } fails { outer.starting.NotReady } {
+    for waits in ready.waits { outer.starting.says(name, p.several, waits) }
+    outer.Swarms.open(p.home.project(name), ready, p.several)?
+    p.open.insert(name.clone(), false)
+}
+
+priv fn Projects.finishes_merging(mut p: Projects, name: str, opened: Result<(), outer.starting.NotReady>) needs { Loops } {
+    let why = match opened {
+        .Ok(_) => {
+            let _ = p.finishing.insert(name.clone())
+            return
+        }
+        .Err(.Out(its)) => its.said()
+        .Err(.TakenOut(_)) => TAKEN_OUT.clone()
+        .Err(.Stopped) => "nobody needs to know any more whether it's ready"
+    }
+    run.Voice.say("The project $name is archived, but a merge that had begun couldn't be finished. The next start tries it again. $why")
+    p.tidies(name)
+}
+
+const TAKEN_OUT: str = "a repository of it isn't adopted any more, so it's imported again before it goes on"
+
+priv fn Projects.has_started(mut p: Projects, name: str, opened: Result<(), outer.starting.NotReady>, sign_ins: Option<(u64, i64)>) needs { Loops } fails { lite.Refused } {
+    match opened {
+        .Ok(_) => {
+            let _ = p.out.remove(name)
+            p.turns.comes(name)
+            let _ = p.comes_to(name, "ready", .None)?
+            p.go_on_adding(name)?
+        }
+        .Err(.TakenOut(repositories)) => {
+            let _ = p.out.remove(name)
+            let _ = p.comes_to(name, "wrong", .Some(TAKEN_OUT.clone()))?
+            if sys.exists(p.home.project(name).importing().wanted()) { p.go_on_adding(name)? } else { p.wants(name, repositories)? }
+        }
+        .Err(.Stopped) => {} // nobody needs it
+        .Err(.Out(why)) => p.stays_out(name, why, sign_ins)?
+    }
+}
+
+/// You're told what is wrong with it alone. About a service, `Outages` tells you, once for all projects.
+priv fn Projects.stays_out(mut p: Projects, name: str, why: outer.starting.KeepsOut, sign_ins: Option<(u64, i64)>) needs { Loops } fails { lite.Refused } {
+    let now = std.sys.Clock.wall()
+    let before = p.out.remove(name)
+    let out = Out { why: why.clone(), sign_ins }
+    if before is .Some(one) {
+        out.contact = one.contact.clone()
+        if sign_ins == one.sign_ins { out.pause = if one.pause * 2 < LONGEST { one.pause * 2 } else { LONGEST } }
+        for its in one.why.troubles {
+            if !(why.troubles.any { now => now.0 == its.0 }) { out.contact.noted(its.0, .Yes, .Some(its.0.clone()), now) }
+        }
+    }
+    for one in why.troubles {
+        let said: projects.outages.Said = match one.1 { .Away(text) => .Away(text.clone()), .SignIn(text) => .SignIn(text.clone()) }
+        out.contact.noted(one.0, said, .Some(one.0.clone()), now)
+    }
+    out.due = now.ns + out.pause
+    p.out.insert(name.clone(), out)
+    let (is_like, is_same) = if before is .Some(one) { (why.is_like(one.why), why.is_about_the_same(one.why)) } else { (false, false) }
+    if is_like { return }
+    if !why.problems.is_empty() && !is_same {
+        let what = if why.state == "needs_remote" { "needs a remote before it goes on. ${why.problems}" } else { "doesn't run:\n${why.problems}\nThe others go on" }
+        let how = if why.again { "The swarm tries it again by itself" } else { "The next start tries it again" }
+        return p.comes_and_tells(name, why.state, why.said(), "The project $name $what. $how.")?
+    }
+    let _ = p.comes_to(name, why.state, .Some(why.said()))?
+    if why.problems.is_empty() { run.Voice.say("The project $name doesn't run yet. ${why.said()}") }
+}
+
+/// What can pass while the swarm runs, now and then, and at once after somebody has signed in.
+priv fn Projects.try_again(mut p: Projects) needs { Loops } {
+    if p.out.is_empty() { return }
+    let (sign_ins, now) = (p.home.sign_ins_saved(), std.sys.Clock.wall().ns)
+    for name in [name.clone() for name in p.out.keys_view()] {
+        let .Some(out) = p.out.get_cloned(name) else { continue }
+        if out.why.again && !p.is_beside(of_project(name)) && (now >= out.due || sign_ins != out.sign_ins) { p.get_ready(name, .Some(out.why)) }
+    }
+}
+
+// ---- what there is --------------------------------------------------------------------------------------------------
+
+/// All of them, by their names.
+pub fn Projects.list(p: Projects) -> Vec<projects.register.ProjectShown> needs { Loops } fails { lite.Refused, repo.Failed } {
+    let r = p.register()?
+    let all: Vec<projects.register.ProjectShown> = []
+    for name in r.names {
+        if r.state(name).is_none() { continue }
+        let adopted: Option<Vec<str>> = if p.open.contains(name) { .Some(outer.Swarms.adopted(name)) } else { .None }
+        all.push(r.shown(name, adopted)?)
+    }
+    all
+}
+
+/// The services that don't accept a sign-in now, as far as anybody has noticed, with what they said.
+pub fn Projects.refused(p: Projects) -> Vec<(str, str)> needs { Loops } {
+    let found: Vec<(str, str)> = []
+    for one in p.reached() {
+        for its in one.contact.all() { if its.kind == .SignIn { found.push((its.service.clone() ?? one.name.clone(), its.text.clone())) } }
+    }
+    found
+}
+
+priv fn Projects.reached(p: Projects) -> Vec<projects.outages.Reached> needs { outer.Swarms } {
+    let all = [outer.Swarms.reached(name) for name in p.open_ones()]
+    for name in p.out.keys_view() { if p.out.get_cloned(name) is .Some(out) { all.push(projects.outages.Reached { contact: out.contact.clone(), name: "" }) } }
+    all
+}

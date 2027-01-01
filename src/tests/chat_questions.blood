@@ -1,0 +1,318 @@
+/// Questions about tickets and their answers are messages on the ticket, and the ticket's own work goes on with them.
+namespace tests.chat
+
+/// A task that a coder works on. It's `t.task`.
+priv fn building() -> Talk needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let w = tests.constraints.World.new()
+    let task = a_task(mut w, tests.constraints.Ticket { state: "in_progress" })
+    let t = Talk.in_world(small_team(), w)?
+    t.task = task
+    errdefer t.close()
+    let _ = t.takes(task, core.CODER, CODER)?
+    let _ = t.runs()?
+    t
+}
+
+/// The coder asks this role about its task.
+fn Talk.asks(mut t: Talk, role: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let id = t.id()
+    t.hands(.Ask(core.Ask { id, ticket: t.task, role: core.CODER.clone(), employee: .Some(CODER.clone()), asked: role.clone(), text: text.clone() }))?
+}
+
+/// Who wrote what on the task.
+fn Talk.said(t: Talk) -> Vec<(i64, str, str)> needs { lite.Sqlite } fails { lite.Refused } {
+    [(one.id, one.author.clone(), one.text.clone()) for one in t.messages("ticket")?]
+}
+
+/// Who is tagged there, and whether that wakes them up.
+fn Talk.tags(t: Talk, message: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    t.all("SELECT employee, wakes FROM chat_tag WHERE message = $message")?
+}
+
+fn Talk.is_silent(mut t: Talk) -> bool needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    t.awake()?.is_empty() && t.call()?.is_none()
+}
+
+test "questions: each is one message on the ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        let asked = t.asks(core.DEV_LEAD, "Which table?")?
+        assert t.said()? == [(asked, CODER.clone(), "@dev-lead Which table?")]
+        assert t.tags(asked)? == ["dev lead|0"] && t.is_silent()?
+        let _ = t.runs()?
+        let work = t.takes(t.task, core.DEV_LEAD, LEAD)?
+        let on = core.PassOn {
+            id: t.id()
+            ticket: t.task
+            role: core.DEV_LEAD.clone()
+            employee: .Some(LEAD.clone())
+            to: core.PRODUCT_MANAGER.clone()
+            text: "It changes the product"
+            work: .Some(work)
+        }
+        let passed = t.hands(.PassOn(on))?
+        assert t.said()?[1] == (passed, LEAD.clone(), "@product-manager It changes the product")
+        assert t.tags(passed)? == ["product manager|0"] && t.is_silent()?
+        let reply = core.Reply { id: t.id(), ticket: t.task, role: core.PRODUCT_MANAGER.clone(), employee: .Some(PM.clone()), text: "The old one, as @nobody said" }
+        let answer = t.hands(.Reply(reply))?
+        assert t.said()?[2] == (answer, PM.clone(), "The old one, as @nobody said") && t.tags(answer)?.is_empty()
+        assert t.all("SELECT employee FROM result WHERE id = $answer")? == [PM]
+        let _ = t.runs()?
+        assert t.state(t.task)? == "in_progress" && t.is_silent()?
+        assert t.said()?.len() == 3
+    }
+}
+
+test "questions: what is refused leaves no message" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        let before = tests.outside.rows_of(t.c.store.db)?
+        let reply = core.Reply { id: "refused", ticket: t.task, role: core.DEV_LEAD.clone(), employee: .Some(LEAD.clone()), text: "Nobody has asked" }
+        assert !t.why(.HandsCore(.Reply(reply))).is_empty()
+        assert tests.outside.rows_of(t.c.store.db)? == before
+    }
+}
+
+/// The ticket doesn't wait for an answer then.
+test "questions: a question that comes too late is no message" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        let work: Option<i64> = t.c.store.db.rows("SELECT id FROM work", [])?[0].maybe_int(0)
+        let role = core.CODER.clone()
+        let employee: Option<str> = .Some(CODER.clone())
+        let _ = t.hands(.Interrupted(core.Interrupted { id: t.id(), ticket: t.task, role: role.clone(), employee: employee.clone(), work, reason: .Stopped }))?
+        let _ = t.hands(.Ask(core.Ask { id: t.id(), ticket: t.task, role, employee, work, asked: "owner", text: "Which table?" }))?
+        assert t.said()?.is_empty() && t.state(t.task)? == "in_progress"
+    }
+}
+
+test "[R4.7-4][R5.5-1][R5.5-2] questions: a question to you is new for you, and your answer lets it go on" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        let asked = t.asks("owner", "Which blue?")?
+        assert t.tags(asked)? == ["human|0"] && t.said()?[0].2 == "@human Which blue?"
+        assert t.new_for_you()? == [asked]
+        let _ = t.runs()?
+        assert t.state(t.task)? == "blocked" && t.is_silent()?
+        let _ = t.you("ticket", "Dark blue")?
+        let _ = t.runs()?
+        assert t.state(t.task)? == "in_progress"
+    }
+}
+
+/// With several of that role, the one with the fewest runs is tagged, and nobody else takes the question.
+test "questions: the one who is tagged answers" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        let channels: Vec<(str, Vec<str>)> = [("dev", [LEAD.clone(), CODER.clone()])]
+        t.starts_with(another_team([QA.clone()], [("Lea", core.DEV_LEAD.clone())], channels))?
+        assert t.ch.asked(t.c, t.task)?.is_none()
+        let _ = t.says(CODER, "#general", "@dev-lead hello?")?
+        let _ = t.session(LEAD)?
+        let asked = t.asks(core.DEV_LEAD, "Which table?")?
+        let _ = t.runs()?
+        assert t.tags(asked)? == ["Lea|0"] && t.ch.asked(t.c, t.task)? == .Some("Lea")
+        t.starts_with(another_team([QA.clone()], [], channels))?
+        assert t.ch.asked(t.c, t.task)?.is_none() // Lea has left, so any dev lead can
+    }
+}
+
+test "questions: when nobody has that role nobody is tagged" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        t.starts_with(another_team([PM.clone(), QA.clone()], [], []))?
+        let asked = t.asks(core.PRODUCT_MANAGER, "Which table?")?
+        let _ = t.runs()?
+        assert t.said()? == [(asked, CODER.clone(), "Which table?")] && t.tags(asked)?.is_empty()
+        assert t.is_silent()? && t.ch.asked(t.c, t.task)?.is_none()
+    }
+}
+
+// ---- you pass it on -------------------------------------------------------------------------------------------------
+
+/// A task whose coder asked you something. A model finds no answer in what you write.
+priv fn asks_you_there() -> Talk needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let t = building()?
+    errdefer t.close()
+    let _ = t.asks("owner", "Which table?")?
+    let _ = t.runs()?
+    t.says_no("answered")
+    t
+}
+
+/// Who passed a question on to whom, and with which words.
+fn Talk.handed_on(t: Talk) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } { t.all("SELECT by_role, to_role, text FROM passed_on ORDER BY id")? }
+
+/// Whose answer the task waits for.
+fn Talk.who(t: Talk) -> str needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = store.facts.load(t.c.store.db, t.task, [])?
+    if f.question is .Some(its) { its.asked ?? "" } else { "nobody" }
+}
+
+/// Which messages this employee has to answer.
+fn Talk.must(mut t: Talk, employee: str) -> Vec<i64> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    if t.waits(employee)? is .Some(its) { its.must.clone() } else { [] }
+}
+
+/// An employee passes it on with a command.
+fn Talk.passes(t: Talk, id: str, role: str, move employee: Option<str>, to: str, text: str) -> core.Input {
+    .PassOn(core.PassOn { id: id.clone(), ticket: t.task, role: role.clone(), employee, to: to.clone(), text: text.clone() })
+}
+
+test "questions: you pass it on with a tag" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        let message = t.you("ticket", "@dev-lead decide that")?
+        let _ = t.c.run_until_quiet()?
+        assert t.is_silent()? && t.handed_on()?.is_empty() // a model decides first whether it's an answer
+        let _ = t.runs()?
+        assert t.handed_on()? == ["owner|dev_lead|@dev-lead decide that"] && t.who()? == core.DEV_LEAD
+        let answered = t.all("SELECT max(id) FROM llm_answer")?
+        assert t.all("SELECT id FROM passed_on")? == answered // in the same transaction
+        assert t.all("SELECT employee, dropped FROM chat_wake WHERE message = $message")? == ["$LEAD|${answered[0]}"]
+        assert t.is_silent()? && t.ch.asked(t.c, t.task)? == .Some(LEAD.clone())
+        assert t.says_of(message)?.contains("passed on to the dev lead, who is tagged")
+        t.says_yes("answered")
+        let _ = t.hands(.Reply(core.Reply { id: t.id(), ticket: t.task, role: core.DEV_LEAD.clone(), employee: .Some(LEAD.clone()), text: "The existing one" }))?
+        let _ = t.runs()?
+        assert t.state(t.task)? == "in_progress"
+    }
+}
+
+/// Only an employee can't do that.
+test "questions: you give it back to who passed it to you" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        t.says_no("answered")
+        let _ = t.asks(core.DEV_LEAD, "Which table?")?
+        let _ = t.runs()?
+        let _ = t.hands(t.passes("one", core.DEV_LEAD, .Some(LEAD.clone()), "owner", "Only you know"))?
+        let first = [one.key.clone() for one in t.told()?]
+        let _ = t.you("ticket", "@dev-lead no, decide that")?
+        let _ = t.runs()?
+        assert t.who()? == core.DEV_LEAD && t.awake()?.is_empty() && t.told()?.is_empty()
+        let _ = t.hands(t.passes("two", core.DEV_LEAD, .Some(LEAD.clone()), core.PRODUCT_MANAGER, "Not mine"))?
+        assert t.why(.HandsCore(t.passes("three", core.PRODUCT_MANAGER, .None, core.DEV_LEAD, "Nor mine"))).contains("the dev_lead has passed this question on")
+        let _ = t.hands(t.passes("four", core.PRODUCT_MANAGER, .None, "owner", "Nobody knows"))?
+        let second = [one.key.clone() for one in t.told()?]
+        assert first.len() == 1 && second.len() == 1 && first != second // you're asked again
+        let _ = t.you("ticket", "I don't know either")? // the tag from before was for the other time
+        let _ = t.runs()?
+        assert t.who()? == "owner"
+    }
+}
+
+/// Whoever is tagged is woken up as always.
+test "questions: an answer with a tag is an answer" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        t.says_yes("answered")
+        let message = t.you("ticket", "The existing one. @dev-lead, for you to know")?
+        let _ = t.runs()?
+        assert t.handed_on()?.is_empty() && t.state(t.task)? == "in_progress"
+        assert t.must(LEAD)? == [message] && t.awake()? == [LEAD.clone()]
+    }
+}
+
+test "questions: a question back passes nothing on" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        for text in ["@coder what do you mean?", "@dev-lead and @coder, what is it about?"] {
+            let message = t.you("ticket", text)?
+            let _ = t.runs()?
+            assert t.handed_on()?.is_empty() && t.who()? == "owner"
+            assert t.must(CODER)?.contains(message)
+        }
+        assert t.state(t.task)? == "blocked"
+    }
+}
+
+test "questions: the first one you tag gets it and the others a session" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        let _ = t.you("ticket", "@qa-lead decide that, @dev-lead knows more")?
+        let _ = t.you("ticket", "It isn't urgent")? // both are decided together
+        let _ = t.runs()?
+        assert t.who()? == core.QA_LEAD && t.ch.asked(t.c, t.task)? == .Some(QA.clone())
+        assert t.awake()? == [LEAD.clone()]
+    }
+}
+
+test "questions: whoever gets it has no session for any message decided with it" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        let first = t.you("ticket", "@dev-lead and @qa-lead, one of you knows that")?
+        let second = t.you("ticket", "@dev-lead decide it")?
+        let _ = t.runs()?
+        assert t.who()? == core.DEV_LEAD && t.ch.asked(t.c, t.task)? == .Some(LEAD.clone())
+        assert t.all("SELECT message FROM chat_wake WHERE employee = '$LEAD' AND dropped IS NOT NULL")? == ["$first", "$second"]
+        assert t.awake()? == [QA.clone()]
+    }
+}
+
+test "questions: a message whose answer came too late is decided with the next" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        let _ = t.you("ticket", "@dev-lead do you know that?")?
+        let _ = t.c.run_until_quiet()?
+        let question = t.c.questions()?[0].id
+        let _ = t.you("ticket", "@dev-lead decide it")?
+        let _ = t.hands(.LlmAnswer(core.LlmAnswer { id: t.id(), ticket: t.task, question, answers: [("answered", false)] }))?
+        assert t.handed_on()?.is_empty()
+        let _ = t.runs()?
+        assert t.who()? == core.DEV_LEAD && t.awake()?.is_empty()
+    }
+}
+
+test "questions: what was decided before still wakes whoever gets the question" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        let first = t.you("ticket", "@coder and @dev-lead, what is it about?")?
+        let _ = t.runs()?
+        let _ = t.you("ticket", "@dev-lead decide it")?
+        let _ = t.runs()?
+        assert t.who()? == core.DEV_LEAD && t.must(LEAD)? == [first]
+    }
+}
+
+test "questions: a tag on the epic passes on the question below it" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_you_there()?
+        defer t.close()
+        let epic = t.all("SELECT epic FROM ticket WHERE id = ${t.task}")?[0].clone()
+        let _ = t.you("#$epic", "@dev-lead decide that")?
+        let _ = t.runs()?
+        assert t.who()? == core.DEV_LEAD && t.awake()?.is_empty()
+    }
+}
+
+test "questions: a tag of yours on somebody else's question passes nothing on" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = building()?
+        defer t.close()
+        let _ = t.asks(core.DEV_LEAD, "Which table?")?
+        let _ = t.runs()?
+        t.says_no("answered")
+        let _ = t.you("ticket", "@qa-lead do you know?")?
+        let _ = t.runs()?
+        assert t.handed_on()?.is_empty() && t.who()? == core.DEV_LEAD && t.awake()? == [QA.clone()]
+    }
+}

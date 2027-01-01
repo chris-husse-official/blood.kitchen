@@ -1,0 +1,146 @@
+/// What somebody starts by hand and the product never has: a real coder on a task of yours (`try-task`), the roles on real
+/// models (`e2e`), and the way to the real GitHub (`github`). Each of them costs money or changes something elsewhere, so
+/// no gate starts it.
+namespace manual
+
+/// What's wrong, and what to do about it.
+@derive(Eq, Show)
+pub struct Wrong { pub why: str }
+
+pub fn no(why: str) -> Wrong { Wrong { why: why.clone() } }
+
+/// It has to be so.
+pub fn sure(holds: bool, why: str) fails { Wrong } { if !holds { fail no(why) } }
+
+/// You, while one of these runs.
+pub service You {
+    /// The next line that you type. None: there is none, or `stop` is set.
+    fn answers(stop: sys.Stop) -> Option<str>
+}
+
+const LOOKS_MS: i64 = 100
+const LINE_FEED: u8 = 10
+
+pub layer You.AtTheTerminal: You needs { sys.Linux } {
+    let typed: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new(Vec<u8>.new())
+    fn answers(stop: sys.Stop) -> Option<str> { typed.with { mut t => next_line(mut t, stop) } }
+}
+
+priv fn next_line(mut typed: Vec<u8>, stop: sys.Stop) -> Option<str> needs { sys.Linux } {
+    while true {
+        for i in 0..typed.len() {
+            if typed[i] != LINE_FEED { continue }
+            let line = typed.view_of()[0..i].to_vec()
+            typed = typed.view_of()[i + 1..typed.len()].to_vec()
+            return .Some(std.text.from_utf8_lossy(line))
+        }
+        while sys.waits([0], -1, LOOKS_MS) == 0 { if stop.is_set() { return .None } }
+        let piece: Vec<u8> = Vec.filled<u8>(4096, 0)
+        let got = (sys.Linux.read(0, mut piece) ?? 0).to_u64()
+        if got == 0 {
+            let last = std.mem.take(mut typed)
+            let rest = std.text.from_utf8_lossy(last)
+            return if rest.is_empty() { .None } else { .Some(rest) }
+        }
+        piece.truncate(got)
+        typed.append_copy(piece)
+    }
+    .None
+}
+
+/// It's another time than on this machine.
+pub shareable service Time { fn goes_on(minutes: i64) -> () }
+
+/// Later than it is, by as much as somebody has said.
+pub layer Later: std.sys.Clock, Time needs { std.sys.Clock } {
+    let ahead: std.sync.Mutex<i64> = std.sync.Mutex.new(0i64)
+    fn goes_on(minutes: i64) -> () { ahead.with { mut a => a += minutes * 60000000000 } }
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + ahead.with { mut a => a } } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) -> () { std.sys.Clock.sleep(d) }
+}
+
+// ---- Git and its server ---------------------------------------------------------------------------------------------
+
+/// All that a program gets which has nothing to do with another repository.
+pub fn variables() -> Vec<(str, str)> needs { std.sys.Env } { [one.clone() for one in sys.all_variables() if !one.0.starts_with("GIT_")] }
+
+pub bundle Runs = { sys.Processes, sys.Linux, std.sys.Clock, std.sys.Env }
+
+/// How it ended. In this folder.
+pub fn ran(folder: str, words: Vec<str>) -> sys.Done needs { Runs } fails { Wrong } {
+    let c = sys.Command { words: words.clone(), variables: variables(), folder: folder.clone() }
+    sys.run(c) catch {
+        sys.NotStarted { why, .. } => fail no("${words[0]} can't be started: $why")
+        sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => fail no("${words[0]} was stopped")
+    }
+}
+
+/// None: Git failed.
+pub fn asked_git(repository: str, words: Vec<str>) -> Option<str> needs { Runs } fails { Wrong } {
+    let all: Vec<str> = ["git", "-C", repository.clone()]
+    all.append_cloned(words)
+    let done = ran("", all)?
+    if done.code == 0 { .Some(done.said()) } else { .None }
+}
+
+/// What it says, without its last end of a line.
+pub fn git(repository: str, words: Vec<str>) -> str needs { Runs } fails { Wrong } {
+    let all: Vec<str> = ["git", "-C", repository.clone()]
+    all.append_cloned(words)
+    let done = ran("", all)?
+    if done.code != 0 { fail no("git ${std.text.join(words, " ")} failed in $repository: ${done.said_wrong().trim()}") }
+    let said = done.said()
+    said.strip_suffix("\n") ?? said
+}
+
+/// The address of a repository that is served at this port.
+pub fn served(port: u64, repository: str) -> str {
+    let out = "git://127.0.0.1:$port"
+    std.enc.push_percent(mut out, repository, .Path)
+    out
+}
+
+/// The word as the shell reads it.
+pub fn for_shell(word: str) -> str {
+    let plain = !word.is_empty()
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !(std.text.is_ascii_alnum(c) || std.bytes.of_str("_@%+=:,./-").contains(c)) { plain = false }
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\"'\"'")}'" }
+}
+
+/// A project is a remote, so this serves a folder with repositories to this machine, and nobody else gets there. Ctrl-C
+/// ends it too.
+pub linear struct Daemon { running: sys.Running, pub port: u64 }
+
+const TRIES: i64 = 20 // ports
+const READY_MS: i64 = 10000
+
+/// `folder`: nothing outside of it is served.
+pub fn Daemon.serves(folder: str) -> Daemon needs { Runs, std.sys.Random } fails { Wrong } {
+    let program = std.path.join(git("/", ["--exec-path"])?, "git-daemon")
+    let said = ""
+    for _ in 0..TRIES {
+        let two = std.sys.Random.bytes(2) ?? fail no("this machine has no random numbers")
+        let port = 20000 + (two[0].to_u64() * 256 + two[1].to_u64()) % 12000
+        let words: Vec<str> = [program.clone(), "--verbose", "--listen=127.0.0.1", "--port=$port", "--export-all", "--informative-errors", folder.clone()]
+        let c = sys.Command { words, variables: variables(), errors: .WithOutput, alone: .No }
+        let r = sys.Processes.start(c) catch { sys.NotStarted { why, .. } => fail no("Git's server can't be started: $why") }
+        while r.line(READY_MS) is .Line(line) {
+            said = std.text.from_utf8_lossy(line)
+            if said.contains("Ready to rumble") { return Daemon { running: r, port } }
+        }
+        let _ = r.kill() // somebody has that port
+    }
+    fail no("Git's server doesn't start: $said")
+}
+
+pub fn Daemon.address(d: Daemon, repository: str) -> str { served(d.port, repository) }
+
+pub fn Daemon.close(move d: Daemon) needs { sys.Linux } {
+    let Daemon { running, .. } = move d
+    let _ = running.kill()
+}

@@ -1,0 +1,536 @@
+/// Moves the tickets: asks their transitions, takes one at a time, and asks again until nothing moves.
+///
+/// It never asks a model. What one has to decide is saved as a question, and the answer is handed in like all other work.
+namespace core
+
+/// The only one that moves tickets. A new one asks every open ticket again.
+pub linear struct Core {
+    pub store: store.Store
+    /// Those of the project by their names, and which others each of them needs, as far as that is known.
+    pub repositories: flow.order.Repositories
+    /// Tickets whose step the database refused. Only changed code can help.
+    pub refused: Set<i64>
+    /// An epic gave up its turn, without a step of its own.
+    priv turn_is_free: bool
+    /// Epics where nothing moves until something new comes in.
+    priv quiet: Set<i64>
+    /// What failed before this event is tried again.
+    priv began_after: i64
+}
+
+/// Takes back what was only tried.
+@derive(Copy)
+priv struct OnlyAsked {}
+
+priv fn now() -> str needs { std.sys.Clock } { store.times.text(std.sys.Clock.wall()) }
+
+/// No epic is quiet any more, since something was saved. The chat calls it too.
+pub fn Core.has_news(mut c: Core) { c.quiet = Set.new() }
+
+// ---- what comes in --------------------------------------------------------------------------------------------------
+
+/// Saves it and gives back its number. It moves nothing yet. `NotAllowed` says why something isn't taken.
+pub fn Core.hand_in(mut c: Core, given: Input) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, NotAllowed } { c.hand_in_with(given) { _, _ => () }? }
+
+/// `also` is saved with it, right after it: the messages that the chat makes of it. It gets the number of the event.
+pub fn Core.hand_in_with(mut c: Core, given: Input, also: (lite.Db, i64) -> () fails E) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, NotAllowed, E } {
+    let at = now()
+    let db = c.store.db
+    db.script("BEGIN IMMEDIATE")?
+    errdefer rolled_back(db)
+    let id: str = given.id().to_owned()
+    let is_known = store.given.known(db, id)?.is_some()
+    let event = saved(db, at, given, c.repositories) catch {
+        lite.Refused { code, why, name } => fail c.recorded(given, lite.Refused { code, why, name })?
+        _ => ?
+    }
+    if !is_known { also(db, event)? }
+    db.script("COMMIT") catch { lite.Refused { code, why, name } => fail c.recorded(given, lite.Refused { code, why, name })? }
+    c.has_news()
+    event
+}
+
+/// What the database refuses is a bug, and is saved with the ticket it was about. Nothing else of it is.
+priv fn Core.recorded(c: Core, given: Input, refused: lite.Refused) -> lite.Refused needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    rolled_back(c.store.db)
+    if !is_bug(refused) { return refused.clone() }
+    c.record(given.ticket(), refused, given.name(), store.json.object([("given", .Text("$given"))]))?
+    refused.clone()
+}
+
+/// When it's over already, there is nothing to do.
+priv fn rolled_back(db: lite.Db) needs { lite.Sqlite } { db.script("ROLLBACK") ?? () }
+
+/// An epic that needs no yes, saved together with that. Gives back its number. Again, it's the same one.
+pub fn Core.ready_at_once(mut c: Core, epic: WriteEpic, holds_up: bool) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, NotAllowed } {
+    let at = now()
+    let number = c.store.transaction() { db =>
+        let number = created_with(db, saved(db, at, .WriteEpic(epic.clone()), c.repositories)?)?[0]
+        let ready = ReadyFromImport { id: "${epic.id}-ready", ticket: number, holds_up }
+        let _ = saved(db, at, .ReadyFromImport(ready), c.repositories)?
+        number
+    }?
+    c.has_news()
+    number
+}
+
+/// Saves what a connector's news with this number led to, and that it was read, or neither.
+/// 
+/// `NotAllowed` says why it isn't taken. It was read all the same, so it never counts later.
+pub fn Core.take_news(mut c: Core, connector: str, number: i64, given: Option<Input>) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, NotAllowed } {
+    let at = now()
+    let refused: Vec<str> = c.store.transaction() { db =>
+        let problems: Vec<str> = []
+        if given is .Some(one) {
+            db.script("SAVEPOINT news")?
+            let _ = saved(db, at, one, c.repositories) catch {
+                NotAllowed { problems: why } => {
+                    db.script("ROLLBACK TO news")?
+                    problems = why
+                    0i64
+                }
+                _ => ?
+            }
+            db.script("RELEASE news")?
+        }
+        store.given.read_until(db, connector, number)?
+        problems
+    } catch {
+        lite.Refused { code, why, name } => {
+            let refused = lite.Refused { code, why, name }
+            fail if given is .Some(one) { c.recorded(one, refused)? } else { refused }
+        }
+    }
+    c.has_news()
+    none_of(refused)?
+}
+
+/// The number of the last news of this connector that was dealt with. 0: there was none yet.
+pub fn Core.read_until(c: Core, connector: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = c.store.db.rows("SELECT number FROM connector_position WHERE connector = ?", [lite.text(connector)])?
+    if rows.is_empty() { 0 } else { rows[0].int(0) }
+}
+
+/// Everything that `hand_in` wouldn't take this for. Nothing is saved.
+pub fn Core.refusals(c: Core, given: Input) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    let at = now()
+    c.store.transaction() { db =>
+        let event = store.save.new_event(db, at, .Some(given.id().to_owned()))?
+        core.handin.save(db, event, given, c.repositories)?
+        fail OnlyAsked {}
+    } catch {
+        NotAllowed { problems } => problems
+        OnlyAsked { .. } => []
+        lite.Refused { code, why, name } => {
+            let refused = lite.Refused { code, why, name }
+            if !is_bug(refused) { fail refused }
+            [] // what the database refuses is said by `hand_in`
+        }
+    }
+}
+
+/// The tickets that were created with what was handed in, in the order it named them.
+pub fn Core.created(c: Core, event: i64) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } { created_with(c.store.db, event)? }
+
+/// SQLite's number for all constraints, also those of triggers.
+const CONSTRAINT: i32 = 19
+
+// ---- moving ---------------------------------------------------------------------------------------------------------
+
+/// Takes one step with this ticket, if one is possible. What a model has to decide is saved as a question.
+pub fn Core.step_once(mut c: Core, ticket: i64) -> Option<store.save.Step> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    if c.refused.contains(ticket) { return .None }
+    let at = now()
+    let (chosen, asked) = ("", "{}")
+    let (step, gave_up) = c.store.transaction() { db =>
+        let gave_up = core.turns.give(db, ticket, at, c.refused, c.repositories)?
+        (one_step(db, ticket, at, c.repositories, mut chosen, mut asked)?, gave_up)
+    } catch {
+        lite.Refused { code, why, name } => {
+            let refused = lite.Refused { code, why, name }
+            if chosen.is_empty() || !is_bug(refused) { fail refused }
+            c.refuse(ticket, refused, chosen, asked)?
+            return .None
+        }
+        _ => ?
+    }
+    if gave_up { c.turn_is_free = true }
+    if step is .Some(its) {
+        let _ = c.quiet.remove(its.epic)
+        if its.ticket == its.epic { c.has_news() } // it may have given up its turn
+    }
+    step
+}
+
+/// Asks all open tickets until nothing moves any more.
+pub fn Core.run_until_quiet(mut c: Core) -> Vec<store.save.Step> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    let steps: Vec<store.save.Step> = []
+    while c.next()? is .Some(step) { steps.push(step) }
+    let at = now()
+    c.store.transaction() { db => core.asking.about_comments(db, at, c.refused)? }?
+    steps
+}
+
+/// A step that isn't possible is a bug in the core. The ticket stays where it is, and says so.
+priv fn Core.refuse(mut c: Core, ticket: i64, refused: lite.Refused, name: str, asked: str) needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+} {
+    let at = now()
+    let what = if name == NOTHING { "no transition can be chosen:" } else { "$name would break" }
+    c.store.transaction() { db =>
+        let event = save_refusal(db, at, ticket, refused, name, asked)?
+        store.given.waits_for(db, ticket, "$BUG: $what ${broken(refused)}", event)?
+    }?
+    let _ = c.refused.insert(ticket)
+}
+
+/// The next step of all, if one is possible.
+priv fn Core.next(mut c: Core) -> Option<store.save.Step> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    while true {
+        let order = [one for one in core.turns.order(c.store.db)? if !c.quiet.contains(one.1)]
+        for one in order { if c.step_once(one.0)? is .Some(step) { return .Some(step) } }
+        if !c.turn_is_free {
+            for one in order { let _ = c.quiet.insert(one.1) }
+            return .None
+        }
+        c.turn_is_free = false // those that were asked before that can take it
+        c.has_news()
+    }
+    .None
+}
+
+/// What a model has to decide now, in the order of the epics. `LlmAnswer` hands in what it says.
+/// 
+/// A question whose ticket has moved on, or that something newer was said about, isn't there any more.
+pub fn Core.questions(c: Core) -> Vec<LlmQuestion> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } { core.waiting.questions(c.store.db, c.refused)? }
+
+/// What each open ticket waits for that nobody is working on, in the order of the epics.
+pub fn Core.waiting(c: Core) -> Vec<Waiting> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } { core.waiting.waiting(c.store.db, c.refused)? }
+
+/// What you have to know now. `option`: what a command needs to be about this project. `stopped`: where employees have
+/// reached the limit.
+pub fn Core.told(c: Core, option: str, staff: Staff, stopped: Vec<Place>) -> Vec<Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    core.told.told(c.store.db, c.refused, option, staff, stopped)?
+}
+
+/// Of a model that has to decide this, after runs that failed.
+pub fn Core.next_try(c: Core, question: i64) -> NextTry needs { lite.Sqlite } fails { lite.Refused } {
+    core.runs.next_try(core.runs.failed(c.store.db, question, c.began_after)?)
+}
+
+/// While it's the same, nothing has changed.
+pub fn Core.last_event(c: Core) -> i64 needs { lite.Sqlite } fails { lite.Refused } { last_event_in(c.store.db)? }
+
+// ---- work and runs --------------------------------------------------------------------------------------------------
+
+/// The work on this ticket that hasn't ended. A step ends that of a Ready task, and starts the next one.
+pub fn Core.work(c: Core, ticket: i64) -> Option<Work> needs { lite.Sqlite } fails { lite.Refused } {
+    let all = core.runs.open_work(c.store.db, .Some(ticket))?
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+pub fn Core.open_work(c: Core) -> Vec<Work> needs { lite.Sqlite } fails { lite.Refused } { core.runs.open_work(c.store.db, .None)? }
+
+pub fn Core.open_runs(c: Core) -> Vec<Run> needs { lite.Sqlite } fails { lite.Refused } { core.runs.open(c.store.db)? }
+
+/// Whether this gate, with this command, has passed on exactly this content before.
+pub fn Core.passed(c: Core, gate: str, command: str, tree: str) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    store.runs.has_passed(c.store.db, gate, command, tree)?
+}
+
+/// The runs whose sessions can go on, the first one that was halted first.
+pub fn Core.halted(c: Core) -> Vec<Halted> needs { lite.Sqlite } fails { lite.Refused } { core.runs.halted(c.store.db)? }
+
+// ---- what is saved about a ticket -----------------------------------------------------------------------------------
+
+/// None: it's no task.
+pub fn Core.task(c: Core, ticket: i64) -> Option<Task> needs { lite.Sqlite } fails { lite.Refused } { core.shown.task(c.store.db, ticket)? }
+
+/// In their order, with what the scheduler has to know about them.
+pub fn Core.open_epics(c: Core) -> Vec<OpenEpic> needs { lite.Sqlite } fails { lite.Refused } { core.shown.open_epics(c.store.db)? }
+
+/// The transition that blocked it. None: it isn't Blocked.
+pub fn Core.blocked_by(c: Core, ticket: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    c.facts(ticket)?.ticket.blocked_by.clone()
+}
+
+/// Its state, or the one that it was in before it was blocked.
+pub fn Core.counts_as(c: Core, ticket: i64) -> flow.State needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } { c.facts(ticket)?.ticket.counts_as() }
+
+pub fn Core.is_final(c: Core, ticket: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } { core.shown.is_final(c.store.db, ticket)? }
+
+/// All that somebody who works on it gets to see. None: there is no such ticket.
+pub fn Core.shown(c: Core, ticket: i64) -> Option<Shown> needs { lite.Sqlite } fails { lite.Refused } { core.shown.shown(c.store.db, ticket)? }
+
+/// Where a ticket is. None: there is no such ticket.
+pub fn Core.place(c: Core, ticket: i64) -> Option<Standing> needs { lite.Sqlite } fails { lite.Refused } { core.shown.place(c.store.db, ticket)? }
+
+/// What you haven't said yes to in this epic. It doesn't start before that.
+pub fn Core.not_agreed(c: Core, epic: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } { flow.facts.not_agreed(c.facts(epic)?) }
+
+/// The one with main that the product manager has to solve now.
+pub fn Core.conflict(c: Core, epic: i64) -> Option<Conflict> needs { lite.Sqlite } fails { lite.Refused } { core.shown.conflict(c.store.db, epic)? }
+
+/// What somebody wants changed on the merge request, with who it is, by its number. You've agreed to it, and the stories
+/// don't say it yet.
+pub fn Core.agreed_changes(c: Core, epic: i64) -> Vec<(i64, str)> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    [(one.id, "${one.author}: ${one.text}") for one in c.facts(epic)?.wanted if one.decided.is_some()]
+}
+
+/// The version of main that comes in with this task. None: it's not for a conflict with main.
+pub fn Core.main_to_bring(c: Core, task: i64) -> Option<MainToBring> needs { lite.Sqlite } fails { lite.Refused } { core.shown.main_to_bring(c.store.db, task)? }
+
+/// The latest version of main that was handed in. None: there was none yet.
+pub fn Core.main(c: Core) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } { core.shown.main(c.store.db)? }
+
+/// Whether this conflict is all that is left, once its protected files are solved.
+pub fn Core.main_can_come_in(c: Core, epic: i64, conflict: Conflict) -> bool needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    for file in conflict.files { if !conflict.protected.contains(file) { return false } }
+    for file in conflict.protected { if !conflict.files.contains(file) { return false } }
+    flow.facts.unbuilt(core.work.solved(c.facts(epic)?, conflict.finding)).is_none()
+}
+
+/// The commit that an epic is now. None: nothing is on its branch yet.
+pub fn Core.epic_commit(c: Core, epic: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } { core.shown.epic_commit(c.store.db, epic)? }
+
+/// What may be merged of an epic in Release. None: it isn't there.
+pub fn Core.release(c: Core, epic: i64) -> Option<Release> needs { lite.Sqlite } fails { lite.Refused } { core.shown.release(c.store.db, epic)? }
+
+/// What it still has to merge, and how.
+pub fn Core.merges(c: Core, epic: i64) -> Merges needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = c.facts(epic)?
+    let left = core.releasing.left(f, c.repositories)
+    Merges {
+        alone: !f.has_release_tasks() && board.step.changed(f, c.repositories, []).len() < 2
+        half_way: f.is_half_way()
+        again: [name.clone() for name in left if f.ever_merged.contains(name)]
+        on_their_own: core.releasing.on_their_own(f, c.repositories)
+        left
+    }
+}
+
+/// What was said last about the approvals on its merge requests. None: nothing that still counts.
+pub fn Core.approved_there(c: Core, epic: i64) -> Option<ApprovedThere> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(last) = c.facts(epic)?.on_merge_request else { return .None }
+    let .Some(sha) = last.sha else { return .None }
+    .Some(ApprovedThere { sha: sha.clone(), ok: last.is_ok() })
+}
+
+/// Since when it's in its state. The number is another one each time that it comes there.
+pub fn Core.visit(c: Core, ticket: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let rows = c.store.db.rows("SELECT visit FROM ticket WHERE id = ?", [.Int(ticket)])?
+    if rows.is_empty() { fail store.facts.NoTicket { ticket } }
+    rows[0].int(0)
+}
+
+/// The step that brought it to In Progress last. The number is another one each time that it goes back there.
+pub fn Core.built_since(c: Core, epic: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT coalesce(max(step), 0) FROM move WHERE ticket = ? AND to_state = 'in_progress'"
+    c.store.db.rows(query, [.Int(epic)])?[0].int(0)
+}
+
+/// Whether it isn't merged without an approval on its merge request.
+pub fn Core.waits_for_colleagues(c: Core, epic: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    !c.store.db.rows("SELECT 1 FROM ticket WHERE id = ? AND approval = 'merge_request'", [.Int(epic)])?.is_empty()
+}
+
+/// The epic's title, and those of its tasks that were built.
+pub fn Core.contents(c: Core, epic: i64) -> Contents needs { lite.Sqlite } fails { lite.Refused } { core.shown.contents(c.store.db, epic)? }
+
+/// What CI fixed itself in this epic, as far as a result says so.
+pub fn Core.listed_fixes(c: Core, epic: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } { core.shown.listed_fixes(c.store.db, epic)? }
+
+/// Whether this commit has ever passed CI for the epic.
+pub fn Core.passed_ci(c: Core, epic: i64, commit: str) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT 1 FROM result WHERE ticket = ? AND kind = 'ci' AND ok = 1 AND sha = ?"
+    !c.store.db.rows(query, [.Int(epic), lite.text(commit)])?.is_empty()
+}
+
+/// What failed last in this visit of CI, if it was on exactly this content.
+pub fn Core.failed_suite(c: Core, epic: i64, tree: str) -> Option<FailedGate> needs { lite.Sqlite } fails { lite.Refused } {
+    core.shown.failed_suite(c.store.db, epic, tree)?
+}
+
+/// How often the project's CI has failed in this visit.
+pub fn Core.failures_there(c: Core, epic: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused } { core.shown.failures_there(c.store.db, epic)? }
+
+/// Why a commit that names these tests, by their rules, would be refused.
+pub fn Core.wrong_tests(c: Core, ticket: i64, tests: Vec<(i64, Vec<str>)>) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(rows) = store.sql.load(c.store.db, ticket)? else { fail store.facts.NoTicket { ticket } }
+    core.work.wrong_tests(rows, c.facts(ticket)?, tests)
+}
+
+// ---- what is sent to other services ---------------------------------------------------------------------------------
+
+/// Saves what is about to be sent, and gives it back. `sent` follows once it has arrived.
+/// 
+/// What was saved with this ID before counts, so that it's the same after a crash.
+pub fn Core.send(c: Core, id: str, kind: str, ticket: i64, values: Vec<(str, lite.Val)>) -> Payload needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } { c.sends(id, kind, ticket, values, false)? }
+
+/// The same, but the new values count.
+pub fn Core.send_again(c: Core, id: str, kind: str, ticket: i64, values: Vec<(str, lite.Val)>) -> Payload needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } { c.sends(id, kind, ticket, values, true)? }
+
+priv fn Core.sends(c: Core, id: str, kind: str, ticket: i64, values: Vec<(str, lite.Val)>, again: bool) -> Payload needs {
+    lite.Sqlite
+    std.sys.Clock
+} fails { lite.Refused } {
+    let at = now()
+    let all: Vec<(str, lite.Val)> = [("ticket", .Int(ticket))]
+    all.append_cloned(values)
+    c.store.transaction() { db =>
+        let rows = db.rows("SELECT payload FROM outbox WHERE id = ?", [lite.text(id)])?
+        if rows.is_empty() { store.save.post(db, store.save.new_event(db, at, .None)?, id, kind, all)? } else {
+            if !again { return core.shown.payload(rows[0].text(0)) }
+            store.given.send_again(db, id, store.json.object(all))?
+        }
+        Payload { parts: all.clone() }
+    }?
+}
+
+/// What was saved with this ID, whether it has arrived or not.
+pub fn Core.saved(c: Core, id: str) -> Option<Payload> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = c.store.db.rows("SELECT payload FROM outbox WHERE id = ?", [lite.text(id)])?
+    if rows.is_empty() { .None } else { .Some(core.shown.payload(rows[0].text(0))) }
+}
+
+/// It has arrived, even if it was given up meanwhile.
+pub fn Core.sent(c: Core, id: str) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    let at = now()
+    c.store.transaction() { db => store.given.sent(db, id, at)? }?
+}
+
+/// The answer was no, so nothing has arrived. It can be sent again, with new values.
+pub fn Core.not_sent(c: Core, id: str) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    let at = now()
+    c.store.transaction() { db => store.given.not_sent(db, id, store.save.new_event(db, at, .None)?)? }?
+}
+
+/// Whether something with this ID was handed in.
+pub fn Core.is_known(c: Core, id: str) -> bool needs { lite.Sqlite } fails { lite.Refused } { store.given.known(c.store.db, id)?.is_some() }
+
+/// What was saved, wasn't given up, and hasn't arrived as far as anybody knows.
+pub fn Core.sending(c: Core, kind: str) -> Vec<Sending> needs { lite.Sqlite } fails { lite.Refused } { core.shown.sending(c.store.db, kind)? }
+
+// ---- the core itself ------------------------------------------------------------------------------------------------
+
+/// The store is closed with the core.
+pub fn Core.new(move its: store.Store, move repositories: flow.order.Repositories) -> Core needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let began_after = started(its) catch {
+        lite.Refused { code, why, name } => {
+            its.close()
+            fail lite.Refused { code, why, name }
+        }
+    }
+    Core { store: move its, repositories, refused: Set.new(), turn_is_free: false, quiet: Set.new(), began_after }
+}
+
+/// For the chat in the shared database, which has no tickets.
+pub fn Core.of_help(move its: store.Store) -> Core needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let began_after = last_event_in(its.db) catch { e => {
+        its.close()
+        fail e
+    } }
+    Core { store: move its, repositories: flow.order.Repositories { names: [], needs: Map.new() }, refused: Set.new(), turn_is_free: false, quiet: Set.new(), began_after }
+}
+
+pub fn Core.close(move c: Core) needs { lite.Sqlite, std.sys.Fs } {
+    let Core { store, .. } = move c
+    store.close()
+}
+
+/// The database refused what somebody handed in, which is a bug. It's saved with the ticket it was about, if that is
+/// there. `kind` and `given`: what it was, as JSON.
+pub fn Core.record(c: Core, ticket: Option<i64>, refused: lite.Refused, kind: str, given: str) needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+} {
+    let at = now()
+    c.store.transaction() { db =>
+        if ticket is .Some(its) && core.shown.place(db, its)?.is_some() { let _ = save_refusal(db, at, its, refused, kind, given)? }
+    }?
+}
+
+/// Only the moves of the machine files can be saved from now on. Gives back the last event.
+priv fn started(its: store.Store) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    its.allow(flow.made.moves.all())?
+    last_event_in(its.db)?
+}
+
+priv fn last_event_in(db: lite.Db) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT coalesce(max(id), 0) FROM event", [])?[0].int(0)
+}
+
+priv fn Core.facts(c: Core, ticket: i64) -> flow.Facts needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    store.facts.load(c.store.db, ticket, c.repositories.names)?
+}
+
+/// Gives back its number, the first one when it's known already.
+priv fn saved(db: lite.Db, at: str, given: Input, r: flow.order.Repositories) -> i64 needs { lite.Sqlite } fails { lite.Refused, NotAllowed } {
+    let id: str = given.id().to_owned()
+    if store.given.known(db, id)? is .Some(first) { return first }
+    let event = store.save.new_event(db, at, .Some(id))?
+    core.handin.save(db, event, given, r)?
+    event
+}
+
+priv fn created_with(db: lite.Db, event: i64) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    [row.int(0) for row in db.rows("SELECT ticket FROM move WHERE step = ? AND name = 'created' ORDER BY ticket", [.Int(event)])?]
+}
+
+/// In place of a transition: the ticket is as the machine files say that it never is.
+const NOTHING: str = "nothing"
+
+/// `chosen` and `asked`: the transition that is tried, and what all of them answered. They stay when it's refused.
+priv fn one_step(
+    db: lite.Db
+    ticket: i64
+    at: str
+    r: flow.order.Repositories
+    mut chosen: str
+    mut asked: str
+) -> Option<store.save.Step> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let f = store.facts.load(db, ticket, r.names)?
+    if f.ticket.state.is_final() { return .None }
+    let choice = flow.ask.choose(f)
+    match choice.taken {
+        .Stays(_) => return .None
+        .Waits(names) => {
+            chosen = "ask"
+            core.asking.save(db, at, f, names)?
+            return .None
+        }
+        .Impossible(why) => {
+            chosen = NOTHING
+            asked = store.json.answers(choice.asked)
+            fail lite.Refused { code: 0, why: why.clone(), name: "" }
+        }
+        .Move(step) => {
+            chosen = step.name.clone()
+            asked = store.json.answers(choice.asked)
+        }
+    }
+    let event = store.save.new_event(db, at, .None)?
+    .Some(store.save.take(db, event, f, choice, r) catch {
+        board.step.NothingChosen { .. } => return .None
+        _ => ?
+    })
+}
+
+priv fn save_refusal(db: lite.Db, at: str, ticket: i64, refused: lite.Refused, name: str, facts: str) -> i64 needs { lite.Sqlite } fails {
+    lite.Refused
+} {
+    let event = store.save.new_event(db, at, .None)?
+    store.save.insert(db, "refusal", [
+        ("id", .Int(event))
+        ("ticket", .Int(ticket))
+        ("assumption", .Text(broken(refused)))
+        ("transition", lite.text(name))
+        ("facts", lite.text(facts))
+    ])?
+}
+
+/// Whether something would have broken a rule of the database. Otherwise the disk is full, or somebody else writes, and
+/// it's simply tried again.
+pub fn is_bug(refused: lite.Refused) -> bool { refused.code == 0 || refused.code % 256 == CONSTRAINT }
+
+/// The assumption that a refused step would have broken.
+priv fn broken(refused: lite.Refused) -> str { if refused.name.is_empty() { refused.why.clone() } else { refused.name.clone() } }

@@ -1,0 +1,271 @@
+/// In every state: what was done in an earlier visit moves nothing, a new core finds what the last one left, and a ticket
+/// can be cancelled. The recordings go there too, one way each (src/tests/flow.blood, src/tests/replay.blood).
+namespace tests.no_gaps
+
+const DEV: str = tests.play.DEV
+const SHA: str = tests.play.SHA
+const MAIN: str = tests.play.MAIN
+
+bundle Used = { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts }
+
+/// Each state in which work is done, with the transition that applies once it is. A story does none itself: its transitions
+/// follow what the others did.
+const OWN: [(str, str, str); 16] = [
+    ("epic", "backlog", "agreed")
+    ("epic", "ready", "started")
+    ("epic", "in_progress", "built")
+    ("epic", "product_review", "product-approved")
+    ("epic", "code_review", "code-approved")
+    ("epic", "qa_review", "qa-approved")
+    ("epic", "ci", "ci-passed")
+    ("story", "backlog", "agreed")
+    ("story", "ready", "started")
+    ("story", "in_progress", "built")
+    ("story", "product_review", "product-approved")
+    ("task", "ready", "take")
+    ("task", "in_progress", "built")
+    ("task", "code_review", "code-approved")
+    ("task", "qa_review", "qa-approved")
+    ("task", "ci", "ci-passed")
+]
+
+/// A ticket in this state, with those that it belongs to and what is finished below it.
+fn a_ticket(level: str, state: str, came_from: Option<str>, agreed: bool) -> (tests.constraints.World, i64) {
+    let w = tests.constraints.World.new()
+    let was = came_from.clone() ?? state
+    let its = tests.constraints.Ticket { state: state.clone(), came_from: came_from.clone() }
+    if level == "epic" {
+        its.turn = .Some(state == "release" || state == "ci")
+        let epic = w.epic(its)
+        if was == "backlog" || was == "ready" {
+            let _ = w.story(epic, tests.constraints.Ticket { state: was, agreed })
+        } else {
+            let _ = w.task(w.story(epic, tests.play.at(if was == "in_progress" { "product_review" } else { "done" })), tests.play.at("done"))
+        }
+        return (w, epic)
+    }
+    if level == "story" {
+        // its epic is where the story can go on
+        let epic = w.epic(tests.play.at(match was { "backlog" => "ready", "product_review" => "product_review", _ => "in_progress" }))
+        let story = w.story(epic, its)
+        if was == "in_progress" || was == "product_review" { let _ = w.task(story, tests.play.at("done")) }
+        return (w, story)
+    }
+    its.requires_ci = was == "ci" // else it has nothing to do there
+    let task = w.task(w.story(w.epic(tests.play.at("")), tests.play.at("")), its)
+    (w, task)
+}
+
+/// What the work in this state leaves behind.
+fn works(mut r: tests.play.Running, level: str, state: str, ticket: i64) needs { Used } fails { lite.Refused, store.facts.NoTicket } {
+    match "$level $state" {
+        "epic backlog" => { let _ = r.hand { move id => .Agree(core.Agree { id, ticket, text: "Yes" }) }? }
+        "epic ready" => {
+            let _ = r.hand { move id => .RoomForEpic(core.RoomForEpic { id, ticket }) }?
+            let _ = r.hand { move id => .CheckedAgainstMain(core.CheckedAgainstMain { id, ticket }) }?
+        }
+        "epic in_progress" => { let _ = r.hand { move id => .MainBroughtIn(core.MainBroughtIn { id, ticket, ok: true, base: MAIN.clone(), sha: .Some(SHA.clone()) }) }? }
+        "epic product_review" => { let _ = r.reviews(ticket, tests.play.PM, [])? }
+        "epic ci" => { let _ = r.passes(ticket)? }
+        "story product_review" => { let _ = r.reviews(r.facts(ticket)?.ticket.epic, tests.play.PM, [])? }
+        "task ready" => { let _ = r.takes(ticket, "coder", "Ada")? }
+        "task in_progress" => {
+            let _ = r.commits(ticket, SHA)?
+            let _ = r.checks(ticket, SHA, true)?
+        }
+        "task ci" => { let _ = r.hand { move id => .CiResult(core.CiResult { id, ticket, ok: true, sha: SHA.clone() }) }? }
+        other => {
+            if other.ends_with("code_review") { let _ = r.reviews(ticket, DEV, [])? }
+            if other.ends_with("qa_review") { let _ = r.reviews(ticket, tests.play.QA, [])? }
+        }
+    }
+}
+
+/// The first thing that this ticket does by itself, or nothing.
+fn first_step(mut r: tests.play.Running, ticket: i64) -> str needs { Used } fails { lite.Refused, store.facts.NoTicket } {
+    for one in r.run()? { if one.starts_with("$ticket ") { return one["$ticket ".len()..one.len()].clone() } }
+    "nothing"
+}
+
+/// It's where it was, but came there anew. Nothing of what was done before is changed.
+fn comes_again(r: tests.play.Running, ticket: i64) needs { Used } fails { lite.Refused } {
+    r.c.store.db.runs_triggers(false)
+    let again = "UPDATE ticket SET visit = ${tests.constraints.NOW}, step = ${tests.constraints.NOW} WHERE id = $ticket;"
+    r.c.store.db.script("BEGIN;\n${tests.constraints.event()}$again\n${tests.constraints.end_step(ticket, "again")}COMMIT;")?
+    r.c.store.db.runs_triggers(true)
+}
+
+test "nothing from the first visit moves a ticket in its second" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (level, state, name) in OWN {
+            for is_second in [false, true] {
+                let (w, ticket) = a_ticket(level, state, .None, state != "backlog")
+                let r = tests.play.with(w)?
+                defer r.close()
+                works(mut r, level, state, ticket)?
+                if is_second { comes_again(r, ticket)? }
+                r.restart()? // what was done is found by a core that knows nothing of it
+                // a story goes on, since what its epic and its tasks did still counts
+                let stays = is_second && level != "story"
+                std.test.assert_eq_str("$level $state, second visit: $is_second", first_step(mut r, ticket)?, if stays { "nothing" } else { name })
+            }
+        }
+    }
+}
+
+test "a second visit of an epic in release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (w, epic) = a_ticket("epic", "release", .None, true)
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.breaks_off(epic)?
+        assert r.run()? == ["$epic main-moved"]
+        let _ = r.passes(epic)?
+        assert r.run()? == ["$epic ci-passed"] // and the old failure doesn't bring it back again
+    }
+}
+
+test "a second visit of a task in release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (w, task) = a_ticket("task", "release", .None, true)
+        let r = tests.play.with(w)?
+        defer r.close()
+        let _ = r.hand { move id => .MergeResult(core.MergeResult { id, ticket: task, role: "swarm", ok: false, text: .Some("A conflict") }) }?
+        assert r.run()? == ["$task merge-failed"]
+        for (state, name) in [("in_progress", "built"), ("code_review", "code-approved"), ("qa_review", "qa-approved")] {
+            assert r.state(task)? == state
+            works(mut r, "task", state, task)?
+            assert r.run()? == ["$task $name"]
+        }
+        assert r.state(task)? == "release"
+    }
+}
+
+test "a second visit of blocked" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for level in ["epic", "story", "task"] {
+            let (w, ticket) = a_ticket(level, "in_progress", .None, true)
+            let r = tests.play.with(w)?
+            defer r.close()
+            for _ in 0..2 { // the second question isn't settled by the reply to the first one
+                let _ = r.asks(ticket, if level == "task" { "coder" } else { DEV }, tests.play.OWNER)?
+                assert r.c.step_once(ticket)?.is_some() && r.state(ticket)? == "blocked"
+                assert r.c.step_once(ticket)?.is_none()
+                let _ = r.replies(ticket, tests.play.OWNER, "This one")?
+                assert r.c.step_once(ticket)?.is_none()
+                for one in r.c.questions()? { r.answer(one)? } // a model says that it's one
+                assert r.c.step_once(ticket)?.is_some()
+                std.test.assert_eq_str("$level goes back", r.state(ticket)?, "in_progress")
+            }
+        }
+    }
+}
+
+/// Also after the core has started again.
+test "a blocked ticket finds its way back to every state" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let count: u64 = 0
+        for (level, from, name, _) in flow.made.moves.all() {
+            // an epic asks in Release too, and an approval leads on from there
+            if name != "ask" || level == "epic" && from == "release" { continue }
+            let (w, ticket) = a_ticket(level, "blocked", .Some(from.clone()), true)
+            let r = tests.play.with(w)?
+            defer r.close()
+            r.restart()?
+            let _ = r.replies(ticket, tests.play.OWNER, "This one")?
+            r.restart()?
+            let steps = r.run()?
+            std.test.assert_eq_str("$level $from", steps.get_cloned(0) ?? "", "$ticket answered")
+            let to = "SELECT to_state FROM move WHERE ticket = $ticket AND name = 'answered'"
+            std.test.assert_eq_str("$level $from", r.one(to)?, from)
+            count += 1
+        }
+        assert count == 16
+    }
+}
+
+test "a ticket is cancelled in every state but release" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let places: Vec<(str, str)> = [(one.0.clone(), one.1.clone()) for one in OWN]
+        places.append_move([("epic", "release"), ("epic", "blocked"), ("story", "blocked"), ("task", "release"), ("task", "blocked")])
+        for (level, state) in places {
+            let (w, ticket) = a_ticket(level, state, if state == "blocked" { .Some("in_progress") } else { .None }, true)
+            let r = tests.play.with(w)?
+            defer r.close()
+            let is_merged = state == "release"
+            if level == "task" {
+                let instead = core.ReplaceTask { id: "", ticket, text: "Planned wrongly", tasks: [core.TaskPlan { title: "Instead", text: "What to build", covers: [1] }] }
+                if is_merged { r.refused("the merge of ticket $ticket is finished first") { move id => .ReplaceTask(core.ReplaceTask { id, ..instead.clone() }) }? } else {
+                    let _ = r.hand { move id => .ReplaceTask(core.ReplaceTask { id, ..instead.clone() }) }?
+                }
+            } else {
+                if is_merged { let _ = r.takes(ticket, "swarm", "swarm")? } // its merge has begun
+                let _ = r.cancels(ticket)?
+            }
+            let _ = r.run()?
+            std.test.assert_eq_str("$level $state", r.state(ticket)?, if is_merged { "release" } else { "cancelled" })
+        }
+    }
+}
+
+// ---- interrupted and repeated ---------------------------------------------------------------------------------------
+
+/// Hands it in. `twice`: the core dies right after that, and whoever did it hasn't heard of it, so it does it again.
+fn hands(mut r: tests.play.Running, twice: bool, make: (move str) -> core.Input) -> i64 needs { Used } fails { lite.Refused } {
+    let number = r.hand(make)?
+    if !twice { return number }
+    r.restart()?
+    let before = r.c.last_event()?
+    r.number -= 1
+    let again = r.hand(make)?
+    assert again == number && r.c.last_event()? == before
+    number
+}
+
+/// What only comes in when real agents and gates run, and what moves nothing: one that is stopped, one that is halted by a
+/// limit and given up, and one that checks. A note, a change of protected files, what doesn't fit of what somebody pushed,
+/// how much a comment asks to change, and your no to that. All else is handed in by the recordings of src/tests/replay.blood.
+/// Everything that is saved.
+fn runs(twice: bool) -> Vec<str> needs { Used } fails { lite.Refused, store.facts.NoTicket } {
+    let (w, task) = a_ticket("task", "in_progress", .None, true)
+    let epic = w.epic(tests.play.at("ready"))
+    let _ = w.story(epic, tests.play.at("ready"))
+    let r = tests.play.with(w)?
+    defer r.close()
+    for number in 0..3 {
+        let work = r.takes(task, "coder", "Ada")?
+        let run = hands(mut r, twice) { move id => .RunStarted(core.RunStarted { id, ticket: task, work: .Some(work), provider: "claude", model: "opus", file: "$number.ndjson" }) }?
+        let stopped = core.Interrupted { id: "", ticket: task, role: "coder", reason: .Stopped }
+        match number {
+            0 => { let _ = hands(mut r, twice) { move id => .RunEnded(core.RunEnded { id, ticket: .Some(task), run, how: .Interrupted, then: .Some(.Interrupted(stopped.clone())) }) }? }
+            1 => {
+                let _ = hands(mut r, twice) { move id => .RunEnded(core.RunEnded { id, ticket: .Some(task), run, how: .Interrupted, halted: .Some("halted/1") }) }?
+                let _ = hands(mut r, twice) { move id => .GivenUp(core.GivenUp { id, run }) }?
+                let _ = hands(mut r, twice) { move id => .Interrupted(core.Interrupted { id, work: .Some(work), reason: .Crashed, ..stopped.clone() }) }?
+            }
+            _ => {
+                let _ = hands(mut r, twice) { move id => .GateEnded(core.GateEnded { id, ticket: task, gate: "check", command: "just check", tree: "t1", ok: true, waited: 0.0, seconds: 1.0, file: "g.log", run: .Some(run) }) }?
+                let _ = hands(mut r, twice) { move id => .Interrupted(core.Interrupted { id, work: .Some(work), ..stopped.clone() }) }?
+                let _ = hands(mut r, twice) { move id => .RunEnded(core.RunEnded { id, ticket: .Some(task), run, how: .Interrupted }) }?
+            }
+        }
+    }
+    let _ = hands(mut r, twice) { move id => .Note(core.Note { id, ticket: task, role: "coder", employee: .Some("Ada"), text: "The table has no index" }) }?
+    let work = r.takes(epic, tests.play.PM, "Pia")?
+    let _ = hands(mut r, twice) { move id => .ProtectedChanged(core.ProtectedChanged { id, ticket: epic, work, sha: "e1", files: ["docs/design/cart.md"] }) }?
+    let building = r.facts(task)?.ticket.epic
+    let _ = hands(mut r, twice) { move id => .DoesNotFit(core.DoesNotFit { id, ticket: building, problem: core.Problem { what: "Ben's change to cart.py doesn't fit", place: "cart.py", fix: "Build it in" } }) }?
+    let comment = r.comments(building, "Eve", "Use another database")?
+    let _ = hands(mut r, twice) { move id => .Sorted(core.Sorted { id, ticket: building, comment, size: .Large }) }?
+    r.c.store.db.script("UPDATE change_request SET answered = id")? // you've agreed to it
+    let _ = r.asks(building, tests.play.PM, tests.play.OWNER)?
+    let _ = r.run()?
+    let _ = r.replies(building, tests.play.OWNER, "No")?
+    let _ = r.run()?
+    let _ = hands(mut r, twice) { move id => .TurnDown(core.TurnDown { id, ticket: building, change: comment, text: "No" }) }?
+    r.contents()?
+}
+
+test "what real runs hand in is taken once, however often it comes" {
+    provide { std.sys.SystemFs, lite.Sqlite, std.sys.Clock.Test } { assert runs(true)? == runs(false)? }
+}

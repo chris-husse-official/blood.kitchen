@@ -1,0 +1,260 @@
+/// A namespace of step 6, which had one project, becomes one with several. They were recorded with that version.
+namespace tests.takeover
+
+bundle Real = { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual }
+
+/// `github` or `folder`, unpacked in `to`. Then `project` is its project, and `home` the folder of all namespaces.
+pub fn unpack(which: str, to: str) -> sys.Home needs { projects.Here } fails { std.sys.IoError, lite.Refused, sys.BadName } {
+    sys.make_folders(to)?
+    let file = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/projects/recorded/$which.tar.gz")
+    let _ = runs(["tar", "-xzf", file, "-C", to.clone()])
+    let before = sys.read_text("$to/root")?
+    // everything that has the path of the folder in it
+    for name in runs(["grep", "-rlIF", "--exclude=*.db", before.clone(), to.clone()]).lines() {
+        let mode = sys.there(name)?.mode & 0o777
+        sys.write_whole(name, std.bytes.of_str(sys.read_text(name)?.replace(before, to)), mode)?
+    }
+    let db = lite.open("$to/home/default/swarm.db")?
+    defer db.close()
+    let rules = [(row.text(0), row.text(1)) for row in db.rows("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'", [])?]
+    for one in rules { db.script("DROP TRIGGER \"${one.0}\"")? } // nothing that is saved may change
+    for table in ["run", "gate_run"] { db.change("UPDATE $table SET file = replace(file, ?, ?)", [.Text(before.clone()), .Text(to.clone())])? }
+    for one in rules { db.script(one.1)? }
+    sys.Home.new("$to/home", "default")?
+}
+
+pub fn runs(words: Vec<str>) -> str needs { projects.Here } {
+    let done = tests.project.ran(sys.Command { words: words.clone(), variables: std.sys.Env.vars(), folder: "/" })
+    assert done.code == 0
+    done.said()
+}
+
+/// Of every table that people know, each row with the names of its columns.
+pub fn rows(database: str, like: Vec<(str, str)>) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open_to_read(database)?
+    defer db.close()
+    let all: Vec<str> = []
+    for one in like { for row in db.rows("SELECT ${one.1} FROM \"${one.0}\"", [])? { all.push("${one.0}: ${row.text(0)}") } }
+    all
+}
+
+/// The recorded employees had one of their own.
+priv fn providers() -> Vec<projects.providers.Provider> {
+    let model = projects.providers.Model { provider: "scripted", name: "one", effort: .None }
+    [projects.providers.Provider { name: "scripted", models: ["one"], efforts: ["high"], secret_variable: "SCRIPTED_TOKEN", cheapest: model }]
+}
+
+/// Its tables, each with the query for all of its columns. Which moves there are belongs to the version.
+pub fn tables(database: str) -> Vec<(str, str)> needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open_to_read(database)?
+    defer db.close()
+    let query = """
+        SELECT t.name, (SELECT group_concat('''' || name || '='' || quote("' || name || '")', ' || '', '' || ') FROM pragma_table_info(t.name))
+        FROM pragma_table_list t WHERE t.schema = 'main' AND t.type = 'table' AND t.name NOT LIKE 'sqlite%'
+          AND t.name NOT LIKE 'chat_search%' AND t.name <> 'defined_move'
+        """
+    [(row.text(0), row.text(1)) for row in db.rows(query, [])?]
+}
+
+pub fn same_files(folder: str) -> str needs { projects.Here } {
+    runs(["sh", "-c", "cd '$folder' && find . -type f | sort | xargs -d '\\n' sha256sum"])
+}
+
+/// Its central copy, with this remote.
+priv fn copy_for(project: sys.ProjectHome, address: str) -> repo.Central needs { projects.Here } {
+    repo.Central.new(project.repo(), address, "main", "swarm/", repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+}
+
+/// What it said, or why it refused.
+pub fn takes(home: sys.Home) -> str needs { projects.Here } {
+    try { projects.takeover.take_over(home, "", store.project())? ?? "" } catch { projects.Refusal { why } => why }
+}
+
+priv fn text(home: sys.ProjectHome, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { sys.read_text("${home.settings()}/$name")? }
+
+/// Who the recorded commits are from.
+const INVENTED: [str; 4] = ["Owner", "Ada", "somebody", "swarm"]
+
+/// Whom Git takes your commits for on this machine, and your home folder.
+priv fn of_this_machine() -> Vec<str> needs { projects.Here } {
+    let found = ["${std.sys.Env.var("HOME") ?? "/root"}/"].to_vec()
+    for key in ["user.name", "user.email"] {
+        let done = tests.project.ran(sys.Command { words: ["git", "config", "--get-all", key.clone()], variables: std.sys.Env.vars(), folder: tests.outside.setting("SWARM_TEST_ROOT") })
+        let said = done.said()
+        for line in said.lines() { if !line.trim().is_empty() && !INVENTED.any({ one => one == line.trim() }) { found.push(line.trim().clone()) } }
+    }
+    found
+}
+
+/// The recordings are in the repository. What was found isn't told, since the log of the CI can be public.
+@tag("slow")
+test "nobody real is in what was recorded" {
+    provide { Real } {
+        for which in ["github", "folder"] {
+            std.r#test.with_temp_dir("takeover") { root =>
+                let file = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/projects/recorded/$which.tar.gz")
+                let there = "$root/there"
+                sys.make_folders(there)?
+                let _ = runs(["tar", "-xzf", file.clone(), "-C", there.clone()])
+                // beside the files: the archive's own entries, the rows of the databases, and what Git has packed
+                sys.write("$there/entries", std.bytes.of_str(runs(["tar", "-tvzf", file])))?
+                for name in sys.all_in(there) {
+                    let path = "$there/$name"
+                    if name.ends_with(".db") {
+                        sys.write("$path.rows", std.bytes.of_str(std.text.join(rows(path, tables(path)?)?, "\n")))?
+                    } else if sys.is_folder("$path/objects") {
+                        let all = tests.project.ran(sys.Command { words: ["git", "--git-dir=$path", "cat-file", "--batch-all-objects", "--batch"], variables: std.sys.Env.vars() })
+                        assert all.code == 0
+                        sys.write("$there/${name.replace("/", "-")}.objects", all.out)?
+                    }
+                }
+                for name in ["project/.git/logs/HEAD", "project-.git.objects"] { assert sys.read_text("$there/$name")?.contains("Owner <owner@example.com>") } // it looks into them
+                assert !sys.read_text("$there/home/default/swarm.db.rows")?.is_empty()
+                for one in of_this_machine() {
+                    let words: Vec<str> = if one.ends_with("/") { ["grep", "-rlaF", "--", one.clone(), there.clone()] } else { ["grep", "-rlaiwF", "--", one.clone(), there.clone()] }
+                    let found = tests.project.ran(sys.Command { words, variables: std.sys.Env.vars() })
+                    assert found.said() == "" && found.code == 1
+                }
+            }?
+        }
+    }
+}
+
+@tag("slow")
+test "[R11.1-1] nothing of a namespace with one project is lost" {
+    provide { Real } {
+        std.r#test.with_temp_dir("takeover") { root =>
+            let home = unpack("github", "$root/all")?
+            let old = home.folder()
+            let config = sys.read_text("$old/config.yaml")?
+            let (its, runs, refs) = (tables("$old/swarm.db")?, same_files("$old/runs"), tests.project.git_in("$old/repo.git", ["for-each-ref"]))
+            let before = rows("$old/swarm.db", its)?
+            let github = tables("$old/github.db")?
+            let heard = rows("$old/github.db", github)?
+            assert takes(home).starts_with("There can be several projects now. What was here is the project shop, with its settings in ")
+            let shop = home.project("shop")
+            assert !projects.takeover.is_from_before(home) && [one.name.clone() for one in home.projects()?] == ["shop"]
+            assert text(shop, "config.yaml.old")? == config
+            assert sys.read_text(home.shared())? == "limits:\n  answer_minutes: 20\n  coders: 2\nslots:\n  verify: 2\n"
+            let settings = projects.settings.settings_of(shop, providers(), .None, false)?
+            assert settings.repositories == [projects.settings.Repository { name: "shop", address: "https://github.com/acme/shop", branch: "main", merge: .Rebase }]
+            assert settings.protected == ["docs/design/**"] && settings.employees[0].name == "Ada"
+            assert text(shop, "gates/gates.yaml")? == "check:\n  silence_minutes: 9\ntools:\n  caches:\n    SCRIPTED: scripted\n"
+            assert text(shop, "gates/check")? == "cd shop || exit 1\nsh check.sh\n" && text(shop, "gates/verify")? == "cd shop || exit 1\nsh verify.sh\n"
+            let left = [name.clone() for name in sys.names_in(old)? if sys.kind("$old/$name") != .Link]
+            left.sort()
+            assert left == ["projects", "settings", "sign-ins.json"]
+            assert rows(shop.database(), its)? == before && !heard.is_empty() && rows(shop.github(), github)? == heard
+            assert same_files(shop.runs()) == runs && same_files("$old/runs/") == runs // the files of old runs are found where they were
+            assert tests.project.git_in(shop.repo(), ["for-each-ref"]) == refs
+            let copies = sys.names_in(shop.copies())?
+            assert !copies.is_empty() && rows("${shop.copies()}/${copies[0]}", its)? == before
+        }?
+    }
+}
+
+@tag("slow")
+test "facts from the lines" {
+    provide { Real } {
+        std.r#test.with_temp_dir("takeover") { root =>
+            let home = unpack("github", "$root/all")?
+            let _ = takes(home)
+            let shop = home.project("shop")
+            let there = projects.stores.of_project(shop, store.Lock.take(shop.database(), "")?, store.project(), .None, { _ => () })?
+            defer there.close()
+            let central = copy_for(shop, "https://github.com/acme/shop")
+            central.name = "shop"
+            projects.takeover.read_the_lines(shop, there, central)?
+            let query = "SELECT DISTINCT ticket || ' ' || employee || ' ' || unfinished FROM commit_fact ORDER BY ticket, unfinished"
+            let known = [row.text(0) for row in there.db.rows(query, [])?]
+            assert known.contains("6 Ada 0") && known.contains("7 Ada 1") // the tasks of the open epic
+            assert !known.any({ one => one.starts_with("1 ") || one.starts_with("3 ") }) // and nothing of the finished one
+            let count = there.db.rows("SELECT count(*) FROM commit_fact", [])?[0].int(0)
+            projects.takeover.read_the_lines(shop, there, central)? // only once
+            assert there.db.rows("SELECT count(*) FROM commit_fact", [])?[0].int(0) == count
+        }?
+    }
+}
+
+@tag("slow")
+test "a folder stays as it is and its remote needs what it has" {
+    provide { Real } {
+        std.r#test.with_temp_dir("takeover") { root =>
+            let home = unpack("folder", "$root/all")?
+            let before = same_files("$root/all/project")
+            assert takes(home).contains("What was here is the project project")
+            let project = home.project("project")
+            let settings = projects.settings.settings_of(project, providers(), .None, true)?
+            assert settings.repositories[0].address == "$root/all/project"
+            assert same_files("$root/all/project") == before
+            let another = tests.project.Project.new("$root/another")?
+            another.save([("other", "x\n")], "Other")?
+            let _ = tests.project.git_in(root, ["clone", "--quiet", "--bare", "$root/all/project", "$root/remote.git"])
+            let at = tests.project.git_in("$root/all/project", ["rev-parse", "main"])
+            assert projects.takeover.lacks(copy_for(project, "$root/another"))? == .Some("main of $root/another doesn't have what main has in the folder. Push $at there first")
+            assert projects.takeover.lacks(copy_for(project, "$root/remote.git"))?.is_none()
+            assert projects.takeover.lacks(copy_for(project, "$root/another"))?.is_none() // it's never asked again
+        }?
+    }
+}
+
+@tag("slow")
+test "killed at every point" {
+    provide { Real } {
+        for which in ["github", "folder"] {
+            std.r#test.with_temp_dir("takeover") { root =>
+                let home = unpack(which, "$root/all")?
+                let old = home.folder()
+                let its = tables("$old/swarm.db")?
+                let (before, runs) = (rows("$old/swarm.db", its)?, same_files("$old/runs"))
+                let seen = tests.project.texts([])
+                provide { tests.project.Copies("", root, seen) } { assert takes(home).contains("several projects now") }
+                let points = tests.project.texts_in(seen)
+                for name in ["copied", "runs moved", "links made", "swarm.db moved", "folder known", "shared settings written", "project written"] { assert points.contains(name) }
+                for i in 0..points.len() {
+                    tests.project.put_back(root, i)?
+                    if !projects.takeover.is_from_before(home) { continue } // it was done
+                    // the next start goes on where it stopped
+                    assert takes(home).contains("several projects now") && !projects.takeover.is_from_before(home)
+                    let all = home.projects()?
+                    assert all.len() == 1 && rows(all[0].database(), its)? == before && same_files(all[0].runs()) == runs
+                    if which == "folder" { assert tests.project.git_in(all[0].repo(), ["rev-parse", "refs/swarm/in-folder"]) != "" }
+                }
+            }?
+        }
+    }
+}
+
+@tag("slow")
+test "what can't be taken over is told and nothing moves" {
+    provide { Real } {
+        std.r#test.with_temp_dir("takeover") { root =>
+            let home = unpack("folder", "$root/all")?
+            let old = home.folder()
+            let before = same_files("$old/runs")
+            let older = store.Lock.take("$old/swarm.db", "the older one")?
+            assert takes(home).contains("the older one") && takes(home).ends_with("Stop that with Ctrl-C first")
+            older.release()
+            sys.write_whole("$old/config.yaml", std.bytes.of_str("project: [\n"), 0o644)?
+            assert takes(home).contains("config.yaml isn't a group of settings")
+            sys.write_whole("$old/config.yaml", std.bytes.of_str("project: https://ada:secret@example.com/shop.git\n"), 0o644)?
+            assert takes(home).contains("there is a password in it") && !takes(home).contains("secret")
+            sys.write_whole("$old/config.yaml", std.bytes.of_str("limits: {}\n"), 0o644)?
+            assert takes(home).contains("doesn't name the project of this namespace any more. Put it back")
+            assert sys.exists("$old/swarm.db") && same_files("$old/runs") == before
+        }?
+    }
+}
+
+test "one that never had a project" {
+    provide { Real } {
+        std.r#test.with_temp_dir("takeover") { root =>
+            let home = sys.Home.new(root, "default")?
+            sys.make_folders(home.folder())?
+            assert takes(home) == ""
+            sys.write("${home.folder()}/config.yaml", std.bytes.of_str("project: null\nlimits:\n  coders: 3\n"))?
+            assert takes(home) == "" && sys.read_text(home.shared())? == "limits:\n  coders: 3\n" && home.projects()?.is_empty()
+            assert !projects.takeover.is_from_before(home)
+        }?
+    }
+}

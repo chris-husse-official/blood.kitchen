@@ -1,0 +1,263 @@
+/// Agents and models are told the same, word for word, and what they hand in is read the same as in the first version,
+/// when `tests/support/roles_recorder.py` watched it.
+namespace tests.roles
+
+priv fn get(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(its) { its.to_owned() } else { .Null } }
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value { if v.at_view(i) is .Some(its) { its.to_owned() } else { .Null } }
+priv fn all(v: std.json.Value) -> Vec<std.json.Value> { [at(v, i) for i in 0..(if v.is_array() { v.len() } else { 0 })] }
+priv fn text(v: std.json.Value, name: str) -> str { get(v, name).as_str() ?? "" }
+priv fn maybe(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(v.as_str() ?? "") } }
+priv fn number(v: std.json.Value, name: str) -> i64 { get(v, name).as_i64() ?? 0 }
+priv fn is(v: std.json.Value, name: str) -> bool { get(v, name).as_bool() ?? false }
+priv fn texts(v: std.json.Value) -> Vec<str> { [one.as_str() ?? "" for one in all(v)] }
+priv fn ints(v: std.json.Value) -> Vec<i64> { [one.as_i64() ?? 0 for one in all(v)] }
+priv fn pairs(v: std.json.Value) -> Vec<(str, str)> { [(at(one, 0).as_str() ?? "", at(one, 1).as_str() ?? "") for one in all(v)] }
+priv fn numbered(v: std.json.Value) -> Vec<(i64, str)> { [(at(one, 0).as_i64() ?? 0, at(one, 1).as_str() ?? "") for one in all(v)] }
+
+priv fn needs(v: std.json.Value) -> Map<str, Vec<str>> {
+    let found: Map<str, Vec<str>> = Map.new()
+    for one in all(v) { found.insert(at(one, 0).as_str() ?? "", texts(at(one, 1))) }
+    found
+}
+
+priv fn employee(v: std.json.Value) -> projects.settings.Employee {
+    let model = projects.providers.Model { provider: "scripted", name: "one", effort: .None }
+    projects.settings.Employee { name: text(v, "name"), role: text(v, "role"), model, personality: text(v, "personality") }
+}
+
+priv fn team(v: std.json.Value) -> chat.Team {
+    chat.Team.of(pairs(get(v, "members")), [(at(one, 0).as_str() ?? "", texts(at(one, 1))) for one in all(get(v, "channels"))], 100)
+}
+
+priv fn found(v: std.json.Value) -> Vec<core.Found> {
+    [core.Found { id: number(one, "id"), what: text(one, "what"), place: text(one, "place"), fix: text(one, "fix"), from_ci: is(one, "from_ci") } for one in all(v)]
+}
+
+priv fn asked(v: std.json.Value) -> core.Asked {
+    let passed_on = [core.PassedOn { by: text(one, "by"), to: text(one, "to"), why: text(one, "why") } for one in all(get(v, "passed_on"))]
+    core.Asked { by: text(v, "by"), role: text(v, "role"), text: text(v, "text"), replies: pairs(get(v, "replies")), passed_on }
+}
+
+priv fn reviewed(v: std.json.Value) -> core.Reviewed {
+    core.Reviewed { role: text(v, "role"), sha: text(v, "sha"), text: maybe(get(v, "text")), findings: found(get(v, "findings")), new: is(v, "new") }
+}
+
+priv fn ticket(v: std.json.Value) -> core.Shown {
+    let (level, state) = (core.shown.level_of(text(v, "level")), core.shown.state_of(text(v, "state")))
+    let s = core.Shown { id: number(v, "id"), epic: number(v, "epic"), level, state, title: text(v, "title"), text: text(v, "text") }
+    s.rules = numbered(get(v, "rules"))
+    for one in all(get(v, "below")) {
+        s.below.push(core.Below { id: at(one, 0).as_i64() ?? 0, title: at(one, 1).as_str() ?? "", state: core.shown.state_of(at(one, 2).as_str() ?? "") })
+    }
+    let story = get(v, "story")
+    if !story.is_null() { s.story = .Some(core.StoryOfTask { id: at(story, 0).as_i64() ?? 0, title: at(story, 1).as_str() ?? "", text: at(story, 2).as_str() ?? "" }) }
+    s.fixes = found(get(v, "fixes"))
+    s.findings = found(get(v, "findings"))
+    s.protected_failed = maybe(get(v, "protected_failed"))
+    s.small_fixes = texts(get(v, "small_fixes"))
+    s.reviews = [reviewed(one) for one in all(get(v, "reviews"))]
+    s.questions = [asked(one) for one in all(get(v, "questions"))]
+    s.notes = pairs(get(v, "notes"))
+    s.failed = texts(get(v, "failed"))
+    s.repository = maybe(get(v, "repository"))
+    s
+}
+
+priv fn compared(v: std.json.Value) -> repo.Compared { repo.Compared { commands: texts(get(v, "commands")), text: text(v, "text") } }
+
+priv fn place(v: std.json.Value) -> core.Place {
+    core.Place { channel: maybe(get(v, "channel")), thread: get(v, "thread").as_i64(), ticket: get(v, "ticket").as_i64() }
+}
+
+priv fn message(v: std.json.Value) -> chat.Message {
+    let place = place(get(v, "place"))
+    let (replaces, replaced_by) = (get(v, "replaces").as_i64(), get(v, "replaced_by").as_i64())
+    let at = store.times.read("2026-01-01T00:00:00+00:00")
+    chat.Message { id: number(v, "id"), author: text(v, "author"), place, text: text(v, "text"), replaces, replaced_by, reactions: pairs(get(v, "reactions")), woken: [], at }
+}
+
+priv fn messages(v: std.json.Value) -> Vec<chat.Message> { [message(one) for one in all(v)] }
+
+priv fn news(v: std.json.Value) -> roles.request.News {
+    let (place, title) = (place(get(v, "place")), text(v, "title"))
+    let (new, must, epics) = (ints(get(v, "new")), ints(get(v, "must")), ints(get(v, "epics")))
+    roles.request.News { place, title, messages: messages(get(v, "messages")), new, must, outcomes: numbered(get(v, "outcomes")), epics }
+}
+
+priv fn question(v: std.json.Value) -> core.LlmQuestion fails { std.json.Bad } {
+    let (since, given) = (store.times.read("2026-01-01T00:00:00+00:00"), core.waiting.read(get(v, "given").encode())?)
+    let comment = get(v, "comment").as_i64()
+    core.LlmQuestion { id: 1, ticket: 1, visit: 1, about: 1, transitions: texts(get(v, "transitions")), given, since, comment, review: is(v, "review") }
+}
+
+priv fn woken(v: std.json.Value) -> Vec<roles.wake.Asked> {
+    let out: Vec<roles.wake.Asked> = []
+    for one in all(v) {
+        let candidates = [chat.Member { name: text(its, "name"), role: text(its, "role"), tag: text(its, "tag") } for its in all(get(one, "candidates"))]
+        out.push(roles.wake.Asked { message: message(get(one, "message")), before: messages(get(one, "before")), candidates })
+    }
+    out
+}
+
+/// What was given to a function, by position or by its name.
+priv fn given(line: std.json.Value, i: u64, name: str) -> std.json.Value {
+    let its = at(get(line, "given"), i)
+    if its.is_null() { get(get(line, "more"), name) } else { its }
+}
+
+/// What this version says to the same.
+priv fn told(line: std.json.Value) -> str fails { std.json.Bad } {
+    let its = get(line, "given")
+    let (first, second, third) = (at(its, 0), at(its, 1), at(its, 2))
+    match text(line, "what") {
+        "request.coder" => {
+            let (ended, main) = (maybe(given(line, 3, "ended")), maybe(given(line, 4, "main")))
+            let alone = get(get(line, "more"), "alone").as_bool() ?? true
+            roles.request.coder(employee(first), ticket(second), roles.request.Begun { conflicts: texts(third), ended, main }, alone)
+        }
+        "request.start" => {
+            let its = given(line, 2, "misfits")
+            let misfits = repo.Misfits { main: text(its, "main"), files: texts(get(its, "files")), shows: texts(get(its, "shows")) }
+            roles.request.start(employee(first), ticket(second), if its.is_null() { .None } else { .Some(misfits) })
+        }
+        "request.review" => {
+            let last = at(its, 4)
+            let before = roles.request.Before { commit: text(last, "commit"), changed: texts(get(last, "changed")), since: compared(get(last, "since")) }
+            roles.request.review(employee(first), ticket(second), third.as_str() ?? "", compared(at(its, 3)), if last.is_null() { .None } else { .Some(before) })
+        }
+        "request.with_order" => roles.request.with_order(first.as_str() ?? "", texts(second), needs(third))
+        "request.plan" => roles.request.plan(employee(first), ticket(second), texts(given(line, 2, "repositories")), needs(given(line, 3, "needs")))
+        "request.conflict" => {
+            let there = core.Conflict { finding: 0, base: "", files: texts(get(third, "files")), protected: texts(get(third, "protected")) }
+            roles.request.conflict(employee(first), ticket(second), there, at(its, 3).as_str() ?? "")
+        }
+        "request.stories" => roles.request.stories(employee(first), ticket(second), numbered(third))
+        "request.fix" => {
+            let failed = roles.request.Failed { gate: at(its, 4).as_str() ?? "", output: at(its, 5).as_str() ?? "", here: is(get(line, "more"), "here") }
+            roles.request.fix(employee(first), ticket(second), third.as_str() ?? "", compared(at(its, 3)), failed)
+        }
+        "request.question" => roles.request.question(employee(first), ticket(second))
+        "request.chat" => {
+            let around = roles.request.Around { about: [ticket(one) for one in all(at(its, 3))], begun: texts(at(its, 4)) }
+            let epics = given(line, 5, "epics")
+            if !epics.is_null() { around.epics = .Some([(number(one, "id"), text(one, "title"), text(one, "state")) for one in all(epics)]) }
+            let work = given(line, 6, "work")
+            if !work.is_null() { around.work = .Some(roles.request.Working { ticket: ticket(get(work, "ticket")), end: text(work, "end"), copied: is(work, "copied") }) }
+            roles.request.chat_with(employee(first), team(second), [news(one) for one in all(third)], around)
+        }
+        "request.meanwhile" => roles.request.meanwhile(ticket(first), messages(second), third.as_str() ?? "", team(at(its, 3)))
+        "request.with_instructions" => roles.request.with_instructions(first.as_str() ?? "", texts(second))
+        "request.with_requirements" => roles.request.with_requirements(first.as_str() ?? "", second.as_str() ?? "")
+        "request.thread" => roles.request.thread(place(first), second.as_str() ?? "", messages(third), numbered(at(its, 3)), at(its, 4).as_str() ?? "", team(at(its, 5)))
+        "request.found" => {
+            let there: Vec<chat.search.Found> = []
+            for one in all(first) {
+                there.push(if get(one, "level").is_null() { .Message(message(one)) } else {
+                    .Ticket(chat.search.FoundTicket { id: number(one, "ticket"), level: text(one, "level"), title: text(one, "title"), text: text(one, "text") })
+                })
+            }
+            roles.request.found(there, second.as_str() ?? "", team(third))
+        }
+        "request.ticket" => roles.request.ticket(ticket(first))
+        "decide.request" => roles.decide.request(question(first)?)
+        "wake.request" => {
+            let everybody: Vec<(str, str)> = []
+            for one in all(first) { for its in pairs(get(one, "roles")) { if !everybody.contains(its) { everybody.push(its.clone()) } } }
+            roles.wake.request(woken(first), chat.Team.of(everybody, [], 100))
+        }
+        _ => "nobody asks this here"
+    }
+}
+
+/// How a word for a size was read.
+priv fn size(v: std.json.Value) -> Option<flow.Size> {
+    match v.as_str() ?? "" { "small" => .Some(.Small), "unclear" => .Some(.Unclear), "large" => .Some(.Large), _ => .None }
+}
+
+priv fn tasks(v: std.json.Value) -> Vec<core.TaskPlan> {
+    let out: Vec<core.TaskPlan> = []
+    for one in all(v) {
+        let kind = core.shown.kind_of(text(one, "kind"))
+        out.push(core.TaskPlan {
+            title: text(one, "title")
+            text: text(one, "text")
+            covers: ints(get(one, "covers"))
+            fixes: ints(get(one, "fixes"))
+            builds_on: ints(get(one, "builds_on"))
+            after: ints(get(one, "after"))
+            requires_ci: is(one, "requires_ci")
+            repository: text(one, "repository")
+            kind
+            command: maybe(get(one, "command"))
+        })
+    }
+    out
+}
+
+priv fn problems(v: std.json.Value) -> Vec<core.Problem> {
+    [core.Problem {
+        what: text(one, "what")
+        place: text(one, "place")
+        fix: text(one, "fix")
+        ticket: get(one, "ticket").as_i64()
+        needs_plan: is(one, "needs_plan")
+        repository: maybe(get(one, "repository"))
+    } for one in all(v)]
+}
+
+/// Whether a file is read as it was, or refused for the same.
+priv fn is_read_the_same(line: std.json.Value) -> bool {
+    let (file, answer) = (at(get(line, "given"), 0).as_str() ?? "", get(line, "answer"))
+    try {
+        let same = match text(line, "what") {
+            "forms.epic" => {
+                let stories = [core.StoryText { title: text(one, "title"), text: text(one, "text"), rules: numbered(get(one, "rules")), ticket: get(one, "ticket").as_i64() } for one in all(get(answer, "stories"))]
+                roles.forms.epic(file)? == core.WriteEpic { id: "", title: text(answer, "title"), text: text(answer, "text"), stories, ticket: get(answer, "ticket").as_i64() }
+            }
+            "forms.plan" => roles.forms.plan(file)? == tasks(answer)
+            "forms.findings" => roles.forms.findings(file)? == problems(answer)
+            "forms.problems" => roles.forms.problems(file)? == problems(answer)
+            "forms.replacement" => {
+                let settled = [(at(one, 0).as_i64() ?? 0, at(one, 1).as_i64() ?? 0) for one in all(get(answer, "settled"))]
+                roles.forms.replacement(file)? == core.ReplaceTask { id: "", ticket: 0, text: text(answer, "text"), tasks: tasks(get(answer, "tasks")), settled }
+            }
+            _ => false
+        }
+        same && get(line, "refused").is_null()
+    } catch { run.Refused { problems, .. } => problems == texts(get(line, "refused")) }
+}
+
+priv fn is_answer_the_same(line: std.json.Value) -> bool fails { std.json.Bad } {
+    let (said, asked, answer) = (at(get(line, "given"), 0).as_str() ?? "", at(get(line, "given"), 1), get(line, "answer"))
+    if text(line, "what") == "wake.answers" {
+        let expected = [(at(one, 0).as_i64() ?? 0, texts(at(one, 1))) for one in all(answer)]
+        return roles.wake.answers(said, woken(asked)) == if answer.is_null() { .None } else { .Some(expected) }
+    }
+    let .Some(read) = roles.decide.read(said, question(asked)?) else { return answer.is_null() }
+    let yes_or_no: Map<str, bool> = Map.new()
+    for one in all(get(answer, "answers")) { yes_or_no.insert(at(one, 0).as_str() ?? "", at(one, 1).as_bool() ?? false) }
+    let sizes = [(at(one, 0).as_i64() ?? 0, size(at(one, 1))) for one in all(get(answer, "sizes"))]
+    read.size == size(get(answer, "size")) && read.sizes == sizes && read.answers.len() == yes_or_no.len()
+        && read.answers.all({ one => yes_or_no.get_cloned(one.0) == .Some(one.1) })
+}
+
+@tag("slow")
+test "everything that was told and read before is told and read the same" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for line in tests.recorded.lines("roles.jsonl.gz")? {
+            let one = std.json.Value.parse(line)?
+            let what = text(one, "what")
+            count += 1
+            if what.starts_with("forms.") {
+                if !is_read_the_same(one) { assert what == line }
+            } else if what == "wake.answers" || what == "decide.read" {
+                if !is_answer_the_same(one)? { assert what == line }
+            } else {
+                let (now, before) = (told(one)?, text(one, "answer"))
+                if now != before { assert "$what\n$now" == "$what\n$before" }
+            }
+        }
+        assert count > 100
+    }
+}

@@ -1,0 +1,91 @@
+/// Commits what you change in the settings, and pushes each commit of them to the remote that you name as `backup`.
+///
+/// A push is done beside the loop, since the remote can take long to answer. One that fails stops nothing.
+namespace outer.backup
+
+pub struct Backup {
+    looks: outer.looking.Looks
+    pub settings: repo.SettingsRepository
+    /// Another remote, once nothing is pushed to the one before.
+    named: Option<str> = .None
+    has_remote: bool
+    /// The last commit that was pushed, or tried.
+    seen: Option<(i64, u64)> = .None
+    pushes: bool = false
+}
+
+/// The key of what you're told, once each, and the text.
+pub struct Told { pub key: str, pub text: str }
+
+pub fn Backup.new(looks: outer.looking.Looks, address: Option<str>) -> Backup needs { projects.Here, hub.token.SignIns } {
+    Backup { looks: looks.clone(), settings: repository(looks, address), has_remote: address.is_some() }
+}
+
+priv fn repository(looks: outer.looking.Looks, address: Option<str>) -> repo.SettingsRepository needs { projects.Here, hub.token.SignIns } {
+    let access = if address is .Some(its) { projects.adding.access_to(its, looks.network.git) } else { Option<repo.Access>.None }
+    repo.SettingsRepository.new(looks.home.settings(), address, access, person(looks))
+}
+
+/// Whose name these commits have: yours, as this machine or one of the projects knows it.
+priv fn person(looks: outer.looking.Looks) -> Option<repo.Person> needs { projects.Here } {
+    if repo.person_of_machine() is .Some(one) { return .Some(one) }
+    for project in looks.home.projects() ?? [] {
+        let settings = looks.read(project, false) catch { projects.settings.Wrong { .. } => continue }
+        if settings.author is .Some(one) { return .Some(repo.Person { name: one.name.clone(), address: one.address.clone() }) }
+    }
+    .None
+}
+
+/// You've named this remote, and it's in the settings already. `look` pushes there.
+pub fn Backup.name(mut b: Backup, address: str) -> Vec<Told> needs { projects.Here } {
+    let told = b.commit("The settings are backed up")
+    b.named = .Some(address.clone())
+    told
+}
+
+/// What was changed while no swarm ran, also when it's wrong: what was there before is in the history. `look` pushes it.
+pub fn Backup.begin(b: Backup) -> Vec<Told> needs { projects.Here } { b.commit(repo.BY_HAND) }
+
+priv fn Backup.commit(b: Backup, what: str) -> Vec<Told> needs { projects.Here } {
+    try {
+        let _ = b.settings.commit(what)?
+        []
+    } catch {
+        failed => {
+            let (key, text) = projects.backup.not_committed(failed.why())
+            [Told { key, text }]
+        }
+    }
+}
+
+/// Where a push has to go now, if there is something to push. Then somebody calls `push` with it, and then `pushed`.
+pub fn Backup.look(mut b: Backup) -> Option<repo.SettingsRepository> needs { projects.Here, hub.token.SignIns } {
+    if b.pushes { return .None }
+    let is_new = false
+    if b.named.clone() is .Some(address) {
+        b.settings = repository(b.looks, .Some(address))
+        b.has_remote = true
+        is_new = true
+    }
+    b.named = .None
+    let now = projects.backup.last_commit(b.looks.home)
+    if !is_new && now == b.seen { return .None }
+    b.seen = now
+    b.pushes = b.has_remote
+    if b.has_remote { .Some(b.settings.clone()) } else { .None }
+}
+
+/// It ends by itself when the remote doesn't answer. Gives back why it failed.
+pub fn push(settings: repo.SettingsRepository) -> Option<str> needs { projects.Here } {
+    let why = try { settings.push()? } catch { failed => .Some(failed.why()) }
+    if settings.address() is .Some(address) && why is .Some(text) { return .Some(projects.backup.without(address, text)) }
+    why
+}
+
+/// It has ended. `wrong`: what `push` gave.
+pub fn Backup.pushed(mut b: Backup, wrong: Option<str>) -> Option<Told> needs { projects.Here } {
+    b.pushes = false
+    let .Some(why) = wrong else { return .None }
+    let last: Option<str> = b.settings.pushed() ?? .None
+    .Some(Told { key: projects.backup.not_pushed(last, why), text: why.clone() })
+}

@@ -1,0 +1,375 @@
+/// Several projects in one swarm, as the outer loop runs them, with scripted agents. It runs in a thread of its own, exactly
+/// as `internal swarm` does it. Only Docker is a stand-in, and the remotes are repositories on this machine behind a
+/// stand-in for SSH.
+namespace tests.together
+
+const PATIENCE: i64 = 40000 // ms that something may take, also when other tests share the machine
+const EVERY: i64 = 20 // ms between two looks
+pub const HAND_IN: str = tests.swarms.HAND_IN
+pub const USED_UP: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+
+pub bundle Ground = { tests.swarms.Ground }
+
+pub bundle Needed = { tests.swarms.Needed, tests.hub_git.Git, hub.token.Gh }
+
+/// `t`: of a project `shop`, whether it's there or not.
+pub struct Together { pub t: tests.swarms.There }
+
+/// With these projects, which have the same settings and gates of their own, and nothing runs yet. Whoever wants others
+/// adds them, and Git knows you.
+pub fn there(root: str, names: Vec<str>, how: tests.swarms.How = tests.swarms.How {}) -> Together needs { Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    surrounds(root)?
+    let home = sys.Home.new("$root/home", how.name)?
+    sys.make_folders(home.settings())?
+    sys.write(home.shared(), std.bytes.of_str("limits: ${how.limits}\nassistant: {provider: scripted, model: one}\nimporter: {provider: scripted, model: one}\n"))?
+    tests.agents.put(std.path.join(home.trials(), "cache/scripted"))?
+    for one in ["scripted", "other", "claude"] { signs_in(home, one, "a \"secret\" of Ada") }
+    for name in names {
+        let _ = repository(root, name, [("swarm.yaml", "check: {}\nverify: {}\n${tests.swarms.TOOLS}\n")])?
+        tests.swarms.configured(home, name, ["ssh://git@example.com$root/$name"], how)?
+    }
+    at(root, how.name)?
+}
+
+/// What each of its programs finds: the remotes, `just`, who you are for Git, and the scripted agents.
+fn surrounds(root: str) needs { Needed } fails { std.sys.IoError } {
+    tests.project.ssh("$root/ssh", "[ ! -e '$root/ssh/away' ] || { echo 'ssh: connect to host example.com port 22: Connection refused' >&2; exit 255; }\n${held_back("$root/ssh")}")?
+    sys.write_new("$root/ssh/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+    sys.write("$root/gitconfig", std.bytes.of_str("[user]\nname = Olive Owner\nemail = olive@example.com\n"))?
+    sys.make_folders("$root/docker")?
+    sys.write("$root/docker/apart", [])?
+    tests.agents.put("$root/agents")?
+}
+
+/// What a remote does for `holds`.
+priv fn held_back(folder: str) -> str {
+    let lines: Vec<str> = [
+        "for hold in '$folder'/holds-*; do"
+        "[ -e \"$$hold\" ] || continue"
+        "name=$${hold##*/holds-}"
+        "case \"$$*\" in *\"/$$name'\"*) ;; *) continue ;; esac"
+        "left=$$(cat \"$$hold\")"
+        "if [ \"$$left\" -gt 0 ]; then echo $$((left - 1)) > \"$$hold\"; continue; fi"
+        ": > '$folder'/\"waits-$$name\""
+        "while [ -e \"$$hold\" ]; do sleep 0.02; done"
+        "done"
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Projects that are on the stand-in for GitHub, with your own account. It only knows `acme/shop`, so all of them are that
+/// one there, each with a Git of its own.
+pub fn on_github(root: str, names: Vec<str>) -> Together needs { Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    let _ = there(root, names)?
+    let home = sys.Home.new("$root/home", "default")?
+    sys.make_folders("$root/github/acme")?
+    for name in names {
+        tests.swarms.configured(home, name, ["ssh://git@github.com/acme/$name"], tests.swarms.How {})?
+        sys.make_link("$root/$name/.git", "$root/github/acme/$name.git")?
+    }
+    sys.write_new("$root/ssh/gh", std.bytes.of_str("#!/bin/sh\ncat '$root/github/token'\n"), 0o755)?
+    let g = at(root, "default")?
+    g.signs_in_there(tests.hub_fake.TOKEN)
+    g
+}
+
+/// The one that is there already.
+pub fn at(root: str, name: str) -> Together needs { Needed } fails { sys.BadName } {
+    let its = tests.swarms.at(root, name)?
+    let variables = run.machine.with(its.variables, [("SCRIPTED", "$root/agents")])
+    Together { t: tests.swarms.There { variables, providers: tests.swarms.providers_at(root, its.home.of), ..its } }
+}
+
+pub fn signs_in(home: sys.Home, name: str, secret: str) needs { tests.project.Needed } { home.save_sign_in(name, secret) ?? () }
+
+/// Has a check.sh and a verify.sh.
+pub fn repository(root: str, name: str, files: Vec<(str, str)>) -> tests.project.Project needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let its = tests.project.Project.new("$root/$name")?
+    let all: Vec<(str, str)> = [("check.sh", tests.swarms.CHECK), ("verify.sh", tests.swarms.VERIFY)]
+    all.append_cloned(files)
+    its.save(all, "a check")?
+    its
+}
+
+/// The swarm runs as long as `work` does. Then nothing of it may be left, and nothing may have gone wrong, unless the test
+/// `breaks` something.
+@inline
+pub fn Together.runs(g: Together, breaks: bool = false, work: () -> () from {}) needs { Needed, std.tasks.Tasks } {
+    let stop = sys.Stop.new()
+    defer stop.close()
+    g.begins_github()
+    scope {
+        let git = fork { g.has_code() }
+        defer git.cancel()
+        let github = fork { g.is_github() }
+        let its = fork {
+            let wrong = if g.has_github() { g.runs_there(stop) } else { g.t.runs(stop) }
+            if !wrong.is_empty() { run.append("${g.t.root}/said", "it didn't run: $wrong\n") ?? () }
+            wrong
+        }
+        work()
+        stop.set()
+        let wrong = its.join_ok()
+        tests.hub_fake.tell() { mut f => f.is_over = true }
+        github.join_ok()
+        assert wrong == ""
+    }
+    assert tests.local.there("${g.t.root}/docker").is_empty()
+    assert breaks || g.t.said().filter({ line => line.contains("bug") }).is_empty()
+}
+
+fn Together.has_github(g: Together) -> bool needs { sys.Linux } { sys.exists("${g.t.root}/github") }
+
+/// Its ports are others each time.
+pub fn Together.begins_github(g: Together) needs { Needed } {
+    tests.hub_fake.tell() { mut f => f.is_over = false }
+    if g.has_github() { for one in ["port", "git"] { sys.write("${g.t.root}/github/$one", []) ?? () } }
+}
+
+/// The threads that answer for its Git. Whoever knows the token that GitHub takes now gets at the code.
+fn Together.has_code(g: Together) needs { sys.Linux, std.sys.Fs, tests.hub_fake.Held, std.sys.Net, repo.Here, std.tasks.Tasks } {
+    if !g.has_github() { return }
+    let token = tests.hub_fake.tell({ mut f => f.token.clone() })
+    let service = tests.project.Service.having("${g.t.root}/github", token, g.t.variables.filter { one => !one.0.starts_with("GIT_") }) catch { std.sys.IoError { .. } => return }
+    defer service.close()
+    sys.write("${g.t.root}/github/git", std.bytes.of_str(service.server.url)) ?? ()
+    service.answers()
+}
+
+/// The thread that answers for GitHub.
+fn Together.is_github(g: Together) needs { tests.hub_fake.Held, tests.hub_git.Git, lite.sign.Openssl, sys.Processes, sys.Linux, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    tests.under.answers_for_github(g.one("shop"), sys.variable(g.t.variables, "PATH") ?? "")
+}
+
+/// The fake one only knows `acme/shop`.
+layer lite.web.Wire.AsShop(root: str): lite.web.Wire needs { lite.web.Curl, std.sys.Fs } {
+    fn carry(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } {
+        tests.swarms.carried(root, lite.web.Request { url: r.url.replace("/repos/acme/api", "/repos/${tests.hub_fake.OURS}"), ..r.clone() })?
+    }
+}
+
+/// As `internal swarm` does it.
+fn Together.runs_there(g: Together, stop: sys.Stop) -> str needs { tests.swarms.Alone, lite.sign.Openssl } {
+    let root = g.t.root
+    for one in ["port", "git"] { while (sys.read_text("$root/github/$one") ?? "").is_empty() { run.rests(5) } }
+    provide { sys.Points.Told(root), lite.web.Wire.AsShop(root), hub.token.SignIns.OfHome(g.t.home.of), hub.token.Gh.Live("$root/ssh/gh") } {
+        provide { hub.token.Shared.Live(tests.swarms.network(root).github) } { provide { repo.Tokens.OfGitHub } { g.t.runs(stop) } }
+    }
+}
+
+/// One of its projects.
+pub fn Together.one(g: Together, name: str) -> tests.swarms.There { tests.swarms.There { home: g.t.home.of.project(name), project: tests.project.Project { path: "${g.t.root}/$name" }, ..g.t.clone() } }
+
+/// Until this is so.
+pub fn Together.until(g: Together, what: str, is_so: () -> bool from {}, ms: i64 = PATIENCE) needs { Needed } {
+    let left = ms
+    while !is_so() {
+        if left <= 0 { g.has_failed(what) }
+        run.rests(EVERY)
+        left -= EVERY
+    }
+}
+
+pub fn Together.has_failed(g: Together, why: str) needs { Needed } {
+    let runs = std.text.join([std.text.join(tests.swarms.rows(g.t.home.of.project(name).database(), "SELECT '$name', id, ticket, role, employee, how, why, file FROM run"), "\n") for name in g.names()], "\n")
+    let imports = std.text.join([g.heard(name) for name in g.names()], "\n")
+    g.t.has_failed("$why\nstates: ${g.states()}\nof imports: ${sys.all_in(g.t.home.of.imports())}\nruns: $runs\nimports: $imports\nit didn't happen in time")
+}
+
+// ---- what there is --------------------------------------------------------------------------------------------------
+
+/// Each row of the shared database in one line.
+pub fn Together.all(g: Together, sql: str) -> Vec<str> needs { Needed } { tests.swarms.rows(g.t.home.of.shared_database(), sql) }
+
+pub fn Together.names(g: Together) -> Vec<str> needs { Needed } { g.all("SELECT name FROM project ORDER BY name") }
+
+/// `shop ready`
+pub fn Together.states(g: Together) -> Vec<str> needs { Needed } { g.all("SELECT name || ' ' || state FROM project ORDER BY name") }
+
+pub fn Together.is(g: Together, name: str, state: str) -> bool needs { Needed } { g.states().contains("$name $state") }
+
+pub fn Together.until_is(g: Together, name: str, state: str) needs { Needed } { g.until("$name is $state") { g.is(name, state) } }
+
+/// What the swarm told you in `#help`.
+pub fn Together.told(g: Together) -> Vec<str> needs { Needed } { g.all("SELECT text FROM chat_message WHERE told IS NOT NULL ORDER BY id") }
+
+pub fn Together.until_told(g: Together, what: str) needs { Needed } { g.until("you're told: $what") { g.told().any { one => one.contains(what) } } }
+
+/// How often you were told something with this in it.
+pub fn Together.times(g: Together, what: str) -> u64 needs { Needed } { g.told().filter({ one => one.contains(what) }).len() }
+
+// ---- what you do ----------------------------------------------------------------------------------------------------
+
+/// As a command does it.
+pub fn Together.asks(g: Together, order: projects.orders.Order) needs { Needed } { projects.orders.leave(g.t.home.of, order) ?? () }
+
+pub fn Together.does(g: Together, what: projects.orders.What, name: str) needs { Needed } {
+    g.asks(projects.orders.Order { what, project: name.clone(), typed: name.clone() })
+}
+
+/// In `#help`. `thread`: none is a new one.
+pub fn Together.writes(g: Together, text: str, thread: Option<i64> = .None) needs { Needed } {
+    let post = chat.Post { id: outer.requests.random(), author: core.HUMAN.clone(), place: core.Place { channel: .Some(chat.HELP.clone()), thread }, text: text.clone() }
+    projects.help.leave(g.t.home.of, .Post(post)) ?? ()
+}
+
+/// The last thread in `#help` that the swarm began for this reason.
+pub fn Together.thread_of(g: Together, told: str) -> Option<i64> needs { Needed } {
+    let found = g.all("SELECT max(id) FROM chat_message WHERE told LIKE '$told%'")
+    if found.is_empty() { .None } else { .Some(tests.under.number(found[0])) }
+}
+
+/// Changes one of its settings, as you do in the file.
+pub fn Together.sets(g: Together, name: str, what: str, value: projects.yaml.Value) needs { Needed } {
+    let file = std.path.join(g.t.home.of.project(name).settings(), "project.yaml")
+    sys.write_whole(file, projects.yaml.changed(sys.read_text(file) ?? "", what, value), 0o644) ?? ()
+}
+
+/// None: they can't be read just now.
+pub fn Together.settings(g: Together, name: str) -> Option<projects.settings.Settings> needs { Needed } {
+    (try projects.settings.read_now(g.t.home.of.project(name), g.t.providers, false)).ok()
+}
+
+/// The names of its repositories.
+pub fn Together.repositories(g: Together, name: str) -> Vec<str> needs { Needed } {
+    if g.settings(name) is .Some(its) { [one.name.clone() for one in its.repositories] } else { [] }
+}
+
+/// It works with these, and nothing is imported any more.
+pub fn Together.until_has(g: Together, name: str, repositories: Vec<str>) needs { Needed } {
+    let folder = g.t.home.of.project(name).importing().folder()
+    g.until("$name has $repositories") { g.repositories(name) == repositories && !sys.exists(folder) && g.is(name, "ready") }
+}
+
+/// One of its files in the settings.
+pub fn Together.file(g: Together, name: str, its: str) -> str needs { Needed } { sys.read_text(std.path.join(g.t.home.of.project(name).settings(), its)) ?? "" }
+
+pub fn Together.puts(g: Together, name: str, its: str, text: str) needs { Needed } {
+    sys.write_whole(std.path.join(g.t.home.of.project(name).settings(), its), std.bytes.of_str(text), 0o644) ?? ()
+}
+
+/// Nothing of an import is left.
+pub fn Together.none_is_left(g: Together) -> bool needs { Needed } { (sys.names_in(g.t.home.of.imports()) ?? []).is_empty() }
+
+/// Its remote, as it is in the settings.
+pub fn Together.remote(g: Together, name: str) -> projects.settings.Repository {
+    projects.settings.Repository { address: "ssh://git@example.com${g.t.root}/$name", ..tests.outer_stage.repository(name) }
+}
+
+/// Adds a project with these repositories. `script`: what its agent does. Without one, it hands in what fits these tests.
+pub fn Together.imports(g: Together, name: str, repositories: Vec<str>, script: str = "") needs { Needed } {
+    if !script.is_empty() { g.script(name, script) }
+    g.asks(projects.orders.Order { what: .Add, project: name.clone(), repositories: [g.remote(one) for one in repositories] })
+}
+
+/// These come into a project that is there.
+pub fn Together.extends(g: Together, name: str, repositories: Vec<str>) needs { Needed } {
+    g.asks(projects.orders.Order { what: .AddRepository, project: name.clone(), repositories: [g.remote(one) for one in repositories] })
+}
+
+pub fn Together.script(g: Together, name: str, script: str) needs { Needed } { sys.write("${g.t.root}/agents/script-import-$name", std.bytes.of_str("$script\n")) ?? () }
+
+/// What the commands of the agents printed that import this project.
+pub fn Together.heard(g: Together, name: str) -> str needs { Needed } { std.text.join([tests.under.printed_in(one) for one in g.its_imports(name)], "\n") }
+
+/// What each of them was told first.
+pub fn Together.requests(g: Together, name: str) -> Vec<str> needs { Needed } {
+    [(tests.under.asked_in(one).get_cloned(0) ?? "").clone() for one in g.its_imports(name)]
+}
+
+/// Their files, the first one first.
+pub fn Together.its_imports(g: Together, name: str) -> Vec<str> needs { Needed } {
+    let runs = g.t.home.of.project(name).importing().runs()
+    let names = [one.clone() for one in sys.names_in(runs) ?? [] if one.starts_with("import-") && one.ends_with(".jsonl")]
+    names.sort()
+    [std.path.join(runs, one) for one in names]
+}
+
+/// The package folder of a project's agents, or of those that have none of a project.
+fn Together.scripted(g: Together, name: str) -> str { if name.is_empty() { "${g.t.root}/agents" } else { std.path.join(g.t.home.of.project(name).caches(), "scripted") } }
+
+/// An agent waits with `tests.under.HOLD`. `name`: of its project, when that has a package folder.
+pub fn Together.until_held(g: Together, name: str = "") needs { Needed } {
+    let sign = std.path.join(g.scripted(name), "held")
+    g.until("somebody waits") { sys.exists(sign) }
+    sys.remove_file(sign) ?? ()
+}
+
+pub fn Together.lets_go(g: Together, name: str = "") needs { Needed } {
+    sys.make_folders(g.scripted(name)) ?? () // it's new after the project was archived
+    sys.write(std.path.join(g.scripted(name), "go"), []) ?? ()
+}
+
+/// This project waits once it comes to this point, until `goes_on`.
+pub fn Together.waits_at(g: Together, point: str, name: str) needs { Needed } { sys.write_whole("${g.t.root}/waits-at", std.bytes.of_str("$point:$name"), 0o600) ?? () }
+
+pub fn Together.until_there(g: Together) needs { Needed } { g.until("somebody comes to the point") { sys.exists("${g.t.root}/waits-there") } }
+
+pub fn Together.goes_on(g: Together) needs { Needed } { for one in ["waits-at", "waits-there"] { sys.remove_file("${g.t.root}/$one") ?? () } }
+
+// ---- remotes that hold their answers back, and GitHub ---------------------------------------------------------------
+
+/// The remote of this project gives so many answers more, and then none until `answers`.
+pub fn Together.holds(g: Together, name: str, after: i64 = 0) needs { Needed } {
+    sys.write_whole("${g.t.root}/ssh/holds-$name", std.bytes.of_str("$after\n"), 0o600) ?? ()
+}
+
+/// Somebody waits for its answer.
+pub fn Together.is_waiting(g: Together, name: str) -> bool needs { Needed } { sys.exists("${g.t.root}/ssh/waits-$name") }
+
+pub fn Together.answers(g: Together, name: str) needs { Needed } {
+    for one in ["holds", "waits"] { sys.remove_file("${g.t.root}/ssh/$one-$name") ?? () }
+}
+
+/// How often its remote was asked.
+pub fn Together.asked(g: Together, name: str) -> i64 needs { Needed } {
+    (sys.read_text("${g.t.root}/ssh/ssh-log") ?? "").lines().filter({ line => line.contains("${g.t.root}/$name'") }).len().to_i64()
+}
+
+/// Your account there has this token from now on.
+pub fn Together.signs_in_there(g: Together, token: str) needs { Needed } {
+    sys.write("${g.t.root}/github/token", std.bytes.of_str(token)) ?? ()
+    signs_in(g.t.home.of, "github", "{\"way\": \"account\"}")
+}
+
+/// Why a project is in its state, if there is a reason.
+pub fn Together.why(g: Together, name: str) -> str needs { Needed } { std.text.join(g.all("SELECT coalesce(why, '') FROM project WHERE name = '$name'"), "") }
+
+// ---- epics ----------------------------------------------------------------------------------------------------------
+
+/// An epic of this project, whose only task a coder does so. It's Ready afterwards. Its number.
+pub fn Together.epic(g: Together, name: str, title: str, coder: str) -> i64 needs { Needed } { g.epic_of(name, title, [("story coder", coder.clone())]) }
+
+/// `scripts` as in `tests.detours.wish`.
+pub fn Together.epic_of(g: Together, name: str, title: str, scripts: Vec<(str, str)>) -> i64 needs { Needed } {
+    let its = g.one(name)
+    let sql = "SELECT id FROM ticket WHERE level = 'epic' ORDER BY id DESC"
+    let before = its.one(sql)
+    its.you("#product", tests.detours.wish(title, scripts))
+    g.until("the epic $title") { its.one(sql) != before }
+    let epic = tests.under.number(its.one(sql))
+    its.you("#$epic", "Yes")
+    epic
+}
+
+pub fn Together.until_done(g: Together, name: str, epic: i64) needs { Needed } {
+    let its = g.one(name)
+    g.until("epic $epic of $name is done") { its.state(epic) == "done" }
+}
+
+pub fn Together.builds(g: Together, name: str, title: str, coder: str) needs { Needed } { g.until_done(name, g.epic(name, title, coder)) }
+
+/// The files of main in the remote.
+pub fn Together.main(g: Together, name: str) -> Vec<str> needs { Needed } { g.one(name).project.git(["ls-tree", "-r", "--name-only", "main"]).lines() }
+
+// ---- other machines -------------------------------------------------------------------------------------------------
+
+/// The same on a machine that doesn't have Git LFS.
+pub fn Together.without_lfs(g: Together) -> Together needs { Needed } fails { std.sys.IoError } {
+    let there = "${g.t.root}/programs"
+    sys.make_folders(there)?
+    let script = "IFS=:; for one in $$PATH; do ln -s \"$$one\"/* '$there/' 2>/dev/null; done; rm -f '$there/git-lfs'"
+    let _ = tests.project.ran(sys.Command { words: ["sh", "-c", script.clone()], variables: g.t.variables.clone() })
+    let variables = run.machine.with(g.t.variables, [("PATH", there)])
+    Together { t: tests.swarms.There { variables, ..g.t.clone() } }
+}

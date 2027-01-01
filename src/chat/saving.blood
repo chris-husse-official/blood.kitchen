@@ -1,0 +1,286 @@
+/// Saves messages, reactions and what you have read, and refuses what isn't right with the reason.
+namespace chat
+
+@derive(Eq, Show)
+pub struct Post {
+    pub id: str
+    /// `human` or the name of an employee.
+    pub author: str
+    pub place: core.Place
+    pub text: str
+    /// The message it corrects.
+    pub replaces: Option<i64> = .None
+    /// The one that writes it.
+    pub run: Option<i64> = .None
+    /// This message and no other one, as far as somebody outside of the swarm has asked it.
+    pub answers: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct React { pub id: str, pub author: str, pub message: i64, pub emoji: str }
+
+/// You have read a thread or a ticket's comments up to this message.
+@derive(Eq, Show)
+pub struct Seen { pub id: str, pub place: core.Place, pub until: i64 }
+
+@derive(Eq, Show)
+pub enum Given { Post(Post), React(React), Seen(Seen) }
+
+namespace chat.saving
+
+/// The caller has asked `check` before, which gave back who is `tagged`.
+pub fn save(db: lite.Db, event: i64, team: chat.Team, given: chat.Given, tagged: Vec<str>) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    match given {
+        .Post(post) => write(db, event, team, post, tagged)?
+        .React(one) => db.change("INSERT INTO chat_reaction VALUES (?, ?, ?) ON CONFLICT DO NOTHING", [
+            .Int(one.message)
+            .Text(one.author.clone())
+            .Text(one.emoji.clone())
+        ])?
+        .Seen(one) => is_seen(db, one)?
+    }
+}
+
+priv fn write(db: lite.Db, event: i64, team: chat.Team, post: chat.Post, tagged: Vec<str>) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let silent = post.place.channel == .Some(chat.INSTRUCTIONS.clone()) // what you write there wakes nobody
+    let tags = [(name.clone(), !silent && name != chat.HUMAN && name != post.author) for name in tagged]
+    let used_as: Option<core.UsedAs> = .None
+    if post.author == chat.HUMAN { // what a ticket waits for is saved with it
+        if chat.settling.settle(db, event, post.place, post.text, post.id)? is .Some(its) { used_as = .Some(its.used_as) }
+    }
+    let woken = [one.0.clone() for one in tags if one.1]
+    add(db, event, New {
+        author: post.author.clone()
+        place: post.place.clone()
+        text: post.text.clone()
+        tags
+        used_as
+        replaces: post.replaces
+        run: post.run
+    })?
+    chat.waking.wake(db, team, event, !tagged.is_empty(), woken)?
+    if post.run is .Some(run) { answer_there(db, event, team, post, run)? }
+}
+
+/// A message alone, whatever it leads to.
+pub struct New {
+    pub author: str
+    pub place: core.Place
+    pub text: str
+    /// Whom, and whether that wakes them up.
+    pub tags: Vec<(str, bool)> = []
+    /// The key of what you're told with it.
+    pub told: Option<str> = .None
+    pub used_as: Option<core.UsedAs> = .None
+    pub replaces: Option<i64> = .None
+    pub run: Option<i64> = .None
+    /// Its number, when it comes from a merge request.
+    pub news: Option<i64> = .None
+}
+
+priv fn words(text: Option<str>) -> lite.Val { if text is .Some(t) { .Text(t.clone()) } else { .Null } }
+
+pub fn add(db: lite.Db, event: i64, its: New) needs { lite.Sqlite } fails { lite.Refused } {
+    let thread: Option<i64> = if its.place.channel.is_some() && its.place.thread.is_none() { .Some(event) } else { its.place.thread }
+    let used_as: lite.Val = if its.used_as is .Some(use_) { .Text(use_.word()) } else { .Null }
+    db.change("""
+        INSERT INTO chat_message (id, channel, thread, ticket, author, text, replaces, run, used_as, told, news)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+        .Int(event)
+        words(its.place.channel)
+        chat.reading.maybe(thread)
+        chat.reading.maybe(its.place.ticket)
+        .Text(its.author.clone())
+        .Text(its.text.clone())
+        chat.reading.maybe(its.replaces)
+        chat.reading.maybe(its.run)
+        used_as
+        words(its.told)
+        chat.reading.maybe(its.news)
+    ])?
+    for (name, wakes) in its.tags {
+        db.change("INSERT INTO chat_tag (message, employee, wakes) VALUES (?, ?, ?)", [.Int(event), .Text(name.clone()), .Int(if wakes { 1 } else { 0 })])?
+    }
+    store.search.index_message(db, event, its.text)?
+}
+
+/// What a session writes on an epic also answers what it was asked there from outside, each question once.
+priv fn answer_there(db: lite.Db, event: i64, team: chat.Team, post: chat.Post, run: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(epic) = post.place.ticket else { return }
+    for asked in chat.waking.unanswered(db, run)? {
+        let .Some(news) = asked.news else { continue }
+        if asked.place != post.place || post.answers.is_some() && post.answers != .Some(asked.id) { continue }
+        core.handin.reply(db, event, chat.waking.answer_id(news), epic, news, chat.without_tags(post.text, team))?
+    }
+}
+
+priv fn is_seen(db: lite.Db, given: chat.Seen) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let place = given.place
+    if place.thread.is_none() && place.ticket.is_none() { fail core.not_allowed("only a thread or a ticket is read up to a message") }
+    if chat.reading.place_of(db, given.until)? != .Some(place.clone()) { fail core.not_allowed("message ${given.until} isn't ${place.said()}") }
+    let (which, number) = chat.reading.column(place)
+    db.change("""
+        INSERT INTO chat_seen ($which, until) VALUES (?, ?) ON CONFLICT ($which) DO UPDATE SET until = max(until, excluded.until)
+        """, [number, .Int(given.until)])?
+}
+
+// ---- what is refused ------------------------------------------------------------------------------------------------
+
+/// Why this can't be taken, for who only reads. None: it can.
+pub fn refusal(db: lite.Db, team: chat.Team, given: chat.Given) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    try {
+        let _ = check(db, team, given)?
+        .None
+    } catch {
+        core.NotAllowed { problems } => .Some(core.NotAllowed { problems }.why())
+        _ => ?
+    }
+}
+
+/// Gives back the names of all who are tagged.
+pub fn check(db: lite.Db, team: chat.Team, given: chat.Given) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    match given {
+        .Post(post) => check_post(db, team, post)?
+        .React(one) => {
+            is_known(team, one.author)?
+            if chat.reading.place_of(db, one.message)?.is_none() { fail core.not_allowed("there is no message ${one.message} to react to") }
+            if !is_emoji(one.emoji) { fail core.not_allowed("${quoted(one.emoji)} isn't an emoji, such as 👍") }
+            []
+        }
+        .Seen(_) => []
+    }
+}
+
+priv fn check_post(db: lite.Db, team: chat.Team, post: chat.Post) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    is_known(team, post.author)?
+    if chat.text.words(post.text).is_empty() { fail core.not_allowed("the message is empty. It needs a text") }
+    let place = post.place
+    if place.channel.is_some() == place.ticket.is_some() || place.thread.is_some() && place.channel.is_none() {
+        fail core.not_allowed("a message is in a channel, in a thread of one, or on a ticket")
+    }
+    if place.ticket is .Some(ticket) {
+        if db.rows("SELECT 1 FROM ticket WHERE id = ?", [.Int(ticket)])?.is_empty() {
+            let last = db.rows("SELECT max(id) FROM ticket", [])?[0].maybe_int(0)
+            fail core.not_allowed("there is no ticket $ticket, ${if last is .Some(id) { "the last one is $id" } else { "there are none yet" }}")
+        }
+    } else {
+        check_channel(db, team, post.author, place)?
+    }
+    if post.replaces is .Some(before) { check_correction(db, post, before)? }
+    let tagged = tagged_in(team, post.text)?
+    if post.run is .Some(run) {
+        let mine = db.rows("SELECT 1 FROM run WHERE id = ? AND employee = ? AND ended IS NULL", [.Int(run), .Text(post.author.clone())])?
+        if mine.is_empty() { fail core.not_allowed("${post.author} has no run $run that is still going on") }
+    }
+    tagged
+}
+
+priv fn is_known(team: chat.Team, author: str) fails { core.NotAllowed } {
+    if author == chat.HUMAN || team.named(author).is_some() { return }
+    let names = if team.members.is_empty() { "you" } else { std.text.join([one.name.clone() for one in team.members], ", ") }
+    fail core.not_allowed("there is no employee $author, only $names")
+}
+
+priv fn check_channel(
+    db: lite.Db
+    team: chat.Team
+    author: str
+    place: core.Place
+) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let channel = place.channel ?? ""
+    let every = std.text.join(["#${one.0}" for one in team.channels], ", ")
+    let own = std.text.join(["#${one.0}" for one in team.channels if one.1.contains(author) || one.0 == chat.GENERAL], ", ")
+    let .Some(names) = team.channel(channel) else {
+        if !db.rows("SELECT 1 FROM chat_message WHERE channel = ? LIMIT 1", [.Text(channel.clone())])?.is_empty() {
+            fail core.not_allowed("#$channel isn't in the settings any more, so it can only be read and searched. You can write in $every")
+        }
+        let starts = if author == chat.HUMAN { "only $every" } else { "and $author starts threads only in $own" }
+        fail core.not_allowed("there is no channel #$channel, $starts")
+    }
+    if author != chat.HUMAN && channel == chat.INSTRUCTIONS {
+        fail core.not_allowed("only the ${chat.HUMAN} writes in #${chat.INSTRUCTIONS}. $author starts threads only in $own")
+    }
+    if place.thread is .Some(thread) {
+        let .Some(there) = chat.reading.place_of(db, thread)? else {
+            fail core.not_allowed("there is no thread $thread. A new one starts in a channel")
+        }
+        if there != place { fail core.not_allowed("message $thread is ${there.said()}") }
+        return
+    }
+    if author != chat.HUMAN && channel != chat.GENERAL && !names.contains(author) {
+        fail core.not_allowed("$author isn't in #$channel, and starts threads only in $own. It can answer in any thread")
+    }
+}
+
+priv fn check_correction(db: lite.Db, post: chat.Post, before: i64) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let .Some(its) = chat.reading.one_of(db, before)? else {
+        fail core.not_allowed("there is no message $before to correct. Without it, this is a new message")
+    }
+    if its.author != post.author {
+        fail core.not_allowed("message $before is from ${its.author}, and only ${its.author} can correct it")
+    }
+    if its.place != post.place { fail core.not_allowed("message $before is ${its.place.said()}, and is only corrected there") }
+}
+
+/// Close enough: one piece, not plain ASCII and without letters. To Unicode, the emoji ℹ is a letter.
+priv fn is_emoji(text: str) -> bool {
+    let all = chat.text.signs(text)
+    all.any({ c => c >= 128 }) && !all.any({ c => chat.text.is_space(c) || c != 0x2139 && chat.text.is_letter(c) })
+}
+
+/// In quotes, with numbers for what nobody sees.
+priv fn quoted(text: str) -> str {
+    let mark = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    for c in chat.text.signs(text) {
+        let sign = std.text.from_scalar(c)
+        match c {
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => {
+                if sign == mark {
+                    out.push("\\$sign")
+                } else if !chat.text.is_hidden(c) {
+                    out.push(sign)
+                } else {
+                    let (kind, digits): (str, u32) = if c < 0x100 { ("x", 2) } else if c < 0x10000 { ("u", 4) } else { ("U", 8) }
+                    out.push("\\$kind")
+                    for i in 0..digits {
+                        let digit = (c >> (4 * (digits - 1 - i)) & 15).to_u64()
+                        out.push("0123456789abcdef"[digit..digit + 1])
+                    }
+                }
+            }
+        }
+    }
+    out.push(mark)
+    out
+}
+
+/// The names of all who are tagged.
+priv fn tagged_in(team: chat.Team, text: str) -> Vec<str> fails { core.NotAllowed } {
+    let found: Vec<str> = []
+    for tag in chat.text.tags(text) {
+        if tag == chat.HUMAN {
+            found.push(chat.HUMAN.clone())
+        } else if team.tagged(tag) is .Some(member) {
+            found.push(member.name.clone())
+        } else if !team.of_help { // there it can be an employee of a project, who isn't there
+            let every = std.text.join(["@${one.tag}" for one in team.members], ", ")
+            let all = if every.is_empty() { "@${chat.HUMAN}" } else { "@${chat.HUMAN}, $every" }
+            fail core.not_allowed("nobody has the tag @$tag, only $all. When it isn't meant as one, write it as code: `@$tag`")
+        }
+    }
+    found
+}

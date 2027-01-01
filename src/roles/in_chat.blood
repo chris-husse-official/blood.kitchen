@@ -1,0 +1,301 @@
+/// An employee goes through all that is new for it in the chat. It's finished when nothing is left to do or to say.
+namespace roles
+
+/// The session of an employee that was woken up. `number`: of its run.
+pub struct InSession { pub number: i64, pub employee: projects.settings.Employee, pub messages: Vec<chat.Message> }
+
+/// A run in which the employee works on a ticket meanwhile. `folder`: with its files, once it has them. `file`: its record.
+pub struct AtWork { pub work: i64, pub ticket: core.Shown, pub folder: Option<str>, pub file: str }
+
+/// What the same employee does meanwhile in other runs, as whoever starts them all knows it.
+pub shareable service Beside {
+    fn works() -> Vec<AtWork>
+    /// Then its files can be those of somebody else.
+    fn has_ended(work: i64) -> bool
+}
+
+const TICKET: str = "Use `swarm ticket <number>`."
+const NOTE: str = "Use `swarm note <number> \"<text>\"`."
+const END: u64 = 6000 // characters of what its other session has said and done
+
+struct There {
+    checkout: Option<repo.Checkout> = .None
+    /// The work whose files are here.
+    copied: Option<AtWork> = .None
+}
+
+/// `shop`: its share of it, which it gives back at the end. `settings`: `settings_of`.
+pub layer run.Part.InChat(move shop: std.sync.Shared<run.Shop>, move settings: repo.SettingsRepository, move session: InSession): run.Part needs { Here, Beside } {
+    let there: std.sync.Mutex<There> = not_there()
+    defer no_more_there(move there, move shop)
+    fn limit() -> i64 { std.sync.Shared.with(shop) { s => s.settings.limits.answer } }
+    fn in_ci() -> bool { false }
+    fn commands() -> Vec<str> { chat_commands(session.employee.role) }
+    fn workplace() -> repo.Checkout fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+        let (checkout, copied) = asks_in_chat(shop, settings, session, .None, .Workplace)?.worked()?.checkout()?
+        there.with { mut t => t = There { checkout: .Some(checkout.clone()), copied: copied.clone() } }
+        checkout
+    }
+    fn request() -> str fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+        let copied = there.with({ mut t => t.copied.clone() })
+        asks_in_chat(shop, settings, session, copied, .Request)?.worked()?.text()?
+    }
+    fn command(verb: str, words: Vec<str>) -> run.channel.Reply fails {
+        run.Refused
+        run.Misused
+        repo.Failed
+        std.sys.IoError
+        lite.Refused
+        store.facts.NoTicket
+    } {
+        let asked = roles.sharing.Asked.Command { verb: verb.clone(), words: words.clone() }
+        asks_in_chat(shop, settings, session, .None, asked)?.worked()?.reply()?
+    }
+    fn files() -> str fails { repo.Failed } {
+        let .Some(its) = there.with({ mut t => t.checkout.clone() }) else { return "" }
+        tree_in(shop, its.folder)?
+    }
+    fn over(ending: run.Ending) -> () fails { repo.Failed, std.sys.IoError } {
+        let .Some(its) = there.with({ mut t => t.checkout.clone() }) else { return }
+        gives_back(shop, its)
+    }
+    fn pause() -> std.json.Value { run.json.object([]) }
+    fn go_on(kept: std.json.Value, checkout: repo.Checkout) -> () fails { run.Lost, repo.Failed } {
+        there.with { mut t => t.checkout = .Some(checkout.clone()) }
+    }
+}
+
+priv fn tree_in(all: std.sync.Shared<run.Shop>, folder: str) -> str needs { repo.Here } fails { repo.Failed } { std.sync.Shared.with(all) { shop => try shop.w().tree_of(folder) }? }
+
+priv fn gives_back(all: std.sync.Shared<run.Shop>, checkout: repo.Checkout) needs { sys.Linux } { std.sync.Shared.with(all) { shop => shop.w().give_back(checkout) } }
+
+priv fn not_there() -> std.sync.Mutex<There> { std.sync.Mutex.new(There {}) }
+
+priv fn no_more_there(move there: std.sync.Mutex<There>, move shop: std.sync.Shared<run.Shop>) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let _ = std.sync.Mutex.into_inner(move there)
+    run.let_go(move shop)
+}
+
+/// Its commands, in the order in which a refusal names them.
+pub fn chat_commands(role: str) -> Vec<str> {
+    let all: Vec<str> = ["message", "thread", "search", "react", "ticket", "note"]
+    match role {
+        "product_manager" => both(all, ["epic", "order", "cancel", "agreed", "adopt"])
+        "dev_lead" => both(all, ["require"])
+        _ => all
+    }
+}
+
+/// That these messages are on, refer to or settled something for, and the epics that come from their threads.
+priv fn tickets(o: run.Office, messages: Vec<chat.Message>) -> Vec<core.Shown> needs { lite.Sqlite } fails { lite.Refused } {
+    let numbers: Vec<i64> = []
+    for one in messages {
+        let its: Vec<i64> = []
+        if one.place.ticket is .Some(ticket) { its.push(ticket) }
+        if one.used_for is .Some(ticket) { its.push(ticket) }
+        if one.place.ticket.is_none() { its.append_cloned(chat.reading.linked_epics(o.core.store.db, one.place)?) }
+        its.append_cloned(chat.text.references(one.text))
+        for number in its { if !numbers.contains(number) { numbers.push(number) } }
+    }
+    let found: Vec<core.Shown> = []
+    for number in numbers { if o.core.shown(number)? is .Some(there) { found.push(there) } }
+    found
+}
+
+/// With the files of what the employee is working on, unless the messages are about something else.
+///
+/// Otherwise on the newest commit of the ticket that it's about, if it's one and its epic has a branch. Else on main.
+priv fn files_for(shop: run.Shop, session: InSession) -> (repo.Checkout, Option<AtWork>) needs { Here, Beside } fails { repo.Failed, lite.Refused } {
+    let w = shop.w()
+    let about = shop.desk.ask({ mut o => tickets(o, session.messages)? })?
+    if at_work(about) is .Some(work) && (about.is_empty() || about.any({ one => one.epic == work.ticket.epic })) {
+        if copy_of(w, work) is .Some(copy) { return (copy, .Some(work)) }
+    }
+    if about.len() == 1 && w.has_branch(about[0].epic)? {
+        let one = about[0].clone()
+        let commit = w.newest(one.epic, if one.level == .Task { .Some(one.id) } else { .None })?
+        return (w.reading(commit, .None)?, .None)
+    }
+    (w.reading(latest_main(shop)?, .None)?, .None)
+}
+
+/// Or the last one that is here while a service is away.
+priv fn latest_main(shop: run.Shop) -> str needs { repo.Here } fails { repo.Failed } {
+    shop.epics.main() catch {
+        repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => shop.epics.last_main()? ?? fail repo.Failed.Git { why: "${core.BUG}: there is no main yet" }
+        _ => ?
+    }
+}
+
+/// What the employee is working on now. Of several the one that the messages are about, if there is one.
+priv fn at_work(about: Vec<core.Shown>) -> Option<AtWork> needs { Beside } {
+    let best: Option<AtWork> = .None
+    let least: i64 = 4
+    for one in Beside.works() {
+        let far = if about.any({ its => its.id == one.ticket.id }) { 0 } else if about.any({ its => its.epic == one.ticket.epic }) { 1 } else { 2 }
+        if far < least {
+            least = far
+            best = .Some(one.clone())
+        }
+    }
+    best
+}
+
+/// None: it has no files yet, or it ended meanwhile, and then they can be those of somebody else.
+priv fn copy_of(w: repo.Worktrees, work: AtWork) -> Option<repo.Checkout> needs { repo.Here, Beside } {
+    let .Some(folder) = work.folder else { return .None }
+    let .Some(copy) = (try w.copy_of(folder)).ok() else { return .None }
+    if Beside.has_ended(work.work) {
+        w.give_back(copy)
+        return .None
+    }
+    .Some(copy)
+}
+
+/// With what was written since it was started. It has seen that too then.
+priv fn chat_request(shop: run.Shop, session: InSession, copied: Option<AtWork>) -> str needs { Here, Beside } fails {
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+    repo.Failed
+} {
+    let (number, is_manager) = (session.number, session.employee.role == core.PRODUCT_MANAGER)
+    let (news, around) = shop.desk.ask({ mut o =>
+        let places: Vec<core.Place> = []
+        for one in session.messages { if !places.contains(one.place) { places.push(one.place.clone()) } }
+        let all = session.messages.clone()
+        for place in places { all.append_cloned(o.chat.newer(o.core, number, place)?) }
+        let new = [one.id for one in all]
+        let must = [one.id for one in o.chat.unanswered(o.core, number)?]
+        let found: Vec<roles.request.News> = []
+        for place in places {
+            let title = ""
+            if place.ticket is .Some(ticket) { if o.core.shown(ticket)? is .Some(on) { title = on.title.clone() } }
+            let said = o.chat.read(o.core, number, place)? // without what is left for the next session
+            let outcomes = roles.chatting.settled(o.core.store.db, [one.clone() for one in said if new.contains(one.id)])?
+            let epics = chat.reading.linked_epics(o.core.store.db, place)?
+            found.push(roles.request.News { place: place.clone(), title, messages: said, new: new.clone(), must: must.clone(), outcomes, epics })
+        }
+        let epics: Option<Vec<(i64, str, str)>> = .None
+        if is_manager {
+            let open: Vec<(i64, str, str)> = []
+            for epic in o.core.open_epics()? { if o.core.shown(epic.id)? is .Some(its) { open.push((its.id, its.title.clone(), its.state.word())) } }
+            epics = .Some(open)
+        }
+        (found, roles.request.Around { about: tickets(o, all)?, begun: o.chat.begun(o.core, number)?, epics })
+    }) catch {
+        core.NotAllowed { problems } => fail repo.Failed.Git { why: std.text.join(problems, ", and ") }
+        _ => ?
+    }
+    let work = if copied.is_some() { copied.clone() } else { at_work(around.about) }
+    if work is .Some(its) {
+        around.work = .Some(roles.request.Working { ticket: its.ticket.clone(), end: run.record.end(its.file, END)?, copied: copied.is_some() })
+    }
+    roles.request.chat_with(session.employee, shop.settings.team, news, around)
+}
+
+priv fn asks_in_chat(all: std.sync.Shared<run.Shop>, settings: repo.SettingsRepository, session: InSession, copied: Option<AtWork>, asked: roles.sharing.Asked) -> roles.sharing.Answer needs {
+    Here
+    Beside
+} fails { repo.Failed } {
+    let done: Result<roles.sharing.Answer, repo.Failed> = std.sync.Shared.with(all) { shop => try chat_answer(shop, settings, session, copied, asked) }
+    done?
+}
+
+priv fn chat_answer(shop: run.Shop, settings: repo.SettingsRepository, session: InSession, copied: Option<AtWork>, asked: roles.sharing.Asked) -> roles.sharing.Answer needs {
+    Here
+    Beside
+} fails { repo.Failed } {
+    try {
+        match asked {
+            .Workplace => {
+                let (checkout, work) = files_for(shop, session)?
+                .Workplace { checkout, copied: work }
+            }
+            .Request => .Request(chat_request(shop, session, copied)?)
+            .Command { verb, words } => .Reply(chat_command(shop, settings, session, verb, words)?)
+        }
+    } catch {
+        run.Refused { problems, usage } => return .Refused(run.Refused { problems, usage })
+        run.Misused { usage } => return .Misused(run.Misused { usage })
+        std.sys.IoError { path, kind } => return .Files(std.sys.IoError { path, kind })
+        lite.Refused { code, why, name } => return .Core(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => return .NoTicket(store.facts.NoTicket { ticket })
+        _ => ?
+    }
+}
+
+priv fn chat_command(shop: run.Shop, settings: repo.SettingsRepository, session: InSession, verb: str, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    match verb {
+        "ticket" => chat_ticket(shop.desk, session, words)?
+        "note" => chat_note(shop.desk, session, words)?
+        "epic" => roles.product_manager.epic(shop, wishes(session), false, words)?
+        "order" => roles.product_manager.order(words)?
+        "cancel" => roles.product_manager.cancel(words)?
+        "agreed" => roles.product_manager.agreed_to(words)?
+        "adopt" => roles.product_manager.adopt(shop, wishes(session), words)?
+        "require" => roles.dev_lead.require(shop, settings, words)?
+        _ => {
+            let me = roles.chatting.Me { name: session.employee.name.clone(), number: session.number, team: shop.settings.team.clone() }
+            roles.chatting.command(shop.desk, me, verb, words)?
+        }
+    }
+}
+
+/// The last new message of each place.
+priv fn wishes(session: InSession) -> Vec<i64> {
+    let found: Vec<(core.Place, i64)> = []
+    for one in session.messages {
+        let known = false
+        for its in mut found {
+            if its.0 == one.place {
+                its.1 = one.id
+                known = true
+            }
+        }
+        if !known { found.push((one.place.clone(), one.id)) }
+    }
+    [one.1 for one in found]
+}
+
+/// The ticket that all of its messages are on.
+priv fn about(session: InSession) -> Option<i64> {
+    let on: Option<i64> = .None
+    for one in session.messages {
+        let .Some(ticket) = one.place.ticket else { return .None }
+        if on is .Some(other) && other != ticket { return .None }
+        on = .Some(ticket)
+    }
+    on
+}
+
+priv fn chat_ticket(desk: run.Desk, session: InSession, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Misused, lite.Refused } {
+    if words.len() > 1 { fail run.Misused { usage: TICKET } }
+    let given = if words.is_empty() { about(session) } else { run.commands.as_number(words[0].strip_prefix("#") ?? words[0].clone()) }
+    let .Some(number) = given else { fail run.Misused { usage: TICKET } }
+    if desk.ask({ mut o => o.core.shown(number)? })? is .Some(there) { return roles.shared.ok(roles.request.ticket(there)) }
+    roles.shared.no("There is no ticket $number.")
+}
+
+/// Nobody reads the chat again for it. On a ticket, everybody who works on it does.
+priv fn chat_note(desk: run.Desk, session: InSession, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails { run.Refused, run.Misused, lite.Refused, store.facts.NoTicket } {
+    let (given, from): (Option<i64>, u64) = (about(session), 0)
+    let first = if words.is_empty() { "" } else { words[0].strip_prefix("#") ?? words[0].clone() }
+    if words.len() > 1 && roles.shared.are_digits(first) {
+        given = run.commands.as_number(first)
+        from = 1
+        if given.is_none() { fail run.refused("there is no ticket $first") } // it's longer than that of any ticket
+    }
+    let text = roles.shared.together(words[from..words.len()])
+    let .Some(number) = given else { fail run.Misused { usage: NOTE } }
+    if text.is_empty() { fail run.Misused { usage: NOTE } }
+    if desk.ask({ mut o => o.core.place(number)? })?.is_none() { fail run.refused("there is no ticket $number") }
+    roles.shared.keep_note(session.employee, number, text)?
+}

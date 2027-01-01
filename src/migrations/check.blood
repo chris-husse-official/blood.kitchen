@@ -1,0 +1,177 @@
+/// What `check` and `verify` say about the versions of the schemas. It needs no Java.
+///
+/// The schema has to be that of the last version, and every version has to have the proof that was made for it. One that is
+/// in main stays as it is, since a swarm may have run it. Only before its release may another one replace it.
+///
+/// CQL and E have to be in the repository too. When one is missing, it's downloaded there.
+namespace migrations
+
+const NO_MAIN: str = "Git can't compare this branch with origin/main. Run `git fetch origin` first"
+
+@derive(Eq, Show)
+pub struct GitFailed { pub why: str }
+
+/// Runs Git in the root of a repository, and gives what it prints.
+pub service Git { fn run(words: Vec<str>) -> str fails { GitFailed } }
+
+/// Git sets variables for its hooks, and they would lead to another repository.
+pub layer Git.In(root: str): Git needs { std.sys.Env, std.sys.Clock, sys.Linux, sys.Processes } {
+    fn run(words: Vec<str>) -> str fails { GitFailed } {
+        let all: Vec<str> = ["git"]
+        all.append_move(words.clone())
+        let variables = std.sys.Env.vars().filter({ one => !one.0.starts_with("GIT_") })
+        let done = sys.run(sys.Command { words: all, variables, folder: root.clone() }) catch {
+            sys.NotStarted { why, .. } => fail GitFailed { why }
+            _ => fail GitFailed { why: "it was stopped" }
+        }
+        if done.code != 0 { fail GitFailed { why: done.said_wrong() } }
+        done.said()
+    }
+}
+
+/// It takes a moment for each version, since it makes everything anew but the runs of CQL.
+pub fn Places.unproved(p: Places, c: Chain) -> Vec<str> needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web
+} {
+    let out: Vec<str> = []
+    for number in c.later() { for reason in p.fits(c, number) { out.push("${c.folder}: version $number isn't proved. $reason") } }
+    out
+}
+
+/// Those that have a proof: all but the first one.
+fn Chain.later(c: Chain) -> Vec<i64> needs { std.sys.Fs } {
+    let all = c.numbers()
+    if all.is_empty() { all } else { all[1..].to_vec() }
+}
+
+pub fn Places.problems(p: Places, c: Chain, proofs: bool) -> Vec<str> needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web, Git
+} fails { GitFailed } {
+    let numbers = c.numbers()
+    if numbers.is_empty() { return ["${c.folder} has no versions"] }
+    let out = changed_schema(c, numbers[numbers.len() - 1])
+    if proofs { out.append_move(p.unproved(c)) }
+    let .Some(start) = left_main() else {
+        out.push(NO_MAIN.clone())
+        return out
+    }
+    out.append_move(changed_in_main(c, start)?)
+    out
+}
+
+/// Whether this branch adds, changes or removes a migration, or changes what runs, proves or tries them.
+pub fn touched() -> bool needs { Git } fails { GitFailed } {
+    let .Some(start) = left_main() else { return true } // nothing shows that it doesn't
+    let changed: Vec<str> = ["diff", "--name-only", start, "--"]
+    let new: Vec<str> = ["ls-files", "--others", "--exclude-standard", "--"]
+    for path in TOUCHES {
+        changed.push(path.clone())
+        new.push(path.clone())
+    }
+    Git.run(changed)? != "" || Git.run(new)? != ""
+}
+
+/// Where the branch left main. What came to main later is no change of the branch.
+pub fn left_main() -> Option<str> needs { Git } {
+    let said = Git.run(["merge-base", "origin/main", "HEAD"]) catch { GitFailed { .. } => return .None }
+    .Some(said.trim())
+}
+
+/// The last commit up to `start` that added or changed this version. Empty when main never had it.
+pub fn last_in_main(c: Chain, number: i64, start: str) -> str needs { Git, std.sys.Fs } fails { GitFailed } {
+    let folder = std.sys.Fs.resolve(c.folder) ?? c.folder.clone()
+    Git.run(["log", "-1", "--diff-filter=AM", "--format=%H", start.clone(), "--", std.path.join(folder, "${in_four(number)}.sql")])?.trim()
+}
+
+priv fn changed_schema(c: Chain, last: i64) -> Vec<str> needs { lite.Sqlite, std.sys.Fs } {
+    try {
+        let (now, then) = (shape_of(sys.read_text(c.schema)?)?, shape_of(c.snapshot(last)?)?)
+        if is_same(now, then) { return [] }
+        ["${c.schema} has changed since version $last, and has no migration: run `just migration`"]
+    } catch {
+        Refused { reasons } => ["${c.schema} or the snapshot of version $last: ${std.text.join(reasons, "\n")}"]
+        std.sys.IoError { kind, path, .. } => ["$path can't be read: $kind"]
+    }
+}
+
+/// Whether two schemas have the same in them, in any order.
+pub fn is_same(one: Map<str, str>, other: Map<str, str>) -> bool {
+    one.len() == other.len() && one.entries().all({ part => other.lookup(part.0) == .Some(part.1.clone()) })
+}
+
+priv fn changed_in_main(c: Chain, start: str) -> Vec<str> needs { Git, std.sys.Fs } fails { GitFailed } {
+    let top = Git.run(["rev-parse", "--show-toplevel"])?.trim()
+    let resolved = std.sys.Fs.resolve(c.folder) ?? c.folder.clone()
+    let folder = std.path.relative(std.sys.Fs.resolve(top) ?? top, resolved)
+    let in_main = numbers_in(start, folder)?
+    let now = c.numbers()
+    let out: Vec<str> = []
+    for number in now {
+        let withdrawn = if in_main.contains(number) { "" } else { last_in_main(c, number, start)? }
+        let commit: str = if in_main.contains(number) { start } else { withdrawn }
+        if commit == "" { continue }
+        let changed: Vec<str> = []
+        for name in files_in(commit, folder)? {
+            if !name.starts_with("${in_four(number)}.") || name.ends_with(".json") { continue }
+            if !still_says(std.path.join(c.folder, name), Git.run(["show", "$commit:$folder/$name"])?) { changed.push(name.clone()) }
+        }
+        if changed.is_empty() { continue }
+        let which = std.text.join(changed, ", ")
+        out.push(if in_main.contains(number) {
+            "${c.folder}: version $number is in main, where a swarm may have run it, and $which changed. Put it back. Another change of the schema gets a new number from `just migration`"
+        } else {
+            "${c.folder}: version $number was in main with something else in $which, and has been withdrawn. Its number can't be used again. Remove the version, and run `just migration`"
+        })
+    }
+    let .Some(release) = newest(std.text.split(Git.run(["tag"])?, "\n")) else { return out }
+    for number in numbers_in(release, folder)? {
+        // else it only came to main after this branch had left
+        if !now.contains(number) && last_in_main(c, number, start)? != "" {
+            out.push("${c.folder}: version $number was released with $release, so swarms may have it, and it's gone. Put it back. If it's wrong, ask the owner")
+        }
+    }
+    out
+}
+
+priv fn files_in(commit: str, folder: str) -> Vec<str> needs { Git } fails { GitFailed } {
+    let said = Git.run(["ls-tree", "--name-only", commit.clone(), "$folder/"])?
+    [sys.parts(path).1.clone() for path in std.text.split(said, "\n") if path != ""]
+}
+
+priv fn numbers_in(commit: str, folder: str) -> Vec<i64> needs { Git } fails { GitFailed } {
+    let out: Vec<i64> = []
+    for name in files_in(commit, folder)? { if number_of_file(name, "sql") is .Some(number) { out.push(number) } }
+    out.sort()
+    out
+}
+
+/// The newest release. There are other tags too, such as the one of the release that CQL is attached to.
+pub fn newest(tags: Vec<str>) -> Option<str> {
+    let found: Option<(Vec<i64>, str)> = .None
+    for tag in tags {
+        if !tag.starts_with("v") { continue }
+        let parts = std.text.split(tag[1..].clone(), ".")
+        if parts.len() != 4 || !parts.all({ part => part != "" && is_whole_number(part) }) { continue }
+        if parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 { continue }
+        let order = [std.text.parse_i64(part) ?? 0 for part in parts]
+        if found is .Some(best) { if !is_later(order, best.0) { continue } }
+        found = .Some((order, tag.clone()))
+    }
+    let best = found?
+    .Some(best.1)
+}
+
+priv fn is_later(one: Vec<i64>, other: Vec<i64>) -> bool {
+    for i in 0..one.len() { if one[i] != other[i] { return one[i] > other[i] } }
+    false
+}
+
+/// Whether a file still says the same, whatever its comments are.
+priv fn still_says(path: str, before: str) -> bool needs { std.sys.Fs } {
+    let now = sys.read_text(path) catch { std.sys.IoError { .. } => return false }
+    if now == before { return true }
+    if !path.ends_with(".yaml") { return store.joined(store.tokens(now)) == store.joined(store.tokens(before)) }
+    let one = projects.yaml.read(now) catch { projects.yaml.Wrong { .. } => return false }
+    let other = projects.yaml.read(before) catch { projects.yaml.Wrong { .. } => return false }
+    projects.yaml.shown(one) == projects.yaml.shown(other)
+}

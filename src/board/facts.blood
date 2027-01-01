@@ -1,0 +1,381 @@
+/// What follows from the rows about a ticket: everything its transitions look at.
+namespace board.facts
+
+/// The transitions that a comment on the merge request leads to, as soon as a model has found it small.
+pub const ON_MERGE_REQUEST: [str; 3] = ["mr-findings", "mr-findings-while-waiting", "mr-findings-half-way"]
+
+/// After these, a blocked ticket is where it was before.
+priv fn only_goes_back(name: str) -> bool { name == "answered" || name == "drop-wanted" || name == "reopen-wanted" }
+
+/// `repositories`: those of the project. A task that doesn't say where it works does so in the first one. None: there is no
+/// such ticket.
+pub fn of(r: board.Rows, ticket: i64, repositories: Vec<str>) -> Option<flow.Facts> {
+    let tickets: Vec<flow.Ticket> = [ticket_of(r, one) for one in r.tickets]
+    let me = 0u64
+    let is_there = false
+    for i in 0..tickets.len() {
+        if tickets[i].id == ticket {
+            me = i
+            is_there = true
+        }
+    }
+    if !is_there { return .None }
+    let f = flow.Facts { ticket: tickets[me].clone(), tickets }
+    let epic = r.epic
+    for one in r.results { if one.ticket == ticket && one.visit == f.ticket.visit && !one.late { f.results.push(result_of(r, one)) } }
+    if f.ticket.question is .Some(number) { asked(r, number, mut f) }
+    for one in r.findings {
+        if !r.is_open(one) { continue }
+        let .Some(its) = r.ticket(one.ticket) else { continue }
+        if its.level == .Task || its.state == .Cancelled { continue }
+        f.findings.push(flow.Finding {
+            id: one.id, ticket: one.ticket, text: "${one.what} (${one.place}): ${one.fix}", lost: is_lost(r, one.event)
+            unsolved: one.is_unsolved(), repository: one.repository.clone()
+        })
+    }
+    for one in r.work { if one.ticket == ticket && one.visit == f.ticket.visit && one.ended.is_none() { f.worker = .Some(one.role.clone()) } }
+    mains(r, mut f)
+    merged(r, if repositories.is_empty() { "" } else { repositories[0] }, mut f)
+    f.merging = r.is_merging
+    if r.merged_by_hand is .Some(by) { f.merged_by_hand = .Some(by.1.clone()) }
+    if f.ticket.level != .Story { interference(r, mut f) }
+    for one in r.passed {
+        if one.ticket != ticket { continue }
+        for its in r.results { if its.id == one.result { f.passed.insert(one.who.clone(), result_of(r, its)) } }
+    }
+    for t in r.tickets {
+        if t.state.is_final() { continue }
+        let is_asked = false
+        for one in r.results { if one.ticket == t.id && one.kind == "cancel" { is_asked = true } }
+        if is_asked { f.cancelling.push(t.id) }
+        // the swarm adds its own merges with a step of the epic
+        if t.level == .Task && r.kind_of(t.id) == .Merge {
+            for m in r.moves { if m.ticket == t.id && m.name == "created" && step_name(r, m.step) == "created" { f.planned_merges.push(t.id) } }
+        }
+    }
+    f.at_once = r.at_once
+    let sizes_known = false
+    if f.ticket.level == .Epic {
+        // what the suite said before the last change of a release was about something else
+        let last: i64 = 0
+        for one in f.tickets { if one.kind == .Change && one.state == .Done { last = std.num.max(last, one.step) } }
+        f.results.retain { one => one.kind != "ci" || one.id > last }
+        sizes_known = requests(r, mut f)
+        f.on_merge_request = approved_there(r)
+        for t in f.tickets { if t.level == .Task && t.state == .Blocked && asks_owner(r, t) { f.asks_you.push(t.id) } }
+        f.merge_begun = f.ticket.state == .Release && (f.worker.is_some() || f.merging)
+        if r.import_first is .Some(first) { if first != epic { f.import_first = .Some(first) } }
+        if f.ticket.state == .Backlog {
+            for one in r.versions {
+                if r.ticket(one.ticket) is .Some(its) { if its.level != .Task { f.written = std.num.max(f.written, one.event) } }
+            }
+        }
+    } else if f.ticket.counts_as() == .ProductReview {
+        f.judgement = judgement(r, f.ticket.entered)
+    }
+    if f.ticket.level == .Task { for t in f.tickets { if is_answered(r, t) { f.answered.push(t.id) } } }
+    if f.ticket.kind == .Merge { if of(r, epic, repositories) is .Some(whole) { f.missing = flow.facts.missing(whole, false) } }
+    f.about = about(r, f)
+    if f.about != 0 {
+        for one in r.answers {
+            if one.ticket != ticket || one.visit != f.ticket.visit || one.about != f.about { continue }
+            for it in one.said { f.answers.insert(it.0.clone(), it.1) }
+        }
+    }
+    if sizes_known { for name in ON_MERGE_REQUEST { f.answers.insert(name.clone(), true) } }
+    f.counts = counts(r, f)
+    // whoever works on it runs the suite again first
+    if f.merge_begun && f.is_half_way() && !f.merging && flow.facts.untested(f).is_some() { f.merge_begun = false }
+    .Some(f)
+}
+
+// ---- parts ----------------------------------------------------------------------------------------------------------
+
+priv fn step_name(r: board.Rows, id: i64) -> str {
+    for one in r.steps { if one.id == id { return one.name.clone() } }
+    ""
+}
+
+/// Whether a finding of this event stands for work that was cancelled.
+priv fn is_lost(r: board.Rows, event: i64) -> bool { step_name(r, event) == "cancel" }
+
+priv fn ticket_of(r: board.Rows, t: board.Ticket) -> flow.Ticket {
+    let version = r.version_of(t.id)
+    let its = flow.Ticket {
+        id: t.id, level: t.level, parent: t.parent, epic: r.epic, state: t.state, came_from: t.came_from, question: t.question
+        visit: t.visit, step: t.step, entered: 0, priority: t.priority ?? 0, from_improvement: t.from_improvement
+        approval: t.approval, turn: t.turn, requires_ci: t.requires_ci, version
+        agreed: r.agreements.contains((t.id, version))
+        rules: r.current(r.rules, t.id), builds_on: r.current(r.builds_on, t.id), covers: r.current(r.covers, t.id), fixes: r.current(r.fixes, t.id)
+    }
+    for m in r.moves {
+        if m.ticket != t.id { continue }
+        if m.target == "blocked" { if m.step == t.step { its.blocked_by = .Some(m.name.clone()) } } else if !only_goes_back(m.name) {
+            its.entered = std.num.max(its.entered, m.step)
+        }
+    }
+    if r.place_of(t.id) is .Some(place) {
+        its.kind = place.kind
+        its.repository = place.repository.clone() ?? ""
+    }
+    its
+}
+
+priv fn result_of(r: board.Rows, one: board.Result) -> flow.Result {
+    let needs_plan = false
+    for its in r.findings { if its.event == one.id && its.needs_plan { needs_plan = true } }
+    flow.Result {
+        id: one.id, kind: one.kind.clone(), version: one.version, role: one.role.clone(), ok: one.ok, sha: one.sha.clone()
+        base: one.base.clone(), text: one.text.clone(), asked: one.asked.clone(), question: one.question, place: one.place.clone(), needs_plan
+    }
+}
+
+/// Who a question was passed on to last.
+priv fn passed_on(r: board.Rows, question: i64) -> Option<str> {
+    let last: Option<str> = .None
+    for one in r.passed_on { if one.question == question { last = .Some(one.to_role.clone()) } }
+    last
+}
+
+/// The question that the ticket waits for, and what came back.
+priv fn asked(r: board.Rows, number: i64, mut f: flow.Facts) {
+    let to = passed_on(r, number)
+    f.passed_on = to.is_some()
+    for one in r.results {
+        if one.id == number {
+            let question = result_of(r, one)
+            if to.is_some() { question.asked = to.clone() }
+            f.question = .Some(move question)
+        }
+        if one.question == .Some(number) { f.replies.push(result_of(r, one)) }
+    }
+}
+
+/// Whether a blocked task waits for your answer, also when it was passed on to you.
+priv fn asks_owner(r: board.Rows, t: flow.Ticket) -> bool {
+    let .Some(number) = t.question else { return false }
+    for one in r.results { if one.id == number { return (passed_on(r, number) ?? one.asked.clone() ?? "") == "owner" } }
+    false
+}
+
+/// Whether the reply to a blocked task was judged to settle the question, and it waits for the worktree.
+priv fn is_answered(r: board.Rows, t: flow.Ticket) -> bool {
+    if t.level != .Task || t.state != .Blocked || t.came_from == .Some(.Ready) { return false }
+    let .Some(number) = t.question else { return false }
+    let last: i64 = 0
+    for one in r.results { if one.question == .Some(number) { last = std.num.max(last, one.id) } }
+    if last == 0 { return false }
+    for one in r.answers {
+        if one.ticket != t.id || one.visit != t.visit || one.about != last { continue }
+        for it in one.said { if it.1 && (only_goes_back(it.0) || it.0 == "import-wanted") { return true } }
+    }
+    false
+}
+
+/// Whether somebody else did this, and not the swarm.
+priv fn is_interference(r: board.Rows, event: i64) -> bool {
+    for one in r.interference { if one.id == event { return true } }
+    false
+}
+
+/// The latest version of main, and those before it from which only this epic's own merges led on.
+priv fn mains(r: board.Rows, mut f: flow.Facts) {
+    let before: Set<str> = Set.new()
+    let is_all_own = true
+    let i = r.mains.len()
+    while i > 0 && is_all_own {
+        i -= 1
+        let v = r.mains[i]
+        if f.main.is_none() { f.main = .Some(v.sha.clone()) }
+        before.insert(v.sha.clone())
+        is_all_own = false
+        for one in r.merged { if one.id == v.id && !one.other_main && !is_interference(r, one.id) { is_all_own = true } }
+    }
+    // nobody else has moved it since the swarm knows about it, so what was there before counts too
+    if is_all_own { for one in r.results { if one.ticket == r.epic && one.base is .Some(base) { before.insert(base.clone()) } } }
+    let latest = f.main.clone() ?? ""
+    f.tested_too = [sha.clone() for sha in before.items_view() if sha != latest]
+    f.tested_too.sort()
+}
+
+/// Which repositories are merged as the epic is now, and which aren't yet. `first`: the project's first one.
+priv fn merged(r: board.Rows, first: str, mut f: flow.Facts) {
+    for one in r.merged {
+        if !f.ever_merged.contains(one.repository) { f.ever_merged.push(one.repository.clone()) }
+        let changed: i64 = 0 // when a task last changed it
+        for m in r.moves {
+            if m.target != "done" { continue }
+            let t = f.at(m.ticket)
+            if t.id != m.ticket || t.level != .Task || !(t.kind is .Work | .Change) { continue }
+            if (if t.repository.is_empty() { first } else { t.repository }) == one.repository { changed = std.num.max(changed, m.step) }
+        }
+        if one.id <= changed { continue }
+        if !f.in_main.contains(one.repository) { f.in_main.push(one.repository.clone()) }
+        let by_hand = if r.merged_by_hand is .Some(by) { by.0 == one.id } else { false }
+        if !by_hand && !is_interference(r, one.id) && !f.in_order.contains(one.repository) { f.in_order.push(one.repository.clone()) }
+    }
+    for t in f.tickets {
+        if t.level != .Task || t.state != .Done || !(t.kind is .Work | .Change) { continue }
+        let name = if t.repository.is_empty() { first } else { t.repository }
+        if !f.in_main.contains(name) && !f.unmerged.contains(name) { f.unmerged.push(name.clone()) }
+    }
+    f.ever_merged.sort()
+    f.in_main.sort()
+    f.in_order.sort()
+    f.unmerged.sort()
+}
+
+/// What is open on the merge request. It says whether a model has found all of its comments small already, maybe in an
+/// earlier visit.
+priv fn requests(r: board.Rows, mut f: flow.Facts) -> bool {
+    for one in r.requests {
+        if one.state != "open" { continue }
+        let is_large = one.size is .Some(.Unclear) | .Some(.Large)
+        if one.kind == "comment" && !is_large {
+            f.requests.push(flow.Request { id: one.id, text: "${one.author}: ${one.text}" })
+            if one.size.is_some() { f.small.push(one.id) }
+        }
+        if one.kind == "review" { f.reviews.push(flow.ChangeReview { id: one.id, author: one.author.clone(), text: one.text.clone(), size: one.size }) }
+        if is_large {
+            f.wanted.push(flow.WantedChange {
+                id: one.id, author: one.author.clone(), text: one.text.clone(), size: one.size ?? .Large
+                asked: one.question.is_some() && one.question == f.ticket.question, decided: one.answered, repository: one.repository.clone()
+            })
+        }
+    }
+    !f.requests.is_empty() && f.small.len() == f.requests.len()
+}
+
+/// An approval there doesn't count any more once the epic was In Progress again, or the CI agent had to fix something.
+/// But the fix can be there and approved before CI has passed with it. Then the approval is about the same commit.
+/// Half way, neither does one from before the last change.
+/// A late CI run counts for that too, unlike any other late result: its fixes are on the branch, and nobody approved them.
+priv fn approved_there(r: board.Rows) -> Option<flow.Result> {
+    let since: i64 = 0
+    for m in r.moves {
+        let is_change = (m.name == "created" || m.name == "merged") && r.kind_of(m.ticket) == .Change
+        if is_change || (m.ticket == r.epic && m.target == "in_progress") { since = std.num.max(since, m.step) }
+    }
+    let last: Option<flow.Result> = .None
+    for one in r.results {
+        if one.ticket != r.epic || one.kind != "approval" || one.place != .Some("merge_request") || one.id <= since { continue }
+        if !is_fixed_after(r, one) { last = .Some(result_of(r, one)) }
+    }
+    last
+}
+
+/// Whether the CI agent fixed something after this approval of the epic, which isn't in the commit that it's about.
+pub fn is_fixed_after(r: board.Rows, approval: board.Result) -> bool {
+    for one in r.results {
+        if one.ticket == approval.ticket && one.kind == "ci" && one.ok == .Some(true) && one.small_fixes > 0 && one.id > approval.id && one.sha != approval.sha {
+            return true
+        }
+    }
+    false
+}
+
+priv fn interference(r: board.Rows, mut f: flow.Facts) {
+    for one in r.interference {
+        if one.ticket != f.ticket.id || (one.question.is_some() && one.question != f.ticket.question) { continue }
+        f.interference.push(flow.Interference {
+            id: one.id, what: one.what.clone(), by: one.who.clone(), commits: one.commits.clone(), asked: one.question.is_some()
+            repository: one.repository.clone()
+        })
+    }
+}
+
+/// The review of the epic since the story was built, unless it came too late or its visit ended without it. That's after a
+/// clash, and after somebody else changed the epic's branch or its merge request.
+priv fn judgement(r: board.Rows, entered: i64) -> Option<flow.Judgement> {
+    let last: i64 = 0
+    for one in r.results {
+        if one.ticket != r.epic || one.kind != "review" || one.role != .Some("product_manager") || one.late || one.id <= entered { continue }
+        let counts = true
+        let next: Option<(i64, str)> = .None
+        for m in r.moves {
+            if m.ticket != r.epic { continue }
+            if m.step > one.visit && m.step < one.id && m.name != "ask" && m.name != "answered" { counts = false }
+            if m.step > one.id && next.is_none() { next = .Some((m.step, m.name.clone())) }
+        }
+        if next is .Some(move_) { if move_.1 == "clash" || move_.1 == "interfered" { counts = false } }
+        if counts { last = one.id }
+    }
+    if last == 0 { return .None }
+    let found: Vec<i64> = []
+    for one in r.findings { if one.event == last && !found.contains(one.ticket) { found.push(one.ticket) } }
+    found.sort()
+    .Some(flow.Judgement { review: last, found })
+}
+
+priv fn about(r: board.Rows, f: flow.Facts) -> i64 {
+    let latest: i64 = 0
+    for one in f.results { if one.kind == "agreement" || one.kind == "reply" { latest = std.num.max(latest, one.id) } }
+    for one in f.replies { latest = std.num.max(latest, one.id) }
+    // no model reads the reviews
+    if f.ticket.level == .Epic { for one in r.requests { if one.kind == "comment" { latest = std.num.max(latest, one.id) } } }
+    latest
+}
+
+priv fn counts(r: board.Rows, f: flow.Facts) -> flow.Counts {
+    let me = f.ticket
+    // an answer starts the count again, and so does somebody new who is asked, or a repository that was merged
+    let start = me.step
+    if me.question is .Some(number) { for one in r.passed_on { if one.question == number { start = std.num.max(start, one.id) } } }
+    if me.level == .Epic { for one in r.merged { start = std.num.max(start, one.id) } }
+    let all = flow.Counts {}
+    for one in f.results {
+        if one.id <= start { continue }
+        match one.kind {
+            "failure" => all.tries += 1
+            "review" => all.tries = 0
+            "check" => all.checks = if one.is_ok() { 0 } else { all.checks + 1 }
+            _ => {}
+        }
+    }
+    if me.state != .InProgress || me.level != .Task { all.checks = 0 }
+    if me.state != .InProgress || me.level == .Story { return all }
+    if me.level == .Epic {
+        if !f.findings.is_empty() { all.follow_ups = follow_ups(r, me.entered) }
+        return all
+    }
+    let answered: i64 = 0
+    let before: i64 = 0 // the visit before this one
+    let failed = false
+    for m in r.moves {
+        if m.ticket != me.id { continue }
+        if m.name == "answered" { answered = std.num.max(answered, m.step) }
+        if m.step < me.visit { before = std.num.max(before, m.step) }
+        if m.step == me.visit && m.name == "merge-failed" { failed = true }
+    }
+    for m in r.moves { if m.ticket == me.id && (m.name == "code-findings" || m.name == "qa-findings") && m.step > answered { all.reviews += 1 } }
+    // it has just come back, and nobody was asked since
+    if me.step == me.visit && failed {
+        for one in r.results { if one.ticket == me.id && one.kind == "failure" && !one.late && one.visit == before { all.merges += 1 } }
+    }
+    all
+}
+
+/// In how many earlier visits of In Progress follow-ups were created, since somebody last decided how it goes on.
+/// Planning again what was lost with a cancelled ticket is no round: nobody found anything.
+priv fn follow_ups(r: board.Rows, entered: i64) -> i64 {
+    let decided: i64 = 0
+    for m in r.moves { if m.ticket == r.epic && (m.name == "answered" || m.name == "findings-accepted") { decided = std.num.max(decided, m.step) } }
+    let rounds: Set<i64> = Set.new()
+    for c in r.moves {
+        if c.name != "created" || c.step >= entered || c.step <= decided || !is_task(r, c.ticket) { continue }
+        let finds = false
+        for x in r.fixes {
+            if x.ticket != c.ticket { continue }
+            for one in r.findings { if one.id == x.number && !is_lost(r, one.event) { finds = true } }
+        }
+        if !finds { continue }
+        let round: i64 = 0
+        for m in r.moves {
+            if m.ticket == r.epic && m.target == "in_progress" && m.step < c.step && !only_goes_back(m.name) { round = std.num.max(round, m.step) }
+        }
+        if round != 0 { rounds.insert(round) }
+    }
+    rounds.len().to_i64()
+}
+
+priv fn is_task(r: board.Rows, id: i64) -> bool { if r.ticket(id) is .Some(t) { t.level == .Task } else { false } }

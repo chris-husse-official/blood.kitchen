@@ -1,0 +1,194 @@
+/// What an import has found, as it's kept until it's saved, and as the settings have it afterwards.
+namespace outer.importing
+
+/// What is kept of an import that has ended well, until it's saved.
+@derive(Eq, Show)
+pub struct Done {
+    /// The same one, however often saving it begins again.
+    pub id: str
+    /// For `#help`.
+    pub text: str
+    pub found: roles.importer.Imported
+    /// Those that fail already, when there are some. Fixing them is its first epic.
+    pub tests: Option<Vec<str>> = .None
+    /// The commit of the settings that its agent began with.
+    pub begun: str
+    /// All that it was tried with.
+    pub repositories: Vec<projects.settings.Repository>
+    /// They're saved, and what you change there from then on stays.
+    pub has_settings: bool = false
+}
+
+pub fn Done.end(d: Done) -> End { .Imported { id: d.id.clone(), text: d.text.clone() } }
+
+pub fn Done.write(d: Done, file: str) needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let f: view roles.importer.Imported = d.found
+    let found = run.json.object([
+        ("check", run.json.text(f.check)), ("verify", run.json.text(f.verify)), ("support", by_name(f.support))
+        ("tools", run.json.object([("base", run.json.text(f.tools.base)), ("setup", run.json.texts(f.tools.setup)), ("caches", by_name(f.tools.caches))]))
+        ("silence", run.json.object([(one.0.clone(), run.json.whole(one.1 * 60)) for one in f.silence])) // in seconds
+        ("requirements", run.json.text(f.requirements)), ("missing", run.json.texts(f.missing)), ("branch_prefix", run.json.maybe(f.branch_prefix))
+        ("has_tests", run.json.flag(f.has_tests)), ("needs", run.json.object([(one.0.clone(), run.json.texts(one.1)) for one in f.needs]))
+    ])
+    let there = run.json.object([
+        ("id", run.json.text(d.id)), ("text", run.json.text(d.text)), ("found", found)
+        ("tests", if d.tests is .Some(tests) { run.json.texts(tests) } else { std.json.Value.Null }), ("settings", run.json.flag(d.has_settings))
+        ("begun", run.json.text(d.begun)), ("repositories", run.json.list([of_repository(one) for one in d.repositories]))
+    ])
+    sys.write_whole(file, std.bytes.of_str(there.encode()), 0o600)?
+}
+
+fn by_name(all: Vec<(str, str)>) -> std.json.Value { run.json.object([(one.0.clone(), run.json.text(one.1)) for one in all]) }
+
+fn of_repository(one: projects.settings.Repository) -> std.json.Value {
+    let its: Vec<(str, std.json.Value)> = [
+        ("name", run.json.text(one.name)), ("address", run.json.text(one.address)), ("branch", run.json.text(one.branch)), ("merge", run.json.text(one.merge.word()))
+    ]
+    if one.needs is .Some(needs) { its.push(("needs", run.json.texts(needs))) }
+    run.json.object(its)
+}
+
+/// None: it isn't there, or nobody can read it, and then the import begins again.
+pub fn done_in(file: str) -> Option<Done> needs { std.sys.Fs } {
+    let text = (sys.maybe_text(file) catch { std.sys.IoError { .. } => return .None }) ?? return .None
+    let there = std.json.Value.parse(text) ?? return .None
+    try { .Some(read(there)?) } catch { run.Lost { .. } => .None }
+}
+
+fn read(there: std.json.Value) -> Done fails { run.Lost } {
+    let f = run.halting.needed(there, "found")?
+    let tools = run.halting.needed(f, "tools")?
+    let repositories: Vec<projects.settings.Repository> = []
+    if roles.json.as_yaml(run.halting.needed(there, "repositories")?) is .List(all) {
+        for one in all { repositories.push(projects.settings.repository_from(one) ?? fail run.Lost { why: "one of the repositories can't be read" }) }
+    }
+    let silence: Vec<(str, i64)> = []
+    for gate in projects.settings.SCRIPTS {
+        let its = run.halting.needed(f, "silence")?
+        silence.push((gate.clone(), (run.halting.number_in(its, gate)? / 60.0).round().to_i64()))
+    }
+    Done {
+        id: run.halting.text_in(there, "id")?
+        text: run.halting.text_in(there, "text")?
+        found: roles.importer.Imported {
+            check: run.halting.text_in(f, "check")?
+            verify: run.halting.text_in(f, "verify")?
+            support: texts_in(f, "support")
+            tools: projects.settings.Tools { base: run.halting.text_in(tools, "base")?, setup: run.halting.texts_in(tools, "setup")?, caches: texts_in(tools, "caches") }
+            silence
+            requirements: run.halting.text_in(f, "requirements")?
+            missing: run.halting.texts_in(f, "missing")?
+            branch_prefix: roles.json.maybe_at(f, "branch_prefix")
+            has_tests: run.halting.flag_in(f, "has_tests")?
+            needs: needs_in(f)
+        }
+        tests: if run.halting.needed(there, "tests")?.is_null() { .None } else { .Some(run.halting.texts_in(there, "tests")?) }
+        begun: run.halting.text_in(there, "begun")?
+        repositories
+        has_settings: run.halting.flag_in(there, "settings")?
+    }
+}
+
+/// Each text of a group with its name.
+fn texts_in(group: std.json.Value, key: str) -> Vec<(str, str)> {
+    let .Some(there) = group.get_view(key) else { return [] }
+    let .Object { keys, values } = there else { return [] }
+    [(keys[i].clone(), values[i].as_str() ?? "") for i in 0..keys.len()]
+}
+
+fn needs_in(group: std.json.Value) -> Vec<(str, Vec<str>)> {
+    let .Some(there) = group.get_view("needs") else { return [] }
+    let .Object { keys, .. } = there else { return [] }
+    [(keys[i].clone(), roles.json.texts_at(there, keys[i])) for i in 0..keys.len()]
+}
+
+// ---- the files of the settings --------------------------------------------------------------------------------------
+
+/// What is in the folder `gates` of the settings, by its name there.
+pub fn gate_files(found: roles.importer.Imported) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    if found.check != "" { all.push((run.CHECK.clone(), "${found.check}\n")) }
+    if found.verify != "" { all.push((run.VERIFY.clone(), "${found.verify}\n")) }
+    let gates: Vec<(str, projects.yaml.Value)> = [(one.0.clone(), projects.yaml.group([("silence_minutes", projects.yaml.Value.Int(one.1))])) for one in found.silence]
+    let caches: Vec<(str, projects.yaml.Value)> = [(one.0.clone(), projects.yaml.Value.Text(one.1.clone())) for one in found.tools.caches]
+    gates.push(("tools", projects.yaml.group([
+        ("base", projects.yaml.Value.Text(found.tools.base.clone())), ("setup", projects.yaml.texts(found.tools.setup)), ("caches", projects.yaml.group(move caches))
+    ])))
+    all.push(("gates.yaml", projects.yaml.written(projects.yaml.group(move gates))))
+    for one in found.support { all.push(("support/${one.0}", one.1.clone())) }
+    all
+}
+
+fn file(name: str, text: str) -> repo.File {
+    repo.File { name: name.clone(), mode: if text.starts_with("#!") { "100755" } else { "100644" }, data: sys.bytes_of(text) }
+}
+
+/// Those in the folder `gates`, by their names there.
+fn gates_among(files: Vec<repo.File>) -> Vec<repo.File> {
+    let begin = "${repo.GATES}/"
+    let all = [repo.File { name: one.name[begin.len()..].clone(), ..one.clone() } for one in files if one.name.starts_with(begin)]
+    all.sort_by { one, other => one.name.cmp(other.name) }
+    all
+}
+
+fn words_in(files: Vec<repo.File>, name: str) -> str {
+    for one in files { if one.name == name { return std.text.from_utf8_lossy(one.data) } }
+    ""
+}
+
+/// The requirements that were found, with each line that was added, changed or removed between `before` and `now`. Done
+/// again with what came of it as `now`, it stays the same.
+pub fn with_changes(found: str, before: str, now: str) -> str {
+    let (old, new) = (lines_of(before), lines_of(now))
+    let lines = [line.clone() for line in lines_of(found) if line == "" || !old.contains(line) || new.contains(line)]
+    let above: Option<str> = .None // the line there that is also here
+    for line in new {
+        if line == "" { continue }
+        if !lines.contains(line) {
+            if old.contains(line) { continue } // it was left out on purpose
+            let at = if above is .Some(its) { (lines.find_index { one => one == its } ?? lines.len() - 1) + 1 } else { lines.len() }
+            lines.insert(at, line.clone()) ?? ()
+        }
+        above = .Some(line.clone())
+    }
+    "${roles.texts.stripped(std.text.join(lines, "\n"))}\n"
+}
+
+fn lines_of(text: str) -> Vec<str> { [line.trim_end().clone() for line in roles.texts.stripped(text).lines()] }
+
+/// Of each of them of which it's known.
+fn needs_of(repositories: Vec<projects.settings.Repository>) -> Map<str, Vec<str>> {
+    let all: Map<str, Vec<str>> = Map.new()
+    for one in repositories { if one.needs is .Some(needs) { all.insert(one.name.clone(), needs.clone()) } }
+    all
+}
+
+/// Those of `more` count.
+fn with_needs(needs: Map<str, Vec<str>>, more: Vec<(str, Vec<str>)>) -> Map<str, Vec<str>> {
+    let all = needs.clone()
+    for one in more { all.insert(one.0.clone(), one.1.clone()) }
+    all
+}
+
+fn first_epic(done: Done, approval: flow.Approval) -> core.WriteEpic {
+    let these = std.text.join(["- $one" for one in done.tests ?? []], "\n")
+    let story = core.StoryText {
+        title: "The tests that fail already"
+        text: "These tests fail in the main branch, before anybody has changed anything:\n\n$these\n\nFind out for each one whether the test or the code is wrong, and put that right."
+        rules: [(1, "All of these tests pass"), (2, "No test is left out, loosened or skipped for it")]
+    }
+    core.WriteEpic {
+        id: "import-${done.id}"
+        title: "Fix the tests that already fail"
+        text: "Some tests failed when the project was imported. As long as they do, nobody can tell whether a change breaks something. So nothing else starts before this is merged or cancelled."
+        stories: [story]
+        source: .Some("the import")
+        approval
+    }
+}
+
+fn long(seconds: f64) -> str {
+    let n = seconds.round().to_i64()
+    if seconds < 90.0 { return "${std.num.max(1, n)} second${if n <= 1 { "" } else { "s" }}" }
+    "${(seconds / 60.0).round().to_i64()} minutes"
+}

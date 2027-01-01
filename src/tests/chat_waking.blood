@@ -1,0 +1,195 @@
+/// Who wakes up by code, who follows what, and the limit on messages between employees.
+namespace tests.chat
+
+fn Talk.followers(t: Talk, where_: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    [one.name.clone() for one in t.ch.followers(t.c, t.place(where_)?)?]
+}
+
+// ---- tags -----------------------------------------------------------------------------------------------------------
+
+test "[R5.4-1] waking: a tag wakes only the tagged" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.says(CODER, "#dev", "@qa-lead, how do you want this tested?")?
+        assert t.awake()? == [QA]
+        assert t.call()?.is_none()
+        let .Some(there) = t.waits(QA)? else { fail core.not_allowed("nobody") }
+        assert !there.by_you && there.must == [message] && there.not_before.is_none()
+        assert t.messages("$message")?[0].woken == [QA]
+    }
+}
+
+test "waking: a tag of yours wakes without a call" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#general", "@dev-lead and @coder, look")?
+        assert t.awake()? == [LEAD, CODER]
+        for one in t.sessions()? { assert one.by_you }
+        assert t.call()?.is_none()
+    }
+}
+
+test "waking: nobody is woken by their own message" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.says(CODER, "#dev", "I am @coder")?
+        let _ = t.says(LEAD, "#dev", "@human, it's done")?
+        assert t.awake()?.is_empty() && t.call()?.is_none()
+    }
+}
+
+test "waking: your instructions wake nobody" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#instructions", "Use British English")?
+        let _ = t.you("#instructions", "@coder writes the tests first")?
+        assert t.awake()?.is_empty() && t.call()?.is_none()
+    }
+}
+
+test "[R3.5-2] waking: a reaction wakes nobody and doesn't count" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_limit(3))?
+        defer t.close()
+        let thread = t.says(CODER, "#dev", "@qa-lead, it's done")?
+        let run = t.session(QA)?
+        t.ends(run, .HandedIn)?
+        for (author, emoji) in [(chat.HUMAN, "👍"), (LEAD, "👍"), (LEAD, "🎉"), (PM, "👍")] { t.reacts(author, thread, emoji)? }
+        assert t.awake()?.is_empty() && t.call()?.is_none()
+        let _ = t.says(LEAD, "$thread", "@coder, thanks")?
+        assert t.awake()? == [CODER]
+    }
+}
+
+// ---- followers ------------------------------------------------------------------------------------------------------
+
+test "[R3.2-1] waking: an employee follows its own channels" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        assert t.followers("#dev")? == [LEAD, CODER]
+        assert t.followers("#product")? == [PM]
+        assert t.followers("#general")? == [PM, LEAD, CODER, QA]
+        let _ = t.you("#dev", "Something about the build")?
+        let asked = t.says(PM, "#general", "@coder, can you look?")?
+        assert t.new_for(CODER)? == ["Something about the build", "@coder, can you look?"]
+        let _ = t.says(LEAD, "$asked", "@product-manager, I can")?
+        assert t.new_for(PM)? == ["@product-manager, I can"] // it has nothing from #dev
+    }
+}
+
+test "[R3.2-3][R5.1-2] waking: a tag brings an employee into a thread" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#product", "A wish")?
+        assert t.followers("$thread")? == [PM]
+        let _ = t.says(PM, "$thread", "@coder, is that hard to build?")?
+        assert t.followers("$thread")? == [PM, CODER]
+        assert t.new_for(CODER)? == ["A wish", "@coder, is that hard to build?"]
+        let run = t.session(CODER)?
+        t.ends(run, .HandedIn)?
+        let _ = t.says(LEAD, "$thread", "I think so")? // writing there does it too
+        assert t.followers("$thread")? == [PM, LEAD, CODER]
+        let _ = t.you("#product", "Another wish")?
+        let more = t.you("#product", "One more")?
+        assert t.followers("$more")? == [PM]
+        let _ = t.you("#dev", "@coder, tell me")?
+        assert t.new_for(CODER)? == ["I think so", "@coder, tell me"]
+    }
+}
+
+test "waking: who follows a ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        assert t.followers("ticket")?.is_empty()
+        let _ = t.takes(t.task, core.CODER, CODER)?
+        assert t.followers("ticket")? == [CODER]
+        let _ = t.says(QA, "ticket", "How will it be tested?")?
+        let _ = t.you("ticket", "@dev-lead, please help")?
+        assert t.followers("ticket")? == [LEAD, CODER, QA]
+        t.c.store.transaction() { db => db.change("UPDATE work SET ended = (SELECT max(id) FROM event)", [])? }?
+        assert t.followers("ticket")? == [LEAD, QA]
+    }
+}
+
+/// It was renamed or removed while messages waited for it.
+test "waking: an employee who is gone is never woken" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "@coder, how is it going?")?
+        let _ = t.says(CODER, "$thread", "Well. What do you think?")?
+        let _ = t.says(LEAD, "$thread", "@coder, me too")?
+        let channels: Vec<(str, Vec<str>)> = [("product", [PM.clone()]), ("dev", [LEAD.clone(), ADA.clone()])]
+        t.starts_with(another_team([CODER.clone()], [(ADA.clone(), core.CODER.clone())], channels))?
+        assert t.awake()?.is_empty()
+        assert t.followers("$thread")? == [LEAD, ADA]
+        assert [one.author.clone() for one in t.messages("$thread")?] == [chat.HUMAN, CODER, LEAD]
+        let .Some(there) = t.call()? else { fail core.not_allowed("nothing waits") } // what it wrote waits like everything else
+        assert [one.author.clone() for one in there.messages] == [CODER]
+        let _ = t.a_call(.HandedIn, [])?
+        let _ = t.says(LEAD, "$thread", "@ada, then you")?
+        assert t.awake()? == [ADA]
+    }
+}
+
+// ---- the limit ------------------------------------------------------------------------------------------------------
+
+test "waking: at the limit nobody is woken until you write" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_limit(3))?
+        defer t.close()
+        let thread = t.says(LEAD, "#dev", "What about the cache?")?
+        let _ = t.says(CODER, "$thread", "It's slow")?
+        let running = t.call_starts()?
+        let _ = t.says(LEAD, "$thread", "@coder, make it faster")?
+        t.call_ends(running, .HandedIn, [(thread, [CODER.clone()])])?
+        let _ = t.says(LEAD, "$thread", "And smaller")?
+        assert t.awake()?.is_empty() && t.call()?.is_none()
+        assert chat.waking.at_the_limit(t.c.store.db, t.ch.team, t.place("$thread")?)?
+        let _ = t.says(LEAD, "#dev", "@coder, and something else")? // other threads go on
+        assert t.new_for(CODER)? == ["@coder, and something else"]
+        let run = t.session(CODER)?
+        t.ends(run, .HandedIn)?
+        let _ = t.you("$thread", "@qa-lead, what do you say?")?
+        assert t.awake()? == [CODER, QA] // the tag that waited wakes up now
+        let .Some(there) = t.waits(CODER)? else { fail core.not_allowed("nobody") }
+        assert there.must.len() == 1 && there.messages.len() == 4
+    }
+}
+
+/// Nobody can write there any more, so nothing lets it go on.
+test "waking: a thread at the limit in a channel that is gone isn't listed" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_limit(3))?
+        defer t.close()
+        let threads: Vec<i64> = []
+        for channel in ["#dev", "#general"] { threads.push(t.says(LEAD, channel, "One")?) }
+        for thread in threads { for text in ["Two", "Three"] { let _ = t.says(CODER, "$thread", text)? } }
+        let stopped = [one.thread for one in chat.waking.stopped(t.c.store.db, t.ch.team)?]
+        assert stopped == [.Some(threads[1]), .Some(threads[0])]
+        let roles = [(one.name.clone(), one.role.clone()) for one in small_team().members]
+        t.starts_with(chat.Team.of(roles, [("product", [PM.clone()])], 3))?
+        assert [one.thread for one in chat.waking.stopped(t.c.store.db, t.ch.team)?] == [.Some(threads[1])]
+    }
+}
+
+test "waking: a running session may still post at the limit" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_limit(3))?
+        defer t.close()
+        let thread = t.says(LEAD, "#dev", "@coder, look")?
+        let run = t.session(CODER)?
+        for text in ["One", "Two", "@dev-lead, three"] { let _ = t.says_in(run, CODER, "$thread", text)? }
+        assert t.awake()?.is_empty()
+        t.ends(run, .HandedIn)?
+        let _ = t.you("$thread", "@coder, go on")?
+        assert t.awake()? == [LEAD, CODER]
+    }
+}

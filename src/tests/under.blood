@@ -1,0 +1,708 @@
+/// A swarm that a test moves on by itself, one look of the loop after the other, on the project of `tests.swarms`. So it knows
+/// when nothing happens any more, can say in between what you, the product manager and a model would have said, and can move
+/// the clock. The loop has a thread of its own, which does what the test asks for.
+namespace tests.under
+
+const PATIENCE: i64 = 40000 // ms that something may take, also when other tests share the machine
+const WAIT: i64 = 200 // ms at most between two looks while something runs
+
+pub const HAND_IN: str = tests.swarms.HAND_IN
+pub const APPROVE: str = "swarm review --text Fine"
+/// Until `lets_go`.
+pub const HOLD: str = "touch \"$$SCRIPTED/held\"; while [ ! -e \"$$SCRIPTED/go\" ]; do sleep 0.02; done"
+
+/// All that a test provides, and then `Time`.
+pub bundle Ground = { tests.swarms.Ground }
+
+pub bundle Needed = { tests.swarms.Needed, std.sim.ClockCtrl, hub.token.Gh, tests.hub_git.Git }
+
+/// What the thread of the loop is asked for.
+pub enum Ask {
+    Opens
+    Closes
+    /// One look.
+    Looks
+    /// An epic that waits for your yes, with its stories.
+    Writes { text: str, stories: Vec<core.StoryText> }
+    /// You say yes to it.
+    Agrees(i64)
+    /// One that is Ready.
+    Starts(i64)
+    Plans { story: i64, tasks: Vec<core.TaskPlan> }
+    Hands(core.Input)
+    /// What you, a coder and so on have to answer now: `made` are the tickets that wait for you.
+    Yours
+    /// `made`: how many sessions wait, runs and work go on, merges are being sent, and epics have a worktree.
+    Counts
+    /// An employee writes in the chat.
+    Posts { author: str, place: core.Place, text: str, replaces: Option<i64> = .None }
+    /// You're told something.
+    Tells(core.Told)
+    /// Main is fetched.
+    Syncs
+}
+
+pub struct Answer {
+    /// Something runs.
+    pub works: bool = false
+    /// The numbers of what was made.
+    pub made: Vec<i64> = []
+    pub wrong: str = ""
+}
+
+pub struct Under { pub t: tests.swarms.There, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>, wakes: sys.Stop }
+
+/// In a folder of its own. It begins with `runs`.
+pub fn there(root: str, how: tests.swarms.How) -> Under needs { Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    of(tests.swarms.there(root, how)?)
+}
+
+/// With one that is there already.
+pub fn of(t: tests.swarms.There) -> Under needs { sys.Linux } {
+    Under { t: t.clone(), asks: std.sync.Channel.unbounded<Ask>(), answers: std.sync.Channel.unbounded<Answer>(), wakes: sys.Stop.new() }
+}
+
+pub fn Under.close(move u: Under) needs { sys.Linux } {
+    let Under { asks, answers, wakes, .. } = move u
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    wakes.close()
+}
+
+/// The swarm runs, and at the end nothing may have gone wrong.
+@inline
+pub fn Under.runs(u: Under, work: () -> () from {}) needs { Needed, std.tasks.Tasks } {
+    scope {
+        let github = fork { u.is_github() }
+        let its = fork { u.does_all() }
+        u.opens()
+        work()
+        let wrong = u.all("SELECT ticket, transition, assumption FROM refusal")
+        wrong.append_cloned(u.t.said().filter({ line => line.contains("has a bug") }))
+        if !wrong.is_empty() { u.t.has_failed(std.text.join(wrong, "\n")) }
+        u.closes()
+        std.sync.Channel.close(u.asks)
+        its.join_ok()
+        tests.hub_fake.tell() { mut f => f.is_over = true }
+        github.join_ok()
+    }
+}
+
+// ---- what the test does ---------------------------------------------------------------------------------------------
+
+pub fn Under.asks_for(u: Under, what: Ask) -> Answer needs { Needed } {
+    let _ = u.asks.send(what.clone())
+    let answer = u.answers.recv() ?? Answer { wrong: "the thread of the loop has ended" }
+    if !answer.wrong.is_empty() { u.t.has_failed(answer.wrong) }
+    answer
+}
+
+pub fn Under.opens(u: Under) needs { Needed } {
+    while sys.exists("${u.t.root}/github") && !sys.exists("${u.t.root}/github/port") { run.rests(5) }
+    let _ = u.asks_for(.Opens)
+}
+
+/// Why it doesn't start, or empty.
+pub fn Under.stays_out(u: Under) -> str needs { Needed } {
+    let _ = u.asks.send(.Opens)
+    (u.answers.recv() ?? Answer { wrong: "the thread of the loop has ended" }).wrong.clone()
+}
+
+/// `PATH`, as it was before the threads began.
+priv fn Under.path(u: Under) -> str { if u.t.variables.find({ one => one.0 == "PATH" }) is .Some(one) { one.1.clone() } else { "" } }
+
+fn Under.is_github(u: Under) needs { tests.hub_fake.Held, tests.hub_git.Git, lite.sign.Openssl, sys.Processes, sys.Linux, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    answers_for_github(u.t, u.path())
+}
+
+/// The thread that answers for GitHub, when the project is there, until the fake one is over. `path`: of its Git.
+pub fn answers_for_github(t: tests.swarms.There, path: str) needs {
+    tests.hub_fake.Held, lite.sign.Openssl, sys.Processes, sys.Linux, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll
+} {
+    if !sys.exists("${t.root}/github") { return }
+    tests.hub_fake.tell() { mut f => f.follows_all() }
+    let server = lite.serve.open() catch { std.sys.IoError { .. } => return }
+    defer server.close()
+    sys.write("${t.root}/github/port", std.bytes.of_str("${server.port}")) ?? ()
+    provide { tests.hub_git.Git.Real(t.project.path, path) } { tests.hub_there.serves_all(server) }
+}
+
+pub fn Under.closes(u: Under) needs { Needed } { let _ = u.asks_for(.Closes) }
+
+/// The same. `meanwhile` is done after a moment, and it can't have closed before that.
+pub fn Under.closes_after(u: Under, meanwhile: () -> () from {}) needs { Needed } {
+    let _ = u.asks.send(.Closes)
+    run.rests(300)
+    if u.answers.try_recv() is .Ok(_) { u.t.has_failed("it closed already") }
+    meanwhile()
+    let _ = u.answers.recv() ?? Answer {}
+}
+
+/// It's closed, and the next start doesn't work. Why.
+pub fn Under.cannot_open(u: Under) -> str needs { Needed } {
+    let _ = u.asks.send(.Opens)
+    (u.answers.recv() ?? Answer {}).wrong
+}
+
+pub fn Under.starts_again(u: Under) needs { Needed } {
+    u.closes()
+    u.opens()
+}
+
+/// One look. Whether something runs.
+pub fn Under.looks(u: Under) -> bool needs { Needed } { u.asks_for(.Looks).works }
+
+/// One look that stays somewhere (`stays_at`). `meanwhile` is done before it goes on.
+pub fn Under.looks_while(u: Under, meanwhile: () -> () from {}) needs { Needed } {
+    let _ = u.asks.send(.Looks)
+    let begun = std.sys.Clock.now()
+    while !sys.exists("${u.t.root}/held") && std.sys.Clock.now() - begun < PATIENCE.to_u64() * 1000000 { run.rests(10) }
+    if !sys.exists("${u.t.root}/held") { u.t.has_failed("it never came there") }
+    meanwhile()
+    u.goes_on()
+    let _ = u.answers.recv() ?? Answer {}
+}
+
+/// Until this is so. `ms`: that it may take.
+pub fn Under.until(u: Under, ms: i64 = PATIENCE, is_so: () -> bool from {}) needs { Needed } {
+    let begun = std.sys.Clock.now()
+    while !is_so() {
+        if std.sys.Clock.now() - begun > ms.to_u64() * 1000000 { u.t.has_failed("it didn't happen in time") }
+        if !u.looks() { run.rests(10) }
+    }
+}
+
+/// Until nothing runs.
+pub fn Under.until_quiet(u: Under) needs { Needed } { u.until() { !u.looks() } }
+
+pub fn Under.until_done(u: Under, tasks: Vec<i64>, ms: i64 = PATIENCE) needs { Needed } { u.until(ms) { tasks.all { one => u.state(one) == "done" } } }
+
+/// Until a query finds something.
+pub fn Under.until_some(u: Under, sql: str) needs { Needed } { u.until() { !u.all(sql).is_empty() } }
+
+/// Also for whoever goes on with it in another program (`tests.life`).
+pub fn Under.moves_clock(u: Under, minutes: i64) needs { std.sim.ClockCtrl, std.sys.Fs } {
+    std.sim.ClockCtrl.advance((minutes * 60000000000).to_u64())
+    sys.write("${u.t.root}/ahead", std.bytes.of_str("${std.sim.ClockCtrl.now_ns()}")) ?? ()
+}
+
+/// What each role does in a ticket.
+pub fn with(scripts: Vec<(str, str)>) -> str {
+    "What to build\n\n${std.text.join(["```script ${one.0}\n${one.1}\n```" for one in scripts], "\n\n")}\n"
+}
+
+pub fn story(text: str) -> core.StoryText { core.StoryText { title: "A story", text: text.clone(), rules: [(1, "It works")] } }
+
+/// An epic in Backlog that waits for your yes, with one story and its rule. Its number.
+pub fn Under.written(u: Under, text: str = "What it's for", its: str = "What it does") -> i64 needs { Needed } {
+    u.asks_for(.Writes { text: text.clone(), stories: [story(its)] }).made[0]
+}
+
+/// The same in Ready.
+pub fn Under.agreed(u: Under, text: str = "What it's for", its: str = "What it does") -> i64 needs { Needed } {
+    let epic = u.written(text, its)
+    let _ = u.asks_for(.Agrees(epic))
+    epic
+}
+
+/// The repository of a task that names none. A project with gates of its own has several.
+fn Under.first_place(u: Under) -> str needs { sys.Linux } { if sys.exists(std.path.join(u.t.home.settings(), "gates")) { "shop" } else { "" } }
+
+/// Tasks of an epic that has begun, each with what its roles do. Those that it made are chained if `chained`. Its number.
+/// `places`: the repository of each task, when there are several.
+pub fn Under.epic_of(u: Under, tasks: Vec<Vec<(str, str)>>, chained: bool = false, text: str = "What it's for", places: Vec<str> = []) -> i64 needs { Needed } {
+    let epic = u.agreed(text)
+    let _ = u.asks_for(.Starts(epic))
+    let plans: Vec<core.TaskPlan> = []
+    let first = u.first_place()
+    for i in 0..tasks.len() {
+        plans.push(core.TaskPlan { title: "Task $i", text: with(tasks[i]), covers: [1], after: if chained && i > 0 { [i.to_i64() - 1] } else { [] }, repository: places.get_cloned(i) ?? first.clone() })
+    }
+    if !plans.is_empty() { let _ = u.asks_for(.Plans { story: u.story_of(epic), tasks: plans }) }
+    epic
+}
+
+/// Each of these is what a coder does.
+pub fn Under.epic(u: Under, coders: Vec<str>, chained: bool = false) -> i64 needs { Needed } {
+    u.epic_of([[("coder", one.clone())] for one in coders], chained)
+}
+
+/// The same, each in this repository, and one after the other.
+pub fn Under.epic_in(u: Under, coders: Vec<(str, str)>, text: str = "What it's for") -> i64 needs { Needed } {
+    u.epic_of([[("coder", one.1.clone())] for one in coders], true, text, [one.0.clone() for one in coders])
+}
+
+/// The only task of an epic where a coder does this.
+pub fn Under.task(u: Under, coder: str) -> i64 needs { Needed } { u.task_of([("coder", coder.clone())]) }
+
+pub fn Under.task_of(u: Under, scripts: Vec<(str, str)>) -> i64 needs { Needed } { u.tasks(u.epic_of([scripts.clone()]))[0] }
+
+pub fn Under.story_of(u: Under, epic: i64) -> i64 needs { Needed } { number(u.one("SELECT id FROM ticket WHERE parent = $epic AND level = 'story'")) }
+
+pub fn Under.cancels(u: Under, epic: i64) needs { Needed } { let _ = u.asks_for(.Hands(.Cancel(core.Cancel { id: outer.requests.random(), ticket: epic }))) }
+
+pub fn Under.reorders(u: Under, epics: Vec<i64>) needs { Needed } { let _ = u.asks_for(.Hands(.Reorder(core.Reorder { id: outer.requests.random(), epics: epics.clone() }))) }
+
+/// In the chat, as `swarmcafe chat write` does.
+pub fn Under.you(u: Under, place: str, text: str) needs { Needed } { u.t.you(place, text) }
+
+/// What this role does for a ticket, without anything about it in the ticket's text.
+pub fn Under.script(u: Under, role: str, ticket: i64, lines: str) needs { Needed } {
+    for one in [u.t.home.caches(), u.t.home.ci_caches()] { sys.write(std.path.join(one, "scripted/script-$ticket-$role"), std.bytes.of_str(lines)) ?? () }
+}
+
+/// Somebody waits with `HOLD`.
+pub fn Under.until_held(u: Under) needs { Needed } { u.until() { u.beside("held").any({ one => sys.exists(one) }) } }
+
+/// Beside the scripted agents of the project, and the ones that answer questions to a model.
+pub fn Under.beside(u: Under, name: str) -> Vec<str> { [std.path.join(u.t.home.caches(), "scripted/$name"), std.path.join(u.t.home.of.trials(), "cache/scripted/$name")] }
+
+/// It goes on, and nobody waits from now on.
+pub fn Under.lets_go(u: Under) needs { Needed } { for one in u.beside("go") { sys.write(one, []) ?? () } }
+
+/// The swarm goes on as a program of its own, which is killed at this point. Then nothing runs until `opens`.
+pub fn Under.is_killed_at(u: Under, point: str) needs { Needed } {
+    u.closes()
+    for name in sys.names_in(u.t.root) ?? [] { if name.starts_with("broke-") { sys.remove_file(std.path.join(u.t.root, name)) ?? () } }
+    let how = u.t.is_killed_at(point) catch { std.sys.IoError { path, kind } => {
+        u.t.has_failed("$path: $kind")
+        0
+    } }
+    if how != -sys.KILL { u.t.has_failed("it wasn't killed at $point, but ended with $how") }
+}
+
+/// It's killed when a coder has made this file, and that one goes on.
+pub fn Under.is_killed_after(u: Under, file: str) needs { Needed } { u.is_killed_once(PATIENCE) { u.begun(file) > 0 } }
+
+/// It goes on as a program of its own, and is killed once this is so. Nobody looks here meanwhile.
+pub fn Under.is_killed_once(u: Under, ms: i64, is_so: () -> bool from {}) needs { Needed } {
+    u.closes()
+    let its = u.t.unwatched() catch { std.sys.IoError { path, kind } => return u.t.has_failed("$path: $kind") }
+    let left = ms
+    while !is_so() {
+        if left <= 0 { u.t.has_failed("it didn't happen in time") }
+        run.rests(10)
+        left -= 10
+    }
+    its.signals(sys.KILL)
+    let how = its.ends()
+    if how != -sys.KILL { u.t.has_failed("it wasn't killed, but ended with $how") }
+}
+
+// ---- what there is --------------------------------------------------------------------------------------------------
+
+pub fn number(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+
+pub fn Under.all(u: Under, sql: str) -> Vec<str> needs { Needed } { u.t.all(sql) }
+
+pub fn Under.one(u: Under, sql: str) -> str needs { Needed } { u.t.one(sql) }
+
+pub fn Under.state(u: Under, ticket: i64) -> str needs { Needed } { u.t.state(ticket) }
+
+pub fn Under.states(u: Under, tickets: Vec<i64>) -> Vec<str> needs { Needed } { [u.t.state(one) for one in tickets] }
+
+pub fn Under.tasks(u: Under, epic: i64) -> Vec<i64> needs { Needed } { [number(one) for one in u.all("SELECT id FROM ticket WHERE epic = $epic AND level = 'task' ORDER BY id")] }
+
+/// Whether each was ok, and its text: `0|why`.
+pub fn Under.results(u: Under, ticket: i64, kind: str) -> Vec<str> needs { Needed } {
+    u.all("SELECT ok, coalesce(output, text) FROM result WHERE ticket = $ticket AND kind = '$kind' ORDER BY id")
+}
+
+/// How the runs of this role ended. Empty: it goes on.
+pub fn Under.ends(u: Under, ticket: i64, role: str = "coder") -> Vec<str> needs { Needed } {
+    u.all("SELECT coalesce(how, '') FROM run WHERE ticket = $ticket AND role = '$role' ORDER BY id")
+}
+
+/// The gate runs of this ticket: whether they passed.
+pub fn Under.gates(u: Under, ticket: i64, gate: str = "check") -> Vec<str> needs { Needed } { u.all("SELECT ok FROM gate_run WHERE ticket = $ticket AND gate = '$gate' ORDER BY id") }
+
+/// The transitions that it took.
+pub fn Under.moves(u: Under, ticket: i64) -> Vec<str> needs { Needed } { u.all("SELECT name FROM move WHERE ticket = $ticket ORDER BY step") }
+
+/// The files of its runs, the first one first.
+pub fn Under.files_of(u: Under, ticket: i64, role: str = "coder") -> Vec<str> needs { Needed } { u.all("SELECT file FROM run WHERE ticket = $ticket AND role = '$role' ORDER BY id") }
+
+/// What the agent was told in each turn of its last run.
+pub fn Under.requests(u: Under, ticket: i64, role: str = "coder") -> Vec<str> needs { Needed } { asked_in(last(u.files_of(ticket, role))) }
+
+/// What the commands of its last run printed.
+pub fn Under.heard(u: Under, ticket: i64, role: str = "coder") -> str needs { Needed } { printed_in(last(u.files_of(ticket, role))) }
+
+pub fn last(all: Vec<str>) -> str { if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+pub fn asked_in(file: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for line in (sys.read_text(file) ?? "").lines() {
+        let one = std.json.Value.parse(line) ?? continue
+        if run.record.word(one, "method") != "session/prompt" { continue }
+        let text = one.get("params") ?? .Null
+        all.push(std.text.join([run.record.word(part, "text") for part in tests.running.parts(text)], ""))
+    }
+    all
+}
+
+pub fn printed_in(file: str) -> str needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for line in (sys.read_text(file) ?? "").lines() {
+        let one = std.json.Value.parse(line) ?? continue
+        if run.record.word(one, "method") != "session/update" { continue }
+        let content = ((one.get("params") ?? .Null).get("update") ?? .Null).get("content") ?? .Null
+        all.push(run.record.word(content, "text"))
+    }
+    std.text.join(all, "")
+}
+
+// ---- the chat -------------------------------------------------------------------------------------------------------
+
+/// `author|text` of all messages there, the first one first. `place` is as for `you`.
+pub fn Under.said_at(u: Under, place: str) -> Vec<str> needs { Needed } {
+    let name = place.strip_prefix("#") catch { NotFound { .. } => return u.all("SELECT author, text FROM chat_message WHERE id = $place OR thread = $place ORDER BY id") }
+    let number: Option<i64> = try std.num.parse_i64(name)
+    u.all("SELECT author, text FROM chat_message WHERE ${if number.is_some() { "ticket = $name" } else { "channel = '$name'" }} ORDER BY id")
+}
+
+/// The runs in which this employee was woken up in the chat.
+pub fn Under.sessions(u: Under, employee: str) -> Vec<str> needs { Needed } { u.all("SELECT id FROM run WHERE chat = 'session' AND employee = '$employee' ORDER BY id") }
+
+/// What the agent of this run was told in each turn.
+pub fn Under.told_in(u: Under, its: str) -> Vec<str> needs { Needed } { asked_in(u.one("SELECT file FROM run WHERE id = $its")) }
+
+pub fn Under.heard_in(u: Under, its: str) -> str needs { Needed } { printed_in(u.one("SELECT file FROM run WHERE id = $its")) }
+
+/// What this employee was told first in its last session.
+pub fn Under.last_request(u: Under, employee: str = "Pam") -> str needs { Needed } { u.told_in(last(u.sessions(employee)))[0].clone() }
+
+/// The thread that you began first.
+pub fn Under.thread(u: Under) -> str needs { Needed } { u.one("SELECT min(id) FROM chat_message") }
+
+pub fn Under.epics(u: Under) -> Vec<i64> needs { Needed } { [number(one) for one in u.all("SELECT id FROM ticket WHERE level = 'epic' ORDER BY id")] }
+
+/// An employee writes this. The message's number.
+pub fn Under.posts(u: Under, author: str, text: str, place: core.Place) -> i64 needs { Needed } { u.asks_for(.Posts { author: author.clone(), place: place.clone(), text: text.clone() }).made[0] }
+
+/// The same instead of a message of its own.
+pub fn Under.corrects(u: Under, author: str, text: str, place: core.Place, wrong: i64) -> i64 needs { Needed } {
+    u.asks_for(.Posts { author: author.clone(), place: place.clone(), text: text.clone(), replaces: .Some(wrong) }).made[0]
+}
+
+/// So many tries of something that fails.
+pub fn Under.tries_again(u: Under, times: i64 = 3) needs { Needed } {
+    for _ in 0..times {
+        u.until_quiet()
+        u.moves_clock(6)
+    }
+}
+
+/// What Git says about the central copy.
+pub fn Under.git(u: Under, words: Vec<str>) -> str needs { Needed } {
+    let all: Vec<str> = ["--git-dir=${u.t.home.repo()}"]
+    all.append_cloned(words)
+    u.t.project.git(all)
+}
+
+/// The commits of the epic, the first one first.
+pub fn Under.built(u: Under, epic: i64) -> Vec<str> needs { Needed } { u.git(["log", "--reverse", "--format=%H", "origin/main..swarm/epic-$epic"]).lines() }
+
+pub fn Under.files(u: Under, commit: str) -> Vec<str> needs { Needed } { u.git(["ls-tree", "-r", "--name-only", commit.clone()]).lines() }
+
+/// The last one of this task that passed check.
+pub fn Under.commit_of(u: Under, task: i64) -> str needs { Needed } { u.one("SELECT sha FROM result WHERE ticket = $task AND kind = 'check' AND ok = 1 ORDER BY id DESC LIMIT 1") }
+
+/// The tasks that a coder was started for, in this order.
+pub fn Under.coders(u: Under) -> Vec<i64> needs { Needed } { [number(one) for one in u.all("SELECT ticket FROM run WHERE role = 'coder' ORDER BY id")] }
+
+/// How many worktrees have a file with this name in the repository.
+pub fn Under.begun(u: Under, name: str = "begun") -> u64 needs { Needed } {
+    let found: u64 = 0
+    for epic in sys.names_in(u.t.home.worktrees()) ?? [] {
+        for one in sys.names_in(std.path.join(u.t.home.worktrees(), epic)) ?? [] {
+            if sys.exists(std.path.join(u.t.home.worktrees(), "$epic/$one/$name")) { found += 1 }
+        }
+    }
+    found
+}
+
+/// Where the stand-in for Docker keeps what it knows.
+pub fn Under.docker(u: Under) -> str { "${u.t.root}/docker" }
+
+/// In the folder of all that is Git's here, for shell commands. What they print.
+pub fn Under.shell(u: Under, script: str) -> str needs { Needed } {
+    let who: Vec<(str, str)> = []
+    for role in ["AUTHOR", "COMMITTER"] { for what in ["NAME", "EMAIL"] { who.push(("GIT_${role}_$what", "bob@example.com")) } }
+    who.append_cloned([("GIT_DIR", u.t.home.repo()), ("GIT_INDEX_FILE", "${u.t.root}/index")])
+    let done = tests.project.ran(sys.Command { words: ["sh", "-ec", script.clone()], variables: run.machine.with(u.t.variables, who) })
+    if done.code != 0 { u.t.has_failed("$script: ${std.text.from_utf8_lossy(done.out)}") }
+    std.text.trim(std.text.from_utf8_lossy(done.out)).clone()
+}
+
+/// Somebody else's commit on the epic's branch, made without its worktree: this file is like check.sh.
+pub fn Under.is_moved(u: Under, epic: i64, name: str) needs { Needed } {
+    let _ = u.shell("tip=$$(git rev-parse swarm/epic-$epic); git read-tree $$tip; git update-index --add --cacheinfo 100644,$$(git rev-parse $$tip:check.sh),$name; git update-ref refs/heads/swarm/epic-$epic $$(git commit-tree $$(git write-tree) -p $$tip -m 'Add $name') $$tip")
+}
+
+/// The marks of what still runs in containers.
+pub fn Under.left(u: Under) -> Vec<str> needs { Needed } { [one.1.clone() for one in run.machine.marked(u.t.home.of.folder(), true)] }
+
+/// Docker says nothing any more, and all containers are gone. Or it's there again.
+pub fn Under.breaks_docker(u: Under, is_so: bool) needs { Needed } {
+    tests.local.breaks(u.docker(), is_so)
+    if is_so { let _ = tests.local.all_die(u.docker()) }
+}
+
+/// The names of those that there ever were and that begin so.
+pub fn Under.containers(u: Under, begins: str) -> Vec<str> needs { Needed } { tests.local.begun(u.docker()).filter { one => one.starts_with(begins) } }
+
+/// What Git says when nobody answers.
+const NOBODY: str = "fatal: unable to access the remote: Could not resolve host"
+
+/// From now on, what the swarm asks Git's remotes can fail.
+pub fn Under.puts_git(u: Under) needs { Needed } {
+    let fails = "${u.t.root}/git-fails"
+    let script = "#!/bin/sh
+real() { ( IFS=:; for one in $$PATH; do if [ \"$$one\" != '${u.t.root}/ssh' ] && [ -x \"$$one/git\" ]; then exec \"$$one/git\" \"$$@\"; fi; done ) }
+for one; do case $$one in push|fetch|ls-remote)
+    if [ -e '$fails-at-'$$one ]; then mv '$fails-at-'$$one '$fails'; fi
+    if why=$$(cat '$fails' 2>/dev/null); then echo \"$$why\" >&2; exit 128; fi;;
+esac; done
+real \"$$@\"
+"
+    sys.write_new("${u.t.root}/ssh/git", std.bytes.of_str(script), 0o755) ?? ()
+}
+
+/// Nothing works with the remotes, until `git_works`. `begins`: ` at push` is from the next push on.
+pub fn Under.git_fails(u: Under, begins: str = "", why: str = NOBODY) needs { Needed } {
+    let new = "${u.t.root}/new-failure"
+    sys.write(new, std.bytes.of_str("$why\n")) ?? ()
+    std.sys.Fs.rename(new, "${u.t.root}/git-fails${begins.replace(" ", "-")}") ?? () // nobody reads half of it
+}
+
+pub fn Under.is_git_failing(u: Under) -> bool needs { Needed } { sys.exists("${u.t.root}/git-fails") }
+
+pub fn Under.git_works(u: Under) needs { Needed } { for name in sys.names_in(u.t.root) ?? [] { if name.starts_with("git-fails") { sys.remove_file(std.path.join(u.t.root, name)) ?? () } } }
+
+/// The thread of the swarm that comes to this point next waits there until `goes_on`.
+pub fn Under.stays_at(u: Under, point: str) needs { Needed } { u.t.at(point, "touch ../held; while [ ! -e ../go ]; do sleep 0.02; done") }
+
+pub fn Under.until_it_stays(u: Under) needs { Needed } { u.until() { sys.exists("${u.t.root}/held") } }
+
+pub fn Under.goes_on(u: Under) needs { Needed } { sys.write("${u.t.root}/go", []) ?? () }
+
+/// How many jobs there were whose names begin so.
+pub fn Under.jobs(u: Under, begins: str) -> u64 needs { Needed } { tests.local.jobs(u.docker()).filter({ line => line.split(" ")[1].starts_with(begins) }).len() }
+
+/// What was said that begins so.
+pub fn Under.said(u: Under, begins: str) -> Vec<str> needs { Needed } { u.t.said().filter { line => line.starts_with(begins) } }
+
+/// A review with this finding.
+pub fn finds(what: str, place: str, fix: str) -> str {
+    "printf %s '{\"findings\": [{\"what\": \"$what\", \"place\": \"$place\", \"fix\": \"$fix\"}]}' > \"$$HOME/findings.json\"\nswarm review --findings \"$$HOME/findings.json\" --text 'Not yet'"
+}
+
+// ---- the thread of the loop -----------------------------------------------------------------------------------------
+
+bundle Alone = { tests.swarms.Alone, std.sim.ClockCtrl, hub.token.Shared, hub.token.SignIns, hub.token.Gh, lite.sign.Openssl }
+
+fn Under.does_all(u: Under) needs { Alone } {
+    while (try u.asks.recv()) is .Ok(ask) {
+        if ask is .Opens { u.answers_with(Answer { wrong: u.is_open() }) } else { u.answers_with(Answer { wrong: if ask is .Closes { "" } else { "the swarm doesn't run" } }) }
+    }
+}
+
+fn Under.answers_with(u: Under, answer: Answer) { let _ = u.answers.send(answer.clone()) }
+
+/// Some tests begin without one, which `serve` refuses.
+fn Under.has_suite(u: Under) -> bool needs { sys.Linux } {
+    let gates = std.path.join(u.t.home.settings(), "gates")
+    !sys.exists(gates) || sys.exists(std.path.join(gates, "verify"))
+}
+
+/// From one start to its end, whose answer is the caller's. Why it couldn't start or go on, if it couldn't.
+fn Under.is_open(u: Under) -> str needs { Alone } {
+    let t = u.t
+    provide {
+        run.Voice.Told("${t.root}/said"), sys.Points.Told(t.root), outer.loop.Impatient.Waits, tests.suites.Ahead
+        std.sys.Env.Given(t.variables), lite.web.Wire.Of(t.root), lite.web.Web.Of(t.root), hub.token.SignIns.OfHome(t.home.of), hub.token.Gh.Live("${t.root}/ssh/gh")
+        hub.token.Shared.Live(tests.swarms.network(t.root).github)
+    } {
+        provide { repo.Tokens.OfGitHub } {
+            if tests.swarms.is_real(t.root) { provide { run.docker.Real(t.variables) } { provide { tests.real.Sharing(std.path.join(t.home.caches(), "scripted")) } { u.has_docker() } } } else { provide { tests.local.Local("${t.root}/docker", t.variables) } { u.has_docker() } }
+        }
+    }
+}
+
+fn Under.has_docker(u: Under) -> str needs { Opens } {
+    let t = u.t
+        try {
+            let home = t.home.of.clone()
+            outer.answering.writes_docs(home)?
+            let shared = projects.stores.shared(home, store.Lock.take(home.shared_database(), "a test")?) { line => run.Voice.say(line) }?
+            u.has_shared(move shared)?
+            ""
+        } catch {
+            projects.Refusal { why } => why
+            lite.Refused { why, .. } => why
+            projects.settings.Wrong { problems } => std.text.join(problems, "\n")
+            std.sys.IoError { path, kind } => "$path: $kind"
+            store.InUse { holder, .. } => holder
+            outer.starting.NotReady.Out(its) => "it isn't ready: ${its.said()}"
+            outer.starting.NotReady.TakenOut(_) => "it isn't ready: a repository is no longer adopted"
+            outer.starting.NotReady.Stopped => "it isn't ready: it was stopped"
+        }
+}
+
+bundle Opens = { swarm.Runs, std.sys.Env }
+
+fn Under.has_shared(u: Under, move shared: store.Store) needs { Opens } fails { lite.Refused, projects.settings.Wrong, std.sys.IoError, outer.starting.NotReady } {
+    let shared: store.Store = move shared
+    defer shared.close()
+    let (home, providers) = (u.t.home.of.clone(), u.t.providers.clone())
+    let accounts = projects.accounts.Accounts.of(home, providers, shared)?
+    let given = projects.settings.shared_of(home, providers)?
+    let lanes = swarm.Lanes.new(u.wakes)
+    defer lanes.close()
+    let thinker = std.sync.Shared.new(move run.Thinker.new(outer.requests.lives(home)))
+    let small = std.sync.Shared.share(thinker)
+    provide { run.Turnstile.Kept(given.slots), projects.accounts.Connected.Kept(accounts), outer.requests.Small.Real(home, providers, move small) } {
+        scope {
+            let at_work = fork { lanes.starts() }
+            let how = try u.has_all(shared, lanes, move thinker, given)
+            lanes.no_more()
+            at_work.join_ok()
+            how?
+        }
+        let _ = run.Docker.clean(run.Whose { swarm: home.name.clone() }) catch { run.ContainersFailed { .. } => Vec<str>.new() }
+    }
+}
+
+fn Under.has_all(u: Under, shared: store.Store, lanes: swarm.Lanes, move thinker: std.sync.Shared<run.Thinker>, given: projects.settings.Shared) needs {
+    swarm.Opens, outer.requests.Small, std.sys.Env, outer.Here
+} fails { outer.starting.NotReady } {
+    let t = u.t
+    let program: Vec<str> = ["sh", "-c", "\"$$@\"; code=$$?; [ $$code = 0 ] || { echo \"$${3:-$$*} ended with exit code $$code\"; exit 10; }", "gate"]
+    let with = swarm.With {
+        providers: t.providers.clone(), program, holder: "a test", chain: store.project(), slots: given.slots, where: tests.hub_there.where_a_swarm_looks(), variables: t.variables.clone()
+        // each new try makes the look at GitHub outdated that is under way, so `news` is longer than a look. The news ends it
+        pauses: run.Pauses { first: 20, longest: 100, news: 2000 }
+    }
+    let stop = sys.Stop.new()
+    defer stop.close()
+    let start = outer.starting.Start { looks: outer.looking.Looks { home: t.home.of.clone(), providers: t.providers.clone(), network: tests.swarms.network(t.root), only_coders: !u.has_suite() }, project: t.home.clone(), holder: "a test", chain: store.project(), stop }
+    let ready = start.ready() catch { e => {
+        outer.requests.let_go(move thinker)
+        fail e
+    } }
+    let its = swarm.opened(with, lanes, move thinker, t.home, ready, false)?
+    let outages = projects.outages.Outages.of(shared) catch { lite.Refused { why, .. } => {
+        its.let_go()
+        fail outer.starting.NotReady.Out(outer.starting.wrong(why))
+    } }
+    u.answers_with(Answer {})
+    let works = false
+    while (try u.asks.recv()) is .Ok(ask) {
+        if ask is .Closes { break }
+        if ask is .Looks {
+            let wrong = try {
+                works = u.one_look(mut its, lanes, shared, mut outages, given.limits.coders, works)?
+                ""
+            } catch {
+                outer.Broke { why } => "it broke: $why"
+                lite.Refused { why, .. } => "the database refuses it: $why"
+            }
+            u.answers_with(Answer { works, wrong })
+        } else { u.answers_with(std.sync.Shared.with(its.shop) { s => answer_to(s, ask) }) }
+    }
+    while its.halts(lanes) != .Gone { run.rests(5) }
+    its.let_go()
+    ()
+}
+
+/// As the outer loop does it, which waits when something runs.
+fn Under.one_look(
+    u: Under
+    mut its: swarm.Loop
+    lanes: swarm.Lanes
+    shared: store.Store
+    mut outages: projects.outages.Outages
+    coders: i64
+    works: bool
+) -> bool needs { swarm.Opens, outer.requests.Small } fails { lite.Refused, outer.Broke } {
+    if works { let _ = u.wakes.waits(WAIT) }
+    let _ = u.wakes.unset()
+    let (lines, small) = projects.accounts.Connected.look(shared)?
+    for line in lines { run.Voice.say(line) }
+    for one in small { projects.accounts.Connected.answered(one, outer.requests.Small.ask(one, u.wakes)) }
+    let ticked = its.tick(lanes, coders - its.coders())?
+    for line in outages.look(shared, [its.reached()], std.sys.Clock.wall())? { run.Voice.say(line) }
+    ticked.works
+}
+
+fn answer_to(s: run.Shop, ask: Ask) -> Answer needs { repo.Here, lite.Sqlite, std.sys.Random } {
+    try { Answer { made: given_to(s, ask)? } } catch {
+        lite.Refused { why, .. } => Answer { wrong: "the database refuses it: $why" }
+        core.NotAllowed { problems } => Answer { wrong: "it isn't allowed: ${std.text.join(problems, ", ")}" }
+        store.facts.NoTicket { ticket } => Answer { wrong: "there is no ticket $ticket" }
+        e => Answer { wrong: e.why() }
+    }
+}
+
+/// What you, the product manager, the dev lead and a model would have said until then.
+fn given_to(s: run.Shop, ask: Ask) -> Vec<i64> needs { repo.Here, lite.Sqlite, std.sys.Random } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket, repo.Failed } {
+    let id = "test-${outer.requests.random()}"
+    match ask {
+        .Writes { text, stories } => s.desk.ask({ mut o =>
+            let event = o.core.hand_in(.WriteEpic(core.WriteEpic { id: id.clone(), title: "An epic", text: text.clone(), stories: stories.clone(), approval: s.settings.approval }))?
+            let _ = o.core.run_until_quiet()?
+            o.core.created(event)?
+        })?
+        .Agrees(epic) => s.desk.ask({ mut o =>
+            let _ = o.core.hand_in(.Agree(core.Agree { id: id.clone(), ticket: epic, text: "Yes" }))?
+            let _ = o.core.run_until_quiet()?
+            for one in o.core.questions()? {
+                if one.ticket == epic { let _ = o.core.hand_in(.LlmAnswer(core.LlmAnswer { id: "$id-yes", ticket: epic, question: one.id, answers: [("agreed", true)] }))? }
+            }
+            let _ = o.core.run_until_quiet()?
+            Vec<i64>.new()
+        })?
+        .Starts(epic) => {
+            s.desk.ask({ mut o => let _ = o.core.hand_in(.RoomForEpic(core.RoomForEpic { id: id.clone(), ticket: epic }))? })?
+            s.epics.begin(epic)?
+            s.desk.ask({ mut o =>
+                let _ = o.core.hand_in(.CheckedAgainstMain(core.CheckedAgainstMain { id: "$id-main", ticket: epic }))?
+                let _ = o.core.run_until_quiet()?
+            })?
+            []
+        }
+        .Plans { story, tasks } => s.desk.ask({ mut o =>
+            let event = o.core.hand_in(.Plan(core.Plan { id: id.clone(), ticket: story, tasks: tasks.clone() }))?
+            let _ = o.core.run_until_quiet()?
+            o.core.created(event)?
+        })?
+        .Hands(given) => s.desk.ask({ mut o =>
+            let event = o.core.hand_in(given)?
+            o.core.created(event)?
+        })?
+        .Yours => s.desk.ask({ mut o => [one.ticket for one in o.core.waiting()? if one.role is .Some(role) && role == core.OWNER] })?
+        .Counts => {
+            let epics = s.epics.known()?.len().to_i64()
+            s.desk.ask({ mut o =>
+            let all: Vec<i64> = [o.chat.sessions(o.core)?.len().to_i64(), o.core.open_runs()?.len().to_i64(), o.core.open_work()?.len().to_i64(), o.core.sending("merge")?.len().to_i64(), epics]
+            all
+        })? }
+        .Posts { author, place, text, replaces } => s.desk.ask({ mut o =>
+            let _ = o.chat.hand_in(mut o.core, .Post(chat.Post { id: id.clone(), author: author.clone(), place: place.clone(), text: text.clone(), replaces: replaces })) catch {
+                chat.Newer { .. } => return []
+                _ => ?
+            }
+            [o.core.store.db.rows("SELECT max(id) FROM chat_message", [])?[0].int(0)]
+        })?
+        .Tells(one) => {
+            s.desk.ask({ mut o => o.tell(one)? })?
+            []
+        }
+        .Syncs => {
+            let _ = s.w().sync()?
+            []
+        }
+        _ => []
+    }
+}

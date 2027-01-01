@@ -1,0 +1,214 @@
+/// How a task becomes one commit of its epic, and what happens when the epic has moved.
+namespace tests.project
+
+const MARK: str = ">>>>>>> swarm/epic-1"
+
+/// Task 3 is blocked with unfinished work, and task 4 has changed the same line and is merged.
+priv fn has_conflict(m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    write(m.prepare(EPIC, 3)?.path, [("a.txt", "one\nthree's\nthree\n")])?
+    let _ = m.w.save_unfinished(EPIC, 3, 30, "Ada", "it asked something")?
+    let _ = m.build(4, [("a.txt", "one\nfour's\nthree\n"), ("four.txt", "4\n")])?
+    let _ = m.finish(4)?
+}
+
+@tag("slow")
+test "a task becomes one commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.prepare(EPIC, 3)?
+            let start = m.w.tip(EPIC)?
+            for work in [30i64, 31, 32] { let _ = m.builds(EPIC, 3, work, [("$work.txt", "x\n")])? }
+            write(m.prepare(EPIC, 3)?.path, [("half.txt", "half\n")])?
+            let _ = m.w.save_unfinished(EPIC, 3, 33, "Bob", "it crashed")?
+            write(m.prepare(EPIC, 3)?.path, [("half.txt", "whole\n")])?
+            let _ = m.hand_in(EPIC, 3, 34)?
+
+            let merge = m.w.merge(EPIC, 3, "Say hello")?
+            let commit = merge.commit ?? ""
+            assert merge.onto == start && merge.conflicts.is_empty() && m.w.tip(EPIC)? == start
+            assert read(m.w.check_out(EPIC, commit)?, "half.txt")? == "whole\n" && m.w.advance(EPIC, merge.onto, commit, false)?
+            assert m.show(["rev-list", "$start..swarm/epic-1"]) == commit && merge.tree == .Some(m.at_ref("$commit^{tree}"))
+            assert m.show(["log", "-1", "--format=%an%n%B", commit]) == "Ada\nSay hello\n\nSwarm-Ticket: 3"
+        }?
+    }
+}
+
+@tag("slow")
+test "a merge into an epic that hasn't moved has the content that was checked" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            write(m.prepare(EPIC, 3)?.path, [("b.txt", "b\n")])?
+            let checked = m.w.tree(EPIC)?
+            let _ = m.hand_in(EPIC, 3, 30)?
+            assert m.w.merge(EPIC, 3, "Task 3")?.tree == .Some(checked)
+        }?
+    }
+}
+
+@tag("slow")
+test "the epic's branch only moves from where it was" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.build(4, [("c.txt", "c\n")])?
+            let late = m.w.merge(EPIC, 3, "Task 3")?
+            let now = m.finish(4)?
+            assert !m.w.advance(EPIC, late.onto, late.commit ?? "", false)? && m.w.tip(EPIC)? == now
+            assert m.w.advance(EPIC, late.onto, now, false)? // it was done before a crash
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict moves nothing and names the files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("a.txt", "three's\n"), ("b.txt", "b\n")])?
+            let _ = m.build(4, [("a.txt", "four's\n")])?
+            let now = m.finish(4)?
+            let merge = m.w.merge(EPIC, 3, "Task 3")?
+            assert merge == repo.Merge { commit: .None, tree: .None, onto: now.clone(), conflicts: ["a.txt"] }
+            assert m.w.tip(EPIC)? == now && m.at_ref("swarm/task-3") == commit
+        }?
+    }
+}
+
+@tag("slow")
+test "a moved epic comes into the task first" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            write(m.prepare(EPIC, 3)?.path, [("b.txt", "b\n")])?
+            let before = m.w.save_unfinished(EPIC, 3, 30, "Ada", "it asked something")? ?? ""
+            let _ = m.prepare(EPIC, 5)? // has nothing of its own yet
+            let _ = m.build(4, [("c.txt", "c\n")])?
+            let now = m.finish(4)?
+            let checkout = m.prepare(EPIC, 3)?
+            assert read(checkout, "b.txt")? == "b\n" && read(checkout, "c.txt")? == "c\n" && checkout.conflicts.is_empty()
+            assert parents(m, "swarm/task-3") == [before, now.clone()]
+            // only the task's own change counts, and what was left unfinished before it can be handed in
+            assert m.refused(3, ["c.txt"])?.is_empty()
+            let _ = m.prepare(EPIC, 5)?
+            assert m.at_ref("swarm/task-5") == now
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict is left in the files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            has_conflict(m)?
+            let checkout = m.prepare(EPIC, 3)?
+            assert checkout.conflicts == ["a.txt"] && read(checkout, "four.txt")? == "4\n"
+            assert read(checkout, "a.txt")? == "one\n<<<<<<< swarm/task-3\nthree's\n=======\nfour's\n$MARK\nthree\n"
+            assert m.refused(3, [])? == ["a.txt still has conflict marks. Solve the conflict and remove them"]
+            write(checkout.path, [("a.txt", "one\nboth\nthree\n")])?
+            let commit = m.hand_in(EPIC, 3, 31)?
+            assert parents(m, commit)[1] == m.w.tip(EPIC)? && m.w.merge(EPIC, 3, "Task 3")?.conflicts.is_empty() && m.prepare(EPIC, 3)?.conflicts.is_empty()
+            let merged = m.finish(3)?
+            assert m.show(["show", "$merged:a.txt"]) == "one\nboth\nthree" && m.files(merged).contains("four.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict can be solved with the task's own side" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            has_conflict(m)?
+            let path = m.prepare(EPIC, 3)?.path
+            write(path, [("a.txt", "one\nthree's\nthree\n")])?
+            sys.remove_file("$path/four.txt")? // exactly what the task's branch has
+            assert parents(m, m.hand_in(EPIC, 3, 31)?).len() == 2
+        }?
+    }
+}
+
+@tag("slow")
+test "an unfinished conflict can go on" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            has_conflict(m)?
+            let _ = m.prepare(EPIC, 3)?
+            let after = m.restarted()
+            let saved = after.w.save_unfinished(EPIC, 3, 31, "Ada", "it crashed")?
+            let checkout = after.prepare(EPIC, 3)?
+            assert saved == .Some(after.at_ref("swarm/task-3")) // no second merge
+            assert checkout.conflicts == ["a.txt"] && read(checkout, "a.txt")?.count(MARK) == 1 && after.refused(3, [])?.len() == 1
+            write(checkout.path, [("a.txt", "one\nboth\nthree\n")])?
+            let _ = after.hand_in(EPIC, 3, 32)?
+            assert after.w.merge(EPIC, 3, "Task 3")?.conflicts.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "an unfinished conflict without marks is named again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.build(5, [("image", "\0"), ("sound", "\0"), ("gone.txt", "1\n"), ("left.txt", "1\n")])?
+            let _ = m.finish(5)?
+            let three = m.prepare(EPIC, 3)?.path
+            write(three, [("image", "\0three"), ("sound", "\0three"), ("gone.txt", "3\n")])?
+            sys.remove_file("$three/left.txt")?
+            let _ = m.hand_in(EPIC, 3, 30)?
+            let four = m.prepare(EPIC, 4)?.path
+            write(four, [("image", "\0four"), ("sound", "\0four"), ("left.txt", "4\n")])?
+            sys.remove_file("$four/gone.txt")?
+            let _ = m.hand_in(EPIC, 4, 40)?
+            let _ = m.finish(4)?
+
+            let every = ["gone.txt", "image", "left.txt", "sound"]
+            assert m.prepare(EPIC, 3)?.conflicts == every
+            let _ = m.w.save_unfinished(EPIC, 3, 31, "Ada", "it crashed")?
+            let after = m.restarted()
+            let checkout = after.prepare(EPIC, 3)?
+            assert checkout.conflicts == every
+            write(checkout.path, [("sound", "\0both")])?
+            sys.remove_file("${checkout.path}/gone.txt")?
+            let _ = after.w.save_unfinished(EPIC, 3, 32, "Bob", "it crashed")?
+            assert after.prepare(EPIC, 3)?.conflicts == ["image", "left.txt"] // the others are solved
+            let _ = after.hand_in(EPIC, 3, 33)?
+            assert after.prepare(EPIC, 3)?.conflicts.is_empty() // with the sides that are there
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict that was never worked on comes again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            has_conflict(m)?
+            let before = m.at_ref("swarm/task-3")
+            let first = m.prepare(EPIC, 3)?
+            assert m.prepare(EPIC, 3)? == first && m.at_ref("swarm/task-3") == before
+        }?
+    }
+}
+
+@tag("slow")
+test "merged is found again after a crash" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            assert m.w.merged(EPIC, 3)?.is_none()
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let merge = m.w.merge(EPIC, 3, "Task 3")?
+            assert merge.commit.is_some() && m.restarted().w.merged(EPIC, 3)?.is_none()
+            assert m.w.advance(EPIC, merge.onto, merge.commit ?? "", false)? && m.restarted().w.merged(EPIC, 3)? == merge.commit
+            let _ = m.build(4, [("c.txt", "c\n")])?
+            let _ = m.finish(4)?
+            assert m.restarted().w.merged(EPIC, 3)? == merge.commit
+        }?
+    }
+}
+
+@tag("slow")
+test "what main says about tickets isn't this epic's" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            project.save([("old.txt", "x\n")], "old\n\nSwarm-Ticket: 3\nSwarm-Work: 30")?
+            let _ = m.prepare(EPIC, 3)?
+            assert m.w.merged(EPIC, 3)?.is_none() && m.w.committed(3, 30)?.is_none()
+        }?
+    }
+}

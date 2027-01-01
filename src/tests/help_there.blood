@@ -1,0 +1,262 @@
+/// `#help` and its assistant in a whole swarm with projects, with a scripted agent.
+namespace tests.together
+
+const SECRET: str = "sk-ant-oat01-aB3dE5fG7haB3dE5fG7haB3dE5fG7haB3dE5fG7haB3dE5fG7h"
+const GIVEN: str = "Use this one please: $SECRET for claude"
+const TAKEN_OUT: str = "Use this one please: ••• for claude"
+
+priv fn quoted(its: str) -> str { its.replace("'", "''") }
+
+/// What you wrote, and what stands below it: each with its author.
+priv fn thread(g: Together, text: str) -> Vec<str> needs { Needed } {
+    g.all("SELECT author || ': ' || text FROM chat_message WHERE thread = (SELECT max(id) FROM chat_message WHERE text = '${quoted(text)}') OR id = (SELECT max(id) FROM chat_message WHERE text = '${quoted(text)}') ORDER BY id")
+}
+
+/// The assistant does this, and says so in the end. What its commands printed.
+priv fn assistant(g: Together, lines: str, says: str) -> str needs { Needed } {
+    g.writes("Do it: $says\n${tests.detours.does("$lines\nswarm reply {here} '$says'")}")
+    g.until("the assistant says $says") { !g.all("SELECT id FROM chat_message WHERE author = 'assistant' AND text = '$says'").is_empty() }
+    g.until("its session is over") { g.all("SELECT id FROM run WHERE how IS NULL").is_empty() } // then its record is whole
+    let files = g.all("SELECT file FROM run WHERE chat = 'session' ORDER BY id")
+    tests.under.printed_in(tests.under.last(files))
+}
+
+/// All that was ever said to its model.
+priv fn all_said(g: Together) -> str needs { Needed } {
+    std.text.join([std.text.join(tests.under.asked_in(one), "\n") for one in g.all("SELECT file FROM run ORDER BY id")], "\n")
+}
+
+/// All files of the namespace, below this folder, with these bytes in them.
+priv fn with_it(folder: str, what: str) -> Vec<str> needs { sys.Linux, std.sys.Fs } {
+    let found: Vec<str> = []
+    for name in sys.all_in(folder) {
+        let bytes = sys.read(std.path.join(folder, name)) ?? continue
+        if std.bytes.find(bytes, 0, bytes.len(), std.bytes.of_str(what)) < bytes.len() { found.push(name.clone()) }
+    }
+    found
+}
+
+// ---- secrets and accounts -------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R2.1-10] a token is in no file, and never passed on" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, [])?
+        g.runs() {
+            g.writes(GIVEN)
+            g.until("code answers") { thread(g, TAKEN_OUT).len() == 2 }
+            let said = thread(g, TAKEN_OUT)[1].clone()
+            assert said.contains("Replace it") && said.contains("`swarmcafe login") && g.all("SELECT id FROM run").is_empty()
+            g.writes("What did I say?")
+            g.until("it answers") { thread(g, "What did I say?") == ["human: What did I say?", "assistant: Fine"] }
+            assert !all_said(g).contains(SECRET) && with_it("$root/home", SECRET).is_empty() && !with_it("$root/home", "•••").is_empty()
+        }
+        assert with_it("$root/home", SECRET).is_empty()
+    }? }
+}
+
+@tag("slow")
+test "an account that is used up is told in the thread, once" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, [])?
+        g.runs() {
+            let text = "What is it?\n${tests.detours.does("$USED_UP\nswarm reply {here} Back")}"
+            g.writes(text)
+            g.until("you're told") { thread(g, text).len() == 2 }
+            assert thread(g, text)[1].contains("is used up")
+            let runs = g.all("SELECT id FROM run").len()
+            run.rests(1500)
+            assert g.all("SELECT id FROM run").len() == runs && thread(g, text).len() == 2
+            signs_in(g.t.home.of, "scripted", "another one")
+            g.until("it answers") { thread(g, text).len() == 3 }
+            assert thread(g, text)[2] == "assistant: Back"
+        }
+    }? }
+}
+
+priv fn knows_that_it_cannot_be_used(root: str, fails: str, reason: str) needs { Needed, std.tasks.Tasks } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    let g = there(root, ["shop"], tests.swarms.How { coders: ["Ada", "Bob other"] })?
+    let cannot = "- other: $reason since "
+    g.runs() {
+        g.until_is("shop", "ready")
+        assert assistant(g, "swarm accounts", "One").contains("- other: connected")
+        g.one("shop").you("#general", "@bob\n${tests.detours.does("$fails\nswarm message {here} Back")}")
+        g.until("you're told") { !g.told().is_empty() }
+        assert lacks(assistant(g, "swarm accounts", "Two"), [cannot.clone(), "swarmcafe login other", "- scripted: connected"]) == ""
+    }
+    g.runs() {
+        // it's saved, so it's also known after a restart, until something ends it
+        assert lacks(assistant(g, "swarm accounts", "Three"), [cannot.clone(), "swarmcafe login other", "- scripted: connected"]) == ""
+        signs_in(g.t.home.of, "other", "a new one")
+        g.until("Bob answers") { general(g, "shop").any({ line => line.ends_with("|Back") }) }
+        assert assistant(g, "swarm accounts", "Four").contains("- other: connected")
+    }
+}
+
+@tag("slow")
+test "[R2.1-10] it knows which accounts cannot be used: refused" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        knows_that_it_cannot_be_used(root, "fail {\"code\": -32000, \"message\": \"Authentication required\"}", "refused")?
+    }? }
+}
+
+@tag("slow")
+test "[R2.1-10] it knows which accounts cannot be used: used up" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root => knows_that_it_cannot_be_used(root, USED_UP, "used up")? }? }
+}
+
+// ---- what it adds ---------------------------------------------------------------------------------------------------
+
+const NOBODY: [str; 2] = ["git config --global user.name", "git config --global user.email"]
+
+/// It's said when a project is added, and nothing of it is written before. A project can also be from before, when Git still
+/// knew you.
+@tag("slow")
+test "commits need somebody whose they are, in a new project and for a repository that is added" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, ["shop"], tests.swarms.How { author: false })?
+        for name in ["api", "web"] { let _ = repository(root, name, [])? }
+        let you = sys.read("$root/gitconfig")?
+        let at = "ssh://git@example.com$root"
+        g.runs() {
+            g.until_is("shop", "ready")
+            sys.write("$root/gitconfig", []) ?? ()
+            assert lacks(assistant(g, "swarm add $at/api", "Not yet"), NOBODY.to_vec()) == ""
+            assert g.names() == ["shop"] && !sys.exists(g.t.home.of.project("api").settings())
+            assert lacks(assistant(g, "swarm add $at/web --to shop", "Not here either"), NOBODY.to_vec()) == ""
+            assert !sys.exists(g.t.home.of.project("shop").importing().folder())
+            sys.write("$root/gitconfig", you) ?? ()
+            g.script("shop", tries([("needs", "{\"shop\": [], \"web\": []}")]))
+            assert assistant(g, "swarm add $at/api\nswarm add $at/web --to shop", "Now").contains("web will be in the project shop")
+            assert g.names() == ["api", "shop"]
+            g.until_has("shop", ["shop", "web"])
+        }
+    }? }
+}
+
+/// For each repository on GitHub. Nobody can say it for the others.
+@tag("slow")
+test "[R9.3-5] what main requires is told" {
+    for to in ["", " --to api"] {
+        provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+            let g = on_github(root, ["api", "shop"])?
+            sys.remove(g.t.home.of.project("shop").settings())?
+            let _ = repository(root, "other", [])?
+            tests.hub_fake.tell() { mut f =>
+                f.required_approvals = 2
+                f.required_checks = ["lint", "test"]
+            }
+            g.runs() {
+                g.until_is("api", "ready")
+                let (web, other) = ("ssh://git@github.com/acme/shop", "ssh://git@example.com$root/other")
+                let printed = assistant(g, "swarm add $web $other$to", "Done")
+                assert lacks(printed, ["main of $web requires 2 approvals", "the checks lint and test"]) == "" && !printed.contains("main of $other")
+            }
+        }? }
+    }
+}
+
+/// It works on. What is wrong about it is said at once.
+@tag("slow")
+test "[R9.3-5] it adds a repository to a project" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, ["shop"])?
+        let _ = repository(root, "api", [])?
+        g.runs() {
+            g.until_is("shop", "ready")
+            let at = "ssh://git@example.com$root"
+            g.script("shop", tries([("needs", BOTH)]))
+            let lines = "swarm add $at/api --to velvet\nswarm add $at/api --to shop\nswarm add $at/api --to shop\nswarm add $at/shop --to shop\nswarm add $at/api --to shop --name x"
+            let printed = assistant(g, lines, "Done")
+            assert lacks(printed, ["api will be in the project shop", "there is no project velvet", "--name is only for a new project"]) == ""
+            assert lacks(printed, ["other repositories are being added to shop"]) == ""
+            g.until_has("shop", ["shop", "api"])
+            let .Some(its) = g.settings("shop") else { return g.has_failed("it has no settings") }
+            assert its.protected == ["shop/docs/design/**"] // which was that of the only one
+        }
+    }? }
+}
+
+// ---- what it can't do, and doesn't see ------------------------------------------------------------------------------
+
+priv fn all_texts(folder: str) -> str needs { sys.Linux, std.sys.Fs } {
+    std.text.join(["$one: ${sys.read_text(std.path.join(folder, one)) ?? ""}" for one in sys.all_in(folder) if one.ends_with(".yaml")], "\n")
+}
+
+@tag("slow")
+test "[R2.1-10] it cannot archive, delete or change settings" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, ["shop"])?
+        g.runs() {
+            g.until_is("shop", "ready")
+            let settings = g.t.home.of.settings()
+            let before = all_texts(settings)
+            assert before.contains("project.yaml")
+            let lines = "swarm archive shop\nswarm unarchive shop\nswarm delete shop shop\nswarm settings shop\nswarm hand-in\nswarm epic\nswarm message 1 Hi\nswarm thread 1\nswarm search velvet"
+            let printed = assistant(g, lines, "No")
+            assert times(printed, "(exit code 1)") == 9 && times(printed, "(exit code 0)") == 1
+            assert g.states() == ["shop ready"] && all_texts(settings) == before
+        }
+    }? }
+}
+
+@tag("slow")
+test "it sees no code and no chat of a project" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, ["shop"])?
+        g.runs() {
+            g.until_is("shop", "ready")
+            g.one("shop").you("#general", "Velvet is a secret of the shop")
+            g.until("it's said") { general(g, "shop").any({ line => line.contains("Velvet") }) }
+            g.writes("What do you see?")
+            g.until("it answers") { thread(g, "What do you see?").len() == 2 }
+            let own = g.t.home.of.folder()
+            let its = [line.strip_prefix("assistant ") ?? "" for line in tests.local.mounts("$root/docker") if line.starts_with("assistant ")]
+            assert !its.is_empty()
+            assert its.filter({ one => one.starts_with("$own/projects") || one.starts_with(g.t.home.of.settings()) || "$own/".starts_with("$one/") }) == []
+            let docs = outer.answering.docs(g.t.home.of)
+            assert its.filter({ one => one.starts_with(docs) }) == [docs] // and it can't write there
+            assert !all_said(g).contains("elvet")
+        }
+    }? }
+}
+
+// ---- who finds it ---------------------------------------------------------------------------------------------------
+
+/// A tag of one there brings nobody in, and it isn't in what they search or read.
+@tag("slow")
+test "[R3.1-4, R3.2-2, R3.2-3, R3.6-1] employees do not find help, and you find everything" {
+    provide { Ground } { std.r#test.with_temp_dir("help") { root =>
+        let g = there(root, ["shop"])?
+        g.runs() {
+            g.until_is("shop", "ready")
+            let text = "Velvet, @coder and @ada"
+            g.writes(text)
+            g.until("it answers") { thread(g, text).len() == 2 }
+            let message = tests.under.number(g.all("SELECT id FROM chat_message WHERE text = '$text'")[0])
+            let its = g.one("shop")
+            its.you("#general", "@ada\n${tests.detours.does("swarm search velvet\nswarm thread ${message + 1000}\nswarm message '#help' Hello\nswarm message {here} So")}")
+            g.until("Ada answers") { general(g, "shop").any({ line => line.ends_with("|So") }) }
+            let sessions = its.all("SELECT file FROM run WHERE chat = 'session'")
+            assert sessions.len() == 1 // and none for what is in `#help`
+            let heard = tests.under.printed_in(sessions[0])
+            assert heard.contains("there is no channel #help") && !heard.contains(text) && !std.text.join(tests.under.asked_in(sessions[0]), "\n").contains(text)
+            // your own search has both
+            assert found(g.t.home.of.shared_database()) == [text.clone()]
+            its.you("#general", "Velvet for the shop")
+            g.until("it's said") { general(g, "shop").any({ line => line.contains("Velvet for") }) }
+            assert found(its.home.database()).contains("Velvet for the shop") && !found(its.home.database()).contains(text)
+            // nobody else can write there
+            let post = chat.Post { id: "from-ada", author: "Ada", place: core.Place { channel: .Some(chat.HELP.clone()) }, text: "Hello" }
+            projects.help.leave(g.t.home.of, .Post(post)) ?? ()
+            g.until("it's read") { (projects.help.coming(g.t.home.of) ?? []).is_empty() }
+            assert g.all("SELECT id FROM chat_message WHERE author = 'Ada' OR text = 'Hello'").is_empty()
+        }
+    }? }
+}
+
+priv fn found(file: str) -> Vec<str> needs { lite.Sqlite } {
+    let db = lite.open_to_read(file) ?? return []
+    defer db.close()
+    [match one { .Message(message) => message.text.clone(), .Ticket(_) => "a ticket" } for one in chat.search.find(db, "velvet", 50) ?? []]
+}

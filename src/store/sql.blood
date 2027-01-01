@@ -1,0 +1,539 @@
+/// The storage in SQLite: it loads the rows of an epic, and makes the changes of a step. It does the same as the one in memory
+/// (`board.Rows`), which a fuzz test shows (src/tests/storage.blood). It decides nothing.
+namespace store.sql
+
+/// For whoever hands on a refusal of the step itself.
+pub fn refused(why: str) -> lite.Refused { lite.Refused { code: 0, why: why.clone(), name: "" } }
+
+/// The rows of a project in its database. Whoever provides it has begun a transaction.
+pub layer Saved(db: view lite.Db): board.Storage needs { lite.Sqlite } {
+    fn load(ticket: i64) -> Option<board.Rows> fails { board.Refused } { load(db, ticket) catch { lite.Refused { code, why, name } => fail board.Refused { why, code, name } } }
+    fn save(changes: Vec<board.Change>) -> () fails { board.Refused } { save(db, changes) catch { lite.Refused { code, why, name } => fail board.Refused { why, code, name } } }
+}
+
+// ---- saving ---------------------------------------------------------------------------------------------------------
+
+pub fn save(db: lite.Db, changes: Vec<board.Change>) needs { lite.Sqlite } fails { lite.Refused } { for one in changes { change(db, one)? } }
+
+/// A row that has to be there.
+priv fn updated(db: lite.Db, sql: str, args: Vec<lite.Val>) needs { lite.Sqlite } fails { lite.Refused } {
+    if db.rows("$sql RETURNING 1", args)?.is_empty() { fail refused("there is nothing to change") }
+}
+
+/// One change. SQLite refuses whatever can't be, and with it the whole transaction.
+pub fn change(db: lite.Db, c: board.Change) needs { lite.Sqlite } fails { lite.Refused } {
+    match c {
+        .NewTicket(t) => {
+            let epic = "CASE WHEN ?2 = 'epic' THEN ?1 ELSE (SELECT epic FROM ticket WHERE id = ?3) END"
+            db.change("""
+                INSERT INTO ticket (id, level, parent, epic, state, visit, step, waits_for, waits_since, priority, source, from_improvement, approval, requires_ci)
+                VALUES (?1, ?2, ?3, $epic, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                """, [
+                .Int(t.id)
+                .Text(t.level.word())
+                lite.maybe_int(t.parent)
+                .Text(t.state.word())
+                .Int(t.visit)
+                .Int(t.step)
+                lite.maybe_text(t.waits_for)
+                lite.maybe_int(t.waits_since)
+                lite.maybe_int(t.priority)
+                lite.maybe_text(t.source)
+                lite.flag(t.from_improvement)
+                .Text(approval_word(t.approval))
+                lite.flag(t.requires_ci)
+            ])?
+        }
+        .Moves(m) => db.change("INSERT INTO move (step, ticket, name, from_state, to_state) VALUES (?, ?, ?, ?, ?)", [
+            .Int(m.step)
+            .Int(m.ticket)
+            lite.text(m.name)
+            lite.text(m.source)
+            lite.text(m.target)
+        ])?
+        .Is(m) => {
+            let came_from: Option<str> = if m.came_from is .Some(from) { .Some(from.word()) } else { .None }
+            updated(db, """
+                UPDATE ticket SET state = ?, came_from = ?, question = ?, step = ?, visit = ?, waits_for = ?, waits_since = ?, turn = ?
+                WHERE id = ?
+                """, [
+                .Text(m.state.word())
+                lite.maybe_text(came_from)
+                lite.maybe_int(m.question)
+                .Int(m.step)
+                .Int(m.visit)
+                lite.maybe_text(m.waits_for)
+                lite.maybe_int(m.waits_since)
+                lite.flag(m.turn)
+                .Int(m.ticket)
+            ])?
+        }
+        .ApprovedThere(epic) => {
+            updated(db, "UPDATE ticket SET approval = 'merge_request' WHERE id = ?", [.Int(epic)])?
+            db.change("DELETE FROM passed WHERE ticket = ? AND who = 'approval'", [.Int(epic)])?
+        }
+        .Says(v) => {
+            db.change("INSERT INTO version (ticket, number, event, title, text) VALUES (?, ?, ?, ?, ?)", [
+                .Int(v.ticket)
+                .Int(v.number)
+                .Int(v.event)
+                lite.text(v.title)
+                lite.text(v.text)
+            ])?
+            for rule in v.rules {
+                db.change("INSERT INTO rule (story, version, number, text) VALUES (?, ?, ?, ?)", [.Int(v.ticket), .Int(v.number), .Int(rule.0), lite.text(rule.1)])?
+            }
+            store.search.index_ticket(db, v.ticket)?
+        }
+        .WorksIn(p) => db.change("INSERT INTO task_place (task, version, kind, repository, command) VALUES (?, ?, ?, ?, ?)", [
+            .Int(p.task)
+            .Int(p.version)
+            .Text(p.kind.word())
+            lite.maybe_text(p.repository)
+            lite.maybe_text(p.command)
+        ])?
+        .BuildsOn(p) => part(db, "INSERT INTO builds_on (task, version, other) VALUES (?, ?, ?)", p)?
+        .Covers(p) => part(db, "INSERT INTO covers (task, version, rule) VALUES (?, ?, ?)", p)?
+        .Fixes(p) => part(db, "INSERT INTO fixes (task, version, finding) VALUES (?, ?, ?)", p)?
+        .Agreed(ticket, version, event) => {
+            db.change("INSERT INTO agreement (ticket, version, event) VALUES (?, ?, ?)", [.Int(ticket), .Int(version), .Int(event)])?
+        }
+        .Handed(r, kept) => {
+            if !kept.fits(r) { fail refused("it doesn't say what was fixed") }
+            db.change("""
+            INSERT INTO result (id, ticket, visit, version, kind, role, employee, ok, sha, base, text, asked, question, place, late,
+              merged, branch, tree, tested, output, seconds, changed_tests, small_fixes, other_main)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+            .Int(r.id)
+            .Int(r.ticket)
+            .Int(r.visit)
+            lite.maybe_int(r.version)
+            lite.text(r.kind)
+            lite.maybe_text(r.role)
+            lite.maybe_text(r.employee)
+            if r.ok is .Some(ok) { lite.flag(ok) } else { .Null }
+            lite.maybe_text(r.sha)
+            lite.maybe_text(r.base)
+            lite.maybe_text(r.text)
+            lite.maybe_text(r.asked)
+            lite.maybe_int(r.question)
+            lite.maybe_text(r.place)
+            lite.flag(r.late)
+            lite.maybe_text(r.merged)
+            lite.maybe_text(kept.branch)
+            lite.maybe_text(kept.tree)
+            lite.maybe_text(kept.tested)
+            lite.maybe_text(kept.output)
+            lite.maybe_real(kept.seconds)
+            maybe_texts(kept.changed_tests)
+            maybe_texts(kept.small_fixes)
+            lite.flag(kept.other_main)
+        ])?
+        }
+        .TestedBy(result, story, rule, name) => {
+            db.change("INSERT INTO rule_test (result, story, rule, test) VALUES (?, ?, ?, ?)", [.Int(result), .Int(story), .Int(rule), lite.text(name)])?
+        }
+        .RequiresCi(ticket) => updated(db, "UPDATE ticket SET requires_ci = 1 WHERE id = ?", [.Int(ticket)])?
+        .ProtectedChanges(one) => db.change("INSERT INTO protected_change (id, ticket, work, sha, files, check_failed) VALUES (?, ?, ?, ?, ?, ?)", [
+            .Int(one.id)
+            .Int(one.epic)
+            .Int(one.work)
+            lite.text(one.sha)
+            .Text(store.lists.of_texts(one.files))
+            lite.maybe_text(one.check_failed)
+        ])?
+        .Event(new, other) => updated(db, "INSERT INTO event (id, at) SELECT ?, at FROM event WHERE id = ?", [.Int(new), .Int(other)])?
+        .Found(f) => {
+            if !f.can_be_new() { fail refused("a new finding is open, or dropped at once") }
+            db.change("""
+            INSERT INTO finding (id, event, ticket, what, place, fix, needs_plan, repository, conflicts, protected, settled, settled_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+            .Int(f.id)
+            .Int(f.event)
+            .Int(f.ticket)
+            lite.text(f.what)
+            lite.text(f.place)
+            lite.text(f.fix)
+            lite.flag(f.needs_plan)
+            lite.maybe_text(f.repository)
+            .Text(store.lists.of_texts(f.conflicts))
+            .Text(store.lists.of_texts(f.protected))
+            lite.maybe_text(f.settled)
+            lite.maybe_int(f.settled_by)
+        ])?
+        }
+        .Solution(id, commit) => updated(db, "UPDATE finding SET solution = ? WHERE id = ?", [lite.text(commit), .Int(id)])?
+        .Solved(id, commit, by) => {
+            updated(db, "UPDATE finding SET solution = ?, settled = 'solved', settled_by = ? WHERE id = ?", [lite.text(commit), .Int(by), .Int(id)])?
+        }
+        .Settled(id, how, by) => updated(db, "UPDATE finding SET settled = ?, settled_by = ? WHERE id = ?", [lite.text(how), .Int(by), .Int(id)])?
+        .Covered(id, task, by) => updated(db, "UPDATE finding SET settled = 'covered', covered_by = ?, settled_by = ? WHERE id = ?", [.Int(task), .Int(by), .Int(id)])?
+        .Passes(p) => db.change("INSERT INTO passed (ticket, who, result) VALUES (?, ?, ?)", [.Int(p.ticket), lite.text(p.who), .Int(p.result)])?
+        .Loses(ticket, who) => db.change("DELETE FROM passed WHERE ticket = ?1 AND (?2 = '' OR who = ?2)", [.Int(ticket), lite.text(who)])?
+        .RequestAsked(id, question) => updated(db, "UPDATE change_request SET question = ? WHERE id = ?", [.Int(question), .Int(id)])?
+        .RequestAnswered(id, event) => updated(db, "UPDATE change_request SET answered = ? WHERE id = ?", [.Int(event), .Int(id)])?
+        .RequestClosed(id, state, event) => updated(db, "UPDATE change_request SET state = ?, answered = ? WHERE id = ?", [lite.text(state), .Int(event), .Int(id)])?
+        .RequestFound(id, finding) => updated(db, "UPDATE change_request SET state = 'finding', finding = ? WHERE id = ?", [.Int(finding), .Int(id)])?
+        .InterferenceAsked(id, question) => updated(db, "UPDATE interference SET question = ? WHERE id = ?", [.Int(question), .Int(id)])?
+        .Works(w) => db.change("INSERT INTO work (id, ticket, visit, role, employee, ended) VALUES (?, ?, ?, ?, ?, ?)", [
+            .Int(w.id)
+            .Int(w.ticket)
+            .Int(w.visit)
+            lite.text(w.role)
+            lite.text(w.employee)
+            lite.maybe_int(w.ended)
+        ])?
+        .WorkEnds(ticket, event) => db.change("UPDATE work SET ended = ? WHERE ticket = ? AND ended IS NULL", [.Int(event), .Int(ticket)])?
+        .PauseEnds(ticket) => db.change("DELETE FROM pause WHERE ticket = ?", [.Int(ticket)])?
+        .Pauses(ticket, since, seconds) => {
+            let at = store.given.time_of(db, since)?
+            let until = store.times.text(std.time.add(at, std.time.seconds(seconds)) ?? at)
+            db.change("INSERT INTO pause VALUES (?, ?) ON CONFLICT (ticket) DO UPDATE SET until = excluded.until", [.Int(ticket), .Text(until)])?
+        }
+        .MergeGivenUp(epic, event) => db.change("""
+            UPDATE outbox SET given_up = ? WHERE kind = 'merge' AND sent_at IS NULL AND given_up IS NULL
+              AND json_extract(payload, '$$.ticket') = ?
+            """, [.Int(event), .Int(epic)])?
+        .Sends(post) => db.change("INSERT INTO outbox (id, event, kind, payload) VALUES (?, ?, ?, ?)", [
+            lite.text(post.key)
+            .Int(post.event)
+            lite.text(post.kind)
+            .Text(store.json.object([(one.0.clone(), value(one.1)) for one in post.payload]))
+        ])?
+        .Ends(step) => db.change("INSERT INTO step (id, epic, ticket, name, asked) VALUES (?, ?, ?, ?, ?)", [
+            .Int(step.event)
+            .Int(step.epic)
+            .Int(step.ticket)
+            lite.text(step.name)
+            .Text(store.json.answers(step.asked))
+        ])?
+        .Wishes(epic, one) => {
+            if one.state != "open" || one.finding.is_some() { fail refused("a new wish is still open") }
+            let size: Option<str> = if one.size is .Some(its) { .Some(size_word(its)) } else { .None }
+            db.change("INSERT INTO change_request (id, epic, kind, author, text, news, repository, size) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+                .Int(one.id)
+                .Int(epic)
+                lite.text(one.kind)
+                lite.text(one.author)
+                lite.text(one.text)
+                lite.maybe_int(one.news)
+                lite.maybe_text(one.repository)
+                lite.maybe_text(size)
+            ])?
+        }
+        .RequestSized(id, size) => {
+            let word: Option<str> = if size is .Some(its) { .Some(size_word(its)) } else { .None }
+            updated(db, "UPDATE change_request SET size = ? WHERE id = ?", [lite.maybe_text(word), .Int(id)])?
+        }
+        .RequestIs(id, state) => updated(db, "UPDATE change_request SET state = ? WHERE id = ?", [lite.text(state), .Int(id)])?
+        .RequestAsks(id, asks) => updated(db, "UPDATE change_request SET asks = ? WHERE id = ?", [lite.flag(asks), .Int(id)])?
+        .Said(event, one) => {
+            let answers = std.text.join(["${store.json.text(its.0)}: ${its.1}" for its in one.said], ", ")
+            db.change("INSERT INTO llm_answer (id, question, answers) VALUES (?, ?, ?)", [.Int(event), .Int(one.question), .Text("{$answers}")])?
+        }
+        .ReviewsWithdrawn(epic, author, question) => db.change("""
+            UPDATE change_request SET state = 'withdrawn'
+            WHERE epic = ? AND author = ? AND kind = 'review' AND state = 'open' AND answered IS NULL
+              AND (question IS NULL OR question IS NOT ?)
+            """, [.Int(epic), lite.text(author), lite.maybe_int(question)])?
+        .Interferes(one) => db.change("INSERT INTO interference (id, ticket, what, who, sha, commits, repository) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            .Int(one.id)
+            .Int(one.ticket)
+            lite.text(one.what)
+            lite.text(one.who)
+            lite.maybe_text(one.sha)
+            .Text(store.lists.of_texts(one.commits))
+            lite.maybe_text(one.repository)
+        ])?
+        .MergedByHand(one) => db.change("INSERT INTO merged_by_hand (id, epic, who, sha, passed_ci) VALUES (?, ?, ?, ?, ?)", [
+            .Int(one.id)
+            .Int(one.epic)
+            lite.text(one.who)
+            lite.text(one.sha)
+            lite.flag(one.passed_ci)
+        ])?
+        .Lands(one) => db.change("INSERT INTO repository_merged (id, epic, repository, sha, by_hand, other_main) VALUES (?, ?, ?, ?, ?, ?)", [
+            .Int(one.id)
+            .Int(one.epic)
+            lite.text(one.repository)
+            lite.text(one.sha)
+            lite.flag(one.by_hand)
+            lite.flag(one.other_main)
+        ])?
+        .MainIs(one) => db.change("INSERT INTO main_version (id, sha) VALUES (?, ?)", [.Int(one.id), lite.text(one.sha)])?
+        .NeedsApproval(event, epic, before) => {
+            db.change("INSERT INTO approval_needed (id, epic, instead_of) VALUES (?, ?, ?)", [.Int(event), .Int(epic), .Text(approval_word(before))])?
+        }
+        .PassesOn(one) => db.change("INSERT INTO passed_on (id, question, by_role, to_role, text) VALUES (?, ?, ?, ?, ?)", [
+            .Int(one.id)
+            .Int(one.question)
+            lite.text(one.by_role)
+            lite.text(one.to_role)
+            lite.text(one.why)
+        ])?
+        .WaitsFor(ticket, why, since) => updated(db, "UPDATE ticket SET waits_for = ?, waits_since = ? WHERE id = ?", [lite.text(why), .Int(since), .Int(ticket)])?
+        .AtOnce(epic, event, holds_up) => {
+            db.change("INSERT INTO approved_by_import (epic, event, holds_up) VALUES (?, ?, ?)", [.Int(epic), .Int(event), lite.flag(holds_up)])?
+        }
+    }
+}
+
+priv fn maybe_texts(all: Option<Vec<str>>) -> lite.Val { if all is .Some(its) { .Text(store.lists.of_texts(its)) } else { .Null } }
+
+priv fn part(db: lite.Db, sql: str, p: board.Part) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change(sql, [.Int(p.ticket), .Int(p.version), .Int(p.number)])?
+}
+
+priv fn value(v: board.Value) -> lite.Val {
+    match v {
+        .Int(n) => .Int(n)
+        .Text(t) => .Text(t.clone())
+        .Null => .Null
+    }
+}
+
+pub fn size_word(s: flow.Size) -> str {
+    match s {
+        .Small => "small"
+        .Unclear => "unclear"
+        .Large => "large"
+    }
+}
+
+pub fn approval_word(a: flow.Approval) -> str {
+    match a {
+        .Nobody => "none"
+        .Owner => "owner"
+        .MergeRequest => "merge_request"
+    }
+}
+
+// ---- loading --------------------------------------------------------------------------------------------------------
+
+/// All of the epic that this ticket belongs to. None: nobody has made a ticket with this number.
+pub fn load(db: lite.Db, ticket: i64) -> Option<board.Rows> needs { lite.Sqlite } fails { lite.Refused } {
+    let found = db.rows("SELECT epic FROM ticket WHERE id = ?", [.Int(ticket)])?
+    if found.is_empty() { return .None }
+    let epic = found[0].int(0)
+    let its: Vec<lite.Val> = [.Int(epic)]
+    let r = board.Rows { epic, tickets: tickets(db, its)?, results: results(db, its)?, findings: findings(db, its)? }
+    for row in db.rows("SELECT m.step, m.ticket, m.name, m.from_state, m.to_state FROM ticket t JOIN move m ON m.ticket = t.id WHERE t.epic = ? ORDER BY 1, 2", its)? {
+        r.moves.push(board.Move { step: row.int(0), ticket: row.int(1), name: row.text(2), source: row.text(3), target: row.text(4) })
+    }
+    for row in db.rows("SELECT id, name FROM step WHERE epic = ? ORDER BY id", its)? { r.steps.push(board.Step { id: row.int(0), name: row.text(1) }) }
+    for row in db.rows("SELECT v.ticket, v.number, v.event FROM ticket t JOIN version v ON v.ticket = t.id WHERE t.epic = ? ORDER BY 1, 2", its)? {
+        r.versions.push(board.Version { ticket: row.int(0), number: row.int(1), event: row.int(2) })
+    }
+    r.rules = parts(db, "SELECT p.story, p.version, p.number FROM ticket t JOIN rule p ON p.story = t.id WHERE t.epic = ? ORDER BY 1, 2, 3", its)?
+    r.builds_on = parts(db, "SELECT p.task, p.version, p.other FROM ticket t JOIN builds_on p ON p.task = t.id WHERE t.epic = ? ORDER BY 1, 2, 3", its)?
+    r.covers = parts(db, "SELECT p.task, p.version, p.rule FROM ticket t JOIN covers p ON p.task = t.id WHERE t.epic = ? ORDER BY 1, 2, 3", its)?
+    r.fixes = parts(db, "SELECT p.task, p.version, p.finding FROM ticket t JOIN fixes p ON p.task = t.id WHERE t.epic = ? ORDER BY 1, 2, 3", its)?
+    let places = "SELECT p.task, p.version, p.kind, p.repository, p.command FROM ticket t JOIN task_place p ON p.task = t.id WHERE t.epic = ? ORDER BY 1, 2"
+    for row in db.rows(places, its)? {
+        r.places.push(board.Place { task: row.int(0), version: row.int(1), kind: kind(row.text(2))?, repository: row.maybe_text(3), command: row.maybe_text(4) })
+    }
+    for row in db.rows("SELECT a.ticket, a.version FROM ticket t JOIN agreement a ON a.ticket = t.id WHERE t.epic = ? ORDER BY 1, 2", its)? {
+        r.agreements.push((row.int(0), row.int(1)))
+    }
+    for row in db.rows("SELECT p.ticket, p.who, p.result FROM ticket t JOIN passed p ON p.ticket = t.id WHERE t.epic = ? ORDER BY 1, 2", its)? {
+        r.passed.push(board.Passed { ticket: row.int(0), who: row.text(1), result: row.int(2) })
+    }
+    let tested = """
+        SELECT DISTINCT x.result, x.rule FROM ticket t JOIN rule_test x ON x.story = t.id JOIN result r ON r.id = x.result
+        WHERE t.epic = ? ORDER BY 1, 2
+        """
+    r.tested = [board.Tested { result: row.int(0), rule: row.int(1) } for row in db.rows(tested, its)?]
+    r.protected_changes = [(row.int(0), row.text(1)) for row in db.rows("SELECT id, sha FROM protected_change WHERE ticket = ? ORDER BY id", its)?]
+    around(db, its, mut r)?
+    of_the_project(db, mut r)?
+    .Some(r)
+}
+
+/// What others did to the epic, and who works on it.
+priv fn around(db: lite.Db, its: Vec<lite.Val>, mut r: board.Rows) needs { lite.Sqlite } fails { lite.Refused } {
+    let requests = """
+        SELECT id, kind, author, text, state, finding, news, repository, size, question, answered FROM change_request
+        WHERE epic = ? ORDER BY id
+        """
+    for row in db.rows(requests, its)? {
+        let how_much: Option<flow.Size> = .None
+        if row.maybe_text(8) is .Some(word) { how_much = .Some(size(word)?) }
+        r.requests.push(board.Request {
+            id: row.int(0), kind: row.text(1), author: row.text(2), text: row.text(3), state: row.text(4), finding: row.maybe_int(5)
+            news: row.maybe_int(6), repository: row.maybe_text(7), size: how_much, question: row.maybe_int(9), answered: row.maybe_int(10)
+        })
+    }
+    let interference = """
+        SELECT i.id, i.ticket, i.what, i.who, i.sha, i.commits, i.question, i.repository
+        FROM ticket t JOIN interference i ON i.ticket = t.id WHERE t.epic = ? ORDER BY i.id
+        """
+    for row in db.rows(interference, its)? {
+        let commits = db.rows("SELECT value FROM json_each(?) ORDER BY key", [.Text(row.text(5))])?
+        r.interference.push(board.Interference {
+            id: row.int(0), ticket: row.int(1), what: row.text(2), who: row.text(3), sha: row.maybe_text(4)
+            commits: [one.text(0) for one in commits], question: row.maybe_int(6), repository: row.maybe_text(7)
+        })
+    }
+    for row in db.rows("SELECT id, who FROM merged_by_hand WHERE epic = ?", its)? { r.merged_by_hand = .Some((row.int(0), row.text(1))) }
+    for row in db.rows("SELECT id, repository, other_main FROM repository_merged WHERE epic = ? ORDER BY id", its)? {
+        r.merged.push(board.Merged { id: row.int(0), repository: row.text(1), other_main: row.bool(2) })
+    }
+    let passed_on = """
+        SELECT p.id, p.question, p.by_role, p.to_role, p.text FROM ticket t JOIN result q ON q.ticket = t.id JOIN passed_on p ON p.question = q.id
+        WHERE t.epic = ? ORDER BY p.id
+        """
+    for row in db.rows(passed_on, its)? { 
+        r.passed_on.push(board.PassedOn { id: row.int(0), question: row.int(1), by_role: row.text(2), to_role: row.text(3), why: row.text(4) })
+    }
+    let work = "SELECT w.id, w.ticket, w.visit, w.role, w.employee, w.ended FROM ticket t JOIN work w ON w.ticket = t.id WHERE t.epic = ? ORDER BY w.id"
+    for row in db.rows(work, its)? {
+        r.work.push(board.Work { id: row.int(0), ticket: row.int(1), visit: row.int(2), role: row.text(3), employee: row.text(4), ended: row.maybe_int(5) })
+    }
+    r.paused = [row.int(0) for row in db.rows("SELECT p.ticket FROM ticket t JOIN pause p ON p.ticket = t.id WHERE t.epic = ? ORDER BY 1", its)?]
+    let answers = """
+        SELECT q.id, q.ticket, q.visit, q.about, e.key, e.value FROM ticket t JOIN llm_question q ON q.ticket = t.id
+          JOIN llm_answer a ON a.question = q.id, json_each(a.answers) e
+        WHERE t.epic = ? ORDER BY q.id, e.id
+        """
+    for row in db.rows(answers, its)? {
+        let n = r.answers.len()
+        if n == 0 || r.answers[n - 1].question != row.int(0) {
+            r.answers.push(board.Answer { question: row.int(0), ticket: row.int(1), visit: row.int(2), about: row.int(3), said: [] })
+        }
+        r.answers[r.answers.len() - 1].said.push((row.text(4), row.bool(5)))
+    }
+    r.is_merging = is_there(db, """
+        SELECT 1 FROM outbox WHERE kind = 'merge' AND sent_at IS NULL AND given_up IS NULL AND json_extract(payload, '$$.ticket') = ?
+        """, its)?
+    r.approval_needed = is_there(db, "SELECT 1 FROM approval_needed WHERE epic = ?", its)?
+    r.at_once = is_there(db, "SELECT 1 FROM approved_by_import WHERE epic = ?", its)?
+}
+
+priv fn of_the_project(db: lite.Db, mut r: board.Rows) needs { lite.Sqlite } fails { lite.Refused } {
+    for row in db.rows("SELECT id, sha FROM main_version ORDER BY id", [])? { r.mains.push(board.Main { id: row.int(0), sha: row.text(1) }) }
+    r.import_first = store.facts.import_first(db)?
+    r.next_ticket = next(db, "ticket")?
+    r.next_finding = next(db, "finding")?
+}
+
+/// The number of the next row.
+pub fn next(db: lite.Db, table: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("SELECT coalesce(max(id), 0) + 1 FROM $table", [])?[0].int(0)
+}
+
+priv fn is_there(db: lite.Db, query: str, args: Vec<lite.Val>) -> bool needs { lite.Sqlite } fails { lite.Refused } { !db.rows(query, args)?.is_empty() }
+
+priv fn parts(db: lite.Db, query: str, its: Vec<lite.Val>) -> Vec<board.Part> needs { lite.Sqlite } fails { lite.Refused } {
+    [board.Part { ticket: row.int(0), version: row.int(1), number: row.int(2) } for row in db.rows(query, its)?]
+}
+
+priv fn tickets(db: lite.Db, its: Vec<lite.Val>) -> Vec<board.Ticket> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT id, level, parent, state, came_from, question, visit, step, waits_for, waits_since, priority, from_improvement,
+          approval, turn, requires_ci, source
+        FROM ticket WHERE epic = ? ORDER BY id
+        """
+    let found: Vec<board.Ticket> = []
+    for row in db.rows(query, its)? {
+        let came_from: Option<flow.State> = .None
+        if row.maybe_text(4) is .Some(word) { came_from = .Some(state(word)?) }
+        found.push(board.Ticket {
+            id: row.int(0), level: level(row.text(1))?, parent: row.maybe_int(2), state: state(row.text(3))?, came_from
+            question: row.maybe_int(5), visit: row.int(6), step: row.int(7), waits_for: row.maybe_text(8), waits_since: row.maybe_int(9)
+            priority: row.maybe_int(10), from_improvement: row.bool(11), approval: approval(row.text(12))?, turn: row.bool(13)
+            requires_ci: row.bool(14), source: row.maybe_text(15)
+        })
+    }
+    found
+}
+
+priv fn results(db: lite.Db, its: Vec<lite.Val>) -> Vec<board.Result> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT r.id, r.ticket, r.visit, r.version, r.kind, r.role, r.ok, r.sha, r.base, r.text, r.asked, r.question, r.place, r.late,
+          coalesce(json_array_length(r.small_fixes), 0), r.employee, r.merged
+        FROM ticket t JOIN result r ON r.ticket = t.id WHERE t.epic = ? ORDER BY r.id
+        """
+    [board.Result {
+        id: row.int(0), ticket: row.int(1), visit: row.int(2), version: row.maybe_int(3), kind: row.text(4), role: row.maybe_text(5)
+        ok: if row.maybe_int(6) is .Some(n) { .Some(n != 0) } else { .None }
+        sha: row.maybe_text(7), base: row.maybe_text(8), text: row.maybe_text(9), asked: row.maybe_text(10), question: row.maybe_int(11)
+        place: row.maybe_text(12), late: row.bool(13), small_fixes: row.int(14), employee: row.maybe_text(15), merged: row.maybe_text(16)
+    } for row in db.rows(query, its)?]
+}
+
+/// Most findings have none.
+priv fn files(text: str) -> Vec<str> { if text == "[]" { [] } else { store.lists.texts(text) } }
+
+priv fn findings(db: lite.Db, its: Vec<lite.Val>) -> Vec<board.Finding> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT f.id, f.event, f.ticket, f.what, f.place, f.fix, f.needs_plan, f.repository, f.settled, f.settled_by,
+          f.conflicts, f.protected, f.solution
+        FROM ticket t JOIN finding f ON f.ticket = t.id WHERE t.epic = ? ORDER BY f.id
+        """
+    [board.Finding {
+        id: row.int(0), event: row.int(1), ticket: row.int(2), what: row.text(3), place: row.text(4), fix: row.text(5)
+        needs_plan: row.bool(6), repository: row.maybe_text(7), settled: row.maybe_text(8), settled_by: row.maybe_int(9)
+        conflicts: files(row.text(10)), protected: files(row.text(11)), solution: row.maybe_text(12)
+    } for row in db.rows(query, its)?]
+}
+
+// ---- words ----------------------------------------------------------------------------------------------------------
+
+/// The schema has a check for each of them, so this only happens when the two don't fit together.
+priv fn unknown(word: str) -> lite.Refused { lite.Refused { code: 0, why: "nobody knows what '$word' is", name: "" } }
+
+priv fn level(word: str) -> flow.Level fails { lite.Refused } {
+    match word {
+        "epic" => .Epic
+        "story" => .Story
+        "task" => .Task
+        _ => fail unknown(word)
+    }
+}
+
+priv fn state(word: str) -> flow.State fails { lite.Refused } {
+    match word {
+        "backlog" => .Backlog
+        "ready" => .Ready
+        "in_progress" => .InProgress
+        "product_review" => .ProductReview
+        "code_review" => .CodeReview
+        "qa_review" => .QaReview
+        "ci" => .Ci
+        "release" => .Release
+        "blocked" => .Blocked
+        "done" => .Done
+        "cancelled" => .Cancelled
+        _ => fail unknown(word)
+    }
+}
+
+priv fn kind(word: str) -> flow.Kind fails { lite.Refused } {
+    match word {
+        "work" => .Work
+        "merge" => .Merge
+        "wait" => .Wait
+        "change" => .Change
+        _ => fail unknown(word)
+    }
+}
+
+priv fn approval(word: str) -> flow.Approval fails { lite.Refused } {
+    match word {
+        "none" => .Nobody
+        "owner" => .Owner
+        "merge_request" => .MergeRequest
+        _ => fail unknown(word)
+    }
+}
+
+priv fn size(word: str) -> flow.Size fails { lite.Refused } {
+    match word {
+        "small" => .Small
+        "unclear" => .Unclear
+        "large" => .Large
+        _ => fail unknown(word)
+    }
+}

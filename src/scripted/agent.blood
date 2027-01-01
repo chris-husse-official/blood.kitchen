@@ -1,0 +1,347 @@
+/// An agent that speaks ACP over standard input, as Claude's adapter does, and does what the text of its ticket says.
+///
+/// A ticket has a block for each role that does something of its own, which begins with its name: ```script qa_lead. Every
+/// line of it is a command for the shell, in the project's folder. `next turn` ends what is done for one request, and
+/// `next run` what is done in one run of this role for this ticket. The last run is repeated. `fail <JSON>` ends a turn
+/// with that error. A role without a block says yes to everything: it starts, plans one task, builds, approves, answers.
+/// `as usual` is what it does then.
+///
+/// What the owner writes can have such blocks too. A wish begins a thread in #product. Without a block for whoever answers
+/// it, it becomes an epic. The epic and its story both get the blocks of the wish, but
+/// ```script epic qa_lead only is in the epic, and ```script story qa_lead in the story. What begins with ```script task
+/// goes on from the story to its task, as the coder's and the QA lead's do. A follow-up only gets the coder's.
+///
+/// What is in a file script-before-chat is done before anybody answers in the chat.
+///
+/// A file script-<ticket>-<role> beside this program comes before a block. A real agent that reads the ticket, or is asked
+/// about it, then sees nothing of it.
+///
+/// In a block for the `model` is what it answers when it has to decide what was said: JSON with what isn't a yes, `wait`,
+/// or the answer as it is. Without it that is yes to all, but for `asks`: nobody has asked something then. In JSON that has
+/// `asks`, what the request doesn't ask is left out. When it's asked who has to wake up for messages, a line
+/// `wakes: dev-lead, coder` in a message says it, and without one it's nobody. A block for the `model` works there too.
+///
+/// An employee that was woken up in the chat does what a block of `sh` in a new message says, when it has to answer that
+/// message or its tag is in the line `wakes:`. `{here}` stands for the number of the message. What it has sent already in a
+/// session that broke off isn't sent again. When it's shown a question from the merge request that came meanwhile, it does
+/// that block too. Without a block, it answers "Fine" when it has to. For the product manager a
+/// block ```script product_manager does the same, and "Fine" follows when it sends no message.
+///
+/// A session that was halted goes on where it was: with the command that was stopped in the middle, or after a `fail`.
+///
+/// A request of nobody only shows whether the sign-in is right: any is, but `wrong`, `busy` and `used-up`. The last one is
+/// right too once there is a file `loaded-up` beside this program.
+namespace scripted.agent
+
+const PAUSED: str = "You were paused in the middle of your work"
+const ASSISTANT: str = "You are the assistant of swarm.cafe."
+const IMPORTER: str = "You import a project into swarm.cafe."
+const EFFORTS: [str; 2] = ["low", "high"]
+
+pub bundle Acts = { sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+
+/// The error, as JSON.
+struct Failed { error: str }
+
+/// Until nobody asks any more.
+pub fn run() -> u8 needs { Acts } {
+    let heard: Vec<u8> = []
+    let piece: Vec<u8> = Vec.filled<u8>(65536, 0)
+    while true {
+        let size = (sys.Linux.read(0, mut piece) ?? 0).to_u64()
+        if size == 0 { return 0 }
+        for i in 0..size {
+            if piece[i] != '\n' {
+                heard.push(piece[i])
+                continue
+            }
+            let asked = std.json.Value.parse(std.text.from_utf8_lossy(heard)) ?? .Null
+            heard.clear()
+            if answer(asked) is .Some(said) { say(said) }
+        }
+    }
+    0
+}
+
+/// `fields`: of a message, as JSON without the braces.
+pub fn say(fields: str) needs { std.sys.Stdio } { scripted.says("{\"jsonrpc\":\"2.0\",$fields}") }
+
+/// What is said in the end. None: nobody asked anything.
+pub fn answer(given: std.json.Value) -> Option<str> needs { Acts } {
+    let id = (given.get_view("id") ?? return .None).encode()
+    let method = given.get_view("method") ?? return .None
+    let values = given.get("params") ?? .Null
+    let result = handle(method.as_str() ?? "", values) catch { Failed { error } => return .Some("\"id\":$id,\"error\":$error") }
+    .Some("\"id\":$id,\"result\":$result")
+}
+
+/// A text in this group of JSON, or nothing.
+pub fn text(group: std.json.Value, name: str) -> str {
+    let .Some(found) = group.get_view(name) else { return "" }
+    (found.as_str() ?? "").clone()
+}
+
+priv fn handle(method: str, given: std.json.Value) -> str needs { Acts } fails { Failed } {
+    match method {
+        "initialize" => "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true},\"authMethods\":[]}"
+        "session/new" => {
+            let session = random()
+            save(session, There { turns: .None, done: 0, at: .Some(0) })?
+            "{\"sessionId\":\"$session\",\"configOptions\":${options("low")}}"
+        }
+        "session/load" => {
+            let _ = there(text(given, "sessionId"))?
+            "{\"configOptions\":${options("low")}}"
+        }
+        "session/set_config_option" => {
+            let value = text(given, "value")
+            if value != EFFORTS[0] && value != EFFORTS[1] {
+                fail Failed { error: "{\"code\":-32602,\"message\":${std.json.encode("Invalid value for effort: $value")}}" }
+            }
+            "{\"configOptions\":${options(value)}}"
+        }
+        "session/prompt" => {
+            let all = ""
+            if given.get_view("prompt") is .Some(parts) {
+                for i in 0..parts.len() { if parts.at_view(i) is .Some(one) { all.push(text(one, "text")) } }
+            }
+            prompt(text(given, "sessionId"), all)?
+            "{\"stopReason\":\"end_turn\"}"
+        }
+        _ => fail Failed { error: "{\"code\":-32601,\"message\":${std.json.encode("Method not found: $method")}}" }
+    }
+}
+
+priv fn random() -> str needs { std.sys.Random } {
+    std.text.to_hex(std.sys.Random.bytes(16) ?? return "00")
+}
+
+priv fn options(effort: str) -> str {
+    let choices = std.text.join(["{\"value\":\"$one\",\"name\":\"$one\"}" for one in EFFORTS], ",")
+    "[{\"id\":\"effort\",\"name\":\"Effort\",\"type\":\"select\",\"currentValue\":\"$effort\",\"options\":[$choices]}]"
+}
+
+// ---- a session ------------------------------------------------------------------------------------------------------
+
+/// `turns`: what it does for each request, once the first one has said it. `done`: so many of them have begun. `at`: the line
+/// that it's at, while it's in the middle of one.
+@derive(std.Json)
+struct There { turns: Option<Vec<Vec<str>>>, done: u64, at: Option<u64> }
+
+priv fn file(session: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/", ".claude/projects/$session.json")
+}
+
+priv fn save(session: str, there: There) needs { Acts } fails { Failed } {
+    try {
+        sys.make_folders(sys.parts(file(session)).0)?
+        sys.write(file(session), std.bytes.of_str(std.json.encode(there)))?
+    } catch { std.sys.IoError { path, kind } => fail Failed { error: "{\"code\":-32603,\"message\":${std.json.encode("$path: $kind")}}" } }
+}
+
+priv fn there(session: str) -> There needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+    let missing = "{\"code\":-32002,\"message\":\"Resource not found\"}"
+    let its = sys.read_text(file(session)) ?? fail Failed { error: missing.clone() }
+    std.json.decode<There>(its) ?? fail Failed { error: missing }
+}
+
+/// Where scripts, counters and signs are. An agent of no project has no package folder for them.
+priv fn beside(name: str) -> str needs { sys.Linux, std.sys.Env } { std.path.join(std.sys.Env.var("SCRIPTED") ?? told() ?? scripted.here(), name) }
+
+/// The folder in the command that the stand-in for ACPX got for this agent, since that runs no shell.
+priv fn told() -> Option<str> needs { std.sys.Env } {
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        let parts = word.split("SCRIPTED:-")
+        if parts.len() > 1 { return .Some(parts[1].split("}")[0].clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// As Claude's adapter says it.
+priv fn wrong_sign_in() -> Option<str> needs { sys.Linux, std.sys.Env } {
+    if sys.exists(beside("loaded-up")) { return .None }
+    match std.sys.Env.var("SCRIPTED_SIGN_IN") ?? "" {
+        "wrong" => .Some("{\"code\":-32000,\"message\":\"Authentication required: wrong\"}")
+        "busy" => .Some("{\"code\":-32603,\"message\":\"Overloaded\",\"data\":{\"errorKind\":\"overloaded\"}}")
+        "used-up" => .Some("{\"code\":-32003,\"message\":\"You've hit your session limit\"}")
+        _ => .None
+    }
+}
+
+priv fn prompt(session: str, asked: str) needs { Acts } fails { Failed } {
+    let its = there(session)?
+    let goes_on = asked.starts_with(PAUSED)
+    if goes_on {
+        if its.turns.is_some() && its.at.is_some() { its.done -= 1 } // what it was in the middle of
+    } else if its.turns.is_none() && role_of(asked).is_none() && !asked.starts_with(ASSISTANT) && !asked.starts_with(IMPORTER) {
+        if wrong_sign_in() is .Some(error) { fail Failed { error } }
+        if asked.contains("\n## Your answer\n") {
+            speak(session, scripted.models.decision(asked)?)
+            spent(session, 0.25)
+        }
+        return
+    }
+    let turns = if its.turns is .Some(before) { before.clone() } else { scripted.work.turns(asked) } // the first request has the ticket
+    let number = its.done
+    its.done += 1
+    while turns.len() <= number { turns.push([]) }
+    let line = if goes_on { its.at ?? 0 } else { 0 }
+    while line < turns[number].len() {
+        let what = turns[number][line].clone()
+        let at = if what.starts_with("fail ") { line + 1 } else { line }
+        save(session, There { turns: .Some(turns.clone()), done: its.done, at: .Some(at) })?
+        if scripted.behind(what, "fail ") is .Some(error) {
+            let code = if (std.json.Value.parse(error) ?? .Null).get_view("code") is .Some(one) { one.as_i64() ?? 0 } else { 0 }
+            // an agent that is halted has said something before
+            if code == -32000 || code == -32003 { speak(session, "(it can't go on)\n") }
+            fail Failed { error: error.clone() }
+        }
+        let (code, said) = in_shell(what)
+        speak(session, "$$ $what\n$said(exit code $code)\n")
+        turns[number].append_cloned(scripted.work.asked_meanwhile(said)) // which this loop comes to as well
+        line += 1
+    }
+    save(session, There { turns: .Some(turns), done: its.done, at: .None })? // it has ended this turn
+    spent(session, 0.25 * its.done.to_f64())
+}
+
+priv fn in_shell(line: str) -> (i32, str) needs { Acts } {
+    let variables = sys.all_variables().filter { one => one.0 != "SCRIPTED" }
+    variables.push(("SCRIPTED", std.sys.Env.var("SCRIPTED") ?? scripted.here()))
+    let c = sys.Command { words: ["sh", "-c", line.clone()], variables, input: .From(0), errors: .WithOutput, alone: .No }
+    let done = sys.run(c) catch { sys.NotStarted { .. } | sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => return (127, "sh can't be started\n") }
+    (done.code, done.said())
+}
+
+priv fn speak(session: str, said: str) needs { std.sys.Stdio } {
+    update(session, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(said)}}}")
+}
+
+priv fn spent(session: str, amount: f64) needs { std.sys.Stdio } {
+    update(session, "{\"sessionUpdate\":\"usage_update\",\"used\":1,\"size\":100,\"cost\":{\"amount\":$amount,\"currency\":\"USD\"}}")
+}
+
+priv fn update(session: str, what: str) needs { std.sys.Stdio } {
+    say("\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session\",\"update\":$what}")
+}
+
+// ---- its scripts ----------------------------------------------------------------------------------------------------
+
+/// `You are Ada, a product manager in a team`: the role, and what it's called.
+pub fn role_of(asked: str) -> Option<(str, str)> {
+    for line in asked.lines() {
+        let rest = line.strip_prefix("You are ") ?? continue
+        for between in [", a ", ", an "] {
+            let cut = std.text.split_once(rest, between) ?? continue
+            let role = std.text.split_once(cut.after, " in a team") ?? continue
+            if is_role(role.before) {
+                return .Some((role.before.clone(), cut.before.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_role(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) != ' ' && text.byte(i) != '_' && !std.text.is_ascii_alnum(text.byte(i)) { return false } }
+    true
+}
+
+/// The part for this one of the runs with this name, which are counted in a folder that outlives the containers.
+pub fn this_run(script: str, name: str) -> str needs { sys.Linux, std.sys.Env } {
+    let runs = script.split("next run\n")
+    let number: u64 = 0
+    while true {
+        try {
+            sys.write_new(beside("$name-$number"), [], 0o644)?
+            break
+        } catch { std.sys.IoError { kind, .. } => if kind != .Exists { break } }
+        number += 1
+    }
+    runs[std.num.min(number, runs.len() - 1)].clone()
+}
+
+pub fn in_turns(script: str) -> Vec<Vec<str>> {
+    [[line.clone() for line in turn.lines() if !line.trim().is_empty()] for turn in script.split("next turn\n")]
+}
+
+/// A script of a file beside this program.
+pub fn script_beside(name: str) -> Option<str> needs { sys.Linux, std.sys.Fs, std.sys.Env } { (try sys.read_text(beside(name))).ok() }
+
+pub fn hash_of(name: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(name)).to_vec())[0..16].clone() }
+
+/// Whoever waits is seen by a sign, and goes on with another one.
+pub fn waits_for_go() needs { sys.Linux, std.sys.Fs, std.sys.Env } {
+    sys.write(beside("held"), []) ?? ()
+    let ready = 0u32
+    while !sys.exists(beside("go")) { let _ = sys.Linux.wait([], -1, 20, mut ready) ?? 0 }
+}
+
+/// What the blocks with one of these heads say: "```script coder", with the lines after it up to the next "```".
+pub fn blocks(all: str, heads: Vec<str>) -> Vec<str> { [one.1.clone() for one in blocks_with_heads(all, heads)] }
+
+/// The same, each with its head.
+pub fn blocks_with_heads(all: str, heads: Vec<str>) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let now: Option<(str, str)> = .None
+    for line in all.split("\n") {
+        if now is .Some(one) {
+            if line.starts_with("```") {
+                found.push(one.clone())
+                now = .None
+            } else { now = .Some((one.0.clone(), "${one.1}$line\n")) }
+            continue
+        }
+        for head in heads { if line == "```$head" { now = .Some((head.clone(), "")) } }
+    }
+    found
+}
+
+/// Without what all its lines begin with.
+pub fn dedent(all: str) -> str {
+    let least: Option<u64> = .None
+    for line in all.split("\n") {
+        if line.trim().is_empty() { continue }
+        let spaces = line.len() - line.trim_start().len()
+        least = .Some(if least is .Some(before) { std.num.min(before, spaces) } else { spaces })
+    }
+    let cut = least ?? 0
+    std.text.join([if line.trim().is_empty() { "" } else { line[cut..line.len()].clone() } for line in all.split("\n")], "\n")
+}
+
+/// The messages in a request: the line of each, and its text as it was written.
+pub fn messages(all: str) -> Vec<(str, str)> {
+    let lines = all.split("\n")
+    let found: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if !line.starts_with("Message ") || !line.ends_with(":") || i >= lines.len() || !lines[i].is_empty() { continue }
+        i += 1
+        let its = ""
+        while i < lines.len() && (lines[i].is_empty() || lines[i].starts_with("    ")) {
+            its.push("${lines[i]}\n")
+            i += 1
+        }
+        found.push((line, dedent(its)))
+    }
+    found
+}
+
+/// The number of a message, from its line.
+pub fn number_of(line: str) -> str {
+    let from: u64 = 8
+    let to = line.skip_bytes(from, { c => std.text.is_ascii_digit(c) })
+    line[from..to].clone()
+}
+
+/// The names after `wakes:`.
+pub fn wakes(said: str) -> Option<Vec<str>> {
+    for line in said.lines() {
+        if scripted.behind(line, "wakes: ") is .Some(names) { return .Some([one.trim().clone() for one in names.split(",")]) }
+    }
+    .None
+}

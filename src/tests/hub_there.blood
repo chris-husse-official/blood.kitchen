@@ -1,0 +1,451 @@
+/// The swarm with its GitHub connector and a GitHub in memory. What the swarm does meanwhile, it does in the middle of a
+/// request, as another thread would.
+namespace tests.hub_there
+
+pub const SHOP: str = "shop"
+/// The same repository, where an epic gets in with a merge commit.
+pub const WITH_COMMITS: str = "shop-with-commits"
+
+pub layer lite.web.Web.Fake: lite.web.Web needs { tests.hub_fake.Held, tests.hub_fake.Asks } {
+    fn ask(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { answered(r)? }
+}
+
+priv fn answered(r: lite.web.Request) -> lite.web.Response needs { tests.hub_fake.Held, tests.hub_fake.Asks } fails { lite.web.NoAnswer } {
+    let .Some(answer) = tests.hub_fake.asked_of(r) else { fail lite.web.NoAnswer { code: 52, why: "the connection failed" } }
+    answer
+}
+
+const LOGS: str = "/logs-of/" // where GitHub keeps them, on another host
+
+/// The same GitHub, but over HTTP, so with the code that really asks. In a thread of its own, until `is_over`.
+pub fn serves_all(server: lite.serve.Server) needs { tests.hub_fake.Held, tests.hub_fake.Asks, std.sys.Net, std.sys.Poll } {
+    while !tests.hub_fake.tell({ mut f => f.is_over }) {
+        let came = server.next(20000000) catch { std.sys.IoError { .. } => return }
+        if came is .Some(asked) { serves(server, asked) }
+    }
+}
+
+/// Whoever asks that server.
+pub layer lite.web.Web.At(port: u16): lite.web.Web needs { lite.web.Curl } {
+    fn ask(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { asked_at(port, r)? }
+}
+
+pub fn asked_at(port: u16, r: lite.web.Request) -> lite.web.Response needs { lite.web.Curl } fails { lite.web.NoAnswer } {
+    lite.web.ask(lite.web.Request { url: r.url.replace(tests.hub_fake.URL, "http://127.0.0.1:$port"), ..r.clone() })?
+}
+
+priv fn serves(server: lite.serve.Server, asked: lite.serve.Asked) needs { tests.hub_fake.Held, tests.hub_fake.Asks, std.sys.Net } {
+    let of_logs = asked.url.starts_with(LOGS)
+    let url = "${tests.hub_fake.URL}${if of_logs { "/${asked.url[LOGS.len()..asked.url.len()]}" } else { asked.url.clone() }}"
+    // without those of the way over HTTP, which no recording has
+    let headers = asked.headers.filter { h => !(std.text.eq_ignore_ascii_case(h.0, "host") || std.text.eq_ignore_ascii_case(h.0, "content-length")) }
+    if of_logs {
+        // our sign-in has no business there
+        let given = asked.headers.any { h => std.text.eq_ignore_ascii_case(h.0, "authorization") }
+        tests.hub_fake.tell() { mut f => if given { f.went_wrong += 1 } }
+        headers.push(("Authorization", "token ${tests.hub_fake.TOKEN}"))
+    } else if asked.url.ends_with("/logs") {
+        let to = "http://localhost:${server.port}$LOGS${asked.url[1..asked.url.len()]}"
+        return server.answer(asked.id, .{ status: 302, headers: [("Location", to)], body: [] }, false)
+    }
+    let r = lite.web.Request { method: asked.method.clone(), url, headers, body: asked.body.clone(), authorities: "" }
+    let answer = tests.hub_fake.asked_of(r)
+    match answer {
+        .Some(its) => server.answer(asked.id, its.clone(), false)
+        .None => server.answer(asked.id, .{ status: 200, headers: [], body: std.bytes.of_str("{\"number\": 1}") }, true)
+    }
+}
+
+pub layer hub.api.SignIn.Fixed: hub.api.SignIn {
+    fn token(_: str) -> str { tests.hub_fake.TOKEN }
+    fn forget(_: str) -> () {}
+    fn noted(_: str, _: Option<hub.Failed>) -> () {}
+}
+
+/// As the swarm's Git pushes, with its lease.
+pub layer hub.Remote.Fake: hub.Remote needs { tests.hub_fake.Held, tests.hub_git.Git } {
+    fn land(_: str, _: str, _: str) -> Option<hub.NotMoved> { .Some(hub.NotMoved { why: "GitHub does that" }) }
+    fn push(repository: str, commit: str, branch: str, expected: Option<str>) -> () fails { hub.Failed } { pushed(repository, commit, branch, expected)? }
+}
+
+priv fn pushed(repository: str, commit: str, branch: str, expected: Option<str>) needs { tests.hub_fake.Held, tests.hub_git.Git } fails { hub.Failed } {
+    let done = tests.hub_fake.tell_of(repository) { mut f => try f.swarm_pushes(commit, branch, expected) }
+    match done {
+        .Ok(_) => {}
+        .Err(e) => if e.status == 0 { fail .Unreachable { why: "the connection failed" } } else { fail .SomebodyPushed { why: e.message.clone() } }
+    }
+}
+
+// ---- what the swarm does meanwhile ----------------------------------------------------------------------------------
+
+layer lite.web.Web.Between(g: view hub.github.GitHub, h: view hub.heard.Heard): lite.web.Web needs {
+    hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git
+} {
+    fn ask(r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { asked(g, h, r)? }
+}
+
+priv fn asked(g: hub.github.GitHub, h: hub.heard.Heard, r: lite.web.Request) -> lite.web.Response needs {
+    hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git
+} fails { lite.web.NoAnswer } {
+    let about = "${r.method} ${r.url.replace(tests.hub_fake.URL, "").split("?")[0]}"
+    happens(g, h, about, .Before)
+    let answer = lite.web.Web.ask(r)?
+    happens(g, h, about, .After)
+    answer
+}
+
+priv fn happens(g: hub.github.GitHub, h: hub.heard.Heard, about: str, when: tests.hub_fake.When) needs {
+    hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git
+} {
+    let then = tests.hub_fake.tell() { mut f => f.happens(about, when) }
+    if then is .Some(it) && it is .Swarm(what) { does(g, h, what) }
+}
+
+layer hub.Remote.Between(g: view hub.github.GitHub, h: view hub.heard.Heard): hub.Remote needs {
+    hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git
+} {
+    fn land(repository: str, commit: str, base: str) -> Option<hub.NotMoved> fails { hub.Failed } { hub.Remote.land(repository, commit, base)? }
+    fn push(repository: str, commit: str, branch: str, expected: Option<str>) -> () fails { hub.Failed } { push_and(g, h, commit, branch, expected)? }
+}
+
+priv fn push_and(g: hub.github.GitHub, h: hub.heard.Heard, commit: str, branch: str, expected: Option<str>) needs {
+    hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git
+} fails { hub.Failed } {
+    hub.Remote.push(SHOP, commit, branch, expected)?
+    let looks = tests.hub_fake.tell() { mut f =>
+        let looks = f.looks_after_push
+        f.looks_after_push = false
+        looks
+    }
+    if looks { does(g, h, .Looks) }
+}
+
+/// When it goes wrong, the test sees what is there afterwards.
+priv fn does(g: hub.github.GitHub, h: hub.heard.Heard, what: tests.hub_fake.Does) needs { hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git } {
+    let done: Option<()> = try doing(g, h, what)
+    if done.is_none() { tests.hub_fake.tell() { mut f => f.went_wrong += 1 } }
+}
+
+priv fn doing(g: hub.github.GitHub, h: hub.heard.Heard, what: tests.hub_fake.Does) needs {
+    hub.github.There, hub.Remote, tests.hub_fake.Held, tests.hub_git.Git
+} fails { hub.Failed, lite.Refused } {
+    let commit = tests.hub_git.at(SHOP, "swarm/epic-1") ?? ""
+    provide { hub.MergeRequests.GitHub(g, h) } {
+        match what {
+            .Looks => hub.github.look(g, h, SHOP)?
+            .Opens(other) => {
+                let given = hub.Opening { title: "An epic", text: "What it's for", commit: other.clone(), base: "" }
+                let _ = hub.MergeRequests.open(SHOP, "epic-1", 1, given)?
+            }
+            .RunsAgain => hub.MergeRequests.run_again(SHOP, commit)?
+            .RunsAgainTwice => {
+                let lost: Option<()> = try hub.MergeRequests.run_again(SHOP, commit)
+                if lost.is_none() {
+                    tests.hub_fake.tell() { mut f =>
+                        let job = f.newest("check")
+                        f.ends(job, "success")
+                    }
+                }
+                hub.MergeRequests.run_again(SHOP, commit)?
+            }
+            .PushesAgain => {
+                let there = tests.hub_fake.tell() { mut f => f.runs_of("verify") }
+                h.will_push_again(SHOP, commit, there, std.sys.Clock.wall())?
+            }
+        }
+    }
+}
+
+// ---- the swarm ------------------------------------------------------------------------------------------------------
+
+/// What tests do with the connector, besides what any other has.
+pub service Swarm {
+    fn look() -> () fails { hub.Failed, lite.Refused }
+    /// A look of its thread. Gives back the seconds until the next one.
+    fn turn() -> i64
+    fn trouble() -> Option<hub.github.Trouble>
+    /// It was killed, and starts again.
+    fn restart() -> ()
+    /// Its file is empty.
+    fn loses_its_file() -> () fails { lite.Refused }
+    /// The nth write in its file fails, and all after it. 0: it can write again.
+    fn dies_at(nth: i64) -> () fails { lite.Refused }
+    /// What is saved, one line for each row.
+    fn saved() -> Vec<str> fails { lite.Refused }
+    fn rows(sql: str) -> Vec<lite.Row> fails { lite.Refused }
+}
+
+const TABLES: str = "request news dealt written merge checks"
+
+layer hub.MergeRequests.Here: hub.MergeRequests, Swarm needs {
+    hub.github.There, hub.Remote, std.sys.Fs, tests.hub_fake.Held, tests.hub_git.Git
+} fails { lite.Refused, std.sys.IoError } {
+    let g: hub.github.GitHub = hub.github.GitHub.new(where_it_is(), repositories())
+    defer hub.github.GitHub.close(move g)
+    let h: hub.heard.Heard = hub.heard.open(":memory:", SHOP)?
+    defer hub.heard.Heard.close(move h)
+    fn open(repository: str, id: str, epic: i64, given: hub.Opening) -> str fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.open(repository, id, epic, given)? } }
+    }
+    fn sources() -> Vec<str> {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.sources() } }
+    }
+    fn listen(source: str, after: i64) -> Vec<hub.News> fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.listen(source, after)? } }
+    }
+    fn reply(repository: str, id: str, epic: i64, to: i64, text: str) -> () fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.reply(repository, id, epic, to, text)? } }
+    }
+    fn merge(repository: str, id: str, epic: i64, commit: str, base: str) -> hub.Merge fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.merge(repository, id, epic, commit, base)? } }
+    }
+    fn merged(repository: str, id: str, epic: i64, commit: str) -> () fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.merged(repository, id, epic, commit)? } }
+    }
+    fn landed(repository: str, epic: i64) -> Option<str> fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.landed(repository, epic)? } }
+    }
+    fn approved(repository: str, epic: i64) -> Option<hub.Approvals> fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.approved(repository, epic)? } }
+    }
+    fn close(repository: str, epic: i64) -> () fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.close(repository, epic)? } }
+    }
+    fn renew_approvals(repository: str, epic: i64, why: str) -> () fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.renew_approvals(repository, epic, why)? } }
+    }
+    fn checks(repository: str, commit: str) -> hub.Checks fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.checks(repository, commit)? } }
+    }
+    fn log(repository: str, commit: str) -> str fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.log(repository, commit)? } }
+    }
+    fn run_again(repository: str, commit: str) -> () fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.run_again(repository, commit)? } }
+    }
+    fn draft(repository: str, id: str, task: i64, title: str, commit: str) -> str fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.draft(repository, id, task, title, commit)? } }
+    }
+    fn end_draft(repository: str, task: i64) -> () fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.end_draft(repository, task)? } }
+    }
+    fn drafts(repository: str) -> Vec<i64> fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.drafts(repository)? } }
+    }
+    fn pushed(repository: str, ticket: i64) -> Option<str> fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.pushed(repository, ticket)? } }
+    }
+    fn accept(repository: str, ticket: i64, theirs: str) -> () fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.accept(repository, ticket, theirs)? } }
+    }
+    fn put_back(repository: str, ticket: i64, theirs: str, ours: Option<str>) -> bool fails { hub.Failed, lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.put_back(repository, ticket, theirs, ours)? } }
+    }
+    fn needs(repository: str) -> hub.Needs fails { hub.Failed } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.needs(repository)? } }
+    }
+    fn link(repository: str, epic: i64) -> Option<str> fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.link(repository, epic)? } }
+    }
+    fn branch(repository: str, ticket: i64) -> Option<hub.Branch> fails { lite.Refused } {
+        provide { lite.web.Web.Between(g, h) } { provide { hub.Remote.Between(g, h), hub.MergeRequests.GitHub(g, h) } { hub.MergeRequests.branch(repository, ticket)? } }
+    }
+    fn look() -> () fails { hub.Failed, lite.Refused } { provide { lite.web.Web.Between(g, h) } { hub.github.look(g, h, SHOP)? } }
+    fn turn() -> i64 { provide { lite.web.Web.Between(g, h) } { hub.github.turn(g, h, SHOP) } }
+    fn trouble() -> Option<hub.github.Trouble> { g.trouble(SHOP) }
+    fn restart() -> () { g.begin_again() }
+    fn loses_its_file() -> () fails { lite.Refused } { emptied(h)? }
+    fn dies_at(nth: i64) -> () fails { lite.Refused } { stops_writing(h, nth)? }
+    fn saved() -> Vec<str> fails { lite.Refused } { h.alone() { db => tests.outside.rows_of(db)? }? }
+    fn rows(sql: str) -> Vec<lite.Row> fails { lite.Refused } { h.alone() { db => db.rows(sql, [])? }? }
+}
+
+/// For a whole swarm, which looks there again and again.
+pub fn where_a_swarm_looks() -> hub.api.Where { hub.api.Where { pause: .Some(50), ..where_it_is() } }
+
+pub fn where_it_is() -> hub.api.Where { hub.api.Where { address: tests.hub_fake.URL, seconds: 30, apart: 0, page: tests.hub_fake.PAGE } }
+
+pub fn repositories() -> Vec<hub.github.Repository> {
+    [
+        hub.github.Repository { name: SHOP, there: tests.hub_fake.OURS }
+        hub.github.Repository { name: WITH_COMMITS, there: tests.hub_fake.OURS, how: .Commit }
+    ]
+}
+
+priv fn emptied(h: hub.heard.Heard) needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        for table in ["checks", "merge", "written", "dealt", "news", "request"] { db.script("DELETE FROM $table")? }
+    }?
+}
+
+/// SQLite takes back what the write has changed, so also that it was counted, and every later one fails too.
+priv fn stops_writing(h: hub.heard.Heard, nth: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    h.alone() { db =>
+        db.script("CREATE TEMP TABLE IF NOT EXISTS left (writes INTEGER); DELETE FROM left; INSERT INTO left VALUES ($nth)")?
+        for table in TABLES.split(" ") {
+            for what in ["INSERT", "UPDATE", "DELETE"] {
+                let name = "stops_${table}_$what"
+                db.script("DROP TRIGGER IF EXISTS $name")?
+                if nth == 0 { continue }
+                db.script("""
+                    CREATE TEMP TRIGGER $name BEFORE $what ON main.$table BEGIN
+                      SELECT raise(ABORT, 'killed') WHERE (SELECT writes FROM left) <= 1;
+                      UPDATE left SET writes = writes - 1;
+                    END
+                    """)?
+            }
+        }
+    }?
+}
+
+pub bundle There = {
+    std.sys.SystemFs, sys.NoPoints, std.sys.SystemEnv, lite.Sqlite, std.sys.Clock.Test, tests.hub_git.Git.Memory, tests.hub_fake.Held.Here, lite.sign.Openssl, lite.web.Web.Fake
+    hub.api.SignIn.Fixed, hub.Remote.Fake, hub.MergeRequests.Here, tests.hub_suite.People.There
+}
+
+layer tests.hub_suite.People.There: tests.hub_suite.People needs { tests.hub_fake.Held, tests.hub_git.Git, Swarm, lite.Sqlite } {
+    fn colleague() -> str { "bob" }
+    fn comment(epic: i64, author: str, text: str) -> () { said(epic, author, text) }
+    fn approve(epic: i64, _: str) -> () { approved(epic) }
+    fn number_of_requests() -> u64 { open_ones() }
+    fn commit(epic: i64) -> str { head_of(epic) }
+    fn look() -> () fails { hub.Failed, lite.Refused } { Swarm.look()? }
+}
+
+/// The number of the pull request of an epic.
+pub fn number(epic: i64) -> i64 needs { tests.hub_fake.Held } {
+    tests.hub_fake.tell() { mut f =>
+        let out: i64 = 0
+        for one in f.requests { if one.branch == "swarm/epic-$epic" { out = one.number } }
+        out
+    }
+}
+
+priv fn said(epic: i64, author: str, text: str) needs { tests.hub_fake.Held } {
+    let its = number(epic)
+    tests.hub_fake.tell() { mut f => let _ = f.comment(author, its, text) }
+}
+
+priv fn approved(epic: i64) needs { tests.hub_fake.Held } {
+    let its = number(epic)
+    tests.hub_fake.tell() { mut f =>
+        f.required_approvals = 1
+        let _ = f.review("carol", its, "APPROVED", "", [])
+    }
+}
+
+priv fn open_ones() -> u64 needs { tests.hub_fake.Held } {
+    tests.hub_fake.tell() { mut f => f.requests.filter({ one => one.open && one.branch.starts_with("swarm/epic-") }).len() }
+}
+
+priv fn head_of(epic: i64) -> str needs { tests.hub_git.Git } { tests.hub_git.at(SHOP, "swarm/epic-$epic") ?? "" }
+
+// ---- what tests say -------------------------------------------------------------------------------------------------
+
+/// All that a test can use.
+pub bundle Used = {
+    hub.MergeRequests, Swarm, tests.hub_suite.People, tests.hub_fake.Held, tests.hub_git.Git, lite.web.Web, hub.api.SignIn, std.sys.Clock
+    std.sys.Clock.TestControl, std.r#test.Asserts, std.sys.Env, std.sys.Fs
+}
+
+/// Something that the swarm does with its epic, or with the draft of task 12.
+@derive(Eq, Show)
+pub enum Do {
+    Open(str)
+    OpenAnew(str)
+    Merge
+    Look
+    Needs
+    Close
+    RunAgain
+    Log
+    Draft
+    EndDraft
+    PutBack { theirs: str, ours: Option<str> }
+    /// To the first news.
+    Reply(str)
+    Renew
+}
+
+/// What it gives back, as a text, or how it went wrong, such as `unreachable: …`.
+pub fn tried(what: Do) -> str needs { Used } {
+    done(what) catch {
+        lite.Refused { why, .. } => "file: $why"
+        hub.Failed.Unreachable { why } => "unreachable: $why"
+        hub.Failed.SignInRefused { why, .. } => "sign-in: $why"
+        hub.Failed.Refused { why, .. } => "refused: $why"
+        hub.Failed.NotYet { why } => "not yet: $why"
+        hub.Failed.SomebodyPushed { why } => "somebody pushed: $why"
+        hub.Failed.NeverOpened { why } => "never opened: $why"
+    }
+}
+
+pub fn done(what: Do) -> str needs { Used } fails { hub.Failed, lite.Refused } {
+    match what {
+        .Open(commit) => tests.hub_suite.open_with(1, commit)?
+        .OpenAnew(commit) => {
+            let base = tests.hub_suite.main_at()
+            hub.MergeRequests.open(SHOP, "again", 1, hub.Opening { title: "An epic", text: "What it's for", commit: commit.clone(), base, anew: true })?
+        }
+        .Merge => match tests.hub_suite.merge()? {
+            .As(commit) => "as $commit"
+            .Blocked { why, by_service } => "blocked${if by_service { " by github" } else { "" }}: $why"
+        }
+        .Look => {
+            Swarm.look()?
+            ""
+        }
+        .Needs => "${hub.MergeRequests.needs(SHOP)?.approvals}"
+        .Close => {
+            hub.MergeRequests.close(SHOP, 1)?
+            ""
+        }
+        .RunAgain => {
+            hub.MergeRequests.run_again(SHOP, tests.hub_suite.work(1))?
+            ""
+        }
+        .Log => hub.MergeRequests.log(SHOP, tests.hub_suite.work(1))?
+        .Draft => hub.MergeRequests.draft(SHOP, "task-12-visit-3-draft", 12, "Not for merging: a task", tests.hub_suite.work(12))?
+        .EndDraft => {
+            hub.MergeRequests.end_draft(SHOP, 12)?
+            ""
+        }
+        .PutBack { theirs, ours } => "${hub.MergeRequests.put_back(SHOP, 1, theirs, ours)?}"
+        .Reply(text) => {
+            hub.MergeRequests.reply(SHOP, "reply-1", 1, hub.MergeRequests.listen("github", 0)?[0].number, text)?
+            ""
+        }
+        .Renew => {
+            hub.MergeRequests.renew_approvals(SHOP, 1, "CI has fixed something")?
+            ""
+        }
+    }
+}
+
+pub fn is_away(said: str) -> bool { said.starts_with("unreachable: ") }
+
+/// Such as `failed: lint`.
+pub fn state(commit: str) -> str needs { Used } fails { lite.Refused } {
+    let now = hub.MergeRequests.checks(SHOP, commit)?
+    let name = hub.heard.state_name(now.state)
+    if now.failed.is_empty() { name } else { "$name: ${std.text.join(now.failed, ", ")}" }
+}
+
+/// After another look.
+pub fn next_state() -> str needs { Used } fails { hub.Failed, lite.Refused } {
+    Swarm.look()?
+    state(tests.hub_suite.work(1))?
+}
+
+pub fn commits(by: str, commit: str, titles: Vec<str>) -> hub.What {
+    .Interfered(.{ what: .Commits, by: by.clone(), commit: .Some(commit.clone()), commits: titles.clone() })
+}
+
+pub fn closed(by: str) -> hub.What { .Interfered(.{ what: .Closed, by: by.clone() }) }
+
+pub fn deleted(by: str) -> hub.What { .Interfered(.{ what: .BranchDeleted, by: by.clone() }) }
+
+/// As main needs them.
+pub fn approvals(commit: str, ok: bool) -> hub.What { .Approvals(.{ commit: commit.clone(), ok, needed: true }) }
+
+pub fn none_needed(commit: str) -> hub.What { .Approvals(.{ commit: commit.clone(), ok: true, needed: false }) }

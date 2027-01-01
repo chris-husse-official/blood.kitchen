@@ -1,0 +1,410 @@
+/// What you have to know, and in words what somebody has handed in. It only reads, so it works beside the swarm.
+namespace core.told
+
+/// So many epics are told as merged, the last ones.
+const MERGED: i64 = 5
+const GENERAL: str = "general"
+
+/// `option`: what a command needs to be about this project. `stopped`: where employees have reached the limit.
+pub fn told(
+    db: lite.Db
+    refused: Set<i64>
+    option: str
+    staff: core.Staff
+    stopped: Vec<core.Place>
+) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let all = merged(db, option, staff)?
+    all.append_move(cancelled(db)?)
+    let questions = core.waiting.questions(db, refused)?
+    all.append_move(asked(db, questions, refused, option)?)
+    all.append_move(undecided(db, questions, option)?)
+    all.append_move(nobody_woke_up(db, option)?)
+    all.append_move(nobody_answered(db, option, staff)?)
+    all.append_move(limits(db, stopped, option)?)
+    all
+}
+
+priv fn are(names: Vec<str>) -> str { if names.len() == 1 { "is" } else { "are" } }
+
+priv fn stay(names: Vec<str>) -> str { if names.len() == 1 { "stays" } else { "stay" } }
+
+priv fn both(names: Vec<str>) -> str { std.text.join(names, " and ") }
+
+/// `question`: a role as it's read, such as `dev lead`.
+priv fn in_words(role: str) -> str { role.replace("_", " ") }
+
+/// Its name without the comma after it.
+priv fn alone(named: str) -> str { if named.ends_with(",") { named[0..named.len() - 1].clone() } else { named.clone() } }
+
+// ---- what is over ---------------------------------------------------------------------------------------------------
+
+priv fn merged(db: lite.Db, option: str, staff: core.Staff) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT * FROM (
+          SELECT t.id, o.id, o.sent_at IS NOT NULL, t.step FROM ticket t
+            LEFT JOIN outbox o ON o.id = 'moved-' || t.step || '-' || t.id
+          WHERE t.level = 'epic' AND t.state = 'done' ORDER BY t.step DESC LIMIT ?)
+        ORDER BY step
+        """, [.Int(MERGED)])?
+    let found: Vec<core.Told> = []
+    for row in rows {
+        let epic = row.int(0)
+        let parts: Vec<str> = ["${core.shown.named(db, epic)?} is merged into main."]
+        parts.append_move(how_it_was_merged(db, epic)?)
+        parts.push("What you want next is a new epic: `swarmcafe chat$option write \"#${staff.wishes}\" \"<what you want>\"`.")
+        found.push(core.Told {
+            key: "merged-$epic"
+            text: std.text.join(parts, " ")
+            line: row.maybe_text(1)
+            said: row.bool(2)
+            place: .Some(home(db, epic)?)
+        })
+    }
+    found
+}
+
+/// What stays in main of an epic, when that came after it was asked to be cancelled, so nobody was told first.
+priv fn cancelled(db: lite.Db) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let rows = db.rows("""
+        SELECT * FROM (
+          SELECT t.id, o.id, o.sent_at IS NOT NULL, t.step FROM ticket t
+            LEFT JOIN outbox o ON o.id = 'moved-' || t.step || '-' || t.id
+          WHERE t.level = 'epic' AND t.state = 'cancelled' AND (SELECT max(id) FROM repository_merged WHERE epic = t.id)
+            > (SELECT coalesce(max(id), 0) FROM result WHERE ticket = t.id AND kind = 'cancel')
+          ORDER BY t.step DESC LIMIT ?)
+        ORDER BY step
+        """, [.Int(MERGED)])?
+    let found: Vec<core.Told> = []
+    for row in rows {
+        let epic = row.int(0)
+        let there = store.facts.load(db, epic, [])?.ever_merged.clone()
+        there.sort()
+        let what = "${both(there)} ${are(there)} in main already, and ${stay(there)} so"
+        found.push(core.Told {
+            key: "stays-$epic"
+            text: "${core.shown.named(db, epic)?} is cancelled, but $what."
+            line: row.maybe_text(1)
+            said: row.bool(2)
+            place: .Some(home(db, epic)?)
+        })
+    }
+    found
+}
+
+/// What is unusual about it.
+priv fn how_it_was_merged(db: lite.Db, epic: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let by_hand = db.rows("SELECT who, passed_ci FROM merged_by_hand WHERE epic = ?", [.Int(epic)])?
+    if !by_hand.is_empty() {
+        let had = if by_hand[0].bool(1) { "had" } else { "hadn't" }
+        let said: Vec<str> = ["${by_hand[0].text(0)} merged it, and not the swarm. It $had passed CI."]
+        let with_it: Vec<str> = []
+        for row in db.rows("""
+            SELECT m.ticket FROM move m JOIN ticket t ON t.id = ?1 AND t.step = m.step WHERE m.ticket <> ?1 ORDER BY m.ticket
+            """, [.Int(epic)])? {
+            with_it.push(alone(core.shown.named(db, row.int(0))?))
+        }
+        if !with_it.is_empty() { said.push("What was still open is cancelled: ${std.text.join(with_it, "; ")}.") }
+        return said
+    }
+    let query = "SELECT 1 FROM result WHERE ticket = ? AND kind = 'merge' AND ok = 1 AND late = 0 AND other_main = 1"
+    if !db.rows(query, [.Int(epic)])?.is_empty() {
+        return ["Something else came into main in the same moment, so main isn't exactly what was tested."]
+    }
+    let rows = db.rows("SELECT repository FROM repository_merged WHERE epic = ? AND other_main = 1 ORDER BY id", [.Int(epic)])?
+    let there = both([row.text(0) for row in rows])
+    if there.is_empty() { return [] }
+    ["Something else came into main of $there in the same moment, so that isn't exactly what was tested."]
+}
+
+/// Where it comes from, or else the epic itself.
+priv fn home(db: lite.Db, epic: i64) -> core.Place needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT m.channel, m.thread, m.ticket FROM chat_epic e JOIN chat_message m ON m.id = e.message WHERE e.epic = ?"
+    let rows = db.rows(query, [.Int(epic)])?
+    if rows.is_empty() { core.Place.on(epic) } else { place_in(rows[0], 0) }
+}
+
+/// `at`: the column of its channel. The thread and the ticket come after it.
+priv fn place_in(row: lite.Row, at: u64) -> core.Place {
+    core.Place { channel: row.maybe_text(at), thread: row.maybe_int(at + 1), ticket: row.maybe_int(at + 2) }
+}
+
+// ---- what waits for you ---------------------------------------------------------------------------------------------
+
+/// Unless you've said something about it that is still being decided.
+priv fn asked(
+    db: lite.Db
+    questions: Vec<core.LlmQuestion>
+    refused: Set<i64>
+    option: str
+) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let deciding = [one.ticket for one in questions if !one.transitions.is_empty()]
+    let rows = db.rows("""
+        SELECT t.id, t.waits_for FROM ticket t JOIN ticket e ON e.id = t.epic
+        WHERE t.state NOT IN ('done', 'cancelled') ORDER BY e.priority, e.id, t.id
+        """, [])?
+    let found: Vec<core.Told> = []
+    for row in rows {
+        let (ticket, reason) = (row.int(0), row.text(1))
+        if refused.contains(ticket) || reason.starts_with(core.BUG) {
+            let how = "It stays as it is until swarm.cafe is started again, with a version that doesn't have this bug."
+            found.push(core.Told {
+                key: "bug-$ticket-$reason"
+                text: "${core.shown.named(db, ticket)?} can't go on: $reason. $how"
+                place: .Some(core.Place.on(ticket))
+            })
+        } else if !deciding.contains(ticket) {
+            if asks_you(db, store.facts.load(db, ticket, [])?, option)? is .Some(one) { found.push(one) }
+        }
+    }
+    found
+}
+
+priv fn asks_you(db: lite.Db, f: flow.Facts, option: str) -> Option<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+    let me = f.ticket
+    let name = core.shown.named(db, me.id)?
+    let how = "`swarmcafe chat$option write \"#${me.id}\" \"<your answer>\"`"
+    if me.level == .Epic && me.state is .Backlog | .Ready | .ProductReview {
+        if flow.facts.unwritten(f).is_none() && flow.facts.not_agreed(f).is_some() {
+            let query = "SELECT max(v.event) FROM version v JOIN ticket t ON t.id = v.ticket WHERE t.epic = ? AND level <> 'task'"
+            let written = db.rows(query, [.Int(me.id)])?[0].int(0)
+            let what = if me.state == .Backlog { "is written" } else { "was changed" }
+            let read = "Read it with `swarmcafe tickets$option ${me.id}`, and say yes or what should be different: $how."
+            return .Some(core.Told { key: "agree-${me.id}-$written", text: "$name $what, and it waits until you agree to it. $read" })
+        }
+    }
+    let .Some(waits) = core.waiting.waits_for_you(f) else { return .None }
+    if waits == .Agreement { return .None }
+    if me.level == .Task && me.kind == .Wait {
+        return if f.epic().state == .Release { .Some(wait(db, me.id, name, option)?) } else { .None }
+    }
+    let .Some(question) = f.question else { return .None }
+    let (key, here) = ("question-${question.id}", core.Place.on(me.id))
+    if waits == .Approval {
+        let what = "has passed everything, and waits for your approval before it's merged"
+        let text = "$name $what. Say yes or what should be different first: $how.${half_way(f)}"
+        return .Some(core.Told { key, text, place: .Some(here) })
+    }
+    let asker = question.role ?? ""
+    let by = if asker == core.SWARM { "the swarm" } else { "the ${in_words(asker)}" }
+    let there = core.shown.passed_on(db, question.id)?
+    let (why, passed_by_swarm) = ("", false)
+    if !there.is_empty() {
+        let last = there[there.len() - 1]
+        passed_by_swarm = last.by == core.SWARM
+        why = if passed_by_swarm { " Whoever was asked first couldn't answer: ${last.why}." } else {
+            " The ${in_words(last.by)} passed it on to you: ${last.why}."
+        }
+    }
+    let text = "$name waits for your answer. It's $by who asks: ${question.text ?? "None"}$why Answer: $how."
+    if me.level == .Epic { text.push(half_way(f)) }
+    let by_the_swarm = asker == core.SWARM || passed_by_swarm // else an employee wrote it there
+    // you can pass it on, and be asked again
+    .Some(core.Told { key: "$key-${there.len()}", text, place: if by_the_swarm { .Some(here) } else { .None } })
+}
+
+/// Once, when it begins. It ends when you say so, also when it has a command that looks for it.
+priv fn wait(db: lite.Db, task: i64, name: str, option: str) -> core.Told needs { lite.Sqlite } fails { lite.Refused } {
+    let row = db.rows("SELECT command FROM current_place WHERE task = ?", [.Int(task)])?
+    let command: Option<str> = if row.is_empty() { .None } else { row[0].maybe_text(0) }
+    let looks = if command is .Some(its) { " The swarm goes on by itself once `$its` succeeds." } else { "" }
+    let how = "`swarmcafe chat$option write \"#$task\" \"It's there\"`"
+    let what = core.shown.what_it_waits_for(db, task)?
+    core.Told {
+        key: "wait-$task"
+        text: "$name waits for something outside of the swarm: $what.$looks When it's there, say so: $how."
+        place: .Some(core.Place.on(task))
+    }
+}
+
+/// What of an epic is merged and what isn't, once a part of it is.
+priv fn half_way(f: flow.Facts) -> str {
+    let done = f.ever_merged.clone()
+    if done.is_empty() { return "" }
+    done.sort()
+    let left: Vec<str> = []
+    for merges in [true, false] { // the merges come first, since they have an order
+        for t in f.tickets {
+            if t.level != .Task || (t.kind == .Merge) != merges || t.repository.is_empty() || t.state == .Cancelled { continue }
+            if !done.contains(t.repository) && !left.contains(t.repository) { left.push(t.repository.clone()) }
+        }
+    }
+    let again = [name.clone() for name in done if !f.in_main.contains(name) || core.releasing.change_left(f, name).is_some()]
+    let said = " ${both(done)} ${are(done)} merged already, and ${stay(done)} so."
+    if !left.is_empty() { said.push(" ${both(left)} ${are(left)}n't yet.") }
+    if !again.is_empty() {
+        let what = "what changed in ${both(again)} since then"
+        said.push(if left.is_empty() { " But $what isn't yet." } else { " Neither is $what." })
+    }
+    said
+}
+
+// ---- what a model can't do ------------------------------------------------------------------------------------------
+
+priv fn undecided(db: lite.Db, questions: Vec<core.LlmQuestion>, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Vec<core.Told> = []
+    for question in questions {
+        if question.review { continue } // after so many tries you're asked what to do with it
+        let failed = core.runs.failed(db, question.id, 0)?
+        if failed.len() < core.TRIES { continue }
+        let (name, why) = (core.shown.named(db, question.ticket)?, failed[failed.len() - 1].why.clone())
+        let text = if question.transitions.is_empty() {
+            let what = "A model couldn't say ${core.TRIES} times whether a comment on GitHub asks something: $why"
+            let said = std.text.join(question.given.merge_request, "\n")
+            let how = "If it does, answer it there. Or start the swarm again, which tries it again."
+            "$what. It's about ${alone(name)}:\n$said\n$how"
+        } else {
+            let what = "The model couldn't decide ${core.TRIES} times what was said about it: $why"
+            let how = "say it in other words: `swarmcafe chat$option write \"#${question.ticket}\" \"<your answer>\"`"
+            "$name waits. $what. To go on, $how. Or start the swarm again, which tries it again."
+        }
+        found.push(core.Told { key: "undecided-${question.id}", text, place: .Some(core.Place.on(question.ticket)) })
+    }
+    found
+}
+
+/// The last call to a model failed, and so did all others about each of its messages, too often.
+priv fn nobody_woke_up(db: lite.Db, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT m.id, m.text, r.why, (SELECT count(*) FROM chat_shown o JOIN run f ON f.id = o.run
+          WHERE o.message = m.id AND f.chat = 'call' AND f.how = 'failed')
+        FROM run r JOIN chat_shown s ON s.run = r.id JOIN chat_message m ON m.id = s.message
+        WHERE r.id = (SELECT max(id) FROM run WHERE chat = 'call' AND how IN ('handed_in', 'failed')) AND r.how = 'failed'
+        ORDER BY m.id
+        """, [])?
+    if rows.is_empty() { return [] }
+    for row in rows { if row.int(3) < core.TRIES.to_i64() { return [] } }
+    let at = rows.len() - 1
+    let what = "A model couldn't say ${core.TRIES} times who has to wake up for new messages in the chat: ${rows[at].text(2)}"
+    let waits = std.text.join(["- ${row.text(1)}" for row in rows], "\n")
+    let how = "start the swarm again, or write something new: `swarmcafe chat$option write \"#general\" \"<anything>\"`"
+    [core.Told {
+        key: "nobody-woke-up-${rows[at].int(0)}"
+        text: "$what. Nobody answers these until then:\n$waits\nTo try it again, $how."
+        place: .Some(core.Place { channel: .Some(GENERAL.clone()) }) // it's about the swarm, and about no ticket
+        author: core.ENGINEERING_MANAGER.clone()
+    }]
+}
+
+/// Messages in one place that an employee was shown last by the same run.
+priv struct Unanswered { run: i64, place: core.Place, employee: str, ids: Vec<i64>, texts: Vec<str>, fewest: i64 }
+
+/// All sessions of an employee about these messages failed, and too often. It's told in each of their threads.
+///
+/// Who isn't in the team any more is left out, since nobody can write to it.
+priv fn nobody_answered(db: lite.Db, option: str, staff: core.Staff) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT w.employee, m.id, m.channel, m.thread, m.ticket, m.text, count(*), max(r.id)
+        FROM chat_wake w JOIN chat_message m ON m.id = w.message JOIN chat_shown s ON s.message = m.id
+          JOIN run r ON r.id = s.run AND r.chat = 'session' AND r.employee = w.employee AND r.how = 'failed'
+        WHERE w.dropped IS NULL
+          AND NOT EXISTS (SELECT 1 FROM chat_handled WHERE employee = w.employee AND message = m.id)
+        GROUP BY w.employee, m.id ORDER BY m.id
+        """, [])?
+    let all: Vec<Unanswered> = []
+    for row in rows {
+        if tag_of(staff, row.text(0)).is_none() { continue }
+        let (run, place, failed) = (row.int(7), place_in(row, 2), row.int(6))
+        let is_known = false
+        for one in mut all {
+            if one.run != run || one.place != place { continue }
+            is_known = true
+            one.ids.push(row.int(1))
+            one.texts.push(row.text(5))
+            if failed < one.fewest { one.fewest = failed }
+        }
+        if !is_known { all.push(Unanswered { run, place, employee: row.text(0), ids: [row.int(1)], texts: [row.text(5)], fewest: failed }) }
+    }
+    all.sort_by { a, b => a.run.cmp(b.run) }
+    let found: Vec<core.Told> = []
+    for one in all {
+        if one.fewest < core.TRIES.to_i64() { continue }
+        let name = one.employee.clone()
+        let tag = tag_of(staff, name) ?? ""
+        let last = one.ids[one.ids.len() - 1]
+        let why = db.rows("SELECT why FROM run WHERE id = ?", [.Int(one.run)])?[0].text(0)
+        let waits = std.text.join(["- $text" for text in one.texts], "\n")
+        let again = "`swarmcafe chat$option write $last \"@$tag <anything>\"`"
+        let what = "$name couldn't answer ${one.place.said()} ${core.TRIES} times: $why. These messages wait until then:"
+        found.push(core.Told {
+            // without the run, since each start of the swarm tries it again, and it's still the same problem
+            key: "nobody-answered-$tag-$last"
+            text: "$what\n$waits\nTo try it again, start the swarm again, or write to $name again: $again."
+            place: .Some(one.place.clone())
+        })
+    }
+    found
+}
+
+/// None: it isn't in the team. When nobody knows who is, everybody counts.
+priv fn tag_of(staff: core.Staff, name: str) -> Option<str> {
+    let .Some(tags) = staff.tags else {
+        let words = [word.clone() for word in std.text.lower(name.trim()).split(" ") if !word.is_empty()]
+        return .Some(std.text.join(words, "-"))
+    }
+    for one in tags { if one.0 == name { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Once for each time that you've written nothing there for so long.
+priv fn limits(db: lite.Db, places: Vec<core.Place>, option: str) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Vec<core.Told> = []
+    for place in places {
+        let which = if place.ticket.is_some() { "ticket" } else { "thread" }
+        let number = place.ticket ?? place.thread ?? 0
+        let query = "SELECT coalesce(max(id), 0) FROM chat_message WHERE $which = ? AND author = ?"
+        let key = "limit-$which-$number-${db.rows(query, [.Int(number), lite.text(core.HUMAN)])?[0].int(0)}"
+        let where_ = if place.ticket.is_some() { "\"#$number\"" } else { "$number" }
+        let what = "The employees have written so much ${place.said()} without a word from you that nobody wakes up any more"
+        let how = "To let them go on there, write something: `swarmcafe chat$option write $where_ \"<anything>\"`"
+        found.push(core.Told {
+            key: key.clone()
+            text: "$what. The work on tickets goes on. $how."
+            said: store.given.known(db, "${core.TOLD}$key")?.is_some()
+            place: .Some(place.clone())
+            author: core.ENGINEERING_MANAGER.clone()
+        })
+    }
+    found
+}
+
+// ---- what somebody has done -----------------------------------------------------------------------------------------
+
+/// In words, all that was handed in with an ID that begins like this.
+pub fn done_by(db: lite.Db, begins: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<str> = []
+    for row in db.rows("SELECT id FROM event WHERE input GLOB ? ORDER BY id", [.Text("$begins*")])? {
+        all.append_move(done_with(db, row.int(0))?)
+    }
+    all
+}
+
+/// What was handed in there, in words.
+priv fn done_with(db: lite.Db, event: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let written = db.rows("""
+        SELECT t.id, t.level, v.title, v.number FROM version v JOIN ticket t ON t.id = v.ticket WHERE v.event = ? ORDER BY t.id
+        """, [.Int(event)])?
+    if !written.is_empty() && written[0].text(1) == "epic" && written[0].int(3) == 1 {
+        return ["wrote epic ${written[0].int(0)}: ${written[0].text(2)}"]
+    }
+    let done = ["wrote a new version of ${row.text(1)} ${row.int(0)}: ${row.text(2)}" for row in written]
+    for row in db.rows("""
+        SELECT ticket, kind, text FROM result WHERE id = ?1 UNION ALL SELECT ticket, 'note', text FROM note WHERE id = ?1
+        """, [.Int(event)])? {
+        let what = match row.text(1) {
+            "cancel" => "cancelled ticket"
+            "agreement" => "handed in the owner's yes to epic"
+            _ => "left a note on ticket"
+        }
+        done.push("$what ${row.int(0)}: ${row.maybe_text(2) ?? "None"}")
+    }
+    for row in db.rows("SELECT new_order FROM reorder WHERE id = ?", [.Int(event)])? {
+        let order = std.text.join(["$epic" for epic in store.lists.ints(row.text(0))], ", ")
+        done.push("put these epics in this order: $order")
+    }
+    for row in db.rows("SELECT channel, thread, ticket, text FROM chat_message WHERE id = ?", [.Int(event)])? {
+        let place = place_in(row, 0)
+        if place.thread == .Some(event) { place.thread = .None }
+        done.push("wrote message $event, ${place.said()}: ${row.text(3)}")
+    }
+    done
+}

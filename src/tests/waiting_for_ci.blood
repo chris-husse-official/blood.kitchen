@@ -1,0 +1,206 @@
+/// When the project's own CI is over, without any repository.
+namespace tests.waiting_for_ci
+
+const MINUTE: i64 = 60000000000
+
+/// What the checks are from a minute on.
+struct Plan {
+    all: Vec<(f64, Vec<(str, str)>)>
+    required: Vec<str> = []
+    /// From this minute on, main requires these instead.
+    later: Option<(f64, Vec<str>)> = .None
+    /// Minutes in which nobody can look.
+    away: Option<(f64, f64)> = .None
+    how: run.Waiting = run.Waiting {}
+    ends: f64 = 300.0
+}
+
+/// Looks every five seconds. The minute, and what came out.
+priv fn Plan.outcome(p: Plan) -> (f64, str) {
+    let last = hub.Checks { commit: "c", state: .None, since: at(0.0), looked: .Some(at(0.0)), required: .Some(p.required.clone()) }
+    let seen: Vec<(str, str)> = []
+    let minute = 0.0
+    while minute < p.ends {
+        let is_away = if p.away is .Some(its) { its.0 <= minute && minute < its.1 } else { false }
+        if !is_away {
+            let now: Vec<(str, str)> = []
+            for one in p.all { if one.0 <= minute { now = one.1.clone() } }
+            let required = if p.later is .Some(its) && its.0 <= minute { its.1.clone() } else { p.required.clone() }
+            let since = if now == seen { last.since } else { at(minute) }
+            last = hub.Checks { commit: "c", state: judged(now, required), since, looked: .Some(at(minute)), required: .Some(required) }
+            seen = now
+        }
+        if run.outcome_of(last, p.how) is .Some(outcome) { return (minute, "$outcome".replace("Outcome.", "")) }
+        minute += 5.0 / 60.0
+    }
+    (minute, "Stopped")
+}
+
+priv fn at(minute: f64) -> std.time.Timestamp { std.time.Timestamp { ns: (minute * 60000000000.0).to_i64() } }
+
+priv fn judged(there: Vec<(str, str)>, required: Vec<str>) -> hub.CheckState {
+    let counts = [one.1.clone() for one in there if required.is_empty() || required.contains(one.0)]
+    if there.is_empty() { return .None }
+    if counts.contains("running") { return .Running }
+    if counts.contains("failed") { return .Failed }
+    if counts.len() < required.len() { .Running } else { .Passed }
+}
+
+priv fn is(p: Plan, outcome: str, minute: f64) needs { std.test.Asserts } {
+    let (when, what) = p.outcome()
+    std.test.assert_eq_str("the outcome", what, outcome)
+    assert minute < 0.0 || minute <= when && when < minute + 0.1
+}
+
+priv fn both(verify: str, lint: str) -> Vec<(str, str)> { [("verify", verify.clone()), ("lint", lint.clone())] }
+
+priv fn only(name: str, how: str) -> Vec<(str, str)> { [(name.clone(), how.clone())] }
+
+test "only required checks count" {
+    is(Plan { all: [(1.0, both("running", "failed")), (9.0, both("passed", "failed"))], required: ["verify"] }, "Passed", 9.0)
+    is(Plan { all: [(1.0, both("running", "passed")), (9.0, both("failed", "passed"))], required: ["verify"] }, "Failed", 9.0)
+}
+
+test "a required check that is missing keeps it waiting" {
+    is(Plan { all: [(1.0, only("lint", "passed")), (25.0, both("passed", "passed"))], required: ["lint", "verify"] }, "Passed", 25.0)
+    // also when there is no check at all, since it can't be merged then
+    is(Plan { all: [], required: ["verify"] }, "Stopped", -1.0)
+}
+
+/// Once none has come and none has changed for a minute, since nobody knows how many there will be.
+test "without required checks all count" {
+    for lint in ["passed", "failed"] {
+        let all: Vec<(f64, Vec<(str, str)>)> = [(1.0, only("lint", lint)), (1.5, both("running", lint)), (4.0, both("passed", lint))]
+        is(Plan { all }, if lint == "passed" { "Passed" } else { "Failed" }, 5.0)
+    }
+}
+
+test "nothing ran after 10 minutes" {
+    is(Plan { all: [] }, "NothingRan", 10.0)
+    is(Plan { all: [(9.9, only("verify", "running")), (12.0, only("verify", "passed"))] }, "Passed", -1.0)
+    // what is never merged doesn't need the required ones
+    is(Plan { all: [], required: ["verify"], how: run.Waiting { merges: false } }, "NothingRan", 10.0)
+}
+
+/// GitHub may have started something meanwhile, or finished it.
+test "nothing is concluded while nobody can look" {
+    is(Plan { all: [(5.0, only("verify", "running")), (60.0, only("verify", "passed"))], away: .Some((2.0, 50.0)) }, "Passed", 61.0)
+    is(Plan { all: [(1.0, only("lint", "passed")), (1.5, both("failed", "passed"))], away: .Some((1.2, 20.0)) }, "Failed", 21.0)
+}
+
+test "main stops requiring checks" {
+    let lint: Vec<(f64, Vec<(str, str)>)> = [(1.0, only("lint", "passed"))]
+    let required: Vec<str> = ["verify"]
+    // what is there would be enough now, but nothing says that the suite is in it
+    let plans: Vec<Vec<(f64, Vec<(str, str)>)>> = [[], lint.clone()]
+    for all in plans { is(Plan { all: all.clone(), required: required.clone(), later: .Some((5.0, [])), how: run.Waiting { only_there: true } }, "NoneRequired", 5.0) }
+    // the suite has passed on the machine
+    is(Plan { all: [], required: required.clone(), later: .Some((40.0, [])) }, "NothingRan", 40.0)
+    is(Plan { all: lint, required, later: .Some((5.0, [])) }, "Passed", 5.0)
+}
+
+test "main begins to require a check" {
+    is(Plan { all: [(20.0, only("verify", "passed"))], later: .Some((5.0, ["verify"])) }, "Passed", 20.0)
+    is(Plan { all: [(1.0, only("lint", "passed")), (20.0, both("failed", "passed"))], later: .Some((1.5, ["verify"])) }, "Failed", 20.0)
+}
+
+// ---- pauses ---------------------------------------------------------------------------------------------------------
+
+priv fn service() -> run.Service needs { sys.Linux } { run.Service.new([run.There { name: "shop", at: "GitHub" }], run.Pauses {}) }
+
+priv fn seconds(until: Option<std.time.Timestamp>) -> i64 needs { std.sys.Clock } { if until is .Some(at) { (at.ns - std.sys.Clock.wall().ns) / 1000000000 } else { -1 } }
+
+const PAUSES: str = "5 10 20 40 80 160 300 300"
+
+/// As long as those of any other work, and they begin again once the service has done what the epic needs.
+test "the pauses of an epic in CI" {
+    provide { std.sim.SimClockStore(), std.sys.Host, sys.Machine } {
+        provide { std.sim.SimClock } {
+            let s = service()
+            defer s.close()
+            assert s.not_before(1).is_none()
+            let waits: Vec<str> = []
+            for _ in 0..8 {
+                s.put_off(1)
+                waits.push("${seconds(s.not_before(1))}")
+            }
+            std.test.assert_eq_str("the pauses", std.text.join(waits, " "), PAUSES)
+            assert s.not_before(2).is_none()
+            s.went_through(1)
+            assert s.not_before(1).is_none()
+            s.put_off(1)
+            assert seconds(s.not_before(1)) == 5
+        }
+    }
+}
+
+/// They grow as long as the reason stays the same. What its work in CI does changes nothing about them.
+test "the pauses of a merge that stays blocked" {
+    provide { std.sim.SimClockStore(), std.sys.Host, sys.Machine } {
+        provide { std.sim.SimClock } {
+            let s = service()
+            defer s.close()
+            let waits: Vec<str> = []
+            for times in 1i64..9 {
+                assert s.refused(1, "no") == times
+                s.went_through(1)
+                waits.push("${seconds(s.merge_not_before(1))}")
+            }
+            std.test.assert_eq_str("the pauses", std.text.join(waits, " "), PAUSES)
+            assert s.merge_not_before(2).is_none() && s.not_before(1).is_none()
+            assert s.refused(1, "something else") == 1 && seconds(s.merge_not_before(1)) == 5
+        }
+    }
+}
+
+/// Each is twice as long as the one before. When it's stopped, that is at once.
+test "the pauses of a piece of work" {
+    provide { std.sys.Host, sys.Machine } {
+        let s = run.Service.new([run.There { name: "shop", at: "GitHub" }], run.Pauses { first: 2, longest: 10, news: 1 })
+        defer s.close()
+        let stop = sys.Stop.new()
+        defer stop.close()
+        let (p, began) = (s.patience(stop), std.sys.Clock.now())
+        for _ in 0..5 { assert p.goes_on() } // none, then 2, 4, 8 and 10
+        let took = (std.sys.Clock.now() - began) / 1000000
+        assert took >= 24
+        stop.set()
+        assert !p.goes_on()
+    }
+}
+
+// ---- why a merge is refused -----------------------------------------------------------------------------------------
+
+const MOVED: str = "Base branch was modified. Review and try the merge again."
+const VIOLATED: str = "Repository rule violations found\n\n"
+const APPROVAL: str = "At least 1 approving review is required by reviewers with write access."
+
+test "[R7.4-13] names say nothing about a refusal" {
+    let for_good: Vec<str> = [
+        "Merge commits are not allowed on this repository.", "Squash merges are not allowed on this repository.", "Rebase merges are not allowed on this repository."
+        "${VIOLATED}This branch must not contain merge commits.", "${VIOLATED}Changes must be made through the merge queue", "${VIOLATED}Cannot update this protected ref."
+        "You're not authorized to push to this branch. Visit https://docs.github.com/articles/about-protected-branches/ for more information."
+        "Must have push access to repository", "Must have admin rights to Repository.", "Repository was archived so is read-only.", "Resource not accessible by integration"
+        "This repository was archived so it is read-only.", "The bot can't push, since it doesn't have the permission. That isn't new."
+    ]
+    let passes: Vec<str> = [
+        MOVED.clone(), "Pull Request is not mergeable", "$VIOLATED$APPROVAL", "${VIOLATED}A conversation must be resolved before this pull request can be merged."
+        "Required status check \"permissions\" is expected.", "Required status check \"read-only\" is expected.\n\nRequired status check \"archived\" is expected."
+        "Required status check `protected branch` is expected.", "failed to push some refs to '/srv/archived/shop.git'"
+    ]
+    std.test.assert_eq_str("for good", std.text.join([why.clone() for why in for_good if !run.is_for_good(why, true)], "\n"), "")
+    std.test.assert_eq_str("not for good", std.text.join([why.clone() for why in passes if run.is_for_good(why, true)], "\n"), "")
+    for why in for_good { assert !run.is_for_good(why, false) }
+}
+
+test "what passes by itself is no requirement" {
+    let required: Vec<str> = [
+        APPROVAL.clone(), "$VIOLATED$APPROVAL\n\nRequired status check \"verify\" is in progress.", "velvet has to approve; failed to push some refs to '/srv/shop.git'"
+    ]
+    let passes: Vec<str> = [
+        MOVED.clone(), "Head branch was modified. Review and try the merge again.", "Pull Request is not mergeable", "${VIOLATED}2 of 2 required status checks are in progress."
+        "the head branch is not up to date with the base branch", "failed to push some refs to '/srv/shop.git'"
+    ]
+    std.test.assert_eq_str("required", std.text.join([why.clone() for why in required if !run.says_a_requirement(why)], "\n"), "")
+    std.test.assert_eq_str("passes", std.text.join([why.clone() for why in passes if run.says_a_requirement(why)], "\n"), "")
+}

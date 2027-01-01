@@ -1,0 +1,148 @@
+/// The databases of a swarm: the shared one and that of each project, brought to the tables of this version first.
+namespace projects.stores
+
+const MIGRATION_FAILED: str = "If the disk is full, make room and start it again. Otherwise go on with the version you had before"
+
+/// The swarm was stopped, so nothing of the migration is saved.
+@derive(Copy, Eq, Show)
+pub struct Stopped {}
+
+/// What a database takes.
+pub bundle Files = { lite.Sqlite, std.sys.Fs, std.sys.Clock, sys.Linux }
+
+/// The one that all projects share. The caller has its lock.
+pub fn shared(home: sys.Home, move lock: store.Lock, say: str -> ()) -> store.Store needs { Files } fails { projects.Refusal } {
+    shared_one(home).open(move lock, "The shared database", .None, say) catch {
+        Stopped => fail projects.Refusal { why: "the swarm was stopped" }
+        projects.Refusal { why } => fail projects.Refusal { why }
+    }
+}
+
+/// That of a project. The caller has its lock. `stop`: once it's set, a migration that hasn't ended changes nothing.
+pub fn of_project(home: sys.ProjectHome, move lock: store.Lock, chain: store.Chain, stop: Option<sys.Stop>, say: str -> ()) -> store.Store needs { Files } fails {
+    projects.Refusal
+    Stopped
+} {
+    that_of(home, chain).open(move lock, "The database", stop, say)?
+}
+
+/// `home`: the namespace it's in.
+pub struct Database { pub path: str, pub copies: str, pub home: sys.Home, pub chain: store.Chain }
+
+priv fn Database.open(d: Database, move lock: store.Lock, what: str, stop: Option<sys.Stop>, say: str -> ()) -> store.Store needs { Files } fails {
+    projects.Refusal
+    Stopped
+} {
+    try {
+        d.bring(what, stop, say) catch { e => { lock.release(); fail e } }
+        store.Store.open_as(d.path, move lock, d.chain)?
+    } catch {
+        store.migrate.NoCopy { why } => fail projects.Refusal { why: "$why. Make sure that there is room for a copy, and start it again" }
+        store.migrate.MigrationFailed { why, copy } => {
+            fail projects.Refusal { why: "$why. $MIGRATION_FAILED. The copy from before is $copy" }
+        }
+        store.OlderSchema { why } => fail projects.Refusal { why: d.older(why) }
+        store.NewerSchema { why } => fail projects.Refusal { why }
+        store.WithdrawnSchema { why } => fail projects.Refusal { why: d.withdrawn(why) }
+        store.OtherSchema { why } => fail projects.Refusal { why: d.other(why) }
+        lite.Refused { why, .. } => fail d.unusable(why)
+        std.sys.IoError { path, kind } => fail d.unusable("$path: $kind")
+        _ => ?
+    }
+}
+
+priv fn Database.bring(d: Database, what: str, stop: Option<sys.Stop>, say: str -> ()) needs { Files } fails {
+    lite.Refused
+    std.sys.IoError
+    store.NewerSchema
+    store.WithdrawnSchema
+    store.OtherSchema
+    store.migrate.NoCopy
+    store.migrate.MigrationFailed
+    Stopped
+} {
+    let now = std.time.utc(std.sys.Clock.wall())
+    let done = store.migrate.bring_up_to_date(d.path, d.copies, now, d.chain) { at =>
+        if at != "saved" && stop is .Some(it) && it.is_set() { fail Stopped {} }
+    }?
+    if done is .Some(it) {
+        let copy = "The copy from before is ${it.copy}. It's kept until you remove it."
+        say("$what was brought from version ${it.before} to ${it.after}. $copy")
+    }
+}
+
+priv fn Database.unusable(d: Database, why: str) -> projects.Refusal {
+    projects.Refusal { why: "${d.path} can't be opened: $why. Put${put_back(d.path)}" }
+}
+
+/// What is saved there, without its lock. None: no swarm has made it yet. The caller closes it.
+pub fn Database.reading(d: Database) -> Option<store.Store> needs { Files } fails { projects.Refusal } {
+    let why = try {
+        if !std.sys.Fs.exists(d.path)? { return .None }
+        return .Some(store.reading(d.path, d.chain)?)
+    } catch {
+        store.OlderSchema { why } => fail projects.Refusal { why: d.older(why) }
+        store.NewerSchema { why } => fail projects.Refusal { why }
+        store.WithdrawnSchema { why } => fail projects.Refusal { why: d.withdrawn(why) }
+        store.OtherSchema { why } => fail projects.Refusal { why: d.other(why) }
+        lite.Refused { why, .. } => why
+        std.sys.IoError { kind, .. } => "$kind"
+    }
+    fail projects.Refusal { why: "${d.path} can't be read: $why. Try it again, or put${put_back(d.path)}" }
+}
+
+/// It's refused when this version can't use it, also after bringing it up to date. Nothing is changed.
+pub fn Database.can_be_used(d: Database) needs { Files } fails { projects.Refusal } {
+    try {
+        if !std.sys.Fs.exists(d.path)? { return }
+        let there = store.reading(d.path, d.chain)?
+        there.close()
+    } catch {
+        store.OlderSchema { .. } => return
+        store.NewerSchema { why } => fail projects.Refusal { why }
+        store.WithdrawnSchema { why } => fail projects.Refusal { why: d.withdrawn(why) }
+        store.OtherSchema { why } => fail projects.Refusal { why: d.other(why) }
+        lite.Refused { why, .. } => fail d.unusable(why)
+        std.sys.IoError { path, kind } => fail d.unusable("$path: $kind")
+    }
+}
+
+/// The copy of all of it before anything is done with it.
+pub fn Database.copied(d: Database) -> str needs { Files } fails { projects.Refusal } {
+    store.migrate.copy_of(d.path, d.copies, std.time.utc(std.sys.Clock.wall()), d.chain) catch {
+        store.migrate.NoCopy { why } => fail projects.Refusal { why: "$why. Make sure that there is room for a copy, and start it again" }
+        store.NewerSchema { why } => fail projects.Refusal { why }
+        store.WithdrawnSchema { why } => fail projects.Refusal { why: d.withdrawn(why) }
+        store.OtherSchema { why } => fail projects.Refusal { why: d.other(why) }
+        lite.Refused { why, .. } => fail d.unusable(why)
+    }
+}
+
+pub fn shared_one(home: sys.Home) -> Database {
+    Database { path: home.shared_database(), copies: home.copies(), home: home.clone(), chain: store.shared() }
+}
+
+pub fn that_of(home: sys.ProjectHome, chain: store.Chain) -> Database {
+    Database { path: home.database(), copies: home.copies(), home: home.of.clone(), chain: chain.clone() }
+}
+
+// ---- another version ------------------------------------------------------------------------------------------------
+
+priv fn Database.older(d: Database, why: str) -> str {
+    "$why Run `swarmcafe serve${d.home.option()}` first, which copies it and brings it up to date"
+}
+
+priv fn Database.other(d: Database, why: str) -> str { "$why Use the version that made it, or ${d.remove()}" }
+
+priv fn Database.withdrawn(d: Database, why: str) -> str needs { std.sys.Fs } {
+    let copy: Option<str> = store.migrate.latest_copy(d.copies, [one.number for one in d.chain.versions]) ?? .None
+    let which = if copy is .Some(it) { "The copy is $it" } else { "There is none in ${d.copies}. Without one, ${d.remove()}" }
+    "$why. $which"
+}
+
+priv fn Database.remove(d: Database) -> str {
+    "remove the namespace and everything in it with `swarmcafe remove --namespace ${d.home.name}`"
+}
+
+/// SQLite would mix a copy with what these files have of the database before it.
+priv fn put_back(database: str) -> str { " back a copy that works, and remove $database-wal and $database-shm" }

@@ -1,0 +1,347 @@
+/// The operations of a migration: drafting them, reading them, and what they have to explain.
+namespace migrations
+
+const VERSION: str = "CREATE TABLE version (id INTEGER PRIMARY KEY, title TEXT NOT NULL, old TEXT) STRICT;"
+const LIST: (str, str) = ("('epic', 'task')", "('epic', 'task', 'bug')")
+
+priv fn sized() -> str { changed(VERSION, [("title TEXT NOT NULL,", "title TEXT NOT NULL, size TEXT NOT NULL,")]) }
+
+priv fn with_origin() -> str { changed(SMALL, [("source", "origin")]) }
+
+fn longer() -> str { changed(SMALL, [LIST.clone()]) }
+
+/// The list as it's written, and what is missing in it.
+priv fn drafted_list(old: str, new: str, given: Vec<Operation>) -> (Vec<str>, Vec<str>) needs { lite.Sqlite } fails { Refused } {
+    let (operations, missing) = draft(old, new, given)?
+    ([one.written() for one in operations], missing)
+}
+
+priv fn nothing() -> (Vec<str>, Vec<str>) { ([], []) }
+
+priv fn listed(operations: Vec<Operation>) -> (Vec<str>, Vec<str>) { ([one.written() for one in operations], []) }
+
+/// Each changed table, with where its columns come from.
+priv fn changed_by(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in p.changes {
+        let from = if one.old is .Some(its) { its.name.clone() } else { "nothing" }
+        let columns: Vec<str> = []
+        for (name, source) in one.columns.entries() {
+            columns.push(match source {
+                .Old(its) => if its == name { name.clone() } else { "$name from $its" }
+                .Constant(value) => "$name = ${value.shown()}"
+            })
+        }
+        out.push("${one.new.name} from $from: ${std.text.join(columns, ", ")}")
+    }
+    out
+}
+
+test "nothing is drafted without a change" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert drafted_list(SMALL, "-- another comment\n$SMALL", [])? == nothing()
+        assert plan(SMALL, SMALL, [])?.changes.is_empty()
+    }
+}
+
+test "a new column a new table and a longer list are drafted" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = "${changed(longer(), [("role TEXT NOT NULL,", "role TEXT NOT NULL,\n  mood TEXT,")])}CREATE TABLE example (id INTEGER PRIMARY KEY) STRICT;"
+        let wanted: Vec<Operation> = [.Loosen("ticket", "level"), .AddColumn("note", "mood", .Some(.Null)), .AddTable("example")]
+        assert drafted_list(SMALL, new, [])? == listed(wanted)
+        let found = changed_by(plan(SMALL, new, wanted)?)
+        found.sort()
+        assert found == ["example from nothing: ", "note from note: id, ticket, role, mood = None, text", "ticket from ticket: id, level, source, step"]
+    }
+}
+
+@tag("slow")
+test "our own schema can be changed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let ours = our_schema()?
+        let new = changed(ours, [("'done', 'cancelled')\n      WHEN", "'done', 'cancelled', 'human_review')\n      WHEN")])
+        assert drafted_list(ours, new, [])? == listed([.Loosen("ticket", "level")])
+        let found = plan(ours, new, [.Loosen("ticket", "level")])?
+        assert found.changes.len() == 1
+        assert !found.changes[0].columns.contains("counts_as") // it's calculated
+        assert found.changes[0].columns.lookup("state") == .Some(.Old("state"))
+    }
+}
+
+test "a required new column asks for its start" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = sized()
+        let (drafted, missing) = draft(VERSION, new, [])?
+        assert drafted == [.AddColumn("version", "size", .None)]
+        assert missing == ["version.size: which value do old rows get? Set `start`"]
+        assert refused(VERSION, new, drafted) == missing
+        let given: Vec<Operation> = [.AddColumn("version", "size", .Some(.Text("normal")))]
+        assert drafted_list(VERSION, new, given)? == listed(given)
+        assert plan(VERSION, new, given)?.changes[0].columns.lookup("size") == .Some(.Constant(.Text("normal")))
+    }
+}
+
+test "a column that is gone is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = changed(VERSION, [(", old TEXT", "")])
+        let (drafted, missing) = draft(VERSION, new, [])?
+        assert drafted.is_empty() && missing.len() == 1 && missing == refused(VERSION, new, [])
+        assert some_says(missing, ["version.old", "nothing may be removed", "rename: {table: version, from: old, to: "])
+    }
+}
+
+test "a table that is gone is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert some_says(refused("$VERSION$SMALL", SMALL, []), ["version", "nothing may be removed", "rename: {table: version, to: "])
+        assert some_says(refused("${SMALL}CREATE VIRTUAL TABLE search USING fts5 (text);", SMALL, []), ["search", "nothing may be removed"])
+    }
+}
+
+test "a rename is never guessed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = with_origin()
+        let (drafted, missing) = draft(SMALL, new, [])?
+        assert drafted == [.AddColumn("ticket", "origin", .Some(.Null))]
+        assert missing.len() == 1 && some_says(missing, ["ticket.source"])
+        assert some_says(refused(SMALL, new, drafted), ["ticket.source"])
+        let rename: Operation = .Rename("ticket", .Some("source"), "origin")
+        assert drafted_list(SMALL, new, [drafted[0].clone(), rename.clone()])? == listed([rename.clone()])
+        assert plan(SMALL, new, [rename.clone()])?.changes[0].columns.lookup("origin") == .Some(.Old("source"))
+    }
+}
+
+test "a renamed table takes its references along" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = changed(SMALL, [("CREATE TABLE ticket", "CREATE TABLE wish"), ("REFERENCES ticket", "REFERENCES wish")])
+        let rename: Operation = .Rename("ticket", .None, "wish")
+        assert drafted_list(SMALL, new, [rename.clone()])? == listed([rename.clone()])
+        let found = changed_by(plan(SMALL, new, [rename.clone()])?)
+        found.sort()
+        assert found == ["note from note: id, ticket, role, text", "step from step: id, ticket", "wish from ticket: id, level, source, step"]
+        let given: Vec<Operation> = [rename.clone(), .Rename("wish", .Some("source"), "origin")]
+        assert drafted_list(SMALL, changed(new, [("source", "origin")]), given)? == listed(given)
+    }
+}
+
+test "a renamed column takes its references along" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = changed(SMALL, [("REFERENCES ticket (id)", "REFERENCES ticket (number)"), ("ticket (\n  id INTEGER", "ticket (\n  number INTEGER")])
+        let rename: Vec<Operation> = [.Rename("ticket", .Some("id"), "number")]
+        assert drafted_list(SMALL, new, rename)? == listed(rename)
+        let found = [one.new.name.clone() for one in plan(SMALL, new, rename)?.changes]
+        found.sort()
+        assert found == ["note", "step", "ticket"]
+    }
+}
+
+test "two columns can swap their names" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE a (id INTEGER PRIMARY KEY, one TEXT, two TEXT CHECK (two <> '')) STRICT;"
+        let new = "CREATE TABLE a (id INTEGER PRIMARY KEY, two TEXT, one TEXT CHECK (one <> '')) STRICT;"
+        let given: Vec<Operation> = [.Rename("a", .Some("one"), "two"), .Rename("a", .Some("two"), "one")]
+        assert drafted_list(old, new, given)? == listed(given)
+        assert changed_by(plan(old, new, given)?) == ["a from a: id, two from one, one from two"]
+    }
+}
+
+test "two columns can swap their names under the same text" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE a (id INTEGER PRIMARY KEY, one TEXT, two TEXT) STRICT;"
+        let given: Vec<Operation> = [.Rename("a", .Some("one"), "two"), .Rename("a", .Some("two"), "one"), .Rebuild("a")]
+        assert drafted_list(old, old, given)? == listed(given)
+        assert changed_by(plan(old, old, given)?) == ["a from a: id, one from two, two from one"]
+    }
+}
+
+const REUSED: str = "CREATE TABLE a (id INTEGER PRIMARY KEY) STRICT;CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER REFERENCES a (id)) STRICT;"
+const REUSED_NEW: str = "${REUSED}CREATE TABLE b (id INTEGER PRIMARY KEY) STRICT;" // the old a is b now, and c refers to a new a
+
+fn reuses() -> Vec<Operation> { [.Rename("a", .None, "b"), .AddTable("a"), .Rebuild("c")] }
+
+test "a table that refers to a reused name is changed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert drafted_list(REUSED, REUSED_NEW, reuses())? == listed(reuses())
+        let found = changed_by(plan(REUSED, REUSED_NEW, reuses())?)
+        found.sort()
+        assert found == ["a from nothing: ", "b from a: id", "c from c: id, a"]
+    }
+}
+
+test "a rename of what isnt there is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let both = refused(SMALL, SMALL, [.Rename("ticket", .Some("origin"), "source"), .Rename("remark", .None, "note")])
+        assert both.len() == 2 && both[0].contains("remark") && both[1].contains("ticket.origin")
+        assert some_says(refused(SMALL, with_origin(), [.Rename("ticket", .Some("source"), "orgin")]), ["ticket.orgin"])
+        let twice = refused(SMALL, with_origin(), [.Rename("ticket", .Some("source"), "origin"), .Rename("ticket", .Some("level"), "origin")])
+        assert some_says(twice, ["ticket.origin", "two"])
+    }
+}
+
+test "given operations are kept when the schema changes again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let given: Vec<Operation> = [.AddColumn("version", "size", .Some(.Text("normal")))]
+        let again = changed(sized(), [("old TEXT", "old TEXT, mood TEXT")])
+        assert drafted_list(VERSION, again, given)? == listed([given[0].clone(), .AddColumn("version", "mood", .Some(.Null))])
+        assert drafted_list(VERSION, VERSION, given)? == nothing() // and what no longer applies goes
+    }
+}
+
+priv fn unread(text: str) -> str {
+    let _ = read(text) catch { Refused { reasons } => return std.text.join(reasons, "\n") }
+    ""
+}
+
+test "unknown operations are refused" {
+    for word in ["drop", "move", "split", "merge", "sql", "cql", "convert"] {
+        let why = unread("from: 1\noperations:\n  - $word: {table: version}\n")
+        assert why.contains("`$word`") && why.contains("add_table, add_column, rename, rebuild, loosen")
+    }
+}
+
+test "a list in another form is refused" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("from: [", ["YAML"]), ("from: 2026-02-31", ["YAML"]), ("[]", ["`from`"]), ("from: x\noperations: []", ["`from`"])
+        ("from: 1", ["`operations`"]), ("from: 1\noperations: [rebuild]", ["operation 1"])
+        ("from: 1\noperations: [{rebuild: {table: a}, loosen: {table: a, rule: b}}]", ["operation 1"])
+        ("from: 1\noperations: [{rebuild: {}}]", ["operation 1", "`table`"])
+        ("from: 1\noperations: [{rebuild: {table: a, why: b}}]", ["operation 1", "`why`"])
+        ("from: 1\noperations: [{rebuild: {table: yes}}]", ["operation 1", "`table`", "quotes"])
+        ("from: 1\noperations: [{add_column: {table: a, column: b, start: 2026-12-27}}]", ["operation 1", "`start`"])
+        ("from: 1\nto: 2\noperations: []", ["`to`"])
+    ]
+    for one in cases { assert some_says([unread(one.0)], one.1) }
+}
+
+test "another type is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = changed(VERSION, [("old TEXT", "old INTEGER")])
+        assert some_says(refused(VERSION, new, [.Rebuild("version")]), ["version.old", "TEXT", "INTEGER"])
+    }
+}
+
+priv fn starts(kind: str, start: Value) -> Vec<str> needs { lite.Sqlite } {
+    refused(VERSION, changed(VERSION, [("old TEXT", "old TEXT, size $kind")]), [.AddColumn("version", "size", .Some(start.clone()))])
+}
+
+test "a start of the wrong type or null in a required column is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let cases: Vec<(str, Value)> = [
+            ("TEXT NOT NULL", .Null), ("TEXT NOT NULL", .Int(1)), ("TEXT", .Real(1.5)), ("INTEGER", .Text("1")), ("INTEGER", .Real(1.0))
+            ("INTEGER", .Bool(true)), ("INTEGER", .Big("9223372036854775808")), ("REAL", .Text("x")), ("REAL", .Real(0.0 / 0.0)), ("BLOB", .Text("x"))
+        ]
+        for one in cases {
+            let why = starts(one.0, one.1)
+            assert why.len() == 1 && why[0].contains("version.size")
+        }
+    }
+}
+
+test "a start of the right type is taken" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let cases: Vec<(str, Value)> = [("TEXT", .Text("x")), ("INTEGER", .Int(-9223372036854775807 - 1)), ("REAL", .Int(1)), ("REAL", .Real(0.5))]
+        for one in cases { assert starts("${one.0} NOT NULL", one.1).is_empty() }
+    }
+}
+
+test "a changed rule needs loosen unless it names a new column" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert some_says(refused(SMALL, longer(), []), ["ticket", "loosen: {table: ticket, rule: level}"])
+        let cases: Vec<(str, str, Vec<Operation>)> = [
+            ("CHECK (text <> '')", "CHECK (text <> '' OR role = 'x')", [.Loosen("note", "a-note-says-something")])
+            (",\n  CHECK (level = 'epic' OR source IS NULL)", "", [.Loosen("ticket", "level")])
+            ("role TEXT NOT NULL", "role TEXT", [.Loosen("note", "role")])
+        ]
+        for one in cases { assert drafted_list(SMALL, changed(SMALL, [(one.0.clone(), one.1.clone())]), [])? == listed(one.2) }
+        let with_size = changed(SMALL, [("source TEXT,", "source TEXT, size TEXT CHECK (size <> ''),"), ("OR source IS NULL", "OR source IS NULL AND size IS NULL")])
+        let size: Operation = .AddColumn("ticket", "size", .Some(.Null))
+        assert drafted_list(SMALL, with_size, [])? == listed([size.clone()])
+        assert drafted_list(SMALL, changed(with_size, [LIST.clone()]), [])? == listed([size.clone(), .Loosen("ticket", "level")])
+    }
+}
+
+test "stricter columns and other keys are refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let again: Vec<Operation> = [.Rebuild("version")]
+        assert some_says(refused(VERSION, changed(VERSION, [("old TEXT", "old TEXT NOT NULL")]), again), ["version.old", "required"])
+        assert some_says(refused(VERSION, changed(VERSION, [("id INTEGER PRIMARY KEY", "id INTEGER NOT NULL")]), again), ["version", "key"])
+    }
+}
+
+test "a calculated column stays as it is" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE a (id INTEGER PRIMARY KEY, b TEXT, c TEXT AS (coalesce(b, 'x'))) STRICT;"
+        for one in [("'x'", "'y'"), (" AS (coalesce(b, 'x'))", ""), ("c TEXT AS", "d TEXT AS (b), c TEXT AS")] {
+            assert some_says(refused(old, changed(old, [(one.0.clone(), one.1.clone())]), [.Rebuild("a")]), ["a.", "calculated"])
+        }
+        let renamed = changed(old, [("b TEXT", "e TEXT"), ("(b,", "(e,")])
+        assert changed_by(plan(old, renamed, [.Rename("a", .Some("b"), "e")])?) == ["a from a: id, e from b"]
+    }
+}
+
+test "another way to compare texts is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = changed(VERSION, [("old TEXT", "old TEXT COLLATE NOCASE")])
+        assert some_says(refused(VERSION, new, [.Rebuild("version")]), ["version.old", "COLLATE"])
+    }
+}
+
+test "anything else needs a rebuild" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for one in [
+            ("title TEXT NOT NULL, old TEXT", "old TEXT, title TEXT NOT NULL"), ("title TEXT NOT NULL", "title TEXT NOT NULL DEFAULT 'x'")
+            ("STRICT", "STRICT, WITHOUT ROWID"), ("old TEXT", "old TEXT UNIQUE"), ("old TEXT", "old TEXT REFERENCES version (id)")
+        ] {
+            let new = changed(VERSION, [(one.0.clone(), one.1.clone())])
+            assert drafted_list(VERSION, new, [])? == listed([.Rebuild("version")])
+            let more = changed(new, [("title TEXT NOT NULL", "size TEXT, title TEXT NOT NULL")])
+            assert draft(VERSION, more, [])?.0 == [.AddColumn("version", "size", .Some(.Null)), .Rebuild("version")]
+        }
+    }
+}
+
+test "a new column brings its own references and defaults" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let more = "size TEXT NOT NULL DEFAULT 'x' UNIQUE REFERENCES version (id), old TEXT, FOREIGN KEY (size) REFERENCES version"
+        assert draft(VERSION, changed(VERSION, [("old TEXT", more)]), [])?.0 == [.AddColumn("version", "size", .None)]
+    }
+}
+
+test "views triggers and indexes need no operation" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = """
+            ${VERSION}CREATE VIEW v AS SELECT id FROM version; CREATE INDEX i ON version (title);
+            CREATE TRIGGER t BEFORE DELETE ON version BEGIN SELECT RAISE (ABORT, 'x'); END;
+            """
+        assert drafted_list(VERSION, new, [])? == nothing()
+        assert plan(VERSION, new, [])?.changes.is_empty()
+    }
+}
+
+test "operations that dont give the new schema are refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let new = "${changed(longer(), [("role TEXT NOT NULL,", "role TEXT NOT NULL,\n  mood TEXT,")])}CREATE TABLE example (id INTEGER PRIMARY KEY) STRICT;"
+        let reasons = refused(SMALL, new, [
+            .Rebuild("step"), .AddColumn("note", "size", .Some(.Null)), .AddTable("note"), .AddTable("example"), .AddTable("example")
+        ])
+        for one in ["ticket", "note.mood", "rebuild: {table: step}", "note, column: size", "add_table: {table: note}"] { assert some_says(reasons, [one.clone()]) }
+        assert some_says(reasons, ["example", "twice"]) && reasons.len() == 6
+    }
+}
+
+test "what is written is read again" {
+    let operations: Vec<Operation> = [
+        .AddTable("example"), .AddColumn("version", "size", .Some(.Text("normal"))), .AddColumn("version", "a", .Some(.Null))
+        .AddColumn("version", "b", .None), .AddColumn("version", "c", .Some(.Text("no")))
+        .AddColumn("version", "d", .Some(.Text("a\nb\0 'ü' ${"x".repeat(200)}"))), .AddColumn("version", "e", .Some(.Int(1)))
+        .AddColumn("version", "f", .Some(.Real(1.0))), .Rename("ticket", .Some("source"), "origin"), .Rename("note", .None, "remark")
+        .Rebuild("run"), .Loosen("ticket", "approval")
+    ]
+    let text = write(3, operations)
+    let (before, again) = read(text)?
+    assert before == 3 && again == operations
+    assert text.starts_with("from: 3\noperations:\n  - add_table: {table: example}\n")
+    assert text.contains("  - rename: {table: ticket, from: source, to: origin}\n")
+    assert text.contains("  - add_column: {table: version, column: b}\n")
+    let (first, none) = read(write(1, []))?
+    assert first == 1 && none.is_empty()
+}

@@ -1,0 +1,236 @@
+/// The chat answers and saves the same as the first version did when it was recorded.
+namespace tests.saving
+
+priv fn is_none(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? == .Null }
+priv fn maybe_int(c: std.json.Cursor) -> Option<i64> fails { std.json.Bad } { if is_none(c)? { .None } else { .Some(c.as_i64()?) } }
+priv fn maybe_text(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } { if is_none(c)? { .None } else { .Some(c.as_str()?) } }
+
+priv fn size(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    let (n, all): (i64, std.json.Cursor) = (0, c)
+    while all.next_elem()?.is_some() { n += 1 }
+    n
+}
+
+priv fn ints(c: std.json.Cursor) -> Vec<i64> fails { std.json.Bad } {
+    let found: Vec<i64> = []
+    let all = c
+    while all.next_elem()? is .Some(one) { found.push(one.as_i64()?) }
+    found
+}
+
+priv fn place(c: std.json.Cursor) -> core.Place fails { std.json.Bad } {
+    core.Place { channel: maybe_text(c.field("channel")?)?, thread: maybe_int(c.field("thread")?)?, ticket: maybe_int(c.field("ticket")?)? }
+}
+
+priv fn team(c: std.json.Cursor) -> chat.Team fails { std.json.Bad } {
+    if c.field("of_help")?.as_bool()? { return chat.Team.in_help() }
+    let roles: Vec<(str, str)> = []
+    let members = c.field("members")?
+    while members.next_elem()? is .Some(one) { roles.push((one.index(0)?.as_str()?, one.index(1)?.as_str()?)) }
+    let channels: Vec<(str, Vec<str>)> = []
+    let all = c.field("channels")?
+    while all.next_elem()? is .Some(one) { channels.push((one.index(0)?.as_str()?, texts(one.index(1)?)?)) }
+    chat.Team.of(roles, channels, c.field("limit")?.as_i64()?)
+}
+
+priv fn given(what: str, c: std.json.Cursor) -> chat.Given fails { std.json.Bad } {
+    let id = c.field("id")?.as_str()?
+    if what == "Seen" { return .Seen(chat.Seen { id, place: place(c.field("place")?)?, until: c.field("until")?.as_i64()? }) }
+    let author = c.field("author")?.as_str()?
+    if what == "React" {
+        return .React(chat.React { id, author, message: c.field("message")?.as_i64()?, emoji: c.field("emoji")?.as_str()? })
+    }
+    .Post(chat.Post {
+        id
+        author
+        place: place(c.field("place")?)?
+        text: c.field("text")?.as_str()?
+        replaces: maybe_int(c.field("replaces")?)?
+        run: maybe_int(c.field("run")?)?
+        answers: maybe_int(c.field("answers")?)?
+    })
+}
+
+priv fn run_facts(c: std.json.Cursor) -> core.RunFacts fails { std.json.Bad } {
+    core.RunFacts {
+        provider: c.field("provider")?.as_str()?
+        model: c.field("model")?.as_str()?
+        effort: maybe_text(c.field("effort")?)?
+        file: c.field("file")?.as_str()?
+    }
+}
+
+priv fn run_ended(c: std.json.Cursor) -> core.RunEnded fails { std.json.Bad } {
+    let how: core.How = match c.field("how")?.as_str()? {
+        "handed_in" => .HandedIn
+        "failed" => .Failed
+        "asked" => .Asked
+        _ => .Interrupted
+    }
+    core.RunEnded {
+        id: c.field("id")?.as_str()?
+        run: c.field("run")?.as_i64()?
+        how
+        why: maybe_text(c.field("why")?)?
+        halted: maybe_text(c.field("halted")?)?
+    }
+}
+
+priv fn chosen(c: std.json.Cursor) -> Option<Vec<(i64, Vec<str>)>> fails { std.json.Bad } {
+    if is_none(c)? { return .None }
+    let found: Vec<(i64, Vec<str>)> = []
+    let all = c
+    while all.next_elem()? is .Some(one) { found.push((one.index(0)?.as_i64()?, texts(one.index(1)?)?)) }
+    .Some(found)
+}
+
+// ---- the answers as text, as the recorder writes them ---------------------------------------------------------------
+
+priv fn or_none(text: Option<str>) -> str { if text is .Some(its) { its.clone() } else { "-" } }
+priv fn number(n: Option<i64>) -> str { if n is .Some(its) { "$its" } else { "-" } }
+priv fn moment(at: Option<std.time.Timestamp>) -> str { if at is .Some(its) { store.times.text(its) } else { "-" } }
+priv fn yes(is_so: bool) -> str { if is_so { "yes" } else { "no" } }
+priv fn where_(p: core.Place) -> str { "${or_none(p.channel)}/${number(p.thread)}/${number(p.ticket)}" }
+priv fn listed(all: Vec<i64>) -> str { std.text.join(["$one" for one in all], " ") }
+
+priv fn message(m: chat.Message) -> str {
+    let reactions = std.text.join(["${one.0}=${one.1}" for one in m.reactions], " ")
+    let first = "${m.id}|${m.author}|${where_(m.place)}|${m.text}|${number(m.replaces)}|${number(m.replaced_by)}|$reactions"
+    let used_as = if m.used_as is .Some(its) { its.word() } else { "-" }
+    "$first|${std.text.join(m.woken, " ")}|${store.times.text(m.at)}|$used_as|${number(m.used_for)}|${number(m.news)}"
+}
+
+priv fn messages(all: Vec<chat.Message>) -> str { std.text.join([message(one) for one in all], "\n") }
+
+priv fn session(one: chat.SessionWait) -> str {
+    let must = one.must.clone()
+    must.sort()
+    "${one.employee}|${yes(one.by_you)}|${listed([its.id for its in one.messages])}|${listed(must)}|${moment(one.not_before)}"
+}
+
+// ---- asking the same ------------------------------------------------------------------------------------------------
+
+/// `g`: what it was given, one after the other.
+priv fn answered(mut c: core.Core, mut ch: chat.Chat, what: str, g: std.json.Cursor) -> str needs { lite.Sqlite, std.sys.Clock } fails {
+    std.json.Bad
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let db = c.store.db
+    match what {
+        "Post" | "React" | "Seen" => "${ch.hand_in(mut c, given(what, g.index(0)?)?)?}"
+        "asked" => or_none(ch.asked(c, g.index(0)?.as_i64()?)?)
+        "call" => {
+            let .Some(its) = ch.call(c)? else { return "-" }
+            "${listed([one.id for one in its.messages])}|${yes(its.by_you)}|${moment(its.not_before)}"
+        }
+        "start_call" => "${ch.start_call(mut c, g.index(0)?.as_str()?, run_facts(g.index(1)?)?)?}"
+        "end_call" => {
+            ch.end_call(mut c, g.index(0)?.as_i64()?, run_ended(g.index(1)?)?, chosen(g.index(2)?)?)?
+            "-"
+        }
+        "pass_over" => {
+            ch.pass_over(mut c, g.index(0)?.as_str()?, ints(g.index(1)?)?)?
+            "-"
+        }
+        "sessions" => std.text.join([session(one) for one in ch.sessions(c)?], "\n")
+        "start_session" => {
+            let continues: Option<i64> = if size(g)? > 4 { maybe_int(g.index(4)?)? } else { .None }
+            "${ch.start_session(mut c, g.index(0)?.as_str()?, run_facts(g.index(1)?)?, g.index(2)?.as_str()?, ints(g.index(3)?)?, continues)?}"
+        }
+        "end_session" => {
+            ch.end_session(mut c, g.index(0)?.as_i64()?, run_ended(g.index(1)?)?)?
+            "-"
+        }
+        "newer" => messages(ch.newer(c, g.index(0)?.as_i64()?, place(g.index(1)?)?)?)
+        "read" => messages(ch.read(c, g.index(0)?.as_i64()?, place(g.index(1)?)?)?)
+        "unanswered" => messages(ch.unanswered(c, g.index(0)?.as_i64()?)?)
+        "begun" => std.text.join(ch.begun(c, g.index(0)?.as_i64()?)?, "\n")
+        "instructions" => std.text.join(chat.reading.instructions(db)?, "\n")
+        "linked_epics" => std.text.join(["$one" for one in chat.reading.linked_epics(db, place(g.index(0)?)?)?], "\n")
+        "outcome" => {
+            let .Some(one) = chat.reading.one_of(db, g.index(0)?.as_i64()?)? else { return "it isn't there" }
+            or_none(chat.settling.outcome(db, one)?)
+        }
+        "threads" => {
+            let all = chat.reading.threads(db, g.index(0)?.as_str()?, g.index(1)?.as_i64()?)?
+            std.text.join(["${one.first.id}|${one.last.id}|${one.answers}" for one in all], "\n")
+        }
+        "new_for_you" => messages(chat.reading.new_for_you(db)?)
+        "followers" => std.text.join([one.name.clone() for one in ch.followers(c, place(g.index(0)?)?)?], "\n")
+        "stopped" => std.text.join([where_(one) for one in chat.waking.stopped(db, ch.team)?], "\n")
+        _ => "nobody knows how to ask $what"
+    }
+}
+
+/// What isn't as it was recorded.
+priv fn wrong_in_chat(ready: store.Store, line: str) -> Vec<str> needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails {
+    lite.Refused
+    std.json.Bad
+} {
+    let l = std.json.Cursor.new(std.bytes.of_str(line))
+    let there = rows_of(l.field("there")?)?
+    let c = core.Core.new(with_these(ready, there)?, flow.order.Repositories { names: [], needs: Map.new() })?
+    defer c.close()
+    let ch = chat.Chat.new(c, team(l.field("team")?)?)?
+    ch.pauses.since = l.field("since")?.as_i64()?
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.nanos(store.times.read(l.field("now")?.as_str()?).ns.to_u64()))
+    let what = l.field("what")?.as_str()?
+    let answer = answered(mut c, mut ch, what, l.field("given")?) catch {
+        core.NotAllowed { problems } => "no: ${core.NotAllowed { problems }.why()}"
+        chat.Newer { messages } => "newer: ${chat.Newer { messages }.why()}"
+        lite.Refused { name, why, .. } => "database: ${if name.is_empty() { why } else { name }}"
+        store.facts.NoTicket { ticket } => "there is no ticket $ticket"
+        _ => ?
+    }
+    let wanted = l.field("answer")?.as_str()?
+    let wrong: Vec<str> = if answer == wanted { [] } else { ["$what says $answer\nnot $wanted"] }
+    let saved = [row.clone() for row in tests.outside.rows_of(c.store.db)? if !row.starts_with("defined_move: ") && !row.starts_with("chat_search: ")]
+    wrong.append_move(differs(saved, after(there, l.field("changes")?)?))
+    wrong
+}
+
+priv fn with_these(ready: store.Store, there: Map<str, Vec<str>>) -> store.Store needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let s = ready.twin()?
+    errdefer s.close()
+    s.db.runs_triggers(false)
+    s.db.script("BEGIN; PRAGMA defer_foreign_keys = ON")?
+    for table in there.keys_view() {
+        let rows = there.get_cloned(table) ?? []
+        s.db.script("INSERT INTO $table VALUES (${std.text.join(rows, "), (")})")?
+    }
+    s.db.script("COMMIT")?
+    s.db.runs_triggers(true)
+    s
+}
+
+/// Every line whose number leaves `rest` when it's divided by `parts`, so that several tests share them.
+priv fn chat_part(rest: u64, parts: u64) needs { lite.Sqlite, std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    lite.Refused
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let ready = store.Store.empty()?
+    defer ready.close()
+    let all = tests.recorded.lines("chat.jsonl.gz")?
+    assert all.len() > 200
+    let wrong: Vec<str> = []
+    provide { std.sys.Clock.Test } {
+        for i in 0..all.len() {
+            if i % parts != rest { continue }
+            for one in wrong_in_chat(ready, all[i])? { wrong.push("line ${i + 1}: $one") }
+        }
+    }
+    std.test.assert_eq_str("what differs", std.text.join(wrong, "\n"), "")
+}
+
+@tag("slow")
+test "the chat answers and saves the same as was recorded, part 1" { provide { std.sys.Host, lite.Sqlite } { chat_part(0, 2)? } }
+
+@tag("slow")
+test "the chat answers and saves the same as was recorded, part 2" { provide { std.sys.Host, lite.Sqlite } { chat_part(1, 2)? } }

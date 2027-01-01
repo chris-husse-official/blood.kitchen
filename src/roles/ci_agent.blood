@@ -1,0 +1,519 @@
+/// The CI agent puts right what is small when something failed on an epic in CI, and names what isn't.
+///
+/// It works in a container of its own like everybody else, on CI's worktree. Only its commands run on the machine, where the
+/// suite runs too.
+namespace roles.ci_agent
+
+const TRIES: i64 = 3 // so many fixes can fail before what is left is a real problem
+const LOOK_MS: i64 = 100 // between two looks at whether it has to stop
+const RUN: str = "Use `swarm run \"<command>\"`. It runs on the machine, in the project's folder."
+const VERIFY: str = "`swarm verify` takes nothing else. It always runs the whole suite on all files as they are."
+const HAND_IN: str = "Use `swarm hand-in --fix \"<what you fixed>\"`, with a --fix for each thing."
+const AGAIN: str = "`swarm again` takes nothing else. It runs all failed jobs of the project's CI once more."
+const PROBLEMS: str = "Use `swarm problems <file>`."
+const LEFT: str = "Hand in what is left with `swarm problems`"
+
+/// What it needs of the merge requests, which each thread opens for itself. Any thread of its run can call these.
+pub shareable service Requests {
+    /// `run.Shop.open_request`.
+    fn open(epic: i64, commit: str, base: str) -> () fails { hub.Failed, repo.Failed, lite.Refused, store.facts.NoTicket }
+    /// `run.run_again`.
+    fn run_again(commit: str, names: Vec<str>) -> () fails { hub.Failed, lite.Refused }
+}
+
+pub bundle Fixes = { roles.Here, run.Docker, Requests }
+
+struct Now {
+    /// What is checked out, with everything that was handed in. The epic's branch is there too.
+    commit: str = ""
+    /// The version of main in it.
+    base: str = ""
+    /// Where its commands run.
+    path: str = ""
+    /// Fixes after which the suite failed all the same.
+    failed: i64 = 0
+    /// Why this work began.
+    last: Option<core.FailedGate> = .None
+    /// The gate that failed last on what is handed in, and what it said.
+    which: str = "verify"
+    output: str = ""
+    /// Whether the suite runs on the machine.
+    here: bool = true
+    /// The files on which a command of `swarm run` has passed.
+    passed_on: Vec<str> = []
+    ran: i64 = 0
+    commands: Vec<str> = []
+}
+
+/// Its part of a run. `shop`: its share of it, which it gives back at the end.
+pub layer run.Part.InCi(move shop: std.sync.Shared<run.Shop>, move job: roles.Job): run.Part needs { Fixes } {
+    let now: std.sync.Mutex<Now> = nowhere()
+    defer no_more(move now, move shop)
+    fn limit() -> i64 { std.sync.Shared.with(shop) { s => s.settings.limits.ci } }
+    fn in_ci() -> bool { true }
+    fn commands() -> Vec<str> { now.with { mut n => n.commands.clone() } }
+    fn workplace() -> repo.Checkout fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+        asks(shop, job, now, .Workplace)?.worked()?.checkout()?.0
+    }
+    fn request() -> str fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } { asks(shop, job, now, .Request)?.worked()?.text()? }
+    fn command(verb: str, words: Vec<str>) -> run.channel.Reply fails {
+        run.Refused
+        run.Misused
+        repo.Failed
+        std.sys.IoError
+        lite.Refused
+        store.facts.NoTicket
+    } { asks(shop, job, now, .Command { verb: verb.clone(), words: words.clone() })?.worked()?.reply()? }
+    fn files() -> str fails { repo.Failed } { files_in(shop)? }
+    /// What isn't handed in goes with the next checkout there.
+    fn over(ending: run.Ending) -> () fails { repo.Failed, std.sys.IoError } { goes_back(shop, job, now)? }
+    fn pause() -> std.json.Value {
+        // It says so too when the branch can't be put back: the next start does it then
+        let _ = try goes_back(shop, job, now)
+        now.with { mut n => paused(n) }
+    }
+    fn go_on(kept: std.json.Value, checkout: repo.Checkout) -> () fails { run.Lost, repo.Failed } { now.with { mut n => n = kept_of(kept) } }
+}
+
+priv fn nowhere() -> std.sync.Mutex<Now> { std.sync.Mutex.new(Now {}) }
+
+priv fn no_more(move now: std.sync.Mutex<Now>, move shop: std.sync.Shared<run.Shop>) needs { sys.Linux, lite.Sqlite, std.sys.Fs } {
+    let _ = std.sync.Mutex.into_inner(move now)
+    run.let_go(move shop)
+}
+
+/// It's asked for while a command goes on.
+priv fn files_in(all: std.sync.Shared<run.Shop>) -> str needs { repo.Here } fails { repo.Failed } { std.sync.Shared.with(all) { shop => try tree(shop) }? }
+
+priv fn tree(shop: run.Shop) -> str needs { repo.Here } fails { repo.Failed } { shop.w().tree_of(shop.home.ci_worktree())? }
+
+priv fn goes_back(all: std.sync.Shared<run.Shop>, job: roles.Job, now: std.sync.Mutex<Now>) needs { repo.Here } fails { repo.Failed } {
+    let there = now.with { mut n => n.clone() }
+    std.sync.Shared.with(all) { shop => try put_branch_back(shop, job, there) }?
+}
+
+/// Before anybody else goes on with it: what the agent moved it to with Git on the machine is no result.
+priv fn put_branch_back(shop: run.Shop, job: roles.Job, now: Now) needs { repo.Here } fails { repo.Failed } {
+    if now.commit != "" { shop.w().put_branch_back(job.ticket.epic, now.commit, .None)? }
+}
+
+priv fn asks(all: std.sync.Shared<run.Shop>, job: roles.Job, now: std.sync.Mutex<Now>, asked: roles.sharing.Asked) -> roles.sharing.Answer needs { Fixes } fails { repo.Failed } {
+    let done: Result<roles.sharing.Answer, repo.Failed> = std.sync.Shared.with(all) { shop => try answers(shop, job, now, asked) }
+    done?
+}
+
+priv fn answers(shop: run.Shop, job: roles.Job, now: std.sync.Mutex<Now>, asked: roles.sharing.Asked) -> roles.sharing.Answer needs { Fixes } fails { repo.Failed } {
+    now.with { mut n => try answer_of(shop, job, mut n, asked) }?
+}
+
+priv fn answer_of(shop: run.Shop, job: roles.Job, mut now: Now, asked: roles.sharing.Asked) -> roles.sharing.Answer needs { Fixes } fails { repo.Failed } {
+    try {
+        match asked {
+            .Workplace => .Workplace { checkout: workplace(shop, job, mut now)?, copied: .None }
+            .Request => .Request(request(shop, job, mut now)?)
+            .Command { verb, words } => .Reply(command(shop, job, mut now, verb, words)?)
+        }
+    } catch {
+        run.Refused { problems, usage } => return .Refused(run.Refused { problems, usage })
+        run.Misused { usage } => return .Misused(run.Misused { usage })
+        std.sys.IoError { path, kind } => return .Files(std.sys.IoError { path, kind })
+        lite.Refused { code, why, name } => return .Core(lite.Refused { code, why, name })
+        store.facts.NoTicket { ticket } => return .NoTicket(store.facts.NoTicket { ticket })
+        _ => ?
+    }
+}
+
+priv fn workplace(shop: run.Shop, job: roles.Job, mut now: Now) -> repo.Checkout needs { Fixes } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let (w, epic) = (shop.w(), job.ticket.epic)
+    now.commit = w.tip(epic)?
+    now.base = w.base(epic, now.commit, false)?
+    let _ = shop.save_place(epic, now.commit, now.base)?
+    let checkout = w.ci(shop.home.ci_worktree(), now.commit)?
+    now.path = checkout.path.clone()
+    checkout
+}
+
+priv fn request(shop: run.Shop, job: roles.Job, mut now: Now) -> str needs { Fixes } fails { repo.Failed, std.sys.IoError, lite.Refused } {
+    let (w, epic) = (shop.w(), job.ticket.epic)
+    let content = w.content(now.commit)?
+    // each failure but the first came after a fix, or after the failed jobs ran again
+    let (last, failures) = shop.desk.ask({ mut o => (o.core.failed_suite(epic, content)?, o.core.failures_there(epic)?) })?
+    let there = if last is .Some(its) { its.gate == core.PROJECT_CI } else { false }
+    now.here = !shop.only_there()
+    if last is .Some(its) {
+        now.which = its.gate.clone()
+        now.output = run.logged(its.file, there)?
+        now.here = now.here || its.gate == run.VERIFY // also when the project's CI doesn't run it any more
+    }
+    now.last = last
+    now.failed = std.num.max(0, failures - 1)
+    now.commands = [one.clone() for one in roles.commands(.Fixes, .Epic) if (now.here || one != "verify") && (there || one != "again")]
+    let failed = roles.request.Failed { gate: now.which.clone(), output: now.output.clone(), here: now.here }
+    roles.request.fix(job.employee, job.ticket, w.called(now.commit, [])?, w.compare(now.base, now.commit)?, failed)
+}
+
+priv fn paused(now: Now) -> std.json.Value {
+    let last = if now.last is .Some(its) {
+        run.json.object([("id", std.json.Value.from_i64(its.id)), ("gate", run.json.text(its.gate)), ("file", run.json.text(its.file))])
+    } else { std.json.Value.Null }
+    let passed_on = now.passed_on.clone()
+    passed_on.sort()
+    run.json.object([
+        ("commit", run.json.text(now.commit))
+        ("base", run.json.text(now.base))
+        ("path", run.json.text(now.path))
+        ("failed", std.json.Value.from_i64(now.failed))
+        ("last", last)
+        ("which", run.json.text(now.which))
+        ("output", run.json.text(now.output))
+        ("here", run.json.flag(now.here))
+        ("passed_on", run.json.texts(passed_on))
+        ("ran", std.json.Value.from_i64(now.ran))
+        ("commands", run.json.texts(now.commands))
+    ])
+}
+
+priv fn kept_of(kept: std.json.Value) -> Now {
+    let last: Option<core.FailedGate> = .None
+    if kept.get_view("last") is .Some(its) && !its.is_null() {
+        last = .Some(core.FailedGate { id: roles.json.number_at(its, "id"), gate: roles.json.text_at(its, "gate"), file: roles.json.text_at(its, "file") })
+    }
+    Now {
+        commit: roles.json.text_at(kept, "commit")
+        base: roles.json.text_at(kept, "base")
+        path: roles.json.text_at(kept, "path")
+        failed: roles.json.number_at(kept, "failed")
+        last
+        which: roles.json.text_at(kept, "which")
+        output: roles.json.text_at(kept, "output")
+        here: roles.json.flag_at(kept, "here")
+        passed_on: roles.json.texts_at(kept, "passed_on")
+        ran: roles.json.number_at(kept, "ran")
+        commands: roles.json.texts_at(kept, "commands")
+    }
+}
+
+// ---- its commands ---------------------------------------------------------------------------------------------------
+
+priv fn command(shop: run.Shop, job: roles.Job, mut now: Now, verb: str, words: Vec<str>) -> run.channel.Reply needs { Fixes } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    match verb {
+        "verify" => verify(shop, mut now, words)?
+        "run" => runs(shop, job, mut now, words)?
+        "hand-in" => hand_in(shop, job, mut now, words)?
+        "again" => again(shop, job, now, words)?
+        "problems" => problems(shop, job, now, words)?
+        "ticket" => roles.shared.ticket(shop.desk, job, words)?
+        "note" => roles.shared.note(shop.desk, job, words)?
+        "ask" => roles.shared.ask(job, words)?
+        _ => {
+            let me = roles.chatting.Me { name: job.work.employee.clone(), number: job.number, team: shop.settings.team.clone() }
+            roles.chatting.command(shop.desk, me, verb, words)?
+        }
+    }
+}
+
+priv fn runs(shop: run.Shop, job: roles.Job, mut now: Now, words: Vec<str>) -> run.channel.Reply needs { Fixes } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+} {
+    let command = roles.shared.together(words[..])
+    if command.is_empty() { fail run.Misused { usage: RUN } }
+    now.ran += 1
+    let name = "run-${job.work.id}-${now.ran}"
+    sys.make_folders(shop.home.gates())?
+    let file = std.path.join(shop.home.gates(), "$name.log")
+    sys.write(file, std.bytes.of_str("$command\n"))?
+    let (_, variables) = run.package_folders(shop.home.ci_caches(), shop.tools_at(now.commit)?)?
+    let its = run.Job { name, command: ["sh", "-c", command.clone()], folder: now.path.clone(), variables, says: .Channel }
+    let running = shop.gates.machine.start(its) catch { run.ContainersFailed { why } => fail run.refused(why) }
+    let (code, said) = heard(move running, file)?
+    let note: Vec<(str, std.json.Value)> = [
+        ("command", run.json.text(command))
+        ("code", if code is .Some(its) { std.json.Value.from_i64(its.to_i64()) } else { .Null })
+        ("file", run.json.text(file))
+        ("output", run.json.text(said))
+    ]
+    run.Run.note("run", note)?
+    let .Some(done) = code else { return run.channel.over() }
+    if done == 0 {
+        let its = tree(shop)?
+        if !now.passed_on.contains(its) { now.passed_on.push(its) }
+    }
+    run.channel.Reply { ok: done == 0, text: "$said\n(exit code $done)".trim_start().clone(), ends: false }
+}
+
+/// Its exit code and the end of what it printed, all of which goes into the file. None: the run is over, so it was ended.
+priv fn heard(move running: run.Running, file: str) -> (Option<i32>, str) needs { Fixes } fails { std.sys.IoError } {
+    errdefer { let _ = running.kill() }
+    running.ends_input()
+    let tail: Vec<str> = []
+    let (count, has_ended, is_over) = (0u64, false, false)
+    while !has_ended && !is_over {
+        match running.line(LOOK_MS) {
+            .Line(line) => printed(file, mut tail, mut count, sys.text_of(line))?
+            .End => has_ended = true
+            .Nothing => {}
+        }
+        if !has_ended { is_over = run.Run.is_over() }
+    }
+    while is_over && running.line(0) is .Line(line) { printed(file, mut tail, mut count, sys.text_of(line))? }
+    let code: Option<i32> = if has_ended { .Some(running.ended()) } else {
+        let _ = running.kill() // nothing that it started goes on
+        .None
+    }
+    (code, run.the_end(tail, count))
+}
+
+priv fn printed(file: str, mut tail: Vec<str>, mut count: u64, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    run.append(file, "$line\n")?
+    if tail.len() == run.TAIL { let _ = try tail.remove(0) }
+    tail.push(line.clone())
+    count += 1
+}
+
+priv fn verify(shop: run.Shop, mut now: Now, words: Vec<str>) -> run.channel.Reply needs { Fixes } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    if !words.is_empty() { fail run.Misused { usage: VERIFY } }
+    let ran = gate(shop, mut now, run.VERIFY, tree(shop)?)?
+    if ran.reply is .Some(no) { return no.clone() }
+    if ran.result is .Some(its) && !its.ok { return roles.shared.no("The suite failed.\n\n${now.output}") }
+    let said = if ran.result.is_some() { "The suite passed." } else { "The suite has passed on exactly these files before." }
+    roles.shared.ok("$said That only counts once it's handed in, so use `swarm hand-in`.")
+}
+
+/// `result`: none when it has passed on them before. `reply`: there is no result.
+struct Ran { result: Option<run.GateRun> = .None, reply: Option<run.channel.Reply> = .None }
+
+/// On the files as they are.
+priv fn gate(shop: run.Shop, mut now: Now, name: str, its: str) -> Ran needs { Fixes } fails { run.Refused, repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket } {
+    let (done, after) = run.Run.gate(name, its)?
+    if done is .Some(result) {
+        if result.has_no_result() { return Ran { reply: .Some(roles.shared.no_result(result, if name == run.VERIFY { "The suite" } else { "Check" })) } }
+        if !result.ok {
+            now.output = run.output(result)
+            return Ran { result: done }
+        }
+    }
+    if after != its {
+        let files = std.text.join(shop.w().changed(its, after)?, ", ")
+        fail run.refused("these files changed while $name ran, so its pass doesn't count: $files. Hand in again")
+    }
+    Ran { result: done }
+}
+
+priv fn hand_in(shop: run.Shop, job: roles.Job, mut now: Now, words: Vec<str>) -> run.channel.Reply needs { Fixes } fails {
+    run.Refused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (w, epic) = (shop.w(), job.ticket.epic)
+    if now.failed >= TRIES { fail run.refused("${now.failed} tries haven't made it pass. $LEFT") }
+    let wrong = run.commands.Problems.of(HAND_IN)
+    let given = run.commands.split(mut wrong, words, ["--fix"], [])
+    wrong.unknown(given.alone)
+    let fixes = [std.text.join(chat.text.words(fix), " ") for fix in given.values("--fix")] // each is one line of the commit
+    if fixes.any({ fix => fix.is_empty() }) { wrong.is_misused("a --fix is empty") }
+    let its = tree(shop)?
+    let changed = its != w.content(now.commit)?
+    if changed && fixes.is_empty() { wrong.is_misused("files are changed, so say what you fixed with --fix") }
+    if !changed && !fixes.is_empty() { wrong.add("nothing changed, so there is no fix to hand in") }
+    if !changed && now.which == core.PROJECT_CI {
+        wrong.add("the project's CI failed on these files. Fix what's wrong, or use `swarm again` if it isn't here")
+    } else if !changed && now.which == run.VERIFY && !shop.has_passed(its)? {
+        wrong.add("the suite hasn't passed on these files. Fix what's wrong, or see with `swarm ${run.VERIFY}`")
+    }
+    // also after check failed on a fix: nothing here has run the tests that failed there since then
+    let began_there = if now.last is .Some(one) { one.gate == core.PROJECT_CI } else { false }
+    if changed && !now.here && began_there && !now.passed_on.contains(its) {
+        wrong.add("no test has passed on the files as they are now. Run those that failed with `swarm run` first")
+    }
+    wrong.add_all(w.refusals_of_ci(now.commit, its, shop.settings.protected)?)
+    wrong.done()?
+    match commit(shop, job, mut now, fixes, its, changed)? {
+        .Over => return run.channel.over()
+        .Moved => fail moved(shop, epic, now.commit)?
+        .Done => {}
+    }
+    if changed { sys.Points.reached("fix is in") }
+    let _ = shop.save_place(epic, now.commit, now.base)?
+    let last: Option<run.GateRun> = .None
+    let gates: Vec<str> = if now.here { [run.CHECK.clone(), run.VERIFY.clone()] } else { [run.CHECK.clone()] }
+    for name in gates {
+        let ran = gate(shop, mut now, name, its)?
+        if ran.reply is .Some(no) { return no.clone() }
+        last = ran.result.clone()
+        if last is .Some(result) && !result.ok {
+            now.which = name.clone()
+            return still_fails(mut now)
+        }
+    }
+    sys.Points.reached("suite passed")
+    let passed = result(shop, job, now, true)?
+    if last is .Some(result) {
+        passed.output = .Some(run.output(result))
+        passed.seconds = .Some(result.seconds)
+    }
+    if now.here && !shop.has_passed(its)? { fail run.refused("nobody has seen the suite pass on these files. Hand in again") }
+    let away = opens(shop, epic, now)?
+    if away is .Some(why) {
+        // the suite has passed on what is on the branch, so plain code opens it later, and lists the fixes
+        shop.service.put_off(epic)
+        return run.Run.leave_the_rest("the suite passes, and the merge request is opened later. $why")
+    }
+    put_branch_back(shop, job, now)?
+    let count = passed.small_fixes.len()
+    let what = if count == 0 { "without a fix" } else { "after $count fix${if count == 1 { "" } else { "es" }}" }
+    // plain code waits for the project's CI, and hands in the result
+    if !shop.goes_there(now.commit, now.base)?.is_empty() { return goes_on(job, "it's pushed $what, and the project's CI goes on", "It's pushed")? }
+    roles.shared.hands_in(.CiResult(passed), roles.shared.handed_in("the suite passes $what"), "The suite passes")?
+}
+
+/// None: it's open. Else the service is away, and why.
+priv fn opens(shop: run.Shop, epic: i64, now: Now) -> Option<str> needs { Fixes } fails { run.Refused, repo.Failed, lite.Refused, store.facts.NoTicket } {
+    Requests.open(epic, now.commit, now.base) catch {
+        hub.Failed.Unreachable { why } | hub.Failed.SignInRefused { why, .. } => return .Some(why.clone())
+        repo.Failed.Unreachable { why } | repo.Failed.SignInRefused { why, .. } => return .Some(why.clone())
+        hub.Failed.Refused { why, .. } | hub.Failed.NotYet { why } | hub.Failed.SomebodyPushed { why } => {
+            fail run.refused("the merge request can't be opened now, $why. Hand in again")
+        }
+        hub.Failed.NeverOpened { why } => fail repo.Failed.Git { why: "${core.BUG}: $why" }
+        _ => ?
+    }
+    .None
+}
+
+enum Committed { Done, Over, Moved }
+
+/// What it changed, as a part of the epic's one commit. Nothing else can end the run meanwhile.
+priv fn commit(shop: run.Shop, job: roles.Job, mut now: Now, fixes: Vec<str>, its: str, changed: bool) -> Committed needs { Fixes } fails { repo.Failed, lite.Refused } {
+    let (w, epic, folder) = (shop.w(), job.ticket.epic, shop.home.ci_worktree())
+    let contents = shop.desk.ask({ mut o => o.core.contents(epic)? })?
+    let goes_on = run.Run.hold()
+    defer run.Run.let_go()
+    if !goes_on { return .Over }
+    if changed {
+        let .Some(fixed) = w.fix(epic, folder, now.commit, job.work.id, job.work.employee, fixes, its)? else { return .Moved }
+        now.commit = fixed
+        sys.Points.reached("fix committed")
+    }
+    // also without a fix: whoever committed one before can have been killed right behind it
+    let built = [repo.Built { title: one.0.clone(), repository: one.1.clone() ?? "" } for one in contents.built]
+    let one = shop.epics.as_one(epic, now.commit, now.base, contents.title, built)?
+    if one != now.commit {
+        if !w.advance(epic, now.commit, one, true)? { return .Moved }
+        w.stay_at(folder, one)?
+        now.commit = one
+    }
+    .Done
+}
+
+priv fn moved(shop: run.Shop, epic: i64, commit: str) -> run.Refused needs { repo.Here } fails { repo.Failed } {
+    let (w, said) = (shop.w(), "the epic's branch was moved with Git, and only the swarm may do that")
+    if !w.has_one() {
+        w.put_branch_back(epic, commit, .None)?
+        return run.refused("$said. It's put back, and your files stay as they are. Hand in again")
+    }
+    let back = "git update-ref ${w.central().epic(epic)} $commit"
+    run.refused("$said. Your files stay as they are. Put it back with `swarm run \"$back\"`, and hand in again")
+}
+
+priv fn still_fails(mut now: Now) -> run.channel.Reply {
+    now.failed += 1
+    let said = "What you handed in is on the epic's branch, but it still fails.\n\n${now.output}"
+    if now.failed < TRIES { return roles.shared.no(said) }
+    roles.shared.no("$said\n\nThat was the last try. $LEFT. What you change from now on is thrown away.")
+}
+
+/// When it can't be done now, plain code does it as soon as it can. So this needs nobody who waits.
+priv fn again(shop: run.Shop, job: roles.Job, now: Now, words: Vec<str>) -> run.channel.Reply needs { Fixes } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    lite.Refused
+    store.facts.NoTicket
+} {
+    if !words.is_empty() { fail run.Misused { usage: AGAIN } }
+    let (epic, commit) = (job.ticket.epic, now.commit.clone())
+    let failed = if now.last is .Some(its) && now.which == core.PROJECT_CI { its.id } else {
+        fail run.refused("it was on this machine that your last hand-in failed, so nothing can run again there")
+    }
+    if now.failed >= TRIES { fail run.refused("${now.failed} tries haven't made it pass. $LEFT") }
+    if tree(shop)? != shop.w().content(commit)? { fail run.refused("files are changed. Hand them in with `swarm hand-in`, or put them back as they were") }
+    let names = shop.watched(epic, commit, now.base)?
+    let done = true
+    Requests.run_again(commit, names) catch {
+        hub.Failed.Refused { why, .. } | hub.Failed.SomebodyPushed { why } => fail run.refused("$why. Find out why it failed, or hand it in with `swarm problems`")
+        hub.Failed.NeverOpened { why } => fail repo.Failed.Git { why: "${core.BUG}: $why" }
+        hub.Failed.NotYet { .. } | hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => done = false
+        _ => ?
+    }
+    let id = core.shown.again_id(failed)
+    shop.desk.ask({ mut o =>
+        let _ = o.core.send(id, "again", epic, [("commit", .Text(commit.clone()))])?
+        if done { o.core.sent(id)? }
+    })?
+    put_branch_back(shop, job, now)?
+    goes_on(job, "the failed jobs of the project's CI run again", "They run again")?
+}
+
+/// Somebody else goes on from here. That's no result, and no failed try either.
+priv fn goes_on(job: roles.Job, why: str, said: str) -> run.channel.Reply needs { run.Run } fails { run.Refused, lite.Refused, store.facts.NoTicket } {
+    roles.shared.hands_in(run.not_finished(job.work, .MovedOn, why), roles.shared.handed_in(why), said)?
+}
+
+priv fn problems(shop: run.Shop, job: roles.Job, now: Now, words: Vec<str>) -> run.channel.Reply needs { Fixes } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let found = roles.forms.problems(run.Run.file(roles.shared.only_file(words, PROBLEMS)?)?)?
+    let known = [one.name.clone() for one in shop.w().each]
+    let wrong: Vec<str> = []
+    for one in found {
+        if one.repository is .Some(name) && !known.contains(name) { wrong.push("there is no repository $name. The project has ${std.text.join(known, ", ")}") }
+    }
+    if !wrong.is_empty() { fail run.Refused { problems: wrong } }
+    let given = result(shop, job, now, false)?
+    given.findings = found.clone()
+    given.output = if now.output.is_empty() { .None } else { .Some(now.output.clone()) }
+    wrong = run.Run.refusals(.CiResult(given.clone()))?
+    if !wrong.is_empty() { fail run.Refused { problems: wrong } }
+    put_branch_back(shop, job, now)?
+    let what = if found.len() == 1 { "a real problem" } else { "${found.len()} real problems" }
+    roles.shared.hands_in(.CiResult(given), roles.shared.handed_in("the CI agent found $what"), "It's handed in")?
+}
+
+priv fn result(shop: run.Shop, job: roles.Job, now: Now, ok: bool) -> core.CiResult needs { Fixes } fails { repo.Failed, lite.Refused } {
+    let (small_fixes, fixed_in) = shop.unlisted_fixes(job.ticket.epic, now.commit, now.base)?
+    core.CiResult {
+        id: run.Run.id("ci")
+        ticket: job.ticket.id
+        role: job.work.role.clone()
+        employee: .Some(job.work.employee.clone())
+        work: .Some(job.work.id)
+        ok
+        sha: now.commit.clone()
+        base: .Some(now.base.clone())
+        small_fixes
+        fixed_in
+    }
+}

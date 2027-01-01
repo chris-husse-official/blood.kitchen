@@ -1,0 +1,641 @@
+namespace tests.gates
+
+const WAITS: str = tests.suites.WAITS
+const HELD: str = "waiting for a slot of check, held by default, shop, task 3"
+const ONE: projects.settings.Slots = projects.settings.ONE_EACH
+
+fn suite(root: str, swarm: str, command: str) -> tests.suites.Suite needs { sys.Linux, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, projects.settings.Wrong, sys.BadName } {
+    tests.suites.Suite.new(root, swarm, command, 1)?
+}
+
+fn new(s: tests.suites.Suite) -> run.Crew { run.Crew.new(s.home, s.settings) }
+
+fn is_begun(s: tests.suites.Suite, number: str) needs { sys.Linux, std.sys.Fs } { tests.suites.until({ => s.lines(number).contains("begun") }) }
+
+fn is_waiting(s: tests.suites.Suite, number: str) needs { sys.Linux, std.sys.Fs } { tests.suites.until({ => !s.waits(number).is_empty() }) }
+
+/// The jobs of this run.
+fn jobs(root: str, number: str) -> u64 needs { std.sys.Fs } { tests.local.jobs(tests.suites.docker(root)).filter({ one => one.contains(" check-$number ") }).len() }
+
+/// More, and less than a minute more.
+fn is_about(seconds: f64, least: f64) -> bool { seconds >= least && seconds < least + 60.0 }
+
+fn lock(root: str, number: i64) -> str { std.path.join(root, "slots/check/$number.lock") }
+
+@tag("slow")
+test "a second run waits for the slot" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", WAITS)?
+                let crew = new(s)
+                defer crew.close()
+                let (one, two) = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, true) }
+                    is_begun(s, "3-1")
+                    let second = fork { s.runs(crew, "4-1", .New, true) }
+                    tests.suites.until({ => !s.lines("4-1").is_empty() }) // it hears who has the slot just after it begins to wait
+                    assert s.lines("4-1") == [HELD]
+                    tests.suites.later(1)
+                    s.goes()
+                    (first.join_ok(), second.join_ok())
+                }
+                assert one.ok && one.waited == 0.0 && s.waits("3-1").is_empty()
+                assert two.ok && is_about(two.waited, 60.0) && s.waits("4-1") == ["true", "false"]
+                assert s.lines("4-1") == [HELD, "begun", "done"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "two swarms share the slots" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let (one, other) = (suite(root, "default", WAITS)?, suite(root, "other", "echo begun")?)
+                let (crew, others) = (new(one), new(other))
+                defer crew.close()
+                defer others.close()
+                scope {
+                    let first = fork { one.alone(crew, "3-1") }
+                    is_begun(one, "3-1")
+                    let second = fork { other.alone(others, "7-1") }
+                    is_waiting(other, "7-1")
+                    assert !other.lines("7-1").contains("begun")
+                    one.goes()
+                    let _ = first.join_ok()
+                    let _ = second.join_ok()
+                }
+                assert other.lines("7-1") == [HELD, "begun"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "waiting says who has the slot" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                // both of them, when there are two
+                let one = tests.suites.Suite.new(root, "default", WAITS, 2)?
+                let other = tests.suites.Suite.new(root, "other", WAITS, 2)?
+                other.level = "epic"
+                let third = tests.suites.Suite.new(root, "third", "true", 2)?
+                let crews = (new(one), new(other), new(third))
+                defer { crews.0.close(); crews.1.close(); crews.2.close() }
+                let its = scope {
+                    let first = fork { one.alone(crews.0, "3-1") }
+                    is_begun(one, "3-1")
+                    let second = fork { other.alone(crews.1, "12-4") }
+                    is_begun(other, "12-4")
+                    let last = fork { third.alone(crews.2, "5-1") }
+                    tests.suites.until({ => !third.lines("5-1").is_empty() })
+                    one.goes()
+                    other.goes()
+                    let _ = first.join_ok()
+                    let _ = second.join_ok()
+                    last.join_ok()
+                }
+                assert its.ok && third.lines("5-1")[0] == "$HELD and other, shop, epic 12"
+                let held = run.Held { gate: "check", holders: ["default, shop, task 3", "other, shop, epic 12"], own: "default, shop, " }
+                assert held.said() == "$HELD and other, shop, epic 12" && held.for_agent() == "$HELD and another project"
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an agent that reads the log doesn't see who had the slot" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                // the CI agent gets the end of the suite's log, and another project can have had the slot
+                let (one, other) = (suite(root, "default", WAITS)?, suite(root, "other", "echo waiting for a slot of my own; exit 3")?)
+                let (crew, others) = (new(one), new(other))
+                defer crew.close()
+                defer others.close()
+                let its = scope {
+                    let first = fork { one.alone(crew, "3-1") }
+                    is_begun(one, "3-1")
+                    let second = fork { other.alone(others, "5-1") }
+                    tests.suites.until({ => !other.lines("5-1").is_empty() })
+                    one.goes()
+                    let _ = first.join_ok()
+                    second.join_ok()
+                }
+                assert sys.read_text(its.file)?.contains(HELD)
+                let said = run.logged(its.file, false)?
+                assert said == run.output(its) && said.lines()[0] == "waiting for a slot of my own"
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a swarm only takes its own number" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                // it has 1 slot in its settings, and the other one 2
+                let more = tests.suites.Suite.new(root, "more", WAITS, 2)?
+                let fewer = suite(root, "default", "true")?
+                let (crew, others) = (new(more), new(fewer))
+                defer crew.close()
+                defer others.close()
+                let its = scope {
+                    let first = fork { more.alone(crew, "3-1") }
+                    is_begun(more, "3-1")
+                    let one = tests.suites.taken(lock(root, 1)) ?? false
+                    let other = tests.suites.taken(lock(root, 2)) ?? true
+                    let second = fork { fewer.alone(others, "4-1") }
+                    is_waiting(fewer, "4-1")
+                    let still = tests.suites.taken(lock(root, 2)) ?? true
+                    tests.suites.later(1)
+                    more.goes()
+                    let _ = first.join_ok()
+                    let its = second.join_ok()
+                    assert one && !other && !still
+                    its
+                }
+                assert its.ok && is_about(its.waited, 60.0)
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a slot is held while its gate lives, and free after" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                // also when the swarm that has taken it is gone
+                let s = suite(root, "default", "")?
+                let whose = run.whose(s.home)
+                let container = run.Docker.begin(whose, "coder-1", std.path.join(s.home.agents(), "coder-1"), [], run.Docker.build(whose, s.settings.tools)?)?
+                let .Some(slot) = run.take_slot(std.path.join(root, "slots/check"), 1)? else {
+                    assert false
+                    return
+                }
+                let job = run.Job { name: "check-3-1", command: [run.INSIDE, "gate", "sh", "-c", "sleep 1000"], folder: s.folder(), says: .Channel, keeps: [slot.file()] }
+                let started = try run.Docker.start(container, job)
+                slot.release()
+                let running = started?
+                let is_held = tests.suites.taken(lock(root, 1)) ?? false
+                let _ = running.kill()
+                run.Docker.stop(container)
+                assert is_held && !tests.suites.taken(lock(root, 1))?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a later run lets an earlier one go first" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", WAITS)?
+                let crew = new(s)
+                defer crew.close()
+                let .Some(slot) = run.take_slot(std.path.join(root, "slots/check"), 1)? else {
+                    assert false
+                    return
+                }
+                let (first, second) = scope {
+                    let later = fork { s.runs(crew, "4-1", .New, true) }
+                    is_waiting(s, "4-1")
+                    let earlier = fork { s.runs(crew, "5-1", .Ci, true) }
+                    is_waiting(s, "5-1")
+                    tests.suites.later(10)
+                    slot.release()
+                    is_begun(s, "5-1")
+                    tests.suites.later(9) // with one more it would be silent for too long
+                    let is_first = !later.is_finished() && jobs(root, "4-1") == 0
+                    s.goes()
+                    let first = earlier.join_ok()
+                    let second = later.join_ok()
+                    assert is_first
+                    (first, second)
+                }
+                assert first.ok && is_about(first.waited, 600.0) && second.ok && is_about(second.waited, 1140.0) && is_about(second.seconds, 0.0)
+                assert s.waits("4-1") == ["true", "false"] && s.waits("5-1") == ["true", "false"]
+                assert jobs(root, "4-1") == 1 && jobs(root, "5-1") == 1
+                assert sys.names_in(std.path.join(root, "slots/check"))? == ["1.lock"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a run with a slot goes on" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", WAITS)?
+                let crew = new(s)
+                defer crew.close()
+                // the earlier one isn't even started meanwhile, and says who it waits for
+                let (one, two) = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, true) }
+                    is_begun(s, "3-1")
+                    let second = fork { s.runs(crew, "5-1", .Ci, true) }
+                    tests.suites.until({ => !s.lines("5-1").is_empty() })
+                    let is_so = s.lines("5-1") == [HELD] && jobs(root, "5-1") == 0 && !first.is_finished()
+                    s.goes()
+                    let one = first.join_ok()
+                    let two = second.join_ok()
+                    assert is_so
+                    (one, two)
+                }
+                assert one.ok && s.waits("3-1").is_empty() && jobs(root, "3-1") == 1 && two.ok && s.waits("5-1") == ["true", "false"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a run that may not compete can be stopped" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", WAITS)?
+                let crew = new(s)
+                defer crew.close()
+                let other = s.beside()
+                let its = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, true) }
+                    is_begun(s, "3-1")
+                    let second = fork { other.runs(crew, "5-1", .New, true) }
+                    is_waiting(s, "5-1")
+                    other.stop.set()
+                    let its = second.join_ok()
+                    s.goes()
+                    let _ = first.join_ok()
+                    its
+                }
+                assert its.why == "stopped" && !its.ok && s.waits("5-1") == ["true", "false"] && jobs(root, "5-1") == 0
+            }
+        }?
+    }
+}
+
+/// That one isn't in its turnstile, so it looks at the slot itself.
+@tag("slow")
+test "a run that waits for the slot of another swarm can be stopped" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()) } {
+                let (one, other) = (suite(root, "default", WAITS)?, suite(root, "other", "echo begun")?)
+                let (crew, others) = (new(one), new(other))
+                defer crew.close()
+                defer others.close()
+                let its = scope {
+                    let first = fork { one.alone(crew, "3-1") }
+                    is_begun(one, "3-1")
+                    let second = fork { other.alone(others, "4-1") }
+                    is_waiting(other, "4-1")
+                    other.stop.set()
+                    let its = second.join_ok()
+                    one.goes()
+                    let _ = first.join_ok()
+                    its
+                }
+                assert its.why == "stopped" && !its.ok && other.waits("4-1") == ["true", "false"] && other.lines("4-1") == [HELD, "stopped"]
+            }
+        }?
+    }
+}
+
+/// Else the gate would have a result of its own: that its command failed. A shell says it when what it waits for is killed.
+@tag("slow")
+test "no process reports that another one was killed" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "sh -c 'sh -c \"sleep 1000; echo \\$$?\"; echo it ended with $$?' & sh -c 'echo begun; sleep 1000; echo so did this'; echo and this; wait; exit 1")?
+                let crew = new(s)
+                defer crew.close()
+                for n in 1..6 {
+                    let other = s.beside()
+                    let its = scope {
+                        let first = fork { other.runs(crew, "3-$n", .New, true) }
+                        is_begun(s, "3-$n")
+                        other.stop.set()
+                        first.join_ok()
+                    }
+                    assert its.why == "stopped" && !its.ok && its.tail == ["begun"]
+                }
+            }
+        }?
+    }
+}
+
+test "the turnstile" {
+    provide { run.Turnstile.Kept(projects.settings.Slots { check: 2, verify: 1 }) } {
+        for one in [("a", 0i64), ("b", 1), ("c", 2)] { run.Turnstile.enter("check", one.0, (6, 0, one.1), "shop") }
+        run.Turnstile.enter("verify", "c", (6, 0, 9), "shop") // each gate has slots of its own
+        assert [run.Turnstile.may_compete("check", key) for key in ["a", "b", "c"]] == [true, true, false]
+        assert run.Turnstile.may_compete("verify", "c")
+        run.Turnstile.has_slot("check", "b")
+        run.Turnstile.enter("check", "d", (3, 0, 9), "shop")
+        assert [run.Turnstile.may_compete("check", key) for key in ["a", "b", "c", "d"]] == [false, true, false, true]
+        run.Turnstile.leave("check", "b")
+        assert [run.Turnstile.may_compete("check", key) for key in ["a", "c", "d"]] == [true, false, true]
+    }
+}
+
+fn first() -> str needs { run.Turnstile } { std.text.join([key.clone() for key in ["shop 0", "shop 1", "shop 2", "web 1"] if run.Turnstile.may_compete("check", key)], ", ") }
+
+test "[R8.3-1] [R8.3-2] projects take turns at the slots too" {
+    provide { run.Turnstile.Kept(projects.settings.Slots { check: 2, verify: 1 }) } {
+        for number in 0i64..3 { run.Turnstile.enter("check", "shop $number", (3, 0, number), "shop") }
+        run.Turnstile.enter("check", "web 1", (6, 5, 1), "web")
+        run.Turnstile.enter("verify", "web 2", (3, 0, 1), "web")
+        assert first() == "shop 0, web 1" && run.Turnstile.may_compete("verify", "web 2")
+        run.Turnstile.has_slot("check", "shop 0")
+        assert first() == "shop 0, web 1" // the one that is left isn't for shop again
+        run.Turnstile.has_slot("check", "web 1")
+        run.Turnstile.leave("check", "shop 0")
+        assert first() == "shop 1, web 1"
+        run.Turnstile.leave("check", "web 1")
+        assert first() == "shop 1, shop 2" // alone, it gets both
+    }
+    provide { run.Turnstile.Kept(projects.settings.Slots { check: 1, verify: 1 }) } {
+        for one in [("late", 2i64), ("first", 1), ("last", 3)] { run.Turnstile.enter("check", one.0, (6, 0, one.1), "shop") }
+        assert [run.Turnstile.may_compete("check", key) for key in ["late", "first", "last"]] == [false, true, false]
+    }
+}
+
+// ---- how it ends ----------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a silent gate is stopped" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "echo begun; sleep 1000")?
+                let crew = new(s)
+                defer crew.close()
+                let its = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, true) }
+                    is_begun(s, "3-1")
+                    tests.suites.later(11)
+                    first.join_ok()
+                }
+                assert !its.ok && its.why == "silent for 10 minutes" && its.tail == ["begun"]
+                assert sys.read_text(its.file)?.ends_with("silent for 10 minutes\n") && !tests.suites.taken(lock(root, 1))?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "waiting for a slot isn't silence" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "echo begun")?
+                let crew = new(s)
+                defer crew.close()
+                let .Some(slot) = run.take_slot(std.path.join(root, "slots/check"), 1)? else {
+                    assert false
+                    return
+                }
+                let its = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, true) }
+                    is_waiting(s, "3-1")
+                    tests.suites.later(30)
+                    slot.release()
+                    first.join_ok()
+                }
+                assert its.ok && is_about(its.waited, 1800.0) && is_about(its.seconds, 0.0)
+                assert s.lines("3-1") == ["waiting for a slot of check", "begun"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a gate can be stopped" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "echo begun; sleep 1000")?
+                let crew = new(s)
+                defer crew.close()
+                let its = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, true) }
+                    is_begun(s, "3-1")
+                    s.stop.set()
+                    first.join_ok()
+                }
+                assert !its.ok && its.why == "stopped" && its.tail == ["begun"] && !tests.suites.taken(lock(root, 1))?
+                assert s.runs(crew, "3-2", .New, true).why == "stopped" && jobs(root, "3-2") == 0 // it doesn't even start
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a red gate has its output and no reason beside it" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "echo wrong >&2; exit 3")?
+                let crew = new(s)
+                defer crew.close()
+                let its = s.runs(crew, "3-1", .New, true)
+                assert !its.ok && its.why == "" && its.tail[0] == "wrong" && its.tail[1].ends_with("ended with exit code 3")
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "the log has everything, and the tail is short" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "seq 1 5000")?
+                let crew = new(s)
+                defer crew.close()
+                let its = s.runs(crew, "3-1", .New, true)
+                let all = sys.read_text(its.file)?.lines()
+                assert its.ok && all.len() == 5001 && all[0] == "check of ${tests.suites.TREE}: seq 1 5000" && all[5000] == "5000"
+                assert its.lines == 5000 && its.tail == ["$n" for n in 4801..5001]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a gate whose container breaks has failed" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "kill -9 $$PPID; sleep 1000")?
+                let crew = new(s)
+                defer crew.close()
+                let its = s.runs(crew, "3-1", .New, true)
+                assert !its.ok && its.why == "it broke off"
+            }
+        }?
+    }
+}
+
+/// Such as when the disk is full. It would run on, and nobody would know of it.
+@tag("slow")
+test "a job ends when nobody can take its output" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "echo begun; while [ ! -e go ]; do sleep 0.02; done; echo more; touch wrote; exec sleep 1000")?
+                let crew = new(s)
+                defer crew.close()
+                let log = std.path.join(s.home.gates(), "3-1.log")
+                let why = scope {
+                    let its = fork { s.why_not(crew, "3-1") }
+                    is_begun(s, "3-1")
+                    sys.remove_file(log) ?? ()
+                    sys.make_link("/dev/full", log) ?? ()
+                    s.goes()
+                    its.join_ok()
+                }
+                std.test.assert_eq_str("why", why, "$log: No space left on device")
+                std.test.assert_eq_str("left", std.text.join(run.machine.end_marked("${s.home.agents()}/", true), " "), "")
+                sys.remove_file(log)?
+            }
+        }?
+    }
+}
+
+test "a gate whose container doesn't start has failed" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "true")?
+                let crew = new(s)
+                defer crew.close()
+                sys.make_folders(tests.suites.docker(root))?
+                tests.local.breaks(tests.suites.docker(root), true)
+                let its = s.runs(crew, "3-1", .New, false)
+                assert !its.ok && its.why == "it broke off" && its.tail == ["it isn't running. Start Docker"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a gate gets no secrets and no socket" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", "env")?
+                let crew = new(s)
+                defer crew.close()
+                s.home.of.save_sign_in("claude", "a-secret-of-yours")?
+                let its = s.runs(crew, "3-1", .New, true)
+                let said = std.text.join(its.tail, "\n")
+                assert its.ok && !said.contains("a-secret-of-yours") && !said.contains("SWARM_SOCKET")
+            }
+        }?
+    }
+}
+
+// ---- in which container ---------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a check that no agent runs has a coder only while it needs one" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("gates") { root =>
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(ONE) } {
+                let s = suite(root, "default", WAITS)?
+                let crew = new(s)
+                defer crew.close()
+                let docker = tests.suites.docker(root)
+                let its = scope {
+                    let first = fork { s.runs(crew, "3-1", .New, false) }
+                    is_begun(s, "3-1")
+                    let second = fork { s.runs(crew, "4-1", .New, false) }
+                    is_waiting(s, "4-1")
+                    let begun = tests.local.begun(docker) // it can't get the slot, so it takes nobody's container
+                    s.goes()
+                    let _ = first.join_ok()
+                    let its = second.join_ok()
+                    assert begun == ["coder-1"]
+                    its
+                }
+                assert its.ok && tests.local.begun(docker) == ["coder-1"]
+                crew.stop()
+                assert tests.local.there(docker).is_empty()
+            }
+        }?
+    }
+}
+
+// ---- what the gates of a version are --------------------------------------------------------------------------------
+
+const OWN: str = """
+    check: {silence_minutes: 25}
+    tools: {base: debian, setup: [install jq], caches: {CARGO_HOME: cargo}}
+    """
+
+fn there(repositories: Vec<(str, str)>, settings: Option<run.SettingsFiles>) -> run.GatesThere fails { projects.settings.Wrong } {
+    let shared = tests.settings.made_of("repositories: [{name: shop, address: 'https://github.com/acme/shop'}]", "tools: {base: alpine, setup: [install git], caches: {UV_CACHE_DIR: uv}}", "")?
+    let files = run.GateFiles { repositories: [(one.0.clone(), if one.1 == "" { Option<str>.None } else { Option.Some(one.1.clone()) }) for one in repositories], settings: settings.clone() }
+    run.gates_in(files, shared, "default")?
+}
+
+fn tools(base: str, setup: Vec<str>, caches: Vec<(str, str)>) -> projects.settings.Tools { projects.settings.Tools { base: base.clone(), setup: setup.clone(), caches: caches.clone() } }
+
+fn scripts(yaml: str, check: str, verify: str) -> Option<run.SettingsFiles> { .Some(run.SettingsFiles { yaml: .Some(yaml.clone()), check: .Some(check.clone()), verify: .Some(verify.clone()) }) }
+
+test "an adopted repository says itself what its gates are" {
+    let its = there([("shop", OWN)], .None)?
+    assert its.check == "just check" && its.verify == .Some("just verify") && !its.beside && its.silence.0 == 25
+    assert its.tools == run.with_just(tools("debian", ["install jq"], [("CARGO_HOME", "cargo")]))
+}
+
+test "as long as nobody says more, check is the usual one" {
+    // and the whole suite isn't known, so an epic waits for somebody to say it
+    let its = there([("web", ""), ("api", "")], .None)?
+    assert its.check == "(cd web && just check) && (cd api && just check)" && its.verify.is_none()
+    assert its.tools == tools("alpine", ["install git"], [("UV_CACHE_DIR", "uv")])
+    assert there([("shop", "")], .None)?.check == "just check"
+}
+
+test "the script comes after what each repository has itself" {
+    let its = there([("web", ""), ("api", OWN)], scripts("", "cd web && npm test\n", "#!/usr/bin/env python3\n"))?
+    assert its.beside && its.check == "(cd api && just check) && sh gates/check"
+    assert its.verify == .Some("(cd api && just verify) && ./gates/verify")
+}
+
+test "the image has what all of them install" {
+    // on the base of the settings, since there can only be one
+    let shared = "tools: {base: alpine, setup: [install git], caches: {UV_CACHE_DIR: uv}}"
+    let its = there([("web", ""), ("api", OWN)], .Some(run.SettingsFiles { yaml: .Some(shared), check: .None, verify: .None }))?
+    assert its.tools == run.with_just(tools("alpine", ["install git", "install jq"], [("UV_CACHE_DIR", "uv"), ("CARGO_HOME", "cargo")]))
+    assert its.silence.0 == 25 // the longest of them
+}
+
+test "the image of an adopted repository has just" {
+    // its gates are recipes, and the default image can't run them. The line does nothing when it's there already
+    let plain = "check: {}\n"
+    let line = there([("shop", plain.clone())], .None)?.tools.setup[0].clone()
+    assert line.starts_with("command -v just")
+    for own in ["cargo install just", "npm install just-extend", "true # it's just for the tests"] {
+        assert there([("shop", "tools: {setup: [\"$own\"]}")], .None)?.tools.setup == [own.clone(), line.clone()]
+    }
+    assert there([("web", ""), ("api", plain)], scripts("", "true\n", "true\n"))?.tools.setup == [line]
+    assert there([("web", "")], scripts("", "true\n", "true\n"))?.tools.setup.is_empty()
+}
+
+test "all that is wrong with the gates is told with its file" {
+    let problems: Vec<str> = try {
+        let _ = there([("web", "chekc: {}"), ("api", OWN)], .Some(run.SettingsFiles { yaml: .Some("tolos: {}"), check: .None, verify: .None }))?
+        []
+    } catch { projects.settings.Wrong { problems } => problems.clone() }
+    assert problems.len() == 2 && problems[0].contains("web/swarm.yaml: chekc") && problems[1].contains("gates/gates.yaml: tolos")
+}

@@ -1,0 +1,85 @@
+/// Makes an official release of the commit that is checked out: `./tools.sh publish <run number>`, in the release
+/// workflow.
+namespace tools.release
+
+/// What is attached, beside its checksum in a file of the same name with `.sha256`.
+const PROGRAM: str = "swarmcafe-linux-x86_64"
+const RUNS_ON: str = "The program runs on Linux, on x86-64 processors from about 2013 and later (x86-64-v3)."
+
+/// What a test plays, since a build takes long.
+pub service Builder {
+    /// Builds the program from what is checked out.
+    fn build(file: str) -> () fails { tools.Failed }
+}
+
+pub layer Real(move p: tools.Places): Builder needs { tools.Machine } {
+    fn build(file: str) -> () fails { tools.Failed } {
+        let code = tools.blood.release(p, file)?
+        if code != 0 { fail tools.Failed { why: "the program couldn't be built, so nothing was released" } }
+    }
+}
+
+pub fn version(day: std.time.Date, number: u64) -> str {
+    "v${digits(day.year.to_i64(), 4)}.${digits(day.month.to_i64(), 2)}.${digits(day.day.to_i64(), 2)}.$number"
+}
+
+priv fn digits(n: i64, wide: u64) -> str {
+    let out = "$n"
+    while out.len() < wide { out = "0$out" }
+    out
+}
+
+/// The numbers of a version. `.None`: it's another tag, such as the one of the release that CQL is attached to.
+priv fn numbers(tag: str) -> Option<Vec<u64>> {
+    let parts = (tools.after(tag, "v") ?? return .None).split(".")
+    if parts.len() != 4 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 { return .None }
+    let out: Vec<u64> = []
+    for one in parts {
+        if one.is_empty() || !std.bytes.of_str(one).all({ c => c >= 48 && c <= 57 }) { return .None }
+        out.push(tools.number_in(one) ?? return .None)
+    }
+    .Some(out)
+}
+
+pub fn newest(tags: Vec<str>) -> Option<str> {
+    let best: Option<(Vec<u64>, str)> = .None
+    for tag in tags {
+        let its = numbers(tag) ?? continue
+        if best is .Some(b) && !(b.0 < its) { continue }
+        best = .Some((its, tag.clone()))
+    }
+    if best is .Some(b) { .Some(b.1.clone()) } else { .None }
+}
+
+/// What it says. The program is built into this folder.
+pub fn release(day: std.time.Date, number: u64, folder: str) -> str needs { tools.github.Outside, Builder, std.sys.Fs } fails { tools.github.NotDone, tools.Failed } {
+    let commit = tools.github.Outside.call(["git", "rev-parse", "HEAD"], .None)?.trim()
+    // a later release counts too: else repeating an old run would make an older commit the latest release
+    for tag in tools.github.Outside.call(["git", "tag", "--contains", "HEAD"], .None)?.lines() {
+        if numbers(tag).is_some() { return "nothing to release: $tag already contains this commit" }
+    }
+    let program = std.path.join(folder, PROGRAM)
+    Builder.build(program)?
+    let sum = "$program.sha256"
+    tools.write(sum, checksum(sys.read(program) catch { e => fail tools.failed(e) }, PROGRAM))?
+    let name = version(day, number)
+    // With files, gh makes a draft, uploads them and only then publishes it, which also makes the tag. When an upload fails, it
+    // removes the draft. So nobody ever sees a release without its files.
+    // The tag goes to the commit that was tested, even if main has moved since.
+    let words: Vec<str> = [
+        "gh", "release", "create", name.clone(), program, sum, "--target", commit, "--title", "swarm.cafe $name"
+        "--notes", RUNS_ON, "--generate-notes"
+    ]
+    if newest(tools.github.Outside.call(["git", "tag"], .None)?.lines()) is .Some(before) {
+        words.push("--notes-start-tag")
+        words.push(before.clone())
+    }
+    words.push("--latest")
+    let _ = tools.github.Outside.call(words, .None)?
+    name
+}
+
+/// As `sha256sum` writes it, so that `sha256sum -c` finds the file beside it.
+priv fn checksum(bytes: [u8], name: str) -> str { "${std.enc.hex_str(std.crypto.sha256(bytes))}  $name\n" }
+
+pub fn today() -> std.time.Date needs { std.sys.Clock } { std.time.civil_from_days(std.sys.Clock.wall().ns / 86400000000000) }

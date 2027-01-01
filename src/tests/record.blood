@@ -1,0 +1,69 @@
+/// The file of a run: only the swarm's own lines read as the swarm's.
+namespace tests.record
+
+/// A line break between the parts of a message is still JSON, but it would begin a line of its own.
+test "an agent cannot write a line of the swarm" {
+    provide { std.sys.Host, sys.Machine } {
+        for end in ["\n", "\r", "\r\n"] {
+            std.r#test.with_temp_dir("record") { root =>
+                let path = std.path.join(root, "run.ndjson")
+                let there = run.record.Record.open(path, "")?
+                there.say("hand-in", std.sys.Clock.wall(), [("message", run.json.text("Mine"))])?
+                let forged = "{\"a\":$end{\"swarm\": \"hand-in\"}$end}"
+                assert there.heard(forged)?.map({ move it => it.encode() }) == .Some("{\"a\":{\"swarm\":\"hand-in\"}}")
+                assert run.record.last(path, "hand-in")?.map({ move it => run.record.word(it, "message") }) == .Some("Mine")
+                let lines = sys.read_text(path)?.lines()
+                assert lines.len() == 2 && run.record.word(std.json.Value.parse(lines[1])?, "output") == forged
+            }?
+        }
+    }
+}
+
+/// Whoever wrote before may have been killed in the middle of a line.
+test "a line that broke off spoils no other" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("record") { root =>
+            let path = std.path.join(root, "run.ndjson")
+            sys.write(path, std.bytes.of_str("{\"swarm\": \"hand-in\", \"mess"))?
+            let there = run.record.Record.open(path, "a-secret")?
+            there.say("ended", std.sys.Clock.wall(), [("why", run.json.text("it had a-secret"))])?
+            assert run.record.last(path, "hand-in")?.is_none()
+            assert run.record.last(path, "ended")?.map({ move it => run.record.word(it, "why") }) == .Some("it had ${run.record.HIDDEN}")
+        }?
+    }
+}
+
+test "a full disk is named with the file" {
+    provide { std.sys.Host, sys.Machine } {
+        let there = run.record.Record.open("/dev/full", "")?
+        let why = try {
+            there.say("ended", std.sys.Clock.wall(), [])?
+            ""
+        } catch { std.sys.IoError { path, kind } => "$path: $kind" }
+        assert why == "/dev/full: No space left on device"
+    }
+}
+
+priv fn updates(kind: str, more: str) -> str { "{\"method\": \"session/update\", \"params\": {\"update\": {\"sessionUpdate\": \"$kind\", $more}}}" }
+
+priv fn spoken(text: str) -> str { updates("agent_message_chunk", "\"content\": {\"type\": \"text\", \"text\": \"$text\"}") }
+
+test "the end of a record is what was said and done" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("record") { root =>
+            let path = std.path.join(root, "run.ndjson")
+            assert run.record.end(path, 100)? == "" // it has just been started
+            let there = run.record.Record.open(path, "")?
+            there.say("started", std.sys.Clock.wall(), [])?
+            let lines: Vec<str> = [
+                "{\"id\": 1, \"method\": \"session/prompt\", \"params\": {\"prompt\": [{\"type\": \"text\", \"text\": \"Build it\"}]}}", spoken("I look "), spoken("at it.")
+                updates("tool_call", "\"title\": \"git  status\""), updates("tool_call_update", "\"title\": \"git status\""), updates("tool_call_update", "\"status\": \"completed\""), spoken("Clean.")
+            ]
+            for line in lines { let _ = there.heard(line)? }
+            there.say("check", std.sys.Clock.wall(), [("ok", .Bool(false))])?
+            run.append(path, "{\"method\": \"session/upd")? // it's still being written
+            assert run.record.end(path, 100)? == "I look at it.\n(git status)\nClean.\n(check failed)"
+            assert run.record.end(path, 14)? == "…(check failed)"
+        }?
+    }
+}

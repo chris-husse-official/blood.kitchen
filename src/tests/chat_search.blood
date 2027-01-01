@@ -1,0 +1,124 @@
+/// Messages and tickets are found by their words, and never by the syntax of a search.
+namespace tests.chat
+
+fn Talk.found(t: Talk, words: str) -> Vec<chat.search.Found> needs { lite.Sqlite } fails { lite.Refused } {
+    chat.search.find(t.c.store.db, words, 50)?
+}
+
+/// Of messages and of tickets.
+fn Talk.finds(t: Talk, words: str) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    [match one { .Message(message) => message.id, .Ticket(ticket) => ticket.id } for one in t.found(words)?]
+}
+
+test "[R3.2-2][R3.6-1] search: messages of every channel are found by all their words" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let first = t.you("#product", "The login page is slow")?
+        let _ = t.says(ADA, "#dev", "The login works")?
+        let second = t.says(LEAD, "ticket", "Slow, since the LOGIN asks twice")?
+        assert t.finds("login slow")? == [second, first] // the newest first
+        assert chat.search.find(t.c.store.db, "login slow", 1)?.len() == 1
+        let there = t.found("page")?
+        assert there.len() == 1
+        let .Message(one) = there[0] else { fail core.not_allowed("it's no message") }
+        assert one.id == first && one.text == "The login page is slow" && one.place.channel == .Some("product")
+    }
+}
+
+test "search: accents don't matter" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let message = t.you("#dev", "Ask Jörg Müller")?
+        for words in ["Muller", "MÜLLER"] { assert t.finds(words)? == [message] }
+    }
+}
+
+test "search: what is typed is never search syntax" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let message = t.you("#dev", "a and b, and nothing else")?
+        let _ = t.you("#dev", "only a")?
+        assert t.finds("a AND (b*")? == [message]
+        for words in ["\"", "NOT", "title:a", "a* OR", "b NEAR(", "^b x", "a\0b", "-", "", "  ", "👍"] { let _ = t.found(words)? }
+        assert t.finds("- b")? == [message] // what has no letters is no word
+        assert t.finds("")?.is_empty() && t.finds("?!")?.is_empty()
+    }
+}
+
+test "search: a ticket is found by its latest version" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let story = core.StoryText { title: "Sort by price", text: "Cheapest at the top", rules: [(1, "Equal prices keep their order")] }
+        let given = core.WriteEpic { id: "wish", title: "A better catalogue", text: "Customers get lost", stories: [story] }
+        let event = t.hands(.WriteEpic(given.clone()))?
+        let new = t.c.created(event)?
+        let (epic, sorting) = (new[0], new[1])
+        for (words, ticket) in [("catalogue", epic), ("customers lost", epic), ("price", sorting), ("equal", sorting)] {
+            assert t.finds(words)? == [ticket]
+        }
+        assert t.finds("sort cheapest equal")? == [sorting] // wherever each of them is
+        let there = t.found("keep")?
+        assert there.len() == 1
+        let .Ticket(one) = there[0] else { fail core.not_allowed("it's no ticket") }
+        assert one.level == "story" && one.title == "Sort by price" && one.text.contains("Equal prices keep their order")
+        let again = core.StoryText { title: "Sort by name", text: "From A to Z", rules: [(1, "Accents don't matter")], ticket: .Some(sorting) }
+        given.id = "again"
+        given.stories = [again]
+        given.ticket = .Some(epic)
+        let _ = t.hands(.WriteEpic(given))?
+        assert t.finds("cheapest")?.is_empty() && t.finds("equal")?.is_empty()
+        assert t.finds("accents")? == [sorting]
+    }
+}
+
+test "search: a task is found by its plan" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let plan = core.TaskPlan { title: "Index the orders", text: "A new column for the postcode", covers: [1] }
+        let _ = t.hands(.ReplaceTask(core.ReplaceTask { id: "again", ticket: t.task, text: "Too slow", tasks: [plan] }))?
+        assert ["$one" for one in t.finds("postcode orders")?] == t.all("SELECT max(id) FROM ticket")?
+    }
+}
+
+test "search: newest first over messages and tickets" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let before = t.you("#dev", "The catalogue is long")?
+        let event = t.hands(.WriteEpic(core.WriteEpic { id: "wish", title: "Catalogue", text: "Shorter" }))?
+        let epic = t.c.created(event)?[0]
+        let after = t.says(PM, "#product", "I wrote the catalogue down")?
+        assert t.finds("catalogue")? == [after, epic, before]
+    }
+}
+
+test "search: it is refilled as if it had been written" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let first = t.you("#dev", "The login page is slow")?
+        let _ = t.corrects(first, "$first", "The login page is very slow")?
+        let _ = t.says(ADA, "ticket", "Jörg's 'words'")?
+        let story = core.StoryText { title: "Sort by price", text: "Cheapest at the top", rules: [(1, "Equal prices keep their order"), (2, "It's fast")] }
+        let given = core.WriteEpic { id: "wish", title: "Catalogue", text: "Long", stories: [story] }
+        let made = t.c.created(t.hands(.WriteEpic(given.clone()))?)?
+        given.id = "again"
+        given.title = "Shop"
+        given.ticket = .Some(made[0])
+        given.stories = [core.StoryText { title: "Sort by name", text: "From A to Z", rules: [(1, "Accents don't matter")], ticket: .Some(made[1]) }]
+        let _ = t.hands(.WriteEpic(given))?
+        let rows = "SELECT rowid, title, text FROM chat_search ORDER BY rowid"
+        let (before, written) = (t.all(rows)?, t.all("SELECT rowid FROM chat_search")?)
+        assert written.contains("-${made[0]}") && written.contains("-${made[1]}") && t.all("SELECT 1 FROM chat_search WHERE rowid > 0")?.len() == 3
+        store.search.refill(t.c.store.db)?
+        // the test has put some into the database without the swarm, and those are found now too
+        let after = t.all("SELECT rowid, title, text FROM chat_search WHERE rowid IN (${std.text.join(written, ", ")}) ORDER BY rowid")?
+        std.test.assert_eq_str("all of them", std.text.join(after, "\n"), std.text.join(before, "\n"))
+        assert t.all("SELECT -rowid FROM chat_search WHERE rowid < 0 ORDER BY 1")? == t.all("SELECT id FROM ticket ORDER BY id")?
+    }
+}

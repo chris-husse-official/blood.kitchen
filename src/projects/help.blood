@@ -1,0 +1,98 @@
+/// `#help`: a small chat of its own in the shared database, with the assistant as its only employee.
+///
+/// Every message of yours there gets an answer. While the assistant has no account that it could work with, code answers.
+/// A password or a token that you write there is taken out before anything is saved, so no model ever gets it.
+namespace projects.help
+
+/// What code answers when there was a secret in your message.
+pub const TAKEN_OUT: str = "There was a password or a token in your message. I've taken it out, and it was neither saved nor passed on. Replace it all the same, since it was written in a chat. Sign in with `swarmcafe login <account>` in a terminal, such as `swarmcafe login claude` or `swarmcafe login github`. When you wanted to know something else, write it again without the secret."
+
+/// `taken_out`: a secret was taken out of it. `file`: its letter, which whoever has saved it removes.
+@derive(Eq, Show)
+pub struct Left { pub given: chat.Given, pub taken_out: bool, pub file: str }
+
+/// What you write there, on its way to the swarm. That can take long while no swarm runs, so a secret in it never gets
+/// into the file.
+pub fn leave(home: sys.Home, given: chat.Given) needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    std.sys.IoError
+} {
+    let (id, clean, taken_out) = match given {
+        .Post(one) => {
+            let had = projects.secrets.looks_like_one(one.text)
+            (one.id.clone(), if had { without_secret(one) } else { given.clone() }, had)
+        }
+        .React(one) => (one.id.clone(), given.clone(), false)
+        .Seen(one) => (one.id.clone(), given.clone(), false)
+    }
+    projects.letters.put(home.help_letters(), projects.letters.packed(clean, taken_out), id)?
+}
+
+pub fn without_secret(post: chat.Post) -> chat.Given { .Post(chat.Post { text: projects.secrets.without(post.text), ..post.clone() }) }
+
+/// What you wrote and read there, and the swarm hasn't taken in yet.
+pub fn coming(home: sys.Home) -> Vec<Left> needs { std.sys.Fs } fails { projects.letters.NoLetter, std.sys.IoError } {
+    let found: Vec<Left> = []
+    for letter in projects.letters.read(home.help_letters())? {
+        let taken_out = if letter.what.get_view("taken_out") is .Some(there) { there.as_bool() == .Some(true) } else { false }
+        let .Some(given) = projects.letters.unpacked(letter) else { fail projects.letters.NoLetter { why: "${letter.file} is no letter" } }
+        found.push(Left { given, taken_out, file: letter.file.clone() })
+    }
+    found
+}
+
+/// When something was saved among the sign-ins last, for the key of what you're told.
+pub fn saved(home: sys.Home) -> str needs { std.sys.Fs } {
+    if home.sign_ins_saved() is .Some(there) { "(${there.0}, ${there.1})" } else { "None" }
+}
+
+/// That no account of a provider is connected, also when you haven't asked anything. Once, until something else is saved.
+/// Gives back what has to be said here.
+pub fn says_that_none_is_connected(
+    home: sys.Home,
+    providers: Vec<projects.providers.Provider>,
+    shared: store.Store,
+    now: std.time.Timestamp
+) -> Option<str> needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused, std.sys.IoError } {
+    let there = home.sign_ins() catch { sys.Damaged { .. } => return .None, _ => ? } // which is said by whatever needs it
+    if (there.any { one => projects.providers.named(providers, one.0).is_some() }) { return .None }
+    let ways = std.text.join([projects.accounts.login(one.name, home.option()) for one in providers], " or ")
+    let text = "No account of a provider is connected, so nobody can work or answer yet. Run $ways in a terminal of the machine that the swarm runs on. Then it goes on by itself."
+    let key = "no provider since ${saved(home)}"
+    let is_new = shared.transaction() { db => store.swarm.tell(db, key, text, store.times.text(now))? }?
+    if is_new { .Some("for you: $text") } else { .None }
+}
+
+/// What code answers while the assistant can't work, and the reason for which it does so once. `why`: of `NotNow`.
+pub fn cannot_answer(home: sys.Home, why: str) -> (str, str) needs { std.sys.Fs } {
+    ("no account since ${saved(home)} for", "I can't answer this yet: $why. Then I answer it by myself.")
+}
+
+/// The accounts in words, for the assistant. No sign-in is in it. `refused`: how it is with the providers that can't be
+/// used. `services`: where repositories are that can't be reached with a sign-in, with what was said there.
+pub fn accounts(
+    home: sys.Home,
+    providers: Vec<projects.providers.Provider>,
+    refused: Vec<(str, str)>,
+    services: Vec<(str, str)>
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = projects.accounts.shown(home, providers, refused) catch { sys.Damaged { why } => return why, _ => ? }
+    let option = home.option()
+    let lines: Vec<str> = []
+    for one in there {
+        let login = projects.accounts.login(one.name, option)
+        let how = if !one.connected {
+            "not connected. The owner signs in with $login"
+        } else if one.trouble is .Some(trouble) {
+            let sooner = if trouble.starts_with("used up") { ", or loads it up. It also goes on by itself when the limit resets" } else { "" }
+            "$trouble, so everybody who works with it is halted. The owner signs in again with $login$sooner"
+        } else {
+            "connected"
+        }
+        lines.push("- ${one.name}: $how")
+    }
+    if !(there.any { one => hub.token.is_github(one.name) }) {
+        lines.push("- github: not connected. It's only needed for projects on GitHub: ${projects.accounts.login("github", option)}")
+    }
+    for one in services { lines.push("- the sign-in for ${one.0} doesn't work now: ${one.1}") }
+    std.text.join(lines, "\n")
+}

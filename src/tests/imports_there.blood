@@ -1,0 +1,628 @@
+/// Imports in a whole swarm: what comes before and after what the agent hands in (tests/importing.blood has that alone).
+namespace tests.together
+
+const CHECK_IT: str = "cd shop\nsh check.sh"
+const VERIFY_IT: str = "cd shop\nsh verify.sh"
+const TICKETS: str = "Every merge needs a ticket number. Found in CONTRIBUTING.md"
+const HOLD: str = tests.under.HOLD
+const NEXT: str = tests.detours.NEXT
+/// What the two need of each other.
+const BOTH: str = "{\"shop\": [], \"api\": []}"
+
+/// Hands this in, and is told what the two gates said. `others`: more of it, or something else, as JSON.
+priv fn tries(others: Vec<(str, str)> = []) -> str {
+    let all: Vec<(str, str)> = [("check", text(CHECK_IT)), ("verify", text(VERIFY_IT)), ("requirements", text(TICKETS))]
+    all = run.machine.with(all, others)
+    let given = "{${std.text.join(["\"${one.0}\": ${one.1}" for one in all], ", ")}}"
+    "${tests.detours.gives("import.json", given)}\nswarm try \"$$HOME/import.json\""
+}
+
+priv fn text(its: str) -> str { std.json.encode(its) }
+
+/// These tests fail.
+priv fn failing(names: Vec<str>) -> str {
+    "${tests.detours.gives("failing.json", "{\"tests\": [${std.text.join([text(one) for one in names], ", ")}]}")}\nswarm failing \"$$HOME/failing.json\""
+}
+
+/// What each agent does, one after the other.
+priv fn runs(all: Vec<str>) -> str { std.text.join(all, NEXT) }
+
+/// Without which of these it is.
+priv fn lacks(all: str, parts: Vec<str>) -> str {
+    for one in parts { if !all.contains(one) { return "$one isn't in: $all" } }
+    ""
+}
+
+priv fn times(all: str, what: str) -> u64 { all.split(what).len() - 1 }
+
+/// What the agents of these runs were told.
+priv fn all_asked(files: Vec<str>) -> str needs { Needed } { std.text.join([std.text.join(tests.under.asked_in(one), "\n") for one in files], "\n") }
+
+/// What the project's own chat says in `#general`.
+priv fn general(g: Together, name: str) -> Vec<str> needs { Needed } { g.one(name).all("SELECT author, text FROM chat_message WHERE channel = 'general' ORDER BY id") }
+
+@tag("slow")
+test "[R9.3-1, R9.3-6] what an import found is what its epics are built with, and only it" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let shop = repository(root, "shop", [])?
+        g.runs() {
+            let own: Vec<(str, str)> = [
+                ("branch_prefix", "\"feature/\""), ("support", "{\"look.sh\": \"cd shop && sh check.sh\\n\"}"), ("check", text("sh gates/support/look.sh"))
+                ("tools", "{\"setup\": [\"true\"], \"caches\": {\"LINT\": \"lint\"}}"), ("silence_minutes", "{\"verify\": 45}")
+            ]
+            g.imports("shop", ["shop"], tries(own))
+            g.until_is("shop", "ready")
+            let .Some(its) = g.settings("shop") else { return g.has_failed("it has no settings") }
+            assert its.branch_prefix == "feature/" && its.tools.setup == ["true"] && its.tools.caches == [("LINT", "lint")]
+            assert g.file("shop", "gates/gates.yaml").contains("silence_minutes: 45")
+            g.builds("shop", "One", "echo 1 > one\n$HAND_IN")
+            assert g.main("shop").contains("one") && !shop.git(["log", "--format=%B", "main"]).contains("Swarm-")
+        }
+    }? }
+}
+
+@tag("slow")
+test "[R9.3-1] a gate that fails and writes is sent back, and what is wrong with the file is no correction" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [("bad", "yes")])?
+        g.runs() {
+            let names = failing(["test_velvet"])
+            let wrong: Vec<str> = [tries([("check", "\"\"")]), tries([("tools", "{\"base\": 3}")]), tries([("support", "{\"../../x\": \"y\"}")]), tries([("branch_prefix", "\"a b\"")])]
+            let all: Vec<str> = []
+            for _ in 0..2 { all.append_cloned(wrong) }
+            all.append_cloned([
+                tries([("check", text("cd shop\necho x > new.txt; exit 1"))]), names.clone(), tries([("verify", text("cd shop\necho x > late.txt; exit 1"))]), names.clone(), names.clone()
+                tries([("check", "\"true\""), ("verify", text("cd shop\necho x > last.txt; exit 1"))]), names.clone(), tries(), names.clone(), names.clone()
+            ])
+            g.imports("shop", ["shop"], std.text.join(all, "\n"))
+            g.until_told("test_velvet")
+            g.until_is("shop", "ready")
+            let heard = g.heard("shop")
+            assert lacks(heard, ["shop/new.txt", "shop/late.txt", "shop/last.txt", "tools.base", "../../x"]) == ""
+            assert times(heard, "work on a copy, and try it again") == 3 && times(heard, "Nothing is handed in yet") == 8
+            assert g.file("shop", "gates/verify") == "$VERIFY_IT\n"
+        }
+    }? }
+}
+
+@tag("slow")
+test "[R4.2-3, R9.3-4] tests that fail on main are its first epic, and nothing else starts before that is over" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [("broken", "yes")])?
+        g.runs() {
+            sys.write("$root/agents/script-3-coder", std.bytes.of_str("$HOLD\ngit rm --quiet broken\n$HAND_IN --test 2=test_it\n")) ?? ()
+            g.imports("shop", ["shop"], "${tries()}\n${failing(["test_velvet", "test_silk"])}")
+            g.until_told("first epic")
+            g.until_is("shop", "ready")
+            let shop = g.one("shop")
+            assert shop.all("SELECT level FROM ticket WHERE id < 3") == ["epic", "story"]
+            assert lacks(shop.one("SELECT text FROM version WHERE ticket = 2"), ["test_velvet", "test_silk"]) == ""
+            g.until_held() // it needs no yes
+            let other = g.epic("shop", "Another one", "echo 1 > one\n$HAND_IN")
+            g.until("you agreed to it") { shop.state(other) == "ready" }
+            run.rests(3000)
+            assert shop.state(other) == "ready" && shop.state(1) != "done"
+            g.lets_go()
+            g.until_done("shop", 1)
+            g.until_done("shop", other)
+            assert !g.main("shop").contains("broken") && g.main("shop").contains("one")
+        }
+    }? }
+}
+
+@tag("slow")
+test "your answer starts it again, and the next agent knows all that you've said" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["shop"], runs(["swarm give-up 'No password'", "swarm give-up 'No user'", tries()]))
+            for (told, answer) in [("No password", "Use the velvet one"), ("No user", "Silk is the user")] {
+                g.until_told(told)
+                g.until_is("shop", "import_failed")
+                g.writes(answer, g.thread_of("import_failed shop"))
+                g.until("it begins again") { !g.is("shop", "import_failed") }
+            }
+            g.until_is("shop", "ready")
+            let all = g.requests("shop")
+            assert all.len() == 3 && lacks(all[2], ["Use the velvet one", "Silk is the user", "No user"]) == ""
+        }
+    }? }
+}
+
+@tag("slow")
+test "killed in the middle" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.script("shop", runs([HOLD, tries()]))
+        g.imports("shop", ["shop"])
+        // the program is killed, so nobody ends its agent
+        let its = g.t.unwatched()?
+        g.until_held()
+        its.signals(sys.KILL)
+        assert its.ends() == -sys.KILL
+        assert g.states() == ["shop importing"] && !tests.local.there("$root/docker").is_empty()
+        g.runs() {
+            // the next start begins again
+            g.until_is("shop", "ready")
+            assert g.requests("shop").len() == 2
+        }
+    }? }
+}
+
+@tag("slow")
+test "[R9.3-6] only missing requirements are asked, once, and it doesn't wait for that" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["shop"], tries([("missing", "[\"Who approves a merge?\"]")]))
+            g.until("it's asked") { !general(g, "shop").is_empty() }
+            assert general(g, "shop").len() == 1 && general(g, "shop")[0].starts_with("dev lead|") && general(g, "shop")[0].contains("Who approves a merge?")
+            g.builds("shop", "One", "echo 1 > one\n$HAND_IN")
+        }
+        g.runs() {
+            g.builds("shop", "Two", "echo 2 > two\n$HAND_IN")
+            assert general(g, "shop").len() == 1
+        }
+    }? }
+}
+
+// ---- what the project requires --------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R9.3-6] requirements are learned from what you say on an epic" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["shop"], tries())
+            g.until_is("shop", "ready")
+            let shop = g.one("shop")
+            shop.you("#product", "A cart")
+            g.until("the epic") { !shop.all("SELECT 1 FROM ticket").is_empty() }
+            // the product manager answers there, and tags the dev lead
+            let adds = "swarm require \"Velvet approves each merge\" --source \"the owner\""
+            let tags = "swarm message {here} \"$$(printf '@dev-lead Velvet approves\\n\\n\\140\\140\\140sh\\n$adds\\n\\140\\140\\140\\n')\""
+            shop.you("#1", "Velvet approves each merge\n\n${tests.detours.says(["{\"agreed\": false}"])}\n\n${tests.detours.does(tags)}\n")
+            g.until("it's a requirement") { g.file("shop", "requirements.md").contains("Velvet approves each merge (the owner)") }
+            let asked = all_asked(shop.all("SELECT file FROM run WHERE role = 'product_manager' ORDER BY id"))
+            assert lacks(std.text.join(asked.split_whitespace(), " "), ["tag the dev_lead"]) == ""
+        }
+    }? }
+}
+
+@tag("slow")
+test "[R9.3-6] requirements are learned from a refused merge" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let project = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["shop"], tries())
+            g.until_is("shop", "ready")
+            let hook = "${project.path}/.git/hooks/pre-receive"
+            sys.make_folders("${project.path}/.git/hooks") ?? ()
+            sys.write_new(hook, std.bytes.of_str("#!/bin/sh\necho 'protected branch: velvet has to approve' >&2\nexit 1\n"), 0o755) ?? ()
+            let shop = g.one("shop")
+            let epic = g.epic("shop", "One", "echo 1 > one\n$HAND_IN")
+            let by_the_lead = "SELECT file FROM run WHERE role = 'dev_lead' AND chat = 'session' ORDER BY id"
+            g.until("the dev lead hears of it") { shop.state(epic) == "blocked" && all_asked(shop.all(by_the_lead)).contains("velvet has to approve") }
+            // and adds what you say, but no token, and nothing without a source
+            let token = "swarm require 'Velvet approves with ghp_abcdefghijklmnopqrstuvwx' --source 'the owner'"
+            let right = "swarm require 'Velvet approves each merge' --source 'the owner, on epic 1'"
+            shop.you("#$epic", "@dev-lead Velvet approves them\n${tests.detours.does("swarm require 'Velvet approves each merge'\n$token\n$right")}\n")
+            g.until("it's a requirement") { g.file("shop", "requirements.md").contains("Velvet approves each merge (the owner, on epic 1)") }
+            let all = g.file("shop", "requirements.md")
+            assert all.contains("ticket number") && times(all, "Velvet") == 1
+            assert !tests.project.git_in(g.t.home.of.settings(), ["log", "-p"]).contains("ghp_")
+            g.until("a token is refused") { shop.all(by_the_lead).any { file => tests.under.printed_in(file).contains("there is a password or a token in it") } }
+            // from then on it's in the work of all
+            sys.remove_file(hook) ?? ()
+            let other = g.epic("shop", "Two", "echo 2 > two\n$HAND_IN")
+            g.until_done("shop", other)
+            let file = shop.one("SELECT r.file FROM run r JOIN ticket t ON t.id = r.ticket WHERE t.epic = $other AND r.role = 'coder'")
+            assert lacks(std.text.join(tests.under.asked_in(file), "\n"), ["Velvet approves each merge"]) == ""
+        }
+    }? }
+}
+
+// ---- what is changed meanwhile --------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R9.3-6, R9.4-1] requirements that come while it is imported again" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api"] { let _ = repository(root, name, [])? }
+        g.runs() {
+            let three = "- One (a.md)\n- Two (b.md)\n- Three (c.md)"
+            let more = tries([("requirements", text("$three\n- Four (d.md)")), ("needs", BOTH)])
+            g.imports("shop", ["shop"], runs([tries([("requirements", text(three))]), "$HOLD\n$more"]))
+            g.until_is("shop", "ready")
+            g.extends("shop", ["api"])
+            g.until_held()
+            // from the dev lead and by hand, as does everything else that you change in the settings
+            g.one("shop").you("#general", "@dev-lead Velvet approves\n${tests.detours.does("swarm require 'Velvet approves' --source 'the owner'")}\n")
+            g.until("the dev lead adds it") { g.file("shop", "requirements.md").contains("Velvet") }
+            g.puts("shop", "requirements.md", g.file("shop", "requirements.md").replace("- One (a.md)\n", "").replace("Two (b.md)", "Two, but not on Friday"))
+            g.sets("shop", "approval", .Text("owner"))
+            g.sets("shop", "branch_prefix", .Text("mine/"))
+            g.lets_go()
+            g.until_has("shop", ["shop", "api"])
+            assert g.file("shop", "requirements.md").lines() == ["- Three (c.md)", "- Velvet approves (the owner)", "- Four (d.md)", "- Two, but not on Friday"]
+            assert g.settings("shop") is .Some(its) && its.approval == .Owner && its.branch_prefix == "mine/"
+            assert g.requests("shop").len() == 2 // nobody had to look at it again
+        }
+    }? }
+}
+
+@tag("slow")
+test "a prefix that you choose while it is imported" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["shop"], "$HOLD\n${tries([("branch_prefix", "\"feature/\"")])}")
+            g.until_held()
+            g.sets("shop", "branch_prefix", .Text("mine/"))
+            g.lets_go()
+            g.until_is("shop", "ready")
+            assert g.settings("shop") is .Some(its) && its.branch_prefix == "mine/"
+        }
+    }? }
+}
+
+@tag("slow")
+test "[R9.4-4] an epic changes the gates while it is imported again" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api"] { let _ = repository(root, name, [])? }
+        g.runs() {
+            let known = g.t.home.importing().known()
+            let last = tries([("check", text("cd shop\nsh check.sh\ntest -e a.txt # both")), ("needs", BOTH)])
+            let again = tries([("check", text("cd shop\nsh check.sh # again")), ("needs", BOTH)])
+            g.imports("shop", ["shop"], runs([tries(), "$HOLD\n$again", "cat $known/gates/check $known/import.json\n$last"]))
+            g.until_is("shop", "ready")
+            g.extends("shop", ["api"])
+            g.until_held()
+            let coder = tests.under.with([("coder", "echo '# of the epic' >> ../gates/check\n$HAND_IN")])
+            let plan = tests.detours.plans(["{\"title\": \"Change check\", \"text\": ${text(coder)}, \"covers\": [1], \"repository\": \"gates\"}"])
+            g.until_done("shop", g.epic_of("shop", "The gates", [("story dev_lead", plan)]))
+            assert g.file("shop", "gates/check").contains("# of the epic")
+            g.lets_go()
+            g.until_has("shop", ["shop", "api"])
+            // the next agent brings both together, and what comes of it is tried before it's saved
+            assert g.file("shop", "gates/check") == "cd shop\nsh check.sh\ntest -e a.txt # both\n"
+            let all = g.requests("shop")
+            assert all.len() == 3 && !all[1].contains("What was found before") && lacks(all[2], ["What was found before", "\n- `check`\n\nStart"]) == ""
+            assert lacks(g.heard("shop"), ["# of the epic", "sh check.sh # again"]) == "" && times(g.heard("shop"), "The project is imported") == 3
+        }
+    }? }
+}
+
+/// Nothing of the project runs any more then. It works on while they're brought together. `later`: a repository comes into
+/// one that works.
+priv fn gates_change_right_before(g: Together, later: bool) needs { Needed, std.tasks.Tasks } {
+    let more: Vec<(str, str)> = if later { [("needs", BOTH)] } else { [] }
+    let last = run.machine.with(more, [("silence_minutes", "{\"check\": 7, \"verify\": 8}")])
+    let all: Vec<str> = if later { [tries()] } else { [] }
+    all.append_move([tries(more), "$HOLD\n${tries(last)}"])
+    let settings = g.t.home.settings()
+    g.runs() {
+        if later {
+            g.imports("shop", ["shop"], runs(all))
+            g.until_is("shop", "ready")
+        }
+        // what was found is there, and nothing of it is saved
+        sys.write_whole("${g.t.root}/waits-at", std.bytes.of_str("file ${g.t.home.importing().done()}"), 0o600) ?? ()
+        if later { g.extends("shop", ["api"]) } else { g.imports("shop", ["shop"], runs(all)) }
+        g.until_there()
+        sys.make_folders("$settings/gates") ?? ()
+        g.puts("shop", "gates/gates.yaml", "check: {silence_minutes: 7}\n")
+        g.goes_on()
+        g.until_held()
+        assert g.file("shop", "gates/gates.yaml").contains("silence_minutes: 7") && sys.exists("$settings/gates/verify") == later
+        g.until_is("shop", if later { "ready" } else { "importing" })
+        g.lets_go()
+        g.until_has("shop", if later { ["shop", "api"] } else { ["shop"] })
+        let .Some(its) = g.settings("shop") else { return g.has_failed("it has no settings") }
+        assert its.gates.check.silence == 7 && its.gates.verify.silence == 8
+        assert tests.under.last(g.requests("shop")).contains("`gates.yaml`\n\nStart")
+        assert g.times("couldn't") == 0
+    }
+}
+
+@tag("slow")
+test "gates that change right before a new project is saved" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let _ = repository(root, "shop", [])?
+        gates_change_right_before(there(root, [])?, false)
+    }? }
+}
+
+@tag("slow")
+test "gates that change right before a repository that is added is saved" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        for name in ["shop", "api"] { let _ = repository(root, name, [])? }
+        gates_change_right_before(there(root, [])?, true)
+    }? }
+}
+
+@tag("slow")
+test "repositories and needs that you change while it is imported again" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api", "web"] { let _ = repository(root, name, [("a.txt", "a\n")])? }
+        g.runs() {
+            // what you wrote stays, and it's tried with them too
+            let all_three = tries([("check", text("test -e web/a.txt && test -e api/a.txt && test -e shop/a.txt")), ("needs", "{\"shop\": [], \"api\": [], \"web\": []}")])
+            g.imports("shop", ["shop"], runs([tries(), "$HOLD\n${tries([("needs", BOTH)])}", all_three]))
+            g.until_is("shop", "ready")
+            g.extends("shop", ["api"])
+            g.until_held()
+            g.sets("shop", "repositories", projects.settings.repositories_of([projects.settings.Repository { merge: .Commit, ..g.remote("shop") }, g.remote("web")]))
+            g.lets_go()
+            g.until_has("shop", ["shop", "web", "api"])
+            assert g.settings("shop") is .Some(its) && [one.merge for one in its.repositories] == [.Commit, .Rebase, .Rebase]
+            assert g.requests("shop").len() == 3 && lacks(g.requests("shop")[2], ["Its repositories were changed"]) == ""
+        }
+    }? }
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api"] { let _ = repository(root, name, [])? }
+        g.runs() {
+            // the next agent is told your needs, and nothing of yours is lost
+            g.imports("shop", ["shop"], runs([tries(), "$HOLD\n${tries([("needs", BOTH)])}", tries([("needs", "{\"shop\": [\"api\"], \"api\": []}")])]))
+            g.until_is("shop", "ready")
+            g.extends("shop", ["api"])
+            g.until_held()
+            g.sets("shop", "repositories", projects.settings.repositories_of([projects.settings.Repository { needs: .Some([]), ..g.remote("shop") }]))
+            g.lets_go()
+            g.until_has("shop", ["shop", "api"])
+            assert g.settings("shop") is .Some(its) && [one.needs.clone() for one in its.repositories] == [.Some(["api"]), .Some([])]
+            assert g.requests("shop").len() == 3 && lacks(g.requests("shop")[2], ["- `shop`: needs no other one"]) == ""
+        }
+    }? }
+}
+
+@tag("slow")
+test "[R7.4-11] what the repositories need of each other" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api", "prices"] { let _ = repository(root, name, [])? }
+        g.runs() {
+            let first: Vec<str> = [tries()]
+            for needs in ["{\"shop\": [\"api\"]}", "{\"shop\": [\"api\"], \"api\": [\"shop\"]}", "{\"shop\": [\"api\"], \"api\": [], \"web\": []}", "{\"shop\": [\"api\"], \"api\": []}"] {
+                first.push(tries([("needs", needs.clone())]))
+            }
+            let more = tries([("needs", "{\"shop\": [\"api\"], \"api\": [\"prices\"], \"prices\": []}")])
+            g.imports("shop", ["shop", "api"], runs([std.text.join(first, "\n"), more]))
+            g.until_told("merged in this order: api, shop.")
+            assert g.told()[0].contains("- `shop`: needs `api`")
+            assert lacks(g.heard("shop"), [
+                "needs: say which other repositories shop and api needs", "needs: say which other repositories api needs", "That is a circle"
+                "needs.web: there is no such repository, only shop, api"
+            ]) == ""
+            g.until_has("shop", ["shop", "api"])
+            assert g.settings("shop") is .Some(its) && [one.needs.clone() for one in its.repositories] == [.Some(["api"]), .Some([])]
+            assert !g.requests("shop")[0].contains("What is known about what they need")
+            // and they're learned again with the next one
+            g.extends("shop", ["prices"])
+            g.until_has("shop", ["shop", "api", "prices"])
+            assert lacks(g.requests("shop")[1], ["- `shop`: needs `api`\n- `api`: needs no other one\n- `prices`: nobody has said"]) == ""
+            assert g.settings("shop") is .Some(its) && [one.needs.clone() for one in its.repositories] == [.Some(["api"]), .Some(["prices"]), .Some([])]
+        }
+    }? }
+}
+
+// ---- other repositories ---------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R9.3-1, R9.3-5] epics are built while a repository is added, and with both afterwards" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api"] { let _ = repository(root, name, [])? }
+        g.runs() {
+            // the first time it can't be imported, so the project stays as it is, and your answer tries it again
+            g.imports("shop", ["shop"], runs([tries(), "swarm give-up 'No'", "$HOLD\n${tries([("verify", text("cd api\nsh check.sh")), ("needs", BOTH)])}"]))
+            g.until_is("shop", "ready")
+            g.extends("shop", ["api"])
+            g.until_told("Answer here")
+            g.builds("shop", "One", "echo 1 > one\n$HAND_IN")
+            assert g.states() == ["shop ready"] && g.repositories("shop") == ["shop"]
+        }
+        g.runs() {
+            g.builds("shop", "Two", "echo 2 > two\n$HAND_IN")
+            assert g.states() == ["shop ready"] && g.repositories("shop") == ["shop"] && g.times("Answer here") == 1
+            g.writes("Again", g.thread_of("import_failed shop"))
+            g.until_held()
+            g.builds("shop", "Three", "echo 3 > three\n$HAND_IN")
+            assert g.repositories("shop") == ["shop"]
+            g.lets_go()
+            g.until_has("shop", ["shop", "api"])
+            assert g.file("shop", "gates/verify") == "cd api\nsh check.sh\n"
+            let coder = tests.under.with([("coder", "echo 4 > api/four\n$HAND_IN")])
+            let plan = tests.detours.plans(["{\"title\": \"In api\", \"text\": ${text(coder)}, \"covers\": [1], \"repository\": \"api\"}"])
+            g.until_done("shop", g.epic_of("shop", "Four", [("story dev_lead", plan)]))
+            assert ["one", "two", "three"].all({ one => g.main("shop").contains(one) }) && g.main("api").contains("four")
+        }
+    }? }
+}
+
+@tag("slow")
+test "two repositories with the same name, and nothing of another project" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, ["velvet"])?
+        for name in ["a", "b"] { let _ = repository(root, "$name/api", [("which", name.clone())])? }
+        g.runs() {
+            let its = "test $$(cat api/which) = a && test $$(cat api-2/which) = b"
+            g.script("shop", "$HOLD\n${tries([("check", text(its)), ("verify", text(its)), ("needs", "{\"api\": [], \"api-2\": []}")])}")
+            let both: Vec<projects.settings.Repository> = [projects.settings.Repository { name: "api", ..g.remote("a/api") }, projects.settings.Repository { name: "api-2", ..g.remote("b/api") }]
+            g.asks(projects.orders.Order { what: .Add, project: "shop", repositories: both })
+            g.until_held()
+            // it neither sees nor hears of the other project, or of the settings
+            let request = g.requests("shop")[0].clone()
+            assert !request.contains("velvet") && request.contains("`api-2`")
+            let mounts = tests.local.mounts("$root/docker").filter { one => one.starts_with("importer-shop ") }
+            assert !mounts.is_empty() && !(mounts.any { one => one.contains("velvet") || one.contains(g.t.home.of.settings()) || one.contains(g.t.home.of.shared_database()) })
+            g.lets_go()
+            g.until_is("shop", "ready")
+            assert g.repositories("shop") == ["api", "api-2"] && g.states() == ["shop ready", "velvet ready"]
+        }
+    }? }
+}
+
+@tag("slow")
+test "a sign-in is never in what it leaves" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            // also when the agent hands it in
+            g.imports("shop", ["shop"], tries([("requirements", text("Sign in with a \"secret\" of Ada, says CONTRIBUTING.md"))]))
+            g.until_is("shop", "ready")
+            let folder = g.t.home.of.settings()
+            for name in sys.all_in(folder) {
+                let its = std.path.join(folder, name)
+                if !sys.is_folder(its) && !name.starts_with(".git/") { assert !(sys.read_text(its) ?? "").contains("a \"secret\" of Ada") }
+            }
+            assert !tests.project.git_in(folder, ["log", "-p"]).contains("a \"secret\" of Ada")
+            assert g.file("shop", "requirements.md").contains("says CONTRIBUTING.md") && !std.text.join(g.told(), "").contains("of Ada")
+        }
+    }? }
+}
+
+// ---- what is refused ------------------------------------------------------------------------------------------------
+
+const POINTER: str = "version https://git-lfs.github.com/spec/v1\noid sha256:abababababababababababababababababababababababababababababababab\nsize 5\n"
+
+/// Nothing of `pictures` is here, and the project that was there is as it was.
+priv fn is_as_before(g: Together, later: bool) needs { Needed } {
+    let there: Vec<str> = if later { ["shop ready"] } else { [] }
+    g.until("nothing of it is left") { g.states() == there && g.none_is_left() }
+    let its = g.t.home.of.project("pictures")
+    assert !sys.exists(its.settings()) && !sys.exists(its.folder())
+    if later { assert g.repositories("shop") == ["shop"] }
+}
+
+priv fn wants(g: Together, later: bool, address: str) needs { Needed } {
+    let pictures = projects.settings.Repository { address: address.clone(), ..g.remote("pictures") }
+    g.asks(projects.orders.Order { what: if later { .AddRepository } else { .Add }, project: if later { "shop" } else { "pictures" }, repositories: [pictures] })
+}
+
+@tag("slow")
+test "a repository that is refused leaves nothing" {
+    for later in [false, true] {
+        provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+            let g = there(root, if later { ["shop"] } else { [] })?.without_lfs()?
+            let _ = repository(root, "pictures", [(".gitattributes", "*.png filter=lfs\n"), ("one.png", POINTER)])?
+            g.runs() {
+                // asked for once more, it's refused once more, and you're told once more
+                for i in 1u64..3 {
+                    wants(g, later, g.remote("pictures").address)
+                    g.until("you're told") { g.times("sudo apt install git-lfs") == i }
+                    is_as_before(g, later)
+                }
+                let told = g.told()
+                assert told.len() == 2 && told[0] == told[1]
+                assert told[0].contains(if later { "pictures can't be added to shop, which works on as before." } else { "The project pictures isn't added, and nothing of it is left here." })
+            }
+        }? }
+    }
+}
+
+@tag("slow")
+test "files in LFS that the server doesn't have" {
+    for later in [false, true] {
+        provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+            let g = there(root, if later { ["shop"] } else { [] })?
+            let service = tests.project.with_pictures(tests.project.Project.new("$root/pictures")?, root)?
+            defer service.close()
+            let server = service.server
+            let m = tests.project.behind_ssh(server, root)?
+            server.told.does({ (mut a: tests.project.Answers) -> () => a.files_fail = .Some(404) })
+            scope {
+                let answers = fork { service.answers() }
+                defer answers.cancel()
+                g.runs() {
+                    wants(g, later, m.w.central().project)
+                    // you're told what the server said
+                    g.until_told("Repository or object not found")
+                    is_as_before(g, later)
+                    assert g.told().len() == 1 && g.told()[0].contains(if later { "works on as before" } else { "isn't added" })
+                    assert server.told.now().asked.any { one => one.contains("/info/lfs/objects/batch") }
+                }
+            }
+        }? }
+    }
+}
+
+// ---- it ends early --------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "archived while it is imported, and deleted" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["shop"], runs([HOLD, HOLD, tries()]))
+            g.until_held()
+            g.does(.Archive, "shop")
+            g.until("nothing of it is left") { g.is("shop", "archived") && tests.local.there("$root/docker").is_empty() }
+            g.does(.Unarchive, "shop") // it begins again
+            g.until_held()
+            g.does(.Archive, "shop")
+            g.does(.Delete, "shop")
+            g.until("it's deleted") { g.states().is_empty() }
+            assert g.none_is_left() && !sys.exists(g.t.home.folder()) && !sys.exists(g.t.home.settings())
+        }
+    }? }
+}
+
+/// The images of the project.
+priv fn built(root: str) -> str needs { std.sys.Fs } { sys.read_text("$root/docker/shop.built") ?? "" }
+
+@tag("slow")
+test "its images go with the project" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        let _ = repository(root, "shop", [])?
+        g.runs() {
+            for (while_it_runs, check) in [(true, "sleep 600"), (false, "true")] {
+                let own = tries([("check", text(check)), ("tools", "{\"setup\": [\"true\"]}")])
+                sys.remove_file("$root/agents/import-shop-0") ?? ()
+                g.imports("shop", ["shop"], "${tries([("check", "\"exit 1\""), ("tools", "{\"setup\": [\"false\"]}")])}\n$own")
+                if while_it_runs { g.until("both are built") { built(root).lines().len() == 2 && tests.local.there("$root/docker").len() == 2 } } else { g.until_is("shop", "ready") }
+                assert built(root).contains("false") && built(root).contains("true") // also the one that only its import has needed
+                g.does(.Archive, "shop")
+                g.until("they're gone") { g.is("shop", "archived") && built(root).is_empty() && tests.local.there("$root/docker").is_empty() }
+                g.does(.Delete, "shop")
+                g.until("it's deleted") { g.states().is_empty() }
+                assert built(root).is_empty() && !(sys.read_text("$root/docker/built") ?? "").contains("false")
+            }
+        }
+    }? }
+}
+
+@tag("slow")
+test "a check of the import outlives the loop of its project" {
+    provide { Ground } { std.r#test.with_temp_dir("imports") { root =>
+        let g = there(root, [])?
+        for name in ["shop", "api"] { let _ = repository(root, name, [])? }
+        g.runs() {
+            let holds = "touch $root/held; while [ ! -e $root/go ]; do sleep 0.02; done"
+            g.imports("shop", ["shop"], runs([tries(), tries([("check", text(holds)), ("needs", BOTH)])]))
+            g.until_is("shop", "ready")
+            g.extends("shop", ["api"])
+            g.until("its check runs") { sys.exists("$root/held") }
+            // the project's own containers are removed when its loop ends
+            provide { tests.local.Local("$root/docker", g.t.variables) } { let _ = run.Docker.clean(run.whose(g.t.home)) ?? Vec<str>.new() }
+            sys.write("$root/go", []) ?? ()
+            g.until_has("shop", ["shop", "api"])
+            assert !g.heard("shop").contains("couldn't run")
+        }
+    }? }
+}

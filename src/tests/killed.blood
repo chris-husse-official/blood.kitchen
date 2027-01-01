@@ -1,0 +1,263 @@
+/// The swarm is killed at each point at which it saves something, and that ends as it would have without it.
+///
+/// At each of these points, all files are copied as they are then. Afterwards a new one starts with each copy, and is asked
+/// for the same again.
+namespace tests.project
+
+/// A project and a swarm's folder in `all`, so that both can be put back.
+priv fn both_in(root: str) -> (Project, Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let project = Project.new("$root/all/project")?
+    let m = Manager.new("$root/all/namespace", project.path)
+    (project, m)
+}
+
+/// Everything that can be different after a kill, but not which commits it is: those that are made again have another time.
+priv fn outcome(project: Project, m: Manager) -> Vec<str> needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let found = m.branches()
+    let central = m.w.central()
+    for epic in m.follow().known()? {
+        let tip = m.w.tip(epic)?
+        found.push("epic $epic: ${central.tree(tip)?}")
+        for one in central.commits(central.main, tip)? { found.push("$epic has ${one.author}, ${central.titles("${one.id}^", one.id)?.len()}: ${central.message(one.id)?}") }
+    }
+    for epic in m.w.epics()? { found.push("a folder for $epic") }
+    for task in m.w.tasks()? { found.push("task $task: ${central.tree(central.task(task))?}") }
+    found.push("main: ${project.git(["rev-parse", "main^{tree}"])}, ${project.git(["rev-list", "--count", "main"])} commits")
+    let _ = m.show(["rev-list", "--objects", "--all", "--quiet"]) // nothing is missing
+    found
+}
+
+/// What the swarm asks for again after a kill, since it hasn't heard that it was done.
+priv fn again_until_merged(m: Manager, epic: i64, task: i64) needs { Needed } fails { repo.Failed } {
+    if m.w.merged(epic, task)?.is_none() {
+        let merge = m.w.merge(epic, task, "Task $task")?
+        let commit = merge.commit ?? ""
+        let _ = m.w.check_out(epic, commit)?
+        assert m.w.advance(epic, merge.onto, commit, false)?
+    }
+    m.w.drop_task(task)?
+}
+
+priv fn makes_a_worktree(project: Project, m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let there = m.prepare(EPIC, 3)?
+    assert read(there, "a.txt")? == "one\ntwo\nthree\n" && read(there, "src/main.txt")? == "code\n"
+    let _ = project
+}
+
+@tag("slow")
+test "killed while a worktree is made" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let both = both_in(root)?
+            let project = both.0
+            let m = both.1
+
+            let seen = texts([])
+            provide { Copies("", root, seen) } { makes_a_worktree(project, m)? }
+            let right = outcome(project, m)?
+            let points = texts_in(seen)
+            assert points.len() >= 5
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = m.restarted()
+                after.w.sync()?
+                makes_a_worktree(project, after)?
+                assert outcome(project, after)? == right
+            }
+        }?
+    }
+}
+
+priv fn commits(project: Project, m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = project
+    write(m.prepare(EPIC, 3)?.path, [("b.txt", "b\n")])?
+    if m.w.committed(3, 30)?.is_none() { let _ = m.hand_in(EPIC, 3, 30)? }
+    assert m.w.committed(3, 30)?.is_some()
+}
+
+@tag("slow")
+test "killed while a task is committed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let both = both_in(root)?
+            let project = both.0
+            let m = both.1
+            let _ = m.prepare(EPIC, 3)?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { commits(project, m)? }
+            let right = outcome(project, m)?
+            let points = texts_in(seen)
+            assert points.len() >= 2
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = m.restarted()
+                after.w.sync()?
+                commits(project, after)?
+                assert outcome(project, after)? == right
+            }
+        }?
+    }
+}
+
+priv fn merges(project: Project, m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = project
+    again_until_merged(m, EPIC, 3)?
+    assert read(m.w.review(EPIC, m.w.tip(EPIC)?)?, "b.txt")? == "b\n"
+}
+
+@tag("slow")
+test "killed while a task is merged" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let both = both_in(root)?
+            let project = both.0
+            let m = both.1
+            let _ = m.build(4, [("c.txt", "c\n")])?
+            let _ = m.finish(4)?
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { merges(project, m)? }
+            let right = outcome(project, m)?
+            let points = texts_in(seen)
+            assert points.len() >= 4
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = m.restarted()
+                after.w.sync()?
+                merges(project, after)?
+                assert outcome(project, after)? == right
+            }
+        }?
+    }
+}
+
+priv fn brings_main(project: Project, m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let main = m.follow().main()?
+    if !m.w.versions.contains(m.w.tip(EPIC)?, main)? {
+        let there = m.follow().bring_in(EPIC, main, .None)?
+        let commit = there.commit ?? ""
+        let _ = m.w.check_out(EPIC, commit)?
+        assert m.w.advance(EPIC, there.onto, commit, there.replayed)?
+    }
+    let seen = m.w.review(EPIC, m.w.tip(EPIC)?)?
+    assert read(seen, "main.txt")? == "1\n" && read(seen, "b.txt")? == "b\n" && project.git(["status", "--porcelain"]) == ""
+}
+
+@tag("slow")
+test "killed while main is brought in" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let both = both_in(root)?
+            let project = both.0
+            let m = both.1
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.finish(3)?
+            project.save([("main.txt", "1\n")], "On main")?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { brings_main(project, m)? }
+            let right = outcome(project, m)?
+            let points = texts_in(seen)
+            assert points.len() >= 3
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = m.restarted()
+                after.w.sync()?
+                brings_main(project, after)?
+                assert outcome(project, after)? == right
+            }
+        }?
+    }
+}
+
+priv fn lands_and_ends(project: Project, m: Manager) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let central = m.w.central()
+    if m.follow().known()?.contains(EPIC) {
+        let main = m.follow().main()?
+        let tip = m.w.tip(EPIC)?
+        if !m.w.versions.contains(main, tip)? { assert central.land(tip, main)?.is_none() }
+        m.follow().end(EPIC, [])?
+    }
+    m.w.sync()?
+    assert project.git(["show", "main:b.txt"]) == "b" && m.follow().known()?.is_empty()
+}
+
+@tag("slow")
+test "killed while an epic goes to main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let both = both_in(root)?
+            let project = both.0
+            let m = both.1
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.finish(3)?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { lands_and_ends(project, m)? }
+            let right = outcome(project, m)?
+            let points = texts_in(seen)
+            assert points.len() >= 5
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = m.restarted()
+                after.w.sync()?
+                lands_and_ends(project, after)?
+                assert outcome(project, after)? == right
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "killed while settings are written" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let at = "$root/all/settings"
+            write(at, [("shared.yaml", "{}\n"), ("shop/gates/check", "old\n"), ("shop/gates/gone/a.sh", "a\n")])?
+            let there = settings_in("$root/all", .None)
+            let _ = there.commit("The first ones")?
+            let its: Vec<repo.File> = [repo.File { name: "gates/check", mode: "100755", data: std.bytes.of_str("new\n") }, repo.File { name: "gates/b", mode: repo.SYMLINK, data: std.bytes.of_str("check") }]
+            let seen = texts([])
+            provide { Copies("", root, seen) } { there.put("shop", its, "New ones")? }
+            let points = texts_in(seen)
+            assert points.len() >= 8
+            let written = false
+            for i in 0..points.len() {
+                put_back(root, i)?
+                if points[i].contains("update-ref refs/swarm/putting") { written = true }
+                let again = settings_in("$root/all", .None)
+                // nobody takes a half of it for a change by hand
+                let _ = again.commit("By hand")?
+                assert !git_in(at, ["log", "--format=%s"]).contains("By hand") && git_in(at, ["status", "--porcelain"]) == ""
+                assert (again.files("shop", "HEAD")? == [its[1].clone(), its[0].clone()]) == written
+                assert sys.read_text("$at/shop/gates/check")? == if written { "new\n" } else { "old\n" }
+                assert sys.exists("$at/shop/gates/gone") != written
+            }
+            assert written
+        }?
+    }
+}
+
+@tag("slow")
+test "an update that was killed half way goes on" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("killed") { root =>
+            let m = both_in(root)?.1
+            let first = m.prepare(EPIC, 3)?.path
+            let other = m.prepare(OTHER_EPIC, 4)?.path
+            write(first, [("half.txt", "half\n")])?
+            as_before(m)?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { m.restarted().w.sync()? }
+            let points = texts_in(seen)
+            assert points.len() >= 4
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = m.restarted()
+                after.w.sync()?
+                assert after.w.epics()? == [EPIC, OTHER_EPIC]
+                assert after.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")?.is_some()
+                let again = after.prepare(EPIC, 3)?
+                assert again.path == first && read(again, "half.txt")? == "half\n" && after.prepare(OTHER_EPIC, 4)?.path == other
+            }
+        }?
+    }
+}

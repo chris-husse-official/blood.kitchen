@@ -1,0 +1,345 @@
+/// The files that agents hand in: an epic with its stories, a plan, findings, and what replaces a task. All are JSON.
+///
+/// Everything that is wrong with one is said at once, each with its place in it.
+namespace roles.forms
+
+/// A new one, or with `ticket` a new version of that one.
+pub fn epic(text: str) -> core.WriteEpic fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["title", "text", "ticket", "stories"])
+    let title = f.text(top, "title")
+    let purpose = f.text(top, "text", true)
+    let ticket = f.maybe_number(top, "ticket")
+    let stories: Vec<core.StoryText> = []
+    let there = f.items(top, "stories", ticket.is_none())
+    for i in 0..there.len() {
+        let one = f.group("stories[$i]", there[i], ["ticket", "title", "text", "rules"])
+        let (its, says) = (f.text(one, "title"), f.text(one, "text", true))
+        let rules = f.rules(one)
+        stories.push(core.StoryText { title: its, text: says, rules, ticket: f.maybe_number(one, "ticket") })
+    }
+    f.done()?
+    core.WriteEpic { id: "", title, text: purpose, stories, ticket }
+}
+
+pub fn plan(text: str) -> Vec<core.TaskPlan> fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["tasks"])
+    let tasks = f.tasks(top, true)
+    f.done()?
+    tasks
+}
+
+pub fn findings(text: str) -> Vec<core.Problem> fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["findings"])
+    let found: Vec<core.Problem> = []
+    let there = f.items(top, "findings", true)
+    for i in 0..there.len() {
+        let one = f.group("findings[$i]", there[i], ["what", "place", "fix", "ticket", "needs_plan"])
+        let (what, place) = (f.text(one, "what"), f.text(one, "place"))
+        let (fix, ticket) = (f.text(one, "fix"), f.maybe_number(one, "ticket"))
+        found.push(core.Problem { what, place, fix, ticket, needs_plan: f.flag(one, "needs_plan") })
+    }
+    f.done()?
+    found
+}
+
+/// What the CI agent found. Its tests and the missing check are part of what a coder reads.
+pub fn problems(text: str) -> Vec<core.Problem> fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["problems"])
+    let found: Vec<core.Problem> = []
+    let there = f.items(top, "problems", true)
+    for i in 0..there.len() {
+        let one = f.group("problems[$i]", there[i], ["what", "tests", "place", "fix", "check", "repository"])
+        let what = f.text(one, "what")
+        let tests = f.texts(one, "tests")
+        let place = f.text(one, "place")
+        let fix = f.text(one, "fix")
+        let check = f.text(one, "check")
+        let repository: Option<str> = if one.has("repository") { .Some(f.text(one, "repository")) } else { .None }
+        found.push(core.Problem {
+            what: "${without_end(what)}. These tests failed: ${std.text.join(tests, ", ")}"
+            place
+            fix: "${without_end(fix)}. A fast check that would have caught it: $check"
+            repository
+        })
+    }
+    f.done()?
+    found
+}
+
+/// Without the spaces and full stops at its end.
+priv fn without_end(text: str) -> str {
+    let to = text.len()
+    while to > 0 && (text.byte(to - 1) == ' ' || text.byte(to - 1) == '.') { to -= 1 }
+    text[0..to].clone()
+}
+
+pub fn replacement(text: str) -> core.ReplaceTask fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["text", "tasks", "settled"])
+    let why = f.text(top, "text")
+    let tasks = f.tasks(top, false)
+    let settled: Vec<(i64, i64)> = []
+    for one in f.numbered(top, "settled", "finding") { settled.push((one.0, f.number("settled.${one.0}", one.1))) }
+    f.done()?
+    core.ReplaceTask { id: "", ticket: 0, text: why, tasks, settled }
+}
+
+/// The tests that fail already in a project that is imported.
+pub fn failing(text: str) -> Vec<str> fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["tests"])
+    let tests = f.texts(top, "tests")
+    f.done()?
+    tests
+}
+
+/// How a project that is imported is checked, and what it requires.
+pub fn imported(text: str) -> roles.importer.Raw fails { run.Refused } {
+    let (f, all) = File.read(text)?
+    let top = f.group("", all, ["check", "verify", "support", "tools", "silence_minutes", "requirements", "missing", "needs", "branch_prefix", "tests"])
+    let support: Vec<(str, str)> = []
+    for one in f.members(top, "support", "isn't a group in braces, with the text of each file by its name") { support.push((one.0.clone(), f.words("support.${one.0}", one.1, true))) }
+    for one in support { if !can_be_a_path(one.0) { f.wrong("support.${one.0}", "can't be the name of a file. Use letters, digits, and - _ . and /") } }
+    let silence = f.members(top, "silence_minutes", SILENCE)
+    if silence.any({ one => one.0 != "check" && one.0 != "verify" }) {
+        f.wrong("silence_minutes", SILENCE)
+        silence = []
+    }
+    let gates: Vec<(str, std.json.Value)> = [(one.0.clone(), run.json.object([("silence_minutes", one.1.clone())])) for one in silence]
+    if top.has("tools") { gates.push(("tools", top.get("tools"))) }
+    let needs: Vec<(str, Vec<str>)> = []
+    let others = f.members(top, "needs", "isn't a group such as {\"web\": [\"api\"], \"api\": []}")
+    let group = Group { place: "needs", value: run.json.object(others), is_wrong: false }
+    for one in others {
+        let its: Vec<str> = []
+        for item in f.items(group, one.0) { its.push(f.words("needs.${one.0}", item)) }
+        needs.push((one.0.clone(), its))
+    }
+    let check = roles.texts.stripped(f.text(top, "check", true))
+    let verify = roles.texts.stripped(f.text(top, "verify", true))
+    let requirements = roles.texts.stripped(f.text(top, "requirements"))
+    let missing: Vec<str> = if is_nothing(top.get("missing")) { [] } else { f.texts(top, "missing") }
+    let prefix = top.get("branch_prefix")
+    let branch_prefix: Option<str> = if prefix.is_null() { .None } else { .Some(f.words("branch_prefix", prefix)) }
+    f.done()?
+    let has_tests = top.get("tests").as_bool() ?? true
+    roles.importer.Raw { check, verify, support, requirements, missing, branch_prefix, has_tests, gates: run.json.object(gates), needs }
+}
+
+const SILENCE: str = "isn't a group such as {\"verify\": 45}"
+
+priv fn is_nothing(value: std.json.Value) -> bool {
+    match value {
+        .Null => true
+        .Bool { value: is } => !is
+        .Str { value: text } => text.is_empty()
+        .Number { .. } => value.as_f64() == .Some(0.0)
+        .List { .. } | .Object { .. } => value.len() == 0
+    }
+}
+
+/// Below its folder, and in plain letters.
+priv fn can_be_a_path(name: str) -> bool {
+    for part in name.split("/") {
+        let only_dots = true
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-') { return false }
+            if c != '.' { only_dots = false }
+        }
+        if only_dots { return false }
+    }
+    true
+}
+
+/// A group in the file, with its place. `is_wrong`: it isn't one, which is said already.
+struct Group { place: str, value: std.json.Value, is_wrong: bool }
+
+priv fn Group.at(g: Group, key: str) -> str { if g.place.is_empty() { key.clone() } else { "${g.place}.$key" } }
+
+priv fn Group.has(g: Group, key: str) -> bool { g.is_wrong || g.value.get_view(key).is_some() }
+
+priv fn Group.get(g: Group, key: str) -> std.json.Value {
+    if g.value.get_view(key) is .Some(its) { its.to_owned() } else { .Null }
+}
+
+/// Reads on after a problem, so that all of them come at once. They're in the order of the file's keys.
+struct File { problems: Vec<str> }
+
+priv fn File.read(text: str) -> (File, std.json.Value) fails { run.Refused } {
+    let all = roles.json.read(text)?
+    if !all.is_object() { fail run.refused("it isn't a group in braces, such as {\"title\": \"…\"}") }
+    (File { problems: [] }, all)
+}
+
+priv fn File.done(f: File) fails { run.Refused } { if !f.problems.is_empty() { fail run.Refused { problems: f.problems.clone() } } }
+
+priv fn File.wrong(mut f: File, place: str, what: str) { f.problems.push("$place: $what") }
+
+priv fn File.group(mut f: File, place: str, value: std.json.Value, keys: Vec<str>) -> Group {
+    let .Object { keys: names, .. } = value else {
+        f.wrong(place, "isn't a group in braces")
+        return Group { place: place.clone(), value: .Null, is_wrong: true }
+    }
+    let there = Group { place: place.clone(), value: value.clone(), is_wrong: false }
+    let seen: Set<str> = Set.new()
+    for i in 0..names.len() {
+        if !seen.insert(names[i].clone()) || keys.contains(names[i]) { continue }
+        f.wrong(there.at(names[i]), "there is no such key, only ${std.text.join(keys, ", ")}")
+    }
+    there
+}
+
+/// What is in a group with any names. Of one that is there twice, the last one counts.
+priv fn File.members(mut f: File, there: Group, key: str, what: str) -> Vec<(str, std.json.Value)> {
+    if there.is_wrong || !there.has(key) { return [] }
+    let value = there.get(key)
+    let .Object { keys, .. } = value else {
+        f.wrong(there.at(key), what)
+        return []
+    }
+    let found: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        if !(found.any { one => one.0 == name }) { found.push((name.clone(), if value.get_view(name) is .Some(its) { its.to_owned() } else { .Null })) }
+    }
+    found
+}
+
+/// Those of a list. `needed`: it has to have one.
+priv fn File.items(mut f: File, there: Group, key: str, needed: bool = false) -> Vec<std.json.Value> {
+    if there.is_wrong { return [] }
+    if !there.has(key) {
+        if needed { f.wrong(there.at(key), "is missing") }
+        return []
+    }
+    let value = there.get(key)
+    let .List { items } = value else {
+        f.wrong(there.at(key), "isn't a list in brackets")
+        return []
+    }
+    if needed && items.len() == 0 { f.wrong(there.at(key), "is empty") }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+priv fn File.text(mut f: File, there: Group, key: str, empty: bool = false) -> str {
+    if there.is_wrong { return "" }
+    if !there.has(key) {
+        f.wrong(there.at(key), "is missing")
+        return ""
+    }
+    f.words(there.at(key), there.get(key), empty)
+}
+
+priv fn File.words(mut f: File, place: str, value: std.json.Value, empty: bool = false) -> str {
+    let .Str { value: text } = value else {
+        f.wrong(place, "${roles.json.shown(value)} isn't text")
+        return ""
+    }
+    if !empty && roles.texts.stripped(text).is_empty() { f.wrong(place, "is empty") }
+    text.clone()
+}
+
+/// At least one.
+priv fn File.texts(mut f: File, there: Group, key: str) -> Vec<str> {
+    let all = f.items(there, key, true)
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(f.words("${there.at(key)}[$i]", all[i])) }
+    out
+}
+
+priv fn File.number(mut f: File, place: str, value: std.json.Value) -> i64 {
+    if value is .Number { value: its } { if (try std.num.parse_i64(its.text)).ok() is .Some(n) { return n } }
+    f.wrong(place, "${roles.json.shown(value)} isn't a whole number")
+    0
+}
+
+priv fn File.maybe_number(mut f: File, there: Group, key: str) -> Option<i64> {
+    let value = there.get(key)
+    if value.is_null() { .None } else { .Some(f.number(there.at(key), value)) }
+}
+
+priv fn File.numbers(mut f: File, there: Group, key: str) -> Vec<i64> {
+    let all = f.items(there, key)
+    let out: Vec<i64> = []
+    for i in 0..all.len() { out.push(f.number("${there.at(key)}[$i]", all[i])) }
+    out
+}
+
+priv fn File.flag(mut f: File, there: Group, key: str) -> bool {
+    if there.is_wrong || !there.has(key) { return false }
+    if there.get(key).as_bool() is .Some(is) { return is }
+    f.wrong(there.at(key), "isn't true or false")
+    false
+}
+
+/// A group whose keys are numbers of something. JSON has them as text.
+priv fn File.numbered(mut f: File, there: Group, key: str, what: str) -> Vec<(i64, std.json.Value)> {
+    if there.is_wrong || !there.has(key) { return [] }
+    let value = there.get(key)
+    let .Object { keys, .. } = value else {
+        f.wrong(there.at(key), "isn't a group in braces")
+        return []
+    }
+    let out: Vec<(i64, std.json.Value)> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !seen.insert(keys[i].clone()) { continue }
+        let its = if value.get_view(keys[i]) is .Some(one) { one.to_owned() } else { std.json.Value.Null }
+        if run.commands.as_number(keys[i]) is .Some(number) {
+            out = [one.clone() for one in out if one.0 != number]
+            out.push((number, its))
+        } else {
+            f.wrong(there.at(key), "${sys.quoted(keys[i])} isn't the number of a $what")
+        }
+    }
+    out
+}
+
+priv fn File.rules(mut f: File, there: Group) -> Vec<(i64, str)> {
+    if there.is_wrong { return [] }
+    let place = there.at("rules")
+    if !there.has("rules") {
+        f.wrong(place, "is missing")
+    } else if there.get("rules").is_object() && there.get("rules").len() == 0 {
+        f.wrong(place, "is empty")
+    }
+    let rules: Vec<(i64, str)> = []
+    for one in f.numbered(there, "rules", "rule") { rules.push((one.0, f.words("$place.${one.0}", one.1))) }
+    if rules.any({ one => one.0 == 0 }) { f.wrong("$place.0", "a rule's number is 1 or more") }
+    rules
+}
+
+priv fn File.kind(mut f: File, there: Group) -> flow.Kind {
+    if there.is_wrong || !there.has("kind") { return .Work }
+    let value = there.get("kind")
+    let kinds: [flow.Kind; 4] = [.Work, .Merge, .Wait, .Change]
+    if value is .Str { value: word } { for kind in kinds { if kind.word() == word { return kind } } }
+    f.wrong(there.at("kind"), "${roles.json.shown(value)} is no kind of task. It's one of ${std.text.join([kind.word() for kind in kinds], ", ")}")
+    .Work
+}
+
+priv fn File.tasks(mut f: File, there: Group, needed: bool) -> Vec<core.TaskPlan> {
+    let out: Vec<core.TaskPlan> = []
+    let all = f.items(there, "tasks", needed)
+    for i in 0..all.len() {
+        let keys: Vec<str> = ["title", "text", "covers", "fixes", "builds_on", "after", "requires_ci", "repository", "kind", "command"]
+        let one = f.group("${there.at("tasks")}[$i]", all[i], keys)
+        let task = core.TaskPlan { title: f.text(one, "title"), text: "" }
+        task.text = f.text(one, "text", true)
+        task.covers = f.numbers(one, "covers")
+        task.fixes = f.numbers(one, "fixes")
+        task.builds_on = f.numbers(one, "builds_on")
+        task.after = f.numbers(one, "after")
+        task.requires_ci = f.flag(one, "requires_ci")
+        if one.has("repository") { task.repository = f.text(one, "repository", true) }
+        task.kind = f.kind(one)
+        if one.has("command") { task.command = .Some(f.text(one, "command")) }
+        out.push(task)
+    }
+    out
+}

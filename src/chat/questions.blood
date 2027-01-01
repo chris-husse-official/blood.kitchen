@@ -1,0 +1,162 @@
+/// Questions about tickets and their answers, as messages on the ticket. The ticket's own work goes on with them.
+///
+/// So they wake nobody up, or a question would be answered twice.
+namespace chat.questions
+
+/// Runs in the transaction that saves what was handed in, right after it.
+pub fn write(db: lite.Db, event: i64, team: chat.Team, given: core.Input) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    match given {
+        .Ask(one) => {
+            let late = db.rows("SELECT late FROM result WHERE id = ?", [.Int(event)])?
+            // else the ticket has moved on, and nobody has to answer it
+            if !late.is_empty() && !late[0].bool(0) { write_one(db, event, team, one.ticket, one.employee, one.text, .Some(one.asked.clone()))? }
+        }
+        .PassOn(one) => write_one(db, event, team, one.ticket, one.employee, one.text, .Some(one.to.clone()))?
+        .Reply(one) => write_one(db, event, team, one.ticket, one.employee, one.text, .None)?
+        .LlmAnswer(one) => {
+            pass_on_by_tag(db, event, team, one)?
+            if one.asks { is_asked_there(db, event, team, one)? }
+        }
+        _ => {}
+    }
+}
+
+/// `to`: the role that has to answer.
+priv fn write_one(
+    db: lite.Db
+    event: i64
+    team: chat.Team
+    ticket: i64
+    employee: Option<str>
+    text: str
+    to: Option<str>
+) needs { lite.Sqlite } fails { lite.Refused } {
+    // else it's from you, and is a message already, or you're told of it like of all that the swarm asks
+    let .Some(author) = employee else { return }
+    if author == core.SWARM { return }
+    let name = ""
+    if to is .Some(role) {
+        if role == core.OWNER {
+            name = chat.HUMAN.clone()
+        } else if chat.waking.with_fewest_runs(db, team, role)? is .Some(member) {
+            name = member.name.clone()
+        }
+    }
+    let run = db.rows("SELECT id FROM run WHERE ticket = ? AND employee = ? AND work IS NOT NULL AND ended IS NULL", [
+        .Int(ticket)
+        .Text(author.clone())
+    ])?
+    chat.saving.add(db, event, chat.saving.New {
+        author: author.clone()
+        place: core.Place.on(ticket)
+        text: if name.is_empty() { text.clone() } else { "@${chat.tag_of(name)} $text" }
+        tags: if name.is_empty() { [] } else { [(name, false)] }
+        run: if run.is_empty() { .None } else { .Some(run[0].int(0)) }
+    })?
+    chat.waking.is_called(db, event)?
+}
+
+/// A comment on the merge request asks something. It becomes one on the epic, which the dev lead always answers.
+priv fn is_asked_there(db: lite.Db, event: i64, team: chat.Team, given: core.LlmAnswer) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT r.author, r.text, r.news FROM change_request r JOIN llm_question q ON q.comment = r.id WHERE q.id = ?"
+    let said = db.rows(query, [.Int(given.question)])?
+    if said.is_empty() { return }
+    chat.saving.add(db, event, chat.saving.New {
+        author: "${said[0].text(0)} on GitHub"
+        place: core.Place.on(given.ticket)
+        text: said[0].text(1)
+        news: said[0].maybe_int(2)
+    })?
+    chat.waking.wakes_always(db, event, chat.waking.with_fewest_runs(db, team, core.DEV_LEAD)?)?
+}
+
+/// Who was tagged to answer the question that this ticket waits for. None: anybody with the role that is asked.
+pub fn asked(db: lite.Db, team: chat.Team, ticket: i64) -> Option<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let there = db.rows("SELECT q.id, q.asked FROM ticket t JOIN result q ON q.id = t.question WHERE t.id = ?", [.Int(ticket)])?
+    if there.is_empty() { return .None }
+    let question = there[0].int(0)
+    let last = db.rows("SELECT id, by_role, to_role FROM passed_on WHERE question = ? ORDER BY id DESC LIMIT 1", [.Int(question)])?
+    let role = if last.is_empty() { there[0].text(1) } else { last[0].text(2) }
+    let called: Vec<chat.Member> = []
+    if !last.is_empty() && last[0].text(1) == core.OWNER {
+        if last_tags(db, team, question, last[0].int(0))? is .Some(found) { called = found.1.clone() }
+    } else {
+        let message = if last.is_empty() { question } else { last[0].int(0) }
+        for row in db.rows("SELECT employee FROM chat_tag WHERE message = ?", [.Int(message)])? {
+            if team.named(row.text(0)) is .Some(member) { called.push(member) }
+        }
+    }
+    for member in called { if member.role == role { return .Some(member.name.clone()) } }
+    .None
+}
+
+// ---- you pass it on -------------------------------------------------------------------------------------------------
+
+/// You were asked, and a model has found no answer in what you wrote. Then it's for whom you tagged there.
+///
+/// But not when that is who asked: it's a question back, and a session answers that.
+priv fn pass_on_by_tag(db: lite.Db, event: i64, team: chat.Team, given: core.LlmAnswer) needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    if !given.answers.any({ one => one.0 == "answered" }) || given.answers.any({ one => one.1 }) { return }
+    let f = store.facts.load(db, given.ticket, [])?
+    let its = db.rows("SELECT visit, about FROM llm_question WHERE id = ?", [.Int(given.question)])?
+    let is_this = !its.is_empty() && its[0].int(0) == f.ticket.visit && its[0].int(1) == f.about
+    let waits = f.ticket.state == .Blocked && !f.ticket.is_blocked_by("needs-approval")
+    let .Some(question) = f.question else { return }
+    if !is_this || !waits || question.asked != .Some(core.OWNER.clone()) { return }
+    let .Some((message, called)) = last_tags(db, team, question.id, event)? else { return }
+    let asker = db.rows("SELECT employee FROM result WHERE id = ?", [.Int(question.id)])?[0].maybe_text(0)
+    if called.any({ member => asker == .Some(member.name.clone()) }) { return }
+    let to = called[0]
+    let text = db.rows("SELECT text FROM chat_message WHERE id = ?", [.Int(message)])?[0].text(0)
+    core.handin.pass_on(db, event, given.ticket, to.role, text)?
+    // answering it is the ticket's work now, also what the other messages say that were decided with this one
+    let before = decided_before(db, given.ticket, question.id, f.about)?
+    for (number, _) in yours(db, question.id, event)? {
+        if number <= before { continue }
+        db.change("UPDATE chat_wake SET dropped = ? WHERE message = ? AND employee = ?", [.Int(event), .Int(number), .Text(to.name.clone())])?
+    }
+}
+
+/// The last message that a model decided on before it was asked about this one. 0: none.
+///
+/// An answer that came after your next message was too late, so that one was decided together with the next.
+priv fn decided_before(db: lite.Db, ticket: i64, question: i64, about: i64) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("""
+        SELECT coalesce(max(q.about), 0) FROM llm_question q JOIN llm_answer a ON a.question = q.id
+        WHERE q.ticket = ?1 AND q.about < ?2 AND a.id < (SELECT min(id) FROM result WHERE question = ?3 AND id > q.about)
+        """, [.Int(ticket), .Int(about), .Int(question)])?[0].int(0)
+}
+
+/// The last message in which you tagged employees since you were asked this, and whom, in the order of its text.
+priv fn last_tags(
+    db: lite.Db
+    team: chat.Team
+    question: i64
+    before: i64
+) -> Option<(i64, Vec<chat.Member>)> needs { lite.Sqlite } fails { lite.Refused } {
+    for (number, text) in yours(db, question, before)? {
+        let called: Vec<chat.Member> = []
+        for tag in chat.text.tags(text) { if team.tagged(tag) is .Some(member) { called.push(member) } }
+        if !called.is_empty() { return .Some((number, called)) }
+    }
+    .None
+}
+
+/// What you wrote since you were asked this, with its number, the last one first.
+priv fn yours(db: lite.Db, question: i64, before: i64) -> Vec<(i64, str)> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT m.id, m.text FROM result r JOIN chat_message m ON m.id = r.id
+        WHERE r.question = ?1 AND r.role = ?2 AND r.id < ?3
+          AND r.id > coalesce((SELECT max(id) FROM passed_on WHERE question = ?1 AND id < ?3), 0)
+        ORDER BY r.id DESC
+        """, [.Int(question), .Text(core.OWNER.clone()), .Int(before)])?
+    [(row.int(0), row.text(1)) for row in rows]
+}

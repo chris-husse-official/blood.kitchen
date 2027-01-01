@@ -1,0 +1,320 @@
+/// Git repositories behind a web server that wants a token, as GitHub has them, and behind a stand-in for `ssh`.
+namespace tests.project
+
+/// What the server does from now on, and what it was asked.
+pub struct Answers {
+    /// The only token that it takes.
+    pub token: str
+    /// The number of its answer to everything. 0: it ends the connection without one.
+    pub fails: Option<u16> = .None
+    /// The text of such an answer, which Git passes on.
+    pub says: str = ""
+    /// The same, once the first question was answered.
+    pub uploads_fail: Option<u16> = .None
+    /// The same, only for Git LFS.
+    pub files_fail: Option<u16> = .None
+    /// The same, only where the content of its files goes to and comes from.
+    pub stores_fail: Option<u16> = .None
+    /// A token that has ended once the first question was answered.
+    pub refuses_uploads_of: str = ""
+    /// The tokens that came, also wrong ones.
+    pub given: Vec<str> = []
+    /// Each verb and address.
+    pub asked: Vec<str> = []
+}
+
+@derive(Copy)
+pub struct Told { priv raw: u64, priv turn: sys.Turn }
+
+pub struct Server { pub folder: str, pub url: str, pub told: Told }
+
+pub fn Told.does(t: Told, how: (mut Answers) -> ()) needs { sys.Linux } {
+    t.turn.take()
+    defer t.turn.give()
+    std.hot.with_box_mut<Answers, ()>(t.raw, { (mut it: Answers) -> () => how(mut it) })
+}
+
+pub fn Told.now(t: Told) -> Answers needs { sys.Linux } {
+    t.turn.take()
+    defer t.turn.give()
+    std.hot.with_box<Answers, Answers>(t.raw, { it => it.clone() })
+}
+
+/// The repository there, as its owner sees it.
+pub fn Server.git(s: Server, words: Vec<str>) -> str needs { Needed } { git_in("${s.folder}/shop.git", words) }
+
+pub fn Server.access(s: Server) -> repo.Access { repo.Access { url: "${s.url}/shop.git", service: s.url.clone(), sign_in: "swarmcafe login github" } }
+
+/// While it's there, it only answers in `answers`, which has to run beside the test:
+///
+///     let service = Service.open(folder, "a-token")?
+///     defer service.close()
+///     scope {
+///         let answers = fork { service.answers() }
+///         defer answers.cancel()
+pub struct Service { priv listener: i32, priv variables: Vec<(str, str)>, pub server: Server }
+
+/// All repositories in the folder can be read and pushed to.
+pub fn Service.open(folder: str, token: str) -> Service needs { sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Net } fails { std.sys.IoError } { Service.having(folder, token, plain())? }
+
+/// `variables`: of its Git. A thread can't ask for those of the test.
+pub fn Service.having(folder: str, token: str, variables: Vec<(str, str)>) -> Service needs { sys.Linux, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    sys.make_folders(folder)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let told = Told { raw: std.hot.box_new_shared(Answers { token: token.clone() }), turn: sys.Turn.new() }
+    Service { listener: std.os.into_raw(move listener), variables: variables.clone(), server: Server { folder: folder.clone(), url: "http://127.0.0.1:$port", told } }
+}
+
+pub fn Service.close(s: Service) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(s.listener)) }
+
+/// Until it's cancelled. Git LFS asks for several files at once.
+pub fn Service.answers(s: Service) needs { std.sys.Net, repo.Here, std.tasks.Tasks } {
+    std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7], { _ => s.serves() })
+}
+
+priv fn Service.serves(s: Service) needs { std.sys.Net, repo.Here } {
+    let listener = std.os.from_raw(s.listener)
+    defer { let _ = std.os.into_raw(move listener) } // the others still listen there
+    while !std.tasks.scope_cancelled() {
+        let asks = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        // whoever has asked can be gone already
+        let _ = try answers(asks, s.server, s.variables)
+        std.sys.Net.close_quiet(move asks)
+    }
+}
+
+/// The head of a question, without the first line's version.
+priv struct Asked { verb: str, address: str, headers: Vec<(str, str)>, body: Vec<u8> }
+
+priv fn Asked.header(a: Asked, name: str) -> str {
+    for one in a.headers { if one.0 == name { return one.1.clone() } }
+    ""
+}
+
+priv fn asked(fd: std.os.Fd) -> Option<Asked> needs { std.sys.Net } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    let end = std.bytes.of_str("\r\n\r\n")
+    let at = 0u64
+    while true {
+        at = std.bytes.find(all.view_of(), 0, all.len(), end)
+        if at < all.len() { break }
+        if std.sys.Net.recv(fd, mut all)? == 0 { return .None }
+    }
+    let first: Vec<str> = []
+    let headers: Vec<(str, str)> = []
+    for line in std.text.from_utf8_lossy(all.view_of()[0..at]).split("\r\n") {
+        if first.is_empty() {
+            for word in line.split(" ") { first.push(word.clone()) }
+        } else if (try line.find(": ")) is .Ok(colon) { headers.push((line[0..colon].lower(), line[colon + 2..line.len()].clone())) }
+    }
+    let it = Asked { verb: first[0].clone(), address: first[1].clone(), headers, body: [] }
+    if it.header("expect") == "100-continue" { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
+    let from = at + 4
+    if it.header("transfer-encoding") == "chunked" {
+        while true {
+            let line = std.bytes.find(all.view_of(), from, all.len(), std.bytes.of_str("\r\n"))
+            if line >= all.len() {
+                if std.sys.Net.recv(fd, mut all)? == 0 { return .None }
+                continue
+            }
+            let size = hexadecimal(all.view_of()[from..line])
+            while all.len() < line + 2 + size + 2 { if std.sys.Net.recv(fd, mut all)? == 0 { return .None } }
+            it.body.append_move(all.view_of()[line + 2..line + 2 + size].to_vec())
+            from = line + 2 + size + 2
+            if size == 0 { break }
+        }
+    } else {
+        let size = it.header("content-length").parse_u64() ?? 0
+        while all.len() < from + size { if std.sys.Net.recv(fd, mut all)? == 0 { return .None } }
+        it.body = all.view_of()[from..from + size].to_vec()
+    }
+    .Some(it)
+}
+
+priv fn hexadecimal(digits: [u8]) -> u64 {
+    let n = 0u64
+    for d in digits { n = n * 16 + if d >= '0' && d <= '9' { d - '0' } else { (d | 32) - 'a' + 10 }.to_u64() }
+    n
+}
+
+priv fn says(fd: std.os.Fd, status: str, headers: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))?
+    if body.len() > 0 { std.sys.Net.send(fd, body)? }
+}
+
+priv fn answers(fd: std.os.Fd, server: Server, variables: Vec<(str, str)>) needs { std.sys.Net, repo.Here } fails { std.sys.IoError } {
+    let .Some(it) = asked(fd)? else { return }
+    server.told.does({ (mut a: Answers) -> () => a.asked.push("${it.verb} ${it.address}") })
+    let now = server.told.now()
+    let files = it.address.contains("/info/lfs/")
+    let fails = if it.verb == "POST" && now.uploads_fail.is_some() { now.uploads_fail } else { now.fails }
+    if files && now.files_fail.is_some() { fails = now.files_fail }
+    if it.address.contains("/info/lfs/objects/") && !it.address.contains("/batch") && now.stores_fail.is_some() { fails = now.stores_fail }
+    if fails is .Some(number) {
+        if number == 0 { return }
+        let kind = if now.says.starts_with("{") { "application/json" } else { "text/plain" }
+        says(fd, "$number No", "Content-Type: $kind\r\n", std.bytes.of_str(now.says))?
+        return
+    }
+    let password = password_in(it.header("authorization"))
+    if password != "" { server.told.does({ (mut a: Answers) -> () => a.given.push(password.clone()) }) }
+    if password != now.token {
+        says(fd, "401 Who are you", "WWW-Authenticate: Basic realm=\"GitHub\"\r\n", [])?
+        return
+    }
+    if it.verb == "POST" && now.refuses_uploads_of == password {
+        says(fd, "401 Who are you", "", [])?
+        return
+    }
+    if files { files_of(fd, server, it)? } else { git_says(fd, server, it, variables)? }
+}
+
+priv fn password_in(header: str) -> str {
+    let given = header.strip_prefix("Basic ") ?? ""
+    let all = std.enc.base64_decode_vec(std.bytes.of_str(given), .Standard) ?? []
+    let said = std.text.from_utf8_lossy(all)
+    if (try said.find(":")) is .Ok(at) { said[at + 1..said.len()].clone() } else { "" }
+}
+
+/// What Git's own program for web servers says.
+priv fn git_says(fd: std.os.Fd, server: Server, it: Asked, variables: Vec<(str, str)>) needs { std.sys.Net, repo.Here } fails { std.sys.IoError } {
+    let mark = it.address.find("?") ?? it.address.len()
+    let all = variables.clone()
+    all.append_move([
+        ("GIT_PROJECT_ROOT", server.folder.clone())
+        ("GIT_HTTP_EXPORT_ALL", "1")
+        ("GIT_PROTOCOL", it.header("git-protocol"))
+        ("PATH_INFO", it.address[0..mark].clone())
+        ("QUERY_STRING", if mark < it.address.len() { it.address[mark + 1..it.address.len()].clone() } else { "" })
+        ("REQUEST_METHOD", it.verb.clone())
+        ("CONTENT_TYPE", it.header("content-type"))
+        ("CONTENT_LENGTH", "${it.body.len()}")
+        ("HTTP_CONTENT_ENCODING", it.header("content-encoding"))
+        ("REMOTE_USER", "swarm") // else nobody may push
+    ])
+    let done = ran(sys.Command { words: ["git", "http-backend"], variables: all, input: .Bytes(it.body.clone()) })
+    let at = std.bytes.find(done.out, 0, done.out.len(), std.bytes.of_str("\r\n\r\n"))
+    if at >= done.out.len() {
+        says(fd, "500 No answer", "", done.errors)?
+        return
+    }
+    let status = "200 OK"
+    let headers = ""
+    for line in std.text.from_utf8_lossy(done.out[0..at]).split("\r\n") {
+        if (try line.strip_prefix("Status: ")) is .Ok(said) { status = said.clone() } else { headers = "$headers$line\r\n" }
+    }
+    says(fd, status, headers, done.out[at + 4..done.out.len()])?
+}
+
+/// Where Git LFS keeps a file, here and in every repository.
+pub fn file_of(repository: str, oid: str) -> str { "$repository/lfs/objects/${oid[0..2]}/${oid[2..4]}/$oid" }
+
+pub fn oid_of(content: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(content)) }
+
+/// What a server of Git LFS says, which also keeps the files itself.
+priv fn files_of(fd: std.os.Fd, server: Server, it: Asked) needs { std.sys.Net, repo.Here } fails { std.sys.IoError } {
+    let mark = it.address.find("?") ?? it.address.len()
+    let path = it.address[0..mark].clone()
+    let at = path.find("/info/lfs/objects/") ?? 0
+    let repository = "${server.folder}${path[0..at]}"
+    let what = path[at + 18..path.len()].clone()
+    if what != "batch" {
+        let file = file_of(repository, what)
+        if it.verb == "GET" {
+            says(fd, "200 OK", "", sys.read(file)?)?
+            return
+        }
+        assert oid_of(it.body) == what
+        sys.make_folders(sys.parts(file).0)?
+        sys.write(file, it.body)?
+        says(fd, "200 OK", "", [])?
+        return
+    }
+    let asked = std.json.Value.parse_bytes(it.body) catch { std.json.Bad { .. } => return }
+    let operation = said_in(asked, "operation")
+    let objects: Vec<str> = []
+    if asked.get_view("objects") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(one) = all.at_view(i) else { continue }
+            let oid = said_in(one, "oid")
+            let size = if one.get_view("size") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+            let is_there = sys.exists(file_of(repository, oid))
+            let answer = if operation == "download" && !is_there {
+                ", \"error\": {\"code\": 404, \"message\": \"Object does not exist\"}"
+            } else if operation == "download" || !is_there {
+                let to = "${server.url}${path[0..at]}/info/lfs/objects/$oid?signed=a-secret"
+                ", \"authenticated\": true, \"actions\": {\"$operation\": {\"href\": \"$to\", \"header\": {\"Authorization\": \"${it.header("authorization")}\"}}}"
+            } else { "" }
+            objects.push("{\"oid\": \"$oid\", \"size\": $size$answer}")
+        }
+    }
+    let body = "{\"transfer\": \"basic\", \"objects\": [${std.text.join(objects, ", ")}]}"
+    says(fd, "200 OK", "Content-Type: application/vnd.git-lfs+json\r\n", std.bytes.of_str(body))?
+}
+
+priv fn said_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(it) { it.as_str() ?? "" } else { "" } }
+
+/// Hands out these one after the other, and the last one again and again. Which were refused is noted.
+pub layer Hands(tokens: u64, refused: u64): repo.Tokens {
+    fn token(_access: repo.Access) -> str fails { repo.Failed } {
+        let first = texts_in(tokens)[0].clone()
+        std.hot.with_box_mut<Vec<str>, ()>(tokens, { (mut all: Vec<str>) -> () => if all.len() > 1 { let _ = all.remove(0) ?? "" } })
+        first
+    }
+    fn forget(_access: repo.Access, token: str) -> () {
+        std.hot.with_box_mut<Vec<str>, ()>(refused, { (mut all: Vec<str>) -> () => all.push(token.clone()) })
+    }
+}
+
+/// The server takes another token from the moment on in which this one is given back.
+pub layer Changes(refused: u64, told: Told): repo.Tokens {
+    fn token(_access: repo.Access) -> str fails { repo.Failed } { if texts_in(refused).is_empty() { "the-right-token" } else { "a-new-one" } }
+    fn forget(_access: repo.Access, token: str) -> () {
+        std.hot.with_box_mut<Vec<str>, ()>(refused, { (mut all: Vec<str>) -> () => all.push(token.clone()) })
+        std.hot.with_box_mut<Answers, ()>(told.raw, { (mut a: Answers) -> () => a.token = "a-new-one" })
+    }
+}
+
+pub fn texts(all: Vec<str>) -> u64 { std.hot.box_new_shared<Vec<str>>(all.clone()) }
+
+pub fn texts_in(raw: u64) -> Vec<str> { std.hot.with_box<Vec<str>, Vec<str>>(raw, { all => all.clone() }) }
+
+/// All that was heard of whether the remote answers: nothing when it did, or what was wrong.
+pub layer Hears(heard: u64): repo.Heard {
+    fn noted(_address: str, wrong: Option<repo.Failed>) -> () {
+        let what = match wrong {
+            .None => "answers"
+            .Some(repo.Failed.Unreachable { .. }) => "away"
+            .Some(_) => "refused"
+        }
+        std.hot.with_box_mut<Vec<str>, ()>(heard, { (mut all: Vec<str>) -> () => all.push(what.clone()) })
+    }
+}
+
+// ---- programs in place of others ------------------------------------------------------------------------------------
+
+/// A program that anybody can run.
+pub fn program(path: str, text: str) needs { std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    write(sys.parts(path).0, [(sys.parts(path).1, text.clone())])?
+    sys.change_mode(path, 0o755)?
+}
+
+/// With these variables, of which an empty one isn't there.
+pub fn changed(all: Vec<(str, str)>) -> std.sys.EnvPatch {
+    let patch = std.sys.EnvPatch.new()
+    for one in all { patch = if one.1.is_empty() { patch.unset(one.0) } else { patch.set(one.0, one.1) ?? std.sys.EnvPatch.new() } }
+    patch
+}
+
+/// The `PATH` with this folder before all others.
+pub fn before_others(folder: str) -> std.sys.EnvPatch needs { std.sys.Env } { changed([("PATH", "$folder:${std.sys.Env.var("PATH") ?? ""}")]) }
+
+/// A stand-in for `ssh` in this folder: it runs what it's asked for on this machine, as a server would that lets you in.
+/// `first`: what it does before that. Its words are in `ssh-log`, one call in each line, and what is only on the server is
+/// in `on-the-server`.
+pub fn ssh(folder: str, first: str) needs { std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    let runs = "for last; do :; done\nPATH=\"$folder/on-the-server:$$PATH\"\nexport PATH\nexec sh -c \"$$last\"\n"
+    program("$folder/ssh", "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$folder/ssh-log'\n$first\n$runs")?
+}

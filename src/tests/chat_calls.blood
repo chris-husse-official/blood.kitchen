@@ -1,0 +1,257 @@
+/// When a model is asked who has to wake up, and about what.
+namespace tests.chat
+
+fn Talk.next_call(mut t: Talk) -> chat.Call needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    t.call()? ?? fail core.not_allowed("nothing waits for a call")
+}
+
+test "[R5.1-3] calls: your message takes the collected ones along" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.a_call(.HandedIn, [])?
+        let _ = t.says(CODER, "#dev", "The cache is in")?
+        let there = t.next_call()?
+        assert there.not_before == from_now(60) && !there.by_you
+        let _ = t.you("#general", "Is it slow?")?
+        let with_yours = t.next_call()?
+        assert with_yours.by_you && with_yours.not_before.is_none() && with_yours.messages.len() == 2
+    }
+}
+
+/// Untagged messages of employees over several threads, with a call whenever one may start.
+test "calls: 200 messages in ten minutes are at most ten calls" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let threads: Vec<i64> = []
+        for i in 0..8 { threads.push(t.says(CODER, "#dev", "Thread $i")?) }
+        let _ = t.a_call(.HandedIn, [])?
+        passes(60)
+        let calls: i64 = 0
+        for i in 0u64..200 {
+            let _ = t.says(if i % 2 == 0 { CODER } else { LEAD }, "${threads[i % 8]}", "Message $i")?
+            if i == 99 { t.starts_again()? }
+            if t.call()? is .Some(there) {
+                let is_due = if there.not_before is .Some(at) { at.ns <= std.sys.Clock.wall().ns } else { true }
+                if is_due {
+                    let _ = t.a_call(.HandedIn, [])?
+                    calls += 1
+                }
+            }
+            passes(3)
+        }
+        assert calls >= 9 && calls <= 10
+    }
+}
+
+test "calls: no call when nothing waits" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        assert t.call()?.is_none()
+        assert t.why(.StartsCall) == "no message waits for a call"
+        let _ = t.a_call(.HandedIn, [])?
+        passes(300)
+        assert t.call()?.is_none()
+    }
+}
+
+test "calls: what a call chose wakes up" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.you("#general", "Why SQLite?")?
+        let other = t.says(CODER, "#dev", "The cache is in")?
+        let run = t.a_call(.HandedIn, [(message, [LEAD.clone(), LEAD.clone()])])?
+        let .Some(there) = t.waits(LEAD)? else { fail core.not_allowed("nobody") }
+        assert there.by_you && there.must.is_empty() // it may stay silent
+        assert numbers(there.messages) == [message, other]
+        assert t.awake()? == [LEAD]
+        assert t.messages("$message")?[0].woken == [LEAD]
+        assert t.all("SELECT message, run FROM chat_called")? == ["$message|$run", "$other|$run"]
+        assert t.all("SELECT why, call FROM chat_wake")? == ["model|$run"]
+    }
+}
+
+test "calls: what a call says has to fit" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.you("#general", "Why SQLite?")?
+        let run = t.call_starts()?
+        let its = ending("end", run, .HandedIn)
+        let wrong: Vec<(Option<Vec<(i64, Vec<str>)>>, str)> = [
+            (.None, "whom it chose")
+            (.Some([]), "every message")
+            (.Some([(message, []), (999, [])]), "every message")
+            (.Some([(message, ["Bob"])]), "no employee Bob")
+        ]
+        for one in wrong { assert t.why(.EndsCall(run, its.clone(), one.0.clone())).contains(one.1) }
+        let nobody: Vec<(i64, Vec<str>)> = [(message, [])]
+        assert t.why(.EndsCall(run + 1, its.clone(), .Some(nobody.clone()))).contains("another run")
+        assert t.why(.EndsSession(run, its.clone())).contains("is a call")
+        assert t.why(.HandsCore(.RunEnded(its.clone()))).contains("is ended as such") // the core doesn't know what belongs to its end
+        let other = t.says(QA, "#general", "It's tested")?
+        let mine = t.says(CODER, "#dev", "Hello")?
+        for _ in 0..2 { t.ch.end_call(mut t.c, run, its, .Some(nobody.clone()))? } // it comes twice after a crash
+        let last = t.call_starts()?
+        let own: Vec<(i64, Vec<str>)> = [(other, []), (mine, [CODER.clone()])]
+        assert t.why(.EndsCall(last, ending("last", last, .HandedIn), .Some(own))).contains("its own message")
+    }
+}
+
+test "calls: the same call twice is one" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#general", "Hello")?
+        let first = t.ch.start_call(mut t.c, "once", facts())?
+        assert t.ch.start_call(mut t.c, "once", facts())? == first
+    }
+}
+
+test "calls: one call at a time" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#general", "Why SQLite?")?
+        let run = t.call_starts()?
+        let later = t.you("#general", "And why not Postgres?")?
+        assert t.call()?.is_none()
+        assert t.why(.StartsCall) == "call $run is still going on"
+        t.call_ends(run, .HandedIn, [])?
+        let there = t.next_call()?
+        assert there.not_before.is_none() && numbers(there.messages) == [later]
+    }
+}
+
+test "calls: a failed call is tried again" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#general", "Why SQLite?")?
+        for minutes in [1i64, 5] {
+            let _ = t.a_call(.Failed, [])?
+            let there = t.next_call()?
+            assert there.not_before == from_now(60 * minutes) && there.by_you
+            passes(60 * minutes)
+        }
+        let _ = t.a_call(.Failed, [])?
+        passes(86400)
+        assert t.call()?.is_none()
+        let _ = t.says(CODER, "#dev", "The cache is in")? // something new
+        let there = t.next_call()?
+        assert there.messages.len() == 2
+        let .Some(at) = there.not_before else { fail core.not_allowed("it's at once") }
+        assert at.ns <= std.sys.Clock.wall().ns
+    }
+}
+
+test "calls: a new message of an employee is no reason to hurry a failed call" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#general", "Why SQLite?")?
+        let _ = t.a_call(.Failed, [])?
+        let _ = t.says(CODER, "#dev", "The cache is in")?
+        assert t.next_call()?.not_before == from_now(60)
+        let _ = t.you("#general", "Hello?")? // but one of yours is
+        let there = t.next_call()?
+        assert there.not_before.is_none() && there.messages.len() == 3
+    }
+}
+
+test "calls: the next start tries it again" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.you("#general", "Why SQLite?")?
+        for _ in 0..3 {
+            let _ = t.a_call(.Failed, [])?
+            passes(600)
+        }
+        assert t.call()?.is_none()
+        t.starts_again()?
+        assert t.next_call()?.not_before.is_none()
+    }
+}
+
+test "calls: an interrupted call is no try" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.you("#general", "Why SQLite?")?
+        for _ in 0..4 {
+            let _ = t.call_starts()?
+            t.starts_again()?
+            let there = t.next_call()?
+            assert there.not_before.is_none() && numbers(there.messages) == [message]
+        }
+    }
+}
+
+test "calls: a restart doesn't shorten the minute" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.a_call(.HandedIn, [])?
+        passes(20)
+        t.starts_again()?
+        let _ = t.says(CODER, "#dev", "The cache is in")?
+        assert t.next_call()?.not_before == from_now(40)
+    }
+}
+
+/// Since the clock was put back. It's asked all the time, and that doesn't move it.
+fn Talk.waits_a_minute(mut t: Talk) needs { lite.Sqlite, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let until = from_now(60)
+    for _ in 0..6 {
+        assert t.next_call()?.not_before == until
+        passes(10)
+    }
+    let _ = t.you("#general", "Is it slow?")?
+    assert t.next_call()?.not_before.is_none()
+}
+
+test "calls: a clock that was put back delays at most a minute" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.says(CODER, "#dev", "The cache is in")?
+        let _ = t.a_call(.HandedIn, [])?
+        t.is_put_back()?
+        let _ = t.says(PM, "#general", "Good morning")?
+        t.waits_a_minute()?
+    }
+}
+
+test "calls: a clock that was put back delays a failed one at most a minute" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let _ = t.says(CODER, "#dev", "The cache is in")?
+        let _ = t.a_call(.Failed, [])?
+        t.is_put_back()?
+        t.waits_a_minute()?
+    }
+}
+
+/// They are settled without a call, and the next one doesn't wait for that.
+test "calls: messages for which nobody can wake up" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let message = t.says(CODER, "#dev", "The cache is in")?
+        assert t.why(.PassesOver([message])).is_empty()
+        assert t.call()?.is_none() && t.awake()?.is_empty()
+        let _ = t.says(CODER, "#dev", "The import too")?
+        assert t.next_call()?.not_before.is_none()
+        assert t.why(.PassesOver([message])).contains("waits for no call")
+    }
+}

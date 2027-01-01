@@ -1,0 +1,505 @@
+/// What the workflow looks at, and what it answers. These are plain values, so nothing here reads a database or a clock.
+namespace flow
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Level { Epic, Story, Task }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum State {
+    Backlog
+    Ready
+    InProgress
+    ProductReview
+    CodeReview
+    QaReview
+    Ci
+    Release
+    Blocked
+    Done
+    Cancelled
+}
+
+/// What is done in a task. All but `Work` belong to the epic, and are only done while it's released.
+@derive(Copy, Eq, Show, Hash)
+pub enum Kind { Work, Merge, Wait, Change }
+
+/// Who approves the merge of an epic.
+@derive(Copy, Eq, Show, Hash)
+pub enum Approval { Nobody, Owner, MergeRequest }
+
+/// How much somebody wants changed on the merge request.
+@derive(Copy, Eq, Show, Hash)
+pub enum Size { Small, Unclear, Large }
+
+/// The repository with what every other one is tested with.
+pub const GATES: str = "gates"
+
+/// As it's saved and shown.
+pub fn Level.word(l: Level) -> str {
+    match l {
+        .Epic => "epic"
+        .Story => "story"
+        .Task => "task"
+    }
+}
+
+/// As it's saved and shown.
+pub fn State.word(s: State) -> str {
+    match s {
+        .Backlog => "backlog"
+        .Ready => "ready"
+        .InProgress => "in_progress"
+        .ProductReview => "product_review"
+        .CodeReview => "code_review"
+        .QaReview => "qa_review"
+        .Ci => "ci"
+        .Release => "release"
+        .Blocked => "blocked"
+        .Done => "done"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// As it's saved and shown.
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Work => "work"
+        .Merge => "merge"
+        .Wait => "wait"
+        .Change => "change"
+    }
+}
+
+pub fn State.is_final(s: State) -> bool { s is .Done | .Cancelled }
+
+/// Whether a task in it has the epic's worktree.
+pub fn State.is_coding(s: State) -> bool { s is .InProgress | .CodeReview | .QaReview | .Ci | .Release }
+
+// ---- facts ----------------------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Ticket {
+    pub id: i64
+    pub level: Level
+    pub parent: Option<i64> = .None
+    pub epic: i64
+    pub state: State
+    pub came_from: Option<State> = .None
+    /// The transition that blocked it.
+    pub blocked_by: Option<str> = .None
+    pub question: Option<i64> = .None
+    pub visit: i64
+    /// The last one that moved it.
+    pub step: i64
+    /// The step that brought it where it is. Going to Blocked and coming back doesn't count.
+    pub entered: i64
+    pub priority: i64 = 0
+    pub from_improvement: bool = false
+    pub approval: Approval = .Nobody
+    pub turn: bool = false
+    pub requires_ci: bool = false
+    pub version: i64
+    /// To its current version.
+    pub agreed: bool = false
+    // like all numbers of tickets, rules and events here, from the lowest to the highest
+    pub rules: Vec<i64> = []
+    pub builds_on: Vec<i64> = []
+    pub covers: Vec<i64> = []
+    pub fixes: Vec<i64> = []
+    /// Only of a task.
+    pub kind: Kind = .Work
+    /// The one a task works in. Empty: the project's first one, or none for one that waits.
+    pub repository: str = ""
+}
+
+/// A blocked ticket is still where it was blocked.
+pub fn Ticket.counts_as(t: Ticket) -> State { t.came_from ?? t.state }
+
+/// Whether it's a task that is only done while its epic is released.
+pub fn Ticket.in_release(t: Ticket) -> bool { t.kind != .Work }
+
+pub fn Ticket.is_blocked_by(t: Ticket, name: str) -> bool {
+    if t.blocked_by is .Some(by) { by == name } else { false }
+}
+
+@derive(Eq, Show)
+pub struct Result {
+    pub id: i64
+    pub kind: str
+    pub version: Option<i64> = .None
+    pub role: Option<str> = .None
+    pub ok: Option<bool> = .None
+    pub sha: Option<str> = .None
+    pub base: Option<str> = .None
+    pub text: Option<str> = .None
+    pub asked: Option<str> = .None
+    pub question: Option<i64> = .None
+    pub place: Option<str> = .None
+    /// At least one of its findings does.
+    pub needs_plan: bool = false
+}
+
+pub fn Result.is_ok(r: Result) -> bool { r.ok ?? false }
+
+pub fn Result.is_from(r: Result, role: str) -> bool {
+    if r.role is .Some(who) { who == role } else { false }
+}
+
+/// An open finding on an epic or a story, that no task fixes yet.
+@derive(Eq, Show)
+pub struct Finding {
+    pub id: i64
+    pub ticket: i64
+    pub text: str = ""
+    /// It stands for work that was cancelled, and wasn't found by anyone.
+    pub lost: bool = false
+    /// It's a conflict in protected files that the product manager still has to solve.
+    pub unsolved: bool = false
+    /// None: nobody said which one it's about.
+    pub repository: Option<str> = .None
+}
+
+/// An open review on the merge request that requests changes.
+@derive(Eq, Show)
+pub struct ChangeReview {
+    pub id: i64
+    pub author: str
+    /// Empty when it doesn't say which.
+    pub text: str
+    /// None: nobody has sorted it yet.
+    pub size: Option<Size> = .None
+}
+
+/// What somebody asks for on the merge request, and isn't small. So it's up to you.
+@derive(Eq, Show)
+pub struct WantedChange {
+    pub id: i64
+    pub author: str
+    pub text: str
+    pub size: Size
+    /// It's part of the question that the epic waits for.
+    pub asked: bool = false
+    /// Since when you've agreed to it. The stories change first, and don't say it yet.
+    pub decided: Option<i64> = .None
+    /// None: the epic has only one.
+    pub repository: Option<str> = .None
+}
+
+/// What somebody else did to the epic's branch or merge request, until you've said what should happen.
+@derive(Eq, Show)
+pub struct Interference {
+    pub id: i64
+    /// `commits`, `closed`, `branch_deleted`, or `merged` for one of several repositories.
+    pub what: str
+    pub by: str
+    /// Their titles.
+    pub commits: Vec<str> = []
+    /// It's part of the question that the epic waits for.
+    pub asked: bool = false
+    /// None: the epic has only one.
+    pub repository: Option<str> = .None
+}
+
+/// What the product manager said about the stories, in the review of their epic.
+@derive(Eq, Show)
+pub struct Judgement {
+    pub review: i64
+    /// The tickets with findings.
+    pub found: Vec<i64> = []
+}
+
+/// What makes a ticket stuck, counted since the last answer.
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    /// Failed ones, in the current visit.
+    pub tries: i64 = 0
+    /// Failed tries at the merge that brought a task back.
+    pub merges: i64 = 0
+    /// Failed ones in a row.
+    pub checks: i64 = 0
+    /// Rounds.
+    pub reviews: i64 = 0
+    /// Rounds.
+    pub follow_ups: i64 = 0
+}
+
+/// A comment on the merge request.
+@derive(Eq, Show)
+pub struct Request {
+    pub id: i64
+    pub text: str
+}
+
+/// What is saved about a ticket. The transitions decide on nothing else.
+pub struct Facts {
+    pub ticket: Ticket
+    /// The whole epic, from the lowest number to the highest.
+    pub tickets: Vec<Ticket>
+    /// Of the current visit, oldest first.
+    pub results: Vec<Result> = []
+    /// The one a blocked ticket waits for. `asked` is who has it now.
+    pub question: Option<Result> = .None
+    /// Somebody else was asked it first.
+    pub passed_on: bool = false
+    /// To that question.
+    pub replies: Vec<Result> = []
+    /// Open comments on the merge request, but those in `wanted`.
+    pub requests: Vec<Request> = []
+    /// Those of them that a model has found small already, so they're findings next.
+    pub small: Vec<i64> = []
+    pub reviews: Vec<ChangeReview> = []
+    /// Comments and reviews.
+    pub wanted: Vec<WantedChange> = []
+    pub interference: Vec<Interference> = []
+    /// Who merged the epic.
+    pub merged_by_hand: Option<str> = .None
+    /// The one of an epic in Release, and nobody knows yet how it ended.
+    pub merge_begun: bool = false
+    /// A merge of the epic into main was sent, and nobody knows yet how it ended.
+    pub merging: bool = false
+    /// Of the whole epic.
+    pub findings: Vec<Finding> = []
+    pub judgement: Option<Judgement> = .None
+    /// By who passed it: a role, `ci` or `approval`.
+    pub passed: Map<str, Result> = Map.new()
+    /// The approvals there, if they still count.
+    pub on_merge_request: Option<Result> = .None
+    /// Of a task that merges a repository: what the epic still needs for it.
+    pub missing: Option<str> = .None
+    /// Tickets of the epic that somebody asked to cancel.
+    pub cancelling: Vec<i64> = []
+    /// Blocked tasks whose question is settled.
+    pub answered: Vec<i64> = []
+    /// Of an epic: its blocked tasks that wait for your answer.
+    pub asks_you: Vec<i64> = []
+    /// The role that is working on it.
+    pub worker: Option<str> = .None
+    /// The latest version of main, if we know one.
+    pub main: Option<str> = .None
+    /// Earlier versions of main, from which only the epic's own merges led on.
+    pub tested_too: Vec<str> = []
+    /// The open ones that the dev lead has planned, not the swarm.
+    pub planned_merges: Vec<i64> = []
+    /// The repositories that were merged since the epic last changed them.
+    pub in_main: Vec<str> = []
+    /// Those of them that were merged with everything ready.
+    pub in_order: Vec<str> = []
+    /// Those that its finished tasks changed, and that aren't in main like that. In the order of the alphabet.
+    pub unmerged: Vec<str> = []
+    /// All of which something is in main, also when they were changed again.
+    pub ever_merged: Vec<str> = []
+    /// It's Ready without your yes to its text, since it comes from an import.
+    pub at_once: bool = false
+    /// Another epic that fixes the tests of an import, before anything else starts.
+    pub import_first: Option<i64> = .None
+    /// The newest thing a model could be asked about.
+    pub about: i64 = 0
+    /// When the epic or one of its stories last changed, in Backlog.
+    pub written: i64 = 0
+    /// What a model said about it, in this visit, by the name of the transition.
+    pub answers: Map<str, bool> = Map.new()
+    pub counts: Counts = Counts {}
+}
+
+/// The ticket of the epic with this number. There always is one: a task only builds on others of its epic.
+pub fn Facts.at(f: Facts, id: i64) -> view Ticket {
+    for i in 0..f.tickets.len() {
+        if f.tickets[i].id == id { return f.tickets[i] }
+    }
+    f.ticket
+}
+
+pub fn Facts.epic(f: Facts) -> view Ticket { f.at(f.ticket.epic) }
+
+/// The newest result of this kind in the current visit.
+pub fn Facts.latest(f: Facts, kind: str) -> Option<view Result> {
+    let i = f.results.len()
+    while i > 0 {
+        i -= 1
+        if f.results[i].kind == kind { return .Some(f.results[i]) }
+    }
+    .None
+}
+
+/// The newest review of this role in the current visit.
+pub fn Facts.review_of(f: Facts, role: str) -> Option<view Result> {
+    let i = f.results.len()
+    while i > 0 {
+        i -= 1
+        if f.results[i].kind == "review" && f.results[i].is_from(role) { return .Some(f.results[i]) }
+    }
+    .None
+}
+
+/// Whether something like this went well in the current visit.
+pub fn Facts.has_ok(f: Facts, kind: str) -> bool {
+    for r in f.results { if r.kind == kind && r.is_ok() { return true } }
+    false
+}
+
+/// Whether a part of the epic is merged. From then on it stays in Release until all of it is.
+pub fn Facts.is_half_way(f: Facts) -> bool {
+    for t in f.tickets { if t.level == .Task && t.kind == .Merge && t.state == .Done { return true } }
+    false
+}
+
+/// Whether the epic has release tasks that weren't cancelled.
+pub fn Facts.has_release_tasks(f: Facts) -> bool {
+    for t in f.tickets { if t.level == .Task && t.in_release() && t.state != .Cancelled { return true } }
+    false
+}
+
+/// Whether the first part of the epic is in main, and only the step of its task is missing. That comes first.
+pub fn Facts.is_just_merged(f: Facts) -> bool {
+    if f.ticket.level != .Epic || f.is_half_way() { return false }
+    for t in f.tickets {
+        if t.level == .Task && t.kind == .Merge && t.state != .Cancelled && f.in_order.contains(t.repository) { return true }
+    }
+    false
+}
+
+pub fn Facts.is_all_merged(f: Facts) -> bool {
+    if !f.is_half_way() { return false }
+    for t in f.tickets { if t.level == .Task && !t.state.is_final() { return false } }
+    true
+}
+
+/// Whether everything that a task builds on is done.
+pub fn Facts.is_free(f: Facts, t: Ticket) -> bool {
+    for on in t.builds_on { if f.at(on).state != .Done { return false } }
+    true
+}
+
+/// A change that can be built, also a planned one. The whole suite has to pass after it, so it isn't run now.
+pub fn Facts.next_change(f: Facts) -> Option<i64> {
+    for t in f.tickets {
+        if t.level == .Task && t.kind == .Change && !t.state.is_final() && f.is_free(t) { return .Some(t.id) }
+    }
+    .None
+}
+
+/// A task for what came up half way. Nothing else is merged before it's done, also when it can't be built yet.
+pub fn Facts.open_change(f: Facts) -> Option<i64> {
+    for t in f.tickets {
+        if t.level == .Task && t.kind == .Change && !t.fixes.is_empty() && !t.state.is_final() { return .Some(t.id) }
+    }
+    .None
+}
+
+/// The first review that doesn't say what should change, and whose author hasn't said it in another one.
+pub fn Facts.unexplained(f: Facts) -> Option<view ChangeReview> {
+    for i in 0..f.reviews.len() {
+        let said = false
+        for other in f.reviews { if other.author == f.reviews[i].author && !other.text.is_empty() { said = true } }
+        if !said { return .Some(f.reviews[i]) }
+    }
+    .None
+}
+
+/// The first review that says what should change, when that's small.
+pub fn Facts.requested(f: Facts) -> Option<view ChangeReview> {
+    for i in 0..f.reviews.len() {
+        if !f.reviews[i].text.is_empty() && f.reviews[i].size is .Some(.Small) { return .Some(f.reviews[i]) }
+    }
+    .None
+}
+
+/// The first review of which a model still has to say how much it wants changed.
+pub fn Facts.unsorted(f: Facts) -> Option<view ChangeReview> {
+    for i in 0..f.reviews.len() {
+        if !f.reviews[i].text.is_empty() && f.reviews[i].size.is_none() { return .Some(f.reviews[i]) }
+    }
+    .None
+}
+
+/// The first wanted change that you still have to decide on.
+pub fn Facts.to_decide(f: Facts) -> Option<view WantedChange> {
+    for i in 0..f.wanted.len() { if f.wanted[i].decided.is_none() { return .Some(f.wanted[i]) } }
+    .None
+}
+
+/// The first one that you've agreed to, and the product manager brings into the stories first.
+pub fn Facts.to_write(f: Facts) -> Option<view WantedChange> {
+    for i in 0..f.wanted.len() { if f.wanted[i].decided.is_some() { return .Some(f.wanted[i]) } }
+    .None
+}
+
+/// The question that the work of this visit ended with. After an answer it isn't open any more.
+pub fn Facts.open_question(f: Facts) -> Option<view Result> {
+    let .Some(question) = f.latest("question") else { return .None }
+    if question.id > f.ticket.step { .Some(question) } else { .None }
+}
+
+// ---- what comes of them ---------------------------------------------------------------------------------------------
+
+/// One question about a ticket. None: only a model can say it, and it hasn't yet.
+@derive(Eq, Show)
+pub struct Fact {
+    pub is: Option<bool>
+    pub why: str
+}
+
+/// Whether a transition applies, and why. None: a model has to be asked first.
+@derive(Eq, Show)
+pub struct Answer {
+    pub applies: Option<bool>
+    pub reason: str
+}
+
+/// What a transition changes besides the state. The machine files say what each one means.
+@derive(Copy, Eq, Show, Hash)
+pub enum Effect {
+    Agree
+    StartWork
+    Pass
+    LoseApprovals
+    LoseCi
+    LoseApproval
+    LoseApprovalIfFixed
+    Approve
+    Question
+    FindingFromReply
+    FindingsFromRequests
+    FindingFromTheirs
+    AcceptFindings
+    DropReview
+    CancelBelow
+    CancelOpen
+    PlanMerges
+    PlanChanges
+    Waited
+    EpicChanged
+}
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    To(State)
+    /// The state the ticket came from.
+    WhereItWas
+}
+
+@derive(Eq, Show)
+pub struct Transition {
+    pub name: str
+    pub source: State
+    pub target: Target
+    pub effects: Vec<Effect>
+    pub new_visit: bool
+}
+
+@derive(Eq, Show)
+pub enum Taken {
+    Move(Transition)
+    /// Nothing applies. It says what the ticket waits for.
+    Stays(str)
+    /// The transitions that a model has to decide.
+    Waits(Vec<str>)
+    /// Something is true that the machine files say never is. Nothing moves, and it's a mistake of the swarm.
+    Impossible(str)
+}
+
+/// What a ticket does next, and what each transition that leaves its state answered.
+pub struct Choice {
+    pub taken: Taken
+    pub asked: Vec<(str, Answer)>
+}

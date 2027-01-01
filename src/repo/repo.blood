@@ -1,0 +1,134 @@
+/// Git, worktrees and the branches of epics: everything about the repositories of a project.
+namespace repo
+
+/// Why something didn't happen, in words for people.
+@derive(Eq, Show)
+pub enum Failed {
+    /// Git said no, or something here is wrong.
+    Git { why: str }
+    /// It was given a limit, and was ended then.
+    TookTooLong { why: str }
+    /// Whoever wanted to know it doesn't any more.
+    Stopped { why: str }
+    /// In place of a worktree there is something else, such as a link to another folder. Nothing there is touched.
+    LedAway { why: str }
+    /// The worktree is missing, or it has something else in it than the task it was asked about.
+    NotCheckedOut { why: str }
+    /// The service can't be reached now. It says nothing about the epic.
+    Unreachable { why: str }
+    /// The sign-in doesn't work any more. `why` says which command fixes it, or `fix` has that or a link alone. `damaged`:
+    /// the file with all of them is, which you're told once for all.
+    SignInRefused { why: str, fix: Option<str>, damaged: bool = false }
+    /// A file or a folder here can't be used.
+    Files { why: str }
+}
+
+pub fn Failed.why(f: Failed) -> str {
+    match f {
+        .Git { why } => why.clone()
+        .TookTooLong { why } => why.clone()
+        .Stopped { why } => why.clone()
+        .LedAway { why } => why.clone()
+        .NotCheckedOut { why } => why.clone()
+        .Unreachable { why } => why.clone()
+        .SignInRefused { why, .. } => why.clone()
+        .Files { why } => why.clone()
+    }
+}
+
+/// Whether it's about Git here, and not about a service.
+pub fn Failed.is_of_git(f: Failed) -> bool { f is .Git { .. } | .TookTooLong { .. } | .Stopped { .. } | .LedAway { .. } }
+
+/// It can't be merged as it is, and trying again doesn't change that. `refused`: by the service itself, which can go on
+/// doing so whatever the swarm does.
+@derive(Eq, Show)
+pub struct Blocked { pub why: str, pub refused: bool = false }
+
+/// How the swarm's own Git gets into a repository on GitHub. Any other is reached as your own Git would.
+@derive(Eq, Show)
+pub struct Access {
+    /// Over HTTPS, whatever kind of address the settings have.
+    pub url: str
+    /// The only place that gets the token, since files of a project can name others.
+    pub service: str
+    /// The command that signs in again.
+    pub sign_in: str
+}
+
+/// The tokens for services such as GitHub.
+pub shareable service Tokens default NoTokens {
+    /// It's asked for before everything that reaches a remote.
+    fn token(access: Access) -> str fails { Failed }
+    /// This one was refused, and another one is asked for next.
+    fn forget(access: Access, token: str) -> ()
+}
+
+pub layer NoTokens: Tokens {
+    fn token(access: Access) -> str fails { Failed } { fail Failed.SignInRefused { why: "there is no sign-in for ${access.service}", fix: .None } }
+    fn forget(_access: Access, _token: str) -> () {}
+}
+
+/// Who does what Git is asked for. The tests of the whole swarm have one that does most of it itself, without starting a program.
+pub shareable service Commands default Programs {
+    fn ran(c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped }
+}
+
+/// Git itself.
+pub layer Programs: Commands needs { sys.Processes, sys.Linux, std.sys.Clock } {
+    fn ran(c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } { sys.run(c)? }
+}
+
+/// Hears whether a remote has answered. `.None`: it has.
+pub shareable service Heard default NoneHears { fn noted(address: str, wrong: Option<Failed>) -> () }
+
+pub layer NoneHears: Heard { fn noted(_address: str, _wrong: Option<Failed>) -> () {} }
+
+/// What is known about the commits that the swarm made. It's kept outside of Git, since an imported repository shows nothing
+/// of the swarm. `database`: that of the project.
+pub shareable service Facts default InDatabase {
+    /// Again, it changes nothing. False: something else is known about this commit already.
+    fn add(database: str, repository: str, commit: str, made: store.Made) -> bool fails { Failed }
+    /// It has none of those that the swarm didn't make, or made before facts were kept.
+    fn of(database: str, repository: str, commits: Vec<str>) -> Map<str, store.Made> fails { Failed }
+}
+
+pub layer InDatabase: Facts needs { lite.Sqlite } {
+    fn add(database: str, repository: str, commit: str, made: store.Made) -> bool fails { Failed } {
+        try {
+            let facts = store.CommitFacts.open(database)?
+            defer facts.close()
+            facts.add(repository, commit, made)?
+        } catch { lite.Refused { why, .. } => fail Failed.Files { why: "$database: $why" } }
+    }
+    fn of(database: str, repository: str, commits: Vec<str>) -> Map<str, store.Made> fails { Failed } {
+        try {
+            let facts = store.CommitFacts.open(database)?
+            defer facts.close()
+            facts.of(repository, commits)?
+        } catch { lite.Refused { why, .. } => fail Failed.Files { why: "$database: $why" } }
+    }
+}
+
+/// What a program provides, beside `sys.Machine`.
+pub layer Usual = { NoTokens, NoneHears, InDatabase, Programs }
+
+/// What everything here needs.
+pub bundle Here = { sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock, Commands, Tokens, Heard, Facts }
+
+// ---- small things ---------------------------------------------------------------------------------------------------
+
+/// What went wrong with a file here, in the same kind as all else.
+priv fn files<T>(move done: Result<T, std.sys.IoError>) -> T fails { Failed } {
+    match done {
+        .Ok(it) => it
+        .Err(std.sys.IoError { path, kind }) => fail Failed.Files { why: "$path: $kind" }
+    }
+}
+
+/// A folder that is gone afterwards.
+priv fn in_temporary<T>(git: Git, work: str -> T from {} fails E) -> T needs { Here } fails { Failed, E } {
+    try { sys.in_temporary(sys.temporary(git.variables), work)? } catch {
+        std.sys.IoError { path, kind } => fail Failed.Files { why: "$path: $kind" }
+        _ => ?
+    }
+}

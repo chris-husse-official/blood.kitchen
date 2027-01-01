@@ -1,0 +1,193 @@
+/// Runs of agents and of gates, and the sessions that are halted for a while.
+namespace core.runs
+
+/// After the first failed try, and after each one that follows.
+const PAUSES: [i64; 2] = [1, 5]
+
+/// How long to wait after so many that failed.
+pub fn pause(tries: u64) -> std.time.Duration { std.time.seconds(seconds_after(tries)) }
+
+pub fn seconds_after(tries: u64) -> i64 { 60 * PAUSES[std.num.clamp(tries, 1, 2) - 1] }
+
+/// The moment after this one, or the last one that there is.
+pub fn later(at: std.time.Timestamp, by: std.time.Duration) -> std.time.Timestamp { std.time.add(at, by) ?? at }
+
+// ---- what comes in --------------------------------------------------------------------------------------------------
+
+pub fn start(db: lite.Db, event: i64, given: core.RunStarted) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let who = match (given.work, given.question) {
+        (.Some(work), .None) => for_work(db, given.ticket, work)?
+        (.None, .Some(question)) => {
+            for_question(db, given.ticket, question)?
+            (core.SWARM.clone(), core.SWARM.clone())
+        }
+        _ => fail core.not_allowed("a run is about exactly one of these: a piece of work, or a question for a model")
+    }
+    store.runs.begins(db, event, store.runs.NewRun {
+        work: given.work
+        question: given.question
+        ticket: .Some(given.ticket)
+        role: who.0.clone()
+        employee: who.1.clone()
+        provider: given.provider.clone()
+        model: given.model.clone()
+        effort: given.effort.clone()
+        file: given.file.clone()
+    })?
+    let .Some(before) = given.continues else { return }
+    if store.runs.work_of(db, before)? != .Some(given.work) { fail core.not_allowed("run $before had another work") }
+    goes_on(db, event, before)?
+}
+
+/// Who does it. The same work isn't done twice.
+priv fn for_work(db: lite.Db, ticket: i64, work: i64) -> (str, str) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let there = store.runs.work(db, work, ticket)?
+    if there.is_empty() { fail core.not_allowed("there is no work $work on ticket $ticket") }
+    if there[0].maybe_int(2).is_some() { fail core.not_allowed("work $work has ended") }
+    if store.runs.of_work(db, work)? is .Some(run) { fail core.not_allowed("run $run of work $work is still going on") }
+    (there[0].text(0), there[0].text(1))
+}
+
+/// No employee does it, only a model.
+priv fn for_question(db: lite.Db, ticket: i64, question: i64) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    if store.asked.question(db, question, ticket)?.is_empty() {
+        fail core.not_allowed("there is no question $question for a model on ticket $ticket")
+    }
+    if store.asked.is_answered(db, question)? { fail core.not_allowed("question $question was answered already") }
+    if store.runs.of_question(db, question)? is .Some(run) {
+        fail core.not_allowed("run $run about question $question is still going on")
+    }
+}
+
+/// In another run, or not at all. Nobody else can go on with it then.
+pub fn goes_on(db: lite.Db, event: i64, run: i64) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    if !store.runs.goes_on(db, event, run)? { fail core.not_allowed("run $run isn't halted") }
+}
+
+/// `role` and `employee`: the swarm itself for a call.
+pub fn start_in_chat(
+    db: lite.Db
+    event: i64
+    chat: core.ChatRun
+    given: core.RunFacts
+    role: str
+    employee: str
+) needs { lite.Sqlite } fails { lite.Refused } {
+    store.runs.begins(db, event, store.runs.NewRun {
+        chat: .Some(chat.word())
+        role: role.clone()
+        employee: employee.clone()
+        provider: given.provider.clone()
+        model: given.model.clone()
+        effort: given.effort.clone()
+        file: given.file.clone()
+    })?
+}
+
+/// Gives back what its work ends with, which still has to be handed in for that work.
+///
+/// `chat`: what it has to be. Only the chat knows what else belongs to the end of a call or a session.
+pub fn end(
+    db: lite.Db
+    event: i64
+    given: core.RunEnded
+    chat: Option<core.ChatRun>
+) -> Option<core.Then> needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let run = given.run
+    let there = store.runs.one(db, run, given.ticket)?
+    if there.is_empty() {
+        let where_ = if given.ticket is .Some(ticket) { "on ticket $ticket" } else { "without a ticket" }
+        fail core.not_allowed("there is no run $run $where_")
+    }
+    let its = there[0].maybe_int(0)
+    let kind = there[0].maybe_text(1)
+    let wanted: Option<str> = if chat is .Some(one) { .Some(one.word()) } else { .None }
+    if kind != wanted {
+        let is_one = if kind is .Some(word) { "run $run is a $word" } else { "run $run isn't a ${wanted ?? "None"}" }
+        fail core.not_allowed("$is_one of the chat, and is ended as such")
+    }
+    if there[0].maybe_text(3).is_some() { fail core.not_allowed("run $run has ended already") }
+    store.runs.ends(db, event, run, given.how.word(), given.why, given.cost)?
+    if given.halted is .Some(folder) {
+        if given.how != .Interrupted || given.then.is_some() {
+            fail core.not_allowed("a run that is halted was interrupted, and its work isn't over")
+        }
+        if its.is_none() && kind != .Some("session") { fail core.not_allowed("only the session of an agent can be halted") }
+        store.runs.halts(db, run, there[0].text(2), folder)?
+    }
+    let .Some(then) = given.then else { return .None }
+    let .Some(work) = its else { fail core.not_allowed("run $run has no work that could end") }
+    let (fits, name, ticket, about) = match then {
+        .FailedTry(one) => (given.how == .Failed, "FailedTry", one.ticket, one.work)
+        .Interrupted(one) => (given.how == .Interrupted, "Interrupted", one.ticket, one.work)
+    }
+    if !fits { fail core.not_allowed("$name doesn't fit a run that ended as ${given.how.word()}") }
+    if given.ticket != .Some(ticket) { fail core.not_allowed("what the run ended with is about another ticket") }
+    if about.is_some() && about != its { fail core.not_allowed("what the run ended with is about another work") }
+    .Some(match then {
+        .FailedTry(one) => .FailedTry(core.FailedTry { work: .Some(work), ..one.clone() })
+        .Interrupted(one) => .Interrupted(core.Interrupted { work: .Some(work), ..one.clone() })
+    })
+}
+
+pub fn gate_ended(db: lite.Db, event: i64, given: core.GateEnded) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    if given.run is .Some(run) && store.runs.one(db, run, .Some(given.ticket))?.is_empty() {
+        fail core.not_allowed("there is no run $run on ticket ${given.ticket}")
+    }
+    store.runs.gate_ended(db, event, store.runs.GateRun {
+        ticket: given.ticket
+        run: given.run
+        gate: given.gate.clone()
+        command: given.command.clone()
+        tree: given.tree.clone()
+        ok: given.ok
+        waited: given.waited
+        seconds: given.seconds
+        file: given.file.clone()
+    })?
+}
+
+// ---- what is there --------------------------------------------------------------------------------------------------
+
+/// `ticket`: None: that on all tickets.
+pub fn open_work(db: lite.Db, ticket: Option<i64>) -> Vec<core.Work> needs { lite.Sqlite } fails { lite.Refused } {
+    [core.Work { id: row.int(0), ticket: row.int(1), role: row.text(2), employee: row.text(3) } for row in store.runs.open_work(db, ticket)?]
+}
+
+pub fn open(db: lite.Db) -> Vec<core.Run> needs { lite.Sqlite } fails { lite.Refused } {
+    [core.Run {
+        id: row.int(0)
+        work: row.maybe_int(1)
+        question: row.maybe_int(2)
+        chat: match row.maybe_text(3) ?? "" { "call" => .Some(.Call), "session" => .Some(.Session), _ => .None }
+        ticket: row.maybe_int(4)
+        role: row.text(5)
+        employee: row.text(6)
+        provider: row.text(7)
+        file: row.text(8)
+    } for row in store.runs.open(db)?]
+}
+
+pub fn halted(db: lite.Db) -> Vec<core.Halted> needs { lite.Sqlite } fails { lite.Refused } {
+    [core.Halted {
+        run: row.int(0)
+        work: row.maybe_int(1)
+        ticket: row.maybe_int(2)
+        role: row.text(3)
+        employee: row.text(4)
+        account: row.text(5)
+        file: row.text(6)
+        folder: row.text(7)
+    } for row in store.runs.halted(db)?]
+}
+
+/// The runs about this question for a model that failed. `since`: only those that began after this event.
+pub fn failed(db: lite.Db, question: i64, since: i64) -> Vec<core.Failed> needs { lite.Sqlite } fails { lite.Refused } {
+    [core.Failed { ended: store.times.read(row.text(0)), why: row.text(1) } for row in store.runs.failed(db, question, since)?]
+}
+
+pub fn next_try(failed: Vec<core.Failed>) -> core.NextTry {
+    if failed.is_empty() { return core.NextTry {} }
+    let last = failed[failed.len() - 1].ended
+    core.NextTry { given_up: failed.len() >= core.TRIES, not_before: .Some(later(last, pause(failed.len()))) }
+}

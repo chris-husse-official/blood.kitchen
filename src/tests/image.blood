@@ -1,0 +1,67 @@
+/// What an image is made of, without building it.
+namespace tests.image
+
+priv fn rust() -> projects.settings.Tools {
+    projects.settings.Tools { base: "rust:1-slim", setup: ["apt-get install -y just", "echo \"a \\\"b\\\"\"\necho $$HOME"], caches: [] }
+}
+
+priv fn of(swarm: str, project: str) -> run.Whose { run.Whose { swarm: swarm.clone(), project: if project == "" { .None } else { .Some(project.clone()) } } }
+
+test "the tools of the settings are in the image" {
+    let text = run.image.dockerfile(rust())
+    let from = 0u64
+    let parts: Vec<str> = ["FROM node:", "FROM rust:1-slim\n", "USER root\n"]
+    for line in rust().setup { parts.push("RUN [\"/bin/sh\", \"-ec\", ${std.json.encode(line)}]\n") }
+    parts.push("RUN apt-get update")
+    for part in parts { from += text[from..text.len()].find(part)? + part.len() }
+    // the image is made of this stage, the last one
+    assert !text[from..text.len()].contains("\nFROM ")
+}
+
+test "the versions are pinned" {
+    let text = run.image.dockerfile(rust())
+    for part in ["node:24.24.0-slim", "acpx@0.27.4", "claude-agent-acp@0.119.2", "claude-code@2.1.358"] { assert text.contains(part) }
+}
+
+/// The line of the Dockerfile is run here, in a folder that stands for /opt/swarm/bin.
+@tag("slow")
+test "the command of agents is on the path" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("image") { root =>
+            let found = run.image.dockerfile(rust()).lines().filter { line => line.contains("bin/swarm") && line.contains("printf") }
+            assert found.len() == 1
+            let command = found[0].trim().strip_prefix("&& ")?.replace(" \\", "").replace("/opt/swarm/bin", root)
+            let done = sys.run(sys.Command { words: ["sh", "-c", command], variables: sys.all_variables() })?
+            assert done.code == 0 && sys.read_text(std.path.join(root, "swarm"))? == "#!/bin/sh\nexec ${run.INSIDE} swarm \"$$@\"\n"
+        }?
+    }
+}
+
+/// `run.made` is one text of the program, so another program has another name: it's in what is hashed.
+test "the name changes with what is in it" {
+    let name = run.image.name(of("default", "shop"), rust())
+    assert name == run.image.name(of("default", "shop"), rust())
+    let all = [
+        name
+        run.image.name(of("other", "shop"), rust())
+        run.image.name(of("default", "web"), rust())
+        run.image.name(of("default", ""), rust())
+        run.image.name(of("default", "shop"), projects.settings.Tools { base: "rust:2-slim", ..rust() })
+        run.image.name(of("default", "shop"), projects.settings.Tools { setup: [rust().setup[0].clone()], ..rust() })
+        run.image.name_with(of("default", "shop"), rust(), "another program")
+    ]
+    for i in 0..all.len() { for j in 0..i { assert all[i] != all[j] } }
+    // package folders are mounted, so they aren't part of it
+    assert run.image.name(of("other", "shop"), projects.settings.Tools { caches: [("CARGO_HOME", "cargo")], ..rust() }) == all[1]
+}
+
+test "every namespace can have an image" {
+    for one in ["default", "-a", "_.b", "A".repeat(250)] {
+        let tag = run.image.name(of(one, "shop"), rust()).strip_prefix("swarm-cafe:")?.clone()
+        assert tag.len() <= 128 && std.text.is_ascii(tag) && tag.byte(0) != '-' && tag.byte(0) != '.'
+        for i in 0..tag.len() {
+            let c = tag.byte(i)
+            assert (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        }
+    }
+}

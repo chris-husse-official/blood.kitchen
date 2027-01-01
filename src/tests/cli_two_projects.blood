@@ -1,0 +1,176 @@
+/// The commands with real containers, as somebody uses them one after another. And two projects of one swarm, from the
+/// command that adds each to an epic in its main.
+namespace tests.cli
+
+const LONG: i64 = 600000 // ms, since images are built and the machine is busy
+
+/// Until it's so.
+priv fn waits(t: tests.swarms.There, what: str, is_so: () -> bool from {}) needs { tests.swarms.Needed } {
+    let end = std.sys.Clock.now() + LONG.to_u64() * 1000000
+    while !is_so() {
+        if std.sys.Clock.now() > end { t.has_failed("$what: it didn't happen in time") }
+        run.rests(200)
+    }
+}
+
+/// The same swarm, but another project of it.
+priv fn of(t: tests.swarms.There, name: str) -> tests.swarms.There { tests.swarms.There { home: t.home.of.project(name), ..t.clone() } }
+
+priv fn gate(name: str, folders: Vec<str>) -> str { std.json.encode("set -e\n${std.text.join(["(cd $folder && sh $name.sh)" for folder in folders], "\n")}") }
+
+/// You do, at the command line, while the swarm runs. The agent that imports it finds out how it's tested.
+priv fn adds(y: You, t: tests.swarms.There, name: str, folders: Vec<str>) needs { Needed, tests.swarms.Needed } {
+    let its = tests.real.tools()
+    let setup = std.text.join([std.json.encode(one) for one in its.setup], ", ")
+    let needs_none = std.text.join(["\"$one\": []" for one in folders], ", ")
+    let given = "{\"check\": ${gate("check", folders)}, \"verify\": ${gate("verify", folders)}, \"requirements\": \"Only $name knows this. Found in README.md\", \"needs\": {$needs_none}, \"tools\": {\"base\": \"${its.base}\", \"setup\": [$setup], \"caches\": {\"SCRIPTED\": \"scripted\"}}}"
+    sys.write("${t.root}/agents/script-import-$name", std.bytes.of_str("${tests.detours.gives("import.json", given)}\nswarm try \"$$HOME/import.json\"\n")) ?? ()
+    let words: Vec<str> = ["projects", "add"]
+    for one in folders { words.push("ssh://git@example.com${t.root}/$one#main") }
+    words.append_cloned(["--name", name.clone(), "--namespace", t.home.of.name.clone()])
+    has_all(y.does(words), ["The swarm does it now"])
+}
+
+/// Both have to be there at the same time.
+priv fn meets(t: tests.swarms.There, other: str, me: str) -> str { "touch ${t.root}/agents/$me; while [ ! -e ${t.root}/agents/$other ]; do sleep 0.1; done" }
+
+/// Each with its own files, and nothing of the other.
+priv fn knows_only(t: tests.swarms.There, others: str) needs { tests.swarms.Needed } {
+    let files = t.all("SELECT file FROM run")
+    assert !files.is_empty()
+    for file in files { assert !std.text.join(tests.under.asked_in(file), "").contains(others) }
+    assert t.all("SELECT text FROM result WHERE kind = 'failure'").is_empty()
+}
+
+/// What a coder's first run printed after this.
+priv fn printed_after(t: tests.swarms.There, what: str) -> str needs { tests.swarms.Needed } {
+    let all = tests.under.printed_in(t.one("SELECT file FROM run WHERE role = 'coder' ORDER BY id")).split(what)
+    assert all.len() > 1
+    std.text.join([all[i].clone() for i in 1..all.len()], what)
+}
+
+/// One of them has two repositories. Nothing of one is in the other, or of the swarm in any repository.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 1800000)
+test "[R1.2-1, R2.1-9, R4.3-1, R8.1-1, R9.3-1, R9.3-5] two projects are added and each gets an epic" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has, run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("two") { root =>
+        tests.real.forget_ended()
+        let _ = tests.real.shared()?
+        let whose = tests.real.own()
+        defer tests.real.forget(whose)
+        let t = tests.swarms.there(root, tests.swarms.How { name: whose.swarm.clone(), real: .Some(tests.real.tools()), author: false })?
+        tests.agents.put("$root/agents")?
+        t.home.of.save_sign_in("claude", "a secret")?
+        sys.remove(t.home.settings())?
+        let before: Vec<str> = []
+        for name in ["shop", "api", "web"] {
+            let one = tests.project.Project.new("$root/$name")?
+            one.save([("check.sh", tests.swarms.CHECK), ("verify.sh", tests.swarms.VERIFY)], "a check")?
+            before.push(one.git(["rev-parse", "main"]))
+        }
+        let y = you(root)
+        let its = t.program([])?
+        t.until_said("is running")
+        let _ = y.does(["chat", "write", "#help", "Hello", "--namespace", whose.swarm.clone()])
+        waits(t, "an answer") { t.told().any({ one => one == "Fine" }) }
+        adds(y, t, "velvet", ["shop"])
+        adds(y, t, "pair", ["api", "web"])
+        waits(t, "both are ready") {
+            let said = y.types(["projects", "--namespace", whose.swarm.clone()]).out
+            if said.contains("failed") { t.has_failed(said) }
+            said.contains("velvet: ready") && said.contains("pair: ready")
+        }
+        assert ["shop", "api", "web"].all({ one => before.contains(tests.project.git_in("$root/$one", ["rev-parse", "main"]).trim()) })
+
+        let (velvet, pair) = (of(t, "velvet"), of(t, "pair"))
+        velvet.you("#product", tests.detours.wish("A cart", [("story coder", "${meets(t, "pair", "velvet")}\nls -R /home . | grep web\necho velvet > one\n${tests.swarms.HAND_IN}")]))
+        let first = tests.under.with([("coder", "${meets(t, "velvet", "pair")}\nls -R /home . | grep shop\necho pair > api/one\n${tests.swarms.HAND_IN}")])
+        let second = tests.under.with([("coder", "echo pair > web/one\n${tests.swarms.HAND_IN}")])
+        let plan = tests.detours.plans([
+            "{\"title\": \"Write api\", \"text\": ${std.json.encode(first)}, \"covers\": [1], \"repository\": \"api\"}"
+            "{\"title\": \"Write web\", \"text\": ${std.json.encode(second)}, \"covers\": [1], \"repository\": \"web\"}"
+        ])
+        pair.you("#product", tests.detours.wish("It changes both", [("story dev_lead", plan)]))
+        for one in [velvet.clone(), pair.clone()] {
+            waits(t, "an epic") { !one.all("SELECT 1 FROM ticket").is_empty() }
+            one.you("#1", "Yes")
+        }
+        waits(t, "both are merged") { velvet.state(1) == "done" && pair.state(1) == "done" }
+        waits(t, "nothing runs") { [velvet.clone(), pair.clone()].all({ one => one.all("SELECT 1 FROM run WHERE ended IS NULL").is_empty() }) }
+
+        let i: u64 = 0
+        for (name, what) in [("shop", "velvet"), ("api", "pair"), ("web", "pair")] {
+            let project = tests.project.Project { path: "$root/$name" }
+            assert project.git(["show", "main:one"]) == what
+            assert project.git(["rev-list", "--count", "${before[i]}..main"]) == "1"
+            i += 1
+            assert !std.text.lower(project.git(["log", "--format=%B%an%ae%cn%ce", "main"])).contains("swarm")
+            assert !project.git(["ls-files"]).contains("swarm")
+        }
+        knows_only(velvet, "Only pair knows")
+        knows_only(pair, "Only velvet knows")
+        assert !printed_after(velvet, "grep web").contains("web") && !printed_after(pair, "grep shop").contains("shop")
+        assert its.stops() == 0
+        assert t.said().filter({ line => line.contains("bug") }).is_empty()
+        assert tests.real.containers_of(whose.swarm).is_empty()
+    }? } }
+}
+
+/// In this namespace, with real Docker.
+fn You.types_there(y: You, whose: run.Whose, words: Vec<str>, given: str) -> Ended needs { Needed, tests.swarms.Needed, run.Docker } {
+    let all = words.clone()
+    all.append_cloned(["--namespace", whose.swarm.clone()])
+    provide { tests.real.Sharing(std.path.join(sys.parts(y.root).0, "agents")) } { y.gives_there(all, .Some(given.clone())) }
+}
+
+/// Its image isn't the one that all tests share, so `remove` has one to remove.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 1800000)
+test "the commands from start to end" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has, run.docker.Real(sys.all_variables()) } { std.r#test.with_temp_dir("one") { root =>
+        tests.real.forget_ended()
+        let whose = tests.real.own()
+        defer tests.real.forget(whose)
+        let tools = tests.real.tools()
+        tools.setup.push("true")
+        let t = tests.swarms.there(root, tests.swarms.How { name: whose.swarm.clone(), real: .Some(tools) })?
+        tests.agents.put("$root/agents")?
+        for one in ["scripted", "other"] { t.home.of.remove_sign_ins([one.clone()]) catch { sys.Damaged { .. } => assert false, _ => ? } }
+        let y = you(root)
+        y.s.variables = t.variables.clone()
+        y.s.providers = tests.swarms.providers_at(root, t.home.of)
+        let unready = y.types_there(whose, ["check"], "")
+        assert unready.code == 0 && unready.out.contains("swarmcafe login scripted --namespace ${whose.swarm}")
+        let wrong = y.types_there(whose, ["login", "scripted"], "wrong\n")
+        assert wrong.code == 1 && wrong.err.contains("Authentication required") && t.home.of.sign_in("scripted")?.is_none()
+        let right = y.types_there(whose, ["login", "scripted"], "right\n")
+        assert right.code == 0 && right.err == "" && t.home.of.sign_in("scripted")? == .Some("right")
+        let ready = y.types_there(whose, ["check"], "")
+        std.test.assert_eq_str("all is ready", ready.err, "")
+        assert ready.code == 0
+        has_all(ready.out, ["settings: ready", "Docker: ready", "project: ready", "employees: ready", "whole suite: ready", "sign-in for scripted: ready", "tools: ready"])
+
+        let first = t.program([])?
+        t.you("#product", "I'd like a cart\n\n```script story coder\necho half > half\ntouch \"$$SCRIPTED/begun\"; sleep 1000\nnext run\n${tests.swarms.HAND_IN}\n```")
+        waits(t, "an epic") { !t.all("SELECT 1 FROM ticket").is_empty() }
+        t.you("#1", "Yes")
+        waits(t, "a coder") { sys.exists(std.path.join(t.home.caches(), "scripted/begun")) }
+        assert tests.real.containers_of(whose.swarm).contains("swarm-cafe-${whose.swarm}.shop.coder-1")
+        assert first.stops() == 0 && tests.real.containers_of(whose.swarm).is_empty()
+        let second = t.program([])?
+        waits(t, "it's merged") { t.state(1) == "done" }
+        assert second.stops() == 0 && tests.real.containers_of(whose.swarm).is_empty()
+        assert t.all("SELECT how FROM run WHERE role = 'coder' ORDER BY id") == ["interrupted", "handed_in"]
+        assert t.project.git(["show", "main:half"]) == "half"
+
+        let removed = y.types_there(whose, ["remove"], "")
+        assert removed.code == 0 && removed.out.contains("images: swarm-cafe:") && !sys.exists(t.home.of.folder())
+        for listing in [("ps", "--all"), ("network", "ls"), ("image", "ls"), ("volume", "ls")] {
+            let words: Vec<str> = [listing.0.clone(), listing.1.clone()]
+            words.append_cloned(["--quiet", "--filter=label=${run.docker.LABEL}=${whose.swarm}"])
+            assert tests.real.docker(words) == (0, "")
+        }
+    }? } }
+}

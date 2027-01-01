@@ -1,0 +1,304 @@
+/// `#help`: takes in what you write there, and lets the assistant answer it. It has one session at a time, for all threads.
+///
+/// While the assistant has no account that it could work with, code answers.
+namespace outer.answering
+
+/// One that has begun. `number`: of its run. `limit`: minutes.
+pub struct Session { pub messages: Vec<chat.Message>, pub number: i64, pub account: run.Account, pub file: str, pub limit: i64 }
+
+pub service Answers {
+    /// In any thread. Returns when it's over.
+    fn answer(session: Session, desk: std.sync.Shared<run.Desk>, stop: sys.Stop) -> run.alone.Done
+}
+
+pub bundle Chats = { sys.Linux, lite.Sqlite, std.sys.Clock }
+
+// ---- the chat -------------------------------------------------------------------------------------------------------
+
+/// What you write. Again, it's known already. A secret in it is never saved, and code answers that, also when it was
+/// `taken_out` before.
+/// Gives back why it isn't taken, if it isn't.
+pub fn write(mut o: run.Office, given: chat.Given, taken_out: bool) -> Option<str> needs { Chats } fails { lite.Refused } {
+    try {
+        writes(mut o, given, taken_out)?
+        .None
+    } catch {
+        core.NotAllowed { problems } => .Some(std.text.join(problems, ", and "))
+        store.facts.NoTicket { ticket } => .Some("there is no ticket $ticket")
+        _ => ?
+    }
+}
+
+priv fn writes(mut o: run.Office, given: chat.Given, taken_out: bool) needs { Chats } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let had: Option<chat.Post> = if given is .Post(one) && (taken_out || projects.secrets.looks_like_one(one.text)) { .Some(one.clone()) } else { .None }
+    let .Some(post) = had else {
+        let _ = o.chat.hand_in(mut o.core, given) catch { chat.Newer { .. } => 0, _ => ? } // that is only for sessions
+        return
+    }
+    let (team, now) = (o.chat.team.clone(), store.times.text(std.sys.Clock.wall()))
+    let event = o.core.store.transaction() { db =>
+        if store.given.known(db, post.id)? is .Some(first) { first } else {
+            let clean = projects.help.without_secret(post)
+            let _ = chat.saving.check(db, team, clean)?
+            let event = store.save.new_event(db, now, .Some(post.id.clone()))?
+            chat.saving.add(db, event, chat.saving.New { author: core.HUMAN.clone(), place: post.place.clone(), text: projects.secrets.without(post.text), replaces: post.replaces })? // which wakes nobody
+            event
+        }
+    }?
+    answers(mut o, event, "secret", projects.help.TAKEN_OUT)?
+}
+
+/// Code does it, once for each reason.
+pub fn answers(mut o: run.Office, message: i64, why: str, text: str) needs { Chats } fails { lite.Refused, core.NotAllowed } {
+    let there = chat.reading.place_of(o.core.store.db, message)?
+    let thread: Option<i64> = if there is .Some(place) { place.thread } else { .None }
+    let place = core.Place { channel: .Some(chat.HELP.clone()), thread }
+    o.chat.tell(mut o.core, core.Told { key: "$why $message", text: text.clone(), place: .Some(place), author: chat.ASSISTANT.clone() })?
+}
+
+/// What has to be said here when no account of a provider is connected.
+pub fn none_is_connected(o: run.Office, home: sys.Home, providers: Vec<projects.providers.Provider>, now: std.time.Timestamp) -> Option<str> needs {
+    lite.Sqlite
+    std.sys.Fs
+} fails { lite.Refused } { projects.help.says_that_none_is_connected(home, providers, o.core.store, now) catch { std.sys.IoError { .. } => .None, _ => ? } }
+
+/// Sessions of a killed swarm. What they were about is new again.
+pub fn end_what_was_open(mut o: run.Office) needs { Chats } fails { lite.Refused } { ends_all(mut o) catch { core.NotAllowed { problems } => fail bug(std.text.join(problems, ", and ")), _ => ? } }
+
+/// Whatever this is, it isn't something that you did.
+priv fn bug(why: str) -> lite.Refused { lite.Refused { code: 0, why: "${core.BUG}: $why", name: "" } }
+
+priv fn ends_all(mut o: run.Office) needs { Chats } fails { lite.Refused, core.NotAllowed } {
+    for one in o.core.open_runs()? {
+        o.chat.end_session(mut o.core, one.id, ended(one.id, run.alone.Done { ending: run.interrupted("the swarm was stopped", .Stopped), cost: .None }))?
+    }
+}
+
+pub fn ended(number: i64, done: run.alone.Done) -> core.RunEnded {
+    let why: Option<str> = if done.ending.how == .HandedIn { .None } else { .Some(done.ending.why.clone()) }
+    core.RunEnded { id: "help-$number-ended", run: number, how: done.ending.how, cost: done.cost, why }
+}
+
+// ---- the assistant --------------------------------------------------------------------------------------------------
+
+/// What it answers now, if there is something. Its session has begun then. `assistant`: its model.
+pub fn begins(
+    mut o: run.Office
+    home: sys.Home
+    providers: Vec<projects.providers.Provider>
+    assistant: projects.providers.Model
+    limit: i64
+) -> Option<Session> needs { Chats, projects.accounts.Connected, std.sys.Random, std.sys.Fs } fails { lite.Refused } {
+    begun(mut o, home, providers, assistant, limit) catch {
+        core.NotAllowed { problems } => fail bug(std.text.join(problems, ", and "))
+        store.facts.NoTicket { ticket } => fail bug("there is no ticket $ticket")
+        _ => ?
+    }
+}
+
+priv fn begun(
+    mut o: run.Office
+    home: sys.Home
+    providers: Vec<projects.providers.Provider>
+    assistant: projects.providers.Model
+    limit: i64
+) -> Option<Session> needs { Chats, projects.accounts.Connected, std.sys.Random, std.sys.Fs } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let waits = o.chat.sessions(o.core)?
+    if waits.is_empty() { return .None }
+    let wait = waits[0].clone()
+    if wait.not_before is .Some(when) && when.ns > std.sys.Clock.wall().ns { return .None }
+    let its = projects.accounts.Connected.for_one(assistant) catch {
+        projects.accounts.NotNow { why } => {
+            let (key, text) = projects.help.cannot_answer(home, why)
+            let must = wait.must.clone()
+            must.sort()
+            for message in must { answers(mut o, message, key, text)? }
+            return .None
+        }
+    }
+    let .Some(provider) = projects.providers.named(providers, assistant.provider) else { return .None }
+    let name = outer.requests.random()
+    let file = std.path.join(home.help(), "runs/$name.jsonl")
+    let facts = core.RunFacts { provider: provider.name.clone(), model: assistant.name.clone(), effort: assistant.effort.clone(), file: file.clone() }
+    let number = o.chat.start_session(mut o.core, "help-$name", facts, chat.ASSISTANT, [one.id for one in wait.messages], .None)?
+    .Some(Session { messages: wait.messages.clone(), number, account: run.Account { provider, model: its.model.clone(), secret: its.secret.clone() }, file, limit })
+}
+
+/// Gives back what has to be said here.
+pub fn ends(mut o: run.Office, session: Session, done: run.alone.Done) -> Option<str> needs { Chats } fails { lite.Refused } {
+    has_ended(mut o, session, done) catch {
+        core.NotAllowed { problems } => fail bug(std.text.join(problems, ", and "))
+        store.facts.NoTicket { ticket } => fail bug("there is no ticket $ticket")
+        _ => ?
+    }
+}
+
+priv fn has_ended(mut o: run.Office, session: Session, done: run.alone.Done) -> Option<str> needs { Chats } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    o.chat.end_session(mut o.core, session.number, ended(session.number, done))?
+    if done.ending.how != .Failed { return .None }
+    if o.chat.sessions(o.core)?.is_empty() { // it isn't tried again
+        for message in session.messages {
+            if message.author != core.HUMAN { continue }
+            answers(mut o, message.id, "not answered", "I couldn't answer this: ${done.ending.why}. To try it again, write something new here, or start the swarm again.")?
+        }
+    }
+    .Some("the assistant couldn't answer: ${done.ending.why}. ${session.file} has everything")
+}
+
+// ---- its session ----------------------------------------------------------------------------------------------------
+
+/// The folder with all that it sees of any files.
+pub fn docs(home: sys.Home) -> str { std.path.join(home.help(), "documentation") }
+
+/// Puts the documentation there. What was there before is taken away.
+pub fn writes_docs(home: sys.Home) needs { sys.Linux, sys.Points, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = docs(home)
+    if sys.exists(folder) { sys.remove(folder)? }
+    for page in roles.made.pages() {
+        let file = std.path.join(folder, page.0)
+        sys.make_folders(sys.parts(file).0)?
+        sys.write(file, std.bytes.of_str(page.1))?
+    }
+}
+
+/// Its container.
+pub fn lives(home: sys.Home) -> run.ThinkerAt {
+    run.ThinkerAt {
+        whose: run.Whose { swarm: home.name.clone() }
+        name: chat.ASSISTANT.clone()
+        folder: std.path.join(home.help(), "agent")
+        caches: std.path.join(home.trials(), "cache")
+        tools: projects.settings.usual_tools()
+        sees: [run.Mount { source: docs(home) }]
+    }
+}
+
+pub bundle Needs = {
+    run.Docker, projects.accounts.Connected, projects.adding.Online, outer.wishes.Window, lite.Sqlite, sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock
+    std.tasks.Tasks
+}
+
+/// `at`: its container, which stays for the next session.
+pub layer Answers.Real(looks: outer.looking.Looks, move at: std.sync.Shared<run.Thinker>): Answers needs { Needs } {
+    let there: std.sync.Shared<run.Thinker> = move at
+    defer outer.requests.let_go(move there)
+    fn answer(session: Session, desk: std.sync.Shared<run.Desk>, stop: sys.Stop) -> run.alone.Done { answered(looks, there, session, desk, stop) }
+}
+
+priv fn answered(looks: outer.looking.Looks, at: std.sync.Shared<run.Thinker>, session: Session, desk: std.sync.Shared<run.Desk>, stop: sys.Stop) -> run.alone.Done needs { Needs } {
+    let home = looks.home.clone()
+    let work = run.alone.Work { folder: docs(home), account: session.account.clone(), file: session.file.clone(), limit: session.limit, kept: home.help_halted() }
+    let assists = roles.assistant.Assists.new(session.messages, session.number, docs(home))
+    let share = std.sync.Shared.share(desk)
+    let done = provide { projects.adding.Reach.Online(looks.until(stop).network), roles.assistant.Knows.Loop, run.alone.Role.Assistant(move assists, move share) } {
+        std.sync.Shared.with(at) { lives => try run.alone.works(work, lives, stop) }
+    }
+    match done {
+        .Ok(its) => its.clone()
+        .Err(e) => run.alone.Done { ending: run.failed("${e.path}: ${e.kind}"), cost: .None }
+    }
+}
+
+layer run.alone.Role.Assistant(move assists: roles.assistant.Assists, move given: std.sync.Shared<run.Desk>): run.alone.Role needs {
+    roles.assistant.Knows
+    sys.Linux
+    lite.Sqlite
+    std.sys.Clock
+    std.sys.Fs
+} {
+    let its: std.sync.Mutex<roles.assistant.Assists> = std.sync.Mutex.new(move assists)
+    let desk: std.sync.Shared<run.Desk> = move given
+    defer outer.loop.let_go(move desk)
+    fn name() -> str { chat.ASSISTANT.clone() }
+    fn commands() -> Vec<str> { roles.assistant.commands() }
+    fn request() -> str fails { run.alone.Broke } { asked_in(its, desk)? }
+    fn again() -> str { if (try asked_in(its, desk)) is .Ok(text) { text.clone() } else { "" } }
+    fn stopped() -> run.alone.Stops fails { run.alone.Broke } {
+        match stops_in(its, desk)? {
+            .Reminded(text) => .GoesOn(text.clone())
+            .Ends(ending) => .Ends(ending.clone())
+        }
+    }
+    fn command(verb: str, words: Vec<str>, _files: Vec<(str, str)>) -> run.channel.Reply fails { run.Refused, run.Misused, run.alone.Broke } {
+        does_in(its, desk, verb, words)?
+    }
+    fn waited() -> i64 { 0 }
+}
+
+priv fn asked_in(its: std.sync.Mutex<roles.assistant.Assists>, desk: std.sync.Shared<run.Desk>) -> str needs { sys.Linux, lite.Sqlite } fails { run.alone.Broke } {
+    let a = its.with { mut a => a.clone() }
+    std.sync.Shared.with(desk) { d => try asked(a, d) }?
+}
+
+priv fn stops_in(its: std.sync.Mutex<roles.assistant.Assists>, desk: std.sync.Shared<run.Desk>) -> roles.Stops needs { sys.Linux, lite.Sqlite } fails { run.alone.Broke } {
+    std.sync.Shared.with(desk) { d => its.with { mut a => try stops(mut a, d) } }?
+}
+
+priv fn does_in(its: std.sync.Mutex<roles.assistant.Assists>, desk: std.sync.Shared<run.Desk>, verb: str, words: Vec<str>) -> run.channel.Reply needs {
+    roles.assistant.Knows
+    sys.Linux
+    lite.Sqlite
+    std.sys.Clock
+} fails { run.alone.Broke } { std.sync.Shared.with(desk) { d => its.with { mut a => try does(mut a, d, verb, words) } }? }
+
+priv fn asked(a: roles.assistant.Assists, desk: run.Desk) -> str needs { sys.Linux, lite.Sqlite } fails { run.alone.Broke } {
+    a.request(desk) catch {
+        lite.Refused { why, .. } => fail run.alone.Broke { why }
+        core.NotAllowed { problems } => fail run.alone.Broke { why: std.text.join(problems, ", and ") }
+        store.facts.NoTicket { ticket } => fail run.alone.Broke { why: "there is no ticket $ticket" }
+    }
+}
+
+priv fn stops(mut a: roles.assistant.Assists, desk: run.Desk) -> roles.Stops needs { sys.Linux, lite.Sqlite } fails { run.alone.Broke } {
+    a.stopped(desk) catch { lite.Refused { why, .. } => fail run.alone.Broke { why } }
+}
+
+priv fn does(mut a: roles.assistant.Assists, desk: run.Desk, verb: str, words: Vec<str>) -> run.channel.Reply needs {
+    roles.assistant.Knows
+    sys.Linux
+    lite.Sqlite
+    std.sys.Clock
+} fails { run.alone.Broke } {
+    a.command(desk, verb, words) catch {
+        run.Refused { problems, usage } => roles.shared.no(run.Refused { problems, usage }.said())
+        run.Misused { usage } => roles.shared.no(usage)
+        lite.Refused { why, .. } => fail run.alone.Broke { why }
+        store.facts.NoTicket { ticket } => fail run.alone.Broke { why: "there is no ticket $ticket" }
+    }
+}
+
+/// Its commands ask the loop.
+layer roles.assistant.Knows.Loop: roles.assistant.Knows needs { outer.wishes.Window, projects.adding.Reach } {
+    fn projects() -> str { said(outer.wishes.Window.ask(.Projects)) }
+    fn accounts() -> str { said(outer.wishes.Window.ask(.Accounts)) }
+    fn add(asked: Vec<projects.adding.Asked>, name: Option<str>, to: Option<str>) -> run.channel.Reply { adds(asked, name, to) }
+    fn adopt(project: str, repository: Option<str>) -> run.channel.Reply {
+        match outer.wishes.Window.ask(.Adopt { project: project.clone(), repository: repository.clone() }) {
+            .Epic(epic) => roles.shared.ok(projects.commands.says_adopted(epic, project))
+            other => roles.shared.no("Nothing is begun. ${said(other)}.")
+        }
+    }
+}
+
+priv fn said(answer: outer.wishes.Answer) -> str { match answer { .Said(text) | .No(text) => text.clone(), _ => "" } }
+
+/// The remotes are asked in the thread of the command, so nobody else waits for them.
+priv fn adds(asked: Vec<projects.adding.Asked>, name: Option<str>, to: Option<str>) -> run.channel.Reply needs { outer.wishes.Window, projects.adding.Reach } {
+    let known: Vec<projects.adding.Known> = match outer.wishes.Window.ask(.Known) {
+        .Known(all) => all.clone()
+        other => return roles.shared.no("Nothing is added. ${said(other)}")
+    }
+    let found = projects.adding.try_out(asked, known) catch { cannot => return roles.shared.no("Nothing is added. ${cannot.said()}") }
+    let its = found.requirements()
+    let required = if its.is_empty() { "" } else { " $its" }
+    if to is .Some(project) {
+        return match outer.wishes.Window.ask(.Extended { to: project.clone(), found: found.repositories.clone() }) {
+            .Named(names) => roles.shared.ok("${run.commands.listed(names)} will be in the project $project. $project works on as before until the swarm knows how all is checked, and says so here.$required")
+            other => roles.shared.no("Nothing is added. ${said(other)}")
+        }
+    }
+    match outer.wishes.Window.ask(.Added { found: found.repositories.clone(), name: name.clone() }) {
+        .Said(project) => roles.shared.ok("The project $project is added. The swarm finds out now how it's checked, which can take a while, and says here how that went.$required")
+        other => roles.shared.no("Nothing is added. ${said(other)}")
+    }
+}

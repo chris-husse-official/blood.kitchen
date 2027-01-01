@@ -1,0 +1,331 @@
+/// The settings are a Git repository of the swarm, with a folder for each project. It's on this machine.
+///
+/// The swarm commits every change of it, and what you change there by hand. An epic of an imported project can change the
+/// project's gates, which are a part of it. So the gates are like one more repository of the project (`Gates`).
+namespace repo
+
+/// Its branch.
+pub const SETTINGS_MAIN: str = "main"
+pub const BY_HAND: str = "What was changed by hand"
+/// Git's mode of a symbolic link.
+pub const SYMLINK: str = "120000"
+/// The folder of a project's gates in the settings, and the name of their repository in the project.
+pub const GATES: str = "gates"
+priv const COMING_SETTINGS: str = "refs/coming/settings" // what is fetched, until the gates are taken out of it
+priv const PUTTING: str = "refs/swarm/putting" // in the settings: the commit whose files are being written there
+priv const LANDED: str = "refs/swarm/landed" // in the copy of the gates: what an epic made of them last
+priv const PUSHED_LAST: str = "refs/swarm/pushed" // in the settings: what the remote got last
+priv const LONGEST_MS: u64 = 60000 // that the remote may take
+
+/// The epics of several projects can change their gates at the same moment.
+priv fn changing() -> sys.Turn needs { sys.Linux } { sys.Turn.of_all(1) }
+
+/// `mode`: as Git has it.
+@derive(Eq, Show)
+pub struct File { pub name: str, pub mode: str, pub data: Vec<u8> }
+
+pub struct SettingsRepository {
+    priv folder: str
+    priv repo: str
+    priv git: Git
+    priv remote: Option<Central>
+}
+
+/// `backup`: the address of its remote, which you name. `access`: for one on GitHub. `person`: who the commits are from.
+pub fn SettingsRepository.new(folder: str, backup: Option<str>, access: Option<Access>, person: Option<Person>) -> SettingsRepository needs { sys.Linux, std.sys.Env } {
+    let repo = std.path.join(folder, ".git")
+    let remote: Option<Central> = if backup is .Some(address) {
+        let its = GitOptions { access: access.clone(), limit: .Some(LONGEST_MS) }
+        Option.Some(Central.new(repo, address, SETTINGS_MAIN, "", its, sys.Turn.new(), Memory.new()))
+    } else { .None }
+    SettingsRepository { folder: folder.clone(), git: Git.new(repo, GitOptions { person: person.clone() }), repo, remote }
+}
+
+/// Everything that is different now, also what was changed by hand. None: nothing is.
+pub fn SettingsRepository.commit(s: SettingsRepository, what: str) -> Option<str> needs { Here } fails { Failed } {
+    changing().take()
+    defer changing().give()
+    if !sys.exists(s.repo) { let _ = s.here(["init", "--quiet", "--template=", "--initial-branch=$SETTINGS_MAIN"])? }
+    s.finish()?
+    let _ = s.here(["add", "--all"])?
+    if s.here(["status", "--porcelain"])?.is_empty() { return .None }
+    let _ = s.here(["commit", "--quiet", "--no-verify", "--no-gpg-sign", "-m", what.clone()])?
+    .Some(s.here(["rev-parse", "HEAD"])?)
+}
+
+/// The last commit. None: there is none yet.
+pub fn SettingsRepository.now(s: SettingsRepository) -> Option<str> needs { Here } fails { Failed } { if sys.exists(s.repo) { s.git.commit("HEAD")? } else { .None } }
+
+/// The last commit that the remote got from here.
+pub fn SettingsRepository.pushed(s: SettingsRepository) -> Option<str> needs { Here } fails { Failed } { if sys.exists(s.repo) { s.git.commit(PUSHED_LAST)? } else { .None } }
+
+/// The content of this folder in that commit, such as `HEAD`. None: it isn't there.
+pub fn SettingsRepository.tree(s: SettingsRepository, part: str, at: str) -> Option<str> needs { Here } fails { Failed } { s.git.found("$at:$part")? }
+
+/// What that commit has in this folder. Nothing, when the commit is gone.
+pub fn SettingsRepository.files(s: SettingsRepository, part: str, at: str) -> Vec<File> needs { Here } fails { Failed } {
+    if !sys.exists(s.repo) { return [] }
+    if s.tree(part, at)? is .Some(tree) { files_of(s.git, tree)? } else { [] }
+}
+
+/// At the end of this file, which can be a new one, in a commit of its own.
+pub fn SettingsRepository.add_line(s: SettingsRepository, part: str, name: str, line: str, what: str) needs { Here } fails { Failed } {
+    s.change(part, what, { before =>
+        let all: Vec<File> = []
+        let is_there = false
+        for file in before {
+            if file.name == name {
+                is_there = true
+                let end = file.data.len()
+                while end > 0 && file.data[end - 1] == '\n' { end -= 1 }
+                let data = file.data.view_of()[0..end].to_vec()
+                data.append_copy(std.bytes.of_str("\n$line\n"))
+                all.push(File { name: name.clone(), mode: "100644", data })
+            } else { all.push(file.clone()) }
+        }
+        if !is_there { all.push(File { name: name.clone(), mode: "100644", data: std.bytes.of_str("$line\n") }) }
+        all
+    })?
+}
+
+/// This folder gets the files that `how` makes of those that it has, in a commit of its own. The swarm changes no settings
+/// in between.
+pub fn SettingsRepository.change(s: SettingsRepository, part: str, what: str, how: Vec<File> -> Vec<File> from {}) needs { Here } fails { Failed } {
+    changing().take()
+    defer changing().give()
+    let _ = s.commit(BY_HAND)?
+    let before = s.files(part, "HEAD")?
+    let after = how(before)
+    if !are_same(before, after) { s.put(part, after, what)? }
+}
+
+priv fn are_same(one: Vec<File>, other: Vec<File>) -> bool { one.len() == other.len() && one.all { file => file_in(other, file.name) == .Some(file.clone()) } }
+
+priv fn file_in(all: Vec<File>, name: str) -> Option<File> {
+    for file in all { if file.name == name { return .Some(file.clone()) } }
+    .None
+}
+
+/// This folder has exactly these files afterwards, in a commit of its own. What isn't committed has to be before that.
+/// After a crash, the next `commit` finishes it, so nobody takes a half of it for a change by hand.
+pub fn SettingsRepository.put(s: SettingsRepository, part: str, its: Vec<File>, what: str) needs { Here } fails { Failed } {
+    changing().take()
+    defer changing().give()
+    let index = std.path.join(s.repo, "index-of-the-swarm")
+    let _ = s.git.with(["read-tree", "HEAD"], index: index.clone())?
+    let _ = s.git.with(["rm", "-r", "--quiet", "--cached", "--ignore-unmatch", "--", part.clone()], index: index.clone())?
+    let lines: Vec<u8> = []
+    for file in its {
+        let blob = text(s.git.with(["hash-object", "-w", "--stdin"], input: file.data.clone())?)
+        lines.append_copy(sys.bytes_of("${file.mode} $blob\t$part/${file.name}\0"))
+    }
+    let _ = s.git.with(["update-index", "-z", "--index-info"], input: lines, index: index.clone())?
+    let tree = text(s.git.with(["write-tree"], index: index.clone())?)
+    files(try sys.remove_file(index))?
+    let commit = text(s.git.with(["commit-tree", tree, "-p", "HEAD"], input: std.bytes.of_str(what))?)
+    let _ = s.git.run(["update-ref", PUTTING, commit])?
+    s.finish()?
+}
+
+/// This folder is gone afterwards, also what Git ignores there. Its history stays. It can be done again.
+pub fn SettingsRepository.remove(s: SettingsRepository, part: str, what: str) needs { Here } fails { Failed } {
+    if part.is_empty() || part == "." || part == ".." || part.contains("/") { fail Failed.Files { why: "$part isn't a folder of the settings" } }
+    let folder = std.path.join(s.folder, part)
+    changing().take()
+    defer changing().give()
+    let _ = s.commit(BY_HAND)?
+    if s.now()?.is_some() && s.tree(part, "HEAD")?.is_some() {
+        make_writable(folder)? // else Git can't remove what is in a read-only folder
+        // what Git ignores goes first: once the folder's .gitignore is gone, the next commit would have it
+        let _ = s.here(["clean", "--quiet", "-ffdx", "--", part.clone()])?
+        s.put(part, [], what)?
+    }
+    if sys.exists(folder) { files(try sys.remove(folder))? }
+}
+
+/// Writes the files of the commit that `put` has made. What you've changed in one of them meanwhile stays.
+priv fn SettingsRepository.finish(s: SettingsRepository) needs { Here } fails { Failed } {
+    let .Some(commit) = s.git.commit(PUTTING)? else { return }
+    let before = s.git.commit("$PUTTING^")?
+    if s.git.commit("HEAD")? == before {
+        let old = files_of(s.git, before ?? "")?
+        let new = files_of(s.git, commit)?
+        for file in old {
+            let path = std.path.join(s.folder, file.name)
+            if file_in(new, file.name).is_none() && file_at(path, file.name)? == .Some(file.clone()) {
+                files(try sys.remove_file(path))?
+                remove_empty(sys.parts(path).0, s.folder)?
+            }
+        }
+        for file in new {
+            let path = std.path.join(s.folder, file.name)
+            let was = file_in(old, file.name)
+            if was != .Some(file.clone()) && file_at(path, file.name)? == was { write_file(path, file)? }
+        }
+        let _ = s.git.run(["update-ref", "HEAD", commit])?
+        let _ = s.here(["reset", "--quiet"])? // only what Git thinks is there
+    }
+    let _ = s.git.run(["update-ref", "-d", PUTTING])?
+}
+
+/// Of the remote, as you've named it.
+pub fn SettingsRepository.address(s: SettingsRepository) -> Option<str> { if s.remote is .Some(its) { .Some(its.project.clone()) } else { .None } }
+
+/// What went wrong, for people. It stops nothing, and can be done again. Without a remote, there is nothing to do. What
+/// others have pushed there is never overwritten.
+pub fn SettingsRepository.push(s: SettingsRepository) -> Option<str> needs { Here } fails { Failed } {
+    let .Some(remote) = s.remote else { return .None }
+    let there = remote.project
+    let now = s.now()? ?? ""
+    try {
+        let _ = remote.reach(["push", "--quiet", "--", there.clone(), "$now:refs/heads/$SETTINGS_MAIN"])?
+        let _ = s.git.run(["update-ref", PUSHED_LAST, now])?
+        .None
+    } catch {
+        Failed.Unreachable { why } | Failed.SignInRefused { why, .. } => .Some("The settings couldn't be pushed. $why")
+        Failed.Git { why } => {
+            if has_one(why, ["[rejected]", "(fetch first)", "(non-fast-forward)"]) {
+                let how = "`git pull --rebase $there $SETTINGS_MAIN` in ${s.folder} brings both together"
+                .Some("The settings' remote has other commits, so nothing was pushed or overwritten. $how")
+            } else { .Some("The settings couldn't be pushed to $there: ${in_one_line(why)}") }
+        }
+        _ => ?
+    }
+}
+
+/// Git in the folder itself, which isn't one of the swarm's worktrees.
+priv fn SettingsRepository.here(s: SettingsRepository, words: Vec<str>) -> str needs { Here } fails { Failed } { text(s.git.with(words, inside: s.folder.clone())?) }
+
+/// All files of a commit or a tree, by their names.
+pub fn files_of(git: Git, version: str) -> Vec<File> needs { Here } fails { Failed } {
+    let found: Vec<File> = []
+    for line in names(git.run(["ls-tree", "-r", "-z", "--full-tree", version.clone()])?) {
+        let about = words_in(first_of(line, "\t"))
+        if about.len() == 3 { found.push(File { name: after_tab(line), mode: about[0].clone(), data: git.run(["cat-file", "blob", about[2].clone()])? }) }
+    }
+    found
+}
+
+/// As Git would see it. None: no file is there.
+priv fn file_at(path: str, name: str) -> Option<File> needs { sys.Linux, std.sys.Fs } fails { Failed } {
+    match sys.kind(path) {
+        .Link => .Some(File { name: name.clone(), mode: SYMLINK, data: sys.bytes_of(files(try sys.read_link(path))?) })
+        .File => {
+            let mode = if files(try sys.there(path))?.mode & 0o100 != 0 { "100755" } else { "100644" }
+            .Some(File { name: name.clone(), mode, data: files(try sys.read(path))? })
+        }
+        _ => .None
+    }
+}
+
+/// All of it or nothing.
+priv fn write_file(path: str, file: File) needs { Here } fails { Failed } {
+    if file.mode != SYMLINK { return files(try sys.write_whole(path, file.data, if file.mode == "100755" { 0o755 } else { 0o644 }))? }
+    let folder = sys.parts(path)
+    files(try sys.make_folders(folder.0))?
+    let beside = sys.beside(folder.0, folder.1)
+    files(try sys.make_link(sys.text_of(file.data), beside))?
+    files(try sys.move_to(beside, path))?
+}
+
+priv fn remove_empty(folder: str, until: str) needs { sys.Linux, std.sys.Fs } fails { Failed } {
+    let one = folder.clone()
+    while one != until && files(try sys.names_in(one))?.is_empty() {
+        files(try sys.remove_empty_folder(one))?
+        one = sys.parts(one).0
+    }
+}
+
+/// Its folders, but nothing behind a link.
+priv fn make_writable(folder: str) needs { sys.Linux, std.sys.Fs } fails { Failed } {
+    if !sys.is_folder(folder) { return }
+    files(try sys.change_mode(folder, files(try sys.there(folder))?.mode | 0o700))?
+    for name in files(try sys.names_in(folder))? { make_writable(std.path.join(folder, name))? }
+}
+
+// ---- the gates of a project -----------------------------------------------------------------------------------------
+
+/// The settings that they are in, and the name of the project.
+pub struct GatesOf { settings: SettingsRepository, project: str }
+
+/// The central copy of a project's gates, whose files are those of its folder `gates` in the settings.
+///
+/// Its commits have nothing else of the settings, so neither has the worktree in an epic's folder, which agents see. The
+/// copy itself had to fetch all of them, with those of other projects. So no container may have it.
+pub fn gates_of(repo: str, settings: str, project: str, prefix: str, person: Option<Person>, lock: sys.Turn, memory: Memory) -> Central needs { sys.Linux, std.sys.Env } {
+    let there = Central.new(repo, settings, SETTINGS_MAIN, prefix, GitOptions { person: person.clone() }, lock, memory)
+    Central { gates: .Some(GatesOf { settings: SettingsRepository.new(settings, .None, .None, person), project: project.clone() }), ..there }
+}
+
+/// The gates in the settings become those of this commit, but only while they are still what it was tested with. It can be
+/// done again. The rest of the settings stays as it is.
+pub fn Central.land_gates(c: Central, gates: GatesOf, commit: str, tested: str) -> Option<Blocked> needs { Here } fails { Failed } {
+    if c.lands_gates(gates, commit, tested) catch {
+        Failed.Git { why } => fail Failed.Git { why: c.only_about_its_own(gates, why) }
+        Failed.Files { why } => {
+            let its = c.only_about_its_own(gates, why)
+            fail if its == why { Failed.Files { why: why.clone() } } else { Failed.Git { why: its } }
+        }
+        _ => ?
+    } { return .None }
+    c.sync()?
+    .Some(Blocked { why: "the gates in the settings aren't at $tested any more" })
+}
+
+priv fn Central.lands_gates(c: Central, gates: GatesOf, commit: str, tested: str) -> bool needs { Here } fails { Failed } {
+    c.fetching.take()
+    defer c.fetching.give()
+    changing().take()
+    defer changing().give()
+    let part = "${gates.project}/$GATES"
+    let _ = gates.settings.commit(BY_HAND)?
+    let now = gates.settings.tree(part, "HEAD")?
+    let wanted = c.tree(commit)?
+    if c.commit(LANDED)? != .Some(commit.clone()) || now != .Some(wanted.clone()) {
+        if c.commit(c.main)? != .Some(tested.clone()) || now != .Some(c.tree(tested)?) { return false }
+        c.sets(LANDED, commit)?
+        gates.settings.put(part, files_of(c.git, commit)?, c.message(commit)?)?
+    }
+    c.follow_gates(wanted)?
+    true
+}
+
+/// What goes wrong is written on the epic, where its agents read it. The settings have those of all projects, and an error
+/// about another one would name it.
+priv fn Central.only_about_its_own(c: Central, gates: GatesOf, why: str) -> str needs { sys.Linux, std.sys.Fs } {
+    let is_about_another = false
+    for name in (sys.names_in(c.project) ?? []) {
+        if name == gates.project || name == ".git" || !sys.is_folder(std.path.join(c.project, name)) { continue }
+        let all = std.bytes.of_str(why)
+        for at in 0..all.len() {
+            if why.matches_at(at, "$name/") && (at == 0 || !is_in_word(all[at - 1]) && all[at - 1] != '-') { is_about_another = true }
+        }
+    }
+    if !is_about_another { return why.clone() }
+    "the settings in ${c.project} can't be changed. Something there that isn't this project's is in the way, and `git status` in that folder names it"
+}
+
+/// Main gets one more commit when the gates have changed in what is committed there.
+pub fn Central.sync_gates(c: Central, gates: GatesOf) needs { Here } fails { Failed } {
+    c.make_ready()?
+    c.fetching.take()
+    defer c.fetching.give()
+    let _ = c.git.run(["fetch", "--quiet", "--no-tags", "--", c.project.clone(), "+HEAD:$COMING_SETTINGS"])?
+    // it can have none yet
+    let tree = if c.git.found("$COMING_SETTINGS:${gates.project}/$GATES")? is .Some(there) { there } else { c.git.says(["mktree"])? }
+    c.follow_gates(tree)?
+    c.drop(COMING_SETTINGS)?
+}
+
+/// Main has this content afterwards: that of an epic which was killed right after it was merged, or yours.
+priv fn Central.follow_gates(c: Central, tree: str) needs { Here } fails { Failed } {
+    let next = ""
+    let parents: Vec<str> = []
+    if c.commit(c.main)? is .Some(now) {
+        parents.push(now.clone())
+        if c.commit(LANDED)? is .Some(landed) && landed != now && c.tree(landed)? == tree && c.contains(landed, now)? { next = landed }
+        if next.is_empty() && c.tree(now)? == tree { return }
+    }
+    if next.is_empty() { next = c.commit_tree(tree, parents, "The gates as the settings have them\n", "swarm", .None)? }
+    c.sets(c.main, next)?
+}

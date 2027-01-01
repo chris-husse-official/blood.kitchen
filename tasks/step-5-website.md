@@ -15,7 +15,7 @@
 - **The installation**, with the finished website in it.
 - **Removing `swarmcafe tickets`**, since the board and the ticket's page show all that it shows.
 - **Removing `swarmcafe projects`**, since you add, archive and delete your projects on the website. What its commands do is
-  behind functions that the website uses too (`src/swarm_cafe/projects/commands.py`).
+  behind functions that the website uses too (`src/projects/commands.blood`).
 - **Removing the commands of `swarmcafe chat`**, which only stood in for the website. `swarmcafe tell` is gone since step 4.
 
 The layout is the prototype's (`web/ui` on `prototype/spike/prototype`), in its dark theme only. The code is new, and

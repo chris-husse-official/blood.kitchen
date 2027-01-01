@@ -1,0 +1,159 @@
+/// What you can do with your projects and accounts. The commands use it, and so will the website. All of it works while
+/// the swarm runs and while it doesn't.
+namespace projects.commands
+
+pub const FINDS_OUT: str = "The swarm finds out how it's checked, which can take a while, and says in #help how that went"
+
+pub struct Yours { pub home: sys.Home, pub providers: Vec<projects.providers.Provider> }
+
+pub bundle Asks = { projects.Here, std.sys.Random, projects.adding.Reach }
+
+priv fn no(why: str) -> projects.Refusal { projects.Refusal { why: why.clone() } }
+
+/// What the swarm knows of each project. Nothing before its first start.
+pub fn Yours.saved(y: Yours) -> Vec<store.swarm.Known> needs { projects.stores.Files } fails { projects.Refusal } {
+    let there = projects.stores.shared_one(y.home).reading()?
+    if move there is .Some(its) {
+        defer its.close()
+        store.swarm.projects(its.db) catch { lite.Refused { why, .. } => fail no("${y.home.shared_database()} can't be read: $why") }
+    } else { [] }
+}
+
+/// What you've asked for and isn't done yet.
+pub fn Yours.coming(y: Yours) -> Vec<projects.orders.Order> needs { std.sys.Fs } fails { projects.Refusal } {
+    let all = projects.orders.waiting(y.home) catch {
+        projects.letters.NoLetter { why } => fail no(why)
+        std.sys.IoError { path, kind } => fail no("$path can't be read: $kind")
+    }
+    [one.order.clone() for one in all]
+}
+
+pub fn Yours.register(y: Yours) -> projects.register.Register needs { projects.stores.Files } fails { projects.Refusal } {
+    let coming = y.coming()? // first, as the swarm saves what it has done before it removes the order
+    projects.register.Register.now(y.home, y.providers, y.saved()?, coming) catch {
+        std.sys.IoError { path, kind } => fail no("$path can't be read: $kind")
+        _ => ?
+    }
+}
+
+/// All of them, by their names, also those that are archived. The state of an import is in its `why`.
+pub fn Yours.projects(y: Yours) -> Vec<projects.register.ProjectShown> needs { projects.Here } fails { projects.Refusal, repo.Failed } {
+    let r = y.register()?
+    let all: Vec<projects.register.ProjectShown> = []
+    for name in r.names { all.push(r.shown(name, .None)?) }
+    all
+}
+
+/// How the new project is called, and what was found about its repositories.
+pub fn Yours.add(y: Yours, asked: Vec<projects.adding.Asked>, name: Option<str>) -> (str, projects.adding.CanBeAdded) needs { Asks } fails { projects.Refusal } {
+    let r = y.register()?
+    let found = tried(asked, r.others(""))?
+    let its = r.name_for(found.repositories, name)?
+    projects.register.check_that_git_knows_you()?
+    y.leave(projects.orders.Order { what: .Add, project: its.clone(), repositories: found.repositories.clone() })?
+    (its, found)
+}
+
+/// How they're called in the project, and what was found about them.
+pub fn Yours.add_repository(y: Yours, project: str, asked: Vec<projects.adding.Asked>) -> (Vec<str>, projects.adding.CanBeAdded) needs { Asks } fails {
+    projects.Refusal
+} {
+    let r = y.register()?
+    r.can_be_extended(project)?
+    let found = tried(asked, [])?
+    let new = r.new_in(project, found.repositories)?
+    y.leave(projects.orders.Order { what: .AddRepository, project: project.clone(), repositories: found.repositories.clone() })?
+    ([one.name.clone() for one in new], found)
+}
+
+/// `repository`: None for the only one. The swarm says in `#help` which epic that is.
+pub fn Yours.adopt(y: Yours, project: str, repository: Option<str>) needs { projects.Here, std.sys.Random } fails { projects.Refusal, repo.Failed } {
+    y.register()?.can_be_adopted(project, repository)?
+    y.leave(projects.orders.Order { what: .Adopt, project: project.clone(), repository: repository.clone() })?
+}
+
+/// The last thing that you say counts, so also one that is being unarchived.
+pub fn Yours.archive(y: Yours, project: str) needs { projects.Here, std.sys.Random } fails { projects.Refusal } {
+    let its = y.register()?.will_be(project)?
+    if its.state == "archived" && its.why != .Some(projects.register.COMES_BACK.clone()) {
+        fail no("$project is ${if its.why == .Some(projects.register.GOES.clone()) { "being archived" } else { "archived" }} already")
+    }
+    y.leave(projects.orders.Order { what: .Archive, project: project.clone() })?
+}
+
+/// Its remotes are asked by the swarm. When they can't be used, it stays archived, and `#help` says why.
+pub fn Yours.unarchive(y: Yours, project: str) needs { projects.Here, std.sys.Random } fails { projects.Refusal } {
+    let r = y.register()?
+    r.can_come_back(project) catch {
+        projects.adding.CanNot { address, why, how } => fail no(projects.adding.CanNot { address, why, how }.said())
+        _ => ?
+    }
+    if r.will_be(project)?.why == .Some(projects.register.COMES_BACK.clone()) { fail no("$project is being unarchived already") }
+    y.leave(projects.orders.Order { what: .Unarchive, project: project.clone() })?
+}
+
+/// Before you're asked for its name.
+pub fn Yours.can_be_deleted(y: Yours, project: str) needs { projects.stores.Files } fails { projects.Refusal } { y.register()?.can_be_deleted(project, .None)? }
+
+/// For good. `typed`: its name, as you typed it.
+pub fn Yours.delete(y: Yours, project: str, typed: str) needs { projects.Here, std.sys.Random } fails { projects.Refusal } {
+    y.register()?.can_be_deleted(project, .Some(typed.clone()))?
+    y.leave(projects.orders.Order { what: .Delete, project: project.clone(), typed: typed.clone() })?
+}
+
+/// Every change of the settings is pushed there from now on.
+pub fn Yours.back_up(y: Yours, address: str) needs { Asks } fails { projects.Refusal } {
+    projects.adding.can_be_pushed(address) catch {
+        projects.adding.CanNot { address: its, why, how } => fail no(projects.adding.CanNot { address: its, why, how }.said())
+        failed => fail no(projects.backup.refused(address, failed.why()))
+    }
+    y.leave(projects.orders.Order { what: .Backup, address: address.clone() })?
+}
+
+priv fn tried(asked: Vec<projects.adding.Asked>, known: Vec<projects.adding.Known>) -> projects.adding.CanBeAdded needs { projects.adding.Reach } fails { projects.Refusal } {
+    projects.adding.try_out(asked, known) catch { wrong => fail no(wrong.said()) }
+}
+
+priv fn Yours.leave(y: Yours, order: projects.orders.Order) needs { projects.orders.Leaves } fails { projects.Refusal } {
+    projects.orders.leave(y.home, order) catch { std.sys.IoError { path, kind } => fail no("$path can't be written: $kind") }
+}
+
+pub fn says_adopted(epic: i64, project: str) -> str { "That is epic $epic of $project. It's Ready already, and goes through every step." }
+
+/// `<address>#<branch>`. Without a branch, it's the default one of the remote.
+pub fn asked_for(given: str) -> projects.adding.Asked {
+    let whole = projects.adding.Asked { address: given.strip_suffix("#") ?? given.clone() }
+    let cut = std.text.rsplit_once(given, "#") ?? return whole
+    if cut.before.is_empty() || cut.after.is_empty() { return whole }
+    projects.adding.Asked { address: cut.before.clone(), branch: .Some(cut.after.clone()) }
+}
+
+// ---- the accounts ---------------------------------------------------------------------------------------------------
+
+/// Removes an account. For GitHub all of them, or only the app for what this owner has. Nobody starts to work with it any
+/// more. Gives back what was removed.
+pub fn sign_out(home: sys.Home, name: str, owner: Option<str>) -> Vec<str> needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    projects.Refusal
+    sys.Damaged
+    std.sys.IoError
+} {
+    let there = [one.0.clone() for one in home.sign_ins()?]
+    let gone = if owner is .Some(its) { [one.clone() for one in there if one == hub.token.name_for(its)] }
+        else if hub.token.is_github(name) { [one.clone() for one in there if hub.token.is_github(one)] }
+        else { [one.clone() for one in there if one == name] }
+    if gone.is_empty() {
+        there.sort()
+        let others = if there.is_empty() { "and no other one either" } else { "only ${projects.listed(there)}" }
+        let whose = if owner is .Some(its) { "what ${plain(its)} has on GitHub" } else { name.clone() }
+        fail no("no account is connected for $whose, $others")
+    }
+    home.remove_sign_ins(gone)?
+    gone
+}
+
+/// Only what the name of an owner can have in it.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if chat.text.is_letter(c) || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-' { out.push(std.text.from_scalar(c)) } }
+    out
+}

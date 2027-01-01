@@ -1,0 +1,515 @@
+/// What the database refuses of steps and their history, of the chat, and of what all projects share.
+namespace tests.constraints
+
+// ---- steps and history ----------------------------------------------------------------------------------------------
+
+/// A line of the history, and nothing that goes with it.
+priv fn line(ticket: i64, name: str, before: str, to: str) -> str {
+    "INSERT INTO move (step, ticket, name, from_state, to_state) VALUES ($NOW, $ticket, '$name', '$before', '$to');\n"
+}
+
+test "a state change without history is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        tries(w, [
+            ("no-state-without-a-step", sets(task, "state = 'in_progress'"))
+            ("no-state-without-history", "${event()}${sets(task, "state = 'in_progress', step = $NOW, visit = $NOW")}")
+            ("history-is-what-happened", "${event()}${line(task, "take", "ready", "in_progress")}${end_step(task, "take")}")
+            ("FOREIGN KEY constraint failed", "${event()}${move_to(task, "take", "in_progress", [])}") // the step's row is missing
+        ])?
+    }
+}
+
+test "a line that did not happen is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        let goes_on = "${move_to(task, "take", "in_progress", [])}${end_step(task, "take")}"
+        tries(w, [
+            ("history-is-what-happened", "${event()}${line(task, "x", "in_progress", "code_review")}$goes_on")
+            ("history-is-what-happened", "${event()}${line(task, "x", "", "code_review")}$goes_on")
+            ("history-is-what-happened", "${event()}${line(99, "take", "ready", "in_progress")}") // a new ticket comes from nowhere
+        ])?
+    }
+}
+
+test "a step is over once it is written" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        let taken = take(task, "take", "in_progress", [])
+        tries(w, [("history-only-grows", "$taken${move_to(task, "built", "code_review", [])}"), ("", taken.clone())])?
+    }
+}
+
+test "a step moves a ticket by its own name" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        tries(w, [
+            ("history-is-what-happened", "${event()}${end_step(task, "take")}") // nothing moved
+            ("history-is-what-happened", "${event()}${move_to(task, "take", "in_progress", [])}${end_step(task, "built")}")
+        ])?
+    }
+}
+
+test "a step moves only tickets of its epic" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (first, second) = (w.epic(at("ready")), w.epic(at("ready")))
+        tries(w, [
+            ("one-epic-in-a-step", "${event()}${move_to(first, "started", "in_progress", [])}${end_step(second, "started")}")
+            ("", take(first, "started", "in_progress", []))
+        ])?
+    }
+}
+
+test "[R4.8-1] history cannot be changed or removed" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("code_review"))
+        tries(w, [
+            ("history-only-grows", "DELETE FROM step;")
+            ("history-only-grows", "UPDATE move SET name = 'x';")
+            ("history-only-grows", "REPLACE INTO step SELECT * FROM step;")
+            ("what-was-handed-in-stays", "UPDATE result SET ok = 0;")
+            ("tickets-are-kept", "DELETE FROM ticket WHERE id = $epic;")
+        ])?
+    }
+}
+
+test "a version is written at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let (story, building) = (w.story(epic, at("backlog")), w.story(epic, Ticket {}))
+        let (task, other) = (w.task(building, Ticket {}), w.task(building, Ticket {}))
+        w.finding(epic, [])
+        let cases: Vec<(str, str)> = []
+        for one in [
+            "rule VALUES ($story, 1, 2, 'One more')"
+            "covers VALUES ($task, 1, 2)"
+            "builds_on VALUES ($task, 1, $other)"
+            "fixes VALUES ($task, 1, 1)"
+            "task_place VALUES ($task, 1, 'api', 'work', NULL)"
+        ] { cases.push(("what-was-handed-in-stays", "${event()}INSERT INTO $one;")) }
+        // and so are the tests of a commit
+        cases.push(("what-was-handed-in-stays", "${tested(task, building, [])}${event()}INSERT INTO rule_test (result, story, rule, test) SELECT max(id), $building, 1, 'x' FROM result;"))
+        tries(w, cases)?
+    }
+}
+
+test "versions count up" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("backlog"))
+        let third = "INSERT INTO version (ticket, number, event, title, text) VALUES ($epic, 3, $NOW, 'Third', 'after the first');"
+        tries(w, [("versions-count-up", "${event()}$third"), ("", version(epic, Content {}))])?
+    }
+}
+
+test "a move that is not defined is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        tries(w, [
+            ("move-is-defined", take(task, "take", "code_review", []))
+            ("move-is-defined", take(task, "built", "in_progress", []))
+            ("", take(task, "take", "in_progress", []))
+        ])?
+    }
+}
+
+test "a new state is a new visit" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), Ticket {})
+        let same: Vec<(str, str)> = [("visit", "visit")]
+        tries(w, [
+            ("a-new-state-is-a-new-visit", take(task, "take", "in_progress", same))
+            ("", "${ask(task)}${take(task, "answered", "ready", same)}")
+        ])?
+    }
+}
+
+test "an approval needs its result" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ready"))
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("code_review"))
+        let approves: Vec<(str, str)> = [("role", "'$DEV'"), ("ok", "1"), ("sha", SHA.clone()), ("changed_tests", "'[]'")]
+        let cases: Vec<(str, str)> = []
+        for (who, ticket, review) in [
+            (DEV, task, result(task, "review", over(approves, [("ok", "0")]))) // it didn't approve
+            (DEV, task, result(task, "review", over(approves, [("late", "1")])))
+            (QA, task, result(task, "review", approves)) // somebody else did
+            ("ci", task, result(task, "review", approves))
+            ("approval", epic, result(epic, "review", approves))
+            (DEV, epic, result(task, "review", approves)) // another ticket was approved
+        ] { cases.push(("approval-has-a-result", "${review}INSERT INTO passed (ticket, who, result) VALUES ($ticket, '$who', $NOW);")) }
+        let two = "${passes(task, DEV, [])}${passes(task, "ci", [])}"
+        cases.push(("approval-has-a-result", "${two}UPDATE passed SET result = (SELECT min(result) FROM passed) WHERE who = 'ci';"))
+        cases.push(("", two.clone()))
+        tries(w, cases)?
+    }
+}
+
+test "a new ticket starts in a step and at the beginning" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let ticket = "INSERT INTO ticket (id, level, parent, epic, state, visit, step) VALUES (9, 'task', $epic, $epic"
+        tries(w, [
+            ("no-state-without-a-step", "$ticket, 'ready', (SELECT max(id) FROM step), (SELECT max(id) FROM step));")
+            ("no-state-without-history", "${event()}$ticket, 'ready', $NOW, $NOW);")
+            ("move-is-defined", "${event()}${line(9, "created", "", "in_progress")}$ticket, 'in_progress', $NOW, $NOW);")
+            ("a-new-state-is-a-new-visit", "${event()}${line(9, "created", "", "ready")}$ticket, 'ready', (SELECT max(id) FROM step), $NOW);")
+            ("", create(9, "task", epic, epic, .Some(Content {})))
+        ])?
+    }
+}
+
+test "a ticket stays in its epic" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (first, second) = (w.epic(Ticket {}), w.epic(Ticket {}))
+        let (story, other) = (w.story(first, Ticket {}), w.story(second, Ticket {}))
+        let (task, foreign) = (w.task(story, Ticket {}), w.task(other, Ticket {}))
+        let name = "ticket-is-in-its-epic"
+        let id = w.next()
+        tries(w, [
+            (name.clone(), create(id, "story", story, first, .Some(Content {})))
+            (name.clone(), create(id, "task", task, first, .Some(Content {})))
+            (name.clone(), create(id, "task", story, second, .Some(Content { covers: [1] })))
+            (name.clone(), create(id, "task", story, first, .Some(Content { covers: [1], builds_on: [foreign] })))
+            (name.clone(), create(id, "task", story, first, .Some(Content { covers: [1], ..placed("merge", "api") }))) // nor a story's
+            (name.clone(), sets(task, "parent = $other"))
+            ("", create(id, "task", story, first, .Some(Content { covers: [1], builds_on: [task] })))
+        ])?
+    }
+}
+
+test "a question to a model asks something" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let visit = of(epic, "visit")
+        let asks = "INSERT INTO llm_question (id, ticket, visit, about, transitions, given, comment) VALUES ($NOW, $epic, $visit, $visit"
+        tries(w, [
+            ("a-question-asks-something", "${event()}$asks, '[]', '{}', NULL);")
+            ("", "${change_request(epic, "NULL")}${event()}$asks, '[]', '{}', (SELECT id FROM change_request));")
+            ("", "${event()}$asks, '[\"mr-findings\"]', '{}', NULL);")
+        ])?
+    }
+}
+
+/// Each level and state, the ticket that is in it, and what brings it there.
+priv fn every_state(s: store.Store) -> Vec<(str, str, i64, str)> needs { lite.Sqlite, std.test.Asserts } fails { lite.Refused } {
+    let all: Vec<(str, str, i64, str)> = []
+    for level in ["epic", "story", "task"] {
+        let places = s.db.rows("SELECT DISTINCT from_state, to_state = 'blocked' AND from_state <> 'blocked' FROM defined_move WHERE level = ? AND from_state <> '' UNION VALUES ('done', 0), ('cancelled', 0)", [.Text(level.clone())])?
+        assert places.len() > 8
+        for place in places {
+            let state = place.text(0)
+            if state == "blocked" { continue }
+            let its = if place.bool(1) && state != "release" { from(state) } else { at(state) }
+            let is_at = if its.came_from.is_some() { "blocked" } else { state.clone() }
+            let w = World.new()
+            let ticket = if level == "epic" { w.epic(its) } else {
+                let epic = w.epic(if level == "story" && (state == "backlog" || state == "ready") { at("ready") } else { Ticket {} })
+                let story = w.story(epic, if level == "story" { its.clone() } else { Ticket {} })
+                if level == "task" { w.task(story, its) } else {
+                    if state == "product_review" || state == "done" { let _ = w.task(story, at("done")) }
+                    story
+                }
+            }
+            all.push((level.clone(), is_at, ticket, w.sql()))
+        }
+    }
+    all
+}
+
+@tag("slow")
+test "a ticket can be in every state" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let s = store.Store.empty()?
+        defer s.close()
+        s.allow(flow.made.moves.all())?
+        for (level, state, _, sql) in every_state(s)? {
+            let one = s.twin()?
+            defer one.close()
+            std.test.assert_eq_str("$level in $state", why_refused(one, sql, ""), "")
+        }
+    }
+}
+
+/// All names and all new states that its level has, but for those that lead there from its state.
+@tag("slow")
+test "a move that is not defined is refused in every state" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let s = store.Store.empty()?
+        defer s.close()
+        let moves = flow.made.moves.all()
+        s.allow(moves)?
+        let wrong: Vec<str> = []
+        let tried = 0i64
+        for (level, state, ticket, sql) in every_state(s)? {
+            let one = s.twin()?
+            defer one.close()
+            std.test.assert_eq_str("$level in $state", why_refused(one, sql, ""), "")
+            let (names, states): (Vec<str>, Vec<str>) = ([], [])
+            for m in moves {
+                if m.0 != level { continue }
+                if !names.contains(m.2) { names.push(m.2.clone()) }
+                if !states.contains(m.3) { states.push(m.3.clone()) }
+            }
+            let is_over = state == "done" || state == "cancelled"
+            for name in names { for to in states {
+                if moves.contains((level.clone(), state.clone(), name.clone(), to.clone())) { continue }
+                let refused = why_refused(one, take(ticket, name, to, []), "")
+                let wanted = if to == state { "a-move-changes-the-state" } else if is_over { "FinalStaysFinal" } else { "move-is-defined" }
+                if refused != wanted && !(state == "release" && refused.ends_with("ReleaseIsUndisturbed")) { wrong.push("$level in $state, $name to $to: '$refused'") }
+                tried += 1
+            } }
+        }
+        std.test.assert_eq_str("$tried moves", std.text.join(wrong, "\n"), "")
+        assert tried > 3000
+    }
+}
+
+// ---- what stays -----------------------------------------------------------------------------------------------------
+
+/// By the name of the refusal, the tables whose rows neither change nor go, and with a table's name what can still change.
+/// It's asked with a row in each table whose every value is there.
+priv fn what_stays(s: store.Store) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let stay: Map<str, Vec<str>> = Map.new()
+    let still: Vec<str> = []
+    let tables = """
+        SELECT DISTINCT tbl_name FROM sqlite_schema
+        WHERE type = 'trigger' AND substr(name, -2) IN ('_d', '_u') ORDER BY 1
+        """
+    s.db.script("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON")?
+    for table in s.db.rows(tables, [])? {
+        let name = table.text(0)
+        let columns = s.db.rows("SELECT name, type FROM pragma_table_info(?)", [.Text(name.clone())])?
+        let values = [if one.text(1) == "TEXT" { "'[]'" } else { "1" } for one in columns]
+        s.db.runs_triggers(false)
+        s.db.script("INSERT INTO $name VALUES (${std.text.join(values, ", ")})")?
+        s.db.runs_triggers(true)
+        let changes: Vec<str> = []
+        let refused = why_refused(s, "DELETE FROM $name", "")
+        for one in columns {
+            let why = why_refused(s, "UPDATE $name SET ${one.text(0)} = ${one.text(0)}", "")
+            if why != refused { changes.push(one.text(0)) }
+        }
+        let its = stay.get_cloned(refused) ?? []
+        its.push(name.clone())
+        stay.insert(refused, move its)
+        if !changes.is_empty() { still.push("$name: ${std.text.join(changes, " ")}") }
+    }
+    let all = ["$name: ${std.text.join(stay.get_cloned(name) ?? [], " ")}" for name in stay.keys_view()]
+    all.sort()
+    all.append_move(move still)
+    std.text.join(all, "\n")
+}
+
+test "what was handed in, said or done stays in every table" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let s = store.Store.empty()?
+        defer s.close()
+        std.test.assert_eq_str("tables", what_stays(s)?, """
+            a-message-stays: chat_message chat_reaction chat_tag
+            history-only-grows: chat_called chat_handled chat_shown chat_wake event gate_run halted llm_answer llm_question move refusal reorder run step turn
+            what-was-handed-in-stays: agreement approval_needed approved_by_import builds_on change_request chat_epic commit_fact covers finding fixes interference main_version merged_by_hand note passed_on project_folder protected_change repository_merged result rule rule_test task_place version
+            change_request: state finding asks size question answered
+            finding: settled settled_by covered_by
+            interference: question
+            """)
+    }
+}
+
+test "what all projects share stays in every table" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let s = store.Store.empty_of(store.shared())?
+        defer s.close()
+        std.test.assert_eq_str("tables", what_stays(s)?, """
+            a-message-stays: chat_message chat_reaction chat_tag
+            history-only-grows: chat_called chat_handled chat_shown chat_wake event run
+            """)
+    }
+}
+
+// ---- the chat, which a project and what all projects share have in the same words -----------------------------------
+
+/// Tries the same in the database of a project and in the one that all of them share.
+priv fn tries_in_both(cases: Vec<(str, str)>) needs { lite.Sqlite, std.sys.Fs, std.test.Asserts } fails { lite.Refused } {
+    let s = store.Store.empty()?
+    defer s.close()
+    tries_in(s, cases)?
+    let shared = store.Store.empty_of(store.shared())?
+    defer shared.close()
+    tries_in(shared, cases)?
+}
+
+priv fn says(id: i64, author: str, channel: str, thread: i64, replaces: str) -> str {
+    "INSERT INTO event (id, at) VALUES ($id, '2026');\nINSERT INTO chat_message (id, author, text, channel, thread, replaces) VALUES ($id, '$author', 'Hello', '$channel', $thread, $replaces);\n"
+}
+
+priv fn starts(id: i64, chat: str) -> str {
+    let its = "$id, '$chat', 'coder', 'coder', 'claude', 'sonnet', 'run.ndjson', '2026'"
+    "INSERT INTO event (id, at) VALUES ($id, '2026');\nINSERT INTO run (id, chat, employee, role, provider, model, file, started) VALUES ($its);\n"
+}
+
+priv fn ends(run: i64) -> str { "UPDATE run SET ended = '2027', how = 'handed_in' WHERE id = $run;\n" }
+
+test "a message stays" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let reaction = "INSERT INTO chat_reaction VALUES (1, 'coder', 'x');\n"
+        tries_in_both([
+            ("", "${says(1, "human", "dev", 1, "NULL")}INSERT INTO chat_tag VALUES (1, 'coder', 1);\n$reaction")
+            ("a-message-stays", "REPLACE INTO chat_reaction SELECT * FROM chat_reaction;")
+            ("a-message-stays", "${event()}INSERT INTO chat_tag VALUES (1, 'dev lead', 1);") // it's written with its message
+        ])?
+    }
+}
+
+test "a thread stays in its channel" {
+    provide { std.sys.Host, lite.Sqlite } {
+        tries_in_both([
+            ("", "${says(1, "human", "dev", 1, "NULL")}${says(2, "human", "dev", 1, "NULL")}")
+            ("a-thread-stays-in-its-channel", says(3, "human", "general", 1, "NULL"))
+            ("a-thread-stays-in-its-channel", says(3, "human", "dev", 2, "NULL")) // it's named after its first message
+            ("", says(3, "human", "general", 3, "NULL"))
+        ])?
+    }
+}
+
+test "a correction is by the same author" {
+    provide { std.sys.Host, lite.Sqlite } {
+        tries_in_both([
+            ("", says(1, "human", "dev", 1, "NULL"))
+            ("a-correction-is-by-the-same-author", says(2, "coder", "dev", 1, "1"))
+            ("a-correction-is-by-the-same-author", says(2, "human", "dev", 2, "1")) // and it's in the same thread
+            ("", says(2, "human", "dev", 1, "1"))
+        ])?
+    }
+}
+
+test "one call at a time" {
+    provide { std.sys.Host, lite.Sqlite } {
+        tries_in_both([
+            ("", "${starts(1, "call")}${starts(2, "session")}${starts(3, "session")}")
+            ("one-call-at-a-time", starts(4, "call"))
+            ("", "${ends(1)}${starts(4, "call")}")
+        ])?
+    }
+}
+
+test "one session in a thread" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let holds = "INSERT INTO chat_holds (employee, place, run) VALUES"
+        tries_in_both([
+            ("", "${starts(1, "session")}$holds ('coder', 1, 1), ('coder', 2, 1), ('dev lead', 1, 1);")
+            ("one-session-in-a-thread", "${starts(2, "session")}$holds ('coder', 1, 2);")
+            ("", "${ends(1)}${starts(2, "session")}$holds ('coder', 1, 2);") // it lets go when it ends
+        ])?
+    }
+}
+
+test "a run ends once and a message is dropped once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let both = "${says(1, "human", "dev", 1, "NULL")}${starts(2, "session")}INSERT INTO chat_wake (message, employee, why) VALUES (1, 'coder', 'tag');\n"
+        tries_in_both([
+            ("", both.clone())
+            ("history-only-grows", "UPDATE run SET ended = '2027', how = 'handed_in', model = 'another';")
+            ("history-only-grows", "UPDATE run SET cost = 1;") // before it ends
+            ("history-only-grows", "UPDATE chat_wake SET dropped = 2, why = 'always';")
+            ("", "${ends(2)}UPDATE chat_wake SET dropped = 2;")
+            ("history-only-grows", ends(2))
+            ("history-only-grows", "UPDATE chat_wake SET dropped = 1;")
+        ])?
+    }
+}
+
+test "a message has one place" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let name = "a-message-has-one-place"
+        tries(w, [
+            ("", comment("human", "'dev', $NOW, NULL", "NULL"))
+            ("", comment("human", "NULL, NULL, $epic", "NULL"))
+            (name.clone(), comment("human", "'dev', $NOW, $epic", "NULL"))
+            (name.clone(), comment("human", "'dev', NULL, NULL", "NULL"))
+            (name.clone(), comment("human", "'dev', NULL, $epic", "NULL"))
+            (name.clone(), comment("human", "NULL, NULL, NULL", "NULL"))
+        ])?
+    }
+}
+
+/// `place`: channel, thread and ticket.
+priv fn comment(author: str, place: str, replaces: str) -> str {
+    "${event()}INSERT INTO chat_message (id, author, text, channel, thread, ticket, replaces) VALUES ($NOW, '$author', 'Hello', $place, $replaces);\n"
+}
+
+test "a correction of a comment is on the same ticket" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let (epic, other) = (w.epic(Ticket {}), w.epic(Ticket {}))
+        let first = "(SELECT min(id) FROM chat_message)"
+        tries(w, [
+            ("", comment("human", "NULL, NULL, $epic", "NULL"))
+            ("a-correction-is-by-the-same-author", comment("human", "NULL, NULL, $other", first))
+            ("a-correction-is-by-the-same-author", comment("coder", "NULL, NULL, $epic", first))
+            ("", comment("human", "'dev', $NOW, NULL", "NULL"))
+            ("a-correction-is-by-the-same-author", comment("human", "NULL, NULL, $epic", "(SELECT max(id) FROM chat_message WHERE channel = 'dev')")) // that's in a thread
+            ("", comment("human", "NULL, NULL, $epic", first))
+        ])?
+    }
+}
+
+test "where an epic comes from is written together with it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let old = w.epic(Ticket {})
+        let (epic, wish) = (old + 1, "(SELECT max(id) FROM chat_message)")
+        let made = "${create_in(epic, "epic", .None, epic, [("priority", "9")])}${version_from(epic, NOW, Content {})}"
+        tries(w, [
+            ("", comment("human", "'dev', $NOW, NULL", "NULL"))
+            ("what-was-handed-in-stays", "${event()}INSERT INTO chat_epic (epic, message) VALUES ($old, $wish);")
+            ("", "${event()}${made}INSERT INTO chat_epic (epic, message) VALUES ($epic, $wish);\n${end_step(epic, "created")}")
+        ])?
+    }
+}
+
+// ---- runs -----------------------------------------------------------------------------------------------------------
+
+/// `about`: work, question, chat and ticket.
+priv fn runs(about: str) -> str {
+    "${event()}INSERT INTO run (id, work, question, chat, ticket, employee, role, provider, model, file, started) VALUES ($NOW, $about, 'coder', 'coder', 'claude', 'sonnet', 'run.ndjson', '2026');\n"
+}
+
+test "work and a question have one open run each, and a run is about one thing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let visit = of(epic, "visit")
+        let asks = "${event()}INSERT INTO llm_question (id, ticket, visit, about, transitions, given) VALUES ($NOW, $epic, $visit, $visit, '[\"x\"]', '{}');\n"
+        let work = "(SELECT id FROM work), NULL, NULL, $epic"
+        let question = "NULL, (SELECT id FROM llm_question), NULL, $epic"
+        tries(w, [
+            ("", "${works(epic, "Ada")}$asks${runs(work)}${runs(question)}")
+            ("one-open-run", runs(work))
+            ("one-open-run-of-a-question", runs(question))
+            ("CHECK constraint failed: ", runs("NULL, NULL, 'session', $epic")) // in the chat it's about nothing else
+            ("CHECK constraint failed: ", runs("NULL, NULL, 'talk', NULL"))
+            ("CHECK constraint failed: ", runs("NULL, NULL, NULL, $epic"))
+            ("", "UPDATE run SET ended = '2027', how = 'failed';\n${runs(work)}${runs(question)}")
+            ("", "INSERT INTO halted (run, account, folder) SELECT max(id), 'claude', 'f' FROM run;")
+            ("history-only-grows", "UPDATE halted SET ended = 1, folder = 'g';")
+            ("", "UPDATE halted SET ended = 1;")
+            ("history-only-grows", "UPDATE halted SET ended = 2;") // it goes on once
+        ])?
+    }
+}

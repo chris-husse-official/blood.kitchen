@@ -1,0 +1,224 @@
+/// Decides what starts now, when the next epic gets room, and who may compete for a slot of a gate.
+///
+/// It reads no clock, no database and no file: docs/architecture/scheduling.md §4 and §5 with plain values.
+namespace core.plan
+
+/// What goes first. What is close to its end comes before what is new.
+@derive(Eq, Show, Copy)
+pub enum Group {
+    /// An agent goes on where it was.
+    Halted
+    /// To you, also in the chat.
+    Answer
+    /// LLM transitions, and who has to wake up.
+    Model
+    /// And Release, and bringing main into an epic.
+    Ci
+    /// And what employees have to say to each other.
+    Review
+    /// A task that somebody has worked on before, or a conflict in protected files.
+    Returned
+    New
+    Plan
+    /// Of an epic.
+    Start
+}
+
+/// Its place among them.
+pub fn Group.place(g: Group) -> i64 {
+    match g {
+        .Halted => 0
+        .Answer => 1
+        .Model => 2
+        .Ci => 3
+        .Review => 4
+        .Returned => 5
+        .New => 6
+        .Plan => 7
+        .Start => 8
+    }
+}
+
+/// Work that somebody could do.
+@derive(Eq, Show)
+pub struct Wait {
+    pub key: str
+    pub group: Group
+    /// The swarm itself needs no employee.
+    pub role: str
+    /// Of its epic in the order.
+    pub place: i64
+    pub ticket: i64
+    pub epic: Option<i64> = .None
+    /// The epic whose worktree it needs. -1: CI's.
+    pub worktree: Option<i64> = .None
+    pub not_before: Option<std.time.Timestamp> = .None
+    /// Only this employee can do it.
+    pub person: Option<str> = .None
+    /// Towards the maximum number of coders, when it's for one.
+    pub counts: bool = true
+}
+
+/// Work that is going on.
+@derive(Eq, Show)
+pub struct Busy {
+    pub key: str
+    pub role: str
+    pub employee: Option<str> = .None
+    pub worktree: Option<i64> = .None
+    /// As in `Wait`.
+    pub counts: bool = true
+}
+
+/// `usable`: its provider can be used now.
+@derive(Eq, Show)
+pub struct Person { pub name: str, pub role: str, pub usable: bool }
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub now: std.time.Timestamp
+    pub waits: Vec<Wait> = []
+    pub busy: Vec<Busy> = []
+    pub people: Vec<Person> = []
+    /// How many may work at once, with those that do already.
+    pub coders: i64
+    /// The epics that need room, the first one in the order first.
+    pub ready: Vec<i64> = []
+    /// An epic has room and hasn't started, or it has and still waits for a plan.
+    pub starting: bool = false
+    /// The provider of the model for what is in `Group.Model` can be used now.
+    pub can_decide: bool = true
+    /// Worktrees of halted agents, which nobody else gets.
+    pub kept: Vec<i64> = []
+}
+
+/// `employee`: None: the swarm itself does it.
+@derive(Eq, Show)
+pub struct Start { pub wait: Wait, pub employee: Option<str> }
+
+@derive(Eq, Show)
+pub struct Plan {
+    /// In this order.
+    pub starts: Vec<Start> = []
+    /// The epic that gets it.
+    pub room: Option<i64> = .None
+    /// What could start if a provider could be used.
+    pub held_up: Vec<Wait> = []
+    /// One more coder would have something to do, or an epic would start for it.
+    pub wants_more: bool = false
+}
+
+pub fn decide(there: Snapshot) -> Plan {
+    let taken: Vec<i64> = [one.worktree ?? 0 for one in there.busy if one.worktree.is_some()]
+    let runs: Vec<str> = [one.employee.clone() ?? "" for one in there.busy if one.employee.is_some()]
+    let free = there.coders
+    for one in there.busy { if one.role == core.CODER && one.counts { free -= 1 } }
+    let could = [one.clone() for one in there.waits if can_start(there, one, taken)]
+    could.sort_by { a, b => order(a).cmp(order(b)) }
+    let room: Option<i64> = if !there.ready.is_empty() && has_room(there, could, free) { .Some(there.ready[0]) } else { .None }
+    let its = Plan { room }
+    let left = 0i64 // tasks that one more coder would find
+    for wait in could {
+        if wait.worktree is .Some(one) && taken.contains(one) { continue }
+        if wait.is_coding() && free <= 0 {
+            left += 1
+            for person in there.people { if person.usable && person.can_do(wait) { its.wants_more = true } }
+            continue
+        }
+        if wait.group == .Model && !there.can_decide {
+            its.held_up.push(wait.clone())
+            continue
+        }
+        let employee: Option<str> = .None
+        if wait.role != core.SWARM {
+            let (somebody, fewest) = (false, 0i64)
+            for person in there.people {
+                if !person.can_do(wait) { continue }
+                somebody = true
+                let has = count(runs, person.name)
+                if !person.usable || employee.is_some() && has >= fewest { continue }
+                employee = .Some(person.name.clone())
+                fewest = has
+            }
+            if employee.is_none() {
+                if somebody { its.held_up.push(wait.clone()) }
+                if wait.is_coding() { left += 1 }
+                continue
+            }
+            runs.push(employee.clone() ?? "")
+        }
+        its.starts.push(Start { wait: wait.clone(), employee })
+        if wait.worktree is .Some(one) { taken.push(one) }
+        if wait.is_coding() { free -= 1 }
+    }
+    // with one more coder, an epic only gets room when there is no task, also when nobody can take that
+    if room.is_none() && !there.ready.is_empty() && !there.starting && left == 0 { its.wants_more = true }
+    its
+}
+
+priv fn can_start(there: Snapshot, wait: Wait, taken: Vec<i64>) -> bool {
+    for one in there.busy { if one.key == wait.key { return false } }
+    if wait.worktree is .Some(one) && (taken.contains(one) || wait.group != .Halted && there.kept.contains(one)) { return false }
+    if wait.not_before is .Some(time) { time <= there.now } else { true }
+}
+
+priv fn count(runs: Vec<str>, name: str) -> i64 {
+    let found = 0i64
+    for one in runs { if one == name { found += 1 } }
+    found
+}
+
+priv fn Person.can_do(person: Person, wait: Wait) -> bool {
+    if wait.person is .Some(name) { person.name == name } else { person.role == wait.role }
+}
+
+/// Whether coders would have nothing to do. The tasks of an epic take turns, so it has work for one of them.
+priv fn has_room(there: Snapshot, could: Vec<Wait>, free: i64) -> bool {
+    let work = 0i64
+    let epics: Vec<i64> = []
+    for wait in could {
+        if !wait.is_coding() { continue }
+        if wait.worktree is .Some(one) {
+            if epics.contains(one) { continue }
+            epics.push(one)
+        }
+        work += 1
+    }
+    work < free && !there.starting
+}
+
+/// Whether it takes one of the places that there are for coders.
+priv fn Wait.is_coding(wait: Wait) -> bool { wait.role == core.CODER && wait.counts }
+
+pub fn order(wait: Wait) -> (i64, i64, i64) { (wait.group.place(), wait.place, wait.ticket) }
+
+/// In the order in which they take turns: from the one after the last.
+pub fn in_turn(projects: Vec<str>, last: Option<str>) -> Vec<str> {
+    let names = projects.clone()
+    names.sort()
+    let .Some(before) = last else { return names }
+    let all: Vec<str> = [name.clone() for name in names if name > before]
+    for name in names { if name <= before { all.push(name.clone()) } }
+    all
+}
+
+/// A run of a gate that waits for a slot. `project`: empty: there is only one.
+@derive(Eq, Show)
+pub struct Waits { pub order: (i64, i64, i64), pub key: str, pub project: str = "" }
+
+/// Which of the waiting runs of a gate, by their keys, may try to get a slot now: no more than are left.
+///
+/// The projects take turns, from the one after `last`, which got a slot last.
+pub fn compete(waiting: Vec<Waits>, holding: i64, slots: i64, last: Option<str>) -> Vec<str> {
+    let left = std.num.max(slots - holding, 0).to_u64()
+    let there = waiting.clone()
+    there.sort_by { a, b => if a.order == b.order { a.key.cmp(b.key) } else { a.order.cmp(b.order) } }
+    let projects: Vec<str> = []
+    for one in there { if !projects.contains(one.project) { projects.push(one.project.clone()) } }
+    let each = [[one.key.clone() for one in there if one.project == project] for project in in_turn(projects, last)]
+    let found: Vec<str> = []
+    for round in 0..left {
+        for keys in each { if round < keys.len() && found.len() < left { found.push(keys[round].clone()) } }
+    }
+    found
+}

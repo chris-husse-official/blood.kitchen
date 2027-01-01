@@ -1,0 +1,336 @@
+/// Runs a gate when it has one of the machine's slots: check in an agent's container, the whole suite on the machine.
+///
+/// The slots belong to all swarms on the machine. Which runs of this swarm may try to get one, `Turnstile` says.
+namespace run
+
+pub const TAIL: u64 = 200 // lines
+const LOOK_AGAIN_MS: i64 = 100 // between two looks at whether it has to stop
+const TRIES: u64 = 10 // looks between two tries to get a slot
+const WAITING: str = "waiting for a slot of "
+
+// ---- who may try ----------------------------------------------------------------------------------------------------
+
+/// Who of this swarm may compete for a slot, in all its projects.
+pub shareable service Turnstile {
+    /// `key`: no run of another project has the same. `order`: only counts within its project.
+    fn enter(gate: str, key: str, order: (i64, i64, i64), project: str) -> ()
+    /// Also when it has a slot already.
+    fn may_compete(gate: str, key: str) -> bool
+    fn has_slot(gate: str, key: str) -> ()
+    /// It has ended, with or without a slot.
+    fn leave(gate: str, key: str) -> ()
+}
+
+/// Of one gate. `last`: the project that got a slot last.
+struct Queue { slots: i64, waiting: Vec<core.plan.Waits> = [], holding: Vec<str> = [], last: Option<str> = .None }
+
+struct Queues { check: Queue, verify: Queue }
+
+pub layer Turnstile.Kept(slots: projects.settings.Slots): Turnstile {
+    let all: std.sync.Mutex<Queues> = queues(slots)
+    defer no_queues(move all)
+    fn enter(gate: str, key: str, order: (i64, i64, i64), project: str) -> () {
+        let its = core.plan.Waits { order, key: key.clone(), project: project.clone() }
+        all.with { mut q => if gate == VERIFY { q.verify.waiting.push(its.clone()) } else { q.check.waiting.push(its.clone()) } }
+    }
+    fn may_compete(gate: str, key: str) -> bool { all.with { mut q => if gate == VERIFY { q.verify.may(key) } else { q.check.may(key) } } }
+    fn has_slot(gate: str, key: str) -> () { all.with { mut q => if gate == VERIFY { q.verify.gets(key) } else { q.check.gets(key) } } }
+    fn leave(gate: str, key: str) -> () { all.with { mut q => if gate == VERIFY { q.verify.leaves(key) } else { q.check.leaves(key) } } }
+}
+
+priv fn queues(slots: projects.settings.Slots) -> std.sync.Mutex<Queues> { std.sync.Mutex.new(Queues { check: Queue { slots: slots.check }, verify: Queue { slots: slots.verify } }) }
+
+priv fn no_queues(move all: std.sync.Mutex<Queues>) { let _ = std.sync.Mutex.into_inner(move all) }
+
+priv fn Queue.may(q: Queue, key: str) -> bool { q.holding.contains(key) || core.plan.compete(q.waiting, q.holding.len().to_i64(), q.slots, q.last).contains(key) }
+
+priv fn Queue.gets(mut q: Queue, key: str) {
+    for one in q.waiting { if one.key == key { q.last = .Some(one.project.clone()) } }
+    q.leaves(key)
+    q.holding.push(key.clone())
+}
+
+priv fn Queue.leaves(mut q: Queue, key: str) {
+    q.waiting.retain { one => one.key != key }
+    q.holding.retain { one => one != key }
+}
+
+// ---- who has them ---------------------------------------------------------------------------------------------------
+
+/// What a run waits for.
+@derive(Eq, Show)
+pub struct Held {
+    pub gate: str
+    pub holders: Vec<str>
+    /// How those of this project begin.
+    pub own: str
+}
+
+/// For you: it names whoever has the slots.
+pub fn Held.said(h: Held) -> str { h.said_of(h.holders) }
+
+/// Agents see nothing of other projects, so also not what they're called and what they work on.
+pub fn Held.for_agent(h: Held) -> str {
+    let mine = [one.clone() for one in h.holders if one.starts_with(h.own)]
+    let others = h.holders.len() - mine.len()
+    if others > 0 { mine.push(if others == 1 { "another project" } else { "other projects" }) }
+    h.said_of(mine)
+}
+
+priv fn Held.said_of(h: Held, holders: Vec<str>) -> str {
+    let by = if holders.is_empty() { "" } else { ", held by ${std.text.join(holders, " and ")}" }
+    "$WAITING${h.gate}$by"
+}
+
+/// The lines of a gate's file without who had its slot. They come before everything that the gate itself prints.
+pub fn without_waiting(lines: Vec<str>) -> Vec<str> {
+    let from: u64 = 0
+    while from < lines.len() && says_who(lines[from]) { from += 1 }
+    lines.slice(from, lines.len())
+}
+
+priv fn says_who(line: str) -> bool {
+    for gate in [CHECK, VERIFY] { if line == "$WAITING$gate" || line.starts_with("$WAITING$gate, held by ") { return true } }
+    false
+}
+
+/// How what is noted down about its runs begins.
+priv fn own(home: sys.ProjectHome) -> str { "${home.of.name}, ${home.name}, " }
+
+/// Removes what is noted down about this project at slots that nobody has. Whoever has one writes its own there.
+pub fn forget_holders(home: sys.ProjectHome) needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let its = own(home)
+    for gate in [CHECK, VERIFY] {
+        let folder = std.path.join(home.of.holders(), gate)
+        if !sys.is_folder(folder) { continue }
+        for name in sys.names_in(folder)? {
+            // `.1.holder-…` is one that a killed swarm was still writing
+            let number = (std.text.split_once(name.strip_prefix(".") ?? name, ".holder") ?? continue).before
+            let lock = sys.Lock.take(std.path.join(home.of.slots(), "$gate/$number.lock"), false)?
+            let .Some(taken) = lock else { continue } // so nobody gets it and writes there meanwhile
+            defer taken.release()
+            let file = std.path.join(folder, name)
+            if (sys.maybe_text(file)? ?? "").starts_with(its) { sys.remove_file(file)? }
+        }
+    }
+}
+
+// ---- a run ----------------------------------------------------------------------------------------------------------
+
+/// Hears of a run while it goes on.
+pub service GateNews default NoNews {
+    /// It waits for a slot now, or no more.
+    fn waits(begins: bool) -> ()
+    /// Who has the slots, each time that it's somebody else.
+    fn held(held: Held) -> ()
+}
+
+pub layer NoNews: GateNews {
+    fn waits(_begins: bool) -> () {}
+    fn held(_held: Held) -> () {}
+}
+
+/// What runs the gates of a project on its machine. `program`: the words that `sys.run_gate` is reached with here.
+pub struct Gates { pub machine: run.machine.Machine, pub program: Vec<str>, pub slots: projects.settings.Slots }
+
+/// `number`: is used once in a project and begins with the ticket: "3-2" is the second run for task 3. `what`: the ticket as
+/// those who wait for the slot read it, such as "task 3". `order`: where the work it's for comes in the scheduler's order.
+pub struct GateWanted { pub gate: str, pub folder: str, pub tree: str, pub number: str, pub what: str, pub order: (i64, i64, i64) }
+
+/// A run of a gate, as far as its lines say.
+struct One {
+    file: str
+    holders: str
+    own: str
+    allowed: i64
+    gate: str
+    lines: u64 = 0
+    tail: Vec<str> = []
+    waited: f64 = 0.0
+    waiting: Option<u64> = .None
+    started: Option<u64> = .None // it has had its slot since then
+    last: u64
+    held: Option<Held> = .None
+}
+
+/// What it prints, until all of it is in `file`.
+priv fn One.out(o: One) -> str { "${o.file.strip_suffix(".log") ?? o.file.clone()}.out" }
+
+priv fn seconds_since(at: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - at).to_f64() / 1000000000.0 }
+
+priv fn One.writes(o: One, line: str) needs { std.sys.Fs } fails { std.sys.IoError } { append(o.file, "$line\n")? }
+
+pub fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    // which doesn't know what file it is
+    std.sys.Fs.write_all(file, std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => fail std.sys.IoError { path: path.clone(), kind } }
+}
+
+priv fn One.printed(mut o: One, line: str) needs { std.sys.Fs, std.sys.Clock, sys.Points } fails { std.sys.IoError } {
+    o.last = std.sys.Clock.now()
+    o.writes(line)?
+    if o.tail.len() == TAIL { let _ = try o.tail.remove(0) }
+    o.tail.push(line.clone())
+    o.lines += 1
+    sys.Points.reached("gate runs")
+}
+
+priv fn One.waits(mut o: One) needs { std.sys.Fs, std.sys.Clock, sys.Linux, GateNews } fails { std.sys.IoError } {
+    if o.waiting.is_none() {
+        o.waiting = .Some(std.sys.Clock.now())
+        GateNews.waits(true)
+    }
+    let holders: Vec<str> = []
+    for slot in 1..o.allowed + 1 { if sys.maybe_text(std.path.join(o.holders, "$slot.holder"))? is .Some(who) { holders.push(who.clone()) } }
+    let held = Held { gate: o.gate.clone(), holders, own: o.own.clone() }
+    if o.held == .Some(held.clone()) { return }
+    o.writes(held.said())?
+    GateNews.held(held)
+    o.held = .Some(held)
+}
+
+priv fn One.stops_waiting(mut o: One) needs { std.sys.Clock, GateNews } {
+    let .Some(since) = o.waiting else { return }
+    o.waited = seconds_since(since)
+    o.waiting = .None
+    GateNews.waits(false)
+}
+
+pub bundle RunsGates = {
+    Docker, Turnstile, GateNews, sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock
+}
+
+/// Returns when it has ended. The whole suite runs in CI's worktree, on the machine. `container`: that of the agent that
+/// runs check. None: check runs in an idle one with this image, and has it only while it's needed.
+///
+/// While enough earlier runs wait for a slot, it doesn't try to get one, and when one comes that is earlier, it lets that
+/// one go first. All of that is waiting.
+pub fn Gates.run(
+    g: Gates
+    crew: Crew
+    there: GatesThere
+    wanted: GateWanted
+    container: Option<Container>
+    image: Option<Image>
+    stop: sys.Stop
+) -> GateRun needs { RunsGates } fails { std.sys.IoError } {
+    let (home, gate) = (crew.home.clone(), wanted.gate.clone())
+    let allowed = if gate == VERIFY { g.slots.verify } else { g.slots.check }
+    let holders = std.path.join(home.of.holders(), gate)
+    sys.make_folders(holders)?
+    let file = std.path.join(home.gates(), "${wanted.number}.log")
+    sys.make_folders(home.gates())?
+    let command = there.command(gate) ?? ""
+    let o = One { file: file.clone(), holders, own: own(home), allowed, gate: gate.clone(), last: std.sys.Clock.now() }
+    o.writes("$gate of ${wanted.tree}: $command")?
+    let key = "${home.name} ${wanted.number}"
+    Turnstile.enter(gate, key, wanted.order, home.name)
+    defer Turnstile.leave(gate, key)
+    let (why, failed) = if gets_slot(mut o, std.path.join(home.of.slots(), gate), key, stop)? is .Some(slot) {
+        defer slot.release()
+        o.has_slot(slot.number, wanted.what)?
+        g.in_slot(mut o, crew, there, wanted, slot.file(), container, image, stop)?
+    } else { (STOPPED.clone(), false) }
+    o.stops_waiting()
+    if why != "" { o.writes(why)? }
+    GateRun {
+        ok: why == "" && !failed
+        waited: o.waited
+        seconds: if o.started is .Some(at) { seconds_since(at) } else { 0.0 }
+        file
+        lines: o.lines
+        tail: o.tail.clone()
+        why
+    }
+}
+
+/// None: it has to stop.
+priv fn gets_slot(mut o: One, folder: str, key: str, stop: sys.Stop) -> Option<Slot> needs { RunsGates } fails { std.sys.IoError } {
+    let looks: u64 = 0
+    while true {
+        if stop.is_set() { return .None }
+        if Turnstile.may_compete(o.gate, key) {
+            if looks % TRIES == 0 && take_slot(folder, o.allowed)? is .Some(slot) {
+                Turnstile.has_slot(o.gate, key)
+                return .Some(slot)
+            }
+            looks += 1
+        } else { looks = 0 }
+        o.waits()?
+        let _ = stop.waits(LOOK_AGAIN_MS)
+    }
+    .None
+}
+
+priv fn One.has_slot(mut o: One, number: i64, what: str) needs { RunsGates } fails { std.sys.IoError } {
+    o.stops_waiting()
+    o.started = .Some(std.sys.Clock.now())
+    o.last = std.sys.Clock.now()
+    sys.write_whole(std.path.join(o.holders, "$number.holder"), std.bytes.of_str("${o.own}$what"), 0o644)?
+}
+
+/// Why it has no result of its own, or nothing, and whether it failed.
+priv fn Gates.in_slot(
+    g: Gates
+    mut o: One
+    crew: Crew
+    there: GatesThere
+    wanted: GateWanted
+    keeps: i32
+    container: Option<Container>
+    image: Option<Image>
+    stop: sys.Stop
+) -> (str, bool) needs { RunsGates } fails { std.sys.IoError } {
+    let home: view sys.ProjectHome = crew.home
+    // only CI agents see its worktree, and they have CI's package folders
+    let in_ci = o.gate == VERIFY || is_in(wanted.folder, home.ci_worktree())
+    let program: Vec<str> = if o.gate == VERIFY { g.program.clone() } else { [INSIDE.clone(), "gate"] }
+    let words: Vec<str> = ["sh", "-c", there.command(o.gate) ?? ""]
+    program.append_move(move words)
+    let job = Job {
+        name: "${o.gate}-${wanted.number}"
+        command: program
+        folder: wanted.folder.clone()
+        variables: package_folders(if in_ci { home.ci_caches() } else { home.caches() }, there.tools)?.1
+        // a swarm that is killed doesn't take the gate with it, nor its slot
+        says: .File(o.out())
+        keeps: [keeps]
+    }
+    defer sys.remove_file(o.out()) ?? ()
+    let silence = if o.gate == VERIFY { there.silence.1 } else { there.silence.0 }
+    try {
+        if o.gate == VERIFY { return watched(mut o, move g.machine.start(job)?, stop, silence)? }
+        if container is .Some(its) { return watched(mut o, move Docker.start(its, job)?, stop, silence)? }
+        crew.for_check(image, in_ci) { its => watched(mut o, move Docker.start(its, job)?, stop, silence)? }?
+    } catch {
+        ContainersFailed { why } => broke(mut o, why)?
+        BuildFailed { said } => broke(mut o, said)?
+        _ => ?
+    }
+}
+
+priv fn broke(mut o: One, why: str) -> (str, bool) needs { std.sys.Fs, std.sys.Clock, sys.Points } fails { std.sys.IoError } {
+    for line in why.split("\n") { o.printed(line)? }
+    (BROKE.clone(), false)
+}
+
+priv fn watched(mut o: One, move running: Running, stop: sys.Stop, silence: i64) -> (str, bool) needs { RunsGates } fails { std.sys.IoError } {
+    errdefer { let _ = running.kill() }
+    let why = ""
+    let has_ended = false
+    while why == "" && !has_ended {
+        match running.line(LOOK_AGAIN_MS) {
+            .Line(line) => o.printed(std.text.from_utf8_lossy(line))?
+            .End => has_ended = true
+            .Nothing => {}
+        }
+        if stop.is_set() { why = STOPPED.clone() } else if seconds_since(o.last) >= (silence * 60).to_f64() {
+            why = "silent for $silence minute${if silence == 1 { "" } else { "s" }}"
+        }
+    }
+    if !has_ended { while running.line(0) is .Line(line) { o.printed(std.text.from_utf8_lossy(line))? } }
+    let code = if has_ended { running.ended() } else { running.kill() }
+    if code == 0 || code == FAILED { return ("", code == FAILED) } // also when it ended just before it was stopped
+    (if why == "" { BROKE.clone() } else { why }, false)
+}

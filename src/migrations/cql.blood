@@ -1,0 +1,383 @@
+/// The CQL programs that prove a migration: one for each table that changes and was there before.
+///
+/// A program knows this table, and of the tables around it only the columns that refer to it or that it refers to. CQL has
+/// no NULL, so an optional column gets a flag beside it that says whether it has a value. A value only has to be the same
+/// or another one, so all are texts there. What CQL can't state is left out: a unique index with such a condition is up to
+/// rules.blood, and for a reference `programs` refuses the migration.
+namespace migrations
+
+const TIMEOUT: u64 = 3600 // seconds. It's longer than `prove` waits, which can tell running out of time from a wrong migration
+const NUMBER: str = "r_number" // the number that SQLite gives a row, where no column has it
+
+/// By the new name of the table.
+pub fn programs(p: Plan, e_path: str) -> Map<str, str> fails { Refused } {
+    let wrong: Vec<str> = []
+    for change in p.changes { if change.old.is_some() { wrong.append_move(unstated(p, change)) } }
+    if !wrong.is_empty() { fail Refused { reasons: wrong } }
+    let out: Map<str, str> = Map.new()
+    for change in p.changes { if change.old is .Some(old) { out.insert(change.new.name.clone(), program(p, change, old, e_path)) } }
+    out
+}
+
+// ---- what it can state ----------------------------------------------------------------------------------------------
+
+/// Whether a program has it: with a condition, only one that compares columns with one value each. With a change, one
+/// that covers no old row is left out too, because CQL calls it a contradiction.
+pub fn stated(unique: Unique, table: Table, change: Option<Change>) -> bool {
+    let .Some(condition) = condition_of(unique.where_, table) else { return false }
+    for column in table.columns {
+        if (unique.columns.contains(column.name) || condition.contains(column.name)) && !is_plain(column) { return false }
+    }
+    if change is .Some(its) { if its.never(unique.columns) { return false } }
+    is_possible(table, condition, change)
+}
+
+/// Whether two values that SQLite takes for the same are also the same text. 0.0 and -0.0 aren't, and neither are 'a' and
+/// 'A' with a COLLATE.
+priv fn is_plain(column: Column) -> bool {
+    let comparable = column.type_ is "INTEGER" | "INT" | "TEXT" | "BLOB"
+    comparable && (column.collation ?? "BINARY") == "BINARY" && !column.generated
+}
+
+/// The value that each column has to have. None: it says something else.
+priv fn condition_of(where_: Option<str>, table: Table) -> Option<Map<str, Value>> {
+    let found: Map<str, Value> = Map.new()
+    let .Some(text) = where_ else { return .Some(found) }
+    let words = store.tokens(text)
+    let at: u64 = 0
+    while at < words.len() {
+        let left = words.len() - at
+        let its: Option<Column> = .None
+        for column in table.columns {
+            if std.text.eq_ignore_ascii_case(column.name, store.name_in(words[at])) { its = .Some(column.clone()) }
+        }
+        let column = its?
+        if found.contains(column.name) || left < 3 { return .None }
+        let (sign, value) = (words[at + 1].clone(), words[at + 2].clone())
+        let is_equal = sign == "=" || sign == "=="
+        if is_word(sign, "IS") && is_word(value, "NULL") {
+            found.insert(column.name.clone(), .Null)
+        } else if is_equal && value.starts_with("'") && column.type_ == "TEXT" {
+            found.insert(column.name.clone(), .Text(value[1..value.len() - 1].clone().replace("''", "'")))
+        } else if is_equal && is_whole_number(value) && column.type_ is "INTEGER" | "INT" {
+            found.insert(column.name.clone(), .Int(std.text.parse_i64(value) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }))
+        } else {
+            return .None
+        }
+        if left > 3 && !is_word(words[at + 3], "AND") || left == 4 { return .None }
+        at += 4
+    }
+    .Some(found)
+}
+
+priv fn is_whole_number(text: str) -> bool { std.bytes.of_str(text).all({ b => std.text.is_ascii_digit(b) }) }
+
+/// Whether CQL can state the reference: SQLite would also find the row for a value of another type.
+priv fn is_exact(tables: Map<str, Table>, table: Table, r: Reference) -> bool {
+    let .Some(target) = tables.get_view(r.table) else { return false }
+    for i in 0..r.columns.len() {
+        let .Some(one) = table.column(r.columns[i]) else { return false }
+        let .Some(other) = target.column(r.to[i]) else { return false }
+        if !is_plain(one) || !is_plain(other) || one.type_.replace("INTEGER", "INT") != other.type_.replace("INTEGER", "INT") { return false }
+    }
+    true
+}
+
+/// Why its references can't be proved.
+priv fn unstated(p: Plan, change: Change) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for (table, r) in references(p.new, change.new.name) {
+        if p.is_new(table.name) { continue } // it's empty
+        let what = "${table.name}: its reference from ${std.text.join(r.columns, ", ")} to ${r.table}"
+        if !is_exact(p.new, table, r) {
+            wrong.push("$what can't be proved. Its columns have to be of the same type, INTEGER or TEXT, without COLLATE, and not calculated")
+        } else if p.is_new(r.table) && !change.never(r.columns) {
+            wrong.push("$what has nothing to refer to in old rows, since that table is new and empty. Start with null")
+        }
+    }
+    wrong
+}
+
+/// Why no old row can break this reference of the new schema, when that needs no proof. `programs` leaves it out.
+pub fn trivial(p: Plan, table: Table, r: Reference) -> Option<str> {
+    let change = p.change(table.name)?
+    if change.old.is_none() { return .Some("new, empty table") }
+    if change.never(r.columns) { .Some("NULL in all old rows") } else { .None }
+}
+
+/// The references from this table and to it, each with the table it's in.
+pub fn references(tables: Map<str, Table>, name: str) -> Vec<(Table, Reference)> {
+    let out: Vec<(Table, Reference)> = []
+    for table in tables.values_view() {
+        for r in table.references { if table.name == name || r.table == name { out.push((table.clone(), r.clone())) } }
+    }
+    out
+}
+
+// ---- one program ----------------------------------------------------------------------------------------------------
+
+/// The part of the old or the new schema that a program knows.
+struct Side {
+    /// Each table with its columns.
+    entities: Map<str, Vec<str>>
+    /// The columns with a flag.
+    flags: Set<(str, str)>
+    /// The table whose rows are told apart by their number.
+    numbered: Option<str>
+}
+
+fn Side.has_flag(s: Side, table: str, column: str) -> bool { s.flags.contains((table.clone(), column.clone())) }
+
+fn Side.numbers(s: Side, table: str) -> bool { s.numbered == .Some(table.clone()) }
+
+fn Side.attributes(s: Side, prefix: str, tables: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for table in tables {
+        let entity = "${prefix}_${coded(table)}"
+        if s.numbers(table) { out.push("$NUMBER : $entity -> Varchar") }
+        for column in s.entities.lookup(table) ?? [] {
+            out.push("${value_of(column)} : $entity -> Varchar")
+            if s.has_flag(table, column) { out.push("${flag_of(column)} : $entity -> Boolean") }
+        }
+    }
+    out
+}
+
+fn Side.present(s: Side, row: str, table: str, columns: Vec<str>) -> Vec<str> { ["$row.${flag_of(column)} = true" for column in columns if s.has_flag(table, column)] }
+
+/// Where the values of a column of a new table come from.
+priv fn source(p: Plan, table: str, column: str) -> Source {
+    if p.change(table) is .Some(change) { change.columns.lookup(column) ?? .Constant(.Null) } else { .Old(column.clone()) }
+}
+
+/// The old table that a new one comes from.
+priv fn origin(p: Plan, table: str) -> str {
+    if p.change(table) is .Some(change) { if change.old is .Some(old) { return old.name.clone() } }
+    table.clone()
+}
+
+/// The columns that a program knows: all of the table that it's about, and the wanted ones of the others.
+priv fn side_of(tables: Map<str, Table>, focus: str, wanted: Set<(str, str)>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for table in tables.values_view() {
+        if table.name != focus && !wanted.items_view().any({ one => one.0 == table.name }) { continue }
+        out.insert(table.name.clone(), table.written().filter({ column => table.name == focus || wanted.contains((table.name.clone(), column.clone())) }))
+    }
+    out
+}
+
+priv fn program(p: Plan, change: Change, table: Table, e_path: str) -> str {
+    let (before, after) = (table.name.clone(), change.new.name.clone())
+    let old_around = references(p.old, before).filter({ one => is_exact(p.old, one.0, one.1) })
+    let new_around = references(p.new, after).filter({ one => trivial(p, one.0, one.1).is_none() })
+
+    // the columns of the tables around it that a reference names
+    let (named, named_before) = (named_in(new_around), named_in(old_around))
+    for (its, column) in named.items() {
+        let there = origin(p, its)
+        if source(p, its, column) is .Old(from) { named_before.insert((there.clone(), from)) }
+        named_before.insert((there, "")) // it has to be there, even without a column
+    }
+
+    let is_numbered = number_of(table).is_some() && number_of(change.new).is_some()
+    let (olds, news) = (side_of(p.old, before, named_before), side_of(p.new, after, named))
+    let optional: Set<(str, str)> = Set.new()
+    for one in p.old.values_view() { for column in one.columns { if !column.required { optional.insert((one.name.clone(), column.name.clone())) } } }
+    let flags: Set<(str, str)> = Set.new()
+    for (name, columns) in news.entries() {
+        for column in columns {
+            let required = if p.new.get_view(name) is .Some(its) { if its.column(column) is .Some(one) { one.required } else { false } } else { false }
+            let is_flagged = !required || match source(p, name, column) {
+                .Constant(value) => value == Value.Null
+                .Old(from) => optional.contains((origin(p, name), from))
+            }
+            if is_flagged { flags.insert((name.clone(), column.clone())) }
+        }
+    }
+    let old = Side { entities: olds.clone(), flags: optional, numbered: if is_numbered { .Some(before.clone()) } else { .None } }
+    let new = Side { entities: news.clone(), flags, numbered: if is_numbered { .Some(after.clone()) } else { .None } }
+
+    let copied: Vec<str> = []
+    if is_numbered { copied.push("$NUMBER -> x.$NUMBER") }
+    for column in olds.lookup(before) ?? [] {
+        copied.push("${value_of(column)} -> x.${value_of(column)}")
+        if old.has_flag(before, column) { copied.push("${flag_of(column)} -> x.${flag_of(column)}") }
+    }
+
+    let new_rules = rules_of(change.new, new, new_around, .Some(change.clone()))
+    for column in change.new.columns {
+        if column.required && new.has_flag(after, column.name) { new_rules.push("forall x : t_${coded(after)} -> where x.${flag_of(column.name)} = true") }
+    }
+    let lines: Vec<str> = ["options", "\talways_reload = true", "\te_path = \"$e_path\"", "\ttimeout = $TIMEOUT", "", "typeside Ty = literal {", "\timports sql", "}"]
+    lines.append_move(schema_block("Old", ["t_${coded(one)}" for one in olds.keys()], old.attributes("t", olds.keys())))
+    lines.append_move(block("constraints OldC = literal : Old", rules_of(table, old, old_around, .None)))
+    lines.append_move(schema_block("New", ["t_${coded(one)}" for one in news.keys()], new.attributes("t", news.keys())))
+    lines.append_move(block("constraints NewC = literal : New", new_rules))
+    let both = old.attributes("o", [before.clone()])
+    both.append_move(new.attributes("t", [after.clone()]))
+    lines.append_move(schema_block("Pair", ["o_${coded(before)}", "t_${coded(after)}"], both))
+    lines.append_move(block("constraints PairC = literal : Pair", facts(change, before, old, new)))
+    lines.append_move(block("query Migrate = literal : Old -> New", [made_from(p, one, old, new) for one in news.keys()]))
+    lines.append_move(block("query Proof = literal : Old -> Pair", [entity("o_${coded(before)}", before, copied), made_from(p, after, old, new)]))
+    lines.append_move(["command proveNewRules = check_query Migrate OldC NewC", "command proveFacts = check_query Proof OldC PairC", "query Zend = identity Old", ""])
+    std.text.join(lines, "\n")
+}
+
+priv fn named_in(around: Vec<(Table, Reference)>) -> Set<(str, str)> {
+    let out: Set<(str, str)> = Set.new()
+    for (table, r) in around {
+        for column in r.columns { out.insert((table.name.clone(), column.clone())) }
+        for column in r.to { out.insert((r.table.clone(), column.clone())) }
+    }
+    out
+}
+
+/// How the query makes a row of the new table from the row x of the old one.
+priv fn made_from(p: Plan, table: str, old: Side, new: Side) -> str {
+    let from = origin(p, table)
+    let attributes: Vec<str> = []
+    if new.numbers(table) { attributes.push("$NUMBER -> x.$NUMBER") }
+    for column in new.entities.lookup(table) ?? [] {
+        let (value, flag): (str, str) = match source(p, table, column) {
+            .Constant(constant) => (constant.in_cql(), if constant == Value.Null { "false" } else { "true" })
+            .Old(its) => ("x.${value_of(its)}", if old.has_flag(from, its) { "x.${flag_of(its)}" } else { "true" })
+        }
+        attributes.push("${value_of(column)} -> $value")
+        if new.has_flag(table, column) { attributes.push("${flag_of(column)} -> $flag") }
+    }
+    entity("t_${coded(table)}", from, attributes)
+}
+
+/// What the schema says about the table and about the references around it. With a change, what can't happen in any old
+/// row is left out, because CQL calls it a contradiction. That the constants are what they are is a fact.
+priv fn rules_of(table: Table, side: Side, around: Vec<(Table, Reference)>, change: Option<Change>) -> Vec<str> {
+    let name = "t_${coded(table.name)}"
+    let out: Vec<str> = []
+    if !table.key.is_empty() { out.push(one_row(name, side, table.name, table.key, [])) }
+    if side.numbered.is_some() { out.push("forall a b : $name where a.$NUMBER = b.$NUMBER -> where a = b") }
+    for unique in table.unique {
+        if !stated(unique, table, change) { continue }
+        let guards: Vec<str> = []
+        for (column, value) in (condition_of(unique.where_, table) ?? Map.new()).entries() {
+            for row in ["a", "b"] {
+                if value == Value.Null {
+                    guards.push("$row.${flag_of(column)} = false")
+                } else {
+                    guards.append_move(side.present(row, table.name, [column.clone()]))
+                    guards.push("$row.${value_of(column)} = ${value.in_cql()}")
+                }
+            }
+        }
+        out.push(one_row(name, side, table.name, unique.columns, guards))
+    }
+    for (other, r) in around {
+        let guards = std.text.join(side.present("x", other.name, r.columns), " ")
+        let to = ["y.${value_of(r.to[i])} = x.${value_of(r.columns[i])}" for i in 0..r.to.len()]
+        to.append_move(side.present("y", r.table, r.to))
+        let when = if guards.is_empty() { "" } else { "where $guards " }
+        out.push("forall x : t_${coded(other.name)} $when-> exists y : t_${coded(r.table)} where ${std.text.join(to, " ")}")
+    }
+    out
+}
+
+/// Whether a row can meet the condition of an index.
+priv fn is_possible(table: Table, condition: Map<str, Value>, change: Option<Change>) -> bool {
+    for (name, wanted) in condition.entries() {
+        if wanted == Value.Null && table.column(name) is .Some(column) { if column.required { return false } }
+        let .Some(its) = change else { continue }
+        match its.columns.lookup(name) {
+            .Some(.Constant(value)) => { if value != wanted { return false } }
+            .Some(.Old(from)) => {
+                if wanted == Value.Null && its.old is .Some(old) { if old.column(from) is .Some(column) { if column.required { return false } } }
+            }
+            .None => {}
+        }
+    }
+    true
+}
+
+/// Two rows with the same values in these columns are one. Those with NULL there are never the same.
+priv fn one_row(name: str, side: Side, table: str, columns: Vec<str>, guards: Vec<str>) -> str {
+    let all: Set<str> = Set.new()
+    for column in columns { all.insert("a.${value_of(column)} = b.${value_of(column)}") }
+    for row in ["a", "b"] { for flag in side.present(row, table, columns) { all.insert(flag.clone()) } }
+    for guard in guards { all.insert(guard.clone()) }
+    "forall a b : $name where ${std.text.join(all.items(), " ")} -> where a = b"
+}
+
+/// What the operations promise: each old row is there with all its values, no other one is, and each new column has its
+/// constant.
+priv fn facts(change: Change, before: str, old: Side, new: Side) -> Vec<str> {
+    let after = change.new.name.clone()
+    let (same, constants): (Vec<str>, Vec<str>) = ([], [])
+    if new.numbered.is_some() { same.push("y.$NUMBER = x.$NUMBER") }
+    for (column, from) in change.columns.entries() {
+        let has_flag = new.has_flag(after, column)
+        match from {
+            .Constant(value) => {
+                if value != Value.Null { constants.push("y.${value_of(column)} = ${value.in_cql()}") }
+                if has_flag { constants.push("y.${flag_of(column)} = ${if value == Value.Null { "false" } else { "true" }}") }
+            }
+            .Old(its) => {
+                same.push("y.${value_of(column)} = x.${value_of(its)}")
+                if has_flag { same.push("y.${flag_of(column)} = ${if old.has_flag(before, its) { "x.${flag_of(its)}" } else { "true" }}") }
+            }
+        }
+    }
+    let (x, y, all) = ("x : o_${coded(before)}", "y : t_${coded(after)}", std.text.join(same, " "))
+    let out: Vec<str> = ["forall $x -> exists $y where $all", "forall $y -> exists $x where $all"]
+    for constant in constants { out.push("forall $y -> where $constant") }
+    out
+}
+
+// ---- its text -------------------------------------------------------------------------------------------------------
+
+priv fn schema_block(name: str, entities: Vec<str>, attributes: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = ["schema $name = literal : Ty {", "\tentities ${std.text.join(entities, " ")}", "\tattributes"]
+    for one in attributes { lines.push("\t\t$one") }
+    lines.push("}")
+    lines
+}
+
+priv fn block(head: str, inside: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = ["$head {"]
+    for one in inside { lines.push("\t$one") }
+    lines.push("}")
+    lines
+}
+
+priv fn entity(name: str, source: str, attributes: Vec<str>) -> str {
+    "entity $name -> {from x:t_${coded(source)}\n\t\tattributes ${std.text.join(attributes, " ")} }"
+}
+
+priv fn value_of(column: str) -> str { "c_${coded(column)}" }
+
+priv fn flag_of(column: str) -> str { "p_${coded(column)}" }
+
+/// In letters, digits and underscores, which is all that CQL allows. Two names never become the same, and with what is put
+/// in front, none is a word of CQL.
+fn coded(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c == '_' { out.push("__") } else if is_simple(c) { out.push(std.text.from_scalar(c)) } else { out.push("_${std.text.fmt_hex_u64(c.to_u64(), 1)}_") }
+    }
+    out
+}
+
+priv fn is_simple(c: u32) -> bool { c < 128 && std.text.is_ascii_alnum(c.to_u8()) }
+
+/// Every value has its own text. NULL gets one too, which its flag makes meaningless.
+fn Value.in_cql(v: Value) -> str {
+    let text = match v {
+        .Null => ""
+        .Text(its) => its.clone()
+        _ => v.shown()
+    }
+    let out = "\""
+    for c in text.chars() {
+        let stays = is_simple(c) || c == '_' || c == ' ' || c == '.' || c == '+' || c == '-'
+        if stays { out.push(std.text.from_scalar(c)) } else { out.push("$$${std.text.fmt_hex_u64(c.to_u64(), 1)}$$") }
+    }
+    out.push("\"")
+    out
+}

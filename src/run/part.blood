@@ -1,0 +1,142 @@
+/// How a run ends, what a role adds to it, and what it gives a role. A role is a layer of `Part`, which needs `Run`.
+namespace run
+
+/// Why it was interrupted. `Halted`: its session can go on.
+@derive(Copy, Eq, Show)
+pub enum Because { Stopped, Crashed, Halted, MovedOn }
+
+@derive(Eq, Show)
+pub struct Ending {
+    pub how: core.How
+    pub why: str
+    /// Only when it was interrupted.
+    pub reason: Option<Because> = .None
+}
+
+pub fn Ending.halts(e: Ending) -> bool { e.reason == .Some(.Halted) }
+
+pub fn failed(why: str) -> Ending { Ending { how: .Failed, why: why.clone() } }
+
+pub fn interrupted(why: str, reason: Because) -> Ending { Ending { how: .Interrupted, why: why.clone(), reason: .Some(reason) } }
+
+/// The run that did this ends, since its ticket moved on.
+pub fn moved_on() -> Ending { interrupted("the ticket has moved on", .MovedOn) }
+
+/// No failed try, and no result.
+pub fn halted() -> Ending { interrupted("its account is used up", .Halted) }
+
+pub fn sign_in_refused() -> Ending { interrupted("its sign-in was refused", .Halted) }
+
+/// How a run ends when that is why the model didn't answer.
+pub fn because_of(trouble: projects.providers.Trouble) -> Ending {
+    match trouble.kind {
+        .Passing => failed(trouble.text)
+        .UsageLimit => halted()
+        .SignIn => sign_in_refused()
+    }
+}
+
+/// What an agent works with.
+pub struct Account { pub provider: projects.providers.Provider, pub model: projects.providers.Model, pub secret: str }
+
+/// Why a session can't go on. Then its work starts over.
+@derive(Eq, Show)
+pub struct Lost { pub why: str }
+
+/// What a run of a gate came to. The whole output is in `file`.
+@derive(Eq, Show)
+pub struct GateRun {
+    pub ok: bool
+    /// Seconds until it had a slot.
+    pub waited: f64
+    /// Without the waiting.
+    pub seconds: f64
+    pub file: str
+    /// How many lines it printed, and the last ones of them.
+    pub lines: u64
+    pub tail: Vec<str>
+    /// It has no result of its own, and this is why: `STOPPED`, `BROKE` or how long it was silent. Empty when it has one.
+    pub why: str = ""
+    /// It's the suite of a task, which passed and changed files. Those are thrown away.
+    pub left_out: bool = false
+}
+
+pub const STOPPED: str = "stopped"
+/// Its container or its process, without a result.
+pub const BROKE: str = "it broke off"
+
+pub fn GateRun.has_no_result(g: GateRun) -> bool { g.why == STOPPED || g.why == BROKE }
+
+/// What a role adds to a run, for one kind of work. `limit` and `in_ci` stay the same.
+pub shareable service Part {
+    /// Minutes.
+    fn limit() -> i64
+    /// Whether it gets CI's worktree and package folders, and not those that all others share.
+    fn in_ci() -> bool
+    /// Ask for them after `request` or `go_on`: only then the CI agent knows which ones it has. They stay the same then.
+    fn commands() -> Vec<str>
+    fn workplace() -> repo.Checkout fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket }
+    /// After `workplace`.
+    fn request() -> str fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket }
+    /// One of `commands`, with the words after it. One at a time.
+    fn command(verb: str, words: Vec<str>) -> run.channel.Reply fails {
+        Refused
+        Misused
+        repo.Failed
+        std.sys.IoError
+        lite.Refused
+        store.facts.NoTicket
+    }
+    /// The tree of the files in its workplace as they are now.
+    fn files() -> str fails { repo.Failed }
+    /// What is saved or thrown away in its workplace. Not when it's only halted.
+    fn over(ending: Ending) -> () fails { repo.Failed, std.sys.IoError }
+    /// What it has to know to go on. While it's halted, its workplace stays as it is.
+    fn pause() -> std.json.Value
+    /// Instead of `workplace` and `request`, with what `pause` gave.
+    fn go_on(kept: std.json.Value, checkout: repo.Checkout) -> () fails { Lost, repo.Failed }
+}
+
+/// What came of something that was handed on. `event`: its number, if it was still handed in.
+@derive(Copy, Eq, Show)
+pub struct HandedOn { pub event: Option<i64>, pub goes_on: bool }
+
+/// What a run gives its part.
+pub shareable service Run {
+    /// For something that can be handed in several times in a run.
+    fn id(what: str) -> str
+    /// What is in a file that the current command names. It can be anywhere in the container.
+    fn file(name: str) -> str fails { Refused }
+    /// Nothing in it may go on, also nothing that it started on the machine.
+    fn is_over() -> bool
+    /// Is set then.
+    fn over() -> sys.Stop
+    /// Nothing else can end it until `let_go`. Whether it still goes on. Both are called through `undecided`.
+    fn hold() -> bool
+    fn let_go() -> ()
+    /// Ends it without a result, which is no failed try: somebody else goes on from what is saved.
+    fn leave_the_rest(why: str) -> run.channel.Reply
+    /// The last thing it does. What comes too late is kept with the ticket, if it says something about it. `said`: what the
+    /// agent hears, without the end of the sentence.
+    fn hand_in(given: core.Input, ending: Ending, said: str) -> run.channel.Reply fails { Refused, core.NotAllowed, lite.Refused, store.facts.NoTicket }
+    /// Something that doesn't end it, unless the ticket moves on because of it: then it ends like that.
+    fn hand_on(given: core.Input, ending: Ending) -> HandedOn fails { Refused, core.NotAllowed, lite.Refused, store.facts.NoTicket }
+    /// In the chat. Gives back its number, or none when the run is over.
+    fn write(given: chat.Given) -> Option<i64> fails { core.NotAllowed, chat.Newer, lite.Refused, store.facts.NoTicket }
+    /// All that was written there.
+    fn read(place: core.Place) -> Vec<chat.Message> fails { lite.Refused, store.facts.NoTicket }
+    /// What the core wouldn't take this for, to say it together with everything else. Nothing is handed in.
+    fn refusals(given: core.Input) -> Vec<str> fails { lite.Refused }
+    /// With the tree of the files afterwards. None: it has passed on exactly these before. When it has no result, the tree
+    /// is the one given.
+    fn gate(name: str, tree: str) -> (Option<GateRun>, str) fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket }
+    /// A line in the file of the run.
+    fn note(what: str, values: Vec<(str, std.json.Value)>) -> () fails { std.sys.IoError }
+}
+
+/// Nothing else can end the run while this works. `.None`: it's over already.
+pub fn undecided<T>(work: () -> T fails E) -> Option<T> needs { Run } fails E {
+    let goes_on = Run.hold()
+    defer Run.let_go()
+    if goes_on { .Some(work()?) } else { .None }
+}

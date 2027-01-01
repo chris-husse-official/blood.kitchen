@@ -1,0 +1,497 @@
+/// The commands of each role and of the chat on a whole swarm, and what each is told when it starts.
+namespace tests.whole_commands
+
+const HAND_IN: str = tests.under.HAND_IN
+const APPROVE: str = tests.under.APPROVE
+const HOLD: str = tests.under.HOLD
+const PM: str = "product_manager"
+const LEAD: str = "dev_lead"
+const QA: str = "qa_lead"
+const CI: str = "ci_agent"
+const BOSS: str = "engineering_manager"
+const ONE: str = "echo one > one\n$HAND_IN"
+const BREAKS: str = "fail {\"code\": -32603, \"message\": \"Something new\"}"
+const REFUSED: str = "fail {\"code\": -32000, \"message\": \"Authentication required\"}"
+const CHANNELS: str = "channels: {product: [Pam], dev: [Dev, Ada, Quinn]}\n"
+
+bundle Needed = { tests.under.Needed }
+
+priv fn has(text: str, words: Vec<str>) needs { std.test.Asserts } { for one in words { if !text.contains(one) { std.test.assert_eq_str("what is missing", text, one) } } }
+
+/// An epic whose text says what these roles do.
+priv fn agreed(u: tests.under.Under, scripts: Vec<(str, str)>) -> i64 needs { Needed } { u.agreed(tests.under.with(scripts)) }
+
+/// What each command of `swarm` was answered, by what follows its name.
+priv fn answered(text: str) -> Vec<str> { text.split("$$ swarm ").slice(1, text.split("$$ swarm ").len()) }
+
+priv fn general(thread: Option<i64> = .None) -> core.Place { core.Place { channel: .Some("general"), thread } }
+
+/// What each line of its last session was told.
+priv fn session(u: tests.under.Under, who: str, lines: str, place: str = "#general") -> Vec<str> needs { Needed } {
+    let before = u.sessions(who).len()
+    u.you(place, "@${std.text.ascii_lower_str(who)} please\n\n${tests.detours.does(lines)}")
+    u.until() { u.sessions(who).len() > before && !u.looks() }
+    let parts = u.heard_in(tests.under.last(u.sessions(who))).split("$$ ")
+    parts.slice(1, parts.len())
+}
+
+/// The part of a request between these.
+priv fn between(text: str, first: str, second: str) -> str { text.split(first)[1].split(second)[0].clone() }
+
+// ---- the chat -------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "messages are of the session, and one replaces another" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: CHANNELS.clone() })?
+        u.runs() {
+            let epic = u.written()
+            let other = u.posts("Pam", "The wish is old", core.Place { channel: .Some("product") }) // where Ada isn't
+            let lines = """
+                swarm message '#general' 'A new thread'
+                swarm message $other 'I look into it'
+                swarm message '#$epic' 'I have read it'
+                swarm message {here} First | tee "$$HOME/said"
+                swarm message {here} --replaces "$$(tr -dc 0-9 < "$$HOME/said")" Second
+                """
+            let said = session(u, "Ada", std.text.trim(lines).clone())
+            let numbers = u.all("SELECT id FROM chat_message WHERE author = 'Ada' ORDER BY id")
+            assert numbers.len() == 4 && said.len() == 5
+            has(said[1], ["Nothing is sent yet. This was written meanwhile:", "The wish is old"])
+            for (i, number) in [(0u64, 0u64), (2u64, 1u64), (3u64, 2u64), (4u64, 3u64)] { has(said[i], ["It's sent, as message ${numbers[number]}."]) }
+            assert u.said_at("#$epic") == ["Ada|I have read it"]
+            assert u.all("SELECT text, replaces FROM chat_message WHERE replaces IS NOT NULL") == ["Second|${numbers[2]}"]
+            assert u.all("SELECT DISTINCT run FROM chat_message WHERE author = 'Ada'") == u.sessions("Ada") && u.sessions("Ada").len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+/// And the same command again sends the message.
+@tag("slow")
+test "what was written meanwhile is shown first" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "@ada how is it going?\n\n${tests.detours.does("$HOLD\nswarm message {here} Well\nswarm message {here} Well")}")
+            u.until_held()
+            let thread = u.thread()
+            u.you(thread, "And when is it done?")
+            u.until() { u.said_at(thread).len() == 2 }
+            u.lets_go()
+            u.until_quiet()
+            assert u.sessions("Ada").len() == 1
+            let said = u.heard_in(u.sessions("Ada")[0]).split("$$ ")
+            assert said.len() == 4
+            has(said[2], ["Nothing is sent yet. This was written meanwhile:", "from the owner", "    And when is it done?", "send it again"])
+            has(said[3], ["It's sent"])
+            let all = u.said_at(thread)
+            assert all.len() == 3 && all[1].ends_with("|And when is it done?") && all[2] == "Ada|Well"
+            assert u.all("SELECT message FROM chat_handled WHERE employee = 'Ada'").len() == 2 // so it isn't woken up again for what it was shown
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "messages and tickets are found" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let _ = u.written("Carts of many sizes")
+            let number = u.posts("Quinn", "The cart of a test is slow", general())
+            let said = session(u, "Ada", "swarm search cart\nswarm search carts\nswarm search \"$$(echo no)thing (like\"\nswarm message {here} Done")
+            has(said[0], ["Message $number from Quinn, the QA lead", "In thread $number of #general"])
+            has(said[1], ["Epic 1: An epic", "Carts of many sizes"])
+            has(said[2], ["Nothing has all these words"])
+        }
+        u.close()
+    }? } }
+}
+
+priv fn chats(role: str, thread: i64) -> str { "swarm message '#general' 'Hello from $role'\nswarm thread $thread\nswarm search slow\nswarm react $thread 👍" }
+
+/// That of a task, a plan, a review and CI.
+@tag("slow")
+test "every other run has the chat too" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let thread = u.posts("Quinn", "The tests are slow", general())
+            let roles: Vec<str> = [PM.clone(), LEAD.clone(), "coder", QA.clone(), CI.clone()]
+            let plan = tests.detours.plans(["{\"title\": \"Build\", \"text\": \"Build it\", \"covers\": [1]}"])
+            let (epic, story, task) = (1i64, 2i64, 3i64)
+            u.script(LEAD, story, "${chats(LEAD, thread)}\n$plan")
+            u.script("coder", task, "${chats("coder", thread)}\necho > broken\n$HAND_IN")
+            u.script(QA, task, "${chats(QA, thread)}\n$APPROVE")
+            u.script(CI, epic, "${chats(CI, thread)}\nrm broken\nswarm hand-in --fix 'It was broken'")
+            u.script(PM, epic, "${chats(PM, thread)}\n$APPROVE")
+            assert u.agreed() == epic
+            let _ = u.asks_for(.Starts(epic))
+            u.until() { u.ends(epic, CI) == ["handed_in"] }
+            for role in roles {
+                assert u.said_at("#general").any { one => one.ends_with("|Hello from $role") }
+                let ticket = if role == PM || role == CI { epic } else if role == LEAD { story } else { task }
+                let heard = u.heard(ticket, role)
+                assert heard.contains("It's sent") && heard.split("The tests are slow").len() == 3
+            }
+            assert u.all("SELECT author FROM chat_reaction").len() == roles.len()
+        }
+        u.close()
+    }? } }
+}
+
+// ---- the product manager --------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R9.2-2] [R9.2-3] what is protected is committed in your name, and it's known who made it" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let lines = "echo no > a.txt; echo 'a new rule' > docs/design/T2.md\nswarm protect --message 'A new rule'\ngit show HEAD:a.txt > a.txt\nswarm protect --message 'A new rule'\nswarm protect --message Again\ngit status --porcelain\nswarm start"
+            let epic = agreed(u, [(PM, lines)])
+            u.until() { u.ends(epic, PM) == ["handed_in"] }
+            let said = answered(u.heard(epic, PM))
+            has(said[0], ["- a.txt isn't protected"])
+            has(said[1], ["It's committed"])
+            has(said[2], ["nothing changed", "$$ git status --porcelain\n(exit code 0)"])
+            has(said[3], ["It's started"])
+            let built = u.built(epic)
+            assert built.len() == 1 && u.git(["log", "-1", "--format=%an %s", built[0].clone()]) == "Olive Owner A new rule"
+            assert u.one("SELECT employee FROM commit_fact WHERE sha = '${built[0]}'") == "Pam"
+            assert u.git(["show", "--name-only", "--format=", built[0].clone()]) == "docs/design/T2.md"
+            assert u.all("SELECT sha FROM protected_change") == built
+        }
+        u.close()
+    }? } }
+}
+
+priv fn keeps_what_is_protected(u: tests.under.Under, reviews: bool) needs { Needed } {
+    let page = "docs/design/T2.md"
+    let text = tests.under.with([(PM, "echo new > $page\nswarm ask owner Well\nrm $page\nswarm ask owner Well")])
+    let epic = if reviews { u.epic_of([[("coder", ONE.clone())]], false, text) } else { u.agreed(text) }
+    u.until() { u.ends(epic, PM) == ["asked"] }
+    let parts = u.heard(epic, PM).split("$$ swarm ask owner Well\n")
+    has(parts[1], ["you changed $page. Commit that with `swarm protect` first"])
+    has(parts[2], ["The question is asked"])
+}
+
+@tag("slow")
+test "a question does not lose changed protected files: at the start" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            keeps_what_is_protected(u, false)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a question does not lose changed protected files: in the review" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            keeps_what_is_protected(u, true)
+        }
+        u.close()
+    }? } }
+}
+
+/// When there is something that only you can settle, you're asked, and the epic waits for it.
+@tag("slow")
+test "[R4.6-2] [R4.6-4] only the product manager starts an epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = agreed(u, [(PM, "swarm ask owner 'Main has a cart already. Still?'\nnext run\nswarm start")])
+            u.until() { u.state(epic) == "blocked" }
+            u.until_quiet()
+            assert u.ends(epic, PM) == ["asked"] && u.state(epic + 1) == "ready"
+            u.you("#$epic", "Yes, still")
+            u.until() { u.state(epic) == "in_progress" }
+            has(u.requests(epic, PM)[0], ["The owner answered: Yes, still"])
+            u.until() { u.state(epic + 1) == "in_progress" }
+            assert u.all("SELECT role, employee FROM result WHERE kind = 'main_checked'") == ["product_manager|Pam"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "everything wrong with a start is named at once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let new = tests.detours.gives("e.json", "{\"ticket\": 1, \"title\": \"An epic\", \"text\": \"Another purpose\"}")
+            let epic = agreed(u, [(PM, "$new\nswarm epic $$HOME/e.json\necho > docs/design/T2.md\nswarm start now\nswarm ask me")])
+            u.until() { u.ends(epic, PM) == ["failed"] }
+            let said = answered(u.heard(epic, PM))
+            has(said[1], ["- 'now' isn't known here\n- you changed docs/design/T2.md. ", "\n- you haven't agreed to the current version of epic 1\n"])
+            has(said[2], ["- you changed docs/design/T2.md. ", "Use `swarm ask <role>"])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "everything wrong with an epic file is named at once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let story = "{\"title\": \"S\", \"text\": \"\", \"rules\": {\"1\": \"R\"}, \"ticket\": 2}"
+            let epic = agreed(u, [(PM, "${tests.detours.gives("e.json", "{\"title\": \"Next\", \"text\": \"\", \"stories\": [$story, $story]}")}\nswarm epic $$HOME/e.json")])
+            u.until() { u.ends(epic, PM) == ["failed"] }
+            has(answered(u.heard(epic, PM))[0], ["\n- stories[0].ticket: ", "\n- stories[1].ticket: "])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the approval is the one from when the epic was created" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "approval: owner\n" })?
+        u.runs() {
+            let story = "{\"title\": \"S\", \"text\": \"\", \"rules\": {\"1\": \"R\"}}"
+            let new = tests.detours.gives("e.json", "{\"title\": \"Next\", \"text\": \"Later\", \"stories\": [$story, $story]}")
+            let first = agreed(u, [(PM, "$new\nswarm epic $$HOME/e.json\nswarm start")])
+            u.until() { u.ends(first, PM) == ["handed_in"] }
+            has(u.heard(first, PM), ["It's epic 3, with the stories 4 and 5."])
+            u.closes()
+            let settings = std.path.join(u.t.home.settings(), "project.yaml")
+            let text = sys.read_text(settings) ?? ""
+            assert text.contains("approval: owner")
+            sys.write(settings, std.bytes.of_str(text.replace("approval: owner", "approval: none"))) ?? ()
+            u.opens()
+            for _ in 0..3 { let _ = u.looks() }
+            assert u.all("SELECT approval, state FROM ticket WHERE id = 3") == ["owner|backlog"]
+            // and what is created now has the new one
+            assert u.one("SELECT approval FROM ticket WHERE id = ${u.written()}") == "none"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "epics are ordered and cancelled" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = agreed(u, [(PM, "$HOLD\nswarm order 3 1\nswarm order 3 nine\nswarm cancel 3\nswarm cancel 3 'It is not needed'\nswarm cancel 1 'Nor this'")])
+            u.until_held()
+            let other = u.agreed()
+            assert other == 3
+            u.reorders([epic, other])
+            u.lets_go()
+            u.until() { u.ends(epic, PM) == ["handed_in"] }
+            has(u.heard(epic, PM), ["swarm order <epic> <epic>", "swarm cancel <number>"])
+            assert u.one("SELECT new_order FROM reorder ORDER BY id DESC LIMIT 1") == "[$other, $epic]"
+            assert u.state(other) == "cancelled" && u.state(epic) == "cancelled" && u.results(epic, "cancel") == ["null|Nor this"]
+        }
+        u.close()
+    }? } }
+}
+
+// ---- the others -----------------------------------------------------------------------------------------------------
+
+priv fn loses_its_changes(u: tests.under.Under, role: str) needs { Needed } {
+    let changes = "echo changed > one; echo > new; rm a.txt\ngit status --porcelain\n${tests.under.finds("No", "one", "Yes")}"
+    let coder = "$ONE\nnext run\ngit status --porcelain\ncat one\necho two > two\n$HAND_IN"
+    let task = u.task_of([("coder", coder), (role.clone(), "$changes\nnext run\n$APPROVE")])
+    u.until_done([task])
+    has(tests.under.printed_in(u.files_of(task, role)[0]), ["?? new"])
+    has(u.heard(task), ["$$ git status --porcelain\n(exit code 0)\n$$ cat one\none\n"])
+    assert !u.files(u.commit_of(task)).contains("new")
+}
+
+@tag("slow")
+test "what a reviewer changed is gone: the dev lead" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            loses_its_changes(u, LEAD)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what a reviewer changed is gone: the QA lead" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            loses_its_changes(u, QA)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the dev lead replaces a task" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let part = "{\"title\": \"Part\", \"text\": \"\", \"covers\": [1]}"
+            let lead = "${tests.detours.gives("r.json", "{\"text\": \"Too big\", \"tasks\": []}")}\nswarm replace $$HOME/r.json\n${tests.detours.gives("r.json", "{\"text\": \"Too big\", \"tasks\": [$part, $part]}")}\nswarm replace $$HOME/r.json"
+            let task = u.task_of([("coder", "$ONE\nnext run\nswarm ask dev_lead 'It is too big'"), (LEAD, "${tests.under.finds("Too much", "one", "Less of it")}\nnext run\n$lead")])
+            u.until() { u.state(task) == "cancelled" }
+            has(u.heard(task, LEAD), ["another task has to take over"])
+            let all = u.tasks(u.epics()[0])
+            assert all.len() == 3
+            u.until_done([all[1], all[2]])
+            assert u.results(task, "review").len() == 1 // so its commit was kept, until the task was cancelled
+            u.until_quiet()
+            for one in u.git(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm"]).lines() { assert !one.contains("task-$task") && !one.contains("/reviewed/$task/") }
+        }
+        u.close()
+    }? } }
+}
+
+/// Nobody can ask it anything with a command, but you can give it a question that you were asked.
+priv fn decides(u: tests.under.Under, passes: bool) needs { Needed } {
+    let task = u.task_of([
+        ("coder", "swarm ask owner Which\nnext run\n$ONE")
+        (BOSS.clone(), if passes { "swarm pass dev_lead 'It is about the code'" } else { "swarm answer 'The old one'" })
+        (LEAD.clone(), if passes { "swarm answer 'The old one'\nnext run\n$APPROVE" } else { APPROVE.clone() })
+    ])
+    u.until() { u.state(task) == "blocked" }
+    u.you("#$task", "@max decide that\n\n${tests.detours.says(["{\"answered\": false}"])}")
+    u.until_done([task])
+    assert u.ends(task, BOSS) == ["handed_in"] && tests.under.last(u.results(task, "reply")) == "null|The old one"
+}
+
+@tag("slow")
+test "an engineering manager that you tag answers" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Max scripted engineering_manager"] })?
+        u.runs() {
+            decides(u, false)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an engineering manager that you tag passes it on" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Max scripted engineering_manager"] })?
+        u.runs() {
+            decides(u, true)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a stuck task is the dev lead's to decide" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("$BREAKS\nnext run\n$BREAKS\nnext run\n$BREAKS\nnext run\n$ONE")
+            for minutes in [1i64, 5i64] {
+                u.until_quiet()
+                u.moves_clock(minutes)
+            }
+            u.until_done([task])
+            has(tests.under.asked_in(u.files_of(task, LEAD)[0])[0], ["3 tries failed"])
+        }
+        u.close()
+    }? } }
+}
+
+/// And the coders of another one go on.
+@tag("slow")
+test "reviewers of a refused account wait" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { provider: "other" })?
+        u.runs() {
+            let first = u.task_of([("coder", ONE.clone()), (LEAD, REFUSED.clone())])
+            u.until() { u.ends(first, LEAD) == ["interrupted"] }
+            let second = u.task(ONE)
+            u.until() { u.state(second) == "code_review" }
+            u.until_quiet()
+            assert u.ends(second, LEAD).is_empty() && u.t.told().len() == 1
+            has(u.t.told()[0], ["The sign-in for other is refused"])
+        }
+        u.close()
+    }? } }
+}
+
+// ---- what they are told ---------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R7.2-2] after a follow-up only that is reviewed, also after a rebase" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            let manager = "${tests.under.finds("It lacks a name", "the cart", "Give it one")}\nnext run\n$APPROVE"
+            let epic = u.epic_of([[("coder", ONE.clone())]], false, tests.under.with([(PM, manager)]))
+            u.until() { u.tasks(epic).len() == 2 }
+            let reviewed = u.one("SELECT sha FROM result WHERE kind = 'review' AND role = 'product_manager'")
+            u.t.project.save([("from-main.txt", "somebody else's\n")], "On main") ?? ()
+            u.until() { u.state(epic) == "ci" }
+            assert u.ends(epic, PM).len() == 2
+            let request = between(u.requests(epic, PM)[0], "## Your request", "# Epic")
+            has(request, [reviewed.clone(), "- built-${u.tasks(epic)[1]}\n"])
+            assert !request.contains("- one\n") && !request.contains("from-main.txt")
+            assert u.git(["cat-file", "-t", reviewed.clone()]) == "commit"
+            // the one who reviews it for the first time looks at all of it
+            let all = u.requests(epic, QA)[0]
+            assert !all.contains("from-main.txt") && !all.split("# Epic")[0].contains(reviewed)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R6.3-1] [R6.3-2] findings reach the coder with place and fix" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let tester = "${tests.under.finds("No test for an empty cart", "tests/cart.txt", "Add one")}\nnext run\n$APPROVE"
+            let task = u.task_of([("coder", "$ONE\nnext run\necho two > two\n$HAND_IN"), (LEAD, "$APPROVE\nnext run\n$APPROVE"), (QA, tester)])
+            u.until_done([task])
+            let finding = "- No test for an empty cart\n  Where: tests/cart.txt\n  What would fix it: Add one"
+            has(u.requests(task)[0], ["## It came back from its review\n\nFix all of this:\n\nThe qa_lead found something.\n\nNot yet", finding.clone()])
+            has(u.requests(task, LEAD)[0], [finding]) // and everybody who looks at the ticket later
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "notes and who passed a question on are shown" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let coder = "swarm note 'The price is in cents'\nswarm ask dev_lead 'Which colour?'\nnext run\n$ONE"
+            let task = u.task_of([("coder", coder), (LEAD, "swarm pass owner 'Only you know the brand'\nnext run\n$APPROVE")])
+            let note = "The coder found out: The price is in cents"
+            u.until() { u.state(task) == "blocked" && u.ends(task, LEAD) == ["handed_in"] }
+            has(u.requests(task, LEAD)[0], ["Answer the coder's question about task $task: Which colour?", note.clone()])
+            u.you("#$task", "Blue")
+            u.until_done([task])
+            let passed = "The coder asked the dev_lead: Which colour?\n\nThe dev_lead passed it on to the owner: Only you know the brand\n\nThe owner answered: Blue"
+            for role in ["coder", LEAD, QA] { has(u.requests(task, role)[0], [note.clone(), passed.clone()]) }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a plan names rules and findings with their numbers" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.agreed("What it's for", tests.under.with([(LEAD, tests.detours.plans(["{\"title\": \"Build\", \"text\": \"\", \"covers\": []}"]))]))
+            let story = epic + 1
+            u.until() { u.ends(story, LEAD) == ["failed"] }
+            let told = u.requests(story, LEAD)
+            has(told[0], ["Plan story $story", "- Rule 1: It works"])
+            has(u.heard(story, LEAD), ["Nothing is handed in yet:\n- no task covers rule 1"])
+            assert told[1].starts_with("You stopped, but nothing is handed in yet.") && told[1].contains("`swarm plan`")
+        }
+        u.close()
+    }? } }
+}

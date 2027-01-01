@@ -1,0 +1,469 @@
+/// One recording of what the swarm said to the outside: its lines, and names in place of what is another one each time.
+namespace tools.saying
+
+/// JSON, as much of it as is compared. `Other`: a number, true, false or null, as it is written.
+pub enum Thing { Text(str), Other(str), List(Vec<Thing>), Fields(Vec<(str, Thing)>) }
+
+pub fn read(text: str) -> Thing fails { tools.Failed } { of_json(tools.json.parse(text)?) }
+
+priv fn of_json(v: std.json.Value) -> Thing {
+    match v {
+        .Str(text) => .Text(text.clone())
+        .List { .. } => .List([of_json(one) for one in tools.json.all(v)])
+        .Object { keys, values } => {
+            let out: Vec<(str, Thing)> = []
+            for i in 0..keys.len() { out.push((keys[i].clone(), of_json(values[i]))) }
+            .Fields(out)
+        }
+        _ => .Other(v.encode())
+    }
+}
+
+/// On one line, with its names sorted.
+pub fn Thing.line(t: Thing) -> str {
+    match t {
+        .Text(text) => std.json.Value.Str(text.clone()).encode()
+        .Other(text) => text.clone()
+        .List(all) => "[${std.text.join([one.line() for one in all], ", ")}]"
+        .Fields(all) => fields_line([(one.0.clone(), one.1.line()) for one in all])
+    }
+}
+
+/// `all`: names, and the line of each value.
+priv fn fields_line(all: Vec<(str, str)>) -> str {
+    let there = all.clone()
+    there.sort_by_key { one => one.0.clone() }
+    "{${std.text.join(["${std.json.Value.Str(one.0.clone()).encode()}: ${one.1}" for one in there], ", ")}}"
+}
+
+/// `.None`: it has nothing with this name.
+pub fn Thing.field(t: Thing, name: str) -> Option<Thing> {
+    if t is .Fields(all) { for one in all { if one.0 == name { return .Some(one.1.clone()) } } }
+    .None
+}
+
+/// Empty: it isn't there, or no text.
+pub fn Thing.text(t: Thing, name: str) -> str { if t.field(name) is .Some(.Text(text)) { text } else { "" } }
+
+pub fn Thing.texts(t: Thing, name: str) -> Vec<str> {
+    if t.field(name) is .Some(.List(all)) { [if one is .Text(text) { text.clone() } else { "" } for one in all] } else { [] }
+}
+
+/// The fields without some of them, and with others.
+pub fn Thing.but(t: Thing, without: Vec<str>, more: Vec<(str, Thing)>) -> Thing {
+    let .Fields(all) = t else { return t.clone() }
+    let out = all.filter { one => !without.contains(one.0) && !more.any({ other => other.0 == one.0 }) }
+    out.append_cloned(more)
+    .Fields(out)
+}
+
+// ---- names in place of what is another one each time ------------------------------------------------------------------
+
+const KINDS: str = "key signed token folder folder repository home server server time id id hash commit id short"
+/// Which of them it is says nothing, or there is only one.
+const ALIKE: str = "key signed repository home time"
+/// In place of a commit, for none.
+const NOTHING: str = "0000000000000000000000000000000000000000"
+/// Where GitHub gives something a number of its own. That of a pull request isn't one of them, since people see it.
+const NUMBERS: str = "id check_suite_id pull_request_review_id in_reply_to_id"
+
+/// Patterns that are used again and again.
+pub struct Patterns {
+    /// One of these is in every value that has neither a time nor 7 hexadecimal digits.
+    priv starts: Vec<str>
+    priv value: tools.Pattern
+    priv numbered: tools.Pattern
+}
+
+/// `root`: of the repository. `home`: the folder of whoever uses this machine. Neither stays in a recording.
+pub fn Patterns.of(root: str, home: str) -> Patterns fails { tools.Failed } {
+    let hex = "(?<![0-9A-Za-z])[0-9a-f]"
+    let end = "(?![0-9A-Za-z])"
+    let values: Vec<str> = [
+        "-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----\\s*", "eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+",
+        "(?:gh[pousr]_|github_pat_|sk-ant-)[\\w-]+",
+        "/[^\\s\"'<>]*?/?pytest-of-[^/\\s]+/pytest-\\d+/(?:popen-gw\\d+/)?[^/\\s\"'\\\\:,;)]+",
+        "/(?:dev/shm|tmp|var/tmp)/(?:swarm-?cafe-|swarmcafe-|tmp)[^/\\s\"'\\\\:,;)]+", literal(root), literal(home),
+        "(?<=//)(?:127\\.0\\.0\\.1|localhost):\\d+", "(?:127\\.0\\.0\\.1|localhost):\\d+",
+        "\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-]\\d\\d:?\\d\\d)?",
+        "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "(?<=-)[0-9a-f]{8}(?=/|$$)", "$hex{64}$end", "$hex{40}$end",
+        "$hex{32}$end", "$hex{7,39}$end",
+    ]
+    Patterns {
+        starts: ["PRIVATE KEY", "eyJ", "gh", "github_pat_", "sk-ant-", "pytest-of-", "/tmp/", "/dev/shm/", "127.0.0.1:", "localhost:", root.clone(), home.clone()]
+        value: tools.Pattern.of(std.text.join(["($one)" for one in values], "|"), tools.PatternOptions { dots_all: true })?,
+        numbered: tools.Pattern.of("(?<=/)(jobs|runs|comments|reviews|logs|installations)/(\\d+)(?=/|$$)")?,
+    }
+}
+
+/// A pattern for this text, whatever is in it.
+priv fn literal(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 128 && !std.text.is_alphanumeric(c) && c != '_' && c != '/' { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+/// Each name of the text, such as `<commit 1, short>`, as this says. It gets the whole name, its kind and `, short` or
+/// nothing.
+pub fn renamed(text: str, to: (str, str, str) -> str) -> str {
+    let out = ""
+    let done = 0u64
+    for one in names_at(text) {
+        let (begin, end, kind, short) = one
+        out.push(text[done..begin])
+        out.push(to(tools.cut(text, begin, end), tools.cut(text, begin + 1, kind), if short { ", short" } else { "" }))
+        done = end
+    }
+    if done == 0 { return text.clone() }
+    out.push(text[done..text.len()])
+    out
+}
+
+/// Where each name begins and ends, where its kind ends, and whether it's short. By hand, since every text is read.
+priv fn names_at(text: str) -> Vec<(u64, u64, u64, bool)> {
+    let out: Vec<(u64, u64, u64, bool)> = []
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] != '<' {
+            i += 1
+            continue
+        }
+        let kind = i + 1
+        while kind < bytes.len() && bytes[kind] >= 'a' && bytes[kind] <= 'z' { kind += 1 }
+        let end = kind + 1
+        while end < bytes.len() && is_digit(bytes[end]) { end += 1 }
+        if kind == i + 1 || kind >= bytes.len() || bytes[kind] != ' ' || end == kind + 1 {
+            i += 1
+            continue
+        }
+        let short = end + 8 <= bytes.len() && text[end..end + 7] == ", short"
+        if short { end += 7 }
+        if end < bytes.len() && bytes[end] == '>' {
+            out.push((i, end + 1, kind, short))
+            i = end + 1
+        } else { i += 1 }
+    }
+    out
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Without the numbers of the names.
+pub fn nameless(text: str) -> str { renamed(text, { _, kind, short => "<$kind$short>" }) }
+
+/// What comes before a number that the swarm counts for all runs together, so whichever run is first gets the lower one.
+/// Those of epics, stories and tasks aren't among them.
+const COUNTED: [str; 13] = [
+    "essage ", "hread ", "inding ", "Swarm-Work: ", "question-", "decided-", "looked-at-", "/worktrees/", ".new/", "/worktrees/read-"
+    ".new/read-", "since ", "\""
+]
+
+/// Without the numbers that the swarm counts for all runs together.
+pub fn uncounted(text: str) -> str {
+    let out = ""
+    let done = 0u64
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        if !is_digit(bytes[i]) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < bytes.len() && is_digit(bytes[end]) { end += 1 }
+        if counted(bytes, i, end) is .Some(there) {
+            out.push(text[done..there.0])
+            out.push("<n>")
+            done = there.1
+            end = there.1
+        }
+        i = end
+    }
+    if done == 0 { return text.clone() }
+    out.push(text[done..text.len()])
+    out
+}
+
+/// From where to where it is one.
+priv fn counted(bytes: Vec<u8>, from: u64, to: u64) -> Option<(u64, u64)> {
+    if from == 0 || !(bytes[from - 1] == ' ' || bytes[from - 1] == '-' || bytes[from - 1] == '/' || bytes[from - 1] == '"') { return .None }
+    for one in COUNTED {
+        let size = one.len()
+        if size > from || !is_there(bytes, from - size, one) { continue }
+        let before: u8 = if size < from { bytes[from - size - 1] } else { ' ' }
+        match one {
+            "essage " if before != 'M' && before != 'm' => continue
+            "hread " if before != 'T' && before != 't' => continue
+            "inding " if before != 'F' && before != 'f' => continue
+            "question-" | "decided-" | "looked-at-" if is_word(before) => continue
+            "since " => {
+                let is_time = !is_word(before) && to == from + 2 && from + 5 <= bytes.len() && bytes[to] == ':' && is_digit(bytes[to + 1])
+                if is_time && is_digit(bytes[to + 2]) { return .Some((from, from + 5)) }
+                continue
+            }
+            "\"" => { // a model sorts messages by their numbers
+                let i = to
+                while i < bytes.len() && bytes[i] == '\\' { i += 1 }
+                if is_there(bytes, i, "\": [") { return .Some((from, to)) }
+                continue
+            }
+            "/worktrees/read-" | ".new/read-" => return .Some((from - 5, to))
+            _ => {}
+        }
+        return .Some((from, to))
+    }
+    .None
+}
+
+priv fn is_there(bytes: Vec<u8>, at: u64, what: str) -> bool {
+    if at + what.len() > bytes.len() { return false }
+    for i in 0..what.len() { if bytes[at + i] != what.byte(i) { return false } }
+    true
+}
+
+priv fn is_word(b: u8) -> bool { is_digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 128 }
+
+/// The names in a text, with their numbers.
+pub fn names_in(text: str) -> Vec<str> { [tools.cut(text, one.0, one.1) for one in names_at(text)] }
+
+/// The names of a whole recording: the same one for the same value.
+pub struct Names { priv numbers: std.BTreeMap<str, u64> = std.BTreeMap.new(), priv commits: Vec<str> = [], priv counts: std.BTreeMap<str, u64> = std.BTreeMap.new() }
+
+pub fn Names.new() -> Names { Names {} }
+
+pub fn Names.of(mut n: Names, kind: str, value: str) -> str {
+    let key = "$kind $value"
+    if n.numbers.get_cloned(key) is .Some(number) { return "<$kind $number>" }
+    let number = (n.counts.get_cloned(kind) ?? 0) + 1
+    n.counts.insert(kind.clone(), number)
+    n.numbers.insert(key, number)
+    if kind == "commit" { n.commits.push(value.clone()) }
+    "<$kind $number>"
+}
+
+pub fn Names.text(mut n: Names, p: Patterns, text: str) -> str fails { tools.Failed } {
+    if !p.may_have_values(text) { return text.clone() }
+    let out = ""
+    let done = 0u64
+    let kinds = listed(KINDS, " ")
+    for groups in p.value.places(text)? {
+        let (begin, end) = groups[0] ?? (0, 0)
+        out.push(tools.cut(text, done, begin))
+        for i in 0..kinds.len() { if groups[i + 1].is_some() { out.push(n.name(kinds[i], tools.cut(text, begin, end))) } }
+        done = end
+    }
+    out.push(tools.cut(text, done, text.len()))
+    out
+}
+
+/// False: it has surely nothing that gets a name. Most texts don't, and the pattern takes long.
+priv fn Patterns.may_have_values(p: Patterns, text: str) -> bool {
+    let hex = 0u64
+    let last: u8 = 0
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        hex = if is_digit(b) || b >= 'a' && b <= 'f' { hex + 1 } else { 0 }
+        if hex == 7 || b == 'T' && is_digit(last) { return true }
+        last = b
+    }
+    for one in p.starts { if text.contains(one) { return true } }
+    false
+}
+
+priv fn Names.name(mut n: Names, kind: str, value: str) -> str {
+    if kind == "short" {
+        // the beginning of a commit that was named before. Else it can be any word or number
+        for i in 0..n.commits.len() { if n.commits[i].starts_with(value) { return "<commit ${i + 1}, short>" } }
+        return value.clone()
+    }
+    if value == NOTHING { return value.clone() }
+    if listed(ALIKE, " ").contains(kind) { "<$kind>" } else { n.of(kind, value) }
+}
+
+priv fn Names.all_in(mut n: Names, p: Patterns, t: Thing) -> Thing fails { tools.Failed } {
+    match t {
+        .Text(text) => .Text(n.text(p, text)?)
+        .Other(_) => t.clone()
+        .List(all) => {
+            let out: Vec<Thing> = []
+            for one in all { out.push(n.all_in(p, one)?) }
+            .List(out)
+        }
+        .Fields(all) => {
+            let out: Vec<(str, Thing)> = []
+            for one in all {
+                let name = n.text(p, one.0)?
+                // numbers have to be told apart by what they are of
+                if one.1 is .Other(text) && listed(NUMBERS, " ").contains(one.0) && tools.number_in(text).is_some() {
+                    out.push((name, .Text(n.of("number", text))))
+                } else { out.push((name, n.all_in(p, one.1)?)) }
+            }
+            .Fields(out)
+        }
+    }
+}
+
+/// Of a database, whose numbers were named by what they point to.
+priv fn Names.in_row(mut n: Names, p: Patterns, t: Thing) -> Thing fails { tools.Failed } {
+    match t {
+        .Fields(all) => {
+            let out: Vec<(str, Thing)> = []
+            for one in all { out.push((one.0.clone(), n.in_row(p, one.1)?)) }
+            .Fields(out)
+        }
+        .List(all) => {
+            let out: Vec<Thing> = []
+            for one in all { out.push(n.in_row(p, one)?) }
+            .List(out)
+        }
+        _ => n.all_in(p, t)?
+    }
+}
+
+/// A line without what is another one in each run, such as a commit. `n`: of the recording that it's a part of.
+pub fn plain(line: Thing, p: Patterns, mut n: Names) -> Thing fails { tools.Failed } {
+    let what: Thing = line.field("what") ?? .Fields([])
+    if line.text("to") == "database" { // its numbers have their names already
+        let row = n.in_row(p, what.field("row") ?? .Other("null"))?
+        return line.but([], [("what", what.but([], [("row", row)]))])
+    }
+    if line.text("to") != "github" { return n.all_in(p, line)? }
+    let path = what.text("path")
+    let out = ""
+    let done = 0u64
+    for groups in p.numbered.places(path)? {
+        let (begin, end) = groups[0] ?? (0, 0)
+        out.push(tools.cut(path, done, begin))
+        out.push("${tools.part(path, groups[1])}/${n.of("number", tools.part(path, groups[2]))}")
+        done = end
+    }
+    out.push(tools.cut(path, done, path.len()))
+    n.all_in(p, line.but([], [("what", what.but([], [("path", .Text(out))]))]))?
+}
+
+// ---- the lines --------------------------------------------------------------------------------------------------------
+
+/// One line of a recording. `run`: who said it. `to`: whom.
+pub struct Line {
+    pub run: str
+    pub to: str
+    pub what: Thing
+    /// Of a look or a chore: what it was, whatever came of it. Else the whole line.
+    pub all: Thing
+    /// Without numbers that are chance: those of the names, and those that the swarm counts for all runs together.
+    pub shape: str
+    pub called: str
+    pub how: How
+}
+
+/// `Look`: it changes nothing. `Chore`: it gets a folder or a repository ready, and whichever run needs it first does it
+/// for the others too. How often and when either happens is chance.
+@derive(Copy)
+pub enum How { Look, Chore, Does }
+
+pub fn Line.is_free(line: Line) -> bool { !(line.how is .Does) }
+
+/// Not only on this machine, so it shows others which commit it is.
+pub fn Line.shows_commits(line: Line) -> bool { line.to == "github" || line.to == "command" && !line.is_here() }
+
+pub fn Line.is_here(line: Line) -> bool {
+    line.to == "command" && (own_words(line.what.texts("arguments")).get_cloned(0) ?? "") != "push"
+}
+
+pub fn Line.of(line: Thing) -> Line {
+    let to = line.text("to")
+    let what: Thing = line.field("what") ?? .Fields([])
+    let how = does(to, what)
+    let all = if how is .Does { line.but(["run"], []) } else {
+        let headers = what.field("headers")
+        let kept = if headers is .Some(there) { what.but([], [("headers", there.but(["If-None-Match"], []))]) } else { what.clone() }
+        Thing.Fields([("to", .Text(to.clone())), ("what", kept)])
+    }
+    let shape = uncounted(nameless(all.line()))
+    let called = if to == "github" { nameless("${what.text("method")} ${what.text("path")}") } else if to == "command" {
+        let words = own_words(what.texts("arguments"))
+        if words.is_empty() { what.text("program") } else { "${what.text("program")} ${words[0]}" }
+    } else if !what.text("table").is_empty() { what.text("table") } else if !what.text("method").is_empty() { what.text("method") } else {
+        to.clone()
+    }
+    Line { run: line.text("run"), to, what: all.field("what") ?? .Fields([]), all, shape, called, how }
+}
+
+const CHORES: str = "init,worktree,checkout,clean,reset,update-ref,fetch,lfs fetch,read-tree,update-index,write-tree,mktree"
+const GIT_DOES: str = "push,commit,commit-tree,update-ref,worktree,merge-tree,init,clone,reset,checkout,add,rm,clean,lfs push,merge,rebase"
+const DOCKER_DOES: str = "run,exec,rm,build,network rm,image rm"
+
+pub fn does(to: str, what: Thing) -> How {
+    if to == "github" {
+        let looks = listed("GET HEAD", " ").contains(what.text("method")) || (what.field("body") ?? .Other("")).line().contains("query(")
+        return if looks { .Look } else { .Does }
+    }
+    if to != "command" { return .Does }
+    let program = what.text("program")
+    let words = own_words(what.texts("arguments"))
+    if is_chore(program, words) { return .Chore }
+    let looks = if words.len() > 1 && words[0] == "push" && words[1] == "--dry-run" { true } else if program == "git" { !is_one_of(words, GIT_DOES) } else if program == "docker" {
+        !is_one_of(words, DOCKER_DOES)
+    } else { words.len() > 1 && words[0] == "auth" && words[1] == "token" } // `gh auth token` is asked before everything
+    if looks { .Look } else { .Does }
+}
+
+priv fn is_chore(program: str, words: Vec<str>) -> bool {
+    if program != "git" { return program == "acpx" } // nobody sees which run started it
+    if words.is_empty() { return false }
+    if words[0] == "hash-object" { return words.contains("-w") }
+    if words[0] == "symbolic-ref" { // with one name it only says what that points to
+        return words.filter({ word => !word.starts_with("-") }).len() > 2
+    }
+    is_one_of(words, CHORES)
+}
+
+priv fn listed(all: str, by: str) -> Vec<str> { [one.clone() for one in all.split(by)] }
+
+priv fn is_one_of(words: Vec<str>, all: str) -> bool {
+    let there = listed(all, ",")
+    there.contains(words.get_cloned(0) ?? "") || words.len() > 1 && there.contains("${words[0]} ${words[1]}")
+}
+
+/// Without the options that come before what a program has to do.
+priv fn own_words(arguments: Vec<str>) -> Vec<str> {
+    let from = 0u64
+    while from < arguments.len() && arguments[from].starts_with("-") { from += if arguments[from] == "-c" { 2 } else { 1 } }
+    [arguments[i].clone() for i in std.num.min(from, arguments.len())..arguments.len()]
+}
+
+/// What nearly every start of Git has in common is only in the first of them, and the others say which line that is.
+priv fn whole(lines: Vec<Thing>) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    for line in lines {
+        let what: Thing = line.field("what") ?? .Fields([])
+        let .Some(.Other(first)) = what.field("as_in_line") else {
+            out.push(line.clone())
+            continue
+        }
+        let usual: Vec<(str, Thing)> = []
+        let number = tools.number_in(first) ?? 0
+        if number > 0 && number <= lines.len() {
+            for name in ["options", "variables", "without_others"] {
+                if (lines[number - 1].field("what") ?? .Fields([])).field(name) is .Some(it) { usual.push((name.clone(), it)) }
+            }
+        }
+        out.push(line.but([], [("what", what.but(["as_in_line"], usual))]))
+    }
+    out
+}
+
+/// All lines of a recording.
+pub fn lines(p: Patterns, text: str) -> Vec<Line> fails { tools.Failed } {
+    let all: Vec<Thing> = []
+    for one in text.lines() { all.push(read(one)?) }
+    let names = Names {}
+    let out: Vec<Line> = []
+    for one in whole(all) { out.push(Line.of(plain(one, p, mut names)?)) }
+    out
+}

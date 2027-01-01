@@ -1,0 +1,459 @@
+/// The import of a project, with a scripted agent: what it hands in is tried for real, on repositories of this machine
+/// behind a stand-in for SSH.
+namespace tests.importing
+
+/// All but what depends on the folder of a test.
+bundle Ground = {
+    tests.outer_stage.Set_up, tests.outer_stage.Beside, projects.adding.Reach.Few
+}
+
+/// The variables of this process, but these before all others, for threads.
+pub layer std.sys.Env.Given(all: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> { sys.variable(all, name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { if sys.variable(all, name) is .Some(its) { .Some(bytes(its)) } else { .None } }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [std.sys.EnvEntryBytes { key: bytes(one.0), value: bytes(one.1) } for one in all] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "here" }
+}
+
+priv fn bytes(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(sys.bytes_of(text)) }
+
+/// GitHub knows one of them, whichever address it has.
+priv layer projects.adding.Reach.Few: projects.adding.Reach {
+    fn branches(_address: str) -> Vec<(str, str)> fails { repo.Failed } { [] }
+    fn may_push(_address: str) -> Option<str> fails { repo.Failed } { .None }
+    fn needs(address: str, _branch: str) -> Option<hub.Needs> fails { repo.Failed } {
+        if address.ends_with("/web") { fail repo.Failed.Git { why: "it doesn't say" } }
+        if address.ends_with("/api") { return .Some(hub.Needs { approvals: 2, checks: ["lint"], up_to_date: false, stale_dismissed: false, methods: [.Rebase], known: true }) }
+        .None
+    }
+}
+
+bundle Plays = { tests.outer_stage.Stage, outer.importing.Imports, outer.importing.Works, tests.project.Needed, std.r#test.Asserts }
+
+const CHECK: str = "echo checking\ntest ! -e bad || { echo 'bad is there'; exit 1; }\n"
+const VERIFY: str = "echo testing\ntest ! -e broken || { echo 'broken is there'; exit 1; }\n"
+const REQUIREMENT: str = "Every merge needs a ticket number. Found in CONTRIBUTING.md"
+
+/// What is there before anything runs: SSH, and the scripted agent. Gives back the variables for all of it.
+priv fn begins(folder: str) -> Vec<(str, str)> needs { sys.Linux, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    tests.project.ssh("$folder/ssh", "[ ! -e '$folder/ssh/away' ] || { echo 'ssh: connect to host example.com port 22: Connection refused' >&2; exit 255; }")?
+    tests.agents.put("$folder/agent")?
+    let own: Vec<(str, str)> = [("PATH", "$folder/ssh:${std.sys.Env.var("PATH") ?? ""}"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("SCRIPTED", "$folder/agent")]
+    run.machine.with(sys.all_variables(), own)
+}
+
+pub fn with(folder: str, home: sys.Home) -> outer.importing.With needs { projects.Here } fails { projects.settings.Wrong } {
+    let providers: Vec<projects.providers.Provider> = [tests.agents.scripted("scripted", "$folder/agent"), projects.providers.real()[0].clone()]
+    let shared = projects.settings.read_shared("", providers)?
+    outer.importing.With {
+        looks: outer.looking.Looks { home: home.clone(), providers }
+        shared: projects.settings.Shared { importer: tests.agents.model("scripted"), ..shared }
+        settings: repo.SettingsRepository.new(home.settings(), .None, .None, .Some(repo.Person { name: "Owner", address: "owner@example.com" }))
+        program: ["sh", "-c", "\"$$@\"; code=$$?; [ $$code = 0 ] || exit 10", "gate"]
+        base: tests.local.variables()
+        holder: "a test"
+        chain: store.project()
+    }
+}
+
+/// Its remote, with these files beside the two scripts.
+priv fn has(folder: str, name: str, files: Vec<(str, str)>) -> projects.settings.Repository needs { tests.project.Needed } fails { repo.Failed, std.sys.IoError } {
+    let all: Vec<(str, str)> = [("check.sh", CHECK.clone()), ("verify.sh", VERIFY.clone())]
+    all.append_cloned(files)
+    tests.project.Project.new("$folder/$name")?.save(all, "a check")?
+    projects.settings.Repository { address: "ssh://git@example.com$folder/$name", ..tests.outer_stage.repository(name) }
+}
+
+/// As somebody has added it, with these repositories.
+priv fn added(home: sys.Home, repositories: Vec<projects.settings.Repository>) -> outer.importing.Import needs { projects.Here, outer.importing.Works } fails { std.sys.IoError } {
+    let project = home.project("shop")
+    projects.settings.write_project(project, projects.settings.project_text(repositories, .None), .None, [])?
+    outer.importing.Works.found(outer.importing.Import { project })
+}
+
+// ---- what its agent does --------------------------------------------------------------------------------------------
+
+priv fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// Hands this in, and is told what the two gates said. `others`: more of it, or something else, as JSON.
+priv fn tries(others: Vec<(str, str)>) -> str {
+    let all: Vec<(str, str)> = [("check", "\"cd shop\\nsh check.sh\""), ("verify", "\"cd shop\\nsh verify.sh\""), ("requirements", std.json.encode(REQUIREMENT))]
+    all = run.machine.with(all, others)
+    let given = "{${std.text.join(["\"${one.0}\": ${one.1}" for one in all], ", ")}}"
+    "printf %s ${quoted(given)} > \"$$HOME/import.json\"\nswarm try \"$$HOME/import.json\""
+}
+
+priv fn failing(name: str) -> str { "printf %s '{\"tests\": [\"$name\"]}' > \"$$HOME/failing.json\"\nswarm failing \"$$HOME/failing.json\"" }
+
+/// What each of its agents does, one after the other.
+priv fn does(folder: str, runs: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sys.write("$folder/agent/script-import-shop", std.bytes.of_str(std.text.join(["$one\n" for one in runs], "next run\n")))?
+}
+
+/// All that was said in the session with this number, from 1.
+priv fn heard(home: sys.Home, number: i64) -> str needs { std.sys.Fs } { sys.read_text(std.path.join(home.project("shop").importing().runs(), "import-$number.jsonl")) ?? "" }
+
+/// How often it says this.
+priv fn times(text: str, what: str) -> u64 { text.split(what).len() - 1 }
+
+priv fn its(i: outer.importing.Import) -> str {
+    match i.end {
+        .Some(.Imported { text, .. }) => text.clone()
+        .Some(.NeedsYourMachine(text)) | .Some(.GaveUp(text)) | .Some(.NotAdded(text)) => "No: $text"
+        .None => if i.waits is .Some(waits) { "It waits: ${waits.why}" } else { "" }
+    }
+}
+
+priv fn gates(home: sys.Home, name: str) -> Option<str> needs { std.sys.Fs } { sys.maybe_text(std.path.join(home.project("shop").settings(), "gates/$name")) ?? .None }
+
+
+priv fn asks(home: sys.Home, sql: str) -> Vec<str> needs { projects.stores.Files } fails { projects.Refusal, projects.stores.Stopped, store.InUse, std.sys.IoError, lite.Refused } {
+    let there = projects.stores.of_project(home.project("shop"), store.Lock.take(home.project("shop").database(), "")?, store.project(), .None) { _ => () }?
+    defer there.close()
+    [one.text(0) for one in there.db.rows(sql, [])?]
+}
+
+priv fn puts(home: sys.Home, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { sys.write(std.path.join(home.project("shop").settings(), name), std.bytes.of_str(text))? }
+
+/// Without which of these it is, if there is one.
+priv fn lacks(text: str, all: Vec<str>) -> str {
+    for one in all { if !text.contains(one) { return "$one isn't in: $text" } }
+    ""
+}
+
+@tag("slow")
+test "[R9.3-1, R9.3-6] ready after both pass, and nothing in the repositories changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let shop = tests.project.Project { path: "$folder/shop" }
+                let one = has(folder, "shop", [])?
+                let before = shop.git(["for-each-ref"])
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let more = tries([
+                        ("branch_prefix", "\"feature/\""), ("missing", "[\"Who approves a merge?\"]"), ("check", "\"cd shop\\ngrep two a.txt\\n! ls more.txt || exit 1\"")
+                        ("requirements", "\"Every merge needs a ticket number.\\nSign in with a \\\"secret\\\" of Ada\"")
+                    ])
+                    does(folder, ["echo mine > shop/a.txt\necho mine > shop/more.txt\n$more"])?
+                    let i = outer.importing.Works.work(added(home, [one])?, stop)
+                    assert lacks(its(i), ["The project shop is ready.", "`check` is for the coders. It took 1 second and runs:\n\n```\ncd shop\ngrep two a.txt\n", "sh verify.sh"]) == ""
+                    assert lacks(heard(home, 1), ["# The project shop", "- `shop`, which isn't adopted", "check passed after 1 second", "verify passed after 1 second"]) == ""
+                    assert gates(home, "check").is_none() && !(i.is_due(tests.agents.model("scripted")))
+                    // killed right before it's saved, and right after it
+                    let again = outer.importing.Works.found(outer.importing.Import { project: home.project("shop") })
+                    assert again.end == i.end
+                    outer.importing.Works.save(again)?
+                    outer.importing.Works.save(outer.importing.Works.found(outer.importing.Import { project: home.project("shop") }))?
+                }
+                assert shop.git(["for-each-ref"]) == before && shop.git(["status", "--porcelain"]) == ""
+                assert gates(home, "check") == .Some("cd shop\ngrep two a.txt\n! ls more.txt || exit 1\n") && gates(home, "verify") == .Some("cd shop\nsh verify.sh\n")
+                let settings = projects.settings.read_now(home.project("shop"), tests.settings.both(), false)?
+                assert settings.branch_prefix == "feature/" && sys.is_folder(home.project("shop").repo())
+                let requirements = sys.read_text(home.project("shop").requirements())?
+                assert requirements.contains("ticket number") && requirements.contains("of Ada") && !requirements.contains("secret")
+                let asked = asks(home, "SELECT text FROM chat_message")?
+                assert asked.len() == 1 && asked[0].contains("- Who approves a merge?") && asks(home, "SELECT state FROM ticket")?.is_empty()
+                assert tests.local.there("$folder/docker").is_empty()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.3-1] what is wrong is sent back to the agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let one = has(folder, "shop", [])?
+                let secret = "postgres://me:velvet@db.example.com/shop"
+                let needs = "swarm needs 'velvet, from https://example.com/velvet'"
+                let own = "\"export DB=postgres://me:velvet@localhost:5432/shop\\ncd shop\\nsh check.sh\"" // the database of a test on this machine
+                does(folder, [std.text.join([
+                    failing("test_velvet")
+                    tries([("check", "\"\""), ("needs", "{\"web\": []}")])
+                    tries([("tools", "{\"caches\": {\"$folder/home/slots\": \"x\"}}")]) // it's the folder of all namespaces
+                    tries([("check", "\"cd shop\\necho x > new.txt\"")])
+                    tries([("check", "\"echo more >> gates/check; exit 1\"")])
+                    failing("test_velvet")
+                    tries([("check", "\"exit 1\"")]), needs.clone(), needs
+                    tries([("missing", "[\"Is it $secret?\"]")]), failing(secret), "swarm needs '$secret'", "swarm give-up '$secret'"
+                    tries([("check", own)])
+                ], "\n")])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let i = outer.importing.Works.work(added(home, [one])?, stop)
+                    assert lacks(its(i), ["The project shop is ready.", "export DB="]) == ""
+                }
+                let said = heard(home, 1)
+                assert lacks(said, ["nothing has failed yet", "check: is empty, and shop has none of its own", "needs.web: there is no such repository, only shop", "tools.caches: $folder/home/slots can't be a package folder, since the swarm's own files are in $folder/home", "- shop/new.txt", "- gates/check"]) == ""
+                assert times(said, "work on a copy, and try it again") == 1 && times(said, "Neither gate may do that") == 2
+                assert times(said, "verify wasn't tried yet") == 1 && times(said, "verify hasn't failed") == 1
+                assert times(said, "there is a password or a token in it") == 4
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R4.2-3, R9.3-4] tests that fail on main are its first epic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let one = has(folder, "shop", [("broken", "yes")])?
+                does(folder, ["${tries([("tests", "false")])}\n${failing("test_velvet")}"])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let i = outer.importing.Works.work(added(home, [one])?, stop)
+                    assert lacks(its(i), ["took 1 second, failed and runs", "There are no tests", "- test_velvet\n\nFixing them is its first epic"]) == ""
+                    outer.importing.Works.save(i)?
+                    outer.importing.Works.save(i)?
+                }
+                assert asks(home, "SELECT state FROM ticket WHERE level = 'epic'")? == ["backlog"]
+                assert asks(home, "SELECT count(*) || '' FROM ticket WHERE level = 'story'")? == ["1"]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.3-1] how it ends without a project that is ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let one = has(folder, "shop", [])?
+                let machine = "${tries([("verify", "\"no-such-tool\"")])}\nswarm needs 'no-such-tool, from https://example.com/tool'"
+                does(folder, ["swarm give-up 'I tried make...'", machine, "true\nnext turn\ntrue"])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let i = added(home, [one])?
+                    let account = "nobody has signed in"
+                    tests.outer_stage.stage() { mut s => s.no_account = .Some(account.clone()) }
+                    let waits = outer.importing.Works.work(i, stop)
+                    assert its(waits) == "It waits: It waits for an account: $account" && !waits.is_due(tests.agents.model("scripted"))
+                    tests.outer_stage.stage() { mut s => s.no_account = .None }
+                    assert waits.is_due(tests.agents.model("scripted"))
+                    assert its(outer.importing.Works.work(waits, stop)) == "No: The project shop couldn't be imported. I tried make.\n\nAnswer here, in this thread, and the import begins again with your answer."
+                    let talked: Vec<store.swarm.Said> = [store.swarm.Said { author: "human", text: "Use the velvet one" }]
+                    let lacking = outer.importing.Works.work(outer.importing.Import { talked, ..i.clone() }, stop)
+                    assert lacks(its(lacking), ["No: The project shop couldn't be imported. Install what its whole suite needs on the machine that the swarm runs on: no-such-tool, from https://example.com/tool.\n\nAnswer here"]) == ""
+                    assert lacks(heard(home, 2), ["The owner:", "Use the velvet one"]) == ""
+                    let stops = outer.importing.Works.work(i, stop)
+                    assert its(stops).starts_with("It waits: The import failed and is tried again. it stopped without handing anything in") && !stops.is_due(tests.agents.model("scripted"))
+                    assert its(outer.importing.Works.work(outer.importing.Import { failed: 2, ..stops.clone() }, stop)).starts_with("No: The project shop couldn't be imported. It was tried 3 times. The last time: it stopped without")
+                    stop.set()
+                    assert its(outer.importing.Works.work(i, stop)) == ""
+                }
+                assert tests.local.there("$folder/docker").is_empty() && gates(home, "check").is_none()
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a large repository has as long as it needs, and one that stands still is tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let one = has(folder, "shop", [])?
+                tests.project.has_a_big_file(tests.project.Project { path: "$folder/shop" })?
+                does(folder, [tries([])])?
+                provide { outer.importing.Works.Real(outer.importing.With { silence: 1000, ..with(folder, home)? }) } {
+                    let i = added(home, [one])?
+                    tests.project.ssh("$folder/ssh", tests.project.slowly("0.01", 100000))?
+                    let waits = outer.importing.Works.work(i, stop)
+                    assert lacks(its(waits), ["It waits: ", "nothing for 1 seconds"]) == "" && heard(home, 1) == ""
+                    tests.project.ssh("$folder/ssh", tests.project.slowly("0.1", 100000000))?
+                    let begun = std.sys.Clock.now()
+                    assert lacks(its(outer.importing.Works.work(waits, stop)), ["The project shop is ready."]) == ""
+                    assert std.sys.Clock.now() - begun > 2000000000
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.3-6] the agent is told what GitHub requires, and when it doesn't say it, the import goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let all = [has(folder, "shop", [])?, has(folder, "api", [])?, has(folder, "web", [])?]
+                does(folder, [tries([("needs", "{\"shop\": [], \"api\": [], \"web\": []}")])])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    assert lacks(its(outer.importing.Works.work(added(home, all.to_vec())?, stop)), ["The project shop is ready."]) == ""
+                }
+                let said = std.text.split_once(tests.under.asked_in(std.path.join(home.project("shop").importing().runs(), "import-1.jsonl"))[0], "## What GitHub requires") ?? return assert false
+                assert lacks(said.after, ["main of ${all[1].address} requires 2 approvals and the check lint", "belongs into the requirements"]) == ""
+                assert !said.after.contains(all[0].address) && !said.after.contains(all[2].address)
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an agent whose account is used up goes on later" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let one = has(folder, "shop", [("bad", "yes")])?
+                let used_up = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+                does(folder, ["${tries([])}\n$used_up\nnext turn\n${failing("test_velvet")}\n${failing("test_velvet")}"])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let halted = outer.importing.Works.work(added(home, [one])?, stop)
+                    assert its(halted).starts_with("It waits: It waits for an account: ") && sys.exists(home.project("shop").importing().halted())
+                    let i = outer.importing.Works.work(halted, stop)
+                    assert lacks(its(i), ["The project shop is ready.", "- test_velvet"]) == ""
+                }
+                assert heard(home, 2) == "" && lacks(heard(home, 1), ["You were paused in the middle of your work", "Check failed, so verify wasn't tried yet"]) == ""
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.3-1, R9.3-5, R9.4-4] a repository is added later, and what you change meanwhile stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                let home = tests.outer_stage.home_in(folder)?
+                let project = home.project("shop")
+                let one = has(folder, "shop", [])?
+                let i = added(home, [one])?
+                projects.settings.write_project(project, sys.read_text("${project.settings()}/project.yaml")?.replace("protected: []", "protected: [docs/**]"), .Some("check: {silence_minutes: 5}\n"), [("check", "cd shop\nsh check.sh\n"), ("verify", "cd shop\nsh verify.sh\n")])?
+                puts(home, "requirements.md", "- One (a.md)\n- Two (b.md)\n")?
+                let both = "{\"shop\": [\"api\"], \"api\": []}"
+                let requirements = "\"- One (a.md)\\n- Two (b.md)\\n- Four (d.md)\""
+                // you change both while the agent works
+                let by_hand = "echo '- Velvet approves' >> ${project.settings()}/requirements.md\necho '# by hand' >> ${project.settings()}/gates/check"
+                let first = "$by_hand\n${tries([("needs", "{\"shop\": [\"api\"]}")])}\n${tries([("needs", both.clone()), ("requirements", requirements.clone())])}"
+                does(folder, [first, tries([("needs", both), ("check", "\"cd shop\\nsh check.sh\\n# both\""), ("requirements", requirements)])])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let more = outer.importing.Import { new: false, comes: [has(folder, "api", [])?], ..i.clone() }
+                    let found = outer.importing.Works.work(more, stop)
+                    assert lacks(its(found), ["The project shop is imported again, with api in it.", "merged in this order: api, shop.", "- `shop`: needs `api`"]) == ""
+                    assert lacks(heard(home, 1), ["needs: say which other repositories api needs, with [] for none", "## How it's checked now", "requires 2 approvals and the check lint"]) == ""
+                    assert !heard(home, 1).contains("What was found before") && lacks(heard(home, 2), ["What was found before", "- `check`"]) == ""
+                    // and once more, right before it's saved
+                    puts(home, "gates/gates.yaml", "check: {silence_minutes: 7}\n")?
+                    let how = try outer.importing.Works.save(found)
+                    assert how is .Err(.ChangedMeanwhile) && sys.exists(project.importing().last()) && !sys.exists(project.importing().done())
+                    puts(home, "gates/gates.yaml", "check: {silence_minutes: 5}\n")?
+                    sys.move_to(project.importing().last(), project.importing().done())?
+                    outer.importing.Works.save(outer.importing.Works.found(more))?
+                }
+                assert gates(home, "check") == .Some("cd shop\nsh check.sh\n# both\n")
+                assert sys.read_text(project.requirements())? == "- One (a.md)\n- Two (b.md)\n- Velvet approves\n- Four (d.md)\n"
+                let settings = projects.settings.read_now(project, tests.settings.both(), false)?
+                assert [(its.name.clone(), its.needs.clone()) for its in settings.repositories] == [("shop", .Some(["api"])), ("api", .Some([]))] && settings.protected == ["shop/docs/**"]
+                assert sys.is_folder(project.repository("api")) && sys.is_folder(project.repo())
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.3-1] an adopted repository is used as it is, and one that is refused isn't added" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let variables = provide { sys.Machine } { begins(folder)? }
+            let stop = provide { sys.Machine } { sys.Stop.new() }
+            provide { Ground, run.Turnstile.Kept(projects.settings.ONE_EACH), tests.local.Local("$folder/docker", variables), std.sys.Env.Given(variables) } {
+                defer stop.close()
+                sys.write_new("$folder/ssh/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+                let home = tests.outer_stage.home_in(folder)?
+                let shop = has(folder, "shop", [("swarm.yaml", "check: {}\n")])?
+                does(folder, ["${tries([])}\n${tries([("check", "\"\""), ("verify", "\"\"")])}"])?
+                provide { outer.importing.Works.Real(with(folder, home)?) } {
+                    let i = added(home, [shop.clone()])?
+                    sys.write("$folder/ssh/away", [])?
+                    assert its(outer.importing.Works.work(i, stop)).contains("can't be reached")
+                    sys.remove_file("$folder/ssh/away")?
+                    let found = outer.importing.Works.work(i, stop)
+                    assert lacks(its(found), ["cd shop && just check", "cd shop && just verify"]) == "" && heard(home, 1).contains("the repository is adopted, so leave this empty")
+                    outer.importing.Works.save(found)?
+                    assert gates(home, "check").is_none() && gates(home, "gates.yaml").is_some()
+                    let nowhere = projects.settings.Repository { name: "nowhere", address: "ssh://git@example.com$folder/nowhere", ..shop.clone() }
+                    let later = outer.importing.Works.work(outer.importing.Import { new: false, comes: [nowhere.clone()], ..i.clone() }, stop)
+                    assert later.end is .Some(.NotAdded(text)) && text.starts_with("nowhere can't be added to shop, which works on as before. ")
+                    home.project("shop").importing().throw_away()?
+                    let new = outer.importing.Works.work(added(home, [nowhere])?, stop)
+                    assert new.end is .Some(.NotAdded(text)) && text.starts_with("The project shop isn't added, and nothing of it is left here. ")
+                }
+            }
+        }?
+    }
+}
+
+// ---- without anything that runs -------------------------------------------------------------------------------------
+
+test "requirements that were changed stay" {
+    let cases = [
+        ("A\nB", "A", "A", "A B"), ("B", "A", "A", "B"), ("A\nB", "A", "A\nC", "A C B"), ("X\nY", "A", "A\nC\nD", "X Y C D"), ("A\nB\nC", "A\nB", "A\nB2", "A B2 C")
+        ("A\nB\nC", "A\nB", "B", "B C"), ("A\nB", "A", "", "B"), ("A", "", "A\nC", "A C"), ("A\n\nB", "A", "C\nA", "A  B C")
+    ]
+    for (found, before, now, wanted) in cases {
+        let once = outer.importing.with_changes(found, before, now)
+        assert once == "${wanted.replace(" ", "\n")}\n" && outer.importing.with_changes(found, before, once) == once
+    }
+}
+
+priv fn found() -> roles.importer.Imported {
+    roles.importer.Imported {
+        check: "sh check.sh", verify: "", support: [("one.sh", "#!/bin/sh\necho 1\n")], tools: projects.settings.Tools { base: "debian", setup: ["install jq"], caches: [("CARGO_HOME", "cargo")] }
+        silence: [("check", 5), ("verify", 45)], requirements: "None", missing: ["Who?"], branch_prefix: .Some("feature/"), has_tests: false, needs: [("a", ["b"]), ("b", [])]
+    }
+}
+
+test "what was handed in can be handed in again" {
+    let its = roles.importer.raw(roles.importer.handed_in(found()))?
+    assert (its.check, its.verify, its.support, its.requirements) == ("sh check.sh", "", found().support, "None")
+    assert its.gates.encode() == "{\"check\":{\"silence_minutes\":5},\"verify\":{\"silence_minutes\":45},\"tools\":{\"base\":\"debian\",\"setup\":[\"install jq\"],\"caches\":{\"CARGO_HOME\":\"cargo\"}}}"
+    assert (its.missing, its.branch_prefix, its.has_tests, its.needs) == (["Who?"], .Some("feature/"), false, found().needs)
+}
+
+test "what was found is kept, and is in the settings afterwards" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("importing") { folder =>
+            let one = projects.settings.Repository { needs: .Some(["b"]), ..tests.outer_stage.repository("a") }
+            let done = outer.importing.Done { id: "1", text: "It's ready", found: found(), tests: .Some(["test_velvet"]), begun: "c0", repositories: [one, tests.outer_stage.repository("b")] }
+            assert outer.importing.done_in("$folder/done.json").is_none()
+            done.write("$folder/done.json")?
+            assert outer.importing.done_in("$folder/done.json") == .Some(done)
+            sys.write("$folder/done.json", std.bytes.of_str("{\"id\": 1}"))?
+            assert outer.importing.done_in("$folder/done.json").is_none()
+        }?
+    }
+    let files = outer.importing.gate_files(found())
+    assert [one.0.clone() for one in files] == ["check", "gates.yaml", "support/one.sh"] && files[0].1 == "sh check.sh\n"
+    assert files[1].1 == "check:\n  silence_minutes: 5\nverify:\n  silence_minutes: 45\ntools:\n  base: debian\n  setup:\n  - install jq\n  caches:\n    CARGO_HOME: cargo\n"
+}

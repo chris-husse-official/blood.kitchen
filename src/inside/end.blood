@@ -1,0 +1,129 @@
+/// Ends processes in a container that stays: `end [<job>]`.
+///
+/// With a job, it ends everything that this job started. Without one, it ends everything but the container's first process,
+/// and removes what is only in memory: files, and the shared memory, semaphores and message queues of System V. It returns
+/// when nothing of it is left. What is mounted stays.
+namespace inside.end
+
+const PROGRAM: str = "/opt/swarm/inside" // `run.INSIDE`
+const MARK: str = "SWARM_JOB" // the variable that all processes of a job have
+/// Docker lets everyone write there, also when the system is read-only.
+const IN_MEMORY: [str; 2] = ["/dev/shm", "/dev/mqueue"]
+/// What System V has, as /proc/sysvipc names it.
+const SHARED: [str; 3] = ["shm", "sem", "msg"]
+const PAUSE_MS: i64 = 10 // until what was killed is looked for again
+const STOP: i32 = 19
+
+pub fn run(words: Vec<str>) -> u8 needs { sys.Linux, sys.Points, inside.Linux, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !words.is_empty() {
+        let mark = "$MARK=${words[0]}"
+        end_all { process => parts_of(process, "environ").contains(mark) }
+        return 0
+    }
+    // on a machine, these would be all of its user
+    let first = parts_of(1, "cmdline")
+    if first.len() != 2 || first[0] != PROGRAM || first[1] != "live" { return inside.says_wrong("All processes are ended only in a container") }
+    let spared = with_ancestors(std.sys.Process.pid().to_i64())
+    spared.push(1)
+    end_all { process => !spared.contains(process) }
+    try {
+        let there = mounted()?
+        for folder in IN_MEMORY { if sys.is_folder(folder) { empty(folder, there)? } }
+    } catch { std.sys.IoError { path, kind } => return inside.says_wrong("$path couldn't be removed: $kind") }
+    for kind in 0..SHARED.len() { for number in shared(SHARED[kind]) { let _ = try inside.Linux.remove_shared(kind.to_i32(), number) } }
+    let left: Vec<str> = []
+    for kind in SHARED { for number in shared(kind) { left.push("$kind $number") } }
+    if left.is_empty() { 0 } else { inside.says_wrong("These couldn't be removed: ${std.text.join(left, ", ")}") }
+}
+
+/// Until none is left, since one that is just being started is only found the next time.
+priv fn end_all(which: i64 -> bool) needs { sys.Linux, std.sys.Fs } {
+    while true {
+        let there: Vec<i32> = []
+        for name in sys.names_in("/proc") ?? [] {
+            let number = std.num.parse_i64(name) ?? continue
+            if which(number) { there.push(number.to_i32()) }
+        }
+        if there.is_empty() { return }
+        // All are halted first. Else one could still see that another is gone, and report that as its result
+        for sent in [STOP, sys.KILL] { for one in there { let _ = sys.Linux.signal_one(one, sent) } }
+        let ready = 0u32
+        let _ = sys.Linux.wait([], -1, PAUSE_MS, mut ready) ?? 0
+    }
+}
+
+/// One that Docker started has the parent 0, which isn't in the container.
+priv fn with_ancestors(process: i64) -> Vec<i64> needs { std.sys.Fs } {
+    let found: Vec<i64> = []
+    let one = process
+    while one != 0 {
+        found.push(one)
+        let line = sys.read_text("/proc/$one/stat") ?? ""
+        let from = 0u64
+        for i in 0..line.len() { if line.byte(i) == ')' { from = i + 1 } } // a name can have any character in it
+        let rest = line[from..line.len()].trim().split(" ")
+        one = if rest.len() > 1 { std.num.parse_i64(rest[1]) ?? 0 } else { 0 }
+    }
+    found
+}
+
+/// None when it has ended, or when it's somebody else's.
+priv fn parts_of(process: i64, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = sys.read("/proc/$process/$name") ?? return []
+    let found: Vec<str> = []
+    let from = 0u64
+    for i in 0..all.len() {
+        if all[i] != 0 { continue }
+        found.push(sys.text_of(all.view_of()[from..i]))
+        from = i + 1
+    }
+    found
+}
+
+priv fn empty(folder: str, mounted: Vec<str>) needs { sys.Linux, sys.Points, std.sys.Fs } fails { std.sys.IoError } {
+    for name in sys.names_in(folder)? {
+        let path = std.path.join(folder, name)
+        if mounted.contains(path) { continue } // these are files of the project
+        if (mounted.any { one => one.starts_with("$path/") }) { empty(path, mounted)? } else { sys.remove(path)? }
+    }
+}
+
+priv fn mounted() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for line in sys.text_of(sys.read("/proc/self/mountinfo")?).split("\n") {
+        let parts = line.split(" ")
+        if parts.len() > 4 { found.push(unescaped(parts[4])) }
+    }
+    found
+}
+
+/// A space, a tab, a line break or a backslash in the path of a mount is written as `\040`.
+pub fn unescaped(text: str) -> str {
+    let out: Vec<u8> = []
+    let all = sys.bytes_of(text)
+    let at = 0u64
+    while at < all.len() {
+        if all[at] == '\\' && at + 3 < all.len() && is_octal(all[at + 1]) && is_octal(all[at + 2]) && is_octal(all[at + 3]) {
+            out.push((((all[at + 1] - '0').to_u64() * 64) + ((all[at + 2] - '0').to_u64() * 8) + (all[at + 3] - '0').to_u64()).to_u8())
+            at += 4
+        } else {
+            out.push(all[at])
+            at += 1
+        }
+    }
+    sys.text_of(out)
+}
+
+priv fn is_octal(byte: u8) -> bool { byte >= '0' && byte <= '7' }
+
+/// The numbers of all that are there. This system can also have none of them.
+priv fn shared(kind: str) -> Vec<i32> needs { std.sys.Fs } {
+    let found: Vec<i32> = []
+    let text = sys.read_text("/proc/sysvipc/$kind") ?? return []
+    let lines = text.lines()
+    for i in 1..lines.len() { // the first line has the names of the columns
+        let words = [one.clone() for one in lines[i].split(" ") if !one.is_empty()]
+        if words.len() > 1 { found.push((std.num.parse_i64(words[1]) ?? continue).to_i32()) }
+    }
+    found
+}

@@ -1,0 +1,111 @@
+/// What a model says that has to decide something.
+namespace scripted.models
+
+// a group of JSON is a list here: each name, and its value as JSON
+
+/// What it says about all that was said until now. The last thing counts.
+pub fn decision(asked: str) -> str needs { scripted.agent.Acts } fails { scripted.agent.Failed } {
+    let lines = asked.trim().lines()
+    let form = std.json.Value.parse(lines[lines.len() - 1]) ?? .Null
+    let usual: Vec<(str, str)> = []
+    let is_wake_up = false
+    if form is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i).is_array() { is_wake_up = true }
+            let its = if keys.get(i) == "size" { small(values.get(i)) } else if keys.get(i) == "asks" { "false" } else { "true" }
+            usual.push((keys.get(i).clone(), its))
+        }
+        if is_wake_up { return wake_ups(asked, [(keys.get(i).clone(), values.get(i).encode()) for i in 0..keys.len()])? }
+    }
+    let last = asked.clone()
+    let at: u64 = 0
+    for line in asked.split("\n") {
+        at += line.len() + 1
+        if begins_a_word(line) && at <= asked.len() { last = asked[at..asked.len()].clone() }
+    }
+    // in a message, all of it is indented
+    let its = scripted.agent.blocks(unindented(last), ["script model"])
+    if its.is_empty() { return encoded(usual) }
+    as_told(scripted.agent.dedent(its[0]), asked, usual)?
+}
+
+/// `The coder said about the ticket:`, `The owner replied:`, `On the merge request, comment 3:`
+priv fn begins_a_word(line: str) -> bool {
+    if line.starts_with("The ") && (line.ends_with(" said about the ticket:") || line.ends_with(" replied:")) { return true }
+    if line == "On the merge request:" { return true }
+    let number = line.strip_prefix("On the merge request, comment ") ?? return false
+    number.len() > 1 && number.ends_with(":") && number.skip_bytes(0, { c => std.text.is_ascii_digit(c) }) == number.len() - 1
+}
+
+/// Only the lines that are, without that.
+priv fn unindented(all: str) -> str {
+    std.text.join([line.strip_prefix("    ") ?? (if line.trim().is_empty() { "" } else { "." }) for line in all.split("\n")], "\n")
+}
+
+/// For a review, or for each comment.
+priv fn small(form: std.json.Value) -> str {
+    if form is .Object { keys, .. } { return encoded([(keys.get(i).clone(), "\"small\"") for i in 0..keys.len()]) }
+    "\"small\""
+}
+
+priv fn encoded(values: Vec<(str, str)>) -> str { "{${std.text.join(["${std.json.encode(one.0)}:${one.1}" for one in values], ",")}}" }
+
+/// Who has to wake up, as the new messages say it.
+priv fn wake_ups(asked: str, nobody: Vec<(str, str)>) -> str needs { scripted.agent.Acts } fails { scripted.agent.Failed } {
+    let chosen = nobody.clone()
+    let scripts: Vec<str> = []
+    for (line, said) in scripted.agent.messages(asked) {
+        let number = scripted.agent.number_of(line)
+        if !line[8 + number.len()..line.len()].starts_with(", new, ") { continue }
+        set(mut chosen, number, std.json.encode(scripted.agent.wakes(said) ?? []))
+        scripts.append_cloned(scripted.agent.blocks(said, ["script model"]))
+    }
+    // counted by the script, since another message can be in the next try
+    if scripts.is_empty() { encoded(chosen) } else { as_told(scripts[0], scripts[0], chosen)? }
+}
+
+priv fn set(mut all: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..all.len() {
+        if all[i].0 == name {
+            all[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    all.push((name.clone(), value.clone()))
+}
+
+/// What the block of a model says for this one of the requests with this name.
+priv fn as_told(script: str, name: str, usual: Vec<(str, str)>) -> str needs { scripted.agent.Acts } fails { scripted.agent.Failed } {
+    let chosen = scripted.agent.this_run(script, "model-${scripted.agent.hash_of(name)}").trim()
+    if scripted.behind(chosen, "fail ") is .Some(error) { fail scripted.agent.Failed { error: error.clone() } }
+    if chosen == "wait" {
+        scripted.agent.waits_for_go()
+        return encoded(usual)
+    }
+    if !chosen.starts_with("{") { return chosen.clone() }
+    let all = usual.clone()
+    let said = std.json.Value.parse(chosen) ?? return chosen.clone()
+    let only_asked = said.get_view("asks").is_some() || said.get_view("size").is_some()
+    if said is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            let known = usual.find { one => one.0 == name }
+            if only_asked && known.is_none() { continue }
+            let value = values.get(i).encode()
+            if name == "size" && known is .Some(before) && before.1.starts_with("{") { // one word is for all comments
+                value = of_each(std.json.Value.parse(before.1) ?? .Null, values.get(i))
+            }
+            set(mut all, name, value)
+        }
+    }
+    encoded(all)
+}
+
+priv fn of_each(usual: std.json.Value, said: std.json.Value) -> str {
+    let all: Vec<(str, str)> = []
+    if usual is .Object { keys, values } {
+        for i in 0..keys.len() { all.push((keys.get(i).clone(), if said.is_object() { values.get(i).encode() } else { said.encode() })) }
+    }
+    if said is .Object { keys, values } { for i in 0..keys.len() { set(mut all, keys.get(i), values.get(i).encode()) } }
+    encoded(all)
+}

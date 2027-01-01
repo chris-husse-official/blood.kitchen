@@ -1,0 +1,166 @@
+/// `serve` on a project that has work already: what it says at its start, what it leaves behind, and what applies when.
+namespace tests.serve_starts
+
+bundle Needed = { tests.under.Needed }
+
+const YAML: str = "check: {}\nverify: {}\ntools: {setup: [install jsut], caches: {SCRIPTED: scripted}}\n"
+const USUAL: str = "check: {}\nverify: {}\ntools: {caches: {SCRIPTED: scripted}}\n"
+
+/// `swarmcafe serve` as a program, until this is said. Gives back all that this start said.
+priv fn serves_until(u: tests.under.Under, text: str) -> str needs { Needed } {
+    // all starts write into the same file, and what an earlier one said doesn't count
+    sys.remove_file("${u.t.root}/out") ?? ()
+    try {
+        let its = u.t.program([])?
+        u.t.until_said(text)
+        let how = its.stops()
+        if how != 0 { u.t.has_failed("it ended with $how") }
+    } catch { std.sys.IoError { path, kind } => u.t.has_failed("$path: $kind") }
+    sys.read_text("${u.t.root}/out") ?? ""
+}
+
+/// The project's settings with something else in them. Gives back what was there.
+priv fn changes(u: tests.under.Under, others: Vec<(str, str)>) -> str needs { Needed } {
+    let path = std.path.join(u.t.home.settings(), "project.yaml")
+    let before = sys.read_text(path) ?? ""
+    let text = before.clone()
+    for one in others { text = text.replace(one.0, one.1) }
+    if text == before { u.t.has_failed("nothing of that is in $before") }
+    sys.write(path, std.bytes.of_str(text)) ?? ()
+    before
+}
+
+@tag("slow")
+test "[R1.1-4, R1.2-1] serve reports everything before any work" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task(tests.under.HAND_IN)
+            u.closes()
+            let jobs = tests.local.jobs(u.docker()).len()
+            let before = changes(u, [("branch: main", "branch: trunk"), ("role: dev_lead", "role: qa_lead"), ("role: coder", "role: qa_lead")])
+            let _ = serves_until(u, "The project shop doesn't run")
+            let told = std.text.join(u.t.told(), "\n")
+            assert told.contains("there is no branch trunk") && told.contains("nobody is dev_lead, coder")
+            assert tests.local.jobs(u.docker()).len() == jobs
+            sys.write(std.path.join(u.t.home.settings(), "project.yaml"), std.bytes.of_str(before)) ?? ()
+            assert serves_until(u, "task $task: Ada starts").contains("task $task: Ada starts")
+            u.opens()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R1.2-3] a failed start leaves nothing" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // also nothing of a swarm that was killed before
+            // an agent ends by itself when its swarm is gone, but not what it left running
+            let task = u.task("setsid sleep 1000 & echo half > half; sleep 1000\nnext run\ncat half\n${tests.under.HAND_IN}")
+            u.is_killed_after("half")
+            assert !u.left().is_empty()
+            tests.local.refuses(u.docker(), "install jsut")
+            u.t.project.save([("swarm.yaml", YAML)], "Other tools") ?? ()
+            let jobs = tests.local.jobs(u.docker()).len()
+            let _ = serves_until(u, "The project shop doesn't run")
+            let told = std.text.join(u.t.told(), "\n")
+            assert told.contains("install jsut: not found") && told.contains("`tools`")
+            assert u.left().is_empty() && tests.local.jobs(u.docker()).len() == jobs
+            u.t.project.save([("swarm.yaml", USUAL)], "The usual ones") ?? ()
+            u.opens() // the lock is free
+            u.until_done([task])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R1.2-5] settings apply from the next start" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let tasks = u.tasks(u.epic(["swarm ask owner Well", "swarm ask owner Well"], true))
+            u.closes()
+            let its = u.t.program([]) catch { std.sys.IoError { .. } => return }
+            u.t.until_said("is running")
+            let _ = changes(u, [("Ada", "Bea")])
+            u.t.until_said("task ${tasks[0]}: Ada starts")
+            assert its.stops() == 0 && !(sys.read_text("${u.t.root}/out") ?? "").contains("Bea")
+            u.you("#dev", "@bea are you there?")
+            assert !serves_until(u, "Bea in the chat: ").contains("Ada")
+            u.opens()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "Ctrl-C during the start" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.closes()
+            let program = std.path.join(u.t.root, "ssh/ssh")
+            let before = sys.read_text(program) ?? ""
+            sys.write(program, std.bytes.of_str(before.replace("#!/bin/sh\n", "#!/bin/sh\nsleep 15\n"))) ?? () // the remote answers only then
+            let begun = std.sys.Clock.now()
+            let its = u.t.program([]) catch { std.sys.IoError { .. } => return }
+            u.t.until_said("starts. Ctrl-C")
+            assert its.stops() == 0 && std.sys.Clock.now() - begun < 15000000000
+            sys.write(program, std.bytes.of_str(before)) ?? ()
+            // also while the image is built
+            tests.local.builds_slowly(u.docker(), true)
+            sys.remove_file(std.path.join(u.t.root, "out")) ?? ()
+            let other = u.t.program([]) catch { std.sys.IoError { .. } => return }
+            u.t.until_said("Getting the image")
+            assert other.stops() == 0 && !(sys.read_text(std.path.join(u.t.root, "out")) ?? "").contains("is running")
+            tests.local.builds_slowly(u.docker(), false)
+            u.opens()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "it says one line for each thing" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // also when an agent asks something in several lines
+            let done = u.task("echo one > one\n${tests.under.HAND_IN}")
+            u.until_done([done])
+            let waiting = u.task("swarm ask owner \"$$(printf 'What\\nnow?')\"")
+            u.until() { u.state(waiting) == "blocked" }
+            u.until_quiet()
+            assert u.t.said().contains("task $done: merged") && u.said("task $waiting: ").len() == 2
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R7.4-4] a project on github doesn't start while github's settings don't fit" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { on_github: true })?
+        u.runs() {
+            assert u.git(["rev-parse", "origin/main"]) == u.t.project.git(["rev-parse", "main"]) // it was fetched
+            u.closes()
+            let methods = tests.hub_fake.tell() { mut f =>
+                let before = f.methods.clone()
+                f.methods = ["merge"]
+                before
+            }
+            let how = "merge: rebase is something that acme/shop doesn't allow. Set it to commit, or allow rebase merging in https://github.com/acme/shop/settings"
+            std.test.assert_eq_str("merge", if u.stays_out().contains(how) { "" } else { u.t.looks() }, "")
+            tests.hub_fake.tell() { mut f => f.methods = methods.clone() }
+            let _ = changes(u, [("repositories:", "approval: merge_request\nrepositories:")])
+            let why = u.stays_out()
+            for part in ["approval: ", "main requires no approvals", "https://github.com/acme/shop/settings/rules", "none or owner"] { assert (if why.contains(part) { "" } else { "$part isn't in $why" }) == "" }
+            let _ = changes(u, [("approval: merge_request\n", "")])
+            u.opens()
+        }
+        u.close()
+    }? } }
+}

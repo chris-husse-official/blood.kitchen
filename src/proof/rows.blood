@@ -1,0 +1,486 @@
+/// A state of the search as the rows that the product has for it, and such rows as a state.
+///
+/// The product's own code only sees rows, in memory. A state leaves out what doesn't matter for what happens next, such as
+/// the order in which something happened, so the rows here have one history that leads to it. `through` shows that every
+/// other one leads to the same (through.blood).
+namespace proof
+
+// The numbers of the events, in their order. What each state has is written with these, and what comes in after them
+const CREATED: i64 = 1
+const BEFORE: i64 = 2 // the visit to which everything belongs that was handed in before
+const PLANNED: i64 = 4
+const FOLLOWED: i64 = 5
+const OLD: i64 = 6 // the first result of an earlier visit
+const TO_REVIEW: i64 = 50 // a story comes to Product Review, and then the epic
+const REVIEWING: i64 = 55
+const REVIEW: i64 = 56
+const OLDER: i64 = 57 // plus the number of a repository that was merged, and has changed since
+const HERE: i64 = 61 // every ticket is where it is now
+const ASKS: i64 = 62 // the question of each blocked ticket
+const LANDED: i64 = 80 // plus the number of a repository that is merged as it is
+const DID: i64 = 90 // what somebody else did, and led to it
+const HOLDS: i64 = 91
+const BLOCKS: i64 = 95
+const LAST: i64 = 100
+
+const MAIN: str = "tested"
+
+/// What the state leaves open: how a ticket was blocked, where the epic comes from, and what a finding of the epic is.
+@derive(Copy, Eq)
+struct Variant {
+    ticket: u32 = 0u32
+    cause: Cause = .Nothing
+    from_improvement: bool = false
+    /// It's a conflict in protected files.
+    protected: bool = false
+}
+
+fn variant(ticket: u32, open: Open) -> Variant {
+    // the others are blocked as usual, so whatever isn't blocked shares one
+    Variant { ticket: if open.cause == .Nothing { 0u32 } else { ticket }, cause: open.cause, from_improvement: open.input == .Improvement }
+}
+
+/// The name of the repository with this number. None: the project has only one.
+fn Model.named(m: Model, repository: u8) -> Option<str> {
+    if repository == 0u8 { .None } else { .Some(m.repositories.names[repository.to_u64() - 1].clone()) }
+}
+
+fn Model.number_of(m: Model, name: str) -> u8 {
+    for i in 0..m.repositories.names.len() { if m.repositories.names[i] == name { return i.to_u8() + 1u8 } }
+    0u8
+}
+
+// ---- a state as rows ------------------------------------------------------------------------------------------------
+
+/// The rows so far, and the number of the next result from before.
+///
+/// `found`: the review that found what is a task by now, 0 as long as there is none.
+priv struct Past { rows: board.Rows, next: i64, found: i64 = 0 }
+
+/// A result from before.
+priv fn Past.result(mut r: Past, move one: board.Result) -> i64 {
+    let id = r.next
+    r.next += 1
+    r.rows.results.push(board.Result { id, visit: BEFORE, version: .Some(1), ..one })
+    id
+}
+
+/// What everybody hands in who passes something.
+priv fn handed(id: i64, ticket: i64, kind: str, move role: Option<str>) -> board.Result {
+    board.Result { id, ticket, visit: BEFORE, version: .Some(1), kind: kind.clone(), role, ok: .Some(true), sha: .Some("c1") }
+}
+
+priv fn Past.finding(mut r: Past, id: i64, event: i64, ticket: i64) {
+    r.rows.findings.push(board.Finding { id, event, ticket, what: "wrong", place: "here", fix: "so" })
+}
+
+/// The names that the product has for who approves, in the order of the set.
+const WHO: [(u8, str); 4] = [(PM, "product_manager"), (DEV, "dev_lead"), (QA, "qa_lead"), (CI, "ci")]
+
+/// Whoever has passed the ticket, with what each of them handed in. Nobody reads that any more once the ticket is over.
+priv fn Past.passes(mut r: Past, ticket: i64, passed: u8, is_over: bool) {
+    for (one, who) in WHO {
+        if passed & one == 0u8 { continue }
+        if is_over {
+            r.rows.passed.push(board.Passed { ticket, who: who.clone(), result: BEFORE })
+            continue
+        }
+        let its = if who == "ci" { r.result(board.Result { base: .Some(MAIN.clone()), ..handed(0, ticket, "ci", .None) }) } else {
+            r.result(handed(0, ticket, "review", .Some(who.clone())))
+        }
+        r.rows.passed.push(board.Passed { ticket, who: who.clone(), result: its })
+    }
+}
+
+/// Where a ticket is, and since when. `cause`: what blocked it. `more`: what else it has.
+priv fn Past.ticket(mut r: Past, at: flow.State, visit: i64, cause: Cause, move more: board.Ticket) {
+    let id = more.id
+    let is_blocked = at == .Blocked
+    let from = more.came_from
+    r.rows.tickets.push(board.Ticket {
+        state: at
+        visit
+        step: if is_blocked { BLOCKS } else { visit }
+        question: if is_blocked { .Some(question_of(id)) } else { .None }
+        waits_for: if at.is_final() { .None } else { .Some("somebody") }
+        waits_since: if at.is_final() { .None } else { .Some(CREATED) }
+        ..more
+    })
+    if !is_blocked { return }
+    let source = if cause == .Plan { "qa_review" } else { (from ?? .Backlog).word() }
+    r.moved(BLOCKS, id, named(cause) ?? "ask", source, "blocked")
+    let (role, asked) = match cause {
+        .Ask => ("coder", "owner")
+        .Plan => ("swarm", "dev_lead")
+        .Explanation => ("swarm", "colleagues")
+        _ => ("swarm", "owner")
+    }
+    r.rows.results.push(board.Result {
+        id: question_of(id)
+        ticket: id
+        visit
+        version: .Some(1)
+        kind: "question"
+        role: .Some(role)
+        asked: .Some(asked)
+        text: .Some("How?")
+    })
+    match cause {
+        .Commits => r.rows.interference.push(interfered(DID, id, "commits", .Some("b0"), .Some(question_of(id))))
+        .Wished => r.rows.requests.push(wish(.Some(question_of(id)), .None))
+        .Closed => r.rows.interference.push(interfered(DID, id, "closed", .None, .Some(question_of(id))))
+        .Explanation => r.rows.requests.push(board.Request { id: DID, kind: "review", author: "Eve", text: "" })
+        _ => {}
+    }
+}
+
+/// More than a small change, which you were asked about, and maybe agreed to.
+priv fn wish(question: Option<i64>, answered: Option<i64>) -> board.Request {
+    board.Request { id: DID, kind: "comment", author: "Eve", text: "a change", size: .Some(.Large), question, answered }
+}
+
+priv fn interfered(id: i64, ticket: i64, what: str, move sha: Option<str>, question: Option<i64>) -> board.Interference {
+    board.Interference { id, ticket, what: what.clone(), who: "Ben", sha, question }
+}
+
+priv fn Past.moved(mut r: Past, step: i64, ticket: i64, name: str, source: str, target: str) {
+    r.rows.moves.push(board.Move { step, ticket, name: name.clone(), source: source.clone(), target: target.clone() })
+}
+
+/// The question of a blocked ticket. No two have the same.
+priv fn question_of(id: i64) -> i64 {
+    if id > TASK.to_i64() { ASKS + 4 + id - TASK.to_i64() } else { ASKS + id }
+}
+
+/// What blocked a ticket, unless the variant says it.
+priv fn Variant.of(v: Variant, ticket: u32, from: Option<flow.State>) -> Cause {
+    if v.ticket == ticket { v.cause } else if ticket == EPIC && from == .Some(.Release) { .Approval } else { .Ask }
+}
+
+/// A history that leads to the state, and all that belongs to it. Only what the product reads is there.
+fn written(m: Model, s: State, v: Variant) -> board.Rows {
+    let r = Past { rows: board.Rows { epic: EPIC.to_i64(), mains: [board.Main { id: BEFORE, sha: MAIN.clone() }] }, next: OLD }
+    for id in [CREATED, BEFORE, PLANNED, FOLLOWED, TO_REVIEW, REVIEWING, HERE, BLOCKS] { r.rows.steps.push(board.Step { id, name: if id == PLANNED { "created" } else { "world" } }) }
+    let e = s.epic
+    // the product manager's last review, if anything that it said still counts
+    let judged = false
+    let good = e.said ?? true
+    for i in 1..=m.shape.stories {
+        if s.stories[i].said is .Some(ok) {
+            judged = true
+            good = good && ok
+        }
+    }
+    if e.said.is_some() { judged = true }
+    let in_review: u8 = 0u8 // the places in which that review found something
+    for i in 1..=m.shape.stories { if s.stories[i].said == .Some(false) { in_review = in_review | one(i) } }
+    if e.said == .Some(false) { in_review = in_review | s.findings }
+
+    let at = e.counts_as()
+    let visit = if e.said.is_some() { REVIEWING } else if at == .Backlog { CREATED } else { HERE }
+    r.ticket(e.at, visit, v.of(EPIC, e.from), board.Ticket {
+        id: EPIC.to_i64()
+        level: .Epic
+        state: e.at
+        came_from: e.from
+        visit
+        step: visit
+        priority: .Some(1)
+        approval: e.approval
+        from_improvement: v.from_improvement
+        turn: e.has_turn && e.at is .Ci | .Release
+    })
+    r.moved(CREATED, EPIC.to_i64(), "created", "", "backlog")
+    if judged { r.moved(REVIEWING, EPIC.to_i64(), "world", "in_progress", "product_review") }
+    if visit == HERE { r.moved(HERE, EPIC.to_i64(), if e.by_hand && at == .Done { "merged-by-hand" } else { "world" }, if judged { "product_review" } else { "backlog" }, at.word()) }
+    r.rows.approval_needed = e.is_needed
+    if e.is_held { r.rows.requests.push(board.Request { id: HOLDS, kind: "review", author: "Eve", text: "" }) }
+    if e.writes { r.rows.requests.push(wish(.Some(BEFORE), .Some(HERE))) }
+    if e.by_hand { r.rows.merged_by_hand = .Some((DID, "Ben")) }
+    let is_agreed = at != .Backlog || v.from_improvement
+    for i in 0..=m.shape.stories {
+        let id = EPIC.to_i64() + i.to_i64()
+        r.rows.versions.push(board.Version { ticket: id, number: 1, event: CREATED })
+        if i != 0 { r.rows.rules.push(board.Part { ticket: id, version: 1, number: 1 }) }
+        if is_agreed { r.rows.agreements.push((id, 1)) }
+    }
+    for i in 1..=m.shape.stories { r.story(s.stories[i], STORY + i.to_u32(), v) }
+    let last = r.next
+    r.passes(EPIC.to_i64(), e.passed, false)
+    if e.counts_as() == .Release && e.passed & CI == 0u8 && !m.is_half_way(s) { // on a `main` that isn't the latest any more
+        let its = r.result(board.Result { base: .Some("older"), ..handed(0, EPIC.to_i64(), "ci", .None) })
+        r.rows.passed.push(board.Passed { ticket: EPIC.to_i64(), who: "ci", result: its })
+    }
+    if e.approved {
+        let place = if e.approval == .Owner { "chat" } else { "merge_request" }
+        let its = r.result(board.Result { place: .Some(place), ..handed(0, EPIC.to_i64(), "approval", .Some("owner")) })
+        r.rows.passed.push(board.Passed { ticket: EPIC.to_i64(), who: "approval", result: its })
+    }
+    assert r.next >= last
+
+    // findings have the number of their place, and those that a follow-up fixes the number of that one
+    if judged {
+        r.rows.results.push(board.Result { visit: REVIEWING, ok: .Some(in_review == 0u8), ..handed(REVIEW, EPIC.to_i64(), "review", .Some("product_manager")) })
+    }
+    for i in 0..=m.shape.stories {
+        let ticket = EPIC.to_i64() + i.to_i64()
+        if has(in_review, i) {
+            r.finding(i.to_i64() + 1, REVIEW, ticket)
+            // it's planned already, or its story is cancelled
+            if !has(s.findings, i) { r.settled_last() }
+        } else if has(s.findings, i) { r.finding(i.to_i64() + 1, r.found_before(), ticket) }
+    }
+    for k in 1..=m.shape.tasks() { if s.tasks[k].at is .Some(there) { r.task(m, s, k, there, v) } }
+    assert r.next <= TO_REVIEW
+    if v.protected {
+        for i in 0..r.rows.findings.len() { // the open one of the epic, which has the number of its place
+            if r.rows.findings[i].id != 1 { continue }
+            r.rows.findings[i].conflicts = ["a file"]
+            r.rows.findings[i].protected = ["a file"]
+        }
+    }
+    for i in 1..=m.shape.repositories { r.lands(m.repositories.names[i - 1], i.to_i64(), s.landed[i]) }
+    r.rows.in_order()
+    r.rows
+}
+
+/// What is in `main` of this repository. Only after its own merges is `main` still what the epic was tested on.
+priv fn Past.lands(mut r: Past, repository: str, number: i64, how: Landed) {
+    let id = if how == .Older { OLDER + number } else { LANDED + number }
+    if how == .Nothing { return }
+    r.rows.merged.push(board.Merged { id, repository: repository.clone() })
+    if how != .ByHand { r.rows.mains.push(board.Main { id, sha: "merged-$number" }) } else {
+        let its = interfered(id, EPIC.to_i64(), "merged", .None, .Some(BEFORE))
+        r.rows.interference.push(board.Interference { repository: .Some(repository.clone()), ..its })
+    }
+}
+
+priv fn Past.settled_last(mut r: Past) {
+    let last = r.rows.findings.len() - 1
+    r.rows.findings[last].settled = .Some("accepted")
+    r.rows.findings[last].settled_by = .Some(HERE)
+}
+
+/// A review of the product manager that found something, and doesn't count any more.
+priv fn Past.found_before(mut r: Past) -> i64 {
+    if r.found == 0 { r.found = r.result(board.Result { ok: .Some(false), ..handed(0, EPIC.to_i64(), "review", .Some("product_manager")) }) }
+    r.found
+}
+
+priv fn Past.story(mut r: Past, story: Story, id: u32, v: Variant) {
+    let ticket = id.to_i64()
+    let at = story.counts_as()
+    // what a review has judged was built before it. A story that comes to Product Review after it waits for the next one
+    let was_there = story.said.is_some() || at == .Done
+    let visit = if at == .Backlog { CREATED } else if at == .ProductReview && was_there { TO_REVIEW } else { HERE }
+    let its = board.Ticket { id: ticket, level: .Story, parent: .Some(EPIC.to_i64()), state: story.at, came_from: story.from, visit, step: visit }
+    r.ticket(story.at, visit, v.of(id, story.from), move its)
+    r.moved(CREATED, ticket, "created", "", "backlog")
+    if was_there { r.moved(TO_REVIEW, ticket, "world", "in_progress", "product_review") }
+    if visit == HERE { r.moved(HERE, ticket, "world", if was_there { "product_review" } else { "backlog" }, at.word()) }
+}
+
+priv fn Past.task(mut r: Past, m: Model, s: State, k: u64, there: flow.State, v: Variant) {
+    let its = s.tasks[k]
+    let id = TASK + k.to_u32()
+    let ticket = id.to_i64()
+    let is_added = m.shape.is_added(k)
+    let at = its.from ?? there
+    let created = if is_added { FOLLOWED } else { PLANNED }
+    let parent = EPIC.to_i64() + its.owner.to_i64()
+    let visit = if at == .Ready { created } else { HERE }
+    r.ticket(there, visit, v.of(id, its.from), board.Ticket {
+        id: ticket
+        level: .Task
+        parent: .Some(parent)
+        state: there
+        came_from: its.from
+        visit
+        step: visit
+        requires_ci: m.requires_ci(k)
+    })
+    r.moved(created, ticket, "created", "", "ready")
+    if visit == HERE { r.moved(HERE, ticket, "world", "ready", at.word()) }
+    r.rows.versions.push(board.Version { ticket, number: 1, event: created })
+    if its.kind != .Work || its.repository != 0u8 {
+        r.rows.places.push(board.Place { task: ticket, version: 1, kind: its.kind, repository: m.named(its.repository) })
+    }
+    if its.owner != 0u8 { r.rows.covers.push(board.Part { ticket, version: 1, number: 1 }) }
+    for on in 1..=m.shape.tasks() { if its.builds_on & task(on) != 0u8 { r.rows.builds_on.push(board.Part { ticket, version: 1, number: TASK.to_i64() + on.to_i64() }) } }
+    if is_added && its.kind != .Merge && there != .Cancelled {
+        r.finding(ticket, r.found_before(), parent)
+        r.rows.fixes.push(board.Part { ticket, version: 1, number: ticket })
+    }
+    r.passes(ticket, its.passed, there.is_final())
+}
+
+// ---- rows as a state ------------------------------------------------------------------------------------------------
+
+/// Which ticket each task is, 0 for none.
+@derive(Copy, Eq, Show)
+struct Ids { all: [i64; 9] }
+
+fn ids_of(m: Model, s: State) -> Ids {
+    let ids = Ids { all: [0; 9] }
+    for k in 1..=m.shape.tasks() { if s.tasks[k].at.is_some() { ids.all[k] = TASK.to_i64() + k.to_i64() } }
+    ids
+}
+
+priv fn Ids.place(ids: Ids, ticket: i64) -> u64 {
+    for k in 1..9u64 { if ids.all[k] == ticket { return k } }
+    0
+}
+
+/// Every task gets a place. New ones of a plan come in their order into `planned`. All others come after those of the plan:
+/// first what is built, then the merges and waits, those that are done before the others. So what is done keeps its place.
+/// A merge or a wait that was added and then cancelled is forgotten, since nothing can come of it.
+///
+/// None: there are more tasks than the limits of the search allow.
+fn Ids.with_new(ids: Ids, rows: board.Rows, m: Model, planned: Vec<u64>) -> Option<Ids> {
+    let there = Ids { all: [0; 9] }
+    let added: Vec<i64> = []
+    for k in 1..=m.shape.tasks() { if m.shape.is_added(k) { if ids.all[k] != 0 { added.push(ids.all[k]) } } else { there.all[k] = ids.all[k] } }
+    let next = 0u64
+    for t in rows.tickets {
+        if t.level != .Task || ids.place(t.id) != 0 { continue }
+        if t.state == .Cancelled && rows.kind_of(t.id) is .Merge | .Wait { continue }
+        if planned.is_empty() { added.push(t.id) } else {
+            there.all[planned[next]] = t.id
+            next += 1
+        }
+    }
+    assert next == planned.len()
+    let (built, merges) = (m.shape.planned, m.shape.planned + m.shape.follow_ups)
+    for id in added {
+        if rows.kind_of(id) is .Merge | .Wait { continue }
+        built += 1
+        if built > m.shape.planned + m.shape.follow_ups { return .None }
+        there.all[built] = id
+    }
+    for wants_done in [true, false] {
+        for id in added {
+            let at: flow.State = if rows.ticket(id) is .Some(t) { t.state } else { .Cancelled }
+            if !(rows.kind_of(id) is .Merge | .Wait) || at == .Cancelled || (at == .Done) != wants_done { continue }
+            merges += 1
+            assert merges <= m.shape.tasks() // else a state needs more room
+            there.all[merges] = id
+        }
+    }
+    .Some(there)
+}
+
+/// The state that the rows stand for. What they can't say is as in `s`: the limits of the search, and what isn't planned yet.
+fn state_of(rows: board.Rows, m: Model, s: State, ids: Ids) -> State {
+    let n = s
+    for k in 1..=m.shape.tasks() { if ids.all[k] != 0 || m.shape.is_added(k) { n.tasks[k] = Task {} } }
+    for t in rows.tickets {
+        match t.level {
+            .Epic => {
+                let (passed, approved) = passed_there(rows, t.id)
+                n.epic.at = t.state
+                n.epic.from = t.came_from
+                n.epic.by_hand = rows.merged_by_hand.is_some() && t.state != .Cancelled
+                n.epic.approval = t.approval
+                n.epic.passed = passed
+                n.epic.has_turn = !m.is_shared || t.turn
+                n.epic.approved = approved
+                n.epic.is_needed = m.shape.repositories != 0 && rows.approval_needed && !t.state.is_final()
+                n.epic.said = said_of_epic(rows)
+                n.epic.writes = !t.state.is_final() && rows.requests.any { one => one.state == "open" && one.answered.is_some() && one.size is .Some(.Large) }
+            }
+            .Story => n.stories[(t.id - STORY.to_i64()).to_u64()] = Story { at: t.state, from: t.came_from, said: said_of_story(rows, t.id) }
+            .Task => {
+                let k = ids.place(t.id)
+                if k == 0 { continue }
+                let there = Task {
+                    at: .Some(t.state), from: t.came_from, passed: passed_there(rows, t.id).0
+                    owner: ((t.parent ?? 0) - EPIC.to_i64()).to_u8()
+                }
+                if rows.place_of(t.id) is .Some(where_) {
+                    there.kind = where_.kind
+                    if where_.repository is .Some(name) { there.repository = m.number_of(name) }
+                }
+                if there.kind != .Merge || !t.state.is_final() { for on in rows.current(rows.builds_on, t.id) {
+                    let place = ids.place(on)
+                    if place != 0 { there.builds_on = there.builds_on | task(place) } else { assert t.state.is_final() } // it would never be free
+                } }
+                n.tasks[k] = there
+            }
+        }
+    }
+    if n.epic.at.is_final() { // then nobody asks for findings any more, or what is merged
+        n.landed = [Landed.Nothing; 3]
+        n.epic.is_held = false
+        n.epic.passed = n.epic.passed & s.epic.passed // a pass that didn't count any more still doesn't
+        return n
+    }
+    let is_silent = rows.requests.any { one => one.kind == "review" && one.state == "open" && one.text.is_empty() }
+    n.epic.is_held = is_silent && n.epic.counts_as() == .Release && m.is_half_way(n)
+    n.findings = 0u8
+    for f in rows.findings {
+        if !rows.is_open(f) { continue }
+        if rows.ticket(f.ticket) is .Some(t) {
+            if t.level != .Task && t.state != .Cancelled { n.findings = n.findings | one((f.ticket - EPIC.to_i64()).to_u64()) }
+        }
+    }
+    if m.shape.repositories == 0 { return n }
+    let .Some(f) = board.facts.of(rows, EPIC.to_i64(), m.repositories.names) else { return n }
+    if flow.facts.untested(f).is_some() { n.epic.passed = without(n.epic.passed, CI) } // on a main that isn't the latest any more
+    for i in 1..=m.shape.repositories {
+        let name = m.repositories.names[i - 1]
+        n.landed[i] = if f.in_order.contains(name) { .AsItIs } else if f.in_main.contains(name) { .ByHand } else if f.ever_merged.contains(name) { .Older } else {
+            .Nothing
+        }
+    }
+    n
+}
+
+priv fn passed_there(rows: board.Rows, ticket: i64) -> (u8, bool) {
+    let all = [one.who.clone() for one in rows.passed if one.ticket == ticket]
+    let set = 0u8
+    for (one, who) in WHO { if all.contains(who) { set = set | one } }
+    (set, all.contains("approval"))
+}
+
+/// The last review of the product manager that isn't from before.
+priv fn last_review(rows: board.Rows, after: i64) -> Option<view board.Result> {
+    let last: Option<u64> = .None
+    for i in 0..rows.results.len() {
+        let one = rows.results[i]
+        let fits = one.ticket == EPIC.to_i64() && one.kind == "review" && one.role == .Some("product_manager") && one.visit != BEFORE && one.id > after
+        if fits { last = .Some(i) }
+    }
+    if last is .Some(i) { .Some(rows.results[i]) } else { .None }
+}
+
+/// The product manager's review counts until the epic moves. Cancelling leaves it as it was, and so does a merge by hand.
+priv fn said_of_epic(rows: board.Rows) -> Option<bool> {
+    let since: i64 = 0
+    for one in rows.moves {
+        if one.ticket == EPIC.to_i64() && !(one.name is "cancel" | "merged-by-hand" | "ask" | "answered") { since = std.num.max(since, one.step) }
+    }
+    if last_review(rows, since) is .Some(review) { .Some(review.ok == .Some(true)) } else { .None }
+}
+
+/// What it said about a story counts until the story moves on, or until the epic's visit ends without it.
+priv fn said_of_story(rows: board.Rows, story: i64) -> Option<bool> {
+    let (since, at): (i64, str) = (0, "")
+    let over: Option<i64> = .None // nothing is said about a story after it was cancelled
+    for one in rows.moves {
+        if one.ticket == story && one.target == "cancelled" { over = .Some(one.step) }
+        if one.ticket != story || one.name is "cancel" | "ask" | "answered" || one.target == "cancelled" || one.step < since { continue }
+        since = one.step
+        at = one.target.clone()
+    }
+    if at != "product_review" { return .None }
+    let .Some(review) = last_review(rows, since) else { return .None }
+    if over is .Some(step) { if review.id > step { return .None } }
+    let left: Option<(i64, str)> = .None // the epic's first move after it
+    for one in rows.moves {
+        if one.ticket != EPIC.to_i64() || one.step <= review.id { continue }
+        if left is .Some(its) { if its.0 <= one.step { continue } }
+        left = .Some((one.step, one.name.clone()))
+    }
+    if left is .Some(its) { if its.1 == "interfered" { return .None } }
+    .Some(!rows.findings.any { one => one.event == review.id && one.ticket == story })
+}

@@ -1,0 +1,304 @@
+/// The loop of one project in this program, and somebody who plays whoever isn't in it: you, a model, or a whole role.
+///
+/// The one who plays has a way of its own into the project's database, and does something only between two turns of the
+/// loop, or while no turn needs what it does.
+namespace manual
+
+/// `program`: the words that `sys.run_gate` is reached with. `secret`: a sign-in that is in no file of this project.
+/// `only_coders`: nobody else of the team works, and no model is asked for a decision.
+pub struct Given {
+    pub home: sys.Home
+    pub project: str
+    pub providers: Vec<projects.providers.Provider>
+    pub program: Vec<str>
+    pub holder: str
+    pub variables: Vec<(str, str)>
+    pub network: projects.adding.Network = projects.adding.Network {}
+    pub chain: store.Chain = store.project()
+    pub only_coders: bool = false
+    pub secret: Option<(str, str)> = .None
+}
+
+/// What the program gives.
+pub bundle Ground = {
+    outer.Here, projects.stores.Files, lite.web.Curl, lite.web.Wire, hub.token.Gh, sys.Processes, std.sys.Env, std.sys.Random, std.tasks.Tasks, You, Time, app.Interrupts, std.sys.Stdio
+}
+
+/// And with what the loop has.
+pub bundle Plays = { Ground, outer.Swarms, projects.accounts.Connected, outer.requests.Small }
+
+pub linear struct Table {
+    pub g: Given
+    pub home: sys.ProjectHome
+    pub settings: projects.settings.Settings
+    pub worktrees: repo.Worktrees
+    pub c: core.Core
+    shared: store.Store
+    /// Ctrl-C sets it.
+    pub stop: sys.Stop
+    /// Is set when something has happened that a turn would do something about.
+    wakes: sys.Stop
+    coders: i64 = 0
+    /// Something runs, as far as the last turn knows.
+    pub works: bool = false
+}
+
+/// What is played at it. The exit code is the play's.
+pub enum Play { Task(manual.try_task.Try), Case(manual.cases.Case), OnGitHub(manual.small_epics.Small) }
+
+/// What `sign-ins.json` says in place of a sign-in that is in no file.
+const NO_FILE: str = "in the memory of a manual run"
+
+priv fn given_for(text: str, secret: str) -> str { if text == NO_FILE { secret.clone() } else { text.clone() } }
+
+priv fn hidden_in(text: str, secret: str) -> str { if text == secret { NO_FILE.clone() } else { text.clone() } }
+
+/// One sign-in is only here, and everybody else in this program sees another word in its place.
+layer projects.accounts.Connected.Hides(secret: str): projects.accounts.Connected needs { projects.accounts.Connected } {
+    fn usable(provider: str) -> Option<str> { if projects.accounts.Connected.usable(provider) is .Some(its) { .Some(given_for(its, secret)) } else { .None } }
+    fn refuses(provider: str, its: str) -> Option<projects.accounts.Reason> { projects.accounts.Connected.refuses(provider, hidden_in(its, secret)) }
+    fn was_refused(provider: str, trouble: projects.providers.Trouble, model: Option<projects.providers.Model>, its: Option<str>) -> () {
+        projects.accounts.Connected.was_refused(provider, trouble, model, if its is .Some(one) { .Some(hidden_in(one, secret)) } else { .None })
+    }
+    fn for_one(model: projects.providers.Model) -> projects.accounts.Account fails { projects.accounts.NotNow } {
+        let one = projects.accounts.Connected.for_one(model)?
+        projects.accounts.Account { model: one.model, secret: given_for(one.secret, secret) }
+    }
+    fn troubles() -> Vec<(str, str)> { projects.accounts.Connected.troubles() }
+    fn look(shared: store.Store) -> (Vec<str>, Vec<projects.accounts.Small>) fails { lite.Refused } {
+        let (lines, small) = projects.accounts.Connected.look(shared)?
+        (lines, [projects.accounts.Small { model: one.model.clone(), secret: given_for(one.secret, secret) } for one in small])
+    }
+    fn answered(small: projects.accounts.Small, answer: projects.accounts.Answer) -> () {
+        projects.accounts.Connected.answered(projects.accounts.Small { model: small.model.clone(), secret: hidden_in(small.secret, secret) }, answer)
+    }
+    fn lacks(shared: store.Store, provider: str) -> Vec<str> fails { lite.Refused } { projects.accounts.Connected.lacks(shared, provider)? }
+    fn save(shared: store.Store) -> Vec<str> fails { lite.Refused } { projects.accounts.Connected.save(shared)? }
+}
+
+/// Saves the sign-in, or that it's only in this program.
+pub fn saves(home: sys.Home, provider: str, secret: str, in_file: bool) needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Wrong } {
+    home.save_sign_in(provider, if in_file { secret } else { NO_FILE }) catch {
+        sys.Damaged { why } => fail no(why)
+        std.sys.IoError { path, kind } => fail no("$path: $kind")
+    }
+}
+
+/// From its start to its end. Nothing runs afterwards, and what isn't finished is saved.
+pub fn Given.plays(g: Given, play: Play) -> u8 needs { Ground } fails { Wrong } {
+    let shared = g.opens_shared()?
+    let (accounts, given) = g.reads(shared) catch { why => {
+        shared.close()
+        fail why
+    } }
+    let (stop, wakes) = (sys.Stop.new(), sys.Stop.new())
+    app.Interrupts.sets(stop)
+    let lanes = swarm.Lanes.new(wakes)
+    defer lanes.close()
+    let thinker = std.sync.Shared.new(move run.Thinker.new(outer.requests.lives(g.home)))
+    let small = std.sync.Shared.share(thinker)
+    let with = swarm.With {
+        providers: g.providers.clone(), program: g.program.clone(), holder: g.holder.clone(), chain: g.chain.clone(), slots: given.slots
+        where: g.network.github.clone(), variables: g.variables.clone()
+    }
+    provide { run.Turnstile.Kept(given.slots), projects.accounts.Connected.Kept(accounts) } {
+        provide { projects.accounts.Connected.Hides(if g.secret is .Some(its) { its.1.clone() } else { NO_FILE.clone() }) } {
+            provide { outer.Swarms.Real(with, lanes, move thinker), outer.requests.Small.Real(g.home, g.providers, move small) } {
+                scope {
+                    let at_work = fork { lanes.starts() }
+                    let how = try g.opens(move shared, stop, wakes, play)
+                    while outer.Swarms.halt(g.project) != .Gone { let _ = wakes.waits(20) }
+                    let _ = run.Docker.clean(run.Whose { swarm: g.home.name.clone() }) catch { run.ContainersFailed { .. } => Vec<str>.new() }
+                    lanes.no_more()
+                    at_work.join_ok()
+                    how?
+                }
+            }
+        }
+    }
+}
+
+/// The accounts, and the settings that all projects share.
+fn Given.reads(g: Given, shared: store.Store) -> (projects.accounts.Accounts, projects.settings.Shared) needs { Ground } fails { Wrong } {
+    try { (projects.accounts.Accounts.of(g.home, g.providers, shared)?, projects.settings.shared_of(g.home, g.providers)?) } catch {
+        lite.Refused { why, .. } => fail no(why)
+        projects.settings.Wrong { problems } => fail no(std.text.join(problems, "\n"))
+        std.sys.IoError { path, kind } => fail no("$path: $kind")
+    }
+}
+
+fn Given.opens_shared(g: Given) -> store.Store needs { Ground } fails { Wrong } {
+    let lock = store.Lock.take(g.home.shared_database(), g.holder) catch {
+        store.InUse { holder, .. } => fail g.in_use(holder)
+        std.sys.IoError { path, kind } => fail no("$path: $kind")
+    }
+    projects.stores.shared(g.home, move lock, { line => run.Voice.say(line) }) catch { projects.Refusal { why } => fail no(why) }
+}
+
+priv fn Given.in_use(g: Given, holder: str) -> Wrong {
+    no("the namespace ${g.home.name} is in use by ${if holder.is_empty() { "another process" } else { holder }}. Stop that first")
+}
+
+/// The loop begins, and then the play.
+priv fn Given.opens(g: Given, move shared: store.Store, stop: sys.Stop, wakes: sys.Stop, play: Play) -> u8 needs { Plays } fails { Wrong } {
+    let (settings, worktrees, c) = g.begins(stop) catch { why => {
+        shared.close()
+        fail why
+    } }
+    let t = Table { g: g.clone(), home: g.home.project(g.project), settings, worktrees, c, shared, stop, wakes }
+    let how = try play.goes(mut t)
+    let Table { c: its, shared: back, .. } = move t
+    its.close()
+    back.close()
+    how?
+}
+
+priv fn Given.begins(g: Given, stop: sys.Stop) -> (projects.settings.Settings, repo.Worktrees, core.Core) needs { Plays } fails { Wrong } {
+    let project = g.home.project(g.project)
+    let looks = outer.looking.Looks { home: g.home.clone(), providers: g.providers.clone(), network: g.network.clone(), only_coders: g.only_coders }
+    let start = outer.starting.Start { looks, project: project.clone(), holder: g.holder.clone(), chain: g.chain.clone(), stop }
+    let ready = start.ready() catch { e => fail not_ready(e) }
+    if g.only_coders {
+        ready.settings.employees.retain { one => one.role == core.CODER }
+        ready.settings.transitions.provider = "nobody"
+    }
+    outer.Swarms.open(project, ready, false) catch { e => fail not_ready(e) }
+    let names = [one.name.clone() for one in ready.worktrees.each]
+    let of = flow.order.Repositories { names: if names.len() > 1 { names } else { [] }, needs: ready.settings.needs() }
+    let c = try { core.Core.new(store.beside(project.database(), g.chain)?, of)? } catch {
+        lite.Refused { why, .. } => fail no(why)
+        store.NewerSchema { why } | store.OlderSchema { why } | store.WithdrawnSchema { why } | store.OtherSchema { why } => fail no(why)
+    }
+    (ready.settings.clone(), ready.worktrees.clone(), c)
+}
+
+priv fn Play.goes(p: Play, mut t: Table) -> u8 needs { Plays } fails { Wrong } {
+    match p {
+        .Task(its) => its.goes(mut t)?
+        .Case(its) => {
+            its.goes(mut t)?
+            0
+        }
+        .OnGitHub(its) => {
+            its.goes(mut t)?
+            0
+        }
+    }
+}
+
+priv fn not_ready(why: outer.starting.NotReady) -> Wrong {
+    match why {
+        .Out(its) => no(its.said())
+        .TakenOut(_) => no("the project isn't adopted any more")
+        .Stopped => no("it was stopped")
+    }
+}
+
+// ---- one turn after the other ---------------------------------------------------------------------------------------
+
+pub const STOPPED: str = "you stopped it"
+const WAIT: i64 = 200 // ms until it looks at what runs again
+const IDLE: i64 = 1000 // ms that it waits while nothing runs
+
+/// Waits a little when something runs, and gives the loop its turn.
+pub fn Table.tick(mut t: Table) needs { Plays } fails { Wrong } {
+    if t.works { let _ = t.wakes.waits(WAIT) }
+    let _ = t.wakes.unset()
+    let (lines, small) = projects.accounts.Connected.look(t.shared) catch { lite.Refused { why, .. } => fail no(why) }
+    for line in lines { run.Voice.say(line) }
+    for one in small { projects.accounts.Connected.answered(one, outer.requests.Small.ask(one, t.stop)) }
+    let its = outer.Swarms.tick(t.g.project, std.num.max(t.settings.limits.coders - t.coders, 0)) catch { outer.Broke { why } => fail no(why) }
+    t.works = its.works
+    t.coders = its.coders
+}
+
+pub fn Table.rests(t: Table) needs { sys.Linux } { let _ = t.stop.waits(IDLE) }
+
+/// Turn after turn, until this is so. `minutes`: that it may take.
+pub fn Table.until(mut t: Table, what: str, minutes: i64, is_so: (mut Table) -> Result<bool, Wrong> from { is_so }) needs { Plays } fails { Wrong } {
+    let end = std.sys.Clock.now() + minutes.to_u64() * 60000000000
+    while !(is_so(mut t)?) {
+        if t.stop.is_set() { fail no(STOPPED) }
+        // a limit can last for hours
+        for one in projects.accounts.Connected.troubles() { fail no("${one.0} can't be used now: ${one.1}") }
+        if std.sys.Clock.now() >= end { fail no("it didn't happen within $minutes minutes: $what. ${t.states()?}") }
+        t.tick()?
+        if !t.works { let _ = t.stop.waits(20) }
+    }
+}
+
+// ---- what is played -------------------------------------------------------------------------------------------------
+
+/// An ID that nothing else has.
+pub fn id() -> str needs { std.sys.Random } { "played-${outer.requests.random()}" }
+
+/// Gives back the number of the event.
+pub fn Table.hands(mut t: Table, given: core.Input) -> i64 needs { Plays } fails { Wrong } {
+    t.c.hand_in(given) catch {
+        core.NotAllowed { problems } => fail no(core.NotAllowed { problems }.why())
+        lite.Refused { why, .. } => fail no(why)
+    }
+}
+
+/// All that needs nobody happens.
+pub fn Table.quiet(mut t: Table) needs { Plays } fails { Wrong } {
+    t.c.has_news()
+    let _ = t.c.run_until_quiet() catch {
+        lite.Refused { why, .. } => fail no(why)
+        store.facts.NoTicket { ticket } => fail no("there is no ticket $ticket")
+    }
+}
+
+pub fn Table.created(t: Table, event: i64) -> Vec<i64> needs { lite.Sqlite } fails { Wrong } { t.c.created(event) catch { lite.Refused { why, .. } => fail no(why) } }
+
+pub fn Table.questions(t: Table) -> Vec<core.LlmQuestion> needs { lite.Sqlite } fails { Wrong } {
+    t.c.questions() catch {
+        lite.Refused { why, .. } => fail no(why)
+        store.facts.NoTicket { ticket } => fail no("there is no ticket $ticket")
+    }
+}
+
+/// Yes to everything that a model is asked.
+pub fn Table.says_yes(mut t: Table, question: core.LlmQuestion) needs { Plays } fails { Wrong } {
+    let answers = [(one.clone(), true) for one in question.transitions]
+    let _ = t.hands(.LlmAnswer(core.LlmAnswer { id: id(), ticket: question.ticket, question: question.id, answers }))?
+    t.quiet()?
+}
+
+pub fn Table.shown(t: Table, ticket: i64) -> core.Shown needs { lite.Sqlite } fails { Wrong } {
+    let its = t.c.shown(ticket) catch { lite.Refused { why, .. } => fail no(why) }
+    its ?? fail no("there is no ticket $ticket")
+}
+
+// ---- what there is --------------------------------------------------------------------------------------------------
+
+pub fn Table.rows(t: Table, sql: str, given: Vec<lite.Val>) -> Vec<lite.Row> needs { lite.Sqlite } fails { Wrong } {
+    t.c.store.db.rows(sql, given) catch { lite.Refused { why, .. } => fail no(why) }
+}
+
+/// The first column of each row.
+pub fn Table.texts(t: Table, sql: str, given: Vec<lite.Val>) -> Vec<str> needs { lite.Sqlite } fails { Wrong } { [row.text(0) for row in t.rows(sql, given)?] }
+
+pub fn Table.numbers(t: Table, sql: str, given: Vec<lite.Val>) -> Vec<i64> needs { lite.Sqlite } fails { Wrong } { [row.int(0) for row in t.rows(sql, given)?] }
+
+pub fn Table.state(t: Table, ticket: i64) -> str needs { lite.Sqlite } fails { Wrong } { t.shown(ticket)?.state.word() }
+
+/// For whoever has to find out why something didn't happen.
+priv fn Table.states(t: Table) -> str needs { lite.Sqlite } fails { Wrong } {
+    let tickets = t.texts("SELECT level || ' ' || id || ': ' || state FROM ticket ORDER BY id", [])?
+    let runs = t.texts("SELECT file || ' (' || coalesce(how, 'goes on') || ')' FROM run ORDER BY id", [])?
+    "The tickets are ${std.text.join(tickets, ", ")}. The runs: ${std.text.join(runs, ", ")}"
+}
+
+// ---- shortcuts ------------------------------------------------------------------------------------------------------
+
+/// You've agreed to an epic, and it has started: nobody was asked.
+pub fn Table.begins(mut t: Table, epic: i64) needs { Plays } fails { Wrong } {
+    let _ = t.hands(.Agree(core.Agree { id: id(), ticket: epic, text: "Yes" }))?
+    t.quiet()?
+    for one in t.questions()? { if one.ticket == epic { t.says_yes(one)? } }
+    let _ = t.hands(.RoomForEpic(core.RoomForEpic { id: id(), ticket: epic }))?
+    let _ = repo.Epics.new(t.worktrees).begin(epic) catch { e => fail no(e.why()) }
+    let _ = t.hands(.CheckedAgainstMain(core.CheckedAgainstMain { id: id(), ticket: epic }))?
+    t.quiet()?
+}

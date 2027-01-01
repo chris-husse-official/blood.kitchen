@@ -1,0 +1,350 @@
+/// One turn of a project's loop.
+namespace swarm
+
+const LOST: str = "its session couldn't be continued, so the work starts over"
+
+/// Starts what can start, and never waits.
+fn Now.tick(mut n: Now, s: run.Shop, i: Its, providers: Vec<projects.providers.Provider>, free: i64) -> outer.Ticked needs { Does } fails {
+    repo.Failed
+    hub.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    take_in_letters(s)?
+    n.listens(s)? // before anything moves, since a change that somebody asks for comes before the merge
+    gets_quiet(s)?
+    n.stop_what_moved_on(s, i)?
+    n.halt_who_has_no_account(i)
+    n.find_who_goes_on(s)?
+    n.clear_away_what_is_over(s)?
+    n.deal_with_theirs(s)?
+    s.combine_approvals(mut n.refused)?
+    let (took_turn, wants_more) = n.start(s, providers, free)?
+    n.look_for_what_is_waited_for()
+    n.end_drafts(s, i)?
+    n.replies_there(s, i)?
+    n.tells_you(s)?
+    n.says_what_keeps_news_away(s, i)
+    n.end_unneeded_agents(s)?
+    outer.Ticked { works: !n.active.is_empty(), coders: n.coders(), wants_more, took_turn, taken_out: s.w().each.any({ one => one.central.taken_out() }), lacks: n.lacks.clone() }
+}
+
+fn gets_quiet(s: run.Shop) needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = s.desk.ask({ mut o => o.core.run_until_quiet()?.len() })?
+}
+
+/// Instead of `tick`: nothing starts any more, and all that runs is stopped, but for a merge into main. One that a killed
+/// swarm had begun is tried once more.
+fn Now.finish(mut n: Now, s: run.Shop, i: Its, why: run.Ending) -> outer.Ticked needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    for one in n.active {
+        if one.merges || one.stop.is_set() { continue }
+        one.stop.set()
+        if one.run is .Some(number) { i.stops(number, why) }
+    }
+    gets_quiet(s)?
+    n.goes_on_merging(s)?
+    outer.Ticked { works: !n.active.is_empty(), coders: n.coders() }
+}
+
+/// What had begun before the swarm ended, when the remote doesn't have it yet.
+fn Now.goes_on_merging(mut n: Now, s: run.Shop) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let begun = [one.clone() for one in s.desk.ask({ mut o => o.core.sending("merge")? })? if !n.finished.contains(one.id)]
+    if begun.is_empty() || n.active.any({ one => one.merges }) { return }
+    n.listens(s)? // somebody can have asked for a change since then
+    gets_quiet(s)?
+    for wait in n.snapshot(s, 0)?.waits {
+        let .Some(merge) = begun.find({ one => one.ticket == wait.ticket }) else { continue }
+        if n.is_active(wait.key) { continue }
+        let .Some(.Plain(.Release { part })) = n.can.get_cloned(wait.key) else { continue }
+        if part is .Some(task) && merge.payload.maybe_int("task") != .Some(task.id) { continue }
+        let _ = n.finished.insert(merge.id.clone())
+        n.start_plain(s, wait, .Release { part: part.clone() })?
+    }
+}
+
+// ---- what comes in --------------------------------------------------------------------------------------------------
+
+/// What you wrote with a command. One that is there twice after a crash is known already.
+fn take_in_letters(s: run.Shop) needs { Does } fails { lite.Refused, store.facts.NoTicket } {
+    let all = projects.letters.read(s.home.chat()) catch {
+        projects.letters.NoLetter { why } => return run.Voice.say(why)
+        std.sys.IoError { path, kind } => return run.Voice.say("$path can't be read: $kind")
+    }
+    for letter in all {
+        if projects.letters.unpacked(letter) is .Some(given) {
+            let why = s.desk.ask({ mut o =>
+                let _ = o.chat.hand_in(mut o.core, given) catch {
+                    core.NotAllowed { problems } => return core.NotAllowed { problems }.why() // such as a channel that isn't in the settings since this start
+                    chat.Newer { .. } => return ""
+                    _ => ?
+                }
+                ""
+            })?
+            if why != "" { run.Voice.say(match given {
+                .Post(one) => "your message isn't taken, since $why: ${one.text}"
+                .React(one) => "your reaction ${one.emoji} isn't taken, since $why"
+                .Seen(_) => "what you have read isn't saved, since $why"
+            }) }
+        }
+        sys.Points.reached("letter saved")
+        sys.remove_file(letter.file) catch { std.sys.IoError { path, kind } => run.Voice.say("$path can't be removed: $kind") }
+    }
+}
+
+/// What is new on the merge requests since the last news that was dealt with, also before a restart.
+fn Now.listens(mut n: Now, s: run.Shop) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    for source in hub.MergeRequests.sources() {
+        let heard = match n.heard.get_cloned(source) {
+            .Some(number) => number
+            .None => s.desk.ask({ mut o => o.core.read_until(source)? })?
+        }
+        s.listen(source, mut heard)?
+        n.heard.insert(source.clone(), heard)
+    }
+}
+
+// ---- what ends ------------------------------------------------------------------------------------------------------
+
+fn Now.stop_what_moved_on(mut n: Now, s: run.Shop, i: Its) needs { sys.Linux, lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    if n.active.is_empty() { return }
+    let (main, questions) = s.desk.ask({ mut o => (o.core.main()?, [one.id for one in o.core.questions()?]) })?
+    for one in n.active {
+        if one.base.is_some() && one.base != main { one.stop.set() }
+        if one.looks_for is .Some(task) && s.desk.ask({ mut o => o.core.is_final(task)? })? { one.stop.set() }
+        if one.question is .Some(question) && !questions.contains(question) { one.stop.set() } // something newer was said, for example
+        let .Some(work) = one.work else { continue }
+        if one.run is .Some(number) && i.is_over(number) { continue }
+        let now = s.desk.ask({ mut o => o.core.work(one.wait.ticket)? })?
+        if now is .Some(its) && its.id == work { continue }
+        one.stop.set()
+        if one.run is .Some(number) { i.stops(number, run.moved_on()) }
+    }
+}
+
+/// Everybody at once, also a question for a model. Nothing of that has failed.
+fn Now.halt_who_has_no_account(mut n: Now, i: Its) needs { sys.Linux, projects.accounts.Connected } {
+    for at in 0..n.active.len() {
+        if n.active[at].halted { continue }
+        let .Some(account) = n.active[at].account.clone() else { continue }
+        let .Some(reason) = projects.accounts.Connected.refuses(account.0, account.1) else { continue }
+        n.active[at].halted = true
+        if n.active[at].run is .Some(number) { i.stops(number, match reason { .UsedUp => run.halted(), .SignInRefused => run.sign_in_refused() }) } else { n.active[at].stop.set() }
+    }
+}
+
+/// Among the halted ones. Nobody can go on with work that is over, or without its employee.
+fn Now.find_who_goes_on(mut n: Now, s: run.Shop) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    n.goes_on = []
+    for one in s.desk.ask({ mut o => o.core.halted()? })? {
+        let key = if one.ticket is .Some(ticket) { "ticket-$ticket" } else { "halted-${one.run}" }
+        if n.is_active(key) { continue } // its thread hasn't quite ended
+        let there = kept(one.folder)
+        let is_over = if one.ticket is .Some(ticket) && one.work is .Some(work) {
+            let now = s.desk.ask({ mut o => o.core.work(ticket)? })?
+            !(now is .Some(its) && its.id == work)
+        } else { false }
+        let provider = if s.settings.employees.find({ its => its.name == one.employee }) is .Some(its) { its.model.provider.clone() } else { "" }
+        let why = if is_over { run.moved_on() } else if there.is_none() {
+            run.interrupted("$LOST: nothing is left of it", .Crashed)
+        } else if provider != one.account {
+            run.interrupted("$LOST: ${one.employee} doesn't work with ${one.account} now", .Crashed)
+        } else {
+            if there is .Some(paused) { n.goes_on.push((key, one.clone(), paused.clone())) }
+            continue
+        }
+        n.gives_up(s, one, there, why)?
+        gets_quiet(s)?
+    }
+}
+
+/// Its work starts over from its worktree, as after a crash, unless that is over too.
+fn Now.gives_up(mut n: Now, s: run.Shop, one: core.Halted, there: Option<run.halting.Paused>, why: run.Ending) needs { Does } fails {
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    if one.work is .Some(id) && one.ticket is .Some(ticket) {
+        let .Some(place) = s.desk.ask({ mut o => o.core.place(ticket)? })? else { return }
+        let work = core.Work { id, ticket, role: one.role.clone(), employee: one.employee.clone() }
+        let mine = if there is .Some(paused) { worktree_in(paused, place.epic).is_some() } else { true }
+        let taken = n.active.any({ its => its.wait.worktree == .Some(place.epic) }) || others_keep(s, one, place.epic)?
+        if mine && !taken { // else somebody else works in the epic's
+            let _ = end_work(s, place, work, one.file) catch {
+                std.sys.IoError { path, kind } => {
+                    not_put_away(place, ticket, "$path: $kind")
+                    crashed()
+                }
+                repo.Failed.Git { why } | repo.Failed.TookTooLong { why } | repo.Failed.Stopped { why } | repo.Failed.LedAway { why } | repo.Failed.NotCheckedOut { why } | repo.Failed.Files { why } => {
+                    not_put_away(place, ticket, why)
+                    crashed()
+                }
+                _ => ?
+            }
+        }
+        let now = s.desk.ask({ mut o => o.core.work(ticket)? })?
+        if now is .Some(its) && its.id == id { let _ = s.desk.ask({ mut o => o.hand_in(run.not_finished(work, .Crashed, why.why))? })? }
+    }
+    write_the_end(one.file, why)
+    let _ = s.desk.ask({ mut o => o.hand_in(.GivenUp(core.GivenUp { id: "run-${one.run}-given-up", run: one.run }))? })?
+    if there is .Some(paused) && reads_in(paused) is .Some(folder) { s.w().free_reading(folder) }
+    forgets(one.folder)
+    run.Voice.say("${one.employee}: its halted session doesn't go on, ${why.why}")
+}
+
+fn not_put_away(place: core.Standing, ticket: i64, why: str) needs { run.Voice } {
+    run.Voice.say("${place.level.word()} $ticket: what it left in its worktree couldn't be put away. $why")
+}
+
+/// Whether another one that is halted keeps the epic's worktree, looked at by now or not.
+fn others_keep(s: run.Shop, lost: core.Halted, epic: i64) -> bool needs { sys.Linux, lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    for one in s.desk.ask({ mut o => o.core.halted()? })? {
+        if one.run == lost.run { continue }
+        let .Some(ticket) = one.ticket else { continue }
+        let .Some(place) = s.desk.ask({ mut o => o.core.place(ticket)? })? else { continue }
+        if kept(one.folder) is .Some(there) && worktree_in(there, place.epic) == .Some(epic) { return true }
+    }
+    false
+}
+
+// ---- what is left ---------------------------------------------------------------------------------------------------
+
+/// The branches of what was cancelled, and what a finished epic leaves. A merged task does that itself.
+fn Now.clear_away_what_is_over(mut n: Now, s: run.Shop) needs { Does } fails { repo.Failed, lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    if n.left.is_empty() { return }
+    let used = n.kept_worktrees(s)?
+    for one in n.active { if one.wait.worktree is .Some(its) { used.push(its) } }
+    let all = n.left.items()
+    all.sort()
+    for ticket in all {
+        if n.is_active("ticket-$ticket") || used.contains(ticket) || !s.desk.ask({ mut o => o.core.is_final(ticket)? })? { continue }
+        let _ = n.left.remove(ticket)
+        let .Some(there) = s.desk.ask({ mut o => o.core.place(ticket)? })? else { continue }
+        if there.level == .Epic && !s.service.on_github().is_empty() {
+            n.does(wait_for("ticket-$ticket", ticket, .Some(ticket), true), .Leaves { epic: ticket, merged: there.state == .Done })
+            continue
+        }
+        try {
+            if there.level != .Task { s.epics.end(ticket, [])? } else if there.state == .Cancelled { s.w().drop_task(ticket)? }
+        } catch { e => not_cleared_away("${there.level.word()} $ticket", e.why()) }
+    }
+}
+
+/// Once the project's CI isn't needed for a task any more, whatever has become of it, also before a crash.
+fn Now.end_drafts(mut n: Now, s: run.Shop, i: Its) needs { Does } fails { lite.Refused, store.facts.NoTicket } {
+    let where = s.service.repository()
+    if !s.service.is_on_github(where) { return }
+    for task in hub.MergeRequests.drafts(where)? {
+        let (key, ticket) = ("draft-$task", "ticket-$task")
+        if n.is_active(key) || i.has_given_up(key) || n.theirs.contains(task) { continue }
+        if n.can.get_cloned(ticket) is .Some(.Plain(.TestTaskThere)) || n.active.any({ one => one.wait.key == ticket && one.draft }) { continue }
+        // what somebody else did to it is only settled with your answer
+        if s.desk.ask({ mut o => o.core.blocked_by(task)? })? == .Some("interfered") { continue }
+        n.does(wait_for(key, task, .None, false), .EndsDraft(task))
+    }
+}
+
+/// Imports or drops the commits of somebody else, as you've said. Nothing else happens to the ticket before.
+fn Now.deal_with_theirs(mut n: Now, s: run.Shop) needs { Does } fails { lite.Refused } {
+    n.theirs = Set.new()
+    for one in s.desk.ask({ mut o => o.core.sending("theirs")? })? {
+        let _ = n.theirs.insert(one.ticket)
+        let key = "theirs-${one.ticket}"
+        if !n.is_active(key) { n.does(wait_for(key, one.ticket, .None, false), .DealsWith(one.clone())) } // one after the other, in their order
+    }
+}
+
+/// Says on the merge requests what is meant for them.
+fn Now.replies_there(mut n: Now, s: run.Shop, i: Its) needs { Does } fails { lite.Refused } {
+    for one in s.desk.ask({ mut o => o.core.sending("reply")? })? {
+        let key = "replies-${one.ticket}"
+        if n.is_active(key) || i.has_given_up(one.id) { continue } // one after the other, in their order
+        let text = one.payload.text("text")
+        // people there know none of the names in the chat
+        if one.payload.maybe_text("words") is .Some(words) { text = "$text\n\n${chat.without_tags(words, s.settings.team)}" }
+        n.does(wait_for(key, one.ticket, .None, false), .Replies { one: one.clone(), text })
+    }
+}
+
+/// Those with an image that neither main nor an open epic needs, once something has happened.
+fn Now.end_unneeded_agents(mut n: Now, s: run.Shop) needs { Does } fails { lite.Refused } {
+    let last = s.desk.ask({ mut o => o.core.last_event()? })?
+    if last == n.images_until { return }
+    n.images_until = last
+    let idle = s.crew.idle_tools()
+    if idle.is_empty() { return }
+    let needed: Vec<projects.settings.Tools> = []
+    try {
+        for version in versions_in_use(s)? {
+            if idle.all({ one => needed.contains(one) }) { return } // nearly always so with main alone, and each of the others is a look into Git
+            needed.push(if n.gates_at(s, version)? is .Some(gates) { gates.tools.clone() } else { s.tools_at(version)? })
+        }
+    } catch {
+        lite.Refused { code, why, name } => fail lite.Refused { code, why, name }
+        // whoever needs it says so, and the next event looks again
+        repo.Failed.Git { .. } | repo.Failed.TookTooLong { .. } | repo.Failed.Stopped { .. } | repo.Failed.LedAway { .. } | repo.Failed.NotCheckedOut { .. } | repo.Failed.Files { .. } => return
+        repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => return
+    }
+    let all = s.crew.not_needed(needed)
+    if !all.is_empty() { n.keeps_doing(.Ends(all)) }
+}
+
+/// Main first.
+fn versions_in_use(s: run.Shop) -> Vec<str> needs { Does } fails { repo.Failed, lite.Refused } {
+    let found: Vec<str> = []
+    // what was just merged is fetched later
+    let main = s.desk.ask({ mut o => o.core.main()? })?
+    if main.is_none() { main = s.w().main()? }
+    if main is .Some(its) { found.push(its) }
+    for epic in s.desk.ask({ mut o => o.core.open_epics()? })? { found.push(s.w().newest(epic.id, .None)?) }
+    for task in s.w().tasks()? {
+        let (there, is_over) = s.desk.ask({ mut o => (o.core.place(task)?, o.core.is_final(task)?) })?
+        if there is .Some(its) && !is_over { found.push(s.w().newest(its.epic, .Some(task))?) }
+    }
+    found
+}
+
+// ---- what is told ---------------------------------------------------------------------------------------------------
+
+/// Each thing once, here and in the chat. An account is told for all projects together.
+fn Now.tells_you(mut n: Now, s: run.Shop) needs { Does } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let last = s.desk.ask({ mut o => o.core.last_event()? })?
+    if last == n.told_until { return }
+    n.told_until = last
+    let option = s.home.its_option()
+    for one in s.desk.ask({ mut o => o.chat.told(o.core, option)? })? {
+        if n.told.contains(one.key) { continue }
+        if one.place.is_some() {
+            s.desk.ask({ mut o => o.tell(one)? })?
+            sys.Points.reached("told")
+        }
+        run.Voice.say("for you: ${one.text}")
+        if one.line is .Some(line) { s.desk.ask({ mut o => o.core.sent(line)? })? }
+        let _ = n.told.insert(one.key.clone())
+    }
+}
+
+/// An outage is told for all projects together.
+fn Now.says_what_keeps_news_away(mut n: Now, s: run.Shop, i: Its) needs { run.Voice } {
+    let trouble = s.service.trouble(i.g)
+    if trouble is .Some(why) && trouble != n.trouble { run.Voice.say("nothing is heard from the pull requests just now. $why") }
+    n.trouble = trouble
+}
+
+/// Every few minutes, with the command of the task that waits. It needs nobody, and no slot.
+fn Now.look_for_what_is_waited_for(mut n: Now) needs { sys.Linux, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for task in std.mem.take(mut n.to_look_for) {
+        let key = "wait-${task.id}"
+        if task.command.is_none() || n.is_active(key) { continue }
+        if n.looked.get_cloned(task.id) is .Some(last) && now < last + run.LOOK_AGAIN * 1000000000 { continue }
+        n.looked.insert(task.id, now)
+        n.starts(Active { wait: wait_for(key, task.id, .None, false), stop: sys.Stop.new(), looks_for: .Some(task.id) }, .LooksWhetherItsThere(task.clone()), .None)
+    }
+}

@@ -1,0 +1,149 @@
+/// What all projects of a swarm share: which there are, the accounts that can't be used, and what you were told in
+/// `#help`. All of it is read and written in a transaction of the caller. A time is as ISO 8601 writes it.
+namespace store.swarm
+
+const OUTAGE: str = "outage " // how the key of what you're told about one begins
+const OVER: str = "over " // and before that key, once it's over
+const HELP: str = "help"
+const ASSISTANT: str = "assistant"
+const HUMAN: str = "human"
+
+/// What is saved about a project. `state`: `importing`, `import_failed`, `ready`, `needs_remote`, `wrong`, `archived` or
+/// `deleting`. `since`: when it came to it, or to another reason for it.
+@derive(Eq, Show)
+pub struct Known { pub name: str, pub state: str, pub why: Option<str>, pub since: str }
+
+/// A provider that can't be used now.
+@derive(Eq, Show)
+pub struct AccountRefused {
+    pub provider: str
+    /// `usage_limit` or `sign_in`.
+    pub reason: str
+    /// None: until somebody signs in again, or nobody knows it.
+    pub until: Option<str> = .None
+    pub since: str
+    /// The SHA-256 of the one that was refused.
+    pub sign_in: str
+    /// What was refused.
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+    /// You know it.
+    pub told: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Said { pub author: str, pub text: str }
+
+priv fn maybe(text: Option<str>) -> lite.Val { if text is .Some(t) { .Text(t.clone()) } else { .Null } }
+
+// ---- the projects ---------------------------------------------------------------------------------------------------
+
+/// By their names.
+pub fn projects(db: lite.Db) -> Vec<Known> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT name, state, why, since FROM project ORDER BY name", [])?
+    [Known { name: row.text(0), state: row.text(1), why: row.maybe_text(2), since: row.text(3) } for row in rows]
+}
+
+/// The same again changes nothing, so `since` stays too.
+pub fn comes_to(db: lite.Db, project: str, state: str, why: Option<str>, now: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        INSERT INTO project (name, state, why, since) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE
+        SET state = excluded.state, why = excluded.why, since = excluded.since
+        WHERE state <> excluded.state OR why IS NOT excluded.why
+        """
+    db.change(query, [.Text(project.clone()), .Text(state.clone()), maybe(why), .Text(now.clone())])?
+}
+
+pub fn forget(db: lite.Db, project: str) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("DELETE FROM project WHERE name = ?", [.Text(project.clone())])?
+}
+
+/// Whether what you've asked for with a command comes for the first time. When the swarm was killed in the middle of it,
+/// it comes again.
+pub fn begins(db: lite.Db, order: str, now: str) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    is_first(db, "order-$order", now)?.is_some()
+}
+
+/// The event of what comes in with this name. None: it came before.
+priv fn is_first(db: lite.Db, input: str, now: str) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    if !db.rows("SELECT 1 FROM event WHERE input = ?", [.Text(input.clone())])?.is_empty() { return .None }
+    .Some(store.save.new_event(db, now, .Some(input.clone()))?)
+}
+
+// ---- the accounts ---------------------------------------------------------------------------------------------------
+
+/// Those that can't be used.
+pub fn accounts(db: lite.Db) -> Vec<AccountRefused> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT provider, reason, until, since, sign_in, model, effort, told FROM account ORDER BY provider", [])?
+    [
+        AccountRefused {
+            provider: row.text(0)
+            reason: row.text(1)
+            until: row.maybe_text(2)
+            since: row.text(3)
+            sign_in: row.text(4)
+            model: row.maybe_text(5)
+            effort: row.maybe_text(6)
+            told: row.bool(7)
+        }
+        for row in rows
+    ]
+}
+
+pub fn save_account(db: lite.Db, one: AccountRefused) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "INSERT OR REPLACE INTO account (provider, reason, until, since, sign_in, model, effort, told) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let told: i64 = if one.told { 1 } else { 0 }
+    let its: Vec<lite.Val> = [.Text(one.provider.clone()), .Text(one.reason.clone()), maybe(one.until), .Text(one.since.clone())]
+    its.append_move([.Text(one.sign_in.clone()), maybe(one.model), maybe(one.effort), .Int(told)])
+    db.change(query, its)?
+}
+
+/// It can be used again.
+pub fn forget_account(db: lite.Db, provider: str) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("DELETE FROM account WHERE provider = ?", [.Text(provider.clone())])?
+}
+
+// ---- #help ----------------------------------------------------------------------------------------------------------
+
+/// What you have to know about the swarm, once for each key. False: you were told already.
+pub fn tell(db: lite.Db, key: str, text: str, now: str) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(event) = is_first(db, "told-$key", now)? else { return false }
+    let query = "INSERT INTO chat_message (id, channel, thread, author, text, told) VALUES (?1, ?2, ?1, ?3, ?4, ?5)"
+    db.change(query, [.Int(event), .Text(HELP), .Text(ASSISTANT), .Text(text.clone()), .Text(key.clone())])?
+    store.search.index_message(db, event, text)?
+    true
+}
+
+/// The keys of those that aren't over as far as you were told, and what you were told, the first one first.
+pub fn outages(db: lite.Db) -> Vec<(str, str)> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT told, text FROM chat_message m WHERE substr(told, 1, length(?1)) = ?1
+          AND NOT EXISTS (SELECT 1 FROM chat_message WHERE told = ?2 || m.told) ORDER BY id
+        """
+    [(row.text(0), row.text(1)) for row in db.rows(query, [.Text(OUTAGE), .Text(OVER)])?]
+}
+
+/// What you wrote in the thread that began with telling you this.
+pub fn answers(db: lite.Db, key: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "SELECT m.text FROM chat_message t JOIN chat_message m ON m.thread = t.thread WHERE t.told = ? AND m.author = ? ORDER BY m.id"
+    [row.text(0) for row in db.rows(query, [.Text(key.clone()), .Text(HUMAN)])?]
+}
+
+/// What the swarm and you wrote in the threads whose key begins with `about`, without who answered there. `since`: how
+/// the key begins after which they count.
+pub fn talked(db: lite.Db, about: str, since: str) -> Vec<Said> needs { lite.Sqlite } fails { lite.Refused } {
+    said(db, """
+        SELECT m.author, m.text FROM chat_message t JOIN chat_message m ON m.thread = t.thread
+        WHERE substr(t.told, 1, length(?1)) = ?1 AND (m.id = t.id OR m.author = ?2) AND t.id > coalesce(
+          (SELECT max(id) FROM chat_message WHERE substr(told, 1, length(?3)) = ?3), 0) ORDER BY m.id
+        """, [.Text(about.clone()), .Text(HUMAN), .Text(since.clone())])?
+}
+
+/// All that was written there, the first message first.
+pub fn help(db: lite.Db) -> Vec<Said> needs { lite.Sqlite } fails { lite.Refused } {
+    said(db, "SELECT author, text FROM chat_message WHERE channel = ? ORDER BY id", [.Text(HELP)])?
+}
+
+priv fn said(db: lite.Db, query: str, args: Vec<lite.Val>) -> Vec<Said> needs { lite.Sqlite } fails { lite.Refused } {
+    [Said { author: row.text(0), text: row.text(1) } for row in db.rows(query, args)?]
+}

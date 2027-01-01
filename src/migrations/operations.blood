@@ -1,0 +1,581 @@
+/// The operations of a migration: the file with their list, drafting them, and what they do with each table.
+namespace migrations
+
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    /// The digits of one that fits into no `Int`.
+    Big(str)
+    Real(f64)
+    Text(str)
+}
+
+@derive(Eq, Show)
+pub enum Operation {
+    AddTable(str)
+    /// The table, the column, and what old rows get. None: nobody has said it yet.
+    AddColumn(str, str, Option<Value>)
+    /// The new name of the table, a column of it or None for the table itself, and the new name.
+    Rename(str, Option<str>, str)
+    /// The same data in a table that is made anew.
+    Rebuild(str)
+    /// The table and a rule: its name, the column it's written in, or the first one it names. That a column is required
+    /// is a rule too.
+    Loosen(str, str)
+}
+
+/// Where the values of a column come from.
+@derive(Eq, Show)
+pub enum Source {
+    /// This column of the old table.
+    Old(str)
+    /// The same one in all rows.
+    Constant(Value)
+}
+
+/// What becomes of one table. Without an old one it's new and empty. Calculated columns aren't in `columns`.
+pub struct Change { pub new: Table, pub old: Option<Table>, pub columns: Map<str, Source> }
+
+/// Whether one of these is NULL in all old rows.
+pub fn Change.never(c: Change, columns: Vec<str>) -> bool { columns.any({ name => c.columns.lookup(name) == .Some(.Constant(.Null)) }) }
+
+pub struct Plan { pub old: Map<str, Table>, pub new: Map<str, Table>, pub changes: Vec<Change> }
+
+/// None: the table stays as it is.
+pub fn Plan.change(p: Plan, table: str) -> Option<view Change> {
+    for i in 0..p.changes.len() { if p.changes[i].new.name == table { return .Some(p.changes[i]) } }
+    .None
+}
+
+pub fn Plan.is_new(p: Plan, table: str) -> bool { if p.change(table) is .Some(its) { its.old.is_none() } else { false } }
+
+// ---- the file -------------------------------------------------------------------------------------------------------
+
+const WORDS: Vec<str> = ["add_table", "add_column", "rename", "rebuild", "loosen"]
+
+struct Wrong { why: str }
+
+/// The version it starts from, and the operations.
+pub fn read(text: str) -> (i64, Vec<Operation>) fails { Refused } {
+    let found = projects.yaml.read(text) catch {
+        projects.yaml.Wrong { line, why } => {
+            let where_ = if line is .Some(number) { "line $number: " } else { "" }
+            fail Refused { reasons: ["the list of operations isn't YAML: $where_$why"] }
+        }
+    }
+    let top = fields_of(found) ?? Map.new()
+    let wrong: Vec<str> = []
+    for name in top.keys() { if name != "from" && name != "operations" { wrong.push("`$name` isn't known. There are only `from` and `operations`") } }
+    let before: i64 = 0
+    if top.get_view("from") is .Some(.Int(number)) { before = number }
+    if before < 1 { wrong.push("`from` has to be the number of the version it starts from") }
+    let operations: Vec<Operation> = []
+    if top.get_view("operations") is .Some(.List(all)) {
+        for i in 0..all.len() {
+            try { operations.push(operation(all[i])?) } catch { Wrong { why } => wrong.push("operation ${i + 1}: $why") }
+        }
+    } else {
+        wrong.push("`operations` has to be a list")
+    }
+    if !wrong.is_empty() { fail Refused { reasons: wrong } }
+    (before, operations)
+}
+
+pub fn write(before: i64, operations: Vec<Operation>) -> str {
+    if operations.is_empty() { return "from: $before\noperations: []\n" }
+    let out = "from: $before\noperations:\n"
+    for one in operations { out.push("  - ${one.written()}\n") }
+    out
+}
+
+priv fn fields_of(found: projects.yaml.Value) -> Option<Map<str, projects.yaml.Value>> {
+    let .Group(all) = found else { return .None }
+    let out: Map<str, projects.yaml.Value> = Map.new()
+    for one in all { out.insert(if one.0 is .Text(name) { name.clone() } else { projects.yaml.shown(one.0) }, one.1.clone()) }
+    .Some(out)
+}
+
+priv fn name_of(mut fields: Map<str, projects.yaml.Value>, word: str, field: str) -> str fails { Wrong } {
+    if fields.shift_remove(field) is .Some(.Text(name)) { return name }
+    fail Wrong { why: "`$word` needs a name as its `$field`. Put it in quotes if YAML reads it as something else" }
+}
+
+priv fn operation(found: projects.yaml.Value) -> Operation fails { Wrong } {
+    let one = fields_of(found) ?? Map.new()
+    if one.len() != 1 { fail Wrong { why: "it has to be one operation with its fields, such as `rebuild: {table: run}`" } }
+    let word = one.keys()[0].clone()
+    if !WORDS.contains(word) {
+        fail Wrong { why: "there is no `$word`. The operations are ${std.text.join(WORDS, ", ")}, and nothing may be removed" }
+    }
+    let .Some(fields) = fields_of(one.values()[0]) else { fail Wrong { why: "`$word` needs its fields, such as `$word: {table: run}`" } }
+    let table = name_of(mut fields, word, "table")?
+    let made: Operation = match word {
+        "add_table" => .AddTable(table)
+        "add_column" => .AddColumn(table, name_of(mut fields, word, "column")?, start_of(mut fields)?)
+        "rename" => {
+            let column: Option<str> = if fields.contains("from") { .Some(name_of(mut fields, word, "from")?) } else { .None }
+            .Rename(table, column, name_of(mut fields, word, "to")?)
+        }
+        "rebuild" => .Rebuild(table)
+        _ => .Loosen(table, name_of(mut fields, word, "rule")?)
+    }
+    if !fields.is_empty() {
+        fail Wrong { why: "`$word` has no ${std.text.join(["`$field`" for field in fields.keys()], " and no ")}" }
+    }
+    made
+}
+
+priv fn start_of(mut fields: Map<str, projects.yaml.Value>) -> Option<Value> fails { Wrong } {
+    let .Some(value) = fields.shift_remove("start") else { return .None }
+    .Some(match value {
+        .Null => .Null
+        .Bool(is) => .Bool(is)
+        .Int(number) => .Int(number)
+        .Big(digits) => .Big(digits)
+        .Float(number) => .Real(number)
+        .Text(text) => .Text(text)
+        _ => fail Wrong { why: "`start` has to be a text, a number or null. Put a text in quotes" }
+    })
+}
+
+priv fn Value.in_yaml(v: Value) -> projects.yaml.Value {
+    match v {
+        .Null => .Null
+        .Bool(is) => .Bool(is)
+        .Int(number) => .Int(number)
+        .Big(digits) => .Big(digits.clone())
+        .Real(number) => .Float(number)
+        .Text(text) => .Text(text.clone())
+    }
+}
+
+/// As a message has it: a text in quotes.
+pub fn Value.shown(v: Value) -> str { projects.yaml.shown(v.in_yaml()) }
+
+/// Its line in the list.
+pub fn Operation.written(o: Operation) -> str {
+    let fields: Vec<(str, projects.yaml.Value)> = [("table", .Text(o.table()))]
+    let word = match o {
+        .AddTable(_) => "add_table"
+        .AddColumn(_, column, start) => {
+            fields.push(("column", .Text(column.clone())))
+            if start is .Some(value) { fields.push(("start", value.in_yaml())) }
+            "add_column"
+        }
+        .Rename(_, column, to) => {
+            if column is .Some(name) { fields.push(("from", .Text(name.clone()))) }
+            fields.push(("to", .Text(to.clone())))
+            "rename"
+        }
+        .Rebuild(_) => "rebuild"
+        .Loosen(_, rule) => {
+            fields.push(("rule", .Text(rule.clone())))
+            "loosen"
+        }
+    }
+    "$word: ${projects.yaml.written_in_line(fields)}"
+}
+
+pub fn Operation.table(o: Operation) -> str {
+    match o { .AddTable(table) | .AddColumn(table, _, _) | .Rename(table, _, _) | .Rebuild(table) | .Loosen(table, _) => table.clone() }
+}
+
+// ---- what the two schemas ask for -----------------------------------------------------------------------------------
+
+/// The operations that lead to the new schema, and what is still missing, in words. Of the given ones it keeps the
+/// renames, which it never guesses, and all that still apply.
+pub fn draft(old: str, new: str, given: Vec<Operation>) -> (Vec<Operation>, Vec<str>) needs { lite.Sqlite } fails { Refused } {
+    let found = compared(old, new, given)?
+    let needed = by_subject(found.needed)
+    let operations = given.filter({ one => one is .Rename(_, _, _) || needed.contains(one.subject()) })
+    let known: Set<str> = Set.new()
+    for one in operations { known.insert(one.subject()) }
+    for (subject, one) in needed.entries() { if !known.contains(subject) { operations.push(one.clone()) } }
+    let missing = found.wrong.clone()
+    missing.append_move(found.without_start(operations))
+    (operations, missing)
+}
+
+/// What the operations do. It's refused unless they give exactly the new schema.
+pub fn plan(old: str, new: str, operations: Vec<Operation>) -> Plan needs { lite.Sqlite } fails { Refused } {
+    let found = compared(old, new, operations)?
+    let needed = by_subject(found.needed)
+    let times: Map<str, u64> = Map.new()
+    for one in operations { times.insert(one.subject(), (times.lookup(one.subject()) ?? 0) + 1) }
+    let wrong = found.wrong.clone()
+    for (subject, one) in needed.entries() { if !times.contains(subject) { wrong.push("${one.why()}. Add `- ${one.written()}`") } }
+    let seen: Set<str> = Set.new()
+    for one in operations {
+        if !seen.insert(one.written()) || one is .Rename(_, _, _) { continue }
+        if !needed.contains(one.subject()) && !found.refused.contains(one.table()) {
+            wrong.push("`${one.written()}` changes nothing that is different in the new schema. Remove it")
+        }
+    }
+    for (subject, one) in by_subject(operations).entries() { if (times.lookup(subject) ?? 0) > 1 { wrong.push("`${one.written()}` is there twice") } }
+    wrong.append_move(found.without_start(operations))
+    wrong.append_move(found.wrong_starts(operations))
+    if !wrong.is_empty() { fail Refused { reasons: wrong } }
+
+    let starts: Map<(str, str), Value> = Map.new()
+    for one in operations { if one is .AddColumn(table, column, .Some(start)) { starts.insert((table.clone(), column.clone()), start.clone()) } }
+    let changes: Vec<Change> = []
+    for table in found.new.values_view() {
+        let .Some(source) = found.names.source(table.name) else {
+            changes.push(Change { new: table.clone(), old: .None, columns: Map.new() })
+            continue
+        }
+        if !found.changed.contains(table.name) { continue }
+        let columns: Map<str, Source> = Map.new()
+        for column in table.written() {
+            let from: Source = if found.names.source_of(table.name, column) is .Some(before) { .Old(before) } else {
+                .Constant(starts.lookup((table.name.clone(), column.clone())) ?? .Null)
+            }
+            columns.insert(column.clone(), from)
+        }
+        changes.push(Change { new: table.clone(), old: found.old.lookup(source), columns })
+    }
+    Plan { old: found.old.clone(), new: found.new.clone(), changes }
+}
+
+/// What it's about. Two operations about the same are one too many.
+priv fn Operation.subject(o: Operation) -> str {
+    if o is .AddColumn(table, column, _) { return Operation.AddColumn(table.clone(), column.clone(), .None).written() }
+    o.written()
+}
+
+/// The last one about each subject.
+priv fn by_subject(operations: Vec<Operation>) -> Map<str, Operation> {
+    let out: Map<str, Operation> = Map.new()
+    for one in operations { out.insert(one.subject(), one.clone()) }
+    out
+}
+
+priv fn Operation.why(o: Operation) -> str {
+    match o {
+        .AddTable(table) => "$table: the table is new"
+        .AddColumn(table, column, _) => "$table.$column: the column is new"
+        .Loosen(table, rule) => "$table: a rule of $rule is different"
+        _ => "${o.table()}: its definition is different"
+    }
+}
+
+/// Where the tables and columns of the new schema come from.
+struct Names {
+    old: Map<str, Table>
+    /// The old names of the renamed tables, by the new ones.
+    tables: Map<str, str> = Map.new()
+    /// The same for the renamed columns, by the new table.
+    columns: Map<str, Map<str, str>> = Map.new()
+}
+
+/// The old table, or None for a new one.
+fn Names.source(n: Names, table: str) -> Option<str> {
+    if n.tables.lookup(table) is .Some(old) { return .Some(old) }
+    if n.old.contains(table) && !n.tables.values().contains(table) { .Some(table.clone()) } else { .None }
+}
+
+fn Names.source_of(n: Names, table: str, column: str) -> Option<str> {
+    let renamed = n.columns.lookup(table) ?? Map.new()
+    if renamed.lookup(column) is .Some(old) { return .Some(old) }
+    let source = n.source(table)?
+    if has_column(n.old, source, column) && !renamed.values().contains(column) { .Some(column.clone()) } else { .None }
+}
+
+priv fn has_column(all: Map<str, Table>, table: str, column: str) -> bool {
+    if all.get_view(table) is .Some(its) { its.column(column).is_some() } else { false }
+}
+
+/// The new name of an old table.
+fn Names.now(n: Names, table: str) -> str {
+    for (new, old) in n.tables.entries() { if old == table { return new.clone() } }
+    table.clone()
+}
+
+/// The new names of the renamed columns of an old table.
+fn Names.columns_now(n: Names, table: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (new, old) in (n.columns.lookup(n.now(table)) ?? Map.new()).entries() { out.insert(old.clone(), new.clone()) }
+    out
+}
+
+struct Comparison {
+    old: Map<str, Table>
+    new: Map<str, Table>
+    /// As `store.shape` gives them.
+    old_shape: Map<str, str>
+    new_shape: Map<str, str>
+    names: Names
+    added: Map<(str, str), Column> = Map.new()
+    needed: Vec<Operation> = []
+    /// What no operation can do.
+    wrong: Vec<str> = []
+    /// The tables with something wrong.
+    refused: Set<str> = Set.new()
+    /// Those with another text, before the renames or after them.
+    changed: Set<str> = Set.new()
+}
+
+fn Comparison.without_start(c: Comparison, operations: Vec<Operation>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in operations {
+        if one is .AddColumn(table, column, start) {
+            if start is .Some(value) { if value != Value.Null { continue } }
+            if c.added.lookup((table.clone(), column.clone())) is .Some(new) {
+                if new.required { out.push("$table.$column: which value do old rows get? Set `start`") }
+            }
+        }
+    }
+    out
+}
+
+fn Comparison.wrong_starts(c: Comparison, operations: Vec<Operation>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in operations {
+        if one is .AddColumn(table, column, .Some(start)) {
+            let .Some(new) = c.added.lookup((table.clone(), column.clone())) else { continue }
+            if start != Value.Null && !fits(start, new.type_) {
+                out.push("$table.$column: ${start.shown()} is no ${new.type_}. Set another `start`")
+            }
+        }
+    }
+    out
+}
+
+/// Whether a column of this type can have the value.
+priv fn fits(v: Value, kind: str) -> bool {
+    match kind {
+        "TEXT" => v is .Text(_)
+        "INTEGER" | "INT" => v is .Int(_)
+        "REAL" => match v {
+            .Int(_) | .Big(_) => true
+            .Real(number) => std.f64.is_finite(number)
+            _ => false
+        }
+        "ANY" => !(v is .Bool(_))
+        _ => false
+    }
+}
+
+/// `store.shape` of a schema.
+pub fn shape_of(sql: str) -> Map<str, str> needs { lite.Sqlite } fails { Refused } {
+    try {
+        let db = lite.open(":memory:")?
+        defer db.close()
+        db.script(sql)?
+        store.shape(db)?
+    } catch { lite.Refused { why, .. } => fail Refused { reasons: ["SQLite can't read the schema: $why"] } }
+}
+
+priv fn compared(old: str, new: str, operations: Vec<Operation>) -> Comparison needs { lite.Sqlite } fails { Refused } {
+    let (before, after) = (tables(old)?, tables(new)?)
+    let c = Comparison { old: before.clone(), new: after.clone(), old_shape: shape_of(old)?, new_shape: shape_of(new)?, names: Names { old: before.clone() } }
+    c.take_renames(operations)
+    let used = [c.names.source(name) for name in after.keys()]
+    for name in before.keys() {
+        if !used.contains(.Some(name.clone())) {
+            c.wrong.push("$name: the table is gone, and nothing may be removed. Put it back. If it only has another name now, add `- rename: {table: $name, to: <its new name>}`")
+        }
+    }
+    for (what, text) in c.old_shape.entries() {
+        if !what.starts_with("table ") { continue }
+        let name = what[6..].clone()
+        if !before.contains(name) && !c.new_shape.contains(what) { c.wrong.push("$name: the table is gone, and nothing may be removed. Put back $text") }
+    }
+    for table in after.values_view() {
+        if c.names.source(table.name) is .Some(source) { c.compare(before.get(source) ?? table.clone(), table) } else { c.needed.push(.AddTable(table.name.clone())) }
+    }
+    c
+}
+
+fn Comparison.take_renames(mut c: Comparison, operations: Vec<Operation>) {
+    for of_tables in [true, false] { // these first, since columns are found by them
+        for one in operations {
+            let .Rename(table, column, to) = one else { continue }
+            if column.is_none() != of_tables { continue }
+            let said = "`${one.written()}`"
+            let (name, what, there, fits, target, taken): (str, str, bool, bool, str, Map<str, str>) = if column is .Some(name) {
+                let there = if c.names.source(table) is .Some(source) { has_column(c.old, source, name) } else { false }
+                let fits = has_column(c.new, table, to)
+                (name.clone(), "$table.$name", there, fits, "$table.$to", c.names.columns.lookup(table) ?? Map.new())
+            } else {
+                (table.clone(), table.clone(), c.old.contains(table), c.new.contains(to), to.clone(), c.names.tables.clone())
+            }
+            if !there {
+                c.wrong.push("$said: there is no $what in the old schema")
+            } else if !fits {
+                c.wrong.push("$said: there is no $target in the new schema")
+            } else if name == to {
+                c.wrong.push("$said: that is the same name")
+            } else if taken.contains(to) || taken.values().contains(name) {
+                c.wrong.push("$said: $what or $target is already in another rename, and two can't be one")
+            } else {
+                taken.insert(to.clone(), name)
+                if of_tables { c.names.tables = taken } else { c.names.columns.insert(table.clone(), taken) }
+            }
+        }
+    }
+}
+
+/// Adds what this table needs, or what is wrong with it.
+fn Comparison.compare(mut c: Comparison, old: Table, new: Table) {
+    let name = new.name.clone()
+    let (needed, wrong): (Vec<Operation>, Vec<str>) = ([], [])
+    let (old_text, new_text) = (c.old_shape.get("table ${old.name}") ?? "", c.new_shape.get("table $name") ?? "")
+    let old_words = renamed(store.tokens(old_text), old.name, c.names)
+    // both texts count: with names that are used again, the same text can mean another column or table
+    if old_text != new_text || store.joined(old_words) != new_text { c.changed.insert(name.clone()) }
+    let (old_parts, old_tail) = definitions(old_words)
+    let (new_parts, new_tail) = definitions(store.tokens(new_text))
+
+    let (added, kept): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for column in new.columns {
+        let what = "$name.${column.name}"
+        let .Some(source) = c.names.source_of(name, column.name) else {
+            added.insert(column.name.clone())
+            if column.generated {
+                wrong.push("$what: a calculated column can't be added. Use a view")
+            } else {
+                c.added.insert((name.clone(), column.name.clone()), column.clone())
+                needed.push(.AddColumn(name.clone(), column.name.clone(), if column.required { .None } else { .Some(.Null) }))
+            }
+            continue
+        }
+        kept.insert(source.clone())
+        let .Some(was) = old.column(source) else { continue }
+        if was.type_ != column.type_ {
+            wrong.push("$what: its type was ${was.type_} and is ${column.type_} now. A type has to stay as it is")
+        }
+        if was.generated != column.generated || formula_of(old_parts, column.name) != formula_of(new_parts, column.name) {
+            wrong.push("$what: it's calculated in another way now. That has to stay as it is")
+        }
+        if was.collation != column.collation { wrong.push("$what: its COLLATE is different. That has to stay as it is") }
+        if column.required && !was.required {
+            wrong.push("$what: it's required now and wasn't before, so old rows may have no value. Leave it optional")
+        }
+        if was.required && !column.required { needed.push(.Loosen(name.clone(), column.name.clone())) }
+    }
+    let gone: Set<str> = Set.new()
+    for column in old.columns {
+        if kept.contains(column.name) { continue }
+        gone.insert(column.name.clone())
+        let how = if column.generated { "calculated and " } else { "" }
+        wrong.push("$name.${column.name}: the column is ${how}gone, and nothing may be removed. Put it back. If it only has another name now, add `- rename: {table: $name, from: ${column.name}, to: <its new name>}`")
+    }
+    let now = c.names.columns_now(old.name)
+    if [now.lookup(column) ?? column.clone() for column in old.key] != new.key {
+        wrong.push("$name: its primary key is different. The key has to stay as it is")
+    }
+    for rule in changed_rules(old_parts, new_parts, [column.name.clone() for column in new.columns], added) { needed.push(.Loosen(name.clone(), rule.clone())) }
+    if others(old_parts, gone) != others(new_parts, added) || old_tail != new_tail {
+        needed.push(.Rebuild(name.clone()))
+    } else if needed.is_empty() && wrong.is_empty() && store.joined(old_words) != new_text {
+        needed.push(.Rebuild(name.clone())) // something small, such as the name of a rule
+    }
+    let seen: Set<str> = Set.new()
+    for one in needed { if seen.insert(one.written()) { c.needed.push(one.clone()) } }
+    if !wrong.is_empty() { c.refused.insert(name) }
+    c.wrong.append_move(move wrong)
+}
+
+priv fn formula_of(parts: Vec<Definition>, column: str) -> Option<str> {
+    for part in parts { if part.column == .Some(column.clone()) { return part.formula.clone() } }
+    .None
+}
+
+/// The rules that are different, by what `loosen` calls them. A rule about a new column is part of adding that.
+priv fn changed_rules(old: Vec<Definition>, new: Vec<Definition>, columns: Vec<str>, added: Set<str>) -> Vec<str> {
+    let (before, after) = (rules_in(old), rules_in(new))
+    let (gone, come) = (without(before, after), without(after, before))
+    let names: Vec<str> = []
+    for rule in come {
+        let about_new = if rule.column is .Some(column) { added.contains(column) } else { false }
+        if about_new || store.tokens(rule.text).any({ word => added.contains(store.name_in(word)) }) { continue }
+        names.push(called(rule, columns))
+    }
+    // one that only got a new column added is gone too, and has come back under the same name
+    let back = [called(rule, columns) for rule in come]
+    for rule in gone {
+        let name = called(rule, columns)
+        if !takes(mut back, name) { names.push(name) }
+    }
+    let out: Vec<str> = []
+    for rules in [after, before] {
+        for rule in rules {
+            let name = called(rule, columns)
+            if names.contains(name) && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+priv fn rules_in(parts: Vec<Definition>) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for part in parts { for rule in part.rules { out.push(rule.clone()) } }
+    out
+}
+
+priv fn called(rule: Rule, columns: Vec<str>) -> str {
+    if rule.name is .Some(name) { return name.clone() }
+    if rule.column is .Some(column) { return column.clone() }
+    for word in store.tokens(rule.text) { if columns.contains(store.name_in(word)) { return store.name_in(word) } }
+    rule.text.clone()
+}
+
+/// Takes it out once. False: it isn't there.
+priv fn takes(mut all: Vec<str>, one: str) -> bool {
+    let at = all.index_of(one) catch { NotFound { .. } => return false }
+    let _ = all.remove(at) ?? ""
+    true
+}
+
+/// Those whose text isn't there as often in the others.
+priv fn without(rules: Vec<Rule>, others: Vec<Rule>) -> Vec<Rule> {
+    let left = [rule.text.clone() for rule in others]
+    let out: Vec<Rule> = []
+    for rule in rules { if !takes(mut left, rule.text) { out.push(rule.clone()) } }
+    out
+}
+
+/// Everything but the rules, and but what names one of these columns: the columns in their order, and the rest.
+priv fn others(parts: Vec<Definition>, without: Set<str>) -> (Vec<str>, Vec<str>) {
+    let (columns, whole): (Vec<str>, Vec<str>) = ([], [])
+    for part in parts {
+        if part.column is .Some(name) {
+            if !without.contains(name) { columns.push(store.joined(part.rest)) }
+        } else if !part.rest.is_empty() && !part.rest.any({ word => without.contains(store.name_in(word)) }) {
+            whole.push(store.joined(part.rest))
+        }
+    }
+    whole.sort()
+    (columns, whole)
+}
+
+/// The text of an old table with the new names in it, also those of the tables and columns it refers to.
+priv fn renamed(words: Vec<str>, table: str, names: Names) -> Vec<str> {
+    let own = names.columns_now(table)
+    let out: Vec<str> = []
+    let there: Option<Map<str, str>> = .None // the names within `REFERENCES other (…)`
+    for at in 0..words.len() {
+        let word = words[at].clone()
+        let last = if at > 0 { std.text.ascii_upper_str(words[at - 1]) } else { "" }
+        let name = store.name_in(word)
+        if word.byte(0) == '\'' || last == "CONSTRAINT" || last == "COLLATE" {
+            out.push(word)
+            continue
+        }
+        if last == "REFERENCES" || at == 2 { // `CREATE TABLE name`
+            if last == "REFERENCES" && at + 1 < words.len() && words[at + 1] == "(" { there = .Some(names.columns_now(name)) }
+            out.push(as_before(names.now(name), word, name))
+        } else if there is .Some(theirs) {
+            out.push(as_before(theirs.lookup(name) ?? name.clone(), word, name))
+            if word == ")" { there = .None }
+        } else {
+            out.push(as_before(own.lookup(name) ?? name.clone(), word, name))
+        }
+    }
+    out
+}
+
+priv fn as_before(now: str, word: str, before: str) -> str { if now == before { word.clone() } else { store.as_needed(now) } }

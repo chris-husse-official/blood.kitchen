@@ -1,0 +1,903 @@
+/// Projects with several repositories: one ID for the commits of all of them, and what follows from it.
+namespace tests.project
+
+const FIRST: i64 = 3 // a task
+const NEWS: str = "just check web\n"
+
+/// A project with the repositories web and api, whose main branch is `develop`, and whose gates are in the settings. All
+/// of it is in one folder.
+priv struct Several { folder: str, web: Project, api: Project, settings: repo.SettingsRepository }
+
+priv fn Several.new(folder: str) -> Several needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let web = Project.new("$folder/web")?
+    let api = Project.new("$folder/api")?
+    let _ = api.git(["branch", "--move", "main", "develop"])
+    write("$folder/settings", [
+        ("shared.yaml", "{}\n")
+        ("shop/project.yaml", "secret\n")
+        ("other/gates/check", "theirs\n")
+        ("shop/gates/check", "just check\n")
+        ("shop/gates/support/a.py", "a\n")
+    ])?
+    let settings = repo.SettingsRepository.new("$folder/settings", .None, .None, .None)
+    let _ = settings.commit("The first ones")?
+    Several { folder: folder.clone(), web, api, settings }
+}
+
+/// A manager that only knows what is on the disk.
+priv fn Several.starts(s: Several) -> Manager needs { sys.Linux, std.sys.Env } {
+    starts_with(s.folder, [("web", s.web.path.clone(), "main"), ("api", s.api.path.clone(), "develop")], true)
+}
+
+/// Only with the first repository.
+priv fn Several.alone(s: Several, gates: bool) -> Manager needs { sys.Linux, std.sys.Env } { starts_with(s.folder, [("web", s.web.path.clone(), "main")], gates) }
+
+priv fn starts_with(folder: str, projects: Vec<(str, str, str)>, gates: bool) -> Manager needs { sys.Linux, std.sys.Env } {
+    let there = "$folder/namespace"
+    let sources = [repo.Source { name: one.0.clone(), repo: "$there/${one.0}.git", address: one.1.clone(), branch: one.2.clone() } for one in projects]
+    let its: Option<repo.GatesAt> = if gates { .Some(repo.GatesAt { copy: "$there/gates.git", settings: "$folder/settings", project: "shop" }) } else { .None }
+    let at = repo.WorktreesAt { folder: "$there/worktrees", owners: "$there/worktree-owners", versions: "$there/versions.git", prefix: "swarm/", gates: its }
+    Manager { folder: there, w: repo.Worktrees.new(sources, at, repo.GitOptions {}) }
+}
+
+priv fn Several.change_gates(s: Several, text: str) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    write("${s.folder}/settings", [("shop/gates/check", text.clone())])?
+    assert s.settings.commit("By hand")?.is_some()
+}
+
+/// What Git says about the settings.
+priv fn Several.said(s: Several, words: Vec<str>) -> str needs { Needed } { git_in("${s.folder}/settings", words) }
+
+/// All files of the settings but those of Git, with what is in them.
+priv fn Several.files(s: Several) -> Vec<str> needs { Needed } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for name in lines(s.said(["ls-files", "--cached", "--others"])) {
+        if sys.maybe_text("${s.folder}/settings/$name")? is .Some(text) { found.push("$name: ${text.trim()}") }
+    }
+    found.sort()
+    found
+}
+
+/// Where the epic's branch is in each repository. The ones where it isn't are missing.
+priv fn branches_of(m: Manager, epic: i64) -> Vec<repo.Part> needs { Needed } fails { repo.Failed } {
+    let found: Vec<repo.Part> = []
+    for one in m.w.each { if one.central.commit(one.central.epic(epic))? is .Some(id) { found.push(repo.Part { name: one.name.clone(), id }) } }
+    found
+}
+
+/// The repositories whose commits differ.
+priv fn differ(m: Manager, one: str, other: str) -> Vec<str> needs { Needed } fails { repo.Failed } {
+    let there = m.w.parts(one)?
+    let here = m.w.parts(other)?
+    [part.name.clone() for part in there if repo.part_of(here, part.name) != .Some(part.id.clone())]
+}
+
+/// `files`: with the repository before each name.
+priv fn build_in(m: Manager, name: str, epic: i64, task: i64, files: Vec<(str, str)>) -> str needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    write(prepared_in(m, name, epic, task, repo.Extra {})?.folder, files)?
+    m.hand_in(epic, task, task * 10)?
+}
+
+priv fn prepared_in(m: Manager, name: str, epic: i64, task: i64, extra: repo.Extra) -> repo.Checkout needs { Needed } fails { repo.Failed } {
+    if m.w.central().commit(m.w.central().epic(epic))?.is_none() { let _ = m.follow().begin(epic)? }
+    m.w.prepare(epic, task, name, true, extra)?
+}
+
+priv fn read_in(there: repo.Checkout, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { sys.maybe_text(std.path.join(there.folder, name))? ?? "" }
+
+priv fn each_built() -> Vec<repo.Built> { [repo.Built { title: "Task 3", repository: "web" }, repo.Built { title: "Task 4", repository: "api" }] }
+
+/// Both have something new, each from a task of its own, and this is the base.
+priv fn both_built(m: Manager) -> str needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = m.follow().begin(EPIC)?
+    let _ = build_in(m, "web", EPIC, 3, [("web/web.txt", "x\n")])?
+    let _ = m.finish(3)?
+    let _ = build_in(m, "api", EPIC, 4, [("api/api.txt", "x\n")])?
+    let _ = m.finish(4)?
+    m.follow().main()?
+}
+
+/// Main of the epic with this one brought in.
+priv fn brought(m: Manager, main: str) -> repo.BroughtIn needs { Needed } fails { repo.Failed } { m.follow().bring_in(EPIC, main, .None)? }
+
+/// What an epic makes of the gates, and what it was tested with. It also removes a file.
+priv fn new_gates(m: Manager) -> (str, str) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let base = m.w.commit_in(m.follow().begin(EPIC)?, repo.GATES)?
+    let folder = prepared_in(m, repo.GATES, EPIC, FIRST, repo.Extra {})?.folder
+    write(folder, [("gates/check", NEWS), ("gates/support/b/c.sh", "c\n")])?
+    sys.remove_file("$folder/gates/support/a.py")?
+    sys.change_mode("$folder/gates/support/b/c.sh", 0o755)?
+    let _ = m.hand_in(EPIC, FIRST, 30)?
+    (m.w.commit_in(m.finish(FIRST)?, repo.GATES)?, base)
+}
+
+// ---- the IDs --------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R11.1-1] an old id is a commit of the first repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // the epic began while the project had only one
+            let before = s.alone(false)
+            let old = before.build(FIRST, [("b.txt", "b\n")])?
+            let onto = before.w.tip(EPIC)?
+            assert before.w.central().commit("refs/heads/swarm/task-3")? == .Some(old.clone()) && !sys.exists(m.at("versions.git"))
+            m.w.sync()?
+            assert m.w.versions.commits(old)? == [repo.Part { name: "web", id: old.clone() }]
+            assert m.w.versions.content(old)? == m.w.central().tree(old)?
+            assert m.w.committed(FIRST, 30)? == .Some(old.clone())
+            assert read_in(m.w.review(EPIC, old)?, "web/b.txt")? == "b\n"
+            assert m.w.commit_in(old, "api")? == s.api.git(["rev-parse", "develop"])
+            assert m.w.versions.contains(m.w.newest(EPIC, .Some(FIRST))?, old)? && !m.w.versions.contains(onto, old)?
+            let _ = m.prepare(EPIC, FIRST)?
+            let merge = m.w.merge(EPIC, FIRST, "Build it")?
+            assert merge.commit is .Some(commit) && m.w.advance(EPIC, onto, commit, false)? // `onto` was saved before, too
+            assert merge.commit == .Some(m.w.tip(EPIC)?) && branches_of(m, EPIC)? == m.w.parts(merge.commit ?? "")?
+        }?
+    }
+}
+
+@tag("slow")
+test "content ignores commits" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = m.follow().begin(EPIC)?
+            let before = m.w.tip(EPIC)?
+            let _ = s.web.git(["commit", "--quiet", "--allow-empty", "-m", "Nothing"])
+            let after = m.follow().main()?
+            assert before != after && differ(m, before, after)? == ["web"]
+            assert m.w.content(before)? == m.w.content(after)? && m.w.content(after)? == m.w.tree(EPIC)?
+        }?
+    }
+}
+
+@tag("slow")
+test "content changes with gates" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let before = m.follow().main()?
+            write("$folder/settings", [("shop/project.yaml", "changed\n")])?
+            let _ = s.settings.commit("Not the gates")?
+            assert m.follow().main()? == before
+            s.change_gates("just test\n")?
+            let after = m.follow().main()?
+            assert m.w.content(before)? != m.w.content(after)?
+            assert differ(m, before, after)? == [repo.GATES] && m.w.changed(before, after)? == ["gates/check"]
+        }?
+    }
+}
+
+@tag("slow")
+test "the same commits are the same version" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let main = m.follow().main()?
+            assert s.starts().follow().main()? == main && m.w.main()? == .Some(main.clone())
+        }?
+    }
+}
+
+// ---- a task ---------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a task changes one repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let there = prepared_in(m, "api", EPIC, FIRST, repo.Extra {})?
+            assert there.path == there.folder && there.repositories.contains(repo.Place { name: "api", path: "${there.folder}/api" })
+            let onto = m.w.tip(EPIC)?
+            write(there.folder, [("api/b.txt", "b\n")])?
+            let commit = m.hand_in(EPIC, FIRST, 30)?
+            assert differ(m, onto, commit)? == ["api"] && differ(m, m.w.base(EPIC, commit, true)?, commit)? == ["api"]
+            assert m.w.commit(EPIC, FIRST, 30, "Ada", "Again", m.w.tree(EPIC)?)? == commit && m.w.committed(FIRST, 30)? == .Some(commit.clone())
+            assert m.w.newest(EPIC, .None)? == onto && m.w.parts(m.w.newest(EPIC, .Some(FIRST))?)? == m.w.parts(commit)?
+            assert m.w.changed_since(EPIC, onto, commit, true)? == ["api/b.txt"]
+            let merge = m.w.merge(EPIC, FIRST, "Build it")?
+            let merged = merge.commit ?? ""
+            assert differ(m, onto, merged)? == ["api"] && merge.onto == onto && merge.tree == .Some(m.w.content(merged)?)
+            assert m.w.advance(EPIC, onto, merged, false)? && m.w.merged(EPIC, FIRST)? == .Some(merged.clone())
+            m.w.drop_task(FIRST)?
+            assert branches_of(m, EPIC)? == m.w.parts(merged)? && m.w.tasks()?.is_empty()
+            let _ = build_in(m, repo.GATES, EPIC, 4, [("gates/check", "just test\n")])?
+            assert m.w.changed(merged, m.finish(4)?)? == ["gates/check"]
+        }?
+    }
+}
+
+@tag("slow")
+test "unfinished work of a task is kept" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            write(prepared_in(m, "api", EPIC, FIRST, repo.Extra {})?.folder, [("api/half.txt", "half\n"), ("web/lost.txt", "x\n")])?
+            let after = s.starts()
+            after.w.sync()?
+            let saved = after.w.save_unfinished(EPIC, FIRST, 30, "Ada", "it crashed")? ?? ""
+            assert differ(after, after.w.tip(EPIC)?, saved)? == ["api"] && after.w.committed(FIRST, 30)?.is_none()
+            let again = after.prepare(EPIC, FIRST)? // it stays in its repository
+            assert read_in(again, "api/half.txt")? == "half\n" && !sys.exists("${again.folder}/web/lost.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "a task that changed another repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let there = prepared_in(m, "web", EPIC, FIRST, repo.Extra {})?
+            write(there.folder, [("api/b.txt", "b\n"), ("gates/check", "true\n")])?
+            let refused: Vec<str> = [
+                "api/b.txt isn't in web, and this task only works there. Put it back as it was"
+                "gates/check isn't in web, and this task only works there. Put it back as it was"
+            ]
+            assert m.refused(FIRST, [])? == refused
+            write(there.folder, [("web/docs/design/T1.md", "mine\n")])?
+            refused.push("web/docs/design/T1.md is protected, and only the product manager changes it. Put it back as it was")
+            assert m.refused(FIRST, ["web/docs/**", "api/a.txt"])? == refused
+        }?
+    }
+}
+
+@tag("slow")
+test "protected files in two repositories" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let onto = m.follow().begin(EPIC)?
+            let globs: Vec<str> = ["web/docs/**", "api/docs/**"]
+            write(m.w.review(EPIC, onto)?.folder, [("web/docs/design/T1.md", "w\n"), ("api/docs/design/T1.md", "a\n")])?
+            let tree = m.w.tree(EPIC)?
+            assert m.w.refusals_of_protected(onto, tree, globs)?.is_empty()
+            assert m.w.protected(onto, tree, globs)? == ["web/docs/design/T1.md", "api/docs/design/T1.md"]
+            let wrong = m.w.refusals_of_protected(onto, tree, ["web/docs/**"])?
+            assert wrong.len() == 1 && wrong[0].starts_with("api/docs/design/T1.md isn't protected")
+            let commit = m.w.commit_protected(EPIC, 7, "Pam", "Rules", tree)?
+            assert m.w.advance(EPIC, onto, commit, false)?
+            m.w.move_to(EPIC, commit)?
+            assert differ(m, onto, commit)? == ["web", "api"] && m.w.content(commit)? == tree
+            assert m.w.refusals_of_protected(commit, m.w.tree(EPIC)?, globs)? == ["nothing changed"]
+        }?
+    }
+}
+
+// ---- main -----------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "main of all comes in together" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = build_in(m, "web", EPIC, FIRST, [("web/b.txt", "b\n")])?
+            let onto = m.finish(FIRST)?
+            s.web.save([("w.txt", "w\n")], "In web")?
+            s.api.save([("a.txt", "theirs\n")], "In api")?
+            s.change_gates("just test\n")?
+            let main = m.follow().main()?
+            let there = brought(m, main)?
+            let commit = there.commit ?? ""
+            assert there.replayed && there.tree == .Some(m.w.content(commit)?)
+            assert m.w.versions.contains(commit, main)? && m.w.tip(EPIC)? == onto
+            assert m.w.advance(EPIC, onto, commit, true)?
+            let seen = m.w.review(EPIC, commit)?
+            assert [read_in(seen, "web/b.txt")?, read_in(seen, "web/w.txt")?, read_in(seen, "api/a.txt")?, read_in(seen, "gates/check")?] == ["b\n", "w\n", "theirs\n", "just test\n"]
+            assert brought(m, main)?.commit == .Some(commit.clone())
+            s.api.save([("b.txt", "b\n")], "Again")?
+            assert differ(m, commit, build_in(m, "api", EPIC, 4, [("api/b.txt", "mine\n")])?)? == ["api"]
+            let before = m.finish(4)?
+            s.web.save([("w.txt", "better\n")], "Again")?
+            assert brought(m, m.follow().main()?)?.commit.is_none() && m.w.tip(EPIC)? == before // so web doesn't get it either
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict names its repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/a.txt", "ours\n")])?
+            let _ = m.finish(FIRST)?
+            s.api.save([("a.txt", "theirs\n")], "In api")?
+            s.web.save([("w.txt", "w\n")], "In web")?
+            let main = m.follow().main()?
+            let there = brought(m, main)?
+            assert there.commit.is_none() && there.conflicts == ["api/a.txt"]
+            let solves = prepared_in(m, "api", EPIC, 4, repo.Extra { main: .Some(main.clone()) })? // a task there solves it
+            assert solves.conflicts == ["api/a.txt"] && read_in(solves, "api/a.txt")?.contains("<<<<<<<")
+            assert m.refused(4, [])? == ["api/a.txt still has conflict marks. Solve the conflict and remove them"]
+            write(solves.folder, [("api/a.txt", "both\n")])?
+            let _ = m.hand_in(EPIC, 4, 40)?
+            let tip = m.finish(4)?
+            let theirs = m.w.commit_in(main, "api")?
+            assert m.w.one("api").central.contains(m.w.commit_in(tip, "api")?, theirs)?
+            let after = brought(m, main)?
+            assert after.commit is .Some(commit) && m.w.versions.contains(commit, main)?
+            assert m.w.called(main, ["api/a.txt"])? == "$theirs in api" && !m.w.called(main, [])?.contains(repo.GATES)
+        }?
+    }
+}
+
+@tag("slow")
+test "the product manager solves a conflict in its repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let page = "docs/design/T1.md"
+            let begun = m.follow().begin(EPIC)?
+            write(m.w.review(EPIC, begun)?.folder, [("api/$page", "ours\n")])?
+            let rule = m.w.commit_protected(EPIC, 7, "Pam", "Rule", m.w.tree(EPIC)?)?
+            assert m.w.advance(EPIC, begun, rule, false)?
+            s.api.save([(page.clone(), "theirs\n")], "In api")?
+            s.web.save([("w.txt", "w\n")], "In web")?
+            let tip = m.w.tip(EPIC)?
+            assert m.follow().begin(EPIC)? == tip // it doesn't fit in one, so none moves
+            let main = m.w.main()? ?? ""
+            let commit = m.w.commit_in(main, "api")?
+            assert m.follow().misfits(EPIC)? == .Some(repo.Misfits { main: "$commit in api", files: ["api/$page"], shows: ["git -C api show $commit:<file in api>"] })
+            let there = m.follow().solve(EPIC, main)?
+            assert there.conflicts == ["api/$page"] && read_in(there, "web/w.txt")? == "w\n"
+            write(there.folder, [("api/$page", "both\n"), ("web/other.txt", "x\n")])?
+            let wrong = m.follow().refusals(EPIC, main, m.w.tree(EPIC)?, there.conflicts)?
+            assert wrong.len() == 1 && wrong[0].starts_with("web/other.txt isn't one of the protected files")
+            sys.remove_file("${there.folder}/web/other.txt")?
+            let tree = m.w.tree(EPIC)?
+            assert m.follow().refusals(EPIC, main, tree, there.conflicts)?.is_empty()
+            let solved = m.follow().solved(EPIC, 9, main, 8, "Pam", "Both", tree)?
+            assert m.w.advance(EPIC, tip, solved, false)? && m.w.versions.contains(solved, main)? && m.w.content(solved)? == tree
+        }?
+    }
+}
+
+@tag("slow")
+test "branches with different names" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = s.api.git(["branch", "main", "develop~1"]) // another one that isn't its main branch
+            let begun = m.follow().begin(EPIC)?
+            assert m.w.commit_in(begun, "web")? == s.web.git(["rev-parse", "main"]) && m.w.commit_in(begun, "api")? == s.api.git(["rev-parse", "develop"])
+            let base = both_built(m)?
+            let one = m.follow().as_one(EPIC, m.w.tip(EPIC)?, base, "An epic", each_built())?
+            assert differ(m, base, one)? == ["web", "api"] // nothing is made where nothing changed
+            assert m.w.content(one)? == m.w.content(m.w.tip(EPIC)?)?
+            assert m.follow().as_one(EPIC, one, base, "An epic", each_built())? == one
+            for part in [("web", "main", "Task 3"), ("api", "develop", "Task 4")] {
+                let commit = m.w.commit_in(one, part.0)?
+                let central = m.w.one(part.0).central
+                assert central.land(commit, m.w.commit_in(base, part.0)?)?.is_none()
+                assert git_in("$folder/${part.0}", ["log", "-1", "--format=%H %s", part.1.clone()]) == "$commit An epic"
+                let said = [line.clone() for line in lines(central.message(commit)?) if line.starts_with("- ")]
+                assert said == ["- ${part.2}"] // each only says what was built there
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an epic that ends up changing nothing is one commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // something has to be merged, or it would never be over
+            let base = m.follow().begin(EPIC)?
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let _ = m.finish(FIRST)?
+            sys.remove_file("${prepared_in(m, "api", EPIC, 4, repo.Extra {})?.folder}/api/b.txt")?
+            let _ = m.hand_in(EPIC, 4, 40)?
+            let _ = m.finish(4)?
+            let one = m.follow().as_one(EPIC, m.w.tip(EPIC)?, base, "An epic", each_built())?
+            assert differ(m, base, one)? == ["web"] && m.w.content(one)? == m.w.content(base)? // the first repository
+            assert m.follow().as_one(EPIC, one, base, "An epic", each_built())? == one
+        }?
+    }
+}
+
+@tag("slow")
+test "one repository after the other becomes a merge commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let base = both_built(m)?
+            let one = m.follow().as_one(EPIC, m.w.tip(EPIC)?, base, "An epic", each_built())?
+            let merged = m.follow().to_land(EPIC, one, base, "An epic", .Commit, "api")?
+            assert differ(m, one, merged)? == ["api"] && m.w.content(one)? == m.w.content(merged)?
+            assert m.w.one("api").central.parents(m.w.commit_in(merged, "api")?)? == [m.w.commit_in(base, "api")?, m.w.commit_in(one, "api")?]
+            assert m.follow().to_land(EPIC, one, base, "An epic", .Rebase, "web")? == one
+        }?
+    }
+}
+
+// ---- the gates in the settings --------------------------------------------------------------------------------------
+
+@tag("slow")
+test "an error there names no other project" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // what fails in a release is written on the epic, where employees read it
+            let both = new_gates(m)?
+            let gates = m.w.one(repo.GATES).central
+            for whose in ["other", "shop"] {
+                let file = "$folder/settings/$whose/notes.txt"
+                write("$folder/settings/$whose", [("notes.txt", "mine")])?
+                sys.change_mode(file, 0)?
+                let said = why(try gates.land(both.0, both.1))
+                sys.remove_file(file)?
+                assert said != "" && if whose == "shop" { said.contains("shop/notes.txt") } else { !said.contains("other/") && said.contains("`git status`") }
+            }
+            assert gates.land(both.0, both.1)?.is_none()
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.4-4] an epic changes the gates in the settings" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // nothing else there changes, and what you had changed by hand is committed before
+            let both = new_gates(m)?
+            let gates = m.w.one(repo.GATES).central
+            write("$folder/settings", [("shared.yaml", "limits: {}\n")])?
+            let after: Vec<str> = ["other/gates/check: theirs", "shared.yaml: limits: {}", "shop/gates/check: just check web", "shop/gates/support/b/c.sh: c", "shop/project.yaml: secret"]
+            for _ in 0..2 { // it can be done again
+                assert gates.land(both.0, both.1)?.is_none() && s.files()? == after
+                assert sys.there("$folder/settings/shop/gates/support/b/c.sh")?.mode & 0o111 != 0
+                assert s.said(["status", "--porcelain"]) == "" && gates.commit(gates.main)? == .Some(both.0.clone())
+                let history = lines(s.said(["log", "--format=%s"]))
+                assert history.len() == 3 && history[1] == "What was changed by hand" && history[2] == "The first ones"
+                assert s.said(["show", "--format=", "--name-only", "HEAD^"]) == "shared.yaml"
+            }
+            m.w.sync()?
+            assert gates.commit(gates.main)? == .Some(both.0.clone())
+        }?
+    }
+}
+
+@tag("slow")
+test "gates that were changed meanwhile aren't overwritten" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let both = new_gates(m)?
+            let gates = m.w.one(repo.GATES).central
+            write("$folder/settings", [("shop/gates/check", "yours\n")])?
+            assert gates.land(both.0, both.1)? is .Some(blocked) && !blocked.refused && blocked.why.contains("any more")
+            assert sys.read_text("$folder/settings/shop/gates/check")? == "yours\n"
+            assert gates.commit(gates.main)? != .Some(both.1.clone()) // so it's tested again with that
+        }?
+    }
+}
+
+@tag("slow")
+test "only this project's gates are there" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let there = m.w.review(EPIC, m.follow().begin(EPIC)?)?
+            let gates = "${there.folder}/gates"
+            assert there.repositories.contains(repo.Place { name: repo.GATES, path: gates.clone() })
+            let names = sys.names_in(gates)?
+            names.sort()
+            assert names == [".git", "check", "support"] && sys.names_in("$gates/support")? == ["a.py"]
+            let all = lines(m.w.one(repo.GATES).central.git.says(["log", "--all", "--format=", "--name-only"])?)
+            all.sort()
+            assert all == ["check", "support/a.py"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a project without gates has none there" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // the settings have a folder for it only once the import has made it
+            sys.remove_folder("$folder/settings/shop/gates")?
+            let _ = s.settings.commit("None yet")?
+            let alone = s.alone(true)
+            assert !sys.exists(m.folder)
+            let there = alone.w.review(EPIC, alone.follow().begin(EPIC)?)?
+            assert sys.names_in("${there.folder}/gates")? == [".git"]
+        }?
+    }
+}
+
+// ---- after a crash --------------------------------------------------------------------------------------------------
+
+/// Each time that something of this name is reached, all is copied as it is then. A kill leaves exactly that behind.
+/// Empty: at every point.
+pub layer Copies(name: str, folder: str, seen: u64): sys.Points needs { std.sys.Process } {
+    fn reached(point: str) -> () {
+        if name != "" && name != point { return }
+        let number = texts_in(seen).len()
+        std.hot.with_box_mut<Vec<str>, ()>(seen, { (mut all: Vec<str>) -> () => all.push(point.clone()) })
+        let c = std.sys.command("cp")
+        c.args = ["-a", "$folder/all", "$folder/copy-$number"]
+        let done: Option<std.sys.Output> = try std.sys.Process.run(c)
+        assert done.is_some()
+    }
+}
+
+/// The swarm was killed at this point.
+pub fn put_back(folder: str, number: u64) needs { sys.Linux, sys.Points } fails { std.sys.IoError } {
+    sys.remove_folder("$folder/all")?
+    sys.move_to("$folder/copy-$number", "$folder/all")?
+}
+
+@tag("slow")
+test "[R11.1-1] a crash between two branches" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { root =>
+            let folder = "$root/all"
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // the next start finishes all of them, or none has moved
+            let onto = m.follow().begin(EPIC)?
+            s.web.save([("w.txt", "w\n")], "In web")?
+            s.api.save([("a.txt", "theirs\n")], "In api")?
+            s.change_gates("just test\n")?
+            let commit = brought(m, m.follow().main()?)?.commit ?? ""
+            assert differ(m, onto, commit)? == ["web", "api", repo.GATES]
+            s.starts().w.sync()?
+            assert m.w.tip(EPIC)? == onto && branches_of(m, EPIC)? == m.w.parts(onto)?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { assert m.w.advance(EPIC, onto, commit, false)? }
+            let points = texts_in(seen)
+            for name in ["version", "web", "api", repo.GATES] { assert points.contains(name) }
+            let moved = false
+            for i in 0..points.len() {
+                put_back(root, i)?
+                if points[i] == "version" { moved = true }
+                let after = s.starts()
+                after.w.sync()?
+                let tip = after.w.tip(EPIC)?
+                assert (tip == commit || !moved && tip == onto) && branches_of(after, EPIC)? == after.w.parts(tip)?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a crash while an epic begins" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { root =>
+            let folder = "$root/all"
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let seen = texts([])
+            provide { Copies("", root, seen) } { let _ = m.follow().begin(EPIC)? }
+            let points = texts_in(seen)
+            for name in ["version", "web", "api"] { assert points.contains(name) }
+            for i in 0..points.len() {
+                put_back(root, i)?
+                let after = s.starts()
+                let begun = after.follow().begin(EPIC)?
+                assert branches_of(after, EPIC)? == after.w.parts(begun)? && after.follow().known()? == [EPIC]
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a crash while the gates are merged" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { root =>
+            let folder = "$root/all"
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // the next start takes no half of it for a change by hand, and it's merged once
+            let both = new_gates(m)?
+            let seen = texts([])
+            provide { Copies("", root, seen) } { assert m.w.one(repo.GATES).central.land(both.0, both.1)?.is_none() }
+            for i in 0..texts_in(seen).len() {
+                put_back(root, i)?
+                let _ = s.settings.commit("By hand")?
+                assert !s.said(["log", "--format=%s"]).contains("By hand")
+                let after = s.starts()
+                after.w.sync()?
+                let gates = after.w.one(repo.GATES).central
+                let now = gates.commit(gates.main)? ?? ""
+                assert now == both.0 || now == both.1
+                assert gates.land(both.0, both.1)?.is_none() && gates.commit(gates.main)? == .Some(both.0.clone())
+                let files = s.files()?
+                assert files == ["other/gates/check: theirs", "shared.yaml: {}", "shop/gates/check: just check web", "shop/gates/support/b/c.sh: c", "shop/project.yaml: secret"]
+                assert s.said(["rev-list", "--count", "HEAD"]) == "2" && s.said(["status", "--porcelain"]) == ""
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a branch that CI moved is put back" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let tip = m.finish(FIRST)?
+            let api = m.w.one("api").central
+            api.sets(api.epic(EPIC), m.w.commit_in(m.w.base(EPIC, tip, false)?, "api")?)?
+            m.w.put_branch_back(EPIC, tip, .None)?
+            assert branches_of(m, EPIC)? == m.w.parts(tip)?
+            let ci = m.at("ci-worktree")
+            write(m.w.ci(ci, tip)?.folder, [("api/c.txt", "c\n"), ("gates/check", "just test\n")])?
+            let fixed = m.w.fix(EPIC, ci, tip, 70, "Cy", ["One"], m.w.tree_of(ci)?)? ?? ""
+            assert differ(m, tip, fixed)? == ["api", repo.GATES]
+            m.w.put_branch_back(EPIC, tip, .Some(70))?
+            assert m.w.tip(EPIC)? == fixed
+            m.w.put_branch_back(EPIC, tip, .None)?
+            assert m.w.tip(EPIC)? == tip && branches_of(m, EPIC)? == m.w.parts(tip)?
+        }?
+    }
+}
+
+@tag("slow")
+test "nothing of an epic is left" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let kept = m.finish(FIRST)?
+            m.w.keep_reviewed(EPIC, "dev_lead", kept)?
+            let _ = build_in(m, "web", EPIC, 4, [("web/b.txt", "b\n")])?
+            let _ = m.follow().begin(OTHER_EPIC)?
+            let there = m.w.review(EPIC, kept)?.folder
+            m.w.versions.remove(m.w.central().epic(EPIC))? // as after a crash in the middle of it
+            let after = s.starts()
+            after.w.sync()?
+            assert after.follow().known()? == [EPIC, OTHER_EPIC] && after.w.tasks()? == [4]
+            after.follow().end(EPIC, [4])?
+            after.follow().end(OTHER_EPIC, [])?
+            for name in ["versions", "web", "api", "gates"] { assert git_in(m.at("$name.git"), ["for-each-ref", "refs/heads", "refs/swarm"]) == "" }
+            assert after.follow().known()?.is_empty() && prepared_in(after, "web", 5, 6, repo.Extra {})?.folder == there
+        }?
+    }
+}
+
+// ---- what is shown --------------------------------------------------------------------------------------------------
+
+/// What Git is told there.
+priv fn words_of(command: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for word in command.split(" ") { if word != "git" { all.push(word.clone()) } }
+    all
+}
+
+@tag("slow")
+test "diff has the repository before each file" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let tasks: Vec<(str, i64)> = [("web", 3), ("api", 4), (repo.GATES, 5)]
+            for one in tasks {
+                let _ = build_in(m, one.0, EPIC, one.1, [("${one.0}/check", "${one.0}\n")])?
+                let _ = m.finish(one.1)?
+            }
+            let tip = m.w.tip(EPIC)?
+            let base = m.w.base(EPIC, tip, false)?
+            let shown = m.w.diff(base, tip)?
+            for one in tasks { assert shown.contains("diff --git a/${one.0}/check b/${one.0}/check\n") && shown.contains("+++ b/${one.0}/check\n") }
+            let compared = m.w.compare(base, tip)?
+            assert compared.commands == ["git -C $name diff ${m.w.commit_in(base, name)?} ${m.w.commit_in(tip, name)?}" for name in ["web", "api"]]
+            assert compared.text.starts_with("diff --git a/gates/check") // nobody has the copy that Git would need there
+            let there = m.w.review(EPIC, tip)?.folder
+            for command in compared.commands { assert git_in(there, words_of(command)).contains("+++ b/check\n") }
+        }?
+    }
+}
+
+@tag("slow")
+test "one repository is shown without its name" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // a folder `gates` of its own is another one than that of the settings
+            let alone = s.alone(true)
+            assert !sys.exists(m.folder)
+            s.web.save([("gates/check", "its own\n")], "Gates of its own")?
+            let there = alone.prepare(EPIC, FIRST)?
+            assert there.path == "${there.folder}/web"
+            write(there.path, [("b.txt", "b\n"), ("gates/check", "changed\n")])?
+            write(there.folder, [("gates/check", "changed too\n")])?
+            let tip = alone.w.tip(EPIC)?
+            let tree = alone.w.tree(EPIC)?
+            assert alone.w.changed(tip, tree)? == ["b.txt", "gates/check", "../gates/check"]
+            assert alone.w.protected(tip, tree, ["gates/**"])? == ["gates/check"]
+            assert alone.w.called(alone.w.main()? ?? "", [])? == s.web.git(["rev-parse", "main"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a reader has all repositories" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let commit = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let working = m.prepare(EPIC, FIRST)?
+            write(working.folder, [("api/b.txt", "half\n"), ("web/c.txt", "c\n")])?
+            let same = m.w.copy_of(working.folder)?
+            let reading = m.w.reading(commit, .None)?
+            assert read_in(same, "api/b.txt")? == "half\n" && read_in(same, "web/c.txt")? == "c\n" && read_in(reading, "api/b.txt")? == "b\n"
+            m.w.give_back(same)
+            assert m.w.reading(commit, .None)?.folder == same.folder
+        }?
+    }
+}
+
+@tag("slow")
+test "a commit that lacks something isn't where an epic goes" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let begun = m.follow().begin(EPIC)?
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let tip = m.finish(FIRST)?
+            assert why(try m.w.advance(EPIC, tip, begun, false)).contains("doesn't have everything")
+            assert !m.w.advance(EPIC, begun, begun, false)? && m.w.tip(EPIC)? == tip // it has left `begun`
+        }?
+    }
+}
+
+// ---- a repository that is behind ------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a branch that could not follow does so at the next try" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            // Git can fail without a crash, for example on a full disk. The version has moved by then
+            let _ = m.follow().begin(EPIC)?
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let merge = m.w.merge(EPIC, FIRST, "Task 3")?
+            let commit = merge.commit ?? ""
+            let _ = m.w.check_out(EPIC, commit)?
+            provide { Refuses("update-ref refs/heads/swarm/epic-1", 1, counter()) } { assert why(try m.w.advance(EPIC, merge.onto, commit, false)).contains("it stops here") }
+            assert m.w.one("api").central.commit("refs/heads/swarm/epic-1")? == .Some(m.w.commit_in(merge.onto, "api")?)
+            assert m.w.advance(EPIC, merge.onto, commit, false)? && branches_of(m, EPIC)? == m.w.parts(commit)?
+        }?
+    }
+}
+
+@tag("slow")
+test "the newest is the epic's also when the first repository is behind" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+            let _ = m.finish(FIRST)?
+            m.w.central().drop(m.w.central().epic(EPIC))?
+            assert m.w.newest(EPIC, .None)? == m.w.tip(EPIC)?
+        }?
+    }
+}
+
+@tag("slow")
+test "a missing main is named with its repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            m.w.sync()?
+            let api = m.w.one("api").central
+            api.drop(api.main)?
+            assert why(try m.w.newest(EPIC, .None)).contains("no branch develop of api yet")
+        }?
+    }
+}
+
+// ---- what is known about a commit -----------------------------------------------------------------------------------
+
+/// The facts, in memory.
+priv layer Remembers(known: u64): repo.Facts {
+    fn add(_database: str, repository: str, commit: str, made: store.Made) -> bool fails { repo.Failed } {
+        let name = "$repository $commit"
+        let before = std.hot.with_box<Map<str, store.Made>, Option<store.Made>>(known, { all => all.get_cloned(name) })
+        if before is .Some(it) { return it == made }
+        std.hot.with_box_mut<Map<str, store.Made>, ()>(known, { (mut all: Map<str, store.Made>) -> () => all.insert(name.clone(), made.clone()) })
+        true
+    }
+    fn of(_database: str, repository: str, commits: Vec<str>) -> Map<str, store.Made> fails { repo.Failed } {
+        let found: Map<str, store.Made> = Map.new()
+        for one in commits {
+            let there = std.hot.with_box<Map<str, store.Made>, Option<store.Made>>(known, { all => all.get_cloned("$repository $one") })
+            if there is .Some(made) { found.insert(one.clone(), made.clone()) }
+        }
+        found
+    }
+}
+
+priv fn nothing_known() -> u64 { std.hot.box_new_shared<Map<str, store.Made>>(Map.new()) }
+
+@tag("slow")
+test "what is known is in no message" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            provide { Remembers(nothing_known()) } {
+                m.w.know("$folder/facts.db")
+                // two tickets can make the same commit in the same second, and each still has its own
+                let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+                let _ = build_in(m, "api", OTHER_EPIC, 4, [("api/b.txt", "b\n")])?
+                let central = m.w.one("api").central
+                for task in [FIRST, 4] {
+                    let all = central.commits(central.main, central.task(task))?
+                    assert all.len() == 1 && all[0].made == .Some(store.Made { ticket: task, work: .Some(task * 10), employee: .Some("Ada") })
+                    assert !central.message(all[0].id)?.contains("Swarm") && m.w.one("api").committed(task, task * 10)? == .Some(all[0].id.clone())
+                }
+                assert central.commit(central.task(FIRST))? != central.commit(central.task(4))?
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "an adopted repository has lines for people" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            provide { Remembers(nothing_known()) } {
+                m.w.know("$folder/facts.db")
+                s.web.save([("swarm.yaml", "{}\n")], "adopted")?
+                let _ = build_in(m, "web", EPIC, FIRST, [("web/b.txt", "b\n")])?
+                assert m.w.central().message(m.w.central().task(FIRST))?.contains("Swarm-Ticket: 3\nSwarm-Work: 30")
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "the facts go with a commit onto a newer main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("several") { folder =>
+            let s = Several.new(folder)?
+            let m = s.starts()
+            provide { Remembers(nothing_known()) } {
+                m.w.know("$folder/facts.db")
+                let _ = build_in(m, "api", EPIC, FIRST, [("api/b.txt", "b\n")])?
+                let _ = m.finish(FIRST)?
+                s.api.save([("c.txt", "c\n")], "newer")?
+                let there = brought(m, m.follow().main()?)?
+                assert there.replayed && m.w.advance(EPIC, there.onto, there.commit ?? "", true)? && m.w.merged(EPIC, FIRST)?.is_some()
+                let central = m.w.one("api").central
+                let all = central.commits(central.main, central.epic(EPIC))?
+                assert all.len() == 1 && all[0].made == .Some(store.Made { ticket: FIRST, employee: .Some("Ada") })
+            }
+        }?
+    }
+}

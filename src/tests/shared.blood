@@ -1,0 +1,164 @@
+/// What all projects share, and what is known of the commits, as its callers read and write it.
+namespace tests.shared
+
+priv fn in_shared(work: lite.Db -> () from {} fails E) needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused, E } {
+    let s = store.Store.empty_of(store.shared())?
+    defer s.close()
+    s.transaction() { db => work(db)? }?
+}
+
+test "a project comes to a state, and the same again changes nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        in_shared() { db =>
+            store.swarm.comes_to(db, "shop", "importing", .None, "1")?
+            store.swarm.comes_to(db, "api", "wrong", .Some("no main"), "2")?
+            store.swarm.comes_to(db, "shop", "importing", .None, "3")?
+            let shop = store.swarm.Known { name: "shop", state: "importing", why: .None, since: "1" }
+            let api = store.swarm.Known { name: "api", state: "wrong", why: .Some("no main"), since: "2" }
+            assert store.swarm.projects(db)? == [api, shop]
+            store.swarm.comes_to(db, "api", "wrong", .Some("no remote"), "4")? // another reason
+            store.swarm.comes_to(db, "shop", "ready", .None, "5")?
+            assert ["${one.name} ${one.state} ${one.why ?? "-"} ${one.since}" for one in store.swarm.projects(db)?] == ["api wrong no remote 4", "shop ready - 5"]
+            store.swarm.forget(db, "api")?
+            assert [one.name.clone() for one in store.swarm.projects(db)?] == ["shop"]
+        }?
+    }
+}
+
+test "a command is only taken once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        in_shared() { db =>
+            assert store.swarm.begins(db, "a", "1")?
+            assert !store.swarm.begins(db, "a", "2")?
+            assert store.swarm.begins(db, "b", "3")?
+            let inputs = [row.text(0) for row in db.rows("SELECT input || ' ' || at FROM event ORDER BY id", [])?]
+            assert inputs == ["order-a 1", "order-b 3"]
+        }?
+    }
+}
+
+test "an account that is refused is known until it can be used again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        in_shared() { db =>
+            let sign_in = "a".repeat(64)
+            let one = store.swarm.AccountRefused { provider: "claude", reason: "usage_limit", until: .Some("9"), since: "1", sign_in: sign_in.clone(), model: .Some("opus"), effort: .Some("high") }
+            let other = store.swarm.AccountRefused { provider: "another", reason: "sign_in", since: "2", sign_in, told: true }
+            store.swarm.save_account(db, one)?
+            store.swarm.save_account(db, other)?
+            assert store.swarm.accounts(db)? == [other.clone(), one.clone()]
+            let again = store.swarm.AccountRefused { told: true, ..one.clone() }
+            store.swarm.save_account(db, again)? // in place of what was known
+            assert store.swarm.accounts(db)? == [other.clone(), again]
+            store.swarm.forget_account(db, "claude")?
+            assert store.swarm.accounts(db)? == [other]
+        }?
+    }
+}
+
+/// Somebody writes in the thread that began with this message.
+priv fn answers(db: lite.Db, thread: i64, author: str, text: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let event = store.save.new_event(db, "2026", .None)?
+    db.change("INSERT INTO chat_message (id, channel, thread, author, text) VALUES (?, 'help', ?, ?, ?)", [.Int(event), .Int(thread), .Text(author.clone()), .Text(text.clone())])?
+}
+
+test "you are told once, and what you answer belongs to it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        in_shared() { db =>
+            assert store.swarm.tell(db, "outage claude", "Claude is down", "1")?
+            assert !store.swarm.tell(db, "outage claude", "Claude is down again", "2")?
+            assert store.swarm.tell(db, "outage github", "GitHub is down", "3")?
+            assert store.swarm.outages(db)? == [("outage claude", "Claude is down"), ("outage github", "GitHub is down")]
+            answers(db, 1, "human", "I know")?
+            answers(db, 1, "assistant", "Good")?
+            answers(db, 2, "human", "So?")?
+            assert store.swarm.answers(db, "outage claude")? == ["I know"]
+            let all = ["${one.author}: ${one.text}" for one in store.swarm.talked(db, "outage ", "over ")?]
+            assert all == ["assistant: Claude is down", "assistant: GitHub is down", "human: I know", "human: So?"]
+            assert store.swarm.tell(db, "over outage claude", "Claude is back", "4")?
+            assert store.swarm.outages(db)? == [("outage github", "GitHub is down")]
+            assert store.swarm.talked(db, "outage ", "over ")?.is_empty() // only what comes after that counts
+            assert store.swarm.tell(db, "outage docker", "Docker is down", "5")?
+            assert [one.text.clone() for one in store.swarm.talked(db, "outage ", "over ")?] == ["Docker is down"]
+            assert store.swarm.help(db)?.len() == 7
+            // and it's found by its words
+            let found = db.rows("SELECT rowid FROM chat_search WHERE chat_search MATCH 'docker'", [])?
+            assert found.len() == 1 && found[0].int(0) == 7
+        }?
+    }
+}
+
+// ---- commits --------------------------------------------------------------------------------------------------------
+
+/// A project with one epic, open in this file. `work` gets it and what is known of its commits.
+priv fn with_commits(work: (store.Store, store.CommitFacts) -> () from {} fails E) needs {
+    lite.Sqlite
+    std.sys.Env
+    std.sys.Fs
+    std.sys.Clock
+} fails {
+    store.InUse
+    store.NewerSchema
+    store.OlderSchema
+    store.WithdrawnSchema
+    store.OtherSchema
+    lite.Refused
+    std.sys.IoError
+    E
+} {
+    std.r#test.with_temp_dir("commits") { folder =>
+        let path = std.path.join(folder, "swarm.db")
+        let s = store.Store.open(path, "")?
+        defer s.close()
+        s.allow([])?
+        s.transaction() { db =>
+            let _ = store.save.new_event(db, "2026", .None)?
+            db.script("PRAGMA defer_foreign_keys = ON")?
+            db.script("""
+                INSERT INTO move VALUES (1, 1, 'created', '', 'backlog');
+                INSERT INTO ticket (id, level, epic, state, waits_for, waits_since, step, visit, priority) VALUES (1, 'epic', 1, 'backlog', 'x', 1, 1, 1, 1);
+                INSERT INTO step (id, epic, ticket, name, asked) VALUES (1, 1, 1, 'created', '{}');
+                """)?
+        }?
+        let c = store.CommitFacts.open(path)?
+        defer c.close()
+        work(s, c)?
+    }?
+}
+
+test "what is known of a commit stays as it was said first" {
+    provide { std.sys.Host, lite.Sqlite } {
+        with_commits() { s, c =>
+            let one = store.Made { ticket: 1, employee: .Some("Ada"), fixes: ["a test", "a typo"] }
+            let plain = store.Made { ticket: 1, unfinished: true }
+            assert c.add("shop", "c1", one)?
+            assert c.add("shop", "c1", one)? // again
+            assert !c.add("shop", "c1", plain)?
+            assert c.add("shop", "c2", plain)?
+            assert c.add("api", "c1", plain)? // the same name in another repository
+            let known = c.of("shop", ["c1", "c2", "c3"])?
+            assert known.len() == 2 && known.get_cloned("c1") == .Some(one) && known.get_cloned("c2") == .Some(plain.clone())
+            assert c.of("api", ["c1"])?.get_cloned("c1") == .Some(plain)
+            assert c.of("api", [])?.is_empty()
+            assert s.db.rows("SELECT 1 FROM commit_fact", [])?.len() == 3 // the loop sees them at once
+        }?
+    }
+}
+
+test "more commits than fit in one query are asked for" {
+    provide { std.sys.Host, lite.Sqlite } {
+        with_commits() { _, c =>
+            let names = ["c$i" for i in 0..1001]
+            for i in [0u64, 499, 500, 999, 1000] { assert c.add("shop", names[i], store.Made { ticket: 1 })? }
+            assert c.of("shop", names)?.len() == 5
+        }?
+    }
+}
+
+test "a commit of a ticket that isn't there is refused" {
+    provide { std.sys.Host, lite.Sqlite } {
+        with_commits() { _, c =>
+            let why = c.add("shop", "c1", store.Made { ticket: 9 }) catch { lite.Refused { why, .. } => { assert why.contains("FOREIGN KEY"); false } }
+            assert !why && c.of("shop", ["c1"])?.is_empty()
+        }?
+    }
+}

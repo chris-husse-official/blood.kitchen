@@ -1,0 +1,310 @@
+/// Git in the test's own program does the same as Git itself: both get the same random commands, each in a repository of its
+/// own, and after each one they have answered the same and have the same files.
+namespace tests.git_same
+
+const STEPS: u64 = 250
+const PATHS: [str; 11] = ["ä b", "a", "b", "d/x", "d/y", "d/e/z", "d.txt", "run.sh", "target/t", "d/target", "k.log"]
+const REFS: [str; 6] = ["refs/heads/swarm/epic-1", "refs/heads/swarm/task-1", "refs/heads/swarm/task-2", "refs/swarm/kept/1/x", "refs/swarm/reviewed/1/qa_lead", "refs/remotes/origin/main"]
+const LOG: str = "--format=%H%x00%P%x00%an%x00%(trailers:key=Swarm-Ticket,valueonly,separator=%x20)%x00%(trailers:key=Swarm-Fix,valueonly,separator=%x01)"
+
+/// In a command, the folder that each of the two has.
+const ROOT: str = "<root>"
+
+pub bundle Needed = { tests.project.Needed }
+
+/// `root`: a repository with a worktree, where Git or the stand-in works.
+struct Side {
+    root: str
+    by_git: bool
+    /// Its repository, when it isn't that of the worktree.
+    repo: str = "repo.git"
+}
+
+struct Both {
+    git: Side
+    here: Side
+    read: tests.git_memory.Read
+    asked: Vec<str> = []
+    commits: Vec<str> = []
+    /// How often Git itself was needed for each command of the stand-in, and how often not.
+    left: Map<str, u64> = Map.new()
+    done: Map<str, u64> = Map.new()
+    /// The second of the last commit.
+    at: u64 = 1767225600
+}
+
+fn command(s: Side, words: Vec<str>, in_worktree: bool, at: u64, input: str) -> sys.Command needs { Needed } {
+    let all: Vec<(str, str)> = [("PATH", "${s.root}/ssh:${std.sys.Env.var("PATH") ?? ""}"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_ATTR_NOSYSTEM", "1"), ("LC_ALL", "C")]
+    for who in ["AUTHOR", "COMMITTER"] { all.append_move([("GIT_${who}_NAME", "Ada"), ("GIT_${who}_EMAIL", "ada@example.com"), ("GIT_${who}_DATE", "$at +0000")]) }
+    all.push(("GIT_DIR", if in_worktree { "${s.root}/repo.git/worktrees/1" } else { "${s.root}/${s.repo}" }))
+    if in_worktree { all.push(("GIT_WORK_TREE", "${s.root}/work/1/shop")) }
+    let its: Vec<str> = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null"]
+    its.append_move([one.replace(ROOT, s.root) for one in words])
+    sys.Command { words: its, variables: all, folder: if in_worktree { "${s.root}/work/1/shop" } else { "/" }, input: .Bytes(sys.bytes_of(input)) }
+}
+
+fn Side.git(s: Side, words: Vec<str>, in_worktree: bool) -> str needs { Needed } { tests.project.ran(command(s, words, in_worktree, 1767225600, "")).said().trim() }
+
+/// What both answer.
+fn Both.asks(mut b: Both, words: Vec<str>, in_worktree: bool, input: str) -> str needs { Needed } {
+    let wanted = tests.project.ran(command(b.git, words, in_worktree, b.at, input))
+    let c = command(b.here, words, in_worktree, b.at, input)
+    let found = tests.git_memory.answer(c, b.read)
+    let _ = (if found.is_some() { b.done } else { b.left }).len()
+    if found.is_some() { b.done.insert(words[0].clone(), (b.done.get_cloned(words[0]) ?? 0) + 1) } else { b.left.insert(words[0].clone(), (b.left.get_cloned(words[0]) ?? 0) + 1) }
+    let done = found ?? tests.project.ran(c)
+    let said = std.text.join(words, " ")
+    b.asked.push("$said${if found.is_some() { "" } else { " (by Git)" }}")
+    // the swarm takes both 1 and 128 for a name that isn't there
+    let code = if words[0] == "rev-parse" && wanted.code == 128 { 1 } else { wanted.code }
+    b.equal("$code\n${sys.text_of(wanted.out)}", "${if words[0] == "rev-parse" && done.code == 128 { 1 } else { done.code }}\n${sys.text_of(done.out)}")
+    sys.text_of(done.out).trim()
+}
+
+/// When it isn't, what was asked last and both answers are in `.cache/git-differences`, since a test that fails says no more than where.
+fn Both.equal(b: Both, by_git: str, here: str) needs { Needed } {
+    if by_git == here { return }
+    let folder = std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), ".cache/git-differences")
+    let last = [b.asked[i].clone() for i in b.asked.len() - std.num.min(b.asked.len(), 6)..b.asked.len()]
+    let _ = try sys.make_folders(folder)
+    let _ = try sys.write("$folder/last", std.bytes.of_str("${b.asked.len()} asked, the last ones:\n${std.text.join(last, "\n")}\n\nGit:\n$by_git\n\nin memory:\n$here\n"))
+    assert by_git == "the same as in memory. The differences are in .cache/git-differences"
+}
+
+/// Every file with what it is and has, and where HEAD is.
+fn Side.files(s: Side) -> str needs { Needed } fails { std.sys.IoError } {
+    let folder = "${s.root}/work/1/shop"
+    let all: Vec<str> = []
+    for name in sys.all_in(folder) {
+        if name == ".git" { continue }
+        let it = sys.there("$folder/$name")?
+        let has = match it.kind { .File => "${it.mode & 511} ${sys.read_text("$folder/$name")?}", .Link => sys.read_link("$folder/$name")?, _ => "" }
+        all.push("$name ${it.kind} $has")
+    }
+    all.sort()
+    all.push(sys.read_text("${s.root}/repo.git/worktrees/1/HEAD")?)
+    std.text.join(all, "\n")
+}
+
+/// As Git sees it.
+fn Side.saved(s: Side) -> str needs { Needed } {
+    "${s.git(["ls-files", "-s"], true)}\n${s.git(["status", "--porcelain"], true)}\n${s.git(["for-each-ref"], false)}\n${s.git(["fsck", "--no-dangling", "--no-reflogs"], false)}"
+}
+
+fn Side.new(folder: str, by_git: bool) -> Side needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let s = Side { root: std.path.join(folder, if by_git { "git" } else { "here" }), by_git }
+    sys.make_folders("${s.root}/work/1")?
+    let plain = [(one.0.clone(), one.1.clone()) for one in std.sys.Env.vars() if !one.0.starts_with("GIT_")]
+    let _ = tests.project.ran(sys.Command { words: ["git", "init", "--quiet", "--bare", "--template=", "--initial-branch=main", "${s.root}/repo.git"], variables: plain, folder: "/" })
+    let tree = tests.project.ran(command(s, ["mktree"], false, 1767225600, "")).said().trim()
+    let commit = tests.project.ran(command(s, ["commit-tree", tree], false, 1767225600, "The first\n")).said().trim()
+    let _ = s.git(["update-ref", "refs/heads/main", commit.clone()], false)
+    let _ = s.git(["worktree", "add", "--quiet", "--detach", "${s.root}/work/1/shop", commit], false)
+    assert sys.kind("${s.root}/repo.git/worktrees/shop") == .Folder
+    // and another one, which it reaches as a remote
+    let _ = tests.project.Project.new("${s.root}/project")?
+    tests.project.ssh("${s.root}/ssh", ":")?
+    // as the swarm names it
+    sys.make_folders("${s.root}/repo.git/worktrees")?
+    std.sys.Fs.rename("${s.root}/repo.git/worktrees/shop", "${s.root}/repo.git/worktrees/1")?
+    sys.write("${s.root}/work/1/shop/.git", std.bytes.of_str("gitdir: ${s.root}/repo.git/worktrees/1\n"))?
+    s
+}
+
+fn picked(mut chance: std.rand.Rng, all: [str]) -> str { all[chance.below(all.len())].clone() }
+
+/// Somebody works in the files: both times the same.
+fn Both.changes(mut b: Both, mut chance: std.rand.Rng) needs { Needed } fails { std.sys.IoError } {
+    let (name, way, what) = (picked(mut chance, PATHS), chance.below(12), chance.below(4))
+    if chance.below(12) == 0 { name = sys.text_of([0x64, 0x2F, 0x66, 0xFF]) } // no text
+    for s in [b.git.clone(), b.here.clone()] {
+        let folder = "${s.root}/work/1/shop"
+        let place = "$folder/$name"
+        let around = sys.parts(place).0
+        if sys.kind(around) != .Folder && sys.exists(around) { continue }
+        if way == 0 {
+            sys.remove(place)?
+        } else if way == 1 {
+            sys.make_folders("$folder/empty/one")?
+        } else if way == 2 {
+            sys.write("$folder/.gitignore", std.bytes.of_str(["target/\n", "*.log\n/a\n", "# nothing\n", "d/target\nempty\n"][what]))?
+            sys.change_mode("$folder/.gitignore", 0o644)?
+        } else if way == 3 {
+            if sys.kind(place) != .Folder {
+                sys.remove_file(place)?
+                sys.make_folders(around)?
+                sys.make_link("somewhere $what", place)?
+            }
+        } else if way == 4 {
+            if sys.kind(place) == .File { sys.change_mode(place, 0o755)? }
+        } else if sys.kind(place) == .Nothing || sys.kind(place) == .File {
+            sys.make_folders(around)?
+            let runs = sys.exists(place) && sys.there(place)?.mode & 64 != 0
+            sys.write(place, std.bytes.of_str(if way == 5 { "" } else { "line $what\nand more\n" }))?
+            sys.change_mode(place, if runs { 0o755 } else { 0o644 })? // as most programs make them
+        }
+    }
+}
+
+/// What the owner of the remote does there.
+fn Side.there(s: Side, number: u64, words: Vec<str>, input: str) -> str needs { Needed } {
+    let c = command(s, words, false, 1767225700 + number, input)
+    for one in mut c.variables { if one.0 == "GIT_DIR" { one.1 = "${s.root}/project/.git" } }
+    tests.project.ran(c).said().trim()
+}
+
+/// Main moves on the remote, with or without a tag, and comes here. Or only its files come, into a new repository.
+fn Both.fetches(mut b: Both, mut chance: std.rand.Rng) needs { Needed } fails { std.sys.IoError } {
+    let (way, name, number) = (chance.below(4), picked(mut chance, ["new", "src/more", "a.txt"]), chance.below(1000))
+    for s in [b.git.clone(), b.here.clone()] {
+        if way < 3 {
+            let blob = s.there(number, ["hash-object", "-w", "--stdin"], "number $number")
+            let _ = s.there(number, ["update-index", "--add", "--cacheinfo", "100644,$blob,$name"], "")
+            let commit = s.there(number, ["commit-tree", s.there(number, ["write-tree"], ""), "-p", "refs/heads/main"], "Number $number\n")
+            let _ = s.there(number, ["update-ref", "refs/heads/main", commit], "")
+            if way == 2 { let _ = s.there(number, ["tag", "v$number"], "") }
+        }
+    }
+    if way == 3 {
+        let new = "newest-${b.asked.len()}"
+        for s in [b.git.clone(), b.here.clone()] { sys.make_folders("${s.root}/$new")? }
+        b.git.repo = new.clone()
+        b.here.repo = new
+        let _ = b.asks(["init", "--quiet", "--bare", "--template="], false, "")
+        let _ = b.asks(["fetch", "--quiet", "--depth=1", "--no-tags", "--", "ssh://git@example.com$ROOT/project", "+refs/heads/main:refs/heads/main"], false, "")
+        let _ = b.asks(["log", LOG, "refs/heads/main", "--"], false, "")
+        let _ = b.asks(["ls-tree", "-r", "-z", "--full-tree", "refs/heads/main"], false, "")
+        b.equal(b.git.git(["fsck"], false), b.here.git(["fsck"], false))
+        b.equal(b.git.git(["log", "--format=%H"], false), b.here.git(["log", "--format=%H"], false))
+        b.equal(sys.read_text("${b.git.root}/${b.git.repo}/config")?, sys.read_text("${b.here.root}/${b.here.repo}/config")?)
+        b.git.repo = "repo.git"
+        b.here.repo = "repo.git"
+        return
+    }
+    let _ = b.asks(["fetch", "--quiet", "--", "ssh://git@example.com$ROOT/project", "+refs/heads/main:refs/coming/main"], false, "")
+    b.commits.push(b.git.git(["rev-parse", "--verify", "refs/coming/main"], false))
+    let _ = b.asks(["update-ref", "--stdin"], false, "update refs/remotes/origin/main refs/coming/main\ndelete refs/coming/main\n")
+}
+
+/// A commit, or a name for one that is there.
+fn Both.some(b: Both, mut chance: std.rand.Rng) -> str { if chance.below(4) == 0 { "HEAD" } else { b.commits[b.commits.len() - 1 - chance.below(std.num.min(b.commits.len(), 8))].clone() } }
+
+fn Both.reads(mut b: Both, mut chance: std.rand.Rng) needs { Needed } {
+    let (one, other, ref) = (b.some(mut chance), b.some(mut chance), picked(mut chance, REFS))
+    let words: Vec<str> = match chance.below(20) {
+        0 => ["rev-parse", "--verify", "--quiet", "$ref^{commit}"]
+        1 => ["rev-parse", "--verify", "$one^{tree}"]
+        2 => ["rev-parse", "--verify", "--quiet", "$one:${picked(mut chance, PATHS)}"]
+        3 => ["rev-parse", "--verify", "--quiet", "$ref:d"]
+        4 => ["symbolic-ref", "--quiet", "HEAD"]
+        5 => ["for-each-ref", "--format=%(refname)", "refs/heads/swarm/epic-*", "refs/swarm/"]
+        6 => ["for-each-ref", "--format=%(objectname)", "refs/swarm/kept/1"]
+        7 => ["rev-list", "--count", "--max-count=1", one, "^$other"]
+        8 => ["merge-base", one, other]
+        9 => ["log", LOG, "--first-parent", one, "^$other", "--"]
+        10 => ["log", LOG, one, other, "^refs/heads/main", "--"]
+        11 => ["log", "--reverse", "--no-merges", "--format=%s", one, "^$other", "--"]
+        12 => ["log", "-1", if chance.below(2) == 0 { "--format=%B" } else { "--format=%P" }, one]
+        13 => ["ls-tree", "-r", "-z", "--full-tree", one]
+        14 => ["ls-tree", "-z", "--full-tree", one, "--", ":(top,literal)${picked(mut chance, PATHS)}"]
+        15 => ["diff-tree", "-r", "-z", "--no-renames", "--name-only", one, "$other^{tree}"]
+        16 => ["grep", "-z", "-l", "-a", "-E", "-e", "^>{7,} ([0-9a-f]{40}|swarm/epic-1)", one]
+        17 => ["grep", "-l", "-E", "-e", "filter=lfs", one, "--", ":(top,glob)**/.gitattributes"]
+        18 => ["cat-file", "blob", "$one:${picked(mut chance, PATHS)}"]
+        _ => ["init", "--quiet", "--bare", "--template="]
+    }
+    // they know how it is at HEAD only in the worktree, and `cat-file` is only asked for what is there
+    if words[0] == "cat-file" && b.git.git(["rev-parse", "--verify", "--quiet", words[2].clone()], true).is_empty() { return }
+    let _ = b.asks(words.clone(), words[0] != "init" && words[0] != "for-each-ref", "")
+}
+
+fn Both.writes(mut b: Both, mut chance: std.rand.Rng) needs { Needed } {
+    let (one, other, ref) = (b.some(mut chance), b.some(mut chance), picked(mut chance, REFS))
+    match chance.below(14) {
+        0 | 1 | 2 | 3 => {
+            let _ = b.asks(["add", "--all", "--", ":/"], true, "")
+            let tree = b.asks(["write-tree"], true, "")
+            b.commits_it(mut chance, tree, [one])
+        }
+        4 | 5 | 6 => {
+            let merged = b.asks(["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", one.clone(), other.clone()], true, "").split("\0")
+            if merged.len() == 2 { b.commits_it(mut chance, merged[0], [one, other]) }
+        }
+        7 => { let _ = b.asks(["update-ref", ref, one], true, "") }
+        8 => {
+            let was = b.git.git(["rev-parse", "--verify", "--quiet", ref.clone()], false)
+            let _ = b.asks(["update-ref", ref, one, if was.is_empty() { "0".repeat(40) } else { was }], true, "")
+        }
+        9 => { if !b.git.git(["rev-parse", "--verify", "--quiet", ref.clone()], false).is_empty() { let _ = b.asks(["update-ref", "-d", ref], false, "") } }
+        10 => {
+            let _ = b.asks(["update-ref", "refs/coming/main", one], true, "")
+            let _ = b.asks(["update-ref", "--stdin"], false, "update $ref refs/coming/main\ndelete refs/coming/main\n")
+        }
+        11 => { let _ = b.asks(["update-ref", "--no-deref", "HEAD", "HEAD^{commit}"], true, "") }
+        12 => {
+            if b.git.git(["rev-parse", "--verify", "--quiet", ref.clone()], false).is_empty() { return }
+            let _ = b.asks(["read-tree", "--reset", "-u", "$ref^{tree}"], true, "")
+            let _ = b.asks(["symbolic-ref", "HEAD", ref], true, "")
+        }
+        _ => {
+            let lines = b.git.git(["ls-tree", "-z", "--full-tree", one], true)
+            let _ = b.asks(["mktree", "-z"], false, lines)
+        }
+    }
+}
+
+fn Both.commits_it(mut b: Both, mut chance: std.rand.Rng, tree: str, parents: Vec<str>) needs { Needed } {
+    b.at += chance.below(3)
+    let words: Vec<str> = ["commit-tree", tree.clone()]
+    let its: Vec<str> = []
+    for one in parents {
+        let id = b.git.git(["rev-parse", "--verify", "$one^{commit}"], true)
+        if !its.contains(id) { its.push(id) }
+    }
+    for id in its { words.append_move(["-p", id.clone()]) }
+    let text = ["A change\n", "Two\nlines\n\nand more\n\nSwarm-Ticket: 7\nSwarm-Fix: one\nSwarm-Fix: two\n", "Only a title", "A change\n\nSwarm-Ticket: 8\n\nbut not at the end\n"][chance.below(4)]
+    b.commits.push(b.asks(words, true, text))
+}
+
+fn Both.moves(mut b: Both, mut chance: std.rand.Rng) needs { Needed } {
+    match chance.below(4) {
+        0 => { let _ = b.asks(["checkout", "--quiet", "--force", "--detach", b.some(mut chance)], true, "") }
+        1 => { let _ = b.asks(["clean", "--quiet", "-ffd"], true, "") }
+        2 => { let _ = b.asks(["clean", "--quiet", "-ffdx"], true, "") }
+        _ => { let _ = b.asks(["reset", "--quiet", "--mixed"], true, "") }
+    }
+}
+
+fn same(seed: u64) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    std.r#test.with_temp_dir("same") { folder =>
+        let b = Both { git: Side.new(folder, true)?, here: Side.new(folder, false)?, read: tests.git_memory.Read.new() }
+        b.commits.push(b.git.git(["rev-parse", "refs/heads/main"], false))
+        assert b.commits[0] == b.here.git(["rev-parse", "refs/heads/main"], false)
+        let chance = std.rand.seeded(seed)
+        for i in 0..STEPS {
+            match chance.below(16) {
+                0 => b.fetches(mut chance)?
+                1 | 2 | 3 | 4 | 5 | 6 => b.changes(mut chance)?
+                7 | 8 | 9 => b.reads(mut chance)
+                10 | 11 | 12 => b.writes(mut chance)
+                _ => b.moves(mut chance)
+            }
+            b.equal(b.git.files()?, b.here.files()?)
+            if i % 10 == 9 { b.equal(b.git.saved(), b.here.saved()) }
+        }
+        b.equal(b.git.saved(), b.here.saved())
+        // else nothing would be compared
+        for one in ["rev-parse", "update-ref", "commit-tree", "add", "checkout", "clean", "fetch"] { assert (b.done.get_cloned(one) ?? 0) > (b.left.get_cloned(one) ?? 0) }
+        assert b.done.contains("merge-tree")
+    }?
+}
+
+@tag("slow")
+test "Git in memory does the same as Git" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { for seed in 1..3 { same(seed)? } }
+}
+
+@tag("slow")
+test "Git in memory does the same as Git in other orders" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { for seed in 3..5 { same(seed)? } }
+}

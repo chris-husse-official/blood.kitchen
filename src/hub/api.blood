@@ -1,0 +1,917 @@
+/// All that the swarm asks GitHub, and what its answers mean. `hub.github` decides what to do with them.
+///
+/// A list is always read to its last page. What was read before is asked for again with its ETag: when nothing is new,
+/// that costs nothing of what GitHub allows in an hour. Only a last page that is full is asked for without it, since its
+/// content stays the same when another page follows.
+///
+/// An answer in which something is missing, or that isn't JSON, says nothing: it's `Unreachable`, never an empty list.
+namespace hub.api
+
+pub const ADDRESS: str = "https://api.github.com"
+pub const SIGN_IN: str = "swarmcafe login github"
+pub const NAME: str = "swarm.cafe" // how the swarm calls itself. It says nothing about whose it is
+const NEW: u64 = 10000000000 // ns in which GitHub may still not find a pull request that was opened just before
+const REMEMBERED: u64 = 1000 // answers, the ones used last
+const LOG_END: u64 = 200000 // bytes of a job's log that are kept of its end
+const LOG_SECONDS: u64 = 120
+const DECISION: str = """
+    query($$owner: String!, $$name: String!, $$number: Int!) {
+      repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) { reviewDecision headRefOid } }
+    }
+    """
+// REST has no way to delete a branch only while it's at a certain commit
+const REMOVE: str = """
+    mutation($$repository: ID!, $$name: GitRefname!, $$before: GitObjectID!, $$after: GitObjectID!) {
+      updateRefs(input: {repositoryId: $$repository, refUpdates: [{name: $$name, beforeOid: $$before, afterOid: $$after}]}) {
+        clientMutationId
+      }
+    }
+    """
+const NOTHING: str = "0000000000000000000000000000000000000000"
+const NO_ANSWER: u64 = 304 // to a request with an ETag: nothing is new
+
+/// How GitHub is asked.
+pub struct Where {
+    pub address: str = ADDRESS
+    /// The file with the certificates of all authorities that are trusted.
+    pub authorities: str = ""
+    /// That GitHub may take for one answer.
+    pub seconds: u64 = 15
+    /// Seconds between two writes, as GitHub wants it.
+    pub apart: i64 = 1
+    /// Milliseconds between two looks at what is new. None: as long as `hub.github.pause` says.
+    pub pause: Option<i64> = .None
+    /// The entries of a full page.
+    pub page: u64 = 100
+    /// The command that signs in again.
+    pub sign_in: str = SIGN_IN
+}
+
+/// The tokens for GitHub.
+pub service SignIn {
+    /// For this repository, such as `acme/shop`. It's asked for with every request, since it can end at any time.
+    fn token(there: str) -> str fails { hub.Failed }
+    /// This one was refused, so it isn't given out any more, if there can be another one.
+    fn forget(token: str) -> ()
+    /// What came of a request for this repository. None: there was an answer.
+    fn noted(there: str, wrong: Option<hub.Failed>) -> ()
+}
+
+@derive(Eq, Show)
+pub struct Person { pub login: str, pub bot: bool }
+
+@derive(Eq, Show)
+pub struct Pull {
+    pub number: i64
+    pub title: str
+    pub text: str
+    pub open: bool
+    /// The head: once it's closed, what the branch was then.
+    pub commit: str
+    pub merged_as: Option<str>
+    pub merged_by: Option<str>
+}
+
+/// A comment on the pull request, or on lines of its files.
+@derive(Eq, Show)
+pub struct Said {
+    pub id: i64
+    pub author: Person
+    pub text: str
+    /// GitHub's time, which sorts as it is.
+    pub at: str
+    pub lines: str = ""
+    pub review: Option<i64> = .None
+    /// The first comment under the same lines.
+    pub answers: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Review { pub id: i64, pub author: Person, pub state: str, pub text: str, pub at: str }
+
+@derive(Copy, Eq, Show)
+pub enum State { Running, Passed, Failed }
+
+@derive(Eq, Show)
+pub struct Check {
+    pub id: str
+    pub name: str
+    pub state: State
+    /// None: it's no job of GitHub's own CI.
+    pub suite: Option<i64> = .None
+    pub job: Option<i64> = .None
+    pub says: str = ""
+}
+
+struct Remembered { tag: str, body: str, next: Option<str> }
+
+/// What was heard, of all repositories.
+struct Memory { answers: Map<str, Remembered>, first_asked: Map<str, u64>, wrote: Option<u64> }
+
+pub struct Api { pub where: Where, priv memory: std.sync.Mutex<Memory> }
+
+pub fn Api.new(where: Where) -> Api {
+    Api { where: where.clone(), memory: std.sync.Mutex.new(Memory { answers: Map.new(), first_asked: Map.new(), wrote: .None }) }
+}
+
+/// For tests.
+pub fn Api.begin_again(a: Api) { a.memory.with { mut m => m = Memory { answers: Map.new(), first_asked: Map.new(), wrote: .None } } }
+
+pub fn Api.close(move a: Api) {
+    let Api { memory, .. } = move a
+    let _ = std.sync.Mutex.into_inner(move memory)
+}
+
+// ---- one request ----------------------------------------------------------------------------------------------------
+
+/// What GitHub is asked. `tag`: the ETag of the answer from before.
+pub struct Asked { pub method: str = "GET", pub path: str, pub given: str = "", pub tag: str = "" }
+
+/// Any answer that isn't a refusal, for whoever has the words for `Authorization`, or none.
+pub fn ask(where: Where, authorization: str, what: Asked) -> lite.web.Response needs { lite.web.Web } fails { hub.Failed } {
+    let logs = what.path.ends_with("/logs")
+    let headers: Vec<(str, str)> = [("Accept", "*/*"), ("User-Agent", NAME)]
+    if authorization != "" { headers.push(("Authorization", authorization.clone())) }
+    if what.given != "" { headers.push(("Content-Type", "application/json")) }
+    if what.tag != "" { headers.push(("If-None-Match", what.tag.clone())) }
+    // the next page of a list is a whole address, and nobody else gets our sign-in
+    let whole = !what.path.starts_with("/")
+    if whole && !what.path.starts_with("${where.address}/") { fail odd("page with an address of its own") }
+    let url = if whole { what.path.clone() } else { "${where.address}${what.path}" }
+    let r = lite.web.Request {
+        method: what.method.clone()
+        url
+        headers
+        body: std.bytes.of_str(what.given)
+        authorities: where.authorities.clone()
+        seconds: if logs { LOG_SECONDS } else { where.seconds }
+        keeps: if logs { LOG_END } else { 0 }
+    }
+    let answer = lite.web.Web.ask(r) catch {
+        lite.web.NoAnswer { why, .. } => fail .Unreachable { why: if logs { "GitHub can't give the log of a job now: $why" } else { "GitHub can't be reached: $why" } }
+    }
+    if answer.status < 300 || answer.status == NO_ANSWER && what.tag != "" { return answer }
+    fail meaning(where, answer, logs)
+}
+
+priv fn meaning(where: Where, answer: lite.web.Response, logs: bool) -> hub.Failed {
+    let text = std.text.from_utf8_lossy(answer.body)
+    let said = said_in(parsed(text) ?? std.json.Value.Null)
+    if answer.status >= 500 {
+        return .Unreachable { why: if logs { "GitHub can't give the log of a job now: ${answer.status}" } else { "GitHub has a problem: ${answer.status} $said" } }
+    }
+    let spent = answer.header("retry-after").is_some() || answer.header("x-ratelimit-remaining") == .Some("0") || is_about_a_limit(said)
+    if answer.status == 429 || answer.status == 403 && spent { return .Unreachable { why: "GitHub's limit is reached: $said" } }
+    if answer.status == 401 {
+        return .SignInRefused {
+            why: "GitHub doesn't accept the sign-in any more. Sign in again with `${where.sign_in}`"
+            fix: .Some(where.sign_in.clone())
+            how: .Wrong
+        }
+    }
+    // the logs are kept somewhere else, which has its own words
+    denied(answer.status, if logs && said == NO_REASON { "the log of this job can't be read" } else { said })
+}
+
+pub fn denied(status: u64, said: str) -> hub.Failed { .Refused { why: "GitHub says: $said", status, said: said.clone() } }
+
+priv fn is_about_a_limit(said: str) -> bool { std.text.lower(said).contains("rate limit") }
+
+const NO_REASON: str = "no reason"
+
+/// Also what is behind a mere `Validation Failed`.
+priv fn said_in(there: std.json.Value) -> str {
+    let more: Vec<str> = []
+    if there.get_view("errors") is .Some(errors) {
+        for i in 0..errors.len() {
+            let .Some(one) = errors.at_view(i) else { continue }
+            let its = one.as_str() ?? maybe_text(one, "message") ?? maybe_text(one, "code") ?? ""
+            if its != "" { more.push(its) }
+        }
+    }
+    let parts: Vec<str> = [maybe_text(there, "message") ?? "", std.text.join(more, "; ")]
+    parts.retain { part => part != "" }
+    if parts.is_empty() { NO_REASON } else { std.text.join(parts, ": ") }
+}
+
+// ---- as somebody with a token ---------------------------------------------------------------------------------------
+
+priv fn with_a_token(a: Api, there: str, what: Asked) -> lite.web.Response needs { lite.web.Web, SignIn } fails { hub.Failed } {
+    let answer = tried_twice(a, there, what) catch {
+        e => {
+            SignIn.noted(there, .Some(e.clone()))
+            fail e
+        }
+    }
+    SignIn.noted(there, .None)
+    answer
+}
+
+/// One more try with another token when one is refused, since then nothing has been done there.
+priv fn tried_twice(a: Api, there: str, what: Asked) -> lite.web.Response needs { lite.web.Web, SignIn } fails { hub.Failed } {
+    let token = SignIn.token(there)?
+    ask(a.where, "token $token", what) catch {
+        hub.Failed.SignInRefused { why, fix, how } => {
+            SignIn.forget(token)
+            let another = SignIn.token(there)?
+            if another == token { fail .SignInRefused { why: why.clone(), fix: fix.clone(), how } }
+            ask(a.where, "token $another", what)?
+        }
+        _ => ?
+    }
+}
+
+/// `number`: the pull request that this is about, or 0.
+///
+/// It's asked again for a short while when GitHub doesn't find a new pull request, since then nothing has been done there.
+/// After a restart nobody knows how new it is, so what counts is when it was asked about first.
+priv fn call(a: Api, there: str, number: i64, what: Asked) -> lite.web.Response needs {
+    lite.web.Web, SignIn, std.sys.Clock
+} fails { hub.Failed } {
+    if number == 0 { return with_a_token(a, there, what)? }
+    let first = first_asked(a, there, number)
+    let pause: i64 = 100
+    while true {
+        return with_a_token(a, there, what) catch {
+            hub.Failed.Refused { status: 404, why, said } => {
+                if std.sys.Clock.now() - first >= NEW { fail .Refused { status: 404, why: why.clone(), said: said.clone() } }
+                std.time.sleep(std.time.millis(pause))
+                pause = std.num.min(2 * pause, 1000)
+                continue
+            }
+            _ => ?
+        }
+    }
+    fail hub.refused("") // which is never reached
+}
+
+priv fn first_asked(a: Api, there: str, number: i64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    a.memory.with { mut m => m.first_asked.get_or_insert_with("$there $number") { now } }
+}
+
+/// GitHub wants some time between two writes.
+priv fn wait_to_write(a: Api) needs { std.sys.Clock } {
+    if a.where.apart == 0 { return }
+    let apart = (a.where.apart * 1000000000).to_u64()
+    let now = std.sys.Clock.now()
+    let at = a.memory.with { mut m =>
+        let at = if m.wrote is .Some(last) && last + apart > now { last + apart } else { now }
+        m.wrote = .Some(at)
+        at
+    }
+    if at > now { std.time.sleep(std.time.nanos(at - now)) }
+}
+
+priv fn write(a: Api, there: str, number: i64, method: str, path: str, given: str) -> std.json.Value needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    wait_to_write(a)
+    value_in(call(a, there, number, Asked { method: method.clone(), path: path.clone(), given: given.clone() })?.body)?
+}
+
+/// GitHub answers with nothing where nothing is worth saying.
+pub fn value_in(body: Vec<u8>) -> std.json.Value fails { hub.Failed } {
+    if body.is_empty() { return .Null }
+    parsed(std.text.from_utf8_lossy(body))?
+}
+
+priv fn parsed(text: str) -> std.json.Value fails { hub.Failed } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail .Unreachable { why: "GitHub's answer was cut off" } }
+}
+
+/// The answer, and where its next page is.
+priv fn get(a: Api, there: str, number: i64, path: str) -> (std.json.Value, Option<str>) needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let key = "$there $path"
+    let tag = a.memory.with { mut m => if m.answers.get_view(key) is .Some(known) { known.tag.clone() } else { "" } }
+    let answer = call(a, there, number, Asked { path: path.clone(), tag: tag.clone() })?
+    if answer.status != NO_ANSWER {
+        let body = std.text.from_utf8_lossy(answer.body)
+        let value = parsed(body)?
+        let next = next_in(answer.header("link") ?? "")
+        let now = Remembered { tag: answer.header("etag") ?? "", body, next: next.clone() }
+        a.memory.with { mut m => remember(mut m, key, move now) }
+        return (value, next)
+    }
+    let known = a.memory.with { mut m =>
+        let its = m.answers.shift_remove(key)
+        if its is .Some(one) { remember(mut m, key, Remembered { tag: one.tag.clone(), body: one.body.clone(), next: one.next.clone() }) }
+        its
+    }
+    // another thread can have pushed it out just now
+    let .Some(one) = known else { fail .Unreachable { why: "GitHub's answer has nothing in it" } }
+    (parsed(one.body)?, one.next.clone())
+}
+
+priv fn remember(mut m: Memory, key: str, move what: Remembered) {
+    let _ = m.answers.shift_remove(key)
+    m.answers.insert(key.clone(), move what)
+    while m.answers.len() > REMEMBERED {
+        let oldest = m.answers.keys_view()[0].clone()
+        let _ = m.answers.shift_remove(oldest)
+    }
+}
+
+priv fn next_in(links: str) -> Option<str> {
+    for one in links.split(",") {
+        if !one.contains("rel=\"next\"") { continue }
+        let from = one.find("<") catch { NotFound { .. } => continue }
+        let to = one.find(">") catch { NotFound { .. } => continue }
+        return .Some(one[from + 1..to].clone())
+    }
+    .None
+}
+
+/// All pages. `key`: where the entries are in each, or empty when a page is a list.
+priv fn list(a: Api, there: str, number: i64, path: str, key: str, parameters: Vec<(str, str)>) -> Vec<std.json.Value> needs {
+    lite.web.Web, SignIn, std.sys.Clock
+} fails { hub.Failed } {
+    let url = "$path?per_page=${a.where.page}"
+    for one in parameters {
+        url.push("&${one.0}=")
+        std.enc.push_percent(mut url, one.1, .Form)
+    }
+    let found: Vec<std.json.Value> = []
+    while true {
+        let page = get(a, there, number, url)?
+        let entries = if key == "" { page.0.clone() } else { the(page.0, key)?.clone() }
+        if !entries.is_array() { fail odd("a list") }
+        let size = entries.len()
+        for i in 0..size { if entries.at_view(i) is .Some(one) { found.push(one.to_owned()) } }
+        if page.1 is .Some(next) {
+            url = next.clone()
+            continue
+        }
+        if size >= a.where.page {
+            let last = "$there $url"
+            a.memory.with { mut m => let _ = m.answers.shift_remove(last) }
+        }
+        return found
+    }
+    found
+}
+
+priv fn graphql(a: Api, there: str, number: i64, query: str, variables: Vec<(str, lite.Val)>) -> std.json.Value needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let given = "{\"query\": ${store.json.text(query.trim())}, \"variables\": ${store.json.object(variables)}}"
+    // for another GitHub than the public one, it isn't below the address of the rest
+    let path = if a.where.address.ends_with("/api/v3") { "${a.where.address[0..a.where.address.len() - 7]}/api/graphql" } else { "/graphql" }
+    let first = if number == 0 { 0 } else { first_asked(a, there, number) }
+    let pause: i64 = 100
+    while true {
+        return graphql_once(a, there, path, given) catch {
+            hub.Failed.Refused { status: 404, why, said } => {
+                if number == 0 || std.sys.Clock.now() - first >= NEW { fail .Refused { status: 404, why: why.clone(), said: said.clone() } }
+                std.time.sleep(std.time.millis(pause))
+                pause = std.num.min(2 * pause, 1000)
+                continue
+            }
+            _ => ?
+        }
+    }
+    fail hub.refused("") // which is never reached
+}
+
+/// All of its refusals have the number 200.
+priv fn graphql_once(a: Api, there: str, path: str, given: str) -> std.json.Value needs { lite.web.Web, SignIn } fails { hub.Failed } {
+    let answer = value_in(with_a_token(a, there, Asked { method: "POST", path: path.clone(), given: given.clone() })?.body)?
+    if answer.get_view("errors") is .Some(errors) && errors.len() > 0 {
+        let words: Vec<str> = []
+        let (limit, unknown, missing) = (false, false, false)
+        for i in 0..errors.len() {
+            let .Some(one) = errors.at_view(i) else { continue }
+            let (kind, message) = (maybe_text(one, "type") ?? "", maybe_text(one, "message") ?? "no reason")
+            words.push(message.clone())
+            limit = limit || kind == "RATE_LIMITED" || kind == "RATE_LIMIT" || maybe_text(one, "code") == .Some("graphql_rate_limit") || is_about_a_limit(message)
+            // a refusal has a type, and a mistake in the query a code
+            unknown = unknown || kind == "" && maybe_text(one, "extensions.code").is_none()
+            missing = missing || kind == "NOT_FOUND"
+        }
+        let said = std.text.join(words, "; ")
+        if limit { fail .Unreachable { why: "GitHub's limit is reached: $said" } }
+        if unknown { fail .Unreachable { why: "GitHub has a problem: $said" } }
+        fail denied(if missing { 404 } else { 422 }, said)
+    }
+    // neither what was asked for nor a reason why not
+    let .Some(data) = answer.get_view("data") else { fail .Unreachable { why: "GitHub has a problem: ${said_in(answer)}" } }
+    data.to_owned()
+}
+
+// ---- what is in an answer -------------------------------------------------------------------------------------------
+
+pub fn odd(what: str) -> hub.Failed { .Unreachable { why: "GitHub's answer has no $what" } }
+
+/// Something in it, such as `head.sha`. None: it isn't there, or it's null.
+pub fn in_it(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let now = v.clone()
+    for name in path.split(".") {
+        let .Some(next) = now.get_view(name) else { return .None }
+        now = next.to_owned()
+    }
+    if now.is_null() { .None } else { .Some(now) }
+}
+
+pub fn the(v: std.json.Value, path: str) -> std.json.Value fails { hub.Failed } {
+    let .Some(there) = in_it(v, path) else { fail odd(path) }
+    there
+}
+
+pub fn text(v: std.json.Value, path: str) -> str fails { hub.Failed } {
+    let .Some(there) = the(v, path)?.as_str() else { fail odd(path) }
+    there
+}
+
+pub fn int(v: std.json.Value, path: str) -> i64 fails { hub.Failed } {
+    let .Some(there) = the(v, path)?.as_i64() else { fail odd(path) }
+    there
+}
+
+priv fn flag(v: std.json.Value, path: str) -> bool fails { hub.Failed } {
+    let .Some(there) = the(v, path)?.as_bool() else { fail odd(path) }
+    there
+}
+
+pub fn maybe_text(v: std.json.Value, path: str) -> Option<str> { if in_it(v, path) is .Some(there) { there.as_str() } else { .None } }
+
+priv fn maybe_int(v: std.json.Value, path: str) -> Option<i64> { if in_it(v, path) is .Some(there) { there.as_i64() } else { .None } }
+
+/// None: it's null. When it's missing, the answer isn't whole, and nothing may be made of that.
+priv fn or_null(v: std.json.Value, name: str) -> Option<str> fails { hub.Failed } {
+    if v.get_view(name).is_none() { fail odd(name) }
+    maybe_text(v, name)
+}
+
+/// None: its account is gone.
+priv fn person(v: std.json.Value, path: str) -> Person fails { hub.Failed } {
+    if path != "merged_by" && v.get_view(path).is_none() { fail odd(path) }
+    let .Some(user) = in_it(v, path) else { return Person { login: "", bot: true } }
+    let login = text(user, "login")?
+    Person { bot: maybe_text(user, "type") == .Some("Bot") || login.ends_with("[bot]"), login }
+}
+
+priv fn pull_in(v: std.json.Value) -> Pull fails { hub.Failed } {
+    let merged = flag(v, "merged")?
+    let by = person(v, "merged_by")?.login
+    Pull {
+        number: int(v, "number")?
+        title: text(v, "title")?
+        text: or_null(v, "body")? ?? ""
+        open: text(v, "state")? == "open"
+        commit: text(v, "head.sha")?
+        merged_as: if merged { Option.Some(text(v, "merge_commit_sha")?) } else { .None }
+        merged_by: if merged { Option.Some(if by == "" { "somebody" } else { by }) } else { .None }
+    }
+}
+
+/// `original_line` is where it was when the file has changed since.
+priv fn lines_in(v: std.json.Value) -> str fails { hub.Failed } {
+    let path = text(v, "path")?
+    let last = maybe_int(v, "line") ?? maybe_int(v, "original_line") ?? 0
+    if last == 0 { return path }
+    let first = maybe_int(v, "start_line") ?? maybe_int(v, "original_start_line") ?? last
+    if first == last { "$path:$last" } else { "$path:$first-$last" }
+}
+
+priv fn title(message: str) -> str { message.split("\n")[0].clone() }
+
+/// GitHub itself treats skipped and neutral checks as passed.
+priv fn ended(conclusion: Option<str>) -> State {
+    match conclusion ?? "" {
+        "" => .Running
+        "success" | "neutral" | "skipped" => .Passed
+        _ => .Failed
+    }
+}
+
+priv fn lines_of(v: std.json.Value, names: Vec<str>) -> str {
+    let there: Vec<str> = []
+    for name in names { if maybe_text(v, name) is .Some(part) && part != "" { there.push(part) } }
+    std.text.join(there, "\n")
+}
+
+priv fn check_in(run: std.json.Value) -> Check fails { hub.Failed } {
+    let own = maybe_text(run, "app.slug") == .Some("github-actions")
+    let id = int(run, "id")?
+    Check {
+        id: "run-$id"
+        name: text(run, "name")?
+        state: if text(run, "status")? == "completed" { ended(or_null(run, "conclusion")?) } else { .Running }
+        suite: if own { Option.Some(int(run, "check_suite.id")?) } else { .None }
+        job: if own { Option.Some(id) } else { .None }
+        says: lines_of(run, ["output.title", "output.summary", "details_url"])
+    }
+}
+
+priv fn status_in(v: std.json.Value) -> Check fails { hub.Failed } {
+    let state = match text(v, "state")? {
+        "success" => State.Passed
+        "pending" => State.Running
+        _ => State.Failed
+    }
+    Check { id: "status-${int(v, "id")?}", name: text(v, "context")?, state, says: lines_of(v, ["description", "target_url"]) }
+}
+
+pub fn quoted(name: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, name, .Path)
+    out
+}
+
+// ---- pull requests --------------------------------------------------------------------------------------------------
+
+pub fn Api.pull(a: Api, there: str, number: i64) -> Pull needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    pull_in(get(a, there, number, "/repos/$there/pulls/$number")?.0)?
+}
+
+/// The pull request of this branch: the one that is open, or else the last one.
+pub fn Api.find(a: Api, there: str, branch: str) -> Option<i64> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let best: Option<(bool, i64)> = .None
+    for one in list(a, there, 0, "/repos/$there/pulls", "", [("state", "all"), ("head", "${owner_of(there)}:$branch")])? {
+        if text(one, "head.ref")? != branch { continue }
+        let now = (text(one, "state")? == "open", int(one, "number")?)
+        if best is .Some(before) && (before.0 && !now.0 || before.0 == now.0 && before.1 > now.1) { continue }
+        best = .Some(now)
+    }
+    if best is .Some(it) { .Some(it.1) } else { .None }
+}
+
+pub fn owner_of(there: str) -> str { there.split("/")[0].clone() }
+pub fn name_of(there: str) -> str { there.split("/")[1].clone() }
+
+pub fn Api.create(a: Api, there: str, main: str, branch: str, given: hub.Opening, draft: bool) -> i64 needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let its = "\"title\": ${store.json.text(given.title)}, \"body\": ${store.json.text(given.text)}, \"draft\": $draft"
+    let words = "{\"head\": ${store.json.text(branch)}, \"base\": ${store.json.text(main)}, $its}"
+    int(write(a, there, 0, "POST", "/repos/$there/pulls", words)?, "number")?
+}
+
+/// `title`, `body` or `state`. Gives back what it is then.
+pub fn Api.edit(a: Api, there: str, number: i64, values: Vec<(str, lite.Val)>) -> Pull needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    pull_in(write(a, there, number, "PATCH", "/repos/$there/pulls/$number", store.json.object(values))?)?
+}
+
+/// What main is afterwards. `commit` has to be the head still.
+///
+/// When somebody has merged it already, GitHub answers the same, so `pull` has to say who and what it was.
+pub fn Api.merge(a: Api, there: str, number: i64, commit: str, how: hub.Method, message: Option<str>) -> str needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let given: Vec<(str, lite.Val)> = [("sha", .Text(commit.clone())), ("merge_method", .Text(match how { .Merge => "merge", .Rebase => "rebase", .Squash => "squash" }))]
+    if message is .Some(says) {
+        given.push(("commit_title", .Text(title(says))))
+        given.push(("commit_message", .Text(says[title(says).len()..says.len()].trim())))
+    }
+    text(write(a, there, number, "PUT", "/repos/$there/pulls/$number/merge", store.json.object(given))?, "sha")?
+}
+
+/// What GitHub says about its approvals, and for which commit. None: it needs none.
+pub fn Api.decision(a: Api, there: str, number: i64) -> (Option<str>, str) needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let given: Vec<(str, lite.Val)> = [("owner", .Text(owner_of(there))), ("name", .Text(name_of(there))), ("number", .Int(number))]
+    let its = the(graphql(a, there, number, DECISION, given)?, "repository.pullRequest")?
+    // without the word at all, it's no answer
+    if its.get_view("reviewDecision") is .None { fail odd("reviewDecision") }
+    (or_null(its, "reviewDecision")?, text(its, "headRefOid")?)
+}
+
+// ---- what people say there ------------------------------------------------------------------------------------------
+
+pub fn Api.comments(a: Api, there: str, number: i64) -> Vec<Said> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let out: Vec<Said> = []
+    for one in list(a, there, number, "/repos/$there/issues/$number/comments", "", [])? {
+        out.push(Said { id: int(one, "id")?, author: person(one, "user")?, text: or_null(one, "body")? ?? "", at: text(one, "created_at")? })
+    }
+    out
+}
+
+pub fn Api.on_lines(a: Api, there: str, number: i64) -> Vec<Said> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let out: Vec<Said> = []
+    for one in list(a, there, number, "/repos/$there/pulls/$number/comments", "", [])? {
+        out.push(Said {
+            id: int(one, "id")?
+            author: person(one, "user")?
+            text: or_null(one, "body")? ?? ""
+            at: text(one, "created_at")?
+            lines: lines_in(one)?
+            review: maybe_int(one, "pull_request_review_id")
+            answers: maybe_int(one, "in_reply_to_id")
+        })
+    }
+    out
+}
+
+/// The oldest first, without those that somebody is still writing.
+pub fn Api.reviews(a: Api, there: str, number: i64) -> Vec<Review> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let out: Vec<Review> = []
+    for one in list(a, there, number, "/repos/$there/pulls/$number/reviews", "", [])? {
+        let state = text(one, "state")?
+        if state == "PENDING" { continue }
+        out.push(Review { id: int(one, "id")?, author: person(one, "user")?, state, text: or_null(one, "body")? ?? "", at: text(one, "submitted_at")? })
+    }
+    out
+}
+
+pub fn Api.may_write(a: Api, there: str, login: str) -> bool needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let got = get_uncached(a, there, "/repos/$there/collaborators/${quoted(login)}/permission") catch {
+        hub.Failed.Refused { status: 404, .. } => return false // there is no such account any more
+        _ => ?
+    }
+    let may = text(got, "permission")?
+    may == "admin" || may == "write" // GitHub says `write` for the role `maintain` too
+}
+
+/// Not every answer is worth remembering.
+priv fn get_uncached(a: Api, there: str, path: str) -> std.json.Value needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    parsed(std.text.from_utf8_lossy(call(a, there, 0, Asked { path: path.clone() })?.body))?
+}
+
+pub fn Api.comment(a: Api, there: str, number: i64, says: str) -> i64 needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    int(write(a, there, number, "POST", "/repos/$there/issues/$number/comments", store.json.object([("body", .Text(says.clone()))]))?, "id")?
+}
+
+/// Under the lines that this first comment is about. Somebody can have deleted that, so a 404 is an answer at once.
+pub fn Api.answer(a: Api, there: str, number: i64, first: i64, says: str) -> i64 needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let given = store.json.object([("body", .Text(says.clone()))])
+    int(write(a, there, 0, "POST", "/repos/$there/pulls/$number/comments/$first/replies", given)?, "id")?
+}
+
+pub fn Api.dismiss(a: Api, there: str, number: i64, review: i64, why: str) needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let given = store.json.object([("message", .Text(why.clone())), ("event", .Text("DISMISS"))])
+    let _ = write(a, there, number, "PUT", "/repos/$there/pulls/$number/reviews/$review/dismissals", given)?
+}
+
+pub fn Api.ask_for_review(a: Api, there: str, number: i64, login: str) needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let _ = write(a, there, number, "POST", "/repos/$there/pulls/$number/requested_reviewers", "{\"reviewers\": [${store.json.text(login)}]}")?
+}
+
+// ---- branches and commits -------------------------------------------------------------------------------------------
+
+/// The commit it's at.
+pub fn Api.branch(a: Api, there: str, name: str) -> Option<str> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let got = get(a, there, 0, "/repos/$there/git/ref/heads/${quoted(name)}") catch {
+        hub.Failed.Refused { status: 404, .. } => return .None
+        _ => ?
+    }
+    .Some(text(got.0, "object.sha")?)
+}
+
+/// Only while it's at this commit, which GitHub checks itself. Else it's refused. One that is gone is fine.
+pub fn Api.remove_branch(a: Api, there: str, name: str, commit: str) needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let repository = text(get(a, there, 0, "/repos/$there")?.0, "node_id")?
+    let given: Vec<(str, lite.Val)> = [("repository", .Text(repository)), ("name", .Text("refs/heads/$name")), ("before", .Text(commit.clone())), ("after", .Text(NOTHING))]
+    wait_to_write(a)
+    let _ = graphql(a, there, 0, REMOVE, given) catch {
+        // GitHub refuses it with the same words as when something is wrong there
+        hub.Failed.Unreachable { why } => {
+            let now = a.branch(there, name)?
+            if now == .Some(commit.clone()) { fail .Unreachable { why: why.clone() } }
+            if now.is_some() { fail denied(409, "$name isn't at $commit any more") }
+            return
+        }
+        _ => ?
+    }
+}
+
+pub fn Api.message(a: Api, there: str, commit: str) -> str needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    text(get_uncached(a, there, "/repos/$there/git/commits/$commit")?, "message")?
+}
+
+/// The commits that only `theirs` has, the oldest first: who made each, and its title.
+pub fn Api.added(a: Api, there: str, ours: str, theirs: str) -> Vec<(str, str)> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let out: Vec<(str, str)> = []
+    for one in list(a, there, 0, "/repos/$there/compare/$ours...$theirs", "commits", [])? {
+        let who = if maybe_text(one, "author.login") is .Some(login) { login.clone() } else { text(one, "commit.author.name")? }
+        out.push((who, title(text(one, "commit.message")?)))
+    }
+    out
+}
+
+/// The one who made the branch be at this commit, as far as GitHub knows.
+pub fn Api.who_pushed(a: Api, there: str, branch: str, commit: str) -> Option<str> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let path = "/repos/$there/activity?ref="
+    std.enc.push_percent(mut path, "refs/heads/$branch", .Form)
+    let latest = get(a, there, 0, path)?.0
+    if !latest.is_array() { fail odd("a list") }
+    for i in 0..latest.len() {
+        let .Some(one) = latest.at_view(i) else { continue }
+        if text(one, "after")? != commit { continue }
+        let by = person(one, "actor")?.login
+        return if by == "" { .None } else { .Some(by) }
+    }
+    .None
+}
+
+/// The last one who did this to the pull request since it was opened last, such as `closed` or `head_ref_deleted`. The
+/// latter comes a moment after the former.
+pub fn Api.who_did(a: Api, there: str, number: i64, event: str) -> Option<str> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let all = list(a, there, number, "/repos/$there/issues/$number/events", "", [])?
+    all.reverse()
+    for one in all {
+        let what = text(one, "event")?
+        if what == event {
+            let by = person(one, "actor")?.login
+            return if by == "" { .None } else { .Some(by) }
+        }
+        if what == "reopened" { break }
+    }
+    .None
+}
+
+// ---- the project's CI -----------------------------------------------------------------------------------------------
+
+pub fn Api.checks(a: Api, there: str, commit: str) -> Vec<Check> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let out: Vec<Check> = []
+    for one in list(a, there, 0, "/repos/$there/commits/$commit/check-runs", "check_runs", [("filter", "latest")])? { out.push(check_in(one)?) }
+    // of a status, the first one is the latest
+    for one in list(a, there, 0, "/repos/$there/commits/$commit/status", "statuses", [])? { out.push(status_in(one)?) }
+    out
+}
+
+priv fn runs(a: Api, there: str, commit: str) -> Vec<std.json.Value> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    list(a, there, 0, "/repos/$there/actions/runs", "workflow_runs", [("head_sha", commit.clone())])?
+}
+
+/// Whether a run of GitHub's own CI hasn't ended. It doesn't always show all of its jobs before: one that begins again
+/// shows none for a moment, and a job can come after others.
+pub fn Api.goes_on(a: Api, there: str, commit: str) -> bool needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let all = runs(a, there, commit) catch {
+        hub.Failed.Refused { .. } => return false // it isn't used there
+        _ => ?
+    }
+    for run in all { if text(run, "status")? != "completed" { return true } }
+    false
+}
+
+/// The end of it. Its text is kept somewhere else, where our sign-in has no business, and doesn't come along.
+pub fn Api.log(a: Api, there: str, job: i64) -> str needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    std.text.from_utf8_lossy(call(a, there, 0, Asked { path: "/repos/$there/actions/jobs/$job/logs" })?.body)
+}
+
+/// The failed jobs, in every run that has ended with some. GitHub refuses it while a run goes on.
+///
+/// Gives back which of the `failed` checks run again now, or None when nothing does. A run that goes on can have been
+/// started again before, and the answer was lost, or somebody else has done it. Then its failed checks are of an earlier
+/// attempt, or GitHub shows none of them any more. The latter can also be a run that has nothing to do with the failed
+/// ones, so it only counts when no other one is refused or has to end first. A run that GitHub refuses to start is only an
+/// error when no other one runs again.
+pub fn Api.run_again(a: Api, there: str, commit: str, failed: Vec<Check>) -> Option<Vec<str>> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let again: Vec<str> = []
+    let (started, without_failed, has_to_end) = (false, false, false)
+    let refused: Option<hub.Failed> = .None
+    for one in runs(a, there, commit)? {
+        let (suite, id) = (int(one, "check_suite_id")?, int(one, "id")?)
+        let its = failed.filter { check => check.job.is_some() && check.suite == .Some(suite) }
+        let run = one.clone()
+        let no: Option<hub.Failed> = .None
+        if text(run, "status")? == "completed" {
+            if ended(or_null(run, "conclusion")?) != .Failed { continue }
+            let done = try write(a, there, 0, "POST", "/repos/$there/actions/runs/$id/rerun-failed-jobs", "")
+            match done {
+                .Ok(_) => {
+                    started = true
+                    for check in its { again.push(check.id.clone()) }
+                    continue
+                }
+                .Err(e) => {
+                    if !(e is .Refused { .. }) { fail e.clone() }
+                    no = .Some(e.clone())
+                    run = get_uncached(a, there, "/repos/$there/actions/runs/$id")?
+                }
+            }
+        }
+        let attempt = int(run, "run_attempt")?
+        let goes_on_again = text(run, "status")? != "completed" && attempt > 1
+        if goes_on_again && its.is_empty() {
+            without_failed = true
+            continue
+        }
+        let earlier = false
+        if goes_on_again {
+            for check in its {
+                // in which attempt of its run this job ran
+                if int(get_uncached(a, there, "/repos/$there/actions/jobs/${check.job ?? 0}")?, "run_attempt")? >= attempt { continue }
+                earlier = true
+                again.push(check.id.clone())
+            }
+        }
+        if earlier {
+            started = true
+        } else {
+            if no.is_some() { refused = no.clone() }
+            has_to_end = has_to_end || !its.is_empty()
+        }
+    }
+    if started { return .Some(again) }
+    if refused is .Some(e) { fail e.clone() }
+    if without_failed && !has_to_end { .Some(again) } else { .None }
+}
+
+/// Whether this sign-in may.
+pub fn Api.may_push(a: Api, there: str) -> bool needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let its = get(a, there, 0, "/repos/$there")?.0
+    if in_it(its, "permissions.push") is .Some(may) { may.as_bool() ?? false } else { false }
+}
+
+/// Whether this sign-in may push changes of the project's workflows. None: GitHub doesn't say, as for a token with rights
+/// of its own for each repository.
+pub fn Api.may_change_ci(a: Api, there: str) -> Option<bool> needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let said = call(a, there, 0, Asked { path: "/repos/$there" })?.header("x-oauth-scopes") ?? ""
+    if said == "" { .None } else { .Some(said.split(", ").contains("workflow")) }
+}
+
+// ---- what main requires ---------------------------------------------------------------------------------------------
+
+priv fn protection(a: Api, there: str, main: str) -> std.json.Value needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    get(a, there, 0, "/repos/$there/branches/${quoted(main)}/protection")?.0
+}
+
+/// Something that is another one when the rules may have changed. Again, it costs nothing.
+pub fn Api.rules(a: Api, there: str, main: str) -> str needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let out = ""
+    let rules = try list(a, there, 0, "/repos/$there/rules/branches/${quoted(main)}", "", [])
+    match rules {
+        .Ok(all) => for one in all { out.push(one.encode()) }
+        .Err(e) => if e is .Refused { .. } { out.push("hidden") } else { fail e.clone() }
+    }
+    let its = get(a, there, 0, "/repos/$there/branches/${quoted(main)}")?.0
+    out.push("\n${flag(its, "protected")?}\n")
+    if in_it(its, "protection") is .Some(how) { out.push(how.encode()) }
+    if in_it(its, "protection.enabled") is .Some(on) && on.as_bool() == .Some(true) {
+        // what the branch says about it leaves out the approvals
+        let older = try protection(a, there, main)
+        match older {
+            .Ok(all) => out.push("\n${all.encode()}")
+            .Err(e) => if !(e is .Refused { .. }) { fail e.clone() } // `needs` says so
+        }
+    }
+    out
+}
+
+/// Rulesets and the older branch protection, both together.
+pub fn Api.needs(a: Api, there: str, main: str) -> hub.Needs needs { lite.web.Web, SignIn, std.sys.Clock } fails { hub.Failed } {
+    let repository = get(a, there, 0, "/repos/$there")?.0
+    let methods: Vec<hub.Method> = []
+    let known = true
+    let names: Vec<(hub.Method, str)> = [(.Merge, "allow_merge_commit"), (.Rebase, "allow_rebase_merge"), (.Squash, "allow_squash_merge")]
+    for one in names {
+        let may: Option<bool> = if in_it(repository, one.1) is .Some(it) { it.as_bool() } else { .None }
+        if may.is_none() { known = false }
+        if may ?? true { methods.push(one.0) }
+    }
+    let (approvals, checks, up_to_date, stale) = (0i64, Vec.new<str>(), false, false)
+    let protected = flag(get(a, there, 0, "/repos/$there/branches/${quoted(main)}")?.0, "protected")?
+    let rules: Vec<std.json.Value> = list(a, there, 0, "/repos/$there/rules/branches/${quoted(main)}", "", []) catch {
+        hub.Failed.Refused { .. } => {
+            // such as for a private repository without a paid plan, where nothing can be protected
+            known = known && !protected
+            []
+        }
+        _ => ?
+    }
+    for rule in rules {
+        match text(rule, "type")? {
+            "pull_request" => {
+                approvals = std.num.max(approvals, int(rule, "parameters.required_approving_review_count")?)
+                stale = stale || flag(rule, "parameters.dismiss_stale_reviews_on_push")?
+                let allowed = in_it(rule, "parameters.allowed_merge_methods")
+                if allowed is .Some(these) && these.len() > 0 {
+                    let texts = texts_in(these)?
+                    methods.retain { how => texts.contains(match how { .Merge => "merge", .Rebase => "rebase", .Squash => "squash" }) }
+                }
+            }
+            "required_status_checks" => {
+                let all = the(rule, "parameters.required_status_checks")?
+                if !all.is_array() { fail odd("a list") }
+                for i in 0..all.len() { if all.at_view(i) is .Some(one) { checks.push(text(one, "context")?) } }
+                up_to_date = up_to_date || flag(rule, "parameters.strict_required_status_checks_policy")?
+            }
+            "required_linear_history" => methods.retain { how => how != .Merge }
+            _ => {}
+        }
+    }
+    if protected {
+        let older = try protection(a, there, main)
+        match older {
+            .Ok(its) => {
+                if in_it(its, "required_status_checks") is .Some(tests) {
+                    for name in texts_in(the(tests, "contexts")?)? { checks.push(name.clone()) }
+                    up_to_date = up_to_date || flag(tests, "strict")?
+                }
+                if in_it(its, "required_pull_request_reviews") is .Some(reviews) {
+                    approvals = std.num.max(approvals, maybe_int(reviews, "required_approving_review_count") ?? 0)
+                    stale = stale || flag(reviews, "dismiss_stale_reviews")?
+                }
+                if in_it(its, "required_linear_history.enabled") is .Some(on) && on.as_bool() == .Some(true) { methods.retain { how => how != .Merge } }
+            }
+            // else GitHub hides it, sometimes with a 404 too
+            .Err(e) => if e is .Refused { said, .. } { known = known && said == "Branch not protected" } else { fail e.clone() }
+        }
+    }
+    let once: Vec<str> = []
+    for name in checks { if !once.contains(name) { once.push(name.clone()) } }
+    hub.Needs { approvals, checks: once, up_to_date, stale_dismissed: stale, methods, known }
+}
+
+priv fn texts_in(v: std.json.Value) -> Vec<str> fails { hub.Failed } {
+    if !v.is_array() { fail odd("a list") }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(one) = v.at_view(i) else { continue }
+        let .Some(word) = one.as_str() else { fail odd("a word") }
+        out.push(word)
+    }
+    out
+}

@@ -1,0 +1,349 @@
+/// Agents on a whole swarm: what they are told over several runs, what they can't hand in, and what happens when the swarm
+/// itself can't do something.
+namespace tests.whole_agents
+
+const HAND_IN: str = tests.under.HAND_IN
+const APPROVE: str = tests.under.APPROVE
+const HOLD: str = tests.under.HOLD
+const LATE: str = "docs/design/late.md"
+const TRIGGER: str = "CREATE TRIGGER breaks BEFORE INSERT ON"
+const WHY: str = "BEGIN SELECT RAISE(ABORT, 'no such thing'); END;"
+
+bundle Needed = { tests.under.Needed }
+
+priv fn has(text: str, words: Vec<str>) needs { std.test.Asserts } { for one in words { if !text.contains(one) { std.test.assert_eq_str("what is missing", text, one) } } }
+
+/// Changes the swarm's database beside it.
+priv fn in_database(u: tests.under.Under, sql: str) needs { Needed } {
+    let db = lite.open(u.t.home.database()) ?? return u.t.has_failed("the database can't be opened")
+    defer db.close()
+    db.waits(10000)
+    db.script(sql) catch { lite.Refused { why, .. } => u.t.has_failed(why) }
+}
+
+/// Here the swarm has to say that it has a bug, which no test may leave behind (`Under.runs`).
+priv fn was_right(u: tests.under.Under) needs { Needed } {
+    for name in u.all("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'refusal'") { in_database(u, "DROP TRIGGER \"$name\"") }
+    in_database(u, "DELETE FROM refusal")
+    let others = u.t.said().filter { line => !line.contains("has a bug") }
+    sys.write("${u.t.root}/said", std.bytes.of_str("${std.text.join(others, "\n")}\n")) ?? ()
+}
+
+/// Somebody else's work comes into the epic, which says something else in this file.
+priv fn another(u: tests.under.Under, epic: i64, file: str) needs { Needed } {
+    let _ = u.shell("""
+        git read-tree swarm/epic-$epic
+        blob=$$(echo another | git hash-object -w --stdin)
+        git update-index --add --cacheinfo 100644,$$blob,$file
+        git update-ref refs/heads/swarm/epic-$epic $$(git commit-tree $$(git write-tree) -p swarm/epic-$epic -m Another)
+        """)
+}
+
+/// Something that the agent left running writes a file right after the swarm looked for such files.
+priv fn hands_in_too_late(u: tests.under.Under, writes: str, name: str, refused: str) needs { Needed } {
+    let epic = u.epic(["echo one > one.txt\n$HAND_IN\n$HAND_IN\nrm -rf late $LATE\n$HAND_IN"])
+    let task = u.tasks(epic)[0]
+    u.t.at("gate runs", "cd '${std.path.join(u.t.home.worktrees(), "$epic/shop")}'\n$writes")
+    u.until_done([task])
+    let parts = u.heard(task).split("$$ $HAND_IN\n")
+    assert parts.len() == 4
+    has(parts[1], ["These files changed while check ran", "- $name"])
+    has(parts[2], ["Nothing is handed in yet", refused.clone()])
+    has(parts[3], ["It's handed in"])
+    assert u.results(task, "commit").len() == 1
+    for file in u.files(u.commit_of(task)) { assert !file.contains("late") }
+}
+
+@tag("slow")
+test "only what was looked at is handed in: a protected file" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            hands_in_too_late(u, "echo late > $LATE", LATE, "$LATE is protected")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "only what was looked at is handed in: conflict marks" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            hands_in_too_late(u, "mkdir late; echo '>>>>>>> swarm/epic-1' > late/a.txt", "late/a.txt", "late/a.txt still has conflict marks")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "only what was looked at is handed in: a nested repository" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            hands_in_too_late(u, "git init -q late; cd late; echo a > a.txt; git add a.txt; git -c user.name=bob -c user.email=bob@example.com commit -qm a", "late", "late/.git is a Git repository inside the project")
+        }
+        u.close()
+    }? } }
+}
+
+/// Its review finds something, it asks, it forgets, and meanwhile somebody else's work comes in.
+@tag("slow")
+test "what the coder is told, run after run" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let coder = "echo one > a.txt\n$HAND_IN\nnext run\necho > bad\n$HAND_IN\nrm bad\nswarm ask owner 'Which colour?'\nnext run\necho two > a.txt\nnext run\nswarm check\necho solved > a.txt\n$HAND_IN"
+            let epic = u.epic_of([[("coder", coder), ("dev_lead", "${tests.under.finds("It has no colour", "a.txt", "Give it one")}\nnext run\n$APPROVE")]])
+            let task = u.tasks(epic)[0]
+            u.until() { u.state(task) == "blocked" && u.ends(task) == ["handed_in", "asked"] }
+            u.until_quiet()
+            another(u, epic, "a.txt")
+            u.you("#$task", "Blue")
+            u.until() { u.ends(task).len() == 3 && u.ends(task)[2] == "failed" }
+            u.until_quiet()
+            u.moves_clock(1)
+            u.until_done([task])
+
+            let told = [tests.under.asked_in(one)[0].clone() for one in u.files_of(task, "coder")]
+            assert told.len() == 4
+            has(told[0], ["You are Ada, a coder", "`swarm hand-in --message"])
+            for one in told { has(one, ["# Task $task: Task 0", "What to build", "## It's part of story 2: A story\n\nWhat it does", "- Rule 1: It works"]) }
+            for one in ["came back", "Somebody has worked", "failed last"] { assert !told[0].contains(one) }
+            has(told[1], ["- It has no colour\n  Where: a.txt\n  What would fix it: Give it one"])
+            assert !told[1].contains("Somebody has worked") // what was handed in needs no note
+            has(told[2], [
+                "The coder asked the owner: Which colour?\n\nThe owner answered: Blue", "## What failed last\n\n    checking\n    bad is there"
+                "- It has no colour", "before anything was handed in: it asked the owner: Which colour?"
+            ])
+            has(told[3], ["before anything was handed in: it stopped without handing in"])
+            let conflicts = told[2].split("## Conflicts")[1].split("## ")[0].clone()
+            has(conflicts, ["- a.txt", "Where a file has conflict marks, both sides are between them.", "A file without marks", "binary, or changed on one side and deleted on the"])
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a conflict that isn't solved is refused, and then it's solved" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic(["echo one > a.txt\nswarm ask owner Well\nnext run\n$HAND_IN\necho both > a.txt\n$HAND_IN"])
+            let task = u.tasks(epic)[0]
+            u.until() { u.ends(task) == ["asked"] }
+            u.until_quiet()
+            another(u, epic, "a.txt")
+            u.you("#$task", "Go on")
+            u.until_done([task])
+            has(u.heard(task), ["a.txt still has conflict marks", "It's handed in"])
+            assert u.git(["show", "swarm/epic-$epic:a.txt"]) == "both"
+        }
+        u.close()
+    }? } }
+}
+
+// ---- its commands ---------------------------------------------------------------------------------------------------
+
+/// Nothing in a request could name another run, and each has a container of its own.
+@tag("slow")
+test "a run only acts for itself" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Bob"] })?
+        u.runs() {
+            let first = u.epic(["echo a > first\n$HOLD\nswarm ticket\n$HAND_IN --ticket 3 --run 1\n$HAND_IN"])
+            let second = u.epic(["echo b > second\n$HOLD\nswarm ticket\n$HAND_IN --ticket 3 --run 1\n$HAND_IN"])
+            let tasks: Vec<i64> = [u.tasks(first)[0], u.tasks(second)[0]]
+            u.until() { u.begun("first") == 1 && u.begun("second") == 1 }
+            let there = tests.local.there(u.docker())
+            assert there.contains("coder-1") && there.contains("coder-2")
+            for one in there { assert sys.exists(std.path.join(u.t.home.agents(), "$one/swarm")) }
+            u.lets_go()
+            u.until_done(tasks)
+            for task in tasks {
+                has(u.heard(task), ["# Task $task: ", "'--ticket' isn't known here"])
+                assert u.results(task, "commit").len() == 1
+            }
+            let runs = ["run-${one}" for one in u.all("SELECT id FROM run WHERE ticket IN (${tasks[0]}, ${tasks[1]}) AND role <> 'swarm'")]
+            assert runs.len() == 6 // a coder and two reviewers for each
+            for one in runs { assert tests.local.jobs(u.docker()).filter({ job => job.split(" ")[1] == one }).len() == 1 }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "only tickets of its epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let large = "9223372036854775808"
+            let other = u.epic(["true"])
+            u.cancels(other)
+            let epic = u.epic(["swarm ticket 4\nswarm ticket 5\nswarm ticket 1\nswarm ticket 3\nswarm ticket 99\nswarm ticket x\nswarm ticket $large\nswarm note $large Hello"])
+            assert epic == 4
+            let task = u.tasks(epic)[0]
+            u.until() { u.ends(task) == ["failed"] }
+            let said = u.heard(task)
+            has(said, ["# Epic 4: An epic", "- 5: A story (in progress)", "# Story 5: A story", "there is no ticket $large in your epic"])
+            for number in [1i64, 3, 99] { has(said, ["There is no ticket $number in your epic."]) }
+            assert said.split("Use `swarm ticket`").len() == 3 && u.all("SELECT * FROM note").is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+// ---- when the swarm can't do something ------------------------------------------------------------------------------
+
+/// Nobody knows then what is done and what isn't, so the next run begins from what is saved.
+@tag("slow")
+test "a command that breaks is answered and ends the run" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            in_database(u, "$TRIGGER note $WHY")
+            let task = u.task("swarm note Hello; echo one > one\n$HAND_IN\nnext run\nswarm note Hello\n$HAND_IN")
+            u.until() { u.ends(task) == ["failed"] }
+            has(u.heard(task), ["The swarm couldn't do that, so this run is over: ", "no such thing"])
+            assert u.results(task, "commit").is_empty()
+            was_right(u)
+            in_database(u, "DROP TRIGGER breaks")
+            u.until_quiet()
+            u.moves_clock(1)
+            u.until_done([task])
+            assert u.ends(task) == ["failed", "handed_in"] && u.all("SELECT text FROM note") == ["Hello"]
+        }
+        u.close()
+    }? } }
+}
+
+/// Else the same merge would begin again at once, and without an end.
+@tag("slow")
+test "an unknown error in a merge is a failed try" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            in_database(u, "$TRIGGER result WHEN NEW.kind = 'merge' $WHY")
+            let task = u.task("echo one > one\n$HAND_IN")
+            u.until() { !u.results(task, "failure").is_empty() }
+            u.until_quiet()
+            let failed = u.results(task, "failure")
+            assert failed.len() == 1 && u.state(task) == "release"
+            has(failed[0], ["swarm.cafe has a bug: ", "no such thing"])
+            assert u.said("task $task: the merge failed, swarm.cafe has a bug: ").len() == 1
+            in_database(u, "DROP TRIGGER breaks")
+            was_right(u)
+            u.moves_clock(1)
+            u.until_done([task])
+            assert u.results(task, "failure").len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+// ---- in the chat ----------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "what comes while a session starts is in its request" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "Hello?")
+            u.until_quiet()
+            let thread = u.thread()
+            let says = "swarm message $thread 'Slow as well'"
+            u.you("#dev", "@quinn is it slow?\n\n${tests.detours.does("$HOLD\n$says || $says\nswarm message {here} Yes")}")
+            u.until_held()
+            u.stays_at("session taken")
+            u.you(thread, "@ada and now?")
+            u.looks_while() {
+                u.lets_go()
+                tests.suites.until({ => u.said_at(thread).contains("Quinn|Slow as well") })
+            }
+            u.until_quiet()
+            let its = u.sessions("Ada")[0]
+            has(u.told_in(its)[0], ["and now?", "Slow as well"])
+            assert !u.heard_in(its).contains("Nothing is sent yet") && u.said_at(thread).contains("Ada|Fine")
+        }
+        u.close()
+    }? } }
+}
+
+/// After three such sessions you're told why, and something new tries it again.
+@tag("slow")
+test "[R5.5-4] who has to answer and doesn't is reminded once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "@ada how is it going?\n\n${tests.detours.does("true\nnext run\ntrue\nnext run\ntrue\nnext run\nswarm message {here} Well")}")
+            let ends = "SELECT how FROM run WHERE chat = 'session' AND employee = 'Ada' ORDER BY id"
+            for tries in 1u64..4u64 {
+                u.until_quiet()
+                assert u.all(ends) == ["failed" for _ in 0..tries]
+                assert tries == 3 || u.said("for you: ").is_empty()
+                u.moves_clock(6)
+            }
+            u.until_quiet()
+            assert u.all(ends).len() == 3
+            let message = u.thread()
+            let told = u.told_in(u.sessions("Ada")[0])
+            assert told.len() == 2
+            has(told[1], ["message $message", "swarm message"])
+            let said = u.said("for you: ")
+            assert said.len() == 1
+            has(std.text.join(u.t.said(), "\n"), ["Ada couldn't answer", "without an answer", "how is it going?", "swarmcafe chat --project shop write $message \"@ada "])
+            u.you("#general", "@ada hello?")
+            u.until_quiet()
+            assert u.all(ends) == ["failed", "failed", "failed", "handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+/// Nobody can write to it any more, so there is nothing that you could do.
+@tag("slow")
+test "an employee that failed to answer and left the team" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#dev", "@ada how is it going?\n\n${tests.detours.does("true")}")
+            u.tries_again()
+            u.until_quiet()
+            let db = lite.open_to_read(u.t.home.database()) ?? return u.t.has_failed("the database can't be opened")
+            defer db.close()
+            for (name, many) in [("Ada", 1u64), ("Dev", 0u64)] {
+                let told = core.told.told(db, Set.new(), "", core.Staff { tags: .Some([(name.clone(), "somebody")]) }, []) ?? return u.t.has_failed("it can't be read")
+                assert told.len() == many
+            }
+        }
+        u.close()
+    }? } }
+}
+
+/// It's told in `#help` and not in the project's chat, with when it's over. Then the work goes on.
+@tag("slow")
+test "[R11.2-2] a usage limit is told with when it is over" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let now = std.sys.Clock.wall().ns / 1000000000
+            let at = now + 7200
+            let limit = "fail {\"code\": -32003, \"message\": \"Quota exceeded\", \"data\": {\"resetsAt\": \"${std.time.format_rfc3339(std.time.Timestamp { ns: at * 1000000000 })}\"}}"
+            let task = u.task("echo one > one\n$limit\n$HAND_IN")
+            u.until() { u.ends(task) == ["interrupted"] }
+            u.until_quiet()
+            let told = u.t.told()
+            assert told.len() == 1
+            let (day, today) = (u.shell("date -d @$at +%Y-%m-%d"), u.shell("date -d @$now +%Y-%m-%d"))
+            let until = u.shell("date -d @$at '+${if day == today { "%H:%M" } else { "%Y-%m-%d %H:%M" }}'")
+            has(told[0], ["The account for scripted is used up", "when the limit resets, at $until."])
+            assert std.text.join(u.t.said(), "\n").contains("for you: ${told[0]}")
+            u.you("#general", "Hello") // now something else waits too, which is no news
+            u.until_quiet()
+            assert u.t.told() == told && u.said_at("#general") == ["human|Hello"]
+            u.moves_clock(121)
+            u.until_done([task])
+        }
+        u.close()
+    }? } }
+}

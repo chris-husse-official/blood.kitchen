@@ -1,0 +1,342 @@
+/// Whether repositories can become a project. Most of it is asked of remotes that a test makes up, a few tests ask real ones
+/// on this machine, and GitHub is the one in memory.
+namespace tests.adding
+
+const SHOP: str = "https://github.com/acme/shop"
+const LINK: str = "https://github.com/apps/swarm-cafe-1a2b/installations/new"
+const LIBRARY: str = "ssh://git@example.com/library.git"
+
+/// What a remote says. `branches`: its first one is the default one.
+pub struct Says {
+    pub branches: str = "main"
+    pub has_default: bool = true
+    pub wrong: str = ""
+    pub refuses_push: str = ""
+}
+
+/// All remotes say the same.
+pub layer projects.adding.Reach.Says(says: Says): projects.adding.Reach {
+    fn branches(_address: str) -> Vec<(str, str)> fails { repo.Failed } { said(says)? }
+    fn may_push(_address: str) -> Option<str> fails { repo.Failed } { if says.refuses_push == "" { .None } else { .Some(says.refuses_push.clone()) } }
+    fn needs(_address: str, _branch: str) -> Option<hub.Needs> fails { repo.Failed } { .None }
+}
+
+priv fn said(says: Says) -> Vec<(str, str)> fails { repo.Failed } {
+    if says.wrong != "" { fail .Unreachable { why: says.wrong.clone() } }
+    let all = [(name.clone(), repo.NOTHING) for name in says.branches.split(" ") if name != ""]
+    if says.has_default && !all.is_empty() { all.push((projects.adding.HEAD, all[0].0.clone())) }
+    all
+}
+
+priv fn asked(all: Vec<(str, str)>) -> Vec<projects.adding.Asked> {
+    [projects.adding.Asked { address: one.0.clone(), branch: if one.1 == "" { .None } else { .Some(one.1.clone()) } } for one in all]
+}
+
+/// Each repository with its name and branch, or why not.
+priv fn tried(all: Vec<(str, str)>, known: Vec<projects.adding.Known>) -> str needs { projects.adding.Reach } {
+    try {
+        let found = projects.adding.try_out(asked(all), known)?
+        std.text.join(["${one.name} ${one.address} ${one.branch}" for one in found.repositories], "\n")
+    } catch { no => no.said() }
+}
+
+priv fn alone(address: str) -> str { provide { projects.adding.Reach.Says(Says {}) } { tried([(address.clone(), "")], []) } }
+
+priv fn there(name: str, repositories: Vec<(str, str)>) -> projects.adding.Known { projects.adding.Known { project: name.clone(), repositories: repositories.clone() } }
+
+test "what is required in words" {
+    let cases = [
+        (0i64, "", false, true, "Before a merge, main of {} requires neither approvals nor checks.")
+        (1, "lint", false, true, "Before a merge, main of {} requires 1 approval and the check lint.")
+        (0, "", true, true, "Before a merge, main of {} requires that it's up to date with the branch.")
+        (0, "", false, false, "This sign-in can't see all that main of {} requires before a merge.")
+        (2, "", false, false, "This sign-in can't see all that main of {} requires before a merge. It sees: 2 approvals.")
+        (0, "lint test unit", false, true, "Before a merge, main of {} requires the checks lint, test and unit.")
+    ]
+    let shop = projects.settings.Repository { name: "shop", address: "git@example.com:shop.git", branch: "main", merge: .Rebase }
+    let other = projects.settings.Repository { name: "other", address: "git@example.com:other.git", branch: "main", merge: .Rebase }
+    for one in cases {
+        let checks = [name.clone() for name in one.1.split(" ") if name != ""]
+        let needs = hub.Needs { approvals: one.0, checks, up_to_date: one.2, stale_dismissed: false, methods: [.Rebase], known: one.3 }
+        let both = projects.adding.CanBeAdded { repositories: [shop.clone(), other.clone()], required: [.Some(needs), .None] }
+        assert both.requirements() == one.4.replace("{}", shop.address)
+    }
+}
+
+test "two repositories with the same name" {
+    // and `gates` is what an epic's folder has beside them
+    provide { projects.adding.Reach.Says(Says {}) } {
+        let all: Vec<(str, str)> = [("git@example.com:shop", ""), ("git@example.com:other/shop.git/", ""), ("ssh://example.com/srv/gates", "")]
+        assert [std.text.splitn(line, " ", 2)[0].clone() for line in tried(all, []).split("\n")] == ["shop", "shop-2", "gates-2"]
+    }
+    for one in [("https://example.com/Web%20Shop.git", "web-shop"), ("git@example.com:Ü", "repository"), ("https://example.com/a/__x__", "x")] {
+        assert projects.adding.name_of(one.0, []) == one.1
+    }
+}
+
+test "[R9.3-5] a folder, and a password in an address" {
+    for address in ["/srv/shop", "./shop", "../shop.git", "~/shop", "shop", "file:///srv/shop", "FILE:///srv/shop"] {
+        assert alone(address).contains("a local folder can't be a project. Push it to a remote")
+    }
+    assert alone("./shop").starts_with("./shop: ")
+    for address in ["https://me:s3cret@example.com/shop", "https://s3cret@example.com/shop", "ssh://me:s3cret@example.com/x"] {
+        let said = alone(address)
+        assert said.contains("leave the password out") && !said.contains("s3cret") && said.contains("example.com") // it's never repeated
+    }
+}
+
+test "[R9.3-5] the same repositories twice" {
+    // the order doesn't matter, and neither does how an address is written
+    let known: Vec<projects.adding.Known> = [there("shop", [(SHOP, "main"), (LIBRARY, "stable")])]
+    let again: Vec<(str, str)> = [("ssh://git@example.com/library", "stable"), ("git@github.com:Acme/Shop.git", "main")]
+    provide { projects.adding.Reach.Says(Says { wrong: "nobody is asked" }) } {
+        assert tried(again, known).contains("it's there already as shop")
+        assert tried(again, [projects.adding.Known { archived: true, ..known[0].clone() }]).contains("shop is archived, unarchive it")
+        assert tried(again, [projects.adding.Known { deleting: true, ..known[0].clone() }]).contains("which is being deleted. Add it again")
+    }
+    provide { projects.adding.Reach.Says(Says { branches: "main stable" }) } {
+        // the one with the branch that it has by itself
+        assert tried([(LIBRARY, "")], [there("shop", [(LIBRARY, "main")])]).contains("it's there already as shop")
+        // one repository can be in two projects, such as a shared library, or the same one with another branch
+        let both: Vec<projects.adding.Known> = [there("shop", [(SHOP, "main"), (LIBRARY, "main")])]
+        assert tried([(LIBRARY, "")], both) == "library $LIBRARY main"
+        assert tried([(LIBRARY, "stable"), (SHOP, "main")], both) == "library $LIBRARY stable\nshop $SHOP main"
+        assert tried([(LIBRARY, ""), (LIBRARY, "main")], []).contains("the branch main of it was given twice")
+    }
+}
+
+test "[R9.3-5] what a remote lacks" {
+    let cases = [
+        (Says { branches: "" }, "", "it has no commit yet. Push one first")
+        (Says { branches: "" }, "main", "it has no commit yet. Push one first")
+        (Says { has_default: false }, "", "it names no default branch. Say which one the swarm works for")
+        (Says {}, "develop", "there is no branch develop. Give one that is there")
+        (Says { wrong: "it\n  isn't there" }, "", "it; isn't there")
+        (Says { refuses_push: "you can read it, but not push" }, "", "you can read it, but not push")
+    ]
+    for one in cases {
+        provide { projects.adding.Reach.Says(one.0) } { assert tried([(LIBRARY, one.1.clone())], []) == "$LIBRARY: ${one.2}" }
+    }
+    // one refused repository refuses all
+    provide { projects.adding.Reach.Says(Says {}) } {
+        let both = [("git@example.com:shop.git", ""), (LIBRARY, "develop")].to_vec()
+        assert tried(both, []) == "$LIBRARY: there is no branch develop. Give one that is there"
+    }
+}
+
+// ---- on GitHub ------------------------------------------------------------------------------------------------------
+
+/// Git finds one branch there. All else is asked on the GitHub in memory.
+layer projects.adding.Reach.Half: projects.adding.Reach needs { projects.adding.Online } {
+    let there: projects.adding.Network = full_pages()
+    fn branches(_address: str) -> Vec<(str, str)> fails { repo.Failed } { said(Says {})? }
+    fn may_push(address: str) -> Option<str> fails { repo.Failed } { there.may_push(address)? }
+    fn needs(address: str, branch: str) -> Option<hub.Needs> fails { repo.Failed } { there.needs(address, branch)? }
+}
+
+priv fn full_pages() -> projects.adding.Network { projects.adding.Network { github: hub.api.Where { page: 100, ..tests.hub_token.where_it_is() } } }
+
+bundle OnGitHub = { tests.hub_token.There, tests.hub_token.Shares, sys.Machine, lite.Sqlite, repo.Usual }
+
+priv fn on_github(address: str) -> str needs { projects.adding.Online } {
+    provide { projects.adding.Reach.Half } {
+        try {
+            let found = projects.adding.try_out(asked([(address.clone(), "")]), [])?
+            "${found.repositories[0].name} ${found.repositories[0].branch} ${found.requirements()}"
+        } catch { no => "${no.said()} (${no.how ?? ""})" }
+    }
+}
+
+test "one on github" {
+    provide { OnGitHub } {
+        tests.hub_token.as_account("a-token")
+        tests.hub_fake.tell() { mut f => f.required_approvals = 2 }
+        assert on_github("git@github.com:acme/shop.git") == "shop main Before a merge, main of git@github.com:acme/shop.git requires 2 approvals."
+        tests.hub_said.same_asked("projects/adding/one_on_github")?
+    }
+}
+
+@tag("slow")
+test "[R9.1-9] what github lacks" {
+    provide { OnGitHub } {
+        assert on_github(SHOP).contains("Run `swarmcafe login github --namespace shop`")
+        let _ = tests.hub_token.as_app("acme")?
+        let other = on_github("https://github.com/globex/library")
+        assert other.contains("there is no sign-in for what globex has on GitHub") && other.contains("Run `swarmcafe login github globex/library --namespace shop`")
+        let said = on_github(SHOP)
+        assert said.contains("isn't installed for acme/shop") && said.ends_with("($LINK)") && said.split(LINK).len() == 3
+    }
+    provide { OnGitHub } {
+        tests.hub_token.as_account("a-token")
+        tests.hub_fake.tell() { mut f => f.methods = ["merge"] }
+        let said = on_github(SHOP)
+        assert said.contains("GitHub allows neither rebase nor squash merging for main")
+        assert said.contains("Turn on \"Allow rebase merging\" at https://github.com/acme/shop/settings")
+        tests.hub_fake.tell() { mut f => f.person(f.me, "read") }
+        assert on_github(SHOP).contains("your account on GitHub may not write to acme/shop")
+    }
+}
+
+// ---- real remotes ---------------------------------------------------------------------------------------------------
+
+/// Over SSH, whose stand-in runs what it's asked for on this machine. `limit`: in milliseconds.
+priv fn over_ssh(limit: u64, all: Vec<(str, str)>) -> str needs { projects.adding.Online } {
+    let network = projects.adding.Network { github: tests.hub_token.where_it_is(), limit }
+    provide { projects.adding.Reach.Online(network) } { tried(all, []) }
+}
+
+bundle Real = { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, tests.hub_token.Signs, tests.hub_token.Shares }
+
+@tag("slow")
+test "[R9.3-5] repositories on their remotes" {
+    provide { Real } {
+        std.r#test.with_temp_dir("adding") { folder =>
+            // without a branch, it's the one that the remote has as its default
+            let shop = tests.project.Project.new("$folder/Web Shop")?
+            let library = tests.project.Project.new("$folder/library")?
+            let _ = library.git(["branch", "stable"])
+            let _ = shop.git(["checkout", "--quiet", "-b", "develop"])
+            let before = shop.git(["for-each-ref"])
+            sys.make_folders("$folder/temporary")?
+            tests.project.ssh("$folder/ssh", ":")?
+            let variables = tests.project.before_others("$folder/ssh").set("TMPDIR", "$folder/temporary")?
+            provide { std.sys.Env.Overlay(move variables) } {
+                let at = "ssh://git@example.com$folder"
+                let all: Vec<(str, str)> = [("$at/Web Shop", ""), ("$at/library/.git", "stable")]
+                assert over_ssh(30000, all) == "web-shop $at/Web Shop develop\nlibrary $at/library/.git stable"
+                assert shop.git(["for-each-ref"]) == before // pushing was only tried
+                assert sys.names_in("$folder/temporary")?.is_empty()
+                assert over_ssh(30000, [("$at/nothing", "")]).contains("nothing")
+                assert std.sys.Fs.read_text("$folder/ssh/ssh-log")?.lines().all({ line => line.contains("BatchMode=yes") })
+            }
+            tests.project.ssh("$folder/slow", "sleep 5")?
+            provide { std.sys.Env.Overlay(tests.project.before_others("$folder/slow")) } {
+                let begun = std.sys.Clock.now()
+                assert over_ssh(500, [("ssh://git@example.com$folder/library", "")]).contains("it didn't answer within 0.5 seconds")
+                assert std.sys.Clock.now() - begun < 3000000000
+            }
+            tests.project.ssh("$folder/no", "echo 'git@example.com: Permission denied (publickey).' >&2; exit 255")?
+            provide { std.sys.Env.Overlay(tests.project.before_others("$folder/no")) } {
+                let said = over_ssh(30000, [("git@example.com:shop.git", "")])
+                assert said.contains("example.com doesn't let this machine in: git@example.com: Permission denied (publickey)")
+                assert said.contains("`git ls-remote git@example.com:shop.git` has to work in a terminal of this machine")
+            }
+            assert over_ssh(30000, [("git://127.0.0.1:9/shop.git", "")]).contains("git://127.0.0.1:9/shop.git: 127.0.0.1 can't be reached: ")
+        }?
+    }
+}
+
+/// The same programs as in `PATH`, but not this one.
+priv fn all_but(name: str, there: str) needs { projects.Here } fails { std.sys.IoError } {
+    sys.make_folders(there)?
+    let script = "IFS=:; for one in $$PATH; do ln -s \"$$one\"/* '$there/' 2>/dev/null; done; rm -f '$there/$name'"
+    let _ = tests.project.ran(sys.Command { words: ["sh", "-c", script], variables: std.sys.Env.vars() })
+}
+
+/// Whether they can be had is known once the project is fetched, and this check fetches nothing of it.
+@tag("slow")
+test "files in lfs are no reason" {
+    provide { Real } {
+        std.r#test.with_temp_dir("adding") { folder =>
+            let shop = tests.project.Project.new("$folder/shop")?
+            let picture = "version https://git-lfs.github.com/spec/v1\noid sha256:${std.text.repeat("a", 64)}\nsize 3\n"
+            sys.write("$folder/shop/.gitattributes", std.bytes.of_str("*.png filter=lfs\n"))?
+            sys.write("$folder/shop/one.png", std.bytes.of_str(picture))?
+            let plain = ["-c", "filter.lfs.clean=cat", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"].to_vec()
+            for words in [["add", "."].to_vec(), ["commit", "--quiet", "--message", "Pictures"].to_vec()] {
+                let all = plain.clone()
+                all.append_move(words.clone())
+                let _ = shop.git(all)
+            }
+            all_but("git-lfs", "$folder/programs")?
+            tests.project.ssh("$folder/ssh", "")?
+            provide { std.sys.Env.Overlay(tests.project.changed([("PATH", "$folder/ssh:$folder/programs")])) } {
+                assert sys.which("git-lfs", std.sys.Env.vars()).is_none()
+                assert over_ssh(30000, [("ssh://git@example.com$folder/shop", "")]) == "shop ssh://git@example.com$folder/shop main"
+            }
+            // its branches, and whether it can be pushed to
+            let asked = sys.read_text("$folder/ssh/ssh-log")?.lines()
+            assert asked.len() == 2 && asked[0].contains("git-upload-pack") && asked[1].contains("git-receive-pack")
+        }?
+    }
+}
+
+/// Git's own server, which lets anybody read and nobody push.
+@tag("slow")
+test "may read but not push, and not reachable" {
+    provide { Real } {
+        std.r#test.with_temp_dir("adding") { folder =>
+            let _ = tests.project.Project.new("$folder/shop")?
+            let port = {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                let its = std.sys.Net.local_port(listener) ?? 0
+                std.sys.Net.close_quiet(move listener)
+                its
+            }
+            let programs = tests.project.ran(sys.Command { words: ["git", "--exec-path"], variables: std.sys.Env.vars() }).said().trim().clone()
+            let words = ["$programs/git-daemon", "--listen=127.0.0.1", "--port=$port", "--informative-errors", "--export-all", "--base-path=$folder", folder.clone()].to_vec()
+            let there = "git://127.0.0.1:$port"
+            let its = sys.Processes.start(sys.Command { words, variables: std.sys.Env.vars() })?
+            tests.suites.until({ => !over_ssh(5000, [("$there/shop/.git", "")]).contains("Connection refused") })
+            let read = over_ssh(30000, [("$there/shop/.git", "")])
+            let nothing = over_ssh(30000, [("$there/nothing", "")])
+            let _ = its.kill()
+            assert read.contains("you can read it, but not push") && read.contains("service not enabled")
+            assert nothing.contains("no such repository") && !nothing.contains("\n")
+            // and now nobody is there
+            let away = over_ssh(30000, [("$there/shop/.git", "")])
+            assert away.contains("$there/shop/.git: 127.0.0.1 can't be reached: ") && away.contains("Connection refused") && !away.contains("\n")
+        }?
+    }
+}
+
+/// All commands of a check have it together, so none begins after the answer.
+@tag("slow")
+test "nothing outlives the limit" {
+    provide { Real } {
+        std.r#test.with_temp_dir("adding") { folder =>
+            let _ = tests.project.Project.new("$folder/shop")?
+            let git = sys.which("git", std.sys.Env.vars()) ?? ""
+            let slow = "case \"$$*\" in *mktree*|*commit-tree*|*push*) echo $$$$ >> '$folder/begun'; sleep 2;; esac"
+            tests.project.ssh("$folder/programs", "")?
+            tests.project.program("$folder/programs/git", "#!/bin/sh\n$slow\nexec $git \"$$@\"\n")?
+            provide { std.sys.Env.Overlay(tests.project.before_others("$folder/programs")) } {
+                assert over_ssh(3000, [("ssh://git@example.com$folder/shop", "")]).contains("it didn't answer within 3 seconds")
+            }
+            let before = sys.read_text("$folder/begun")?
+            assert before.lines().len() == 2
+            for number in before.lines() { assert !sys.exists("/proc/$number") }
+            run.rests(1500)
+            assert sys.read_text("$folder/begun")? == before
+        }?
+    }
+}
+
+/// Neither Git nor SSH does, and nobody waits for a server that doesn't answer.
+@tag("slow")
+test "it never asks for input" {
+    provide { Real, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("adding") { folder =>
+            let _ = tests.project.Project.new("$folder/shop")?
+            tests.project.program("$folder/asks", "#!/bin/sh\ntouch '$folder/asked'\n")?
+            let service = tests.project.Service.open(folder, "a-token")?
+            defer service.close()
+            provide { std.sys.Env.Overlay(tests.project.changed([("GIT_ASKPASS", "$folder/asks"), ("SSH_ASKPASS", "$folder/asks")])) } {
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let said = over_ssh(30000, [("${service.server.url}/shop/.git", "")])
+                    assert said.contains("wants a password, which can't be asked for. Give the address for SSH")
+                    assert !sys.exists("$folder/asked")
+                }
+                let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                let port = std.sys.Net.local_port(silent) ?? 0
+                let begun = std.sys.Clock.now()
+                let said = over_ssh(1000, [("git://127.0.0.1:$port/shop.git", "")])
+                let took = std.sys.Clock.now() - begun
+                std.sys.Net.close_quiet(move silent)
+                assert said.contains("within 1 second") && took < 5000000000
+            }
+        }?
+    }
+}

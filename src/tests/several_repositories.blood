@@ -1,0 +1,541 @@
+/// Epics of a project with several repositories, and of one that is only imported, so nothing in it shows the swarm. The
+/// repositories `shop` and `web` have nothing for the gates: those are in the settings.
+namespace tests.several_repositories
+
+const HAND_IN: str = tests.under.HAND_IN
+const HOLD: str = tests.under.HOLD
+const BOTH: str = "check() { ls -d shop web gates; }\necho \"in $$(pwd)\"\ncheck\ntest ! -e web/bad || { echo 'bad is there'; exit 1; }\n"
+const ALL: str = "echo all of it\n"
+const BROKEN: str = "test ! -e web/broken && test ! -e shop/broken || { echo 'broken is there'; exit 1; }\n"
+const FIXES: str = "swarm hand-in --fix 'Removed what was broken'"
+const NO_SUITE: str = "Nothing says any more what the whole suite is"
+const SOMEBODY: str = "Nora Lind <nora@example.com>"
+
+bundle Needed = { tests.under.Needed }
+
+priv fn gates(check: str = BOTH, verify: str = ALL) -> Vec<(str, str)> { [("check", check.clone()), ("verify", verify.clone())] }
+
+priv fn writes(repository: str, file: str = "one") -> str { "echo one > $repository/$file\n$HAND_IN" }
+
+priv fn log_of(u: tests.under.Under, task: i64) -> str needs { Needed } { sys.read_text(std.path.join(u.t.home.gates(), "$task-1.log")) ?? "" }
+
+/// What Git says about the central copy of this repository, or of the `gates`.
+priv fn git(u: tests.under.Under, repository: str, words: Vec<str>) -> str needs { Needed } {
+    let copy = if repository == "gates" { u.t.home.gates_copy() } else if repository == "shop" { u.t.home.repo() } else { u.t.home.repository(repository) }
+    let all: Vec<str> = ["--git-dir=$copy"]
+    all.append_cloned(words)
+    u.t.project.git(all)
+}
+
+/// What each repository has in this content.
+priv fn parts(u: tests.under.Under, tree: str) -> Vec<str> needs { Needed } { u.t.project.git(["--git-dir=${u.t.home.versions()}", "ls-tree", tree.clone()]).lines() }
+
+priv fn gate_file(u: tests.under.Under, name: str) -> str { std.path.join(u.t.home.settings(), "gates/$name") }
+
+/// The repositories `shop` and `web` as somebody else has them.
+priv fn web(u: tests.under.Under) -> tests.project.Project { tests.project.Project { path: "${u.t.root}/web" } }
+
+/// Who made these commits, each once.
+priv fn people(said: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for line in said.lines() { if !all.contains(line) { all.push(line.clone()) } }
+    all
+}
+
+// ---- the epic's folder ----------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R4.1-5] the working folder is the epic's" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates("$BOTH\ncat shop/one\n") })?
+        u.runs() {
+            // a gate sees all repositories and the gates beside each other, with what the epic changes in any of them
+            let epic = u.epic_in([("shop", writes("shop")), ("web", writes("web", "two"))])
+            let tasks = u.tasks(epic)
+            u.until_done(tasks)
+            for task in tasks {
+                let said = log_of(u, task).lines()
+                let at = said.find_index({ line => line.starts_with("in ") }) ?? 0
+                assert said[at].starts_with("in ${u.t.home.worktrees()}/")
+                assert [said[i].clone() for i in at + 1..at + 5] == ["gates", "shop", "web", "one"]
+            }
+            assert git(u, "shop", ["show", "swarm/epic-$epic:one"]) == "one" && git(u, "web", ["show", "swarm/epic-$epic:two"]) == "one"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a change in another repository isn't handed in" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            let task = u.tasks(u.epic_in([("web", "echo one > web/one\necho no > shop/no\n$HAND_IN\nrm shop/no\n$HAND_IN")]))[0]
+            u.until_done([task])
+            assert u.heard(task).contains("shop/no isn't in web")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a pass counts for all repositories and the gates" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates(), lines: "approval: owner\n" })?
+        u.runs() {
+            let epic = u.epic_in([("web", writes("web"))])
+            u.until() { u.state(epic) == "blocked" }
+            assert u.gates(epic, "verify") == ["1"]
+            u.starts_again()
+            u.until_quiet()
+            assert u.gates(epic, "verify") == ["1"] // nothing is different
+            u.closes()
+            sys.write(gate_file(u, "verify"), std.bytes.of_str("echo more of it\n")) ?? ()
+            u.opens()
+            u.you("#$epic", "Yes\n\n${tests.detours.says(["{\"changes-wanted\": false}"])}")
+            u.until_done([epic])
+            let runs = [line.split("|") for line in u.all("SELECT command, tree, file FROM gate_run WHERE gate = 'verify' ORDER BY id")]
+            assert runs.len() == 2 && runs[0][0] == runs[1][0]
+            // only the gates are different
+            let (before, after) = (parts(u, runs[0][1]), parts(u, runs[1][1]))
+            assert before.len() == 3 && [one.clone() for one in before if !after.contains(one)].len() == 1
+            for one in before { assert after.contains(one) || one.contains("gates") }
+            assert (sys.read_text(runs[1][2]) ?? "").contains("more of it")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R4.1-5, R9.4-4] code and check change in one epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            // they are tried out together, and cancelled together
+            let names: Vec<str> = ["shop", "web", "gates"]
+            let mains = [git(u, name, ["rev-parse", "origin/main"]) for name in names]
+            let epic = u.epic_in([("web", writes("web")), ("gates", "echo 'test -e web/one || exit 1' >> gates/check\n$HAND_IN")])
+            let tasks = u.tasks(epic)
+            u.until_done(tasks)
+            assert tests.under.last(u.gates(tasks[1])) == "1" && git(u, "gates", ["show", "swarm/epic-$epic:check"]).contains("test -e web/one")
+            u.cancels(epic)
+            u.until_quiet()
+            for i in 0..names.len() {
+                assert git(u, names[i], ["for-each-ref", "refs/heads", "refs/swarm"]) == ""
+                assert git(u, names[i], ["rev-parse", "origin/main"]) == mains[i]
+            }
+            assert (sys.read_text(gate_file(u, "check")) ?? "") == BOTH
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the CI agent puts right what is wrong in several" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates(BOTH, BROKEN), lines: "approval: owner\n" })?
+        u.runs() {
+            // each commit is in its own repository
+            let coders: Vec<(str, str)> = [(name.clone(), "echo > $name/broken\necho one > $name/one\n$HAND_IN") for name in ["web", "shop"]]
+            let epic = u.epic_in(coders, tests.under.with([("ci_agent", "rm web/broken shop/broken\n$FIXES")]))
+            u.until() { u.state(epic) == "blocked" }
+            for name in ["web", "shop"] {
+                let (from, to) = ("origin/main", "swarm/epic-$epic")
+                assert git(u, name, ["log", "--format=%s", "$from..$to"]) == "An epic" && git(u, name, ["diff", "--name-only", "$from..$to"]) == "one"
+            }
+            // it's known where each fix was
+            assert u.all("SELECT DISTINCT repository, fix FROM commit_fact WHERE fix IS NOT NULL ORDER BY repository") == ["shop|Removed what was broken", "web|Removed what was broken"]
+            // it's one, however many repositories it needed
+            assert u.one("SELECT small_fixes FROM result WHERE kind = 'ci' AND ok = 1") == "[\"Removed what was broken\"]"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R4.1-5] an epic can't take the suite away" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates(), lines: "approval: owner\n" })?
+        u.runs() {
+            // else it would wait in CI for somebody to say what the suite is, and all others behind it
+            let (away, back) = ("mv gates/verify \"$$HOME/kept\"", "mv \"$$HOME/kept\" gates/verify")
+            let epic = u.epic_in([("gates", "$away\n$HAND_IN\n$back\necho '# more' >> gates/verify\n$HAND_IN")])
+            let task = u.tasks(epic)[0]
+            u.until() { u.state(epic) == "blocked" }
+            assert u.gates(task) == ["0", "1"] && u.gates(epic, "verify") == ["1"]
+            assert u.heard(task).contains("Nothing is handed in, because check failed") && u.heard(task).contains(NO_SUITE)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the CI agent can't take the suite away" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates(BOTH, BROKEN), lines: "approval: owner\n" })?
+        u.runs() {
+            let (away, back) = ("mv gates/verify \"$$HOME/kept\"", "mv \"$$HOME/kept\" gates/verify")
+            let epic = u.epic_in([("web", writes("web", "broken"))], tests.under.with([("ci_agent", "rm web/broken\n$away\nswarm verify\n$back\n$FIXES")]))
+            u.until() { u.state(epic) == "blocked" && !u.looks() }
+            assert u.gates(epic, "verify") == ["0", "0", "1"] && u.ends(epic, "ci_agent") == ["handed_in"] && u.heard(epic, "ci_agent").contains(NO_SUITE)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an epic in CI goes on once main has a suite" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: [("check", BOTH.clone())], lines: "approval: owner\n" })?
+        u.runs() {
+            // it began without one, which is no fault of its own
+            let epic = u.epic_in([("web", writes("web"))])
+            let task = u.tasks(epic)[0]
+            u.until() { u.state(epic) == "ci" && !u.looks() }
+            assert u.gates(epic, "verify").is_empty() && u.gates(task) == ["1"]
+            u.closes()
+            sys.write_new(gate_file(u, "verify"), std.bytes.of_str(ALL), 0o755) ?? ()
+            u.opens()
+            u.until() { u.state(epic) == "blocked" }
+            assert u.gates(epic, "verify") == ["1"] && u.ends(epic, "ci_agent").is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+/// Its epic only gets main in its own CI, so the task is tested together with it. It stays as it is.
+priv fn a_task_waits_for_ci(u: tests.under.Under, passes: bool) needs { Needed } {
+    let epic = u.epic_in([("web", "echo one > web/one\n$HAND_IN --require-ci\nnext run\necho two > web/two\n$HAND_IN")])
+    let task = u.tasks(epic)[0]
+    u.until() { u.state(task) == "ci" && !u.looks() }
+    assert u.gates(task, "verify").is_empty()
+    u.closes()
+    sys.write_new(gate_file(u, "verify"), std.bytes.of_str(if passes { ALL } else { "test -e web/two\n" }), 0o755) ?? ()
+    u.opens()
+    u.until() { u.state(epic) == "blocked" }
+    let wanted: Vec<str> = if passes { ["1"] } else { ["0", "1"] }
+    assert u.gates(task, "verify") == wanted && u.ends(task).len() == wanted.len()
+    assert u.gates(epic, "verify").is_empty() // it has passed on the same content already
+}
+
+@tag("slow")
+test "a task that waits for CI goes on once main has a suite: it passes" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: [("check", BOTH.clone())], lines: "approval: owner\n" })?
+        u.runs() {
+            a_task_waits_for_ci(u, true)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a task that waits for CI goes on once main has a suite: it fails first" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: [("check", BOTH.clone())], lines: "approval: owner\n" })?
+        u.runs() {
+            a_task_waits_for_ci(u, false)
+        }
+        u.close()
+    }? } }
+}
+
+// ---- whose commits they are -----------------------------------------------------------------------------------------
+
+@tag("slow")
+test "an imported repository shows nothing" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { gates: gates("echo fine\n", "test ! -e shop/broken || { echo 'broken is there'; exit 1; }\n") })?
+        u.runs() {
+            let epic = u.epic_of([[("coder", "echo one > one\necho > broken\n$HAND_IN")]], false, tests.under.with([("ci_agent", "rm broken\n$FIXES")]))
+            u.until_done([epic])
+            assert u.ends(epic, "ci_agent") == ["handed_in"]
+            // all that somebody sees of its main and its branches
+            let project = u.t.project.clone()
+            let said = std.text.join([project.git(["log", "--all", "--format=%an %ae %cn %ce %B", "--name-only"]), project.git(["for-each-ref"]), project.git(["grep", "-h", "-I", "", "main"])], "\n")
+            assert said.contains("An epic") && project.git(["show", "main:one"]) == "one"
+            let low = std.text.ascii_lower_str(said)
+            assert !low.contains("swarm")
+            let words = low.replace("\n", " ").split(" ")
+            for word in ["claude", "agent", "ada", "pam", "dev", "quinn", "cy"] { assert !words.contains(word) }
+            assert u.one("SELECT small_fixes FROM result WHERE kind = 'ci' AND ok = 1").contains("Removed what was broken")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a project's own name" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            let epic = u.epic_in([("web", writes("web")), ("shop", writes("shop"))])
+            u.until_done(u.tasks(epic))
+            for name in ["web", "shop"] { assert people(git(u, name, ["log", "--format=%an <%ae>%n%cn <%ce>", "origin/main..swarm/epic-$epic"])) == ["Olive Owner <olive@example.com>"] }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R9.1-1] commits are yours, and not signed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates(), author: false })?
+        u.runs() {
+            // in every repository, also in that of the settings, and Ada is only known here. Nobody is there to type a passphrase
+            let epic = u.epic_in([("web", writes("web"))])
+            let task = u.tasks(epic)[0]
+            u.until_done([epic])
+            assert people(web(u).git(["log", "-1", "--format=%an <%ae>%n%cn <%ce>", "main"])) == [SOMEBODY.clone()]
+            assert people(u.t.project.git(["--git-dir=${u.t.home.of.settings()}/.git", "log", "--all", "--format=%an <%ae>%n%cn <%ce>"])) == [SOMEBODY.clone()]
+            assert u.all("SELECT employee FROM commit_fact WHERE ticket = $task AND work IS NOT NULL") == ["Ada"]
+            assert !web(u).git(["cat-file", "commit", "main"]).contains("gpgsig")
+        }
+        u.close()
+    }? } }
+}
+
+/// No commit says whose it is, so what wasn't handed in yet is found by what is known here.
+priv fn the_facts_are_there(u: tests.under.Under, point: str) needs { Needed } {
+    let task = u.tasks(u.epic_in([("web", writes("web"))]))[0]
+    u.is_killed_at(point)
+    u.opens()
+    u.until_done([task])
+    let expected: Vec<str> = if point == "commit known" { ["interrupted", "handed_in"] } else { ["handed_in"] }
+    assert u.ends(task) == expected && u.all("SELECT id FROM result WHERE kind = 'failure'").is_empty()
+    let messages = git(u, "web", ["log", "--all", "--format=%B", "--not", "origin/main"])
+    assert !messages.contains("Swarm") && !messages.contains("Ada")
+    assert u.all("SELECT employee FROM commit_fact WHERE ticket = $task").contains("Ada")
+}
+
+@tag("slow")
+test "the facts are there after a crash: before a branch has the commit" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            the_facts_are_there(u, "commit known")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the facts are there after a crash: once it's committed" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            the_facts_are_there(u, "committed")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the facts are there after a crash: once it's merged" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            the_facts_are_there(u, "branch moved")
+        }
+        u.close()
+    }? } }
+}
+
+// ---- the tools ------------------------------------------------------------------------------------------------------
+
+const WAITS: str = "echo one > one\ntouch held\nwhile [ ! -e go ]; do sleep 0.02; done\nrm held go"
+
+/// The file of a repository that installs this. In one line, since each line of a script is a command.
+priv fn installs(line: str) -> str { "printf '${yaml(line).replace("\n", "\\n")}' > swarm.yaml" }
+
+priv fn yaml(line: str) -> str { "check: {}\nverify: {}\ntools: {setup: [$line], caches: {SCRIPTED: scripted}}\n" }
+
+@tag("slow")
+test "[R8.4-1] changed tools get agents with the new image" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // the check of the change, and everybody after it. Those of other epics keep theirs
+            let epic = u.epic_of([[("coder", "${installs("install jq")}\n$HAND_IN"), ("dev_lead", "$HOLD\nswarm review --text Fine")]])
+            let task = u.tasks(epic)[0]
+            u.until_held()
+            assert u.ends(task) == ["handed_in"] && u.gates(task) == ["1"]
+            assert tests.local.setups(u.docker()) == ["coder-1 ", "coder-2 install jq", "dev_lead-1 install jq"]
+            assert tests.local.there(u.docker()).contains("coder-1") // main still needs it
+            u.lets_go()
+            u.until_done([epic])
+            u.until_quiet()
+            let now = tests.local.there(u.docker())
+            assert !now.contains("coder-1") // that is what main has now
+            for line in tests.local.setups(u.docker()) { if now.contains(line.split(" ")[0]) && line.contains("-1 ") && !line.starts_with("coder-1") { assert line.ends_with("install jq") || line.starts_with("swarm") } }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R8.4-1] a build that the epic broke is its failed check" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // it isn't handed in, and whoever broke it can put it right
+            tests.local.refuses(u.docker(), "install jp")
+            let task = u.task("${installs("install jp")}\nswarm check\n$HAND_IN\n${installs("install jq")}\n$HAND_IN")
+            u.until_done([task])
+            let heard = u.heard(task)
+            for part in ["Check failed", "Nothing is handed in, because check failed", "install jp: not found"] { assert heard.contains(part) }
+            assert u.ends(task) == ["handed_in"] && u.gates(task) == ["0", "0", "1"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a build that main has too says nothing about the epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("$WAITS\n${installs("install new")}\nswarm check\n$HAND_IN\nnext run\n${installs("install new")}\nswarm check\n$HAND_IN")
+            u.until() { u.begun("held") > 0 }
+            u.t.project.save([("swarm.yaml", yaml("install new"))], "Other tools") ?? ()
+            tests.local.refuses(u.docker(), "install new")
+            let _ = u.asks_for(.Syncs)
+            sys.write(std.path.join(u.t.home.worktrees(), "1/shop/go"), []) ?? ()
+            u.until() { u.heard(task).contains("couldn't run to its end") && !u.ends(task).is_empty() }
+            assert u.gates(task).is_empty() && u.results(task, "check").is_empty()
+            tests.local.refuses(u.docker(), "")
+            u.until() { // the image of main is tried again too
+                if !u.looks() { u.moves_clock(1) }
+                u.state(task) == "done"
+            }
+        }
+        u.close()
+    }? } }
+}
+
+/// The epic has the tools that it began with, but its coder's container has others, so the image is needed again and can't
+/// be built.
+priv fn cant_be_built_again(u: tests.under.Under, main_moves: bool) needs { Needed } {
+    let task = u.task("${installs("install jq")}\nswarm ask owner Well\nnext run\n${installs("install old")}\n$WAITS\nswarm check\n$HAND_IN\nnext run\n$HAND_IN")
+    u.until() { u.state(task) == "blocked" }
+    u.until_quiet()
+    u.you("#$task", "Go on")
+    u.until() { u.begun("held") > 0 }
+    if main_moves {
+        u.t.project.save([("swarm.yaml", yaml("install new"))], "Other tools") ?? ()
+        let _ = u.asks_for(.Syncs)
+    }
+    tests.local.refuses(u.docker(), "install old")
+    sys.write(std.path.join(u.t.home.worktrees(), "1/shop/go"), []) ?? ()
+    u.until() { u.heard(task).contains("couldn't run to its end") }
+    assert u.gates(task).is_empty() && u.results(task, "check").is_empty()
+    u.until() { u.ends(task) == ["asked", "failed"] && !u.looks() }
+    tests.local.refuses(u.docker(), "")
+    u.moves_clock(5)
+    u.until_done([task])
+}
+
+@tag("slow")
+test "a build that nobody changed says nothing about the epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.t.project.save([("swarm.yaml", yaml("install old"))], "Its tools") ?? ()
+        u.runs() {
+            cant_be_built_again(u, false)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "new tools in main are no change of the epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.t.project.save([("swarm.yaml", yaml("install old"))], "Its tools") ?? ()
+        u.runs() {
+            cant_be_built_again(u, true)
+        }
+        u.close()
+    }? } }
+}
+
+/// What they've written can be many files. A stop waits for it.
+@tag("slow")
+test "the end of an agent that nobody needs holds nobody up" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", "@ada hello?")
+            u.until_quiet()
+            assert tests.local.there(u.docker()).contains("coder-1")
+            tests.local.stops_slowly(u.docker(), true)
+            u.t.project.save([("swarm.yaml", yaml("install new"))], "Other tools") ?? ()
+            let _ = u.asks_for(.Syncs)
+            u.you("#general", "@quinn hello?") // it looks for them after something has happened
+            u.until() { tests.local.is_stopping(u.docker()) }
+            // the swarm goes on meanwhile
+            u.you("#dev", "@ada and now?")
+            u.until() { u.said_at("#dev").contains("Ada|Fine") }
+            assert tests.local.there(u.docker()).contains("coder-1")
+            u.closes_after() { tests.local.stops_slowly(u.docker(), false) }
+            assert tests.local.there(u.docker()).is_empty()
+            u.opens()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a wrong file with the gates is a failed check" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task("echo 'chekc: {}' > swarm.yaml\n$HAND_IN\n${installs("")}\necho one > one\n$HAND_IN")
+            u.until_done([task])
+            assert u.heard(task).contains("swarm.yaml: chekc") && u.gates(task) == ["0", "1"]
+
+            // ---- what the agents are told ---------------------------------------------------------------------------------------
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the agent is told its repository" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { also: "web", gates: gates() })?
+        u.runs() {
+            let epic = u.agreed()
+            u.until() { u.state(epic) == "release" || u.state(epic) == "done" }
+            let task = u.tasks(epic)[0]
+            let told = u.requests(task)
+            assert told.len() == 1 && told[0].split("`shop`").len() == 2 && !told[0].contains("`web`")
+            let planned = u.requests(u.story_of(epic), "dev_lead")[0]
+            for name in ["shop", "web", "gates"] { assert planned.contains("\n- `$name`") }
+            // only the review of the finished epic names one, in its Git commands: that is how its changes are looked at
+            let reviews: u64 = 0
+            for one in u.all("SELECT id FROM run WHERE role = 'product_manager'") {
+                let asked = u.told_in(one)[0]
+                if asked.contains("## Your request\n\nReview epic") {
+                    reviews += 1
+                    assert asked.contains("`git -C shop diff")
+                } else { for name in ["`shop`", "`web`", "`gates`", "-C "] { assert !asked.contains(name) } }
+            }
+            assert reviews == 1
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the only repository isn't named" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let task = u.task(writes("."))
+            u.until_done([task])
+            assert !u.requests(task)[0].contains("## Where it works")
+        }
+        u.close()
+    }? } }
+}

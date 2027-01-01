@@ -1,0 +1,369 @@
+/// Employees that are woken up in the chat, on a whole swarm: what they're told, what they do, and what goes wrong. More of
+/// it, on one session alone, is in src/tests/sessions_of_agents.blood.
+namespace tests.sessions_of_swarm
+
+const HAND_IN: str = tests.under.HAND_IN
+const HOLD: str = tests.under.HOLD
+const LIMIT: str = "fail {\"code\": -32003, \"message\": \"You've hit your session limit\"}"
+const BREAKS: str = "fail {\"code\": -32603, \"message\": \"Broken\"}"
+
+/// How each of its sessions ended. Empty: it's going on.
+priv fn ends(u: tests.under.Under, employee: str) -> Vec<str> needs { tests.under.Needed } {
+    u.all("SELECT coalesce(how, '') FROM run WHERE chat = 'session' AND employee = '$employee' ORDER BY id")
+}
+
+/// Your message, with what the employee does.
+priv fn asks(text: str, lines: str) -> str { "$text\n\n${tests.detours.does(lines)}" }
+
+priv fn general(thread: Option<i64> = .None) -> core.Place { core.Place { channel: .Some("general"), thread } }
+
+/// What it prints for each command.
+priv fn printed(u: tests.under.Under, session: str) -> Vec<str> needs { tests.under.Needed } {
+    let parts = u.heard_in(session).split("$$ ")
+    [parts[i].clone() for i in 1..parts.len()]
+}
+
+// ---- what an employee does ------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "[R3.3-2] a tagged employee answers where it was tagged" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let story = u.story_of(u.written())
+            u.you("#dev", "Is it slow?")
+            u.until_quiet()
+            let thread = u.thread()
+            u.you(thread, "@ada, what do you say?")
+            u.you("#$story", "@ada, and here?")
+            u.until_quiet()
+            assert tests.under.last(u.said_at(thread)) == "Ada|Fine" && tests.under.last(u.said_at("#$story")) == "Ada|Fine"
+            assert ends(u, "Ada") == ["handed_in"] && u.sessions("Quinn").is_empty()
+            assert u.all("SELECT role, provider, model, effort, ticket, cost FROM run WHERE chat = 'session'") == ["coder|scripted|one|high|null|0.25"]
+            u.moves_clock(5)
+            u.until_quiet()
+            assert ends(u, "Ada") == ["handed_in"] // nothing wakes it up twice
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.1-4] only who was tagged has to say something" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // whom a model woke may read it and stay silent, or say something
+            u.you("#general", "The import is slow\nwakes: ada, quinn")
+            u.you("#general", asks("The tests are slow\nwakes: dev", "swarm message {here} \"I look into it\""))
+            u.until_quiet()
+            for name in ["Ada", "Quinn", "Dev"] { assert ends(u, name) == ["handed_in"] }
+            assert u.all("SELECT author, text FROM chat_message WHERE author <> 'human'") == ["Dev|I look into it"]
+            let told = u.told_in(u.sessions("Ada")[0])
+            assert told.len() == 1 && !told[0].contains("you have to answer it")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.1-1, R11.1-3] a busy employee still answers in the chat" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { limits: "{coders: 1}" })?
+        u.runs() {
+            // there is only one coder, and no more may work at once. It has one more container, which it takes again for the next answer
+            let task = u.task("$HOLD\necho one > one\n$HAND_IN")
+            u.until_held()
+            for many in [1u64, 2] {
+                u.you("#dev", "@ada, how is it going?")
+                u.until() { ends(u, "Ada").filter({ one => one == "handed_in" }).len() == many }
+                assert u.ends(task) == [""] && tests.under.last(u.said_at("#dev")) == "Ada|Fine"
+                assert u.containers("coder-").len() == 2
+            }
+            u.lets_go()
+            u.until() { u.ends(task) == ["handed_in"] }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what you wrote goes first" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let _ = u.posts("Dev", "@ada is it done?", general())
+            u.you("#general", "@quinn is it tested?")
+            u.until_quiet()
+            assert [line.split(":")[0].clone() for line in u.t.said() if line.contains("in the chat: reads")] == ["Quinn in the chat", "Ada in the chat"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "one employee talks in two threads at once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#dev", asks("@ada, look at this", "$HOLD\nswarm message {here} Later"))
+            u.until_held()
+            u.you("#dev", "@ada, and this?")
+            u.until() { ends(u, "Ada") == ["", "handed_in"] }
+            assert tests.under.last(u.said_at("#dev")) == "Ada|Fine"
+            u.lets_go()
+            u.until_quiet()
+            assert tests.under.last(u.said_at("#dev")) == "Ada|Later" && ends(u, "Ada") == ["handed_in", "handed_in"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R5.3-1] what a session changes is gone afterwards" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "approval: owner\n" })?
+        u.runs() {
+            // on the newest commit of the ticket that it's about, or on main. The epic stays on its branch
+            let task = u.task("echo one > one\n$HAND_IN")
+            u.until_done([task])
+            u.until_quiet()
+            let before = u.git(["for-each-ref"])
+            let tries = "ls\necho changed > check.sh\necho > new\ngit status --porcelain\npwd\nswarm message {here} Done"
+            u.you("#$task", asks("@dev, try it", tries))
+            u.you("#general", asks("@quinn, try it", tries))
+            u.until_quiet()
+            let folders: Vec<str> = []
+            for (name, has_it) in [("Dev", true), ("Quinn", false)] {
+                let said = printed(u, u.sessions(name)[0])
+                assert said[0].contains("\none\n") == has_it && said[3].contains(" M check.sh\n?? new\n")
+                folders.push(said[4].lines()[1].clone())
+            }
+            u.you("#general", asks("@dev, and now?", "pwd\ncat check.sh\ngit status --porcelain\nswarm message {here} Done"))
+            u.until_quiet()
+            let said = printed(u, tests.under.last(u.sessions("Dev")))
+            assert folders.contains(said[0].lines()[1]) // the same worktree, and nothing of what was in it
+            assert !said[1].contains("changed") && !said[2].contains("check.sh") && !said[2].contains("new")
+            assert u.git(["for-each-ref"]) == before
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a session about what is merged is on the latest main" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let epic = u.epic(["echo one > one\n$HAND_IN"])
+            u.until_done([epic])
+            u.until_quiet()
+            u.you("#$epic", asks("@dev, is it there?", "ls\nswarm message {here} Yes"))
+            u.until_quiet()
+            assert u.heard_in(u.sessions("Dev")[0]).contains("\none\n")
+
+            // ---- what it's told -------------------------------------------------------------------------------------------------
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what an employee is told" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { lines: "channels: {product: [Pam], dev: [Ada]}\n" })?
+        u.runs() {
+            let (first, second) = (u.written("Carts"), u.story_of(u.written("What it's for", "Prices")))
+            let start = u.posts("Quinn", "The import is slow", general())
+            let _ = u.posts("Dev", "See #$first", general(.Some(start)))
+            u.you("$start", "@ada what do you think?")
+            u.you("#$second", "@ada and you?")
+            u.until_quiet()
+            let all = u.told_in(u.sessions("Ada")[0])
+            assert all.len() == 1 && all[0].starts_with("You are Ada, a coder in a team that builds software.\n\n")
+            let told = all[0].clone()
+            for one in ["coder", "chat", "talk"] { assert told.contains(roles.texts.of(one)) }
+            let new = told.split("\n## What is new\n")[1].split("\n## ")[0].split("\n### ")
+            assert new.len() == 3 && new[1].starts_with("Thread $start in #general\n") && new[2].starts_with("On ticket $second: A story\n")
+            for part in ["Message $start from Quinn, the QA lead (new):\n\n    The import is slow\n", "from Dev, the dev lead (new):", "from the owner (new; you have to answer it):\n\n    @ada what do you think?\n"] { assert new[1].contains(part) }
+            assert new[2].contains("    @ada and you?")
+            for part in ["# Epic $first: An epic\n\nCarts", "# Story $second: A story\n\nPrices", "`@dev`: Dev, the dev lead", "#general, #dev"] { assert told.contains(part) }
+            for part in ["`@ada`", "What is done already"] { assert !told.contains(part) }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R4.7-5] a ticket can be referred to everywhere" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // in the chat and on another ticket: whoever wakes up gets to read it
+            let (carts, prices) = (u.written("Carts"), u.written("Prices"))
+            for place in ["#general", "#$prices"] {
+                u.you(place, "@ada look at #$carts")
+                u.until_quiet()
+                assert u.last_request("Ada").contains("# Epic $carts: An epic\n\nCarts")
+            }
+            assert u.sessions("Ada").len() == 2
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "of a long thread only the ends" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let start = u.posts("Quinn", "Number 0", general())
+            let place = general(.Some(start))
+            for number in 1..40 { let _ = u.posts("human", "Number $number", place) }
+            let middle = u.posts("human", "@ada in the middle", place)
+            for number in 40..70 { let _ = u.posts("human", "Number $number", place) }
+            u.until_quiet()
+            let told = u.told_in(u.sessions("Ada")[0])[0]
+            for number in 0..70 { assert told.contains("    Number $number\n") == (number < 5 || number >= 50) }
+            assert told.contains("Message $middle from the owner (new; you have to answer it)") // wherever it is
+            for many in [35i64, 10] { assert told.contains("$many more messages, `swarm thread $start` shows all") }
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a correction and a reaction are shown" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            let wrong = u.posts("Quinn", "It takes 4 seconds", general())
+            let right = u.corrects("Quinn", "It takes 40 seconds", general(.Some(wrong)), wrong)
+            u.you("$wrong", "@ada why?")
+            u.until_quiet()
+            let told = u.told_in(u.sessions("Ada")[0])[0]
+            assert told.contains("Message $wrong from Quinn, the QA lead (new; replaced by $right):")
+            assert told.contains("Message $right from Quinn, the QA lead (new; replaces $wrong):")
+
+            // ---- what goes wrong ------------------------------------------------------------------------------------------------
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the next session is told what is done" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // so nothing is posted twice, and what isn't answered yet still is
+            let epic = u.written()
+            let lines = "swarm message '#general' Hello\nswarm note $epic 'It is late'\n$BREAKS"
+            u.you("#dev", asks("@ada tell all of them", "$lines\nnext run\nswarm message '#general' Hello\nswarm message {here} Done"))
+            u.until_quiet()
+            assert ends(u, "Ada") == ["failed"]
+            u.moves_clock(1)
+            u.until_quiet()
+            assert ends(u, "Ada") == ["failed", "handed_in"]
+            let done = u.last_request("Ada").split("\n## What is done already\n")[1].split("\n## ")[0]
+            for part in ["- It wrote message ", " in #general: Hello\n", "- It left a note on ticket $epic: It is late"] { assert done.contains(part) }
+            assert u.said_at("#general") == ["Ada|Hello"] && tests.under.last(u.said_at("#dev")) == "Ada|Done"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "what a broken session answered needs no other answer" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", asks("@ada hello?", "swarm message {here} Hello\n$BREAKS\nnext run\ntrue"))
+            u.until_quiet()
+            u.moves_clock(1)
+            u.until_quiet()
+            assert ends(u, "Ada") == ["failed", "handed_in"] && u.said_at("#general").len() == 2 && u.said_at("#general")[1] == "Ada|Hello"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a usage limit is no try of a session" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            u.you("#general", asks("@ada hello?", "$LIMIT\nswarm message {here} Hello"))
+            u.until_quiet()
+            assert ends(u, "Ada") == ["interrupted"] && u.t.told().len() == 1 && u.t.told()[0].contains("is used up")
+            u.moves_clock(16) // a small request says that it can be used again
+            u.until() { ends(u, "Ada") == ["interrupted", "handed_in"] }
+            assert tests.under.last(u.said_at("#general")) == "Ada|Hello"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "only the sessions of that provider wait" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { coders: ["Ada", "Bob other"], provider: "other" })?
+        u.runs() {
+            // that of another employee with the same role goes on
+            u.you("#general", asks("@ada hello?", LIMIT))
+            u.until_quiet()
+            u.you("#general", "@bob hello?")
+            u.until_quiet()
+            assert ends(u, "Bob") == ["handed_in"]
+            u.you("#dev", "@ada and you?")
+            u.until_quiet()
+            assert ends(u, "Ada") == ["interrupted"]
+            assert u.t.told().len() == 1 && u.t.told()[0].contains("The account for scripted is used up")
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.1-3] a message that comes while the swarm is stopped" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // and what a stopped session was about: that is no try
+            u.you("#general", asks("@ada hello?", "$HOLD\nswarm message {here} Hello"))
+            u.until_held()
+            u.closes()
+            u.lets_go()
+            u.you("#dev", "@ada and here?")
+            u.opens()
+            u.until_quiet()
+            assert ends(u, "Ada") == ["interrupted", "handed_in"]
+            assert tests.under.last(u.said_at("#general")) == "Ada|Hello" && tests.under.last(u.said_at("#dev")) == "Ada|Fine"
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "[R11.1-3] a session that is killed is held once more" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How {})?
+        u.runs() {
+            // before its answer is there, and after
+            for (point, before) in [("session taken", 1u64), ("message sent", 1u64), ("session saved", 0u64)] {
+                let (sessions, said) = (ends(u, "Ada").len(), u.said_at("#dev").len())
+                u.you("#dev", "@ada hello?")
+                u.is_killed_at(point)
+                u.opens()
+                u.until_quiet()
+                let now = ends(u, "Ada")
+                assert now.len() == sessions + before + 1 && tests.under.last(now) == "handed_in" && (before == 0 || now[sessions] == "interrupted")
+                assert u.said_at("#dev").len() == said + 2 && tests.under.last(u.said_at("#dev")) == "Ada|Fine"
+                let copies = (sys.names_in(u.t.home.worktrees()) ?? []).filter { one => one.starts_with("read-") }
+                assert copies.len() == 1 // the one of before is free again
+                for file in u.all("SELECT file FROM run WHERE chat = 'session'") { assert (sys.read_text(file) ?? "").contains("\"ended\"") }
+            }
+        }
+        u.close()
+    }? } }
+}

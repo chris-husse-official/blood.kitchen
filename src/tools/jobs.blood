@@ -1,0 +1,71 @@
+/// Several programs at once, each in a group of its own that can be ended as a whole, each of which prints into a file of its own. So all that a gate printed is there afterwards.
+namespace tools
+
+@derive(Eq, Show)
+pub struct Job { pub pid: i32, pub log: str }
+
+const LOOKS_MS: i64 = 20
+
+/// `goes_on`: what it prints comes after what is there.
+pub fn Job.start(c: sys.Command, log: str, goes_on: bool) -> Job needs { sys.Processes, sys.Linux, std.sys.Fs } fails { Failed } {
+    make_folders(sys.parts(log).0)?
+    let file = std.sys.Fs.open(log, if goes_on { .Append } else { .Truncate }) catch { e => fail failed(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let r = sys.Processes.start(sys.Command { output: .Into(file.borrow().raw_fd()), errors: .WithOutput, alone: .Group, ..c.clone() }) catch {
+        sys.NotStarted { why, .. } => fail Failed { why }
+    }
+    Job { pid: r.leave(), log: log.clone() }
+}
+
+/// With all that it has started.
+pub fn Job.end(j: Job) needs { sys.Linux } { let _ = sys.Linux.signal_group(j.pid, sys.TERM) }
+
+/// Its code, once it has ended. It's asked only until then.
+pub fn Job.ended(j: Job) -> Option<i32> needs { sys.Linux } {
+    let code = 0i32
+    let is_over = sys.Linux.ended(j.pid, false, mut code) catch { std.os.Errno { .. } => return .Some(1) }
+    if is_over == 1 { .Some(code) } else { .None }
+}
+
+/// What it has printed so far.
+pub fn Job.said(j: Job) -> str needs { std.sys.Fs } { sys.read_text(j.log) ?? "" }
+
+pub fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// What each of these commands printed, with so many of them at once. The first that fails is the answer.
+pub fn side_by_side(commands: Vec<Vec<str>>, p: Places, most: u64) -> Vec<str> needs { Machine } fails { Failed } {
+    let folder = std.path.join(p.cache(), "jobs/${std.sys.Process.pid()}")
+    let out = many(commands, p.root, folder, most) catch {
+        e => {
+            remove(folder)?
+            fail e
+        }
+    }
+    remove(folder)?
+    out
+}
+
+priv fn many(commands: Vec<Vec<str>>, root: str, folder: str, most: u64) -> Vec<str> needs { Machine } fails { Failed } {
+    let jobs: Vec<Job> = []
+    let codes: Vec<Option<i32>> = []
+    let wrong: Option<Failed> = .None
+    while true {
+        let running = 0u64
+        for i in 0..jobs.len() {
+            if codes[i].is_some() { continue }
+            codes[i] = jobs[i].ended()
+            if codes[i] is .Some(code) {
+                if code != 0 && wrong.is_none() { wrong = .Some(Failed { why: "`${std.text.join(commands[i], " ")}` ended with $code: ${jobs[i].said()}" }) }
+            } else { running += 1 }
+        }
+        while wrong.is_none() && running < most && jobs.len() < commands.len() {
+            jobs.push(Job.start(command(commands[jobs.len()], root), std.path.join(folder, "${jobs.len()}"), false)?)
+            codes.push(.None)
+            running += 1
+        }
+        if running == 0 { break }
+        rest(LOOKS_MS)
+    }
+    if wrong is .Some(it) { fail it }
+    [job.said() for job in jobs]
+}

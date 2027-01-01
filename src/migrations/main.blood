@@ -1,0 +1,158 @@
+/// The repository's tool for the migrations. It isn't in the product. `./tools.sh migrations` starts it in the
+/// root of the repository.
+///
+/// make [--chain <folder>]              makes the migration for a changed schema: `just migration`. `--chain`: for other
+///                                      versions, in a folder with their schema.sql
+/// check [--without-proofs | --proofs]  says what is wrong with the versions. The first one leaves out what every proof is
+///                                      about, and the second one only looks at that
+/// prove <folder>…                      proves every version in these folders anew
+/// prove-all [--if-touched]             proves and tries every migration: `just prove-all-migrations`. `--if-touched`: only
+///                                      when this branch touches one, or what runs, proves or tries them
+/// script <folder>                      writes the SQL of every version in this folder from its operations, without a proof:
+///                                      only for tests
+/// record <folder>                      records databases of the last version in this folder
+namespace migrations
+
+const USAGE: str = "usage: make [--chain <folder>] | check [--without-proofs | --proofs] | prove <folder>... | prove-all [--if-touched] | script <folder> | record <folder>"
+
+/// Ctrl-C and SIGTERM, which are only heard when it's asked, so that no process of CQL is left behind.
+layer Halts.Heard(w: view std.sys.SignalWatcher): Halts needs { std.sys.Signals } {
+    fn came() -> bool { (std.sys.Signals.try_recv(w) ?? .None) is .Some(_) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, lite.Sqlite, sys.Machine, lite.web.Curl } {
+        provide { lite.web.Web.Live, Says.Printed } {
+            let places = Places { root: std.sys.Fs.resolve(".") ?? "." }
+            let w = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return 1 }
+            defer { let _ = try w.close() }
+            provide { Git.In(places.root.clone()), Halts.Heard(w) } {
+                provide { Tests.Real(places.clone()) } { places.command(std.os.args()) catch { Halted { .. } => 1 } }
+            }
+        }
+    }
+}
+
+/// The exit code.
+pub fn Places.command(p: Places, words: Vec<str>) -> u8 needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, lite.web.Web, Git, Tests, Halts, Says
+} fails { Halted } {
+    let word = if words.is_empty() { "" } else { words[0].clone() }
+    let rest = if words.is_empty() { [] } else { words[1..].to_vec() }
+    match word {
+        "make" if rest.is_empty() => return p.make_all(.None)?
+        "make" if rest.len() == 2 && rest[0] == "--chain" => return p.make_all(.Some(rest[1].clone()))?
+        "check" if rest.is_empty() => return p.check(true, true)
+        "check" if rest == ["--without-proofs"] => return p.check(true, false)
+        "check" if rest == ["--proofs"] => return p.check(false, true)
+        "prove" if !rest.is_empty() => return p.prove_folders(rest)?
+        "prove-all" if rest.is_empty() => return p.prove_all(false)?
+        "prove-all" if rest == ["--if-touched"] => return p.prove_all(true)?
+        "script" if rest.len() == 1 => return scripted(Chain.in_folder(rest[0]))
+        "record" if rest.len() == 1 => return p.record_there(rest[0])
+        _ => {}
+    }
+    Says.say(USAGE)
+    2
+}
+
+/// The exit code. `versions`: whether the schemas and main are looked at. `proofs`: the same for what is proved.
+pub fn Places.check(p: Places, versions: bool, proofs: bool) -> u8 needs {
+    lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, lite.web.Web, Git, Says
+} {
+    try {
+        let _ = p.files()?
+        let wrong: Vec<str> = []
+        for one in p.chains() { wrong.append_move(if versions { p.problems(one, proofs)? } else { p.unproved(one) }) }
+        for one in wrong { Says.say(one) }
+        if !wrong.is_empty() { return 1 }
+        Says.say(if proofs { "The schema has its migrations, and they have their proofs" } else { "The schema has its migrations" })
+        0
+    } catch {
+        ToolsFailed { why } => {
+            Says.say(why)
+            1
+        }
+        GitFailed { why } => {
+            Says.say("Git failed: $why")
+            1
+        }
+    }
+}
+
+pub fn Places.prove_folders(p: Places, folders: Vec<str>) -> u8 needs {
+    lite.Sqlite, std.sys.Fs, sys.Linux, Tests, Says
+} fails { Halted } {
+    let code: u8 = 0
+    for folder in folders {
+        let c = Chain.in_folder(folder)
+        if c.numbers().is_empty() {
+            Says.say("$folder has no versions")
+            code = 1
+        }
+        for number in c.later() {
+            Says.say("$folder: version $number")
+            let _ = Tests.prove(c, number) catch {
+                NotProved { reasons } => {
+                    Says.say("$folder: version $number isn't proved\n${std.text.join(reasons, "\n")}")
+                    code = 1
+                    ""
+                }
+                ToolsFailed { why } => {
+                    Says.say("$folder: version $number isn't proved\n$why")
+                    code = 1
+                    ""
+                }
+                Halted { .. } => fail Halted {}
+            }
+        }
+    }
+    code
+}
+
+/// `if_touched`: for pull requests.
+pub fn Places.prove_all(p: Places, if_touched: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, sys.Linux, sys.Processes, Git, Halts, Says
+} fails { Halted } {
+    if if_touched && !(touched() ?? true) {
+        Says.say("This branch touches no migration, nor what runs, proves or tries them. There is nothing to do")
+        return 0
+    }
+    let tests = std.sys.Env.var("SWARM_TESTS") ?? ""
+    let program = std.sys.Process.self_path() ?? ""
+    if tests == "" || program == "" {
+        Says.say("SWARM_TESTS has to say what runs the tests, each word in a line of its own")
+        return 1
+    }
+    p.run_parts(parts_of(program, std.text.split(tests, "\n"), WORKERS))?
+}
+
+/// The exit code.
+priv fn scripted(c: Chain) -> u8 needs { lite.Sqlite, std.sys.Fs, Says } {
+    let why = try {
+        for number in c.later() {
+            let (before, operations) = read(sys.read_text(c.file(number, "yaml"))?)?
+            let (old, new) = (c.snapshot(before)?, c.snapshot(number)?)
+            sys.write(c.file(number, "run.sql"), std.bytes.of_str(script(plan(old, new, operations)?, old, new)?))?
+        }
+        return 0
+    } catch {
+        std.sys.IoError { kind, path, .. } => "$path: $kind"
+        Refused { reasons } => std.text.join(reasons, "\n")
+    }
+    Says.say(why)
+    1
+}
+
+priv fn Places.record_there(p: Places, folder: str) -> u8 needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, sys.Linux, Says } {
+    let why = try {
+        record(folder, p.project().whole()?)?
+        return 0
+    } catch {
+        NotRecorded { why } => why
+        std.sys.IoError { kind, path, .. } => "$path: $kind"
+        Refused { reasons } => std.text.join(reasons, "\n")
+    }
+    Says.say(why)
+    1
+}

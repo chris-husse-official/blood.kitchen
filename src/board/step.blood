@@ -1,0 +1,823 @@
+/// One step: the tickets that move, what else changes with them, and what is to be sent. It gets the rows of the epic, and says
+/// which changes they need, in their order. Whoever calls it saves them.
+///
+/// The product and the search run this same code. Only the storage behind it differs.
+namespace board.step
+
+const OWNER: str = "owner"
+const DEV_LEAD: str = "dev_lead"
+const SWARM: str = "swarm"
+const COLLEAGUES: str = "colleagues" // those who approve on the merge request
+const COMMITS: u64 = 10 // so many titles are shown of what somebody pushed
+
+pub const TURNED_DOWN: str = "this was turned down."
+
+/// There is no step to write, since nothing applies.
+@derive(Copy, Eq, Show)
+pub struct NothingChosen { pub ticket: i64 }
+
+/// One step that is being written.
+pub struct Writer {
+    /// The number of its event.
+    pub id: i64
+    /// As they are after all changes so far, since what follows can depend on them.
+    pub rows: board.Rows
+    pub changes: Vec<board.Change>
+    /// False: nobody saves the changes, only the rows matter. So it is in the search.
+    pub is_saved: bool = true
+}
+
+pub fn Writer.new(event: i64, move rows: board.Rows) -> Writer { Writer { id: event, rows: move rows, changes: [] } }
+
+pub fn Writer.does(mut w: Writer, move c: board.Change) fails { board.Refused } {
+    w.rows.change(c)?
+    if w.is_saved { w.changes.push(move c) }
+}
+
+pub fn Writer.does_all(mut w: Writer, all: Vec<board.Change>) fails { board.Refused } { for one in all { w.does(one.clone())? } }
+
+// ---- what a ticket says ---------------------------------------------------------------------------------------------
+
+/// Where a task works, and what is done in it. Without a repository, it's the project's first one, or none for a wait.
+pub struct Placed {
+    pub kind: flow.Kind = .Work
+    pub repository: Option<str> = .None
+    /// Succeeds once a wait is over.
+    pub command: Option<str> = .None
+}
+
+/// What a task is for, all by their numbers.
+pub struct Aims {
+    pub builds_on: Vec<i64> = []
+    pub covers: Vec<i64> = []
+    pub fixes: Vec<i64> = []
+}
+
+/// A plan is the version of this number.
+pub fn planned(event: i64, task: i64, number: i64, title: str, text: str, place: Placed, aims: Aims) -> Vec<board.Change> {
+    let all: Vec<board.Change> = [.Says(board.Text { ticket: task, number, event, title: title.clone(), text: text.clone() })]
+    if place.kind != .Work || place.repository.is_some() || place.command.is_some() {
+        all.push(.WorksIn(board.Place { task, version: number, kind: place.kind, repository: place.repository.clone(), command: place.command.clone() }))
+    }
+    for one in once(aims.builds_on) { all.push(.BuildsOn(board.Part { ticket: task, version: number, number: one })) }
+    for one in once(aims.covers) { all.push(.Covers(board.Part { ticket: task, version: number, number: one })) }
+    for one in once(aims.fixes) { all.push(.Fixes(board.Part { ticket: task, version: number, number: one })) }
+    all
+}
+
+/// Every number once, from the lowest to the highest.
+priv fn once(numbers: Vec<i64>) -> Vec<i64> {
+    let left = numbers.clone()
+    left.sort()
+    let all: Vec<i64> = []
+    for one in left { if all.is_empty() || all[all.len() - 1] != one { all.push(one) } }
+    all
+}
+
+/// Your yes to the epic and its stories as they are now.
+pub fn agreed(event: i64, f: flow.Facts) -> Vec<board.Change> {
+    let all: Vec<board.Change> = []
+    for t in f.tickets {
+        if t.level == .Task || t.state == .Cancelled || t.agreed { continue }
+        all.push(.Agreed(t.id, t.version, event))
+    }
+    all
+}
+
+/// `rules`: of a story, each with its number.
+pub fn Writer.says(mut w: Writer, ticket: i64, title: str, text: str, rules: Vec<(i64, str)>) fails { board.Refused } {
+    let number = w.rows.version_of(ticket) + 1
+    w.does(.Says(board.Text { ticket, number, event: w.id, title: title.clone(), text: text.clone(), rules: rules.clone() }))?
+}
+
+pub fn Writer.plans(mut w: Writer, task: i64, title: str, text: str, place: Placed, aims: Aims) fails { board.Refused } {
+    let number = w.rows.version_of(task) + 1
+    w.does_all(planned(w.id, task, number, title, text, place, aims))?
+}
+
+/// The number of the finding. `repository`: None: the epic has only one, or nobody said which.
+pub fn Writer.finds(mut w: Writer, ticket: i64, what: str, place: str, fix: str, repository: Option<str>) -> i64 fails { board.Refused } {
+    w.finds_this(board.Finding { id: 0, event: 0, ticket, what: what.clone(), place: place.clone(), fix: fix.clone(), repository: repository.clone() })?
+}
+
+/// The same. It gets its number here, and the event of this step.
+pub fn Writer.finds_this(mut w: Writer, move one: board.Finding) -> i64 fails { board.Refused } {
+    let id = w.rows.next_finding
+    w.does(.Found(board.Finding { id, event: w.id, ..one }))?
+    id
+}
+
+// ---- on the merge request -------------------------------------------------------------------------------------------
+
+/// The open reviews of this author that don't say what should change. What else they want explains them.
+pub fn says_nothing(f: flow.Facts, author: str) -> Vec<i64> {
+    [one.id for one in f.reviews if one.author == author && one.text.is_empty()]
+}
+
+/// Whoever wants the change hears this there. `words`: your own, which can have tags in them. `to`: what it answers.
+pub fn told(event: i64, key: str, epic: i64, one: flow.WantedChange, to: i64, text: str, words: Option<str>) -> board.Change {
+    let payload: Vec<(str, board.Value)> = [("ticket", .Int(epic)), ("to", .Int(to)), ("text", .Text("@${one.author}, $text"))]
+    if one.repository is .Some(name) { payload.push(("repository", .Text(name.clone()))) }
+    if words is .Some(said) { payload.push(("words", .Text(said.clone()))) }
+    .Sends(board.Post { event, key: key.clone(), kind: "reply", payload })
+}
+
+priv fn Writer.request(w: Writer, id: i64) -> board.Request fails { board.Refused } {
+    for one in w.rows.requests { if one.id == id { return one.clone() } }
+    fail board.refused("there is no request $id")
+}
+
+pub fn Writer.tells(mut w: Writer, key: str, epic: i64, one: flow.WantedChange, text: str, words: Option<str>) fails { board.Refused } {
+    let .Some(to) = w.request(one.id)?.news else { return }
+    w.does(told(w.id, key, epic, one, to, text, words))?
+}
+
+pub fn Writer.sends(mut w: Writer, key: str, kind: str, move payload: Vec<(str, board.Value)>) fails { board.Refused } {
+    w.does(.Sends(board.Post { event: w.id, key: key.clone(), kind: kind.clone(), payload: move payload }))?
+}
+
+/// What the swarm says under the news with this number, there where that is from. The loop sends it, once.
+pub fn Writer.answers_there(mut w: Writer, key: str, epic: i64, to: i64, text: str) fails { board.Refused } {
+    let payload: Vec<(str, board.Value)> = [("ticket", .Int(epic)), ("to", .Int(to)), ("text", .Text(text.clone()))]
+    let repository: Option<str> = .None
+    for one in w.rows.requests { if one.news == .Some(to) && repository.is_none() { repository = one.repository.clone() } }
+    if repository is .Some(name) { payload.push(("repository", .Text(name))) }
+    w.sends(key, "reply", move payload)?
+}
+
+/// Something is handed in for the current visit of the ticket, and nobody waits any longer before trying again.
+pub fn Writer.hands_in(mut w: Writer, me: flow.Ticket, kind: str, move more: board.Result) fails { board.Refused } {
+    w.keeps(w.id, me, kind, move more, board.Kept {})?
+}
+
+/// `event`: its own, or the one right after it.
+pub fn Writer.keeps(mut w: Writer, event: i64, me: flow.Ticket, kind: str, move more: board.Result, move kept: board.Kept) fails { board.Refused } {
+    w.does(.Handed(board.Result { id: event, ticket: me.id, visit: me.visit, version: version(me), kind: kind.clone(), ..more }, kept))?
+    if kind != "failure" { w.does(.PauseEnds(me.id))? }
+}
+
+/// The next event, in the same moment. What came in is the newest one, so there is none after it.
+pub fn Writer.right_after(mut w: Writer) -> i64 fails { board.Refused } {
+    let next = w.id + 1
+    w.does(.Event(next, w.id))?
+    next
+}
+
+// ---- a ticket that moves --------------------------------------------------------------------------------------------
+
+/// What a move sets, besides what every one of them does.
+priv struct Columns {
+    came_from: Option<flow.State> = .None
+    question: Option<i64> = .None
+    /// None: a new one begins.
+    visit: Option<i64> = .None
+    /// None: what everybody in that state waits for.
+    waits_for: Option<str> = .None
+}
+
+/// What a ticket waits for when it comes into a state.
+priv fn waits(s: flow.State) -> Option<str> {
+    match s {
+        .Backlog => .Some("to be agreed on")
+        .Ready => .Some("to be started")
+        .InProgress => .Some("to be built")
+        .ProductReview => .Some("the product manager's review")
+        .CodeReview => .Some("the dev lead's review")
+        .QaReview => .Some("the QA lead's review")
+        .Ci => .Some("CI")
+        .Release => .Some("the merge")
+        .Blocked | .Done | .Cancelled => .None
+    }
+}
+
+/// What a new ticket has besides what every one of them does.
+pub struct More {
+    pub priority: Option<i64> = .None
+    /// Where an epic was taken from.
+    pub source: Option<str> = .None
+    pub from_improvement: bool = false
+    pub approval: flow.Approval = .Nobody
+    pub requires_ci: bool = false
+}
+
+/// A new ticket with this number.
+priv fn created(event: i64, id: i64, level: flow.Level, parent: Option<i64>, more: More) -> Vec<board.Change> {
+    let first: flow.State = if level == .Task { .Ready } else { .Backlog }
+    let all = line(event, id, "created", "", first.word())
+    all.push(.NewTicket(board.Ticket {
+        id
+        level
+        parent
+        state: first
+        visit: event
+        step: event
+        waits_for: waits(first)
+        waits_since: .Some(event)
+        priority: more.priority
+        source: more.source.clone()
+        from_improvement: more.from_improvement
+        approval: more.approval
+        requires_ci: more.requires_ci
+    }))
+    all
+}
+
+/// A line of the history, which the chat hears of too.
+priv fn line(event: i64, ticket: i64, name: str, source: str, target: str) -> Vec<board.Change> {
+    let payload: Vec<(str, board.Value)> = [
+        ("ticket", .Int(ticket))
+        ("name", .Text(name.clone()))
+        ("source", .Text(source.clone()))
+        ("target", .Text(target.clone()))
+    ]
+    [
+        .Moves(board.Move { step: event, ticket, name: name.clone(), source: source.clone(), target: target.clone() })
+        .Sends(board.Post { event, key: "moved-$event-$ticket", kind: "moved", payload })
+    ]
+}
+
+pub fn Writer.create(mut w: Writer, level: flow.Level, parent: Option<i64>, more: More) -> i64 fails { board.Refused } {
+    let id = w.rows.next_ticket
+    w.does_all(created(w.id, id, level, parent, more))?
+    id
+}
+
+pub fn Writer.move_to(mut w: Writer, t: flow.Ticket, name: str, to: flow.State) fails { board.Refused } { w.moves_with(t, name, to, Columns {})? }
+
+priv fn Writer.moves_with(mut w: Writer, t: flow.Ticket, name: str, to: flow.State, columns: Columns) fails { board.Refused } {
+    w.does_all(line(w.id, t.id, name, t.state.word(), to.word()))?
+    let is_epic = t.level == .Epic
+    // it came during a merge that didn't go through
+    if is_epic && t.approval != .MergeRequest && to != .Done && w.rows.needs_approval() { w.does(.ApprovedThere(t.id))? }
+    let visit = columns.visit ?? w.id
+    w.does(.Is(board.Moved {
+        ticket: t.id
+        state: to
+        came_from: columns.came_from
+        question: columns.question
+        step: w.id
+        visit
+        waits_for: if columns.waits_for.is_some() { columns.waits_for.clone() } else { waits(to) }
+        waits_since: if to.is_final() { .None } else { .Some(w.id) }
+        // an epic keeps its turn only in CI and Release
+        turn: t.turn && (!is_epic || to is .Ci | .Release)
+    }))?
+    w.does(.WorkEnds(t.id, w.id))?
+    w.does(.PauseEnds(t.id))?
+    // it came during this merge, and the next one waits for it
+    if t.kind == .Merge && to == .Done && w.rows.needs_approval() { w.does(.ApprovedThere(t.epic))? }
+    // a merge belongs to one visit of Release. The next one has a merge of its own
+    if is_epic && visit != t.visit && to != .Done { w.does(.MergeGivenUp(t.id, w.id))? }
+}
+
+// ---- a step that was chosen -----------------------------------------------------------------------------------------
+
+/// Takes the transition that was chosen, and saves all of it. `repositories`: those of the project. `also` adds what else
+/// belongs to the step.
+pub fn take(
+    event: i64
+    f: flow.Facts
+    c: flow.Choice
+    repositories: flow.order.Repositories
+    also: (mut Writer) -> Result<(), board.Refused>
+) -> Writer needs { board.Storage } fails { board.Refused, NothingChosen } {
+    let .Some(rows) = move board.Storage.load(f.ticket.id)? else { fail board.refused("there is no ticket ${f.ticket.id}") }
+    let w = Writer.new(event, move rows)
+    w.steps(f, c, repositories, also)?
+    board.Storage.save(w.changes)?
+    w
+}
+
+/// The same, over what is written already.
+pub fn Writer.steps(
+    mut w: Writer
+    f: flow.Facts
+    c: flow.Choice
+    repositories: flow.order.Repositories
+    also: (mut Writer) -> Result<(), board.Refused>
+) fails { board.Refused, NothingChosen } {
+    w.takes(f, c, repositories)?
+    also(mut w)?
+    w.ends(f.ticket.epic, f.ticket.id, if c.taken is .Move(one) { one.name.clone() } else { "" }, c.asked)?
+}
+
+priv fn Writer.takes(mut w: Writer, f: flow.Facts, c: flow.Choice, repositories: flow.order.Repositories) fails { board.Refused, NothingChosen } {
+    let me = f.ticket
+    let taken = if c.taken is .Move(one) { one.clone() } else { fail NothingChosen { ticket: me.id } }
+    let name = taken.name.clone()
+    let to = if taken.target is .To(state) { state } else { me.came_from ?? me.state }
+    let columns = Columns {}
+    // an epic that asks in Release before its first merge starts CI again after the answer
+    let leaves = name == "ask" && me.state == .Release && !f.is_half_way()
+    if !taken.new_visit && !leaves && (name != "answered" || me.is_blocked_by("ask")) { columns.visit = .Some(me.visit) }
+    if taken.effects.contains(.Question) { w.asks(f, name, mut columns)? }
+    if to == .Blocked { columns.came_from = .Some(way_back(f, name)) }
+    let worker: Option<(str, str)> = .None
+    for one in w.rows.work { if one.ticket == me.id && one.ended.is_none() { worker = .Some((one.role.clone(), one.employee.clone())) } }
+    w.moves_with(me, name, to, columns)?
+    if taken.effects.contains(.StartWork) && worker is .Some(who) {
+        w.does(.Works(board.Work { id: w.id, ticket: me.id, visit: w.id, role: who.0.clone(), employee: who.1.clone() }))?
+    }
+    if leaves { w.does(.Loses(me.id, "ci"))? }
+    w.decides_what_is_wanted(f, name)? // half way, a task comes of it in this step
+    if to.is_final() { w.tells_that_its_over(f, to)? }
+    for effect in taken.effects { w.applies(f, c, name, repositories, effect)? }
+    w.decides_on_theirs(f, name)?
+}
+
+/// The row of the step comes last, and SQLite then checks the whole epic. `asked`: what each transition of the ticket answered.
+pub fn Writer.ends(mut w: Writer, epic: i64, ticket: i64, name: str, asked: Vec<(str, flow.Answer)>) fails { board.Refused } {
+    w.does(.Ends(board.Ended { event: w.id, epic, ticket, name: name.clone(), asked: asked.clone() }))?
+}
+
+priv fn Writer.applies(mut w: Writer, f: flow.Facts, c: flow.Choice, name: str, repositories: flow.order.Repositories, effect: flow.Effect) fails {
+    board.Refused
+} {
+    let me = f.ticket
+    match effect {
+        .Agree => w.does_all(agreed(w.id, f))?
+        .StartWork | .Question => {} // they're a part of the move itself
+        .Pass => {
+            let who = reviewer(me.state)
+            let result = if who == "ci" { f.latest("ci") } else { f.review_of(who) }
+            if result is .Some(its) { w.does(.Passes(board.Passed { ticket: me.id, who, result: its.id }))? }
+        }
+        .LoseApprovals => w.does(.Loses(me.id, ""))?
+        .LoseCi => w.does(.Loses(me.id, "ci"))?
+        .LoseApproval => w.does(.Loses(me.id, "approval"))?
+        .LoseApprovalIfFixed => if w.was_fixed_since(me.id) { w.does(.Loses(me.id, "approval"))? }
+        .Approve => w.approves(f, name)?
+        .FindingFromReply => {
+            let said = last_reply(f)
+            let _ = w.finds(me.id, if said.is_empty() { "A change" } else { said }, "the epic", "What you asked for", .None)?
+        }
+        .FindingsFromRequests => w.findings_from_requests(f, c, name)?
+        .FindingFromTheirs => w.finding_from_theirs(f)?
+        .AcceptFindings => w.settles([one.id for one in f.findings], "accepted")?
+        .DropReview => {
+            let reviews = [r.id for r in w.rows.results if r.ticket == me.id && r.visit == me.visit && (r.kind == "review" || r.kind == "ci")]
+            w.settles([one.id for one in w.rows.findings if one.settled.is_none() && reviews.contains(one.event)], "dropped")?
+        }
+        .CancelBelow => w.cancels_below(f)?
+        .CancelOpen => w.cancels(f, flow.facts.below(f, me))?
+        .PlanMerges => {
+            // what the dev lead hasn't planned. An epic that changes only one repository is merged as a whole
+            let order = changed(f, repositories, [])
+            if order.len() > 1 || f.has_release_tasks() { w.adds_merges(f, repositories, order)? }
+        }
+        .PlanChanges => w.plans_changes(f, repositories)?
+        .Waited => w.does(.Handed(board.Result {
+            id: w.id
+            ticket: me.id
+            visit: me.visit
+            version: version(me)
+            kind: "waited"
+            role: .Some(OWNER.clone())
+        }, board.Kept {}))?
+        .EpicChanged => if me.kind == .Change {
+            w.does(.Loses(me.epic, "ci"))?
+            w.does(.Loses(me.epic, "approval"))?
+            // whoever tests the epic now does so without the change
+            w.does(.WorkEnds(me.epic, w.id))?
+        }
+    }
+}
+
+priv fn version(t: flow.Ticket) -> Option<i64> { if t.version == 0 { .None } else { .Some(t.version) } }
+
+priv fn last_reply(f: flow.Facts) -> str {
+    if f.replies.is_empty() { "" } else { f.replies[f.replies.len() - 1].text.clone() ?? "" }
+}
+
+priv fn way_back(f: flow.Facts, name: str) -> flow.State {
+    // findings that need a new plan lead back to In Progress
+    if name == "qa-findings-to-lead" { return .InProgress }
+    // nothing is merged after that without passing CI again. Half way, that happens in Release
+    let at = f.ticket.counts_as()
+    let to_ci = f.ticket.level == .Epic && at == .Release && !f.is_half_way()
+    if to_ci && (name == "interfered" || name == "ask") { .Ci } else { at }
+}
+
+// ---- questions ------------------------------------------------------------------------------------------------------
+
+/// The question the ticket waits for: the one that the work left, or a new one.
+priv fn Writer.asks(mut w: Writer, f: flow.Facts, name: str, mut columns: Columns) fails { board.Refused } {
+    let me = f.ticket
+    let its = w.id
+    let new = what_to_ask(f, name)
+    let left: Option<view flow.Result> = if name == "ask" { f.open_question() } else { .None }
+    if left is .Some(there) {
+        its = there.id
+        new = (there.asked.clone() ?? DEV_LEAD.clone(), there.text.clone() ?? "")
+    } else {
+        w.does(.Handed(board.Result {
+            id: its
+            ticket: me.id
+            visit: me.visit
+            version: version(me)
+            kind: "question"
+            role: .Some(SWARM.clone())
+            asked: .Some(new.0.clone())
+            text: .Some(new.1.clone())
+        }, board.Kept {}))?
+    }
+    if name == "interfered" && f.interference.is_empty() {
+        w.asks_about_changes(f, its)?
+    } else if name == "interfered" {
+        // what you were asked about before, and haven't settled, is part of it again
+        let about = [one.id for one in w.rows.interference if one.ticket == me.id && (one.question.is_none() || one.question == me.question)]
+        for one in about { w.does(.InterferenceAsked(one, its))? }
+    }
+    w.sends("question-$its", "question", [("ticket", .Int(me.id)), ("asked", .Text(new.0.clone())), ("text", .Text(new.1.clone()))])?
+    columns.question = .Some(its)
+    columns.waits_for = .Some("an answer from the ${new.0}: ${new.1}")
+}
+
+/// Who is asked, and what.
+priv fn what_to_ask(f: flow.Facts, name: str) -> (str, str) {
+    if name == "needs-approval" {
+        return (if f.epic().approval == .Owner { OWNER.clone() } else { COLLEAGUES.clone() }, "May it be merged?")
+    }
+    if name == "needs-explanation" {
+        let who: Vec<str> = []
+        for one in unexplained(f) { if !who.contains(one) { who.push(one.clone()) } }
+        let names = std.text.join(who, " and ")
+        return (COLLEAGUES.clone(), "$names requested changes on the merge request without saying which. What should change?")
+    }
+    if name == "interfered" {
+        let said = if f.interference.is_empty() { what_they_want(to_decide(f), f.is_half_way()) } else { what_they_did(f.interference, f.ticket.level) }
+        return (OWNER.clone(), said)
+    }
+    if name == "qa-findings-to-lead" { return (DEV_LEAD.clone(), "The QA lead has findings that need a new plan.") }
+    if flow.facts.stuck(f) is .Some(its) { return (its.asked.clone(), "It's stuck: ${its.why}. How does it go on?") }
+    (DEV_LEAD.clone(), "How does it go on?")
+}
+
+/// Whose reviews don't say what should change, and who hasn't said it in another one.
+priv fn unexplained(f: flow.Facts) -> Vec<str> {
+    let said = [one.author.clone() for one in f.reviews if !one.text.is_empty()]
+    [one.author.clone() for one in f.reviews if !said.contains(one.author)]
+}
+
+/// What you still have to decide.
+priv fn to_decide(f: flow.Facts) -> Vec<flow.WantedChange> { [one.clone() for one in f.wanted if one.decided.is_none()] }
+
+/// Whoever wants them hears once that it takes a while.
+priv fn Writer.asks_about_changes(mut w: Writer, f: flow.Facts, question: i64) fails { board.Refused } {
+    for one in to_decide(f) {
+        let is_new = w.request(one.id)?.question.is_none()
+        w.does(.RequestAsked(one.id, question))?
+        if is_new {
+            let said = "this is being looked at. You'll hear here what was decided, and nothing is merged until then."
+            w.tells("looked-at-${one.id}", f.ticket.id, one, said, .None)?
+        }
+    }
+}
+
+/// Whoever was promised to hear what is decided hears that nothing will come of it.
+priv fn Writer.tells_that_its_over(mut w: Writer, f: flow.Facts, to: flow.State) fails { board.Refused } {
+    let said = if to == .Cancelled { "the epic was cancelled, so this won't be changed." } else { "the epic was merged without this change." }
+    for one in f.wanted { if w.request(one.id)?.question.is_some() { w.tells("over-${one.id}", f.ticket.id, one, said, .None)? } }
+}
+
+/// You've decided on the changes that you were asked about. A large one changes the stories first, but not half way: then
+/// every change is a task of the release.
+priv fn Writer.decides_what_is_wanted(mut w: Writer, f: flow.Facts, name: str) fails { board.Refused } {
+    let how = name.strip_suffix("-half-way") ?? name
+    if how != "import-wanted" && how != "drop-wanted" { return }
+    // yours, or of whom you asked to answer it
+    let said: Vec<str> = []
+    for reply in f.replies { if reply.text is .Some(text) && !text.is_empty() { said.push(text.clone()) } }
+    for one in to_decide(f) {
+        if !one.asked { continue }
+        w.does(.RequestAnswered(one.id, w.id))?
+        let silent = says_nothing(f, one.author)
+        let key = "decided-${one.id}"
+        if how == "drop-wanted" {
+            w.does(.RequestClosed(one.id, "declined", w.id))?
+            for request in silent { w.does(.RequestClosed(request, "declined", w.id))? }
+            w.tells(key, f.ticket.id, one, TURNED_DOWN, .Some(if said.is_empty() { "" } else { said[said.len() - 1].clone() }))?
+        } else if one.size == .Large && !f.is_half_way() {
+            w.tells(key, f.ticket.id, one, "this was agreed to. What is built changes in the plan first, and then in the code.", .None)?
+        } else {
+            let fix = "The owner decided on it:\n\n${std.text.join(said, "\n\n")}"
+            let finding = w.finds(f.ticket.id, "${one.author}: ${one.text}", "the merge request", fix, one.repository)?
+            w.does(.RequestFound(one.id, finding))?
+            for request in silent { w.does(.RequestFound(request, finding))? }
+            w.tells(key, f.ticket.id, one, "this was agreed to, and it will be changed.", .None)?
+        }
+    }
+}
+
+/// You've said what should happen to somebody else's commits: the last one that you were asked about, and all before it.
+/// The swarm does that before anything else happens to the ticket.
+priv fn Writer.decides_on_theirs(mut w: Writer, f: flow.Facts, name: str) fails { board.Refused } {
+    let what = match name {
+        "import-wanted" | "import-wanted-half-way" => "import"
+        "drop-wanted" | "drop-wanted-half-way" => "drop"
+        _ => return
+    }
+    if f.ticket.question.is_none() { return }
+    let all = [one.clone() for one in w.rows.interference if one.ticket == f.ticket.id && one.question == f.ticket.question && one.what == "commits"]
+    for at in 0..all.len() {
+        let one = all[at]
+        let is_last = true
+        for later in all { if later.id > one.id && later.repository == one.repository { is_last = false } }
+        if !is_last { continue }
+        let commit: board.Value = if one.sha is .Some(sha) { .Text(sha.clone()) } else { .Null }
+        let payload: Vec<(str, board.Value)> = [("ticket", .Int(f.ticket.id)), ("what", .Text(what.clone())), ("commit", commit), ("by", .Text(one.who.clone()))]
+        let key = "theirs-${w.id}"
+        if one.repository is .Some(repository) {
+            key.push("-$repository")
+            payload.push(("repository", .Text(repository.clone())))
+        }
+        w.sends(key, "theirs", move payload)?
+    }
+}
+
+/// What isn't small of what somebody wants changed on the merge request, and what you're asked about it.
+pub fn what_they_want(all: Vec<flow.WantedChange>, half_way: bool) -> str {
+    let said: Vec<str> = []
+    let is_large = false
+    for one in all {
+        let why = if one.size == .Unclear { "it isn't clear what is meant" } else { "that is much work, or another direction" }
+        let quoted = std.text.join(["> $line".trim_end() for line in lines(one.text)], "\n")
+        said.push("${one.author} wants a change on the merge request, and $why:\n\n$quoted")
+        if one.size == .Large { is_large = true }
+    }
+    let asks = if all.len() == 1 { "Should it be made, and how?" } else { "Should they be made, and how?" }
+    let first = if is_large && !half_way { " When it's a large one, the product manager changes the stories with you first." } else { "" }
+    said.push("$asks$first If not, say why: that is written there as the answer.")
+    std.text.join(said, "\n\n")
+}
+
+/// However they end. A form feed and the like ends one too.
+pub fn lines(text: str) -> Vec<str> {
+    let all = text.replace("\r\n", "\n")
+    for end in ["\r", "\u{b}", "\u{c}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{85}", "\u{2028}", "\u{2029}"] { all = all.replace(end, "\n") }
+    if all.is_empty() { return [] }
+    (all.strip_suffix("\n") ?? all).split("\n")
+}
+
+/// What somebody else did to a branch or a merge request, and what you're asked about it.
+pub fn what_they_did(all: Vec<flow.Interference>, level: flow.Level) -> str {
+    let said: Vec<str> = []
+    let (pushed, only_merged) = (false, true)
+    for one in all {
+        if one.what != "merged" { only_merged = false }
+        match one.what {
+            "commits" => {
+                pushed = true
+                said.push("${one.by} pushed ${these_commits("to its branch", one.commits)}")
+            }
+            "merged" => {
+                let early = "${one.by} merged ${one.repository.clone() ?? "it"} before the epic was ready"
+                said.push("$early, so that part is in main without all that it needed.")
+            }
+            "closed" => said.push("${one.by} closed its merge request.")
+            _ => said.push("${one.by} deleted its branch.")
+        }
+    }
+    said.push(if pushed {
+        "Should that become part of the ${level.word()}, or be thrown away?"
+    } else if only_merged {
+        "Should the epic go on with the rest?"
+    } else {
+        "Should it be opened again, so that the ${level.word()} goes on?"
+    })
+    if level == .Epic { said.push("If you don't want the epic any more, tell the product manager to cancel it.") }
+    std.text.join(said, " ")
+}
+
+/// How many somebody pushed `where_`, and their titles, as the end of a sentence.
+pub fn these_commits(where_: str, titles: Vec<str>) -> str {
+    let count = if titles.len() > 1 { "${titles.len()} commits" } else { "a commit" }
+    let shown = [titles[i].clone() for i in 0..std.num.min(titles.len(), COMMITS)]
+    if titles.len() > COMMITS { shown.push("and ${titles.len() - COMMITS} more") }
+    if shown.is_empty() { "$count $where_." } else { "$count $where_: ${std.text.join(shown, "; ")}." }
+}
+
+// ---- approvals ------------------------------------------------------------------------------------------------------
+
+/// Who passes a ticket in this state: a role, or `ci`.
+priv fn reviewer(s: flow.State) -> str {
+    match s {
+        .ProductReview => "product_manager"
+        .CodeReview => "dev_lead"
+        .QaReview => "qa_lead"
+        _ => "ci"
+    }
+}
+
+/// Any run since the approval counts, also one that has to be repeated, or that was before a clash.
+///
+/// Even a late one counts, the only exception to "a late result counts for nothing": its fixes are on the branch, and
+/// nobody has approved them. But when the approval is about the very commit that has the fixes, they were seen.
+priv fn Writer.was_fixed_since(w: Writer, ticket: i64) -> bool {
+    for one in w.rows.passed {
+        if one.ticket != ticket || one.who != "approval" { continue }
+        for result in w.rows.results { if result.id == one.result { return board.facts.is_fixed_after(w.rows, result) } }
+    }
+    false
+}
+
+priv fn Writer.approves(mut w: Writer, f: flow.Facts, name: str) fails { board.Refused } {
+    let me = f.ticket
+    if name != "approved" && name != "approved-half-way" {
+        if f.on_merge_request is .Some(there) { w.does(.Passes(board.Passed { ticket: me.id, who: "approval", result: there.id }))? }
+        return
+    }
+    w.does(.Handed(board.Result {
+        id: w.id
+        ticket: me.id
+        visit: me.visit
+        version: version(me)
+        kind: "approval"
+        role: .Some(OWNER.clone())
+        ok: .Some(true)
+        sha: if f.passed.get_view("ci") is .Some(its) { its.sha.clone() } else { .None }
+        place: .Some("chat")
+        text: if f.replies.is_empty() { .None } else { f.replies[f.replies.len() - 1].text.clone() }
+    }, board.Kept {}))?
+    w.does(.Passes(board.Passed { ticket: me.id, who: "approval", result: w.id }))?
+}
+
+// ---- findings -------------------------------------------------------------------------------------------------------
+
+priv fn Writer.settles(mut w: Writer, findings: Vec<i64>, how: str) fails { board.Refused } {
+    for one in findings { w.does(.Settled(one, how.clone(), w.id))? }
+}
+
+priv fn is_about_requests(name: str) -> bool {
+    for one in board.facts.ON_MERGE_REQUEST { if one == name { return true } }
+    false
+}
+
+/// From the comments only when a model said so. A review that requests changes needs no model.
+priv fn Writer.findings_from_requests(mut w: Writer, f: flow.Facts, c: flow.Choice, name: str) fails { board.Refused } {
+    let asks = false
+    for one in c.asked { if one.1.applies == .Some(true) && is_about_requests(one.0) { asks = true } }
+    let found: Vec<(i64, str, str)> = []
+    if asks { for one in f.requests { found.push((one.id, one.text.clone(), "What the comment asks for")) } }
+    for one in f.reviews {
+        if !one.text.is_empty() && one.size == .Some(.Small) { found.push((one.id, "${one.author}: ${one.text}", "What the review asks for")) }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let by: Map<str, i64> = Map.new()
+    let last: i64 = 0
+    for one in found {
+        let its = w.request(one.0)?
+        last = w.finds(f.ticket.id, one.1, "the merge request", one.2, its.repository)?
+        w.does(.RequestFound(one.0, last))?
+        by.insert(its.author.clone(), last)
+    }
+    // a review that said nothing is explained by its author, or by whoever answered when that was asked
+    let explained = name == "mr-findings-while-waiting" && !f.ticket.is_blocked_by("needs-approval")
+    for one in f.reviews {
+        if one.text.is_empty() && (explained || by.contains(one.author)) { w.does(.RequestFound(one.id, by.get_cloned(one.author) ?? last))? }
+    }
+}
+
+/// Half way, the commits that somebody else pushed go through every review in a task of their own.
+priv fn Writer.finding_from_theirs(mut w: Writer, f: flow.Facts) fails { board.Refused } {
+    for one in f.interference {
+        if !one.asked || one.what != "commits" { continue }
+        let what = "${one.by} pushed ${these_commits("to its branch", one.commits)}"
+        let fix = "Make them part of the epic, so that every review and check sees them"
+        let _ = w.finds(f.ticket.id, what, "the epic's branch", fix, one.repository)?
+    }
+}
+
+// ---- release tasks --------------------------------------------------------------------------------------------------
+
+/// What the tasks of an epic change, in the order in which it's merged: each after those that it needs, otherwise as the
+/// project has them, and `gates` right after the first one. `also`: what else it changes from now on.
+pub fn changed(f: flow.Facts, repositories: flow.order.Repositories, also: Vec<str>) -> Vec<str> {
+    let there = also.clone()
+    for t in f.tickets {
+        if t.level != .Task || t.state == .Cancelled || !(t.kind is .Work | .Change) { continue }
+        there.push(if !t.repository.is_empty() { t.repository.clone() } else if repositories.names.is_empty() { "" } else { repositories.names[0].clone() })
+    }
+    let order = [name.clone() for name in repositories.in_order() if there.contains(name) && name != flow.GATES]
+    let others: Vec<str> = []
+    for name in there { if name != flow.GATES && !order.contains(name) && !others.contains(name) { others.push(name.clone()) } }
+    others.sort()
+    order.append_move(move others)
+    if !there.contains(flow.GATES) { return order }
+    let all: Vec<str> = []
+    for i in 0..order.len() {
+        all.push(order[i].clone())
+        if i == 0 { all.push(flow.GATES.clone()) }
+    }
+    if all.is_empty() { [flow.GATES.clone()] } else { all }
+}
+
+/// The merges that aren't over: each with its repository.
+priv fn open_merges(f: flow.Facts) -> Vec<(str, i64)> {
+    [(t.repository.clone(), t.id) for t in f.tickets if t.level == .Task && t.kind == .Merge && !t.state.is_final()]
+}
+
+/// A task of the epic itself.
+priv fn Writer.creates(mut w: Writer, f: flow.Facts, title: str, text: str, kind: flow.Kind, repository: str, aims: Aims) -> i64 fails {
+    board.Refused
+} {
+    let task = w.create(.Task, .Some(f.ticket.id), More {})?
+    w.plans(task, title, text, Placed { kind, repository: .Some(repository.clone()) }, aims)?
+    task
+}
+
+/// One for each of these repositories that has none. `order`: that of all that isn't merged yet.
+///
+/// What the dev lead has planned stays. What the swarm added before is planned anew, since a new one may have to come
+/// before it.
+priv fn Writer.adds_merges(mut w: Writer, f: flow.Facts, repositories: flow.order.Repositories, order: Vec<str>) fails { board.Refused } {
+    let there = open_merges(f)
+    let have = [one.0.clone() for one in there]
+    if [name.clone() for name in order if !have.contains(name)].is_empty() { return }
+    let planned: Map<str, i64> = Map.new()
+    for one in there { if f.planned_merges.contains(one.1) { planned.insert(one.0.clone(), one.1) } }
+    w.cancels(f, [one.1 for one in there if !planned.contains(one.0)])?
+    let before: Map<str, Set<str>> = Map.new()
+    for one in there {
+        if !planned.contains(one.0) { continue }
+        let on = all_before(f, one.1)
+        let names: Set<str> = Set.new()
+        for other in there { if planned.contains(other.0) && on.contains(other.1) { names.insert(other.0.clone()) } }
+        before.insert(one.0.clone(), move names)
+    }
+    let added = flow.order.added_merges(order, before, repositories.needs, f.is_half_way())
+    for repository in added.keys_view() {
+        let on = [t.id for t in w.rows.tickets if t.level == .Task && !t.state.is_final() && w.rows.is_change_in(t.id, repository)]
+        if added.get_view(repository) is .Some(after) {
+            for name in after.items_view() { if planned.get_cloned(name) is .Some(task) { on.push(task) } }
+        }
+        let task = w.creates(f, "Merge $repository", "", .Merge, repository, Aims { builds_on: on })?
+        planned.insert(repository.clone(), task)
+    }
+}
+
+/// Everything that a task builds on, all the way.
+priv fn all_before(f: flow.Facts, task: i64) -> Vec<i64> {
+    let found: Vec<i64> = []
+    let open = f.at(task).builds_on.clone()
+    while !open.is_empty() {
+        let one = open.pop() ?? 0
+        if found.contains(one) { continue }
+        found.push(one)
+        open.append_copy(f.at(one).builds_on)
+    }
+    found
+}
+
+/// One task for each repository, with all that was found in it. It's merged again after that.
+priv fn Writer.plans_changes(mut w: Writer, f: flow.Facts, repositories: flow.order.Repositories) fails { board.Refused } {
+    let left = [one.0.clone() for one in open_merges(f)]
+    let all = changed(f, repositories, [])
+    let default = if !left.is_empty() && !left[0].is_empty() { left[0].clone() } else if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+    let found: Map<str, (Vec<str>, Vec<i64>)> = Map.new()
+    for one in w.rows.findings {
+        if one.ticket != f.ticket.id || !w.rows.is_open(one) { continue }
+        let name = one.repository.clone() ?? ""
+        if name.is_empty() { name = default.clone() }
+        let its = found.get_cloned(name) ?? ([], [])
+        its.0.push("${one.what}\n\nWhere: ${one.place}\n\nFix: ${one.fix}")
+        its.1.push(one.id)
+        found.insert(move name, move its)
+    }
+    for repository in found.keys_view() {
+        let .Some(its) = found.get_view(repository) else { continue }
+        let title = "Fix what came up in the release of $repository"
+        w.creates(f, title, std.text.join(its.0, "\n\n"), .Change, repository, Aims { fixes: its.1.clone() })?
+    }
+    let also = [name.clone() for name in found.keys_view()]
+    let order = [name.clone() for name in changed(f, repositories, also) if left.contains(name) || found.contains(name)]
+    w.adds_merges(f, repositories, order)?
+}
+
+// ---- cancelling -----------------------------------------------------------------------------------------------------
+
+priv fn Writer.cancels(mut w: Writer, f: flow.Facts, going: Vec<i64>) fails { board.Refused } {
+    for id in going { if id != f.ticket.id { w.move_to(f.at(id), "cancel", .Cancelled)? } }
+}
+
+priv fn Writer.cancels_below(mut w: Writer, f: flow.Facts) fails { board.Refused } {
+    let me = f.ticket
+    let going = flow.facts.below(f, me)
+    w.cancels(f, going)?
+    // a task of another story, or of the epic, went along: what it was for has to be planned again there
+    let lost: Map<i64, Vec<i64>> = Map.new()
+    for id in going {
+        let task = f.at(id)
+        let .Some(parent) = task.parent else { continue }
+        // the own story of a cancelled task gets a new plan in the same step
+        if task.level != .Task || going.contains(parent) || (me.level == .Task && me.parent == .Some(parent)) { continue }
+        let its = lost.get_cloned(parent) ?? []
+        its.push(id)
+        lost.insert(parent, move its)
+    }
+    for parent in lost.keys_view() {
+        let tasks = std.text.join(["$id" for id in lost.get_cloned(parent) ?? []], ", ")
+        let what = "Task $tasks was cancelled together with ticket ${me.id}"
+        let _ = w.finds(parent, what, "the plan", "Plan again what it was for", .None)?
+    }
+}

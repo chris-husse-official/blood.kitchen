@@ -1,0 +1,346 @@
+/// Projects that are archived, taken back and deleted while work goes on in them, in a whole swarm.
+namespace tests.together
+
+const BUILD: str = "echo 1 > one\n$HAND_IN"
+const HELD: str = "echo half > half\n${tests.under.HOLD}\n$HAND_IN"
+
+/// The images and the containers of a project.
+priv fn built_of(g: Together, name: str) -> Vec<str> needs { Needed } { (sys.read_text("${g.t.root}/docker/$name.built") ?? "").lines() }
+
+priv fn containers_of(g: Together, name: str) -> Vec<str> needs { Needed } { tests.local.there("${g.t.root}/docker").filter { one => one.starts_with("$name.") } }
+
+/// The only task of an epic.
+priv fn task_of(g: Together, name: str, epic: i64) -> i64 needs { Needed } { tests.under.number(g.one(name).one("SELECT id FROM ticket WHERE epic = $epic AND level = 'task'")) }
+
+/// How the runs of a ticket ended.
+priv fn ends_of(g: Together, name: str, ticket: i64) -> Vec<str> needs { Needed } { g.one(name).all("SELECT coalesce(how, '') FROM run WHERE ticket = $ticket AND role = 'coder' ORDER BY id") }
+
+/// It's archived, and nothing of it is done any more.
+priv fn is_archived(g: Together, name: str) needs { Needed } {
+    g.does(.Archive, name)
+    until_tidy(g, name)
+}
+
+priv fn until_tidy(g: Together, name: str) needs { Needed } {
+    let (caches, ci_caches) = (g.t.home.of.project(name).caches(), g.t.home.of.project(name).ci_caches())
+    g.until("$name is archived") { g.is(name, "archived") && !sys.exists(caches) && !sys.exists(ci_caches) && built_of(g, name).is_empty() && containers_of(g, name).is_empty() }
+}
+
+priv fn is_deleted(g: Together, name: str) needs { Needed } {
+    g.does(.Delete, name)
+    g.until("$name is deleted") { !g.names().contains(name) }
+}
+
+priv fn refs(g: Together, name: str) -> str needs { Needed } { g.one(name).project.git(["for-each-ref"]) }
+
+/// Its remote can't be found, until it comes back.
+priv fn goes_away(g: Together, name: str, is_so: bool) needs { Needed } {
+    let (here, away) = ("${g.t.root}/$name", "${g.t.root}/away of $name")
+    if is_so { sys.move_to(here, away) ?? () } else { sys.move_to(away, here) ?? () }
+}
+
+// ---- archiving ------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "a merge that runs is finished before the project is archived" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        g.runs() {
+            g.until_is("shop", "ready")
+            g.waits_at("merge begins", "shop")
+            let epic = g.epic("shop", "First", BUILD)
+            g.until_there()
+            let other = g.epic("shop", "Second", HELD)
+            g.until_held("shop")
+            let later = g.epic("shop", "Third", BUILD) // the only coder is busy
+            g.does(.Archive, "shop")
+            let task = task_of(g, "shop", other)
+            g.until("the coder is halted") { ends_of(g, "shop", task) == ["interrupted"] }
+            assert g.states() == ["api ready", "shop archived"] && g.one("shop").state(epic) == "release"
+            run.rests(500)
+            assert ends_of(g, "shop", task_of(g, "shop", later)).is_empty() && !g.main("shop").contains("one") // nothing new starts meanwhile
+            g.goes_on()
+            until_tidy(g, "shop")
+            assert g.one("shop").state(epic) == "done" && g.main("shop").contains("one")
+            assert ends_of(g, "shop", task_of(g, "shop", later)).is_empty()
+        }
+    }? }
+}
+
+/// The swarm gets SIGKILL at this point of a merge, once you've archived the shop, or also deleted it. Gives back the
+/// epic, and another one that a coder worked on.
+priv fn killed_in_a_merge(g: Together, point: str, deletes: bool) -> (i64, i64) needs { Needed } fails { std.sys.IoError } {
+    let its = g.t.unwatched()?
+    g.until_is("shop", "ready")
+    g.waits_at(point, "shop")
+    let epic = g.epic("shop", "First", BUILD)
+    g.until_there()
+    let other = g.epic("shop", "Second", HELD)
+    g.until_held("shop")
+    g.does(.Archive, "shop")
+    let task = task_of(g, "shop", other)
+    g.until("the coder is halted") { ends_of(g, "shop", task) == ["interrupted"] }
+    assert g.is("shop", "archived")
+    if deletes {
+        g.does(.Delete, "shop")
+        g.until_is("shop", "deleting")
+    }
+    its.signals(sys.KILL)
+    assert its.ends() == -sys.KILL
+    g.goes_on()
+    (epic, other)
+}
+
+@tag("slow")
+test "the next start finishes a merge that was killed" {
+    for point in ["merge begins", "main has it"] {
+        provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+            let g = there(root, ["api", "shop"])?
+            let (epic, other) = killed_in_a_merge(g, point, false)?
+            assert g.main("shop").contains("one") == (point == "main has it")
+            g.runs() {
+                g.until_done("shop", epic)
+                until_tidy(g, "shop")
+                assert g.states() == ["api ready", "shop archived"] && g.main("shop").contains("one")
+            }
+            let main = refs(g, "shop")
+            g.runs() { // only that merge needed it
+                g.until_is("api", "ready")
+                run.rests(500)
+                assert g.is("shop", "archived") && refs(g, "shop") == main && !sys.exists(g.t.home.caches())
+            }
+            assert ends_of(g, "shop", task_of(g, "shop", other)) == ["interrupted"] && g.told().is_empty()
+        }? }
+    }
+}
+
+@tag("slow")
+test "a killed merge waits for its remote" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        let (epic, _) = killed_in_a_merge(g, "main has it", false)?
+        goes_away(g, "shop", true)
+        g.runs() {
+            g.builds("api", "Meanwhile", BUILD) // the others go on
+            assert g.states() == ["api ready", "shop archived"] && g.one("shop").state(epic) != "done"
+        }
+        goes_away(g, "shop", false)
+        g.runs() {
+            g.until_done("shop", epic)
+            until_tidy(g, "shop")
+        }
+    }? }
+}
+
+@tag("slow")
+test "deleting leaves a killed merge as it is" {
+    for point in ["merge begins", "main has it"] {
+        provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+            let g = there(root, ["api", "shop"])?
+            let _ = killed_in_a_merge(g, point, true)?
+            let before = refs(g, "shop")
+            g.runs() { g.until("it's deleted") { g.states() == ["api ready"] } }
+            // the remote has all of the epic or nothing, and nobody touches it any more
+            assert refs(g, "shop") == before && g.main("shop").contains("one") == (point == "main has it")
+            assert !sys.exists(g.t.home.folder()) && g.told().len() == 1
+        }? }
+    }
+}
+
+@tag("slow")
+test "[R11.2-2] everything else halts, and goes on in its sessions after unarchiving" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        let shop = g.one("shop")
+        let epic = 0i64
+        let task = 0i64
+        g.runs() {
+            g.until_is("shop", "ready")
+            epic = g.epic("shop", "First", HELD)
+            g.until_held("shop")
+            task = task_of(g, "shop", epic)
+            shop.you("#general", "@ada\n${tests.detours.does("swarm message {here} One\n${tests.under.HOLD}\nswarm message {here} Two")}")
+            g.until("Ada has said it") { shop.all("SELECT text FROM chat_message WHERE author = 'Ada'") == ["One"] }
+            is_archived(g, "shop")
+            let ended = shop.one("SELECT how || '|' || file FROM run WHERE ticket = $task AND role = 'coder'").split("|")
+            let lines = (sys.read_text(ended[1]) ?? "").trim().lines()
+            let last = lines[lines.len() - 1].clone()
+            assert ended[0] == "interrupted" && last.contains("interrupted") && last.contains("the project was archived")
+        }
+        g.runs() {
+            g.until_is("api", "ready")
+            assert g.states() == ["api ready", "shop archived"]
+            g.does(.Unarchive, "shop")
+            g.until_is("shop", "ready")
+            assert sys.all_in(shop.home.worktrees()).any { one => one.ends_with("/half") }
+            assert shop.all("SELECT 1 FROM result WHERE ticket = $task AND kind = 'failure'").is_empty()
+            g.lets_go("shop")
+            g.until_done("shop", epic)
+            g.until("Ada goes on") { shop.all("SELECT text FROM chat_message WHERE author = 'Ada'") == ["One", "Two"] }
+            assert g.main("shop").contains("half") && g.told().is_empty()
+            assert ends_of(g, "shop", task) == ["interrupted", "handed_in"]
+            let files = shop.all("SELECT file FROM run WHERE ticket = $task AND role = 'coder' ORDER BY id")
+            assert files[0] == files[1] // both are one session
+            let heard = tests.under.printed_in(files[0])
+            assert heard.split("$$ echo half").len() == 2 // so it wasn't done again
+            assert tests.under.asked_in(files[0])[0].contains("# Task $task:")
+            assert tests.under.asked_in(files[0])[1].starts_with("${run.halting.PAUSED}, since the project was archived.")
+            g.until("nothing is kept") { (sys.names_in(shop.home.halted()) ?? []).is_empty() }
+        }
+    }? }
+}
+
+@tag("slow")
+test "an archived one can still be read, also by another version" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        let shop = g.one("shop")
+        let is_there = "SELECT text FROM chat_message WHERE text = 'Velvet is nice'"
+        g.runs() {
+            g.until_is("shop", "ready")
+            shop.you("#general", "Velvet is nice")
+            g.until("it's said") { !shop.all(is_there).is_empty() }
+            is_archived(g, "shop")
+            assert shop.all(is_there).len() == 1
+        }
+        // as an older version left it
+        let chain = store.project()
+        for end in ["", "-wal", "-shm"] { sys.remove("${shop.home.database()}$end")? }
+        sys.remove(shop.home.copies())?
+        let db = lite.open(shop.home.database())?
+        db.script("${chain.versions[0].snapshot}; PRAGMA user_version = ${chain.versions[0].number}")?
+        db.close()
+        g.runs() {
+            g.until("it has the tables of this version") { shop.one("PRAGMA user_version") == "${chain.last()}" }
+            g.until_is("api", "ready")
+            assert g.told().is_empty() && g.is("shop", "archived")
+            assert (sys.names_in(shop.home.copies()) ?? []).len() == 1 && shop.all("SELECT 1 FROM run").is_empty()
+        }
+    }? }
+}
+
+@tag("slow")
+test "containers, images and caches go, and those of another project stay" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        g.runs() {
+            for name in ["api", "shop"] { g.builds(name, "First", BUILD) }
+            let (api, shop) = (g.t.home.of.project("api"), g.t.home.clone())
+            for its in [api.clone(), shop.clone()] { assert !built_of(g, its.name).is_empty() && sys.exists(its.caches()) && sys.exists(its.ci_caches()) }
+            is_archived(g, "shop")
+            assert !sys.exists(shop.ci_caches())
+            assert sys.exists(shop.database()) && sys.exists(shop.repo()) && !(sys.names_in(shop.runs()) ?? []).is_empty()
+            assert !built_of(g, "api").is_empty() && sys.exists(api.caches())
+        }
+    }? }
+}
+
+@tag("slow")
+test "the remote of an archived project is checked again" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        let address = g.remote("shop").address
+        let why = "SELECT coalesce(why, '') FROM project WHERE name = 'shop'"
+        g.runs() {
+            g.until_is("shop", "ready")
+            is_archived(g, "shop")
+            goes_away(g, "shop", true)
+            g.does(.Unarchive, "shop")
+            g.until_told("The project shop stays archived")
+            assert g.told()[0].contains(address) && g.told()[0].contains("Unarchive it") && g.told().len() == 1
+            assert g.is("shop", "archived") && g.all(why)[0].contains(address)
+        }
+        g.runs() {
+            g.until_is("api", "ready")
+            run.rests(300)
+            assert g.told().len() == 1 && g.is("shop", "archived") && g.all(why)[0].contains(address)
+            goes_away(g, "shop", false)
+            g.does(.Unarchive, "shop")
+            g.until_is("shop", "ready")
+            assert g.told().len() == 1 && g.all(why) == [""]
+        }
+    }? }
+}
+
+// ---- deleting -------------------------------------------------------------------------------------------------------
+
+/// The files in this folder that are about the shop, which isn't only a word in them. Not the history of the settings, nor
+/// `#help`, which says that it's deleted.
+priv fn named(root: str, folder: str) -> Vec<str> needs { Needed } {
+    let about = ["projects/shop", "default, shop, ", "example.com$root/shop"]
+    let found: Vec<str> = []
+    for one in sys.all_in(folder) {
+        if one.contains(".git/") || one.contains("/shared.db") { continue }
+        let text = sys.read_text(std.path.join(folder, one)) ?? ""
+        if about.any({ word => text.contains(word) }) { found.push(one.clone()) }
+    }
+    found
+}
+
+@tag("slow")
+test "nothing is left after real work, and the others work on" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        let (home, shop) = (g.t.home.of.clone(), g.t.home.clone())
+        let epic = 0i64
+        g.runs() {
+            g.builds("shop", "First", BUILD)
+            let holders = [one.clone() for one in sys.all_in(home.holders()) if (sys.read_text(std.path.join(home.holders(), one)) ?? "").contains("shop")]
+            assert holders.any { one => one.starts_with("check/") } && holders.any { one => one.starts_with("verify/") }
+            let _ = g.epic("shop", "Second", HELD)
+            g.until_held("shop")
+            epic = g.epic("api", "First", "echo 1 > one\n${tests.under.HOLD}\n$HAND_IN")
+            g.until_held("api")
+            sys.write_whole(std.path.join(shop.copies(), "2026-01-05-093000-version-1.db"), std.bytes.of_str("a copy"), 0o600) ?? ()
+            for name in ["runs", "gates"] { sys.make_link("projects/shop/$name", std.path.join(home.folder(), name)) ?? () } // as a namespace from before has them
+            sys.write_whole("$root/aside/mine", std.bytes.of_str("mine"), 0o600) ?? ()
+            sys.make_link("$root/aside", std.path.join(shop.worktrees(), "a link")) ?? ()
+            let settings = sys.all_in(home.project("api").settings())
+            is_archived(g, "shop")
+            let before = refs(g, "shop")
+            is_deleted(g, "shop")
+            assert !sys.exists(shop.folder()) && !sys.exists(shop.settings()) && refs(g, "shop") == before
+            assert !(sys.all_in(home.folder()).any { one => one.contains("shop") })
+            for name in ["runs", "gates"] { assert sys.kind(std.path.join(home.folder(), name)) == .Nothing }
+            assert (sys.read_text("$root/aside/mine") ?? "") == "mine"
+            let left = named(root, home.root)
+            assert left == []
+            // the coder of the other one works on
+            assert ends_of(g, "api", task_of(g, "api", epic)) == [""] && !containers_of(g, "api").is_empty()
+            assert sys.all_in(home.project("api").settings()) == settings
+            g.lets_go("api")
+            g.until_done("api", epic)
+        }
+        g.runs() { g.until("only the other one is there") { g.states() == ["api ready"] } }
+        // one with the name can come again
+        tests.swarms.configured(home, "shop", [g.remote("shop").address], tests.swarms.How {})?
+        g.runs() {
+            g.until_is("shop", "ready")
+            assert g.states() == ["api ready", "shop ready"]
+            let first = g.epic("shop", "Again", "echo 2 > two\n$HAND_IN")
+            assert first == 1
+            g.until_done("shop", first)
+        }
+    }? }
+}
+
+@tag("slow")
+test "you are told what stays in the history" {
+    provide { Ground } { std.r#test.with_temp_dir("archive") { root =>
+        let g = there(root, ["api", "shop"])?
+        let settings = g.t.home.of.settings()
+        g.runs() {
+            g.until_is("shop", "ready")
+            is_archived(g, "shop")
+            g.puts("shop", "project.yaml", "${g.file("shop", "project.yaml")}\n# mine\n")
+            is_deleted(g, "shop")
+            g.until_told("The project shop is deleted")
+            let told = g.told()
+            assert told.len() == 1 && told[0].contains("history of $settings") && told[0].contains(g.remote("shop").address) && told[0].contains("wasn't touched")
+        }
+        let its = tests.project.Project { path: settings }
+        let log = its.git(["log", "--format=%s", "-p", "--", "shop/project.yaml"])
+        assert log.starts_with("The project shop is deleted") && log.contains("What was changed by hand") && log.contains("+# mine")
+        assert its.git(["status", "--porcelain"]).trim() == ""
+    }? }
+}

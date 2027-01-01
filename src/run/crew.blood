@@ -1,0 +1,251 @@
+/// The containers of the agents. Each agent lives in one, and a run or a check borrows it.
+///
+/// A run takes an idle agent of its employee whose container has the tools of what it works on. Only when there is none, a
+/// new one starts, with its container. They stay until the swarm stops, or until no epic needs their tools any more.
+///
+/// The one that answers questions is no agent, and belongs to no project.
+namespace run
+
+/// An employee, and whether it works in CI.
+@derive(Eq)
+struct Who { name: str, ci: bool }
+
+/// `places`: what is mounted in it.
+pub struct Lodger { priv who: Who, pub container: Container, priv places: Vec<Kept> }
+
+struct Lodgers {
+    there: Vec<Container> = []
+    idle: Vec<Lodger> = []
+    numbers: Map<str, i64> = Map.new() // the last one of each role. None is used twice
+    building: Vec<(projects.settings.Tools, sys.Turn)> = [] // held while an image with these tools is built
+}
+
+/// Several threads can use it. Nothing is held while a container starts or ends.
+pub struct Crew { pub home: sys.ProjectHome, pub settings: projects.settings.Settings, priv all: std.sync.Mutex<Lodgers> }
+
+/// What an agent's container takes.
+pub bundle Lends = { Docker, sys.Linux, std.sys.Fs }
+
+pub fn Crew.new(home: sys.ProjectHome, settings: projects.settings.Settings) -> Crew {
+    Crew { home: home.clone(), settings: settings.clone(), all: std.sync.Mutex.new(Lodgers {}) }
+}
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { all, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move all)
+}
+
+pub fn whose(home: sys.ProjectHome) -> Whose { Whose { swarm: home.of.name.clone(), project: .Some(home.name.clone()) } }
+
+/// With these tools. It's built if there is none yet, and never twice at once.
+pub fn Crew.image(c: Crew, tools: projects.settings.Tools) -> Image needs { Docker, sys.Linux } fails { BuildFailed, ContainersFailed } {
+    let new = sys.Turn.new()
+    let turn = c.all.with { mut all =>
+        for one in all.building { if one.0 == tools { return one.1 } }
+        all.building.push((tools.clone(), new))
+        new
+    }
+    turn.take()
+    defer turn.give()
+    Docker.build(whose(c.home), tools)?
+}
+
+/// For work with an agent of this employee that nobody else has meanwhile. Afterwards nothing of what ran in it is left.
+///
+/// `image`: the one its container has, or else that of the settings. `ci`: it works in CI's worktree, with CI's package
+/// folders.
+pub fn Crew.agent<T>(c: Crew, employee: str, image: Option<Image>, ci: bool, work: Container -> T from { work } fails E) -> T needs { Lends } fails {
+    BuildFailed
+    ContainersFailed
+    E
+} { c.lent([Who { name: employee.clone(), ci }], image, work)? }
+
+/// For a coder that runs check for somebody else, or in CI's worktree a CI agent. It never waits for one: when all are
+/// busy, there is one more.
+pub fn Crew.for_check<T>(c: Crew, image: Option<Image>, ci: bool, work: Container -> T from { work } fails E) -> T needs { Lends } fails {
+    BuildFailed
+    ContainersFailed
+    E
+} {
+    let role = if ci { "ci_agent" } else { "coder" }
+    c.lent([Who { name: one.name.clone(), ci } for one in c.settings.employees if one.role == role], image, work)?
+}
+
+/// The tools of those that nobody has now.
+pub fn Crew.idle_tools(c: Crew) -> Vec<projects.settings.Tools> { c.all.with { mut all => [one.container.image.tools.clone() for one in all.idle] } }
+
+/// Takes away the idle ones whose container has other tools. What they've written can be many files, so somebody has to
+/// end each with `Docker.stop` without making others wait.
+pub fn Crew.not_needed(c: Crew, needed: Vec<projects.settings.Tools>) -> Vec<Container> {
+    c.all.with { mut all =>
+        let over = [one.container.clone() for one in all.idle if !needed.contains(one.container.image.tools)]
+        all.idle.retain { one => needed.contains(one.container.image.tools) }
+        all.there.retain { one => !over.contains(one) }
+        over
+    }
+}
+
+/// All of them. Nobody may need one any more.
+pub fn Crew.stop(c: Crew) needs { Docker, std.tasks.Tasks } {
+    let there = c.all.with { mut all =>
+        all.idle.clear()
+        std.mem.take(mut all.there)
+    }
+    std.tasks.par_for(there, { one => Docker.stop(one) })
+}
+
+/// An idle one of these, or else a new one of the first.
+priv fn Crew.lent<T>(c: Crew, whose: Vec<Who>, image: Option<Image>, work: Container -> T from { work } fails E) -> T needs { Lends } fails {
+    BuildFailed
+    ContainersFailed
+    E
+} {
+    let its = if image is .Some(one) { one.clone() } else { c.image(c.settings.tools)? }
+    let one = if c.takes(whose, its) is .Some(idle) { idle } else { c.begins(whose[0], its)? }
+    defer c.gets_back(one)
+    work(one.container)?
+}
+
+priv fn Crew.takes(c: Crew, whose: Vec<Who>, image: Image) -> Option<Lodger> needs { Lends } {
+    while true {
+        let found = c.all.with { mut all =>
+            let at = all.idle.find_index({ one => whose.contains(one.who) && one.container.image.tools == image.tools })
+            let taken: Option<Lodger> = if at is .Some(i) { (try all.idle.remove(i)).ok() } else { .None }
+            taken
+        }
+        let .Some(one) = found else { return .None }
+        if Docker.is_there(one.container) && one.places.all({ place => place.is_same() }) { return .Some(one) }
+        c.ends(one.container)
+    }
+    .None
+}
+
+priv fn Crew.begins(c: Crew, who: Who, image: Image) -> Lodger needs { Lends } fails { ContainersFailed } {
+    let role = c.settings.employees.find({ one => one.name == who.name }).map({ move one => one.role.clone() }) ?? "agent"
+    let number = c.all.with { mut all =>
+        let number = (all.numbers.lookup(role) ?? 0) + 1
+        all.numbers.insert(role.clone(), number)
+        number
+    }
+    let name = "$role-$number"
+    try {
+        let mounts = what_it_sees(c.home, c.settings, image.tools, who.ci)?
+        let places = [identity(mount.source)? for mount in mounts]
+        let container = Docker.begin(whose(c.home), name, std.path.join(c.home.agents(), name), mounts, image)?
+        c.all.with { mut all => all.there.push(container.clone()) }
+        Lodger { who: who.clone(), container, places }
+    } catch {
+        std.sys.IoError { path, kind } => fail ContainersFailed { why: "the container $name can't be started: $path: $kind" }
+        _ => ?
+    }
+}
+
+priv fn Crew.gets_back(c: Crew, one: Lodger) needs { Docker } {
+    Docker.clear(one.container) catch { ContainersFailed { .. } => return c.ends(one.container) }
+    c.all.with { mut all => all.idle.push(one.clone()) }
+}
+
+priv fn Crew.ends(c: Crew, one: Container) needs { Docker } {
+    c.all.with { mut all => all.there.retain { other => other != one } }
+    Docker.stop(one)
+}
+
+/// What is mounted in the container of an agent: no slot, and nothing else of other projects. Only a package folder can be at
+/// another path than the machine's.
+pub fn what_it_sees(home: sys.ProjectHome, settings: projects.settings.Settings, tools: projects.settings.Tools, ci: bool) -> Vec<Mount> needs {
+    sys.Linux
+    std.sys.Fs
+} fails { std.sys.IoError } {
+    let works = if ci { home.ci_worktree() } else { home.worktrees() } // check runs in CI's too, on what the CI agent hands in
+    if !ci { sys.make_folders(works)? }
+    // but not the copy of the settings, which has the gates of every project
+    let mounts: Vec<Mount> = [Mount { source: works, writable: true }, Mount { source: home.repo() }]
+    for i in 1..settings.repositories.len() { mounts.push(Mount { source: home.repository(settings.repositories[i].name) }) }
+    mounts.append_move(move package_folders(if ci { home.ci_caches() } else { home.caches() }, tools)?.0)
+    mounts
+}
+
+// ---- the one that answers questions ---------------------------------------------------------------------------------
+
+pub const THINKER: str = "thinker"
+
+/// Whose it is, and what it's made from. `sees`: what is mounted beside the package folders, which are in `caches`.
+/// `image`: whose image it has, when that belongs to somebody else than its container.
+pub struct ThinkerAt {
+    pub whose: Whose
+    pub name: str = THINKER
+    pub folder: str
+    pub caches: str
+    pub tools: projects.settings.Tools
+    pub sees: Vec<Mount> = []
+    pub image: Option<Whose> = .None
+}
+
+/// `asked`: questions that it answers now.
+struct Thinks { container: Option<Container> = .None, asked: u64 = 0 }
+
+/// The container that answers questions, several at once, for all projects. It sees no files of any of them. The other
+/// agents that are in no crew have one like it, with what they may see.
+pub struct Thinker { pub at: ThinkerAt, priv starting: sys.Turn, priv now: std.sync.Mutex<Thinks> }
+
+pub fn Thinker.new(at: ThinkerAt) -> Thinker needs { sys.Linux } { Thinker { at: at.clone(), starting: sys.Turn.new(), now: std.sync.Mutex.new(Thinks {}) } }
+
+pub fn Thinker.close(move t: Thinker) {
+    let Thinker { now, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move now)
+}
+
+/// For one question. When nobody else asks anything at the end, nothing is left of what was asked: the next question can be
+/// about another project.
+pub fn Thinker.lent<T>(t: Thinker, work: Container -> T from { work } fails E) -> T needs { Lends } fails { BuildFailed, ContainersFailed, E } {
+    let there = t.begun()?
+    defer t.gets_back()
+    work(there)?
+}
+
+/// It starts when it's needed first, or when it's gone.
+priv fn Thinker.begun(t: Thinker) -> Container needs { Lends } fails { BuildFailed, ContainersFailed } {
+    t.starting.take()
+    defer t.starting.give()
+    let before = t.now.with { mut n => n.container.clone() }
+    if before is .Some(one) {
+        if Docker.is_there(one) {
+            t.now.with { mut n => n.asked += 1 }
+            return one.clone()
+        }
+        Docker.stop(one)
+        t.now.with { mut n => n.container = .None }
+    }
+    let mounts = t.at.sees.clone()
+    mounts.append_move(move (package_folders(t.at.caches, t.at.tools) catch {
+        std.sys.IoError { path, kind } => fail ContainersFailed { why: "the container ${t.at.name} can't be started: $path: $kind" }
+    }).0)
+    let image = Docker.build(t.at.image.clone() ?? t.at.whose.clone(), t.at.tools)?
+    let new = Docker.begin(t.at.whose, t.at.name, t.at.folder, mounts, image)?
+    t.now.with { mut n =>
+        n.container = .Some(new.clone())
+        n.asked += 1
+    }
+    new
+}
+
+priv fn Thinker.gets_back(t: Thinker) needs { Docker, sys.Linux } {
+    t.starting.take()
+    defer t.starting.give()
+    let idle = t.now.with { mut n =>
+        n.asked -= 1
+        if n.asked == 0 { n.container.clone() } else { Option<Container>.None }
+    }
+    let .Some(one) = idle else { return }
+    Docker.clear(one) catch { ContainersFailed { .. } => {
+        Docker.stop(one)
+        t.now.with { mut n => n.container = .None }
+    } }
+}
+
+/// Nobody may need it any more.
+pub fn Thinker.stop(t: Thinker) needs { Docker, sys.Linux } {
+    t.starting.take()
+    defer t.starting.give()
+    if (t.now.with { mut n => n.container.take() }) is .Some(one) { Docker.stop(one) }
+}

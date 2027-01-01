@@ -1,0 +1,170 @@
+/// The stand-in for a service with merge requests, in memory and in a file.
+namespace tests.hub_stand_in
+
+pub layer hub.Remote.Here: hub.Remote needs { tests.hub_git.Git } {
+    fn land(repository: str, commit: str, base: str) -> Option<hub.NotMoved> { tests.hub_suite.land(repository, commit, base) }
+    /// The stand-in has no branches.
+    fn push(_: str, _: str, _: str, _: Option<str>) -> () {}
+}
+
+layer tests.hub_suite.People.Here(db: view lite.Db): tests.hub_suite.People needs { lite.Sqlite } {
+    fn colleague() -> str { "bob" }
+    fn comment(epic: i64, author: str, text: str) -> () fails { lite.Refused } { hub.stand_in.comment(db, "shop", epic, author, text)? }
+    fn approve(epic: i64, commit: str) -> () fails { lite.Refused } { hub.stand_in.approve(db, "shop", epic, commit)? }
+    fn number_of_requests() -> u64 fails { lite.Refused } { hub.stand_in.opened(db, "shop")?.filter({ one => !one.closed }).len() }
+    fn commit(epic: i64) -> str fails { lite.Refused } {
+        for one in hub.stand_in.opened(db, "shop")? { if one.epic == epic { return one.commit.clone() } }
+        ""
+    }
+    fn look() -> () {}
+}
+
+/// Once in memory, and once with a file in a folder that isn't there yet.
+priv fn in_both(name: str) needs { lite.Sqlite, std.sys.Fs, std.sys.Env, std.r#test.Asserts } fails { hub.Failed, lite.Refused, std.sys.IoError } {
+    holds(name, ":memory:")?
+    std.r#test.with_temp_dir("stand-in") { folder => holds(name, std.path.join(folder, "new/merge-requests.db"))? }?
+}
+
+priv fn holds(name: str, path: str) needs { lite.Sqlite, std.sys.Fs, std.r#test.Asserts } fails { hub.Failed, lite.Refused, std.sys.IoError } {
+    let db = hub.stand_in.open(path, "shop")?
+    defer db.close()
+    provide { tests.hub_git.Git.Memory } {
+        tests.hub_suite.begin()
+        provide { hub.Remote.Here, hub.MergeRequests.StandIn(db), tests.hub_suite.People.Here(db) } { tests.hub_suite.run(name)? }
+    }
+}
+
+test "the stand-in: opening twice is one request" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("opening twice is one request")? }
+}
+
+test "the stand-in: opening with the same id updates it" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("opening with the same id updates it")? }
+}
+
+test "the stand-in: merging twice is one merge" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("merging twice is one merge")? }
+}
+
+test "the stand-in: a merge that main has already is noted once" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("a merge that main has already is noted once")? }
+}
+
+test "the stand-in: it doesn't merge onto another main" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("it doesnt merge onto another main")? }
+}
+
+test "the stand-in: listen goes on where it stopped" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("listen goes on where it stopped")? }
+}
+
+test "the stand-in: news says which epic it's about" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("news says which epic its about")? }
+}
+
+test "the stand-in: a reply is there once and is no news" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("a reply is there once and is no news")? }
+}
+
+test "the stand-in: what was never opened can't be merged" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("what was never opened cant be merged")? }
+}
+
+test "the stand-in: landed says what main became" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("landed says what main became")? }
+}
+
+test "the stand-in: closing twice is closing once" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("closing twice is closing once")? }
+}
+
+test "the stand-in: a draft is no epic's request" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("a draft is no epics request")? }
+}
+
+test "the stand-in: without a check there is none" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("without a check there is none")? }
+}
+
+test "the stand-in: nothing is required by default" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("nothing is required by default")? }
+}
+
+test "the stand-in: no approvals can be renewed" {
+    provide { std.sys.Host, lite.Sqlite } { in_both("no approvals can be renewed")? }
+}
+
+/// The files of two repositories, and what became of them.
+priv fn requests_of(db: lite.Db, repository: str) -> hub.stand_in.Request needs { lite.Sqlite, std.r#test.Asserts } fails { lite.Refused } {
+    let all = hub.stand_in.opened(db, repository)?
+    assert all.len() == 1
+    all[0].clone()
+}
+
+test "a merge that main has already is only written down" {
+    provide { std.sys.Host, lite.Sqlite, tests.hub_git.Git.Memory } {
+        let db = hub.stand_in.open(":memory:", "shop")?
+        defer db.close()
+        tests.hub_suite.begin()
+        provide { hub.Remote.Here, hub.MergeRequests.StandIn(db) } {
+            let _ = tests.hub_suite.open(1)?
+            hub.MergeRequests.merged("shop", "epic-1-visit-8-merge", 1, tests.hub_suite.work(1))?
+        }
+        assert tests.hub_suite.main_at() == tests.hub_suite.first() // it isn't asked for anything
+        assert requests_of(db, "shop")?.merged == .Some(tests.hub_suite.work(1))
+    }
+}
+
+/// Also when it was killed after main had moved, and before that was written down.
+/// It's in a folder that isn't there yet.
+test "a file outlives the swarm" {
+    provide { std.sys.Host, lite.Sqlite, tests.hub_git.Git.Memory } {
+        std.r#test.with_temp_dir("stand-in") { folder =>
+            let path = std.path.join(folder, "new/merge-requests.db")
+            tests.hub_suite.begin()
+            let work = tests.hub_suite.work(1)
+            let before = hub.stand_in.open(path, "shop")?
+            defer before.close()
+            let number = ""
+            provide { hub.Remote.Here, hub.MergeRequests.StandIn(before) } { number = tests.hub_suite.open(1)? }
+            hub.stand_in.comment(before, "shop", 1, "bob", "Why?")?
+            assert tests.hub_suite.land("shop", work, tests.hub_suite.first()) == .None
+            let after = hub.stand_in.open(path, "shop")?
+            defer after.close()
+            provide { hub.Remote.Here, hub.MergeRequests.StandIn(after) } {
+                assert tests.hub_suite.open(1)? == number && hub.MergeRequests.listen(hub.stand_in.SOURCE, 0)?.len() == 1
+                assert tests.hub_suite.merge()? == .As(work.clone())
+            }
+            assert tests.hub_suite.versions() == [tests.hub_suite.first(), work.clone()]
+            let there = requests_of(after, "shop")?
+            assert there.epic == 1 && there.title == "An epic" && there.commit == work && there.merged == .Some(work.clone())
+        }?
+    }
+}
+
+test "repositories share a file and nothing else" {
+    provide { std.sys.Host, lite.Sqlite, tests.hub_git.Git.Memory } {
+        let db = hub.stand_in.open(":memory:", "shop")?
+        defer db.close()
+        tests.hub_suite.begin()
+        let (first, work) = (tests.hub_suite.first(), tests.hub_suite.work(1))
+        for name in ["shop", "api"] { // the same commits in both
+            let _ = tests.hub_git.Git.commit(name, [("README.md", "A shop\n")], [], "A change")
+            let _ = tests.hub_git.Git.commit(name, [("epic-1.txt", "done\n")], [first.clone()], "Epic 1")
+            tests.hub_git.Git.set(name, "main", .Some(first.clone()))
+        }
+        provide { hub.Remote.Here, hub.MergeRequests.StandIn(db) } {
+            let given = hub.Opening { title: "An epic", text: "", commit: work.clone(), base: first.clone() }
+            assert hub.MergeRequests.open("shop", "a", 1, given)? != hub.MergeRequests.open("api", "a", 1, given)?
+            hub.stand_in.comment(db, "api", 1, "bob", "Why?")?
+            assert hub.MergeRequests.merge("api", "b", 1, work, first)? == .As(work.clone())
+            assert tests.hub_git.at("api", "main") == .Some(work.clone()) && tests.hub_git.at("shop", "main") == .Some(first.clone())
+            assert hub.MergeRequests.landed("shop", 1)? == .None
+            hub.stand_in.comment(db, "shop", 1, "carol", "And this?")?
+            let there = [one.repository.clone() for one in hub.MergeRequests.listen(hub.stand_in.SOURCE, 0)?]
+            assert there == ["api", "api", "shop"]
+            hub.MergeRequests.close("shop", 1)?
+            assert requests_of(db, "shop")?.closed && !requests_of(db, "api")?.closed
+        }
+    }
+}

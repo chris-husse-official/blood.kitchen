@@ -1,0 +1,104 @@
+/// The files that a part reads, and what passed.lock remembers of them.
+namespace tests.tools_records
+
+/// A folder with a.txt, b.txt and c.txt in `in/`.
+priv fn there(folder: str) -> str needs { std.sys.Fs } fails { tools.Failed } {
+    let root = std.path.join(folder, "here")
+    tools.make_folders(std.path.join(root, "in"))?
+    for name in ["a", "b", "c"] { tools.write(std.path.join(root, "in/$name.txt"), name)? }
+    root
+}
+
+priv fn digest(root: str) -> str needs { std.sys.Fs, sys.Linux } fails { tools.Failed } { tools.stamp.digest(root, ["in/*.txt"])? }
+
+test "the files are named from the root, once and without folders" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("records") { folder =>
+            let root = there(folder)?
+            tools.make_folders(std.path.join(root, "in/folder.txt/deeper"))?
+            tools.write(std.path.join(root, "in/folder.txt/deeper/d.txt"), "d")?
+            tools.write(std.path.join(root, "in/.hidden.txt"), "")?
+            assert tools.stamp.files(root, ["in/*", "in/a.txt"])? == ["in/a.txt", "in/b.txt", "in/c.txt"]
+            assert tools.stamp.files(root, ["**/d.*"])? == ["in/folder.txt/deeper/d.txt"]
+            assert tools.stamp.files(root, ["in/**/[a].txt", "nowhere/*", "in/*b*t"])? == ["in/b.txt"]
+            assert tools.stamp.files(root, ["in/**/*.txt"])?.len() == 4
+        }?
+    }
+}
+
+test "a pattern fits a whole name" {
+    assert tools.stamp.fits("workflow.md", "workflow.*") && !tools.stamp.fits("my-workflow.md", "workflow.*")
+    assert tools.stamp.fits("test_a.py", "test_*.py") && !tools.stamp.fits("test_.p", "test_*.py") && !tools.stamp.fits("aa", "aa*a")
+}
+
+test "the same files elsewhere have the same hash, and a changed, removed, new or renamed file is another one" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("records") { folder =>
+            let root = there(folder)?
+            let seen: Vec<str> = [digest(root)?]
+            let other = std.path.join(folder, "elsewhere")
+            sys.move_to(root, other)?
+            assert digest(other)? == seen[0]
+            tools.write(std.path.join(other, "in/b.txt"), "B")?
+            seen.push(digest(other)?)
+            sys.move_to(std.path.join(other, "in/b.txt"), std.path.join(other, "in/e.txt"))?
+            seen.push(digest(other)?)
+            tools.write(std.path.join(other, "in/d.txt"), "")?
+            seen.push(digest(other)?)
+            tools.remove(std.path.join(other, "in/e.txt"))?
+            seen.push(digest(other)?)
+            for i in 0..seen.len() { for j in 0..i { assert seen[i] != seen[j] } }
+        }?
+    }
+}
+
+priv fn inputs() -> Vec<tools.records.Reads> {
+    [tools.records.Reads { part: "one", patterns: ["in/*.txt"] }, tools.records.Reads { part: "other", patterns: ["in/a.txt"] }]
+}
+
+const NOTHING: str = "it has no record yet"
+
+test "only what passed is current, and also in another checkout" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("records") { folder =>
+            let root = there(folder)?
+            assert tools.records.outdated(root, inputs())? == [("one", NOTHING), ("other", NOTHING)]
+            tools.records.save(root, ["one"], inputs())?
+            assert tools.records.outdated(root, inputs())? == [("other", NOTHING)]
+            tools.records.save(root, ["other"], inputs())?
+            let elsewhere = std.path.join(folder, "there")
+            tools.copy_folder(root, elsewhere)?
+            assert tools.records.outdated(elsewhere, inputs())?.is_empty()
+            // a part that is gone is forgotten the next time
+            tools.records.save(root, ["one"], [inputs()[0].clone()])?
+            assert !tools.text_in(std.path.join(root, tools.records.LOCK))?.contains("other")
+        }?
+    }
+}
+
+test "a changed, new or removed file makes a part outdated" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("records") { folder =>
+            let root = there(folder)?
+            let b = std.path.join(root, "in/b.txt")
+            tools.records.save(root, ["one", "other"], inputs())?
+            tools.write(b, "B")?
+            assert tools.records.outdated(root, inputs())? == [("one", "in/b.txt changed")]
+            tools.write(std.path.join(root, "in/d.txt"), "d")?
+            assert tools.records.outdated(root, inputs())? == [("one", "in/b.txt and 1 more changed")]
+            tools.write(b, "b")?
+            assert tools.records.outdated(root, inputs())? == [("one", "in/d.txt changed")]
+            tools.remove(std.path.join(root, "in/d.txt"))?
+            assert tools.records.outdated(root, inputs())?.is_empty()
+            tools.remove(std.path.join(root, "in/c.txt"))?
+            assert tools.records.outdated(root, inputs())? == [("one", "files were removed")]
+        }?
+    }
+}
+
+test "a record with a conflict says what to do" {
+    for text in ["<<<<<<< HEAD\none\n=======\n>>>>>>> other\n", "one\n=======\n", "0123 in/a.txt\n", "one\n0123 in/a.txt\n"] {
+        let why = match try tools.records.read(text) { .Ok(_) => "", .Err(e) => e.why }
+        assert why.contains("take either side and run `just verify`")
+    }
+}

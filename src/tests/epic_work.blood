@@ -1,0 +1,152 @@
+/// What the swarm itself does for an epic: its branch, and the latest main in it.
+namespace tests.shops
+
+const LEFT_AND_RIGHT: str = "test ! -e left || test ! -e right || { echo left and right are there; exit 1; }"
+
+/// It's agreed, and nobody has begun with it.
+priv fn agreed() -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    let _ = w.epic(tests.play.at("ready"))
+    w
+}
+
+/// All its tasks are done, and main isn't in it yet.
+priv fn finished() -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    let _ = w.task(w.story(w.epic(tests.play.at("in_progress")), tests.play.at("done")), tests.play.at("done"))
+    w
+}
+
+priv fn There.brought_in(t: There) -> Vec<str> needs { Needed } { t.all("SELECT ok, base FROM result WHERE ticket = 1 AND kind = 'main_in' ORDER BY id") }
+
+/// Also when main moves again before the product manager has begun.
+@tag("slow")
+test "[R4.6-3] an epic starts on the latest main" {
+    provide { Ground } {
+        opened(How {}, agreed()) { mut t =>
+            for text in ["first\n", "second\n"] {
+                t.project.save([("main.txt", text.clone())], "On main")?
+                t.does(1, .Begin)?
+                assert t.m.w.tip(1)? == t.main()
+            }
+            assert t.results(1, "failure", "text") == []
+        }?
+    }
+}
+
+/// It isn't tried for ever.
+@tag("slow")
+test "when the branch can't be made you are asked" {
+    provide { Ground } {
+        opened(How {}, agreed()) { mut t =>
+            // another branch is in its way
+            let _ = t.shop.epics.main()?
+            let _ = t.m.show(["update-ref", "refs/heads/swarm/epic-1/other", t.main()])
+            for _ in 0..3 { t.does(1, .Begin)? }
+            assert t.results(1, "failure", "text").len() == 3 && t.state(1) == "blocked"
+            assert t.said().any({ line => line.starts_with("epic 1: making its branch failed, ") })
+        }?
+    }
+}
+
+@tag("slow")
+test "main comes in by itself" {
+    provide { Ground } {
+        opened(How {}, finished()) { mut t =>
+            t.built(1, [("one", "epic's\n")])?
+            t.project.save([("main.txt", "main's\n")], "On main")?
+            let main = t.main()
+            t.does(1, .BringIn)?
+            let tip = t.m.w.tip(1)?
+            same("main", t.brought_in(), ["1|$main"])
+            same("sha", t.results(1, "main_in", "sha"), [tip.clone()])
+            same("parent", [t.m.show(["log", "-1", "--format=%P", tip.clone()])], [main.clone()])
+            let files = t.m.files(tip)
+            assert files.contains("one") && files.contains("main.txt")
+            same("version", t.all("SELECT sha FROM main_version ORDER BY id DESC LIMIT 1"), [main.clone()])
+        }?
+    }
+}
+
+/// So the coder who puts it right has main.
+@tag("slow")
+test "when check fails with main the branch has it" {
+    provide { Ground } {
+        opened(How { check: LEFT_AND_RIGHT.clone() }, finished()) { mut t =>
+            t.built(1, [("left", "epic's\n")])?
+            t.project.save([("right", "main's\n")], "On main")?
+            let main = t.main()
+            t.does(1, .BringIn)?
+            same("main", t.brought_in(), ["1|$main"])
+            assert t.results(1, "main_in", "output")[0].contains("left and right are there")
+            same("in it", [t.m.show(["merge-base", main.clone(), t.m.w.tip(1)?])], [main.clone()])
+            assert t.state(1) == "in_progress"
+        }?
+    }
+}
+
+/// The branch stays as it was, and a coder gets main with the conflict.
+@tag("slow")
+test "a conflict with main goes to a coder who has main" {
+    provide { Ground } {
+        opened(How {}, finished()) { mut t =>
+            t.built(1, [("one", "epic's\n")])?
+            let before = t.m.w.tip(1)?
+            t.project.save([("one", "main's\n"), ("main.txt", "main's\n")], "On main")?
+            t.does(1, .BringIn)?
+            same("main", t.brought_in(), ["0|${t.main()}"])
+            assert t.m.w.tip(1)? == before && t.results(1, "main_in", "text")[0] == "There is a conflict with main in one"
+            assert t.said().any({ line => line == "epic 1: main doesn't fit in one" })
+        }?
+    }
+}
+
+/// The epic's branch moves while check runs, so check runs on both together.
+@tag("slow")
+test "what moves meanwhile is looked at again" {
+    provide { Ground } {
+        opened(How {}, finished()) { mut t =>
+            t.built(1, [("one", "epic's\n")])?
+            t.project.save([("main.txt", "main's\n")], "On main")?
+            let tip = t.m.w.tip(1)?
+            let another = t.m.show(["-c", "user.name=bob", "-c", "user.email=bob@example.com", "commit-tree", "$tip^{tree}", "-p", tip.clone(), "-m", "Another"])
+            t.happens = [("main checked", "git --git-dir='${t.shop.home.repo()}' update-ref refs/heads/swarm/epic-1 $another")]
+            t.does(1, .BringIn)?
+            assert t.brought_in().len() == 1 && [one.clone() for one in t.points() if one == "main checked"].len() == 2
+            assert t.m.show(["log", "--format=%s", "${t.main()}..swarm/epic-1"]).lines().contains("Another")
+        }?
+    }
+}
+
+/// It's done once, and that isn't a try.
+@tag("slow")
+test "killed at" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            let how = How { copies: ["epic begun"] }
+            first_start(root, how, agreed()) { mut t => t.does(1, .Begin)? }?
+            next_start(root, how, "epic begun") { mut t =>
+                t.does(1, .Begin)?
+                assert t.m.w.tip(1)? == t.main() && t.results(1, "failure", "text") == []
+            }?
+        }?
+        std.r#test.with_temp_dir("shops") { root =>
+            let points: Vec<str> = ["main computed", "main checked", "main is in"]
+            let how = How { copies: points.clone() }
+            first_start(root, how, finished()) { mut t =>
+                t.built(1, [("one", "epic's\n")])?
+                t.project.save([("main.txt", "main's\n")], "On main")?
+                t.does(1, .BringIn)?
+            }?
+            for point in points {
+                next_start(root, how, point) { mut t =>
+                    t.does(1, .BringIn)?
+                    let tip = t.m.w.tip(1)?
+                    same("$point, ${std.text.join(t.said(), "; ")}", t.brought_in(), ["1|${t.main()}"])
+                    same(point, [t.m.show(["log", "-1", "--format=%P", tip.clone()])], [t.main()])
+                    assert t.results(1, "failure", "text") == []
+                }?
+            }
+        }?
+    }
+}

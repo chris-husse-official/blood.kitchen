@@ -1,0 +1,465 @@
+/// One container for many jobs, in which nothing of a job is left for the next one. With real Docker.
+namespace tests.containers_real
+
+const WRITABLE: [str; 5] = ["/home/agent", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"]
+
+priv fn mode(path: str) -> u32 needs { sys.Linux } { (sys.there(path) ?? sys.There { kind: .Nothing, mode: 0 }).mode & 0o777 }
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "many jobs run in one container" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            for number in 0..20 {
+                let ended = there.sh("echo $number \"$$PLACE\"; pwd")?
+                assert ended.code == 0 && ended.lines == ["$number here", there.project.clone()]
+            }
+            assert tests.real.containers_of(there.whose.swarm) == ["swarm-cafe-${there.whose.swarm}.shop.coder-1"]
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "nothing of a job is left for the next one" {
+    let leaves = "
+        setsid sleep 1000 > /dev/null 2>&1 &
+        env -i sleep 1000 > /dev/null 2>&1 &
+        nohup sh -c 'sleep 1000 & wait' > /dev/null 2>&1 &
+        for one in \"$$@\"; do touch \"$$one/left\"; mkdir \"$$one/.hidden\" 2> /dev/null; done
+        mkdir -p \"$$HOME/packages/inner\" && echo mine > \"$$HOME/packages/inner/file\"
+        mkdir /dev/shm/packages && echo mine > /dev/shm/packages/file
+        ln -s \"$$PWD\" \"$$HOME/link\"
+        chmod 555 \"$$HOME/packages/inner\" \"$$HOME/packages\" /dev/shm/packages && chmod 0 \"$$HOME\"
+        echo \"$$TOKEN\" && echo kept > kept
+    "
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let words: Vec<str> = ["sh", "-c", leaves, "sh"]
+            for one in WRITABLE { words.push(one.clone()) }
+            let job = run.Job { secrets: [("TOKEN", "secret")], ..there.job(words) }
+            let ended = tests.real.ended(there.container, job)?
+            assert ended.code == 0 && ended.lines == ["secret"]
+            let left = there.processes()?
+            assert left.len() == 2 && left[1] == "sleep 1000" // the one without variables
+            sys.write(std.path.join(there.container.folder, "swarm/socket"), [])?
+            run.Docker.clear(there.container)?
+            assert there.processes()? == tests.real.alone_there()
+            for path in WRITABLE {
+                let names = there.run(["ls", "-A", path.clone()])?.lines
+                if path == "/tmp" { assert names.len() == 1 && there.project.starts_with("/tmp/${names[0]}/") } // the way to the project
+                else { assert names.is_empty() }
+            }
+            assert there.run(["ls", "-A", run.LIVES.clone()])?.lines.is_empty()
+            assert there.sh("echo \"[$$TOKEN]\"; echo mine > \"$$HOME/again\"")?.lines == ["[]"]
+            assert sys.read_text(std.path.join(there.project, "kept"))? == "kept\n" // also behind the link
+        }
+    }
+}
+
+/// The folder of the swarm can be in /tmp of the machine, and is at the same path in the container.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a project in a folder that is emptied stays" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            for parent in ["/dev/shm", "/tmp"] {
+                let there = tests.real.there(parent)?
+                defer there.over()
+                let script = "mkdir -m 555 inner; touch file; mkdir -m 555 \"$$1/left\"; touch \"$$1/left-too\""
+                assert there.run(["sh", "-c", script, "sh", parent.clone()])?.code == 0
+                run.Docker.clear(there.container)?
+                let left = there.run(["ls", "-A", parent.clone()])?.lines
+                assert left.len() == 1 && there.project.starts_with("$parent/${left[0]}/")
+                assert there.run(["ls"])?.lines == ["file", "inner"]
+                assert mode(std.path.join(there.project, "inner")) == 0o555
+                run.Docker.stop(there.container)
+                assert sys.names_in(std.path.join(there.folder, "agents"))?.is_empty()
+            }
+        }
+    }
+}
+
+const HIDE: str = "mv \"$$1\" \"$$1-moved\" && mkdir -p \"$$2\" && touch \"$$2/left\""
+
+/// By moving the folder it's mounted in, and putting another one with files in its place.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a project that a job hides is noticed" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            assert there.run(["sh", "-c", HIDE.clone(), "sh", there.folder.clone(), there.project.clone()])?.code == 0
+            assert (try run.Docker.clear(there.container)) is .Err(run.ContainersFailed { why }) && why.contains("where something is mounted")
+            assert sys.names_in(there.project)?.is_empty()
+        }
+    }
+}
+
+/// Docker makes the folders above it there as root, so `inside end` doesn't need to look for another one.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a project in memory cannot be hidden" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/dev/shm")?
+            defer there.over()
+            let ended = there.run(["sh", "-c", HIDE.clone(), "sh", there.folder.clone(), there.project.clone()])?
+            assert ended.code == 1 && ended.lines[0].contains("Operation not permitted")
+            run.Docker.clear(there.container)?
+            assert there.run(["touch", "still-here"])?.code == 0
+            assert sys.names_in(there.project)? == ["still-here"]
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "the system cannot be changed" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            for path in ["/usr/bin/mine", "/opt/swarm/mine", "/etc/mine", "/mine", "/run/mine"] {
+                let ended = there.run(["touch", path.clone()])?
+                assert ended.code == 1 && ended.lines[0].contains("Read-only file system")
+            }
+            for path in WRITABLE { assert there.run(["touch", "$path/mine"])?.code == 0 }
+            assert there.run(["touch", "${run.LIVES}/mine"])?.code == 0
+        }
+    }
+}
+
+/// Also when the image doesn't have that folder. Another container finds the same in it.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a package folder at a fixed path is kept" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            std.r#test.with_temp_dir("fixed") { folder =>
+                let whose = tests.real.own()
+                defer tests.real.forget(whose)
+                let its = projects.settings.Tools { base: "debian", setup: [], caches: [("/nix", "nix")] }
+                let mounts = run.package_folders(std.path.join(folder, "cache"), its)?.0
+                let image = tests.real.shared()?
+                let one = run.Docker.begin(whose, "coder-1", std.path.join(folder, "agents/coder-1"), mounts, image)?
+                defer run.Docker.stop(one)
+                let other = run.Docker.begin(whose, "coder-2", std.path.join(folder, "agents/coder-2"), mounts, image)?
+                defer run.Docker.stop(other)
+                let write = run.Job { name: "one", command: ["sh", "-c", "mkdir -p /nix/store && echo kept > /nix/store/file"], folder: "/", says: .Channel }
+                assert tests.real.ended(one, write)?.code == 0
+                run.Docker.clear(one)?
+                for container in [one.clone(), other.clone()] {
+                    let ended = tests.real.ended(container, run.Job { name: "two", command: ["cat", "/nix/store/file"], folder: "/", says: .Channel })?
+                    assert ended.code == 0 && ended.lines == ["kept"]
+                }
+                assert owner(std.path.join(folder, "cache/nix/store/file")) == me()
+            }?
+        }
+    }
+}
+
+pub fn owner(path: str) -> str needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    let c = sys.Command { words: ["stat", "-c", "%u:%g", path.clone()], variables: sys.all_variables() }
+    (try sys.run(c)).ok().map({ move done => done.said().trim().clone() }) ?? ""
+}
+
+pub fn me() -> str needs { std.sys.Fs } {
+    let its = sys.user_numbers() ?? (0, 0)
+    "${its.0}:${its.1}"
+}
+
+/// Until it has said this.
+priv fn says(mut running: run.Running, line: str) -> bool needs { sys.Linux, std.sys.Fs, std.sys.Clock } {
+    running.line(60000) is .Line(said) && said == std.bytes.of_str(line)
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a job inside another ends only its own" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let first = run.Docker.start(there.container, there.job(["sh", "-c", "sleep 1001 & echo begun; wait"]))?
+            let first_says = says(mut first, "begun")
+            let second = run.Docker.start(there.container, there.job(["sh", "-c", "sleep 1002 & echo begun; wait"])) catch {
+                run.ContainersFailed { why } => {
+                    let _ = first.kill()
+                    fail run.ContainersFailed { why }
+                }
+            }
+            let second_says = says(mut second, "begun")
+            let (code, goes_on) = (second.kill(), first.runs())
+            let commands = try there.processes()
+            let _ = first.kill()
+            assert first_says && second_says && code != 0 && goes_on
+            let its = commands?
+            assert its.contains("sleep 1001") && !its.contains("sleep 1002") && its.len() == 3
+            assert there.processes()? == tests.real.alone_there()
+        }
+    }
+}
+
+/// Docker may not have started it yet when it's looked for.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a job that is ended at once is gone" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            for _ in 0..5 { assert run.Docker.start(there.container, there.job(["sleep", "1000"]))?.kill() != 0 }
+            assert there.processes()? == tests.real.alone_there()
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a job has its exit code" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            assert there.sh("sleep 1000 > /dev/null & exit 3")?.code == 3
+            assert there.processes()? == tests.real.alone_there()
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a container that dies ends its job" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let running = run.Docker.start(there.container, there.job(["sh", "-c", "echo begun; sleep 1000"]))?
+            let begun = says(mut running, "begun") && run.Docker.is_there(there.container)
+            let _ = tests.real.docker(["rm", "--force", there.container.name.clone()])
+            let ends = running.line(30000) is .End
+            let code = running.ended()
+            assert begun && ends && code != 0 && !run.Docker.is_there(there.container)
+            assert there.run(["true"])?.code != 0
+            assert (try run.Docker.clear(there.container)) is .Err(_)
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "stop leaves nothing" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let running = run.Docker.start(there.container, there.job(["sh", "-c", "mkdir -m 0 ~/x; echo begun; sleep 1000"]))?
+            let begun = says(mut running, "begun")
+            run.Docker.stop(there.container)
+            let ends = running.line(30000) is .End
+            let code = running.ended()
+            assert begun && ends && code != 0
+            assert tests.real.containers_of(there.whose.swarm).is_empty()
+            assert sys.names_in(std.path.join(there.folder, "agents"))?.is_empty()
+            run.Docker.stop(there.container) // once more does nothing
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a container that cannot begin leaves nothing" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            std.r#test.with_temp_dir("missing") { folder =>
+                let whose = tests.real.own()
+                defer tests.real.forget(whose)
+                let missing = run.Mount { source: std.path.join(folder, "missing") }
+                let agents = std.path.join(folder, "agents")
+                assert (try run.Docker.begin(whose, "coder-1", std.path.join(agents, "coder-1"), [missing], tests.real.shared()?)) is .Err(_)
+                assert tests.real.containers_of(whose.swarm).is_empty() && sys.names_in(agents)?.is_empty()
+            }?
+        }
+    }
+}
+
+/// Such as what a killed swarm left.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a container begins without what is there" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            std.r#test.with_temp_dir("old") { folder =>
+                let whose = tests.real.own()
+                defer tests.real.forget(whose)
+                let its = std.path.join(folder, "coder-1")
+                sys.make_folders(std.path.join(its, "home/old"))?
+                let container = run.Docker.begin(whose, "coder-1", its, [], tests.real.shared()?)?
+                defer run.Docker.stop(container)
+                let names = sys.names_in(its)?
+                names.sort()
+                assert names == ["home", "swarm", "tmp", "var-tmp"] && sys.names_in(container.home())?.is_empty()
+            }?
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a secret of a job is only a variable" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let secret = std.text.to_hex(std.sys.Random.bytes(16)?)
+            let job = run.Job { secrets: [("TOKEN", secret.clone())], ..there.job(["sh", "-c", "echo \"$$TOKEN\"; exec sleep 1000"]) }
+            let running = run.Docker.start(there.container, job)?
+            let heard = says(mut running, secret)
+            let (seen, leaks) = (false, false)
+            for name in sys.names_in("/proc") ?? [] {
+                let line = sys.text_of(sys.read("/proc/$name/cmdline") ?? continue)
+                if line.contains("SWARM_JOB=${job.name}") && line.contains(there.container.name) { seen = true }
+                if line.contains(secret) { leaks = true }
+            }
+            let _ = running.kill()
+            assert heard && seen && !leaks
+        }
+    }
+}
+
+/// A child whose parent is gone belongs to the first process then, also once it has ended.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "what ended is collected" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            assert there.sh("(sleep 0.2 &) ; (sleep 0.3 &) ; sleep 1")?.code == 0
+            assert there.sh("cat /proc/[0-9]*/stat 2> /dev/null | grep -c ') Z '")?.lines == ["0"]
+            assert there.processes()? == tests.real.alone_there()
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "files of its jobs belong to you" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            assert there.sh("touch made \"$$HOME/made\"")?.code == 0
+            assert owner(std.path.join(there.project, "made")) == me() && owner(std.path.join(there.container.home(), "made")) == me()
+        }
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "jobs at once in one container" {
+    provide { std.sys.Host, sys.Machine, std.tasks.PoolTasks } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let jobs = [there.job(["sh", "-c", "sleep 0.5; exit $number"]) for number in 1..6]
+            let container = there.container.clone()
+            let codes = std.tasks.par_map(jobs, { job => (tests.real.ended(container, job) ?? tests.real.Ended { code: -1, lines: [] }).code })
+            assert codes == [1, 2, 3, 4, 5]
+        }
+    }
+}
+
+/// Of System V, which no folder shows.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "what jobs share in memory is gone" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            let there = tests.real.there("/tmp")?
+            defer there.over()
+            let look = "cat /proc/sysvipc/shm /proc/sysvipc/sem /proc/sysvipc/msg" // each has a line with the names of the columns
+            assert there.run(tests.real.probe("share", []))?.code == 0
+            assert there.sh(look)?.lines.len() == 6
+            run.Docker.clear(there.container)?
+            assert there.sh(look)?.lines.len() == 3
+        }
+    }
+}
+
+/// As the check of an import. So it stays when the project's containers are removed.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a container of nobody has the image of a project" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            std.r#test.with_temp_dir("nobody") { folder =>
+                let whose = tests.real.own()
+                defer tests.real.forget(whose)
+                let nobody = run.Whose { swarm: whose.swarm.clone() }
+                let there = run.Docker.begin(nobody, "check", std.path.join(folder, "check"), [], tests.real.shared()?)?
+                defer run.Docker.stop(there)
+                assert run.Docker.clean(whose)?.is_empty() && run.Docker.is_there(there)
+            }?
+        }
+    }
+}
+
+/// An image for a database has some, for example. The last one is around a folder that is emptied anyway.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "the volumes of an image are emptied too" {
+    provide { std.sys.Host, sys.Machine } {
+        provide { run.docker.Real(sys.all_variables()) } {
+            std.r#test.with_temp_dir("volumes") { folder =>
+                let whose = tests.real.own()
+                defer tests.real.forget(whose)
+                let its = projects.settings.Tools { base: "one-with-volumes", setup: [], caches: [] }
+                let name = run.image.name(whose, its)
+                sys.write(std.path.join(folder, "Dockerfile"), std.bytes.of_str("FROM ${tests.real.shared()?.name}\nVOLUME [\"/data\", \"/srv/a b\", \"/home\"]\n"))?
+                let label = "--label=${run.docker.LABEL}=${whose.swarm}"
+                assert tests.real.docker(["build", "--tag=$name", label, "--label=${run.docker.PROJECT}=shop", folder.clone()]).0 == 0
+                let image = run.Docker.build(whose, its)? // it's there already
+                assert image.volumes == ["/data", "/home", "/srv/a b"]
+                let there = tests.real.there_with(whose, folder, image)?
+                defer there.over()
+                for one in ["/data", "/srv/a b", "/home", "/home/agent"] {
+                    assert there.run(["sh", "-c", "echo mine > \"$$1/left\"; mkdir -m 555 \"$$1/more\"", "sh", one.clone()])?.code == 0
+                }
+                run.Docker.clear(there.container)?
+                for one in ["/data", "/srv/a b", "/home/agent"] { assert there.run(["ls", "-A", one.clone()])?.lines.is_empty() }
+                assert there.run(["ls", "-A", "/home"])?.lines == ["agent"]
+                // else Docker would keep them until the container is gone
+                let form = "--format={{range .Mounts}}{{if eq .Type \"volume\"}}{{.Destination}} {{end}}{{end}}"
+                assert tests.real.docker(["inspect", form, there.container.name.clone()]).1 == ""
+            }?
+        }
+    }
+}

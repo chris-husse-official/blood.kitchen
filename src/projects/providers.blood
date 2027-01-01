@@ -1,0 +1,143 @@
+/// What the swarm has to know about a provider of models. Everything else about it is ACPX's job.
+namespace projects.providers
+
+/// `effort`: None is the provider's own default.
+@derive(Eq, Show)
+pub struct Model { pub provider: str, pub name: str, pub effort: Option<str> }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { UsageLimit, SignIn, Passing }
+
+/// Why a provider doesn't work for us right now, which isn't the agent's fault.
+/// `until`: when a usage limit is over, if the provider says it.
+@derive(Eq, Show)
+pub struct Trouble { pub kind: Kind, pub text: str, pub until: Option<std.time.Timestamp> }
+
+/// `secret_variable`: the environment variable that gives an agent its sign-in. `cheapest`: what a new sign-in is tried
+/// with.
+pub struct Provider {
+    pub name: str
+    pub models: Vec<str>
+    pub efforts: Vec<str>
+    pub secret_variable: str
+    pub cheapest: Model
+    /// How ACPX starts its agent, when it doesn't know that itself. Then the agent hears nothing of the model's name.
+    pub starts: str = ""
+}
+
+/// Those that there are.
+pub fn real() -> Vec<Provider> { [claude()] }
+
+/// Claude, started by ACPX through @agentclientprotocol/claude-agent-acp.
+pub fn claude() -> Provider {
+    Provider {
+        name: "claude"
+        models: ["fable", "opus", "sonnet", "haiku"]
+        efforts: ["low", "medium", "high", "xhigh", "max"]
+        secret_variable: "CLAUDE_CODE_OAUTH_TOKEN"
+        cheapest: Model { provider: "claude", name: "sonnet", effort: .Some("low") }
+    }
+}
+
+pub fn named(all: Vec<Provider>, name: str) -> Option<Provider> { all.find { one => one.name == name } }
+
+/// What goes between `acpx --approve-all --format json --json-strict` and the verb.
+pub fn Provider.agent(p: Provider, model: Model) -> Vec<str> {
+    if p.starts.is_empty() { ["--model", model.name.clone(), p.name.clone()] } else { ["--agent", p.starts.clone()] }
+}
+
+const SIGN_IN: i64 = -32000
+const USED_UP: i64 = -32003
+const FAILED: i64 = -32603
+
+// How Claude's errors read. No spike has seen a usage limit yet:
+// - https://code.claude.com/docs/en/errors, "Usage limits" and "Server errors", has the texts: "You've hit your session
+//   limit · resets 3:45pm". That time has no date and no time zone, so it isn't used.
+// - The adapter (0.119.2, dist/quota-status.js and dist/result-end.js) turns a used-up limit into the error -32003, with
+//   the time as `data.resetsAt` and what Claude Code said as `data.rateLimit`, where `resetsAt` is in seconds since 1970.
+//   Other failed requests are -32603, with their kind as `data.errorKind`.
+// - A sign-in that is refused is -32000 only when the text says to run /login. An expired or revoked token is -32603 with
+//   the kind `authentication_failed`, and an organization that doesn't allow subscriptions `oauth_org_not_allowed`. A 403
+//   can also come from a proxy or a firewall, so it only counts as a refused sign-in if it says "revoked".
+
+/// What this line of ACPX's output says about the provider, if it says something.
+pub fn trouble(line: std.json.Value) -> Option<Trouble> {
+    let .Some(error) = line.get_view("error") else { return .None }
+    let .Some(code) = whole(error, "code") else { return .None }
+    let text = word(error, "message")
+    let kind = if error.get_view("data") is .Some(data) { word(data, "errorKind") } else { "" }
+    let small = std.text.lower(text)
+    if code == SIGN_IN { return .Some(Trouble { kind: .SignIn, text, until: .None }) }
+    if code == USED_UP || code == FAILED && has(text, "You've hit your") {
+        return .Some(Trouble { kind: .UsageLimit, text, until: reset(error) })
+    }
+    if code != FAILED { return .None }
+    let refused = kind == "authentication_failed" || kind == "oauth_org_not_allowed"
+    if refused && (has(small, "revoked") || !has(text, "403")) { return .Some(Trouble { kind: .SignIn, text, until: .None }) }
+    if kind == "rate_limit" || kind == "overloaded" || kind == "server_error" || is_busy(small) {
+        return .Some(Trouble { kind: .Passing, text, until: .None })
+    }
+    .None
+}
+
+priv fn word(group: std.json.Value, name: str) -> str {
+    let .Some(found) = group.get_view(name) else { return "" }
+    (found.as_str() ?? "").clone()
+}
+
+priv fn whole(group: std.json.Value, name: str) -> Option<i64> {
+    let .Some(found) = group.get_view(name) else { return .None }
+    found.as_i64()
+}
+
+priv fn reset(error: std.json.Value) -> Option<std.time.Timestamp> {
+    let .Some(data) = error.get_view("data") else { return .None }
+    let said = std.time.parse_rfc3339(word(data, "resetsAt")) catch { std.Malformed { .. } => return seconds(data) }
+    .Some(said)
+}
+
+priv fn seconds(data: std.json.Value) -> Option<std.time.Timestamp> {
+    let .Some(limit) = data.get_view("rateLimit") else { return .None }
+    let .Some(at) = whole(limit, "resetsAt") else { return .None }
+    // a later time doesn't fit into it
+    if at < 0 || at > 9223372036 { return .None }
+    .Some(std.time.Timestamp { ns: at * 1000000000 })
+}
+
+/// Whether these words are in it, and not only as a part of longer ones.
+priv fn has(text: str, words: str) -> bool {
+    let from: u64 = 0
+    while from + words.len() <= text.len() {
+        let end = from + words.len()
+        if is_at(text, from, words) && !is_word(text, from, false) && !is_word(text, end, true) { return true }
+        from += 1
+    }
+    false
+}
+
+priv fn is_at(text: str, from: u64, words: str) -> bool {
+    for i in 0..words.len() { if text.byte(from + i) != words.byte(i) { return false } }
+    true
+}
+
+/// `after`: whether the sign after this place counts, or else the one before it.
+priv fn is_word(text: str, at: u64, after: bool) -> bool {
+    if after && at == text.len() || !after && at == 0 { return false }
+    let c = text.byte(if after { at } else { at - 1 })
+    std.text.is_ascii_alnum(c) || c == '_'
+}
+
+/// `small`: what was said, in lower case.
+priv fn is_busy(small: str) -> bool {
+    for line in small.lines() {
+        let cut = std.text.split_once(line, "api error: ") ?? continue
+        let rest = cut.after.clone()
+        if has(rest, "overloaded") || has(rest, "temporarily limiting") { return true }
+        for i in 0..rest.len() {
+            if rest.byte(i) != '5' || i + 3 > rest.len() { continue }
+            if !std.text.is_ascii_digit(rest.byte(i + 1)) || !std.text.is_ascii_digit(rest.byte(i + 2)) { continue }
+            if !is_word(rest, i, false) && !is_word(rest, i + 3, true) { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,136 @@
+/// The repository with the settings, and its remote.
+namespace tests.project
+
+/// The settings in this folder, with a backup or without.
+priv fn settings_in(folder: str, backup: Option<str>) -> repo.SettingsRepository needs { sys.Linux, std.sys.Env } { repo.SettingsRepository.new("$folder/settings", backup, .None, .None) }
+
+@tag("slow")
+test "changes by hand are committed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write("$folder/settings", [("shared.yaml", "{}\n")])?
+            let at = "$folder/settings"
+            let there = settings_in(folder, .None)
+            let first = there.commit("The settings are new")?
+            assert first == .Some(git_in(at, ["rev-parse", "main"])) && there.commit("Nothing")?.is_none()
+            write(at, [("shared.yaml", "backup: null\n"), ("shop/project.yaml", "{}\n")])?
+            program("$at/.git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")?
+            let second = there.commit("Changed by hand")? ?? ""
+            assert git_in(at, ["log", "--format=%s"]) == "Changed by hand\nThe settings are new" && git_in(at, ["status", "--porcelain"]) == ""
+            assert lines(git_in(at, ["show", "--format=", "--name-only", second])) == ["shared.yaml", "shop/project.yaml"]
+            let _ = git_in(at, ["commit", "--quiet", "--no-verify", "--allow-empty", "-m", "Yours"]) // you can use Git there too
+            write(at, [("shop/project.yaml", "author: null\n")])?
+            assert settings_in(folder, .None).commit("After yours")? == .Some(git_in(at, ["rev-parse", "HEAD"]))
+        }?
+    }
+}
+
+@tag("slow")
+test "each kind of file is written as it is" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write("$folder/settings", [("shared.yaml", "{}\n")])?
+            let at = "$folder/settings"
+            let there = settings_in(folder, .None)
+            // also one that is no text, and in place of another kind
+            write(at, [("shop/gates/check", "x\n"), ("shop/gates/old", "x\n")])?
+            let _ = there.commit("The settings are new")?
+            let its: Vec<repo.File> = [
+                repo.File { name: "gates/check", mode: "100755", data: [0xFFu8, 13, 10] }
+                repo.File { name: "gates/old", mode: repo.SYMLINK, data: std.bytes.of_str("check") }
+                repo.File { name: "new/project.yaml", mode: "100644", data: std.bytes.of_str("{}\n") }
+            ]
+            there.put("shop", its, "Others")?
+            assert there.files("shop", "HEAD")? == its && git_in(at, ["status", "--porcelain"]) == ""
+            assert sys.read_link("$at/shop/gates/old")? == "check" && sys.read("$at/shop/gates/check")? == its[0].data
+            assert sys.there("$at/shop/gates/check")?.mode & 0o777 == 0o755
+            let names = sys.names_in("$at/shop/gates")?
+            names.sort()
+            assert names == ["check", "old"] // nothing is left beside them
+        }?
+    }
+}
+
+@tag("slow")
+test "a failed push stops nothing" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write("$folder/settings", [("shared.yaml", "{}\n")])?
+            let at = "$folder/settings"
+            let there = settings_in(folder, .None)
+            let _ = git_in(folder, ["init", "--quiet", "--bare", "--initial-branch=main", "remote.git"])
+            assert !sys.exists("$at/.git") && there.push()?.is_none() // there is no remote
+            let nowhere = settings_in(folder, .Some("git://127.0.0.1:1/x.git"))
+            let commit = nowhere.commit("The settings are new")? ?? ""
+            assert nowhere.push()? is .Some(wrong) && wrong.starts_with("The settings couldn't be pushed. 127.0.0.1 can't be reached")
+            let with_one = settings_in(folder, .Some("$folder/remote.git"))
+            assert with_one.push()?.is_none() && git_in("$folder/remote.git", ["rev-parse", "main"]) == commit
+            assert with_one.push()?.is_none() && with_one.pushed()? == .Some(commit.clone())
+        }?
+    }
+}
+
+@tag("slow")
+test "other commits on the remote" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write("$folder/settings", [("shared.yaml", "{}\n")])?
+            let at = "$folder/settings"
+            let there = settings_in(folder, .None)
+            let address = "$folder/remote.git"
+            let _ = git_in(folder, ["init", "--quiet", "--bare", "--initial-branch=main", "remote.git"])
+            let backed = settings_in(folder, .Some(address.clone()))
+            let _ = backed.commit("The settings are new")?
+            assert backed.push()?.is_none() && there.now()? == backed.pushed()?
+            let _ = git_in(folder, ["clone", "--quiet", address.clone(), "other"])
+            let other = Project { path: "$folder/other" }
+            other.save([("other.txt", "x\n")], "From another machine")?
+            let _ = other.git(["push", "--quiet"])
+            let theirs = git_in(address, ["rev-parse", "main"])
+            write(at, [("shared.yaml", "backup: null\n")])?
+            let commit = backed.commit("Changed by hand")? ?? ""
+            let wrong = backed.push()? ?? ""
+            assert wrong.contains("has other commits, so nothing was pushed or overwritten") && wrong.contains("`git pull --rebase $address main` in $at")
+            assert git_in(address, ["rev-parse", "main"]) == theirs && git_in(at, ["rev-parse", "main"]) == commit
+            let _ = git_in(at, ["pull", "--quiet", "--rebase", address.clone(), "main"]) // as it says
+            assert backed.push()?.is_none() && git_in(address, ["log", "-1", "--format=%s", "main"]) == "Changed by hand"
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.4-1, R9.4-3] one repository for all projects and no sign-in" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            for name in ["shop", "blog"] { write(home.settings(), [("$name/project.yaml", "repositories: []  # of $name\n"), ("$name/gates/gates.yaml", "check: {}\n")])? }
+            for name in ["claude", "github"] { home.save_sign_in(name, "a-secret")? }
+            assert repo.SettingsRepository.new(home.settings(), .None, .None, .None).commit(repo.BY_HAND)?.is_some()
+            assert lines(git_in(home.settings(), ["ls-tree", "-r", "--name-only", "HEAD"])) == ["blog/gates/gates.yaml", "blog/project.yaml", "shop/gates/gates.yaml", "shop/project.yaml"]
+            let everything = git_in(home.settings(), ["log", "--all", "--patch"])
+            assert everything.contains("of shop") && !everything.contains("a-secret")
+        }?
+    }
+}
+
+@tag("slow")
+test "a read-only folder is removed too" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write("$folder/settings", [("shared.yaml", "{}\n")])?
+            let at = "$folder/settings"
+            let there = settings_in(folder, .None)
+            // such as one that somebody copied from a place where nothing may be changed. Nothing behind a link changes
+            let inside = "$at/shop/kept/deeper"
+            sys.make_folders("$folder/away")?
+            sys.change_mode("$folder/away", 0o500)?
+            write(inside, [("gate", "true")])?
+            sys.make_link("$folder/away", "$inside/link")?
+            let _ = there.commit("The project shop")?
+            write(at, [("shop/kept/deeper/ignored", "mine"), ("shop/.gitignore", "ignored\n")])?
+            for one in [inside, "$at/shop/kept"] { sys.change_mode(one, 0o500)? }
+            there.remove("shop", "The project shop is deleted")?
+            assert !sys.exists("$at/shop") && sys.there("$folder/away")?.mode & 0o777 == 0o500
+        }?
+    }
+}

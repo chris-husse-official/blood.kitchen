@@ -1,0 +1,675 @@
+/// One repository of a project in the worktrees of all epics: its branches, commits and merges.
+///
+/// worktrees.blood puts several of them together. All commits and trees here are this repository's own. It keeps no state of
+/// its own. After a crash, everything it needs is in the central copy:
+///
+/// - HEAD of a worktree names a task's branch only while its files belong to that task. While they're being changed, and
+///   while a merge is being checked, it names a commit.
+/// - The facts say for which ticket and work a commit was made, and whether it's unfinished. For one from before there were
+///   any, the lines at the end of its message do.
+///
+/// Agents can write everywhere among the worktrees, so before anything is done in one, it has to be a folder and no link
+/// (git.blood).
+namespace repo
+
+priv const ANY_COMMIT: str = "1111111111111111111111111111111111111111" // Git doesn't look for it
+pub const NOTHING_CHANGED: str = "nothing changed; ask if there is nothing to do"
+
+@derive(Eq, Show)
+pub struct Merge {
+    /// None: there are conflicts.
+    pub commit: Option<str>
+    pub tree: Option<str>
+    pub onto: str
+    pub conflicts: Vec<str>
+}
+
+/// What a coder gets beside the epic: `main`, a version of it that comes in too, before the epic, and `solution`, a commit
+/// that has the files `solved` as the product manager wants them.
+pub struct Extra {
+    pub main: Option<str> = .None
+    pub solution: Option<str> = .None
+    pub solved: Vec<str> = []
+}
+
+pub struct OneRepository {
+    /// In the project, and of its worktree in each folder.
+    pub name: str
+    pub central: Central
+    priv folders: Folders
+}
+
+pub fn OneRepository.new(name: str, central: Central, folders: Folders) -> OneRepository {
+    OneRepository { name: name.clone(), central: central.clone(), folders: folders.clone() }
+}
+
+// ---- its worktrees --------------------------------------------------------------------------------------------------
+
+/// Whether nobody has put something else where its worktree is or would be.
+pub fn OneRepository.usable(o: OneRepository, folder: str) -> bool needs { sys.Linux } { !is_something_else(std.path.join(folder, o.name)) }
+
+/// Creates its worktree in this folder, unless it's there. One that was never finished is made again.
+pub fn OneRepository.have(o: OneRepository, folder: str, commit: str) needs { Here } fails { Failed } {
+    let path = std.path.join(folder, o.name)
+    let ready = o.folders.ready(folder, o.name)
+    if !sys.exists(ready) || !sys.exists(o.central.git.folder(path)) || !sys.exists(path) {
+        files(try sys.remove(ready))?
+        o.create(path, commit)?
+        o.is_ready(ready)?
+    }
+}
+
+priv fn OneRepository.is_ready(_o: OneRepository, ready: str) needs { Here } fails { Failed } {
+    files(try sys.make_folders(sys.parts(ready).0))?
+    files(try sys.write(ready, []))?
+    sys.Points.reached("ready")
+}
+
+/// Git calls a worktree by the last part of its path. That would be the same in every folder, so it's created in a place
+/// that has the folder's name, and moved.
+priv fn OneRepository.create(o: OneRepository, path: str, commit: str) needs { Here } fails { Failed } {
+    let folder = sys.parts(path).0
+    let aside = std.path.join(folder, ".${o.name}.new")
+    if sys.exists(folder) { make_sure(folder)? } // nothing is removed where a link leads
+    if is_something_else(path) { make_sure(path)? }
+    for old in [path.clone(), aside.clone(), o.central.git.folder(path)] { files(try sys.remove(old))? }
+    files(try sys.make_folders(folder))?
+    make_sure(folder)?
+    let there = std.path.join(aside, sys.parts(folder).1)
+    let _ = o.central.git.run(["worktree", "add", "--quiet", "--detach", there.clone(), commit.clone()])?
+    let _ = o.central.git.run(["worktree", "move", there, path.clone()])?
+    files(try sys.remove(aside))?
+}
+
+/// Until projects had several repositories, this folder was itself the worktree. It becomes a part of itself, with
+/// everything built and unfinished in it. When that's killed in between, the next start goes on with it.
+pub fn OneRepository.take_in(o: OneRepository, folder: str) needs { Here } fails { Failed } {
+    let path = std.path.join(folder, o.name)
+    let ready = o.folders.ready(folder, o.name)
+    if sys.exists(ready) || !sys.exists(o.central.git.folder(path)) { return }
+    let (around, name) = sys.parts(folder)
+    let aside = std.path.join(around, ".$name.before")
+    if sys.is_folder(folder) && sys.leads_to(std.path.join(folder, ".git")) == .File {
+        files(try sys.remove(aside))?
+        files(try sys.move_to(folder, aside))?
+    }
+    if sys.is_folder(aside) {
+        files(try sys.make_folders(folder))?
+        make_sure(folder)?
+        files(try sys.remove(path))?
+        files(try sys.move_to(aside, path))?
+    }
+    if sys.is_folder(folder) && sys.is_folder(path) {
+        files(try sys.write(std.path.join(o.central.git.folder(path), "gitdir"), sys.bytes_of("$path/.git\n")))?
+        o.is_ready(ready)?
+    }
+}
+
+priv fn OneRepository.path(o: OneRepository, epic: i64) -> str needs { sys.Linux, std.sys.Fs } fails { Failed } { std.path.join(o.folders.of(epic)?, o.name) }
+
+priv fn OneRepository.path_of(o: OneRepository, epic: i64, task: i64) -> str needs { Here } fails { Failed } {
+    let path = o.path(epic)?
+    if o.head(path)? != o.central.task(task) { fail Failed.NotCheckedOut { why: "task $task isn't checked out in the worktree of epic $epic" } }
+    path
+}
+
+// ---- before a run ---------------------------------------------------------------------------------------------------
+
+/// What comes in: its commit, its name in conflict marks, and for people.
+priv struct Coming { commit: str, name: str, called: str }
+
+/// The task's branch in its epic's worktree. Only for a coder, what's new in the epic comes into it first. Gives back the
+/// files with conflicts, which the coder has to solve.
+pub fn OneRepository.prepare(o: OneRepository, epic: i64, task: i64, coder: bool, extra: Extra) -> Vec<str> needs { Here } fails { Failed } {
+    let c = o.central
+    let path = o.path(epic)?
+    o.detach(path)? // the branch moves before the files do
+    let ref = c.task(task)
+    let tip = o.tip(epic)?
+    let before = tip.clone()
+    if c.commit(ref)? is .Some(there) {
+        before = there
+        if coder && !c.contains(before, tip)? && c.contains(tip, before)? {
+            o.moves(ref, tip, before)?
+            before = tip.clone()
+        }
+    } else { o.moves(ref, before, NOTHING)? }
+    let wanted: Vec<Coming> = []
+    if coder && extra.main is .Some(main) && !c.contains(tip, main)? { wanted.push(Coming { commit: main.clone(), name: main.clone(), called: "main" }) }
+    if coder { wanted.push(Coming { commit: tip.clone(), name: short(c.epic(epic)), called: "the rest of the epic" }) }
+    let merging: Option<(str, str)> = .None // a tree with conflicts, and what comes in with it
+    let conflicts: Vec<str> = []
+    for one in wanted {
+        if c.contains(before, one.commit)? { continue }
+        let merged = c.merge_trees(short(ref), one.name, "")?
+        conflicts = [name.clone() for name in merged.conflicts]
+        if extra.main == .Some(one.commit.clone()) && extra.solution is .Some(solution) {
+            merged.tree = c.with_files(merged.tree, solution, extra.solved)?
+            conflicts = [name.clone() for name in merged.conflicts if !extra.solved.contains(c.shown(name))]
+        }
+        if !conflicts.is_empty() { // the rest comes in with the next run, once these are solved
+            merging = .Some((merged.tree.clone(), one.commit.clone()))
+            break
+        }
+        let commit = c.save(merged.tree, [before.clone(), one.commit.clone()], "Bring in ${one.called}", store.Made { ticket: task })?
+        o.moves(ref, commit, before)?
+        before = commit
+    }
+    o.puts(path, before, true)?
+    let tree = "$before^{tree}"
+    if merging is .Some(both) {
+        tree = both.0.clone()
+        let _ = c.git.with(["read-tree", "--reset", "-u", tree.clone()], worktree: path.clone())?
+        o.begin_merge(path, both.1)?
+    }
+    let _ = c.git.with(["symbolic-ref", "HEAD", ref.clone()], worktree: path.clone())? // last: from here on, the files are the task's
+    let sides = o.sides(epic, task, path)?
+    conflicts.append_move(o.marked(epic, o.own(sides, tree, .None)?, tree)?)
+    conflicts.append_move(o.unsolved(epic, ref, tree)?)
+    let unsolved: Vec<str> = []
+    for name in conflicts {
+        let shown = c.shown(name)
+        if !unsolved.contains(shown) && !extra.solved.contains(shown) { unsolved.push(shown) }
+    }
+    unsolved.sort()
+    unsolved
+}
+
+/// The branch goes from here to there.
+priv fn OneRepository.moves(o: OneRepository, ref: str, to: str, from: str) needs { Here } fails { Failed } {
+    let _ = o.central.git.run(["update-ref", ref.clone(), to.clone(), from.clone()])?
+}
+
+// ---- for those who only read ----------------------------------------------------------------------------------------
+
+/// Only the source, in a folder that nobody else has. `files_of`: as in `Worktrees.reading`.
+pub fn OneRepository.read(o: OneRepository, folder: str, commit: str, files_of: Option<str>) needs { Here } fails { Failed } {
+    o.put_for_reading(folder, commit)?
+    if files_of is .Some(other) {
+        let path = std.path.join(folder, o.name)
+        let _ = o.central.git.with(["read-tree", "--reset", "-u", o.tree_of(std.path.join(other, o.name))?], worktree: path.clone())?
+        o.shows_changes(path)? // so that Git shows what isn't committed
+    }
+}
+
+priv fn OneRepository.shows_changes(o: OneRepository, path: str) needs { Here } fails { Failed } {
+    let _ = o.central.git.with(["reset", "--quiet", "--mixed"], worktree: path.clone())?
+}
+
+/// Only the files that differ are written. One that can't be put in order is made again.
+priv fn OneRepository.put_for_reading(o: OneRepository, folder: str, commit: str) needs { Here } fails { Failed } {
+    o.have_alone(folder, commit)?
+    o.puts(std.path.join(folder, o.name), commit, false) catch {
+        Failed.Git { .. } | Failed.Files { .. } => {
+            files(try sys.remove(o.folders.ready(folder, o.name)))?
+            o.have_alone(folder, commit)?
+        }
+        _ => ?
+    }
+}
+
+priv fn OneRepository.have_alone(o: OneRepository, folder: str, commit: str) needs { Here } fails { Failed } {
+    o.folders.lock.take()
+    defer o.folders.lock.give()
+    o.have(folder, commit)?
+}
+
+/// The commit that its worktree there is at.
+pub fn OneRepository.at(o: OneRepository, folder: str) -> str needs { Here } fails { Failed } {
+    text(o.central.git.with(["rev-parse", "--verify", "HEAD^{commit}"], worktree: std.path.join(folder, o.name))?)
+}
+
+// ---- CI -------------------------------------------------------------------------------------------------------------
+
+/// Exactly this commit there, beside what was built in it before.
+///
+/// Only when no job is left in it: a lock there is then one of a Git that was killed with its job.
+pub fn OneRepository.ci(o: OneRepository, folder: str, commit: str) needs { Here } fails { Failed } {
+    let path = std.path.join(folder, o.name)
+    o.have_alone(folder, commit)?
+    remove_locks_of(o.central.git.folder(path))?
+    o.puts(path, commit, true)?
+}
+
+/// Why CI can't put its fixes on the epic's branch as they are.
+pub fn OneRepository.refusals_of_ci(o: OneRepository, commit: str, tree: str, protected: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let links = o.central.links(tree)?
+    let changed = o.central.changed(commit, tree)?
+    let wrong = [o.nested_in(name) for name in changed if links.contains(name)]
+    wrong.append_move([o.is_protected(name) for name in changed if o.matches(name, protected)])
+    wrong
+}
+
+/// A commit of this tree, with what it fixes. Until the suite's result is handed in, only that says so.
+pub fn OneRepository.with_fixes(o: OneRepository, epic: i64, onto: str, work: i64, employee: str, fixes: Vec<str>, tree: str) -> str needs { Here } fails { Failed } {
+    let made = store.Made { ticket: epic, work: .Some(work), employee: .Some(employee.clone()), fixes: fixes.clone() }
+    o.central.save(tree, [onto.clone()], std.text.join(fixes, "\n\n"), made)?
+}
+
+/// The epic's branch at this commit again, wherever it is: the CI agent can move it with Git on the machine.
+///
+/// `work`: a fix that the swarm committed for this work right on top of it stays, also when it's a part of the epic's one
+/// commit already (`Epics.as_one`).
+pub fn OneRepository.put_branch_back(o: OneRepository, epic: i64, commit: str, work: Option<i64>) needs { Here } fails { Failed } {
+    let ref = o.central.epic(epic)
+    if o.central.commit(ref)? is .Some(now) && (now == commit || o.has_fix(epic, now, commit, work)?) { return }
+    o.central.sets(ref, commit)?
+}
+
+pub fn OneRepository.has_fix(o: OneRepository, epic: i64, commit: str, onto: str, work: Option<i64>) -> bool needs { Here } fails { Failed } {
+    if o.is_fix(commit, onto, work)? { return true }
+    let c = o.central
+    let base = o.base(epic, onto, false)?
+    if work.is_none() || c.parents(commit)? != [base.clone()] { return false }
+    for kept in c.kept(epic)? { // what became one commit is kept
+        if o.is_fix(kept, onto, work)? && c.tree(kept)? == c.tree(commit)? && c.fixes(base, kept)? == c.fixes(base, commit)? { return true }
+    }
+    false
+}
+
+priv fn OneRepository.is_fix(o: OneRepository, commit: str, onto: str, work: Option<i64>) -> bool needs { Here } fails { Failed } {
+    if work.is_none() { return false }
+    let found = o.central.commits(onto, commit)?
+    found.len() == 1 && found[0].id == commit && found[0].parents == [onto.clone()] && found[0].work() == work
+}
+
+/// The epic's worktree with a merge of `other` in the files, as this tree has it.
+pub fn OneRepository.with_merge(o: OneRepository, epic: i64, tree: str, other: str) needs { Here } fails { Failed } {
+    o.check_out(epic, o.tip(epic)?)?
+    let path = o.path(epic)?
+    let _ = o.central.git.with(["read-tree", "--reset", "-u", tree.clone()], worktree: path.clone())?
+    o.begin_merge(path, other)?
+}
+
+/// Removes what was changed on a commit. A worktree that a coder left on its branch isn't touched.
+pub fn OneRepository.put_back(o: OneRepository, epic: i64) needs { Here } fails { Failed } {
+    let path = o.path(epic)?
+    if o.head(path)?.is_empty() { o.puts(path, "HEAD", true)? }
+}
+
+// ---- handing in -----------------------------------------------------------------------------------------------------
+
+/// All files of a worktree as they are now. `refusals` says whether it may be committed.
+pub fn OneRepository.tree_of(o: OneRepository, path: str) -> str needs { Here } fails { Failed } {
+    let git = o.central.git
+    in_temporary(git) { folder =>
+        let index = std.path.join(folder, "index")
+        // with its times, by which Git knows what it has to read again
+        files(try sys.copy_with_times(std.path.join(git.folder(path), "index"), index))?
+        let nested = o.nested(path)?
+        let words: Vec<str> = ["--all", "--", ":/"]
+        for name in nested { words.push(":(top,exclude,literal)$name") }
+        lfs_add(git, words, path, index)?
+        for name in nested {
+            // Git can't add what's in there, so the tree only says that it's there
+            let _ = git.with(["rm", "-r", "--quiet", "--force", "--cached", "--ignore-unmatch", "--", ":(top,literal)$name"], worktree: path.clone(), index: index.clone())?
+            let _ = git.with(["update-index", "--add", "--cacheinfo", "$LINK,$ANY_COMMIT,$name"], worktree: path.clone(), index: index.clone())?
+        }
+        text(git.with(["write-tree"], worktree: path.clone(), index: index)?)
+    }?
+}
+
+/// The files that differ between two trees or commits, as they're called for people and agents.
+pub fn OneRepository.changed(o: OneRepository, before: str, after: str) -> Vec<str> needs { Here } fails { Failed } {
+    [o.central.shown(name) for name in o.central.changed(before, after)?]
+}
+
+/// Why this tree can't be handed in, for the one who wants to. The files may be others by now. `extra`: what `prepare` got.
+pub fn OneRepository.refusals(o: OneRepository, epic: i64, task: i64, tree: str, protected: Vec<str>, extra: Extra) -> Vec<str> needs { Here } fails { Failed } {
+    let c = o.central
+    let path = o.path_of(epic, task)?
+    let sides = o.sides(epic, task, path)?
+    let changed = o.own(sides, tree, .None)?
+    // when main comes in with this task, that alone is something to hand in
+    if sides.main.is_none() && changed.is_empty() || !o.anything_new(epic, task, path, tree)? { return [NOTHING_CHANGED] }
+    let theirs = if sides.main is .Some(main) {
+        o.own(Sides { epic: c.merge_trees(sides.epic, main, "")?.tree, main: .None }, tree, .Some(changed.clone()))?
+    } else { changed.clone() }
+    let links = c.links(tree)?
+    let wrong = [o.nested_in(name) for name in changed if links.contains(name)]
+    wrong.append_move([o.is_protected(name) for name in theirs if o.matches(name, protected) && !extra.solved.contains(c.shown(name))])
+    if extra.solution is .Some(solution) { // also when it's as in the epic or in main: that would drop the solution
+        for name in c.changed(solution, tree)? {
+            let shown = c.shown(name)
+            if extra.solved.contains(shown) {
+                wrong.push("$shown is protected, and the product manager has solved its conflict. Put it back as it is in commit $solution")
+            }
+        }
+    }
+    for name in o.marked(epic, changed, tree)? { wrong.push("${c.shown(name)} still has conflict marks. Solve the conflict and remove them") }
+    wrong
+}
+
+/// Commits this tree, whatever is in the worktree by now. `made` hears of the commit before the branch moves.
+pub fn OneRepository.commit(o: OneRepository, epic: i64, task: i64, work: i64, employee: str, message: str, tree: str, made: str -> () from {} fails E) -> str needs { Here } fails { Failed, E } {
+    if o.committed(task, work)? is .Some(done) { return done }
+    let its = store.Made { ticket: task, work: .Some(work), employee: .Some(employee.clone()) }
+    o.saves(tree, message, its, o.path_of(epic, task)?, made)?
+}
+
+/// What this work handed in. Unfinished work isn't.
+pub fn OneRepository.committed(o: OneRepository, task: i64, work: i64) -> Option<str> needs { Here } fails { Failed } {
+    if o.central.commit(o.central.task(task))?.is_none() { return .None }
+    for one in o.central.commits(o.central.main, o.central.task(task))? {
+        if one.ticket() == .Some(task) && one.work() == .Some(work) && !one.is_unfinished() { return .Some(one.id.clone()) }
+    }
+    .None
+}
+
+/// `how` the run ended. None: there is nothing to save, or the run never got its worktree.
+pub fn OneRepository.save_unfinished(o: OneRepository, epic: i64, task: i64, work: i64, employee: str, how: str, made: str -> () from {} fails E) -> Option<str> needs { Here } fails { Failed, E } {
+    let path = o.path_of(epic, task) catch {
+        Failed.NotCheckedOut { .. } => return .None
+        _ => ?
+    }
+    o.remove_nested(path)? // the files in there are kept
+    let tree = o.tree_of(path)?
+    let ref = o.central.task(task)
+    if tree == o.central.tree(ref)? && o.merging(path, ref)?.is_none() { return .None }
+    let its = store.Made { ticket: task, work: .Some(work), employee: .Some(employee.clone()), unfinished: true }
+    .Some(o.saves(tree, "Unfinished: $how", its, path, made)?)
+}
+
+// ---- the product manager --------------------------------------------------------------------------------------------
+
+/// The protected files that were changed since this commit.
+pub fn OneRepository.protected(o: OneRepository, commit: str, tree: str, protected: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    [o.central.shown(name) for name in o.central.changed(commit, tree)? if o.matches(name, protected)]
+}
+
+/// Why the changes since this commit aren't only those of protected files.
+pub fn OneRepository.refusals_of_protected(o: OneRepository, commit: str, tree: str, protected: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let changed = o.central.changed(commit, tree)?
+    let links = o.central.links(tree)?
+    let wrong = [o.nested_in(name) for name in changed if links.contains(name)]
+    for name in changed {
+        if !links.contains(name) && !o.matches(name, protected) { wrong.push("${o.central.shown(name)} isn't protected, so it's for a coder to change. Put it back as it was") }
+    }
+    wrong
+}
+
+/// Only the commit, on top of the epic's branch. It's kept, and no branch is moved.
+pub fn OneRepository.commit_protected(o: OneRepository, epic: i64, work: i64, employee: str, message: str, tree: str) -> str needs { Here } fails { Failed } {
+    let made = store.Made { ticket: epic, work: .Some(work), employee: .Some(employee.clone()) }
+    let commit = o.central.save(tree, [o.tip(epic)?], message, made)?
+    o.central.keep(epic, commit)?
+    commit
+}
+
+/// The worktree is at this commit now, with its files as they are.
+pub fn OneRepository.stay_at(o: OneRepository, path: str, commit: str) needs { Here } fails { Failed } {
+    let _ = o.central.git.with(["update-ref", "--no-deref", "HEAD", commit.clone()], worktree: path.clone())?
+    o.shows_changes(path)? // also ends a merge
+}
+
+// ---- reviews --------------------------------------------------------------------------------------------------------
+
+/// What a task's or an epic's commit is compared with: the epic it was built on, or main.
+pub fn OneRepository.base(o: OneRepository, epic: i64, commit: str, of_task: bool) -> str needs { Here } fails { Failed } {
+    o.central.common(if of_task { o.central.epic(epic) } else { o.central.main.clone() }, commit)?
+}
+
+/// The files of a task or an epic that differ from what was reviewed before.
+///
+/// What only came in with a newer base isn't its own, also when the branch was rebased since.
+pub fn OneRepository.changed_since(o: OneRepository, epic: i64, before: str, commit: str, of_task: bool) -> Vec<str> needs { Here } fails { Failed } {
+    let own: Vec<str> = []
+    for one in [before.clone(), commit.clone()] { own.append_move(o.central.changed(o.base(epic, one, of_task)?, one)?) }
+    [o.central.shown(name) for name in o.central.changed(before, commit)? if own.contains(name)]
+}
+
+/// So that the next review can be compared with it, whatever happens to the branch.
+pub fn OneRepository.keep_reviewed(o: OneRepository, ticket: i64, role: str, commit: str) needs { Here } fails { Failed } {
+    o.central.sets("refs/swarm/reviewed/$ticket/$role", commit)?
+}
+
+pub fn OneRepository.drop_reviewed(o: OneRepository, ticket: i64) needs { Here } fails { Failed } {
+    for ref in o.central.refs("refs/swarm/reviewed/$ticket/")? { o.central.drop(ref)? }
+}
+
+// ---- merging --------------------------------------------------------------------------------------------------------
+
+/// The task as one commit on top of the epic's branch. No branch is moved, that's `advance`.
+///
+/// When main came in with the task, it's a parent too: from then on it's part of the epic.
+pub fn OneRepository.merge(o: OneRepository, epic: i64, task: i64, title: str) -> Merge needs { Here } fails { Failed } {
+    let c = o.central
+    let onto = o.tip(epic)?
+    let ref = c.task(task)
+    let merged = c.merge_trees(short(c.epic(epic)), short(ref), "")?
+    if !merged.conflicts.is_empty() { return Merge { commit: .None, tree: .None, onto, conflicts: [c.shown(name) for name in merged.conflicts] } }
+    let author: Option<str> = .None
+    for one in c.commits(onto, ref)? {
+        if one.work().is_some() && !one.is_unfinished() {
+            author = .Some(one.author.clone())
+            break
+        }
+    }
+    let parents: Vec<str> = [onto.clone()]
+    if o.brings_main(epic, ref)? is .Some(main) { parents.push(main) }
+    let commit = c.save(merged.tree, parents, title, store.Made { ticket: task, employee: author })?
+    Merge { commit: .Some(commit), tree: .Some(merged.tree.clone()), onto, conflicts: [] }
+}
+
+/// The epic's worktree with exactly this commit.
+pub fn OneRepository.check_out(o: OneRepository, epic: i64, commit: str) needs { Here } fails { Failed } { o.puts(o.path(epic)?, commit, true)? }
+
+/// Whether the epic's branch is at `commit` now. It isn't when it had left `onto`.
+pub fn OneRepository.advance(o: OneRepository, epic: i64, onto: str, commit: str) -> bool needs { Here } fails { Failed } { o.advances(o.central.epic(epic), onto, commit)? }
+
+/// The same for the branch of a task that nobody works on.
+pub fn OneRepository.advance_task(o: OneRepository, task: i64, onto: str, commit: str) -> bool needs { Here } fails { Failed } { o.advances(o.central.task(task), onto, commit)? }
+
+priv fn OneRepository.advances(o: OneRepository, ref: str, onto: str, commit: str) -> bool needs { Here } fails { Failed } {
+    try {
+        o.moves(ref, commit, onto)?
+        true
+    } catch {
+        Failed.Git { why } => {
+            let now = o.central.commit(ref)?
+            if now == .Some(onto.clone()) { fail Failed.Git { why: why.clone() } }
+            now == .Some(commit.clone())
+        }
+        _ => ?
+    }
+}
+
+/// The commit that the task became on its epic's branch.
+pub fn OneRepository.merged(o: OneRepository, epic: i64, task: i64) -> Option<str> needs { Here } fails { Failed } {
+    let ref = o.central.epic(epic)
+    if o.central.commit(ref)?.is_none() { return .None }
+    for one in o.central.commits(o.central.main, ref)? { if one.ticket() == .Some(task) { return .Some(one.id.clone()) } }
+    .None
+}
+
+pub fn OneRepository.newest_of(o: OneRepository, task: i64) -> str needs { Here } fails { Failed } { o.at_ref(o.central.task(task))? }
+
+pub fn OneRepository.tip(o: OneRepository, epic: i64) -> str needs { Here } fails { Failed } { o.at_ref(o.central.epic(epic))? }
+
+priv fn OneRepository.at_ref(o: OneRepository, ref: str) -> str needs { Here } fails { Failed } { o.central.git.says(["rev-parse", "--verify", "$ref^{commit}"])? }
+
+/// Removes what was kept of its reviews, and its branch.
+///
+/// The branch goes last: after a crash, `tasks` finds what is left by it.
+pub fn OneRepository.drop_task(o: OneRepository, task: i64) needs { Here } fails { Failed } {
+    let ref = o.central.task(task)
+    o.folders.lock.take()
+    defer o.folders.lock.give()
+    for one in o.folders.owners()? {
+        let path = std.path.join(one.folder, o.name)
+        // a branch that's gone would come back with the next checkout
+        if sys.exists(o.central.git.folder(path)) && o.head(path)? == ref { o.detach(path)? }
+    }
+    o.drop_reviewed(task)?
+    if o.central.commit(ref)?.is_some() { o.central.drop(ref)? }
+}
+
+/// Its worktree there belongs to no branch any more.
+pub fn OneRepository.leave(o: OneRepository, folder: str) needs { Here } fails { Failed } {
+    let path = std.path.join(folder, o.name)
+    if sys.exists(o.central.git.folder(path)) { o.detach(path)? }
+}
+
+/// Those that have a branch.
+pub fn OneRepository.tasks(o: OneRepository) -> Vec<i64> needs { Here } fails { Failed } { o.central.numbered(o.central.task(0))? }
+
+/// The numbers of the branches that are called like this one, which has 0.
+pub fn Central.numbered(c: Central, zero: str) -> Vec<i64> needs { Here } fails { Failed } {
+    let start = zero[0..zero.len() - 1].clone()
+    let found: Vec<i64> = []
+    for ref in c.refs("$start*")? { if whole_number(ref[start.len()..ref.len()].clone()) is .Some(number) { found.push(number) } }
+    found.sort()
+    found
+}
+
+// ---- what's in a worktree -------------------------------------------------------------------------------------------
+
+/// Exactly this commit, beside what's ignored, unless that has to go too. HEAD names no branch afterwards.
+priv fn OneRepository.puts(o: OneRepository, path: str, commit: str, ignored: bool) needs { Here } fails { Failed } {
+    make_sure(path)?
+    o.detach(path)?
+    let about = o.central.git.folder(path)
+    files(try sys.remove(std.path.join(about, "MERGE_HEAD")))?
+    let git_file = std.path.join(path, ".git")
+    let content = sys.bytes_of("gitdir: $about\n")
+    if sys.kind(git_file) != .File || files(try sys.read(git_file))? != content {
+        files(try sys.remove(git_file))?
+        files(try sys.write_new(git_file, content, 0o644))? // never through a link that somebody puts there meanwhile
+    }
+    let _ = o.central.git.with(["checkout", "--quiet", "--force", "--detach", commit.clone()], worktree: path.clone())?
+    o.remove_nested(path)?
+    let _ = o.central.git.with(["clean", "--quiet", if ignored { "-ffd" } else { "-ffdx" }], worktree: path.clone())?
+}
+
+/// The branch, or empty for a commit.
+priv fn OneRepository.head(o: OneRepository, path: str) -> str needs { Here } fails { Failed } {
+    text(o.central.git.with(["symbolic-ref", "--quiet", "HEAD"], head_of: path.clone(), ok: [0, 1])?)
+}
+
+priv fn OneRepository.detach(o: OneRepository, path: str) needs { Here } fails { Failed } {
+    let _ = o.central.git.with(["update-ref", "--no-deref", "HEAD", "HEAD^{commit}"], head_of: path.clone())?
+}
+
+/// Folders with a .git of their own, but not what Git ignores: build output may have some.
+priv fn OneRepository.nested(o: OneRepository, path: str) -> Vec<str> needs { Here } fails { Failed } {
+    make_sure(path)?
+    let found = [name.clone() for name in sys.folders_with(path, ".git") if !name.is_empty()]
+    if found.is_empty() { return [] }
+    let given: Vec<u8> = []
+    for name in found { given.append_copy(sys.bytes_of("$name\0")) }
+    let ignored = names(o.central.git.with(["check-ignore", "--no-index", "-z", "--stdin"], worktree: path.clone(), input: given, ok: [0, 1])?)
+    let left = [name.clone() for name in found if !ignored.contains(name)]
+    left.sort()
+    left
+}
+
+priv fn OneRepository.remove_nested(o: OneRepository, path: str) needs { Here } fails { Failed } {
+    for name in o.nested(path)? { files(try sys.remove(std.path.join(path, "$name/.git")))? }
+}
+
+/// What is in the files is a merge with this commit, and so is what's committed next.
+priv fn OneRepository.begin_merge(o: OneRepository, path: str, commit: str) needs { Here } fails { Failed } {
+    files(try sys.write(std.path.join(o.central.git.folder(path), "MERGE_HEAD"), std.bytes.of_str("$commit\n")))?
+}
+
+/// The epic's commit or the version of main that comes into the task with the next commit.
+priv fn OneRepository.merging(o: OneRepository, path: str, ref: str) -> Option<str> needs { Here } fails { Failed } {
+    let .Some(said) = files(try sys.maybe_text(std.path.join(o.central.git.folder(path), "MERGE_HEAD")))? else { return .None }
+    let commit = said.trim()
+    if o.central.contains(ref, commit)? { .None } else { .Some(commit) }
+}
+
+/// What the task's work is compared with: the epic's commit, and the version of main that comes in with it.
+priv struct Sides { epic: str, main: Option<str> }
+
+priv fn OneRepository.sides(o: OneRepository, epic: i64, task: i64, path: str) -> Sides needs { Here } fails { Failed } {
+    let ref = o.central.task(task)
+    let merging = o.merging(path, ref)?
+    if merging is .Some(commit) && o.central.contains(o.central.epic(epic), commit)? { return Sides { epic: commit.clone(), main: o.brings_main(epic, ref)? } }
+    let base = o.central.common(o.central.epic(epic), ref)?
+    Sides { epic: base, main: if merging.is_some() { merging } else { o.brings_main(epic, ref)? } }
+}
+
+/// The version of main in a task's branch that the epic doesn't have yet.
+priv fn OneRepository.brings_main(o: OneRepository, epic: i64, ref: str) -> Option<str> needs { Here } fails { Failed } {
+    let main = o.central.common(o.central.main, ref)?
+    if o.central.contains(o.central.epic(epic), main)? { .None } else { .Some(main) }
+}
+
+/// The files that differ from all sides. What is as on one of them came from there.
+priv fn OneRepository.own(o: OneRepository, sides: Sides, tree: str, among: Option<Vec<str>>) -> Vec<str> needs { Here } fails { Failed } {
+    let found = o.central.changed(sides.epic, tree)?
+    if among is .Some(all) { found = [name.clone() for name in all if found.contains(name)] }
+    if sides.main is .Some(main) {
+        let changed = o.central.changed(main, tree)?
+        found = [name.clone() for name in found if changed.contains(name)]
+    }
+    found
+}
+
+/// Since the last hand-in. What somebody else left unfinished is new too, and so is main.
+priv fn OneRepository.anything_new(o: OneRepository, epic: i64, task: i64, path: str, tree: str) -> bool needs { Here } fails { Failed } {
+    let ref = o.central.task(task)
+    if tree != o.central.tree(ref)? || o.merging(path, ref)?.is_some() { return true }
+    let main = o.brings_main(epic, ref)?
+    for one in o.central.commits(o.central.epic(epic), ref)? {
+        if one.is_unfinished() { return true }
+        if main is .Some(its) { for i in 1..one.parents.len() { if one.parents[i] == its { return true } } }
+        if one.work().is_some() { return false }
+    }
+    false
+}
+
+/// Those of the changed files in which a conflict with the epic's branch or with main isn't solved.
+priv fn OneRepository.marked(o: OneRepository, epic: i64, changed: Vec<str>, tree: str) -> Vec<str> needs { Here } fails { Failed } {
+    let marked = o.with_marks(tree, [short(o.central.epic(epic))])?
+    [name.clone() for name in changed if marked.contains(name)]
+}
+
+/// The files with marks of a conflict with `others`, as Git was given their names, or with any commit.
+pub fn OneRepository.with_marks(o: OneRepository, tree: str, others: Vec<str>) -> Vec<str> needs { Here } fails { Failed } {
+    let names_of: Vec<str> = ["[0-9a-f]{40}"]
+    for other in others { names_of.push(other.replace(".", "[.]")) }
+    let its = o.central.git.says(["rev-parse", "--verify", tree.clone()])?
+    let words: Vec<str> = ["grep", "-z", "-l", "-a", "-E", "-e", "^>{7,} (${std.text.join(names_of, "|")})", its.clone()]
+    [one.strip_prefix("$its:") ?? one.clone() for one in names(o.central.git.with(words, ok: [0, 1])?)]
+}
+
+/// The files with conflicts that unfinished work since the last hand-in left as Git had merged them.
+///
+/// This is for those without marks, such as binary files. Git writes other names into the marks here than in `prepare`, so
+/// files with marks always differ, and `marked` finds them.
+priv fn OneRepository.unsolved(o: OneRepository, epic: i64, ref: str, tree: str) -> Vec<str> needs { Here } fails { Failed } {
+    let found: Vec<str> = []
+    for one in o.central.commits(o.central.epic(epic), ref)? {
+        if one.work().is_some() && !one.is_unfinished() { break }
+        if one.is_unfinished() && one.parents.len() == 2 {
+            let merged = o.central.merge_trees(one.parents[0], one.parents[1], "")?
+            let changed = o.central.changed(merged.tree, tree)?
+            for name in merged.conflicts { if !changed.contains(name) { found.push(name.clone()) } }
+        }
+    }
+    found
+}
+
+// ---- commits and branches -------------------------------------------------------------------------------------------
+
+priv fn OneRepository.saves(o: OneRepository, tree: str, message: str, its: store.Made, path: str, made: str -> () from {} fails E) -> str needs { Here } fails { Failed, E } {
+    let ref = o.central.task(its.ticket)
+    let before = o.at_ref(ref)? // HEAD names it
+    let parents: Vec<str> = [before.clone()]
+    if o.merging(path, ref)? is .Some(merging) { parents.push(merging) }
+    let commit = o.central.save(tree, parents, message, its)?
+    made(commit)?
+    o.moves(ref, commit, before)?
+    o.shows_changes(path)? // also ends the merge
+    commit
+}
+
+// ---- what is said about a file --------------------------------------------------------------------------------------
+
+priv fn OneRepository.matches(o: OneRepository, name: str, globs: Vec<str>) -> bool { matches("${o.central.before}$name", globs) }
+
+priv fn OneRepository.nested_in(o: OneRepository, name: str) -> str { "${o.central.shown(name)}/.git is a Git repository inside the project. Remove that .git, or the whole folder" }
+
+priv fn OneRepository.is_protected(o: OneRepository, name: str) -> str { "${o.central.shown(name)} is protected, and only the product manager changes it. Put it back as it was" }

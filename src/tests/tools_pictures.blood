@@ -1,0 +1,311 @@
+/// Every story has a committed picture that shows exactly what it shows, and a whole review: the commands that the session
+/// runs, and an owner who clicks. With the pinned browser.
+namespace tests.tools_pictures
+
+/// The stories that show the accent colour.
+const ACCENT: str = "button--main button--main-disabled closed-comments--closed closed-comments--reopened progress--all-done progress--half-done review-page--everything-answered review-page--new review-page--open-round review-page--removed review-page--saving-failed review-page--second-round review-page--unexpected review-page--what-differs screen-list--first-round screen-view--open-group screen-view--since-your-comment"
+
+/// A copy of web/ and of its pictures, with the real Storybook until a source changes.
+struct Copy { real: tools.website.Website, its: tools.website.Website, d: tools.pictures.Drawing }
+
+priv fn copied(folder: str) -> Copy needs { tools.Machine } fails { tools.Failed } {
+    let real = tools.website.Website.of(tests.outside.setting("SWARM_TEST_ROOT"))
+    let web = std.path.join(folder, "web")
+    tools.make_folders(web)?
+    let copy = "set -eu; cd \"$$1\"; for one in * .storybook; do [ \"$$one\" = node_modules ] || cp -R \"$$one\" \"$$2/$$one\"; done; ln -s \"$$1/node_modules\" \"$$2/node_modules\""
+    let storybook = real.storybook()?
+    let _ = tools.answer(tools.command(["sh", "-c", copy, "sh", real.web.clone(), web.clone()], folder))?
+    let d = tools.pictures.Drawing { storybook, pictures: std.path.join(web, "pictures"), into: std.path.join(folder, "different"), workers: 4 }
+    Copy { its: tools.website.Website { web, ..real.clone() }, real, d }
+}
+
+/// The Storybook of the copy as it is now.
+priv fn Copy.built(mut c: Copy, folder: str) needs { tools.Machine } fails { tools.Failed } { c.d.storybook = c.its.storybook(std.path.join(folder, "storybook-of-a-copy"))? }
+
+priv fn hashes(folder: str) -> Vec<(str, str)> needs { tools.Machine } fails { tools.Failed } {
+    let h = tools.stamp.Hashes.of(folder)
+    let out: Vec<(str, str)> = []
+    for name in tools.names_in(folder)? { out.push((name.clone(), h.file(name)?)) }
+    out
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "a colour changed by too little to see changes exactly the stories that use it" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let c = copied(folder)?
+            let theme = std.path.join(c.its.web, "src/theme.css")
+            let before = tools.text_in(theme)?
+            assert before.split("--accent: #2d9f6f").len() == 2
+            tools.write(theme, before.replace("--accent: #2d9f6f", "--accent: #2d9f70"))?
+            c.built(folder)?
+            let r = tools.pictures.check(c.real, c.d)?
+            assert std.text.join(r.different, " ") == ACCENT && r.missing.is_empty() && r.left_over.is_empty()
+            let there = [name.replace(".png", "") for name in tools.names_in(c.d.into)?]
+            there.sort()
+            assert std.text.join(there, " ") == ACCENT
+        }?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "missing, left over and other pictures are named and brought up to date, and the same pixels are left alone" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let c = copied(folder)?
+            let original = hashes(c.d.pictures)?
+            // the same pixels as another file, and a wrong one, a missing one and one too many
+            let again = "const { PNG } = require('pngjs'), fs = require('fs'), file = process.argv[1]; fs.writeFileSync(file, PNG.sync.write(PNG.sync.read(fs.readFileSync(file)), { deflateLevel: 1 }))"
+            let _ = tools.answer(tools.command(["node", "-e", again, std.path.join(c.d.pictures, "button--main.png")], c.real.web))?
+            let _ = tools.answer(tools.command(["sh", "-c", "cp button--main.png button--plain.png; cp button--main.png gone--story.png; rm frame--open.png progress--all-done.png 2>/dev/null || true"], c.d.pictures))?
+            let before = hashes(c.d.pictures)?
+            let r = tools.pictures.check(c.real, c.d)?
+            assert r.different == ["button--plain"] && r.missing.contains("progress--all-done") && r.left_over == ["gone--story"]
+            assert hashes(c.d.pictures)? == before // checking writes nothing
+            assert tools.pictures.update(c.real, c.d)? == r
+            let now = hashes(c.d.pictures)?
+            assert now.len() == original.len()
+            for i in 0..now.len() { assert (now[i] == original[i]) == (now[i].0 != "button--main.png") }
+        }?
+    }
+}
+
+const BROKEN: str = """
+    import { Button } from './Button'
+    export default { title: 'Button', component: Button }
+    export const Throws = { render: () => { throw new Error('it throws') } }
+    export const PlayFails = { args: { children: 'Done' }, play: async () => { throw new Error('its play fails') } }
+    """
+
+@tag("slow")
+@timeout(ms: 400000)
+test "a broken story is never taken for a picture" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let c = copied(folder)?
+            tools.write(std.path.join(c.its.web, "src/parts/Button.stories.tsx"), BROKEN)?
+            c.built(folder)?
+            let before = hashes(c.d.pictures)?
+            let why = try {
+                let _ = tools.pictures.update(c.real, c.d)?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert why.contains("couldn't be drawn") && hashes(c.d.pictures)? == before
+        }?
+    }
+}
+
+const UNSTEADY: str = """
+    import { Button } from './Button'
+    export default { title: 'Button', component: Button }
+    const width = 100 + Math.floor(Math.random() * 1000)
+    export const Main = { render: () => <div style={{ width, height: 20, background: 'red' }} /> }
+    """
+
+@tag("slow")
+@timeout(ms: 400000)
+test "a story that looks another way each time gets no picture" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("pictures") { folder =>
+            let c = copied(folder)?
+            let file = std.path.join(c.its.web, "src/parts/Button.stories.tsx")
+            tools.write(file, UNSTEADY.replace("Math.random()", "0.5"))?
+            c.built(folder)?
+            assert tools.pictures.check(c.real, c.d)?.different == ["button--main"]
+            tools.write(file, UNSTEADY)?
+            c.built(folder)?
+            let before = hashes(c.d.pictures)?
+            let why = try {
+                let _ = tools.pictures.update(c.real, c.d)?
+                ""
+            } catch { tools.Failed { why } => why }
+            assert why.contains("couldn't be drawn") && hashes(c.d.pictures)? == before
+        }?
+    }
+}
+
+// ---- a whole review -------------------------------------------------------------------------------------------------
+
+/// Opens the page, and does what the owner does there.
+const OWNER: str = """
+    const { chromium } = require('@playwright/test')
+    const [url, executablePath] = process.argv.slice(1)
+    const owner = async page => { DOES }
+    void (async () => {
+      const browser = await chromium.launch({ executablePath, args: ['--disable-gpu'] })
+      try {
+        const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+        page.setDefaultTimeout(20_000)
+        const problems = []
+        page.on('pageerror', error => problems.push(error.message))
+        page.on('response', response => {
+          if (response.status() >= 400) problems.push(`$${response.status()} $${response.url()}`)
+        })
+        await page.goto(url)
+        await page.getByRole('navigation', { name: 'Screens' }).waitFor()
+        const seen = await owner(page)
+        if (problems.length) throw new Error(problems.join('\\n'))
+        process.stdout.write(JSON.stringify(seen ?? null))
+      } finally {
+        await browser.close()
+      }
+    })().catch(error => { console.error(error); process.exitCode = 1 })
+    """
+
+/// What the page shows of the opened screen, once its pictures are there.
+const SEEN: str = """
+    const pictures = page.locator('.pictures img')
+    await page.waitForFunction(() => [...document.querySelectorAll('.pictures img')].every(image => image.naturalWidth > 0))
+    const seen = {
+      round: await page.locator('.round').innerText(),
+      screens: await page.locator('.screens button:not(.closed)').allInnerTexts(),
+      title: await page.locator('.pane-head .title').innerText(),
+      reason: await page.locator('.reason p').first().innerText(),
+      pictures: await pictures.evaluateAll(images => images.map(image => image.src.split('/').pop())),
+    }
+
+    """
+
+const DONE: str = """
+
+    await page.getByRole('button', { name: 'Done', exact: true }).click()
+    await page.getByText('Done. You can close this page.').waitFor()
+    return seen
+    """
+
+/// The branch changes button--main and sidebar--empty, and leaves button--plain as it is.
+struct Session { r: tests.tools_reviews.Repo, p: tools.Places, web: tools.website.Website }
+
+priv fn session(folder: str) -> Session needs { tools.Machine } fails { tools.Failed } {
+    let web = tools.website.Website.of(tests.outside.setting("SWARM_TEST_ROOT"))
+    let _ = web.page()?
+    let storybook = web.storybook()?
+    let s = Session { r: tests.tools_reviews.Repo.create(folder)?, p: tests.tools_blood.places()?, web }
+    s.r.sh("git switch --quiet main")?
+    for one in [("button--main", "button--main"), ("button--plain", "button--plain"), ("sidebar--empty", "grouped-list--sections")] { s.draw(one.0, one.1)? }
+    s.r.sh("git commit --quiet --all -m real; git push --quiet origin main; git switch --quiet --force-create feature/look")?
+    s.draw("button--main", "button--main-disabled")?
+    s.draw("sidebar--empty", "grouped-list--one-opened")?
+    s.r.sh("git commit --quiet --all -m look; mkdir -p .cache/website; ln -s '$storybook' .cache/website/storybook")?
+    s
+}
+
+priv fn Session.draw(s: Session, story: str, like: str) needs { tools.Machine } fails { tools.Failed } {
+    let bytes = tools.changes.bytes_in(std.path.join(s.web.web, "pictures/$like.png"))?
+    sys.write(s.r.picture(story), bytes) catch { e => fail tools.failed(e) }
+}
+
+priv fn Session.name(s: Session, story: str) -> str needs { tools.Machine } fails { tools.Failed } { tools.changes.now(s.r.root)?.name(story) ?? "" }
+
+/// `./tools.sh reviews …`.
+priv fn Session.runs(s: Session, words: Vec<str>) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<str> = [s.p.at(".cache/blood/tools"), "reviews", "--root", s.r.root.clone()]
+    all.append_cloned(words)
+    tools.json.parse(tools.answer(sys.Command { variables: tools.variables(s.p.said()), ..tools.command(all, s.p.root) })?)?
+}
+
+/// A round with the verdicts of an agent, which are in a file. What `prepare` said.
+priv fn Session.judge(s: Session, reasons: Vec<(str, str)>) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let prepared = s.runs(["prepare"])?
+    assert [tools.json.text(one, "story") for one in tools.json.list(prepared, "to_judge")] == [one.0.clone() for one in reasons]
+    let entries = ["{\"story\": \"${one.0}\", \"bucket\": \"expected\", \"reason\": \"${one.1}\", \"group\": null}" for one in reasons]
+    let file = "${s.r.root}.verdicts.json"
+    tools.write(file, "[${std.text.join(entries, ", ")}]")?
+    let _ = s.runs(["verdicts", file])?
+    prepared
+}
+
+/// Starts the server and opens the link. Afterwards the owner is done. What they saw.
+priv fn Session.owner(s: Session, does: str) -> std.json.Value needs { tools.Machine } fails { tools.Failed } {
+    let pinned = s.web.browser()?
+    let url = tools.json.text(s.runs(["serve"])?, "url")
+    let c = tools.command(["node", "-e", OWNER.replace("DOES", "$SEEN$does$DONE"), url, pinned.chromium.clone()], s.web.web)
+    let seen = tools.answer(sys.Command { variables: tools.variables([("FONTCONFIG_FILE", pinned.fonts.clone())]), limit: .Some(120000), ..c })?
+    assert tools.json.text(s.runs(["status"])?, "state") == "done"
+    tools.json.parse(seen)?
+}
+
+priv fn Session.findings(s: Session) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    ["${std.text.join(tools.json.texts(one, "stories"), " ")}: ${tools.json.text(one, "comment")}" for one in tools.json.list(s.runs(["finish"])?, "findings")]
+}
+
+priv fn Session.open(s: Session) -> Vec<str> needs { tools.Machine } fails { tools.Failed } { [one.story.clone() for one in tools.reviews.open_pairs(s.r.root)?] }
+
+const PALER: str = "The button is paler"
+const ENTRY: str = "Another entry is open"
+const APPROVE: str = "await page.getByRole('button', { name: 'Approve', exact: true }).click()"
+
+@tag("slow")
+@timeout(ms: 400000)
+test "a comment, a fix and an approval" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = session(folder)?
+            defer { let _ = try tools.review_server.stop(s.r.root) }
+            let main = tools.changes.of_main(s.r.root)?.name("button--main") ?? ""
+            let commented = s.name("button--main")?
+            let _ = s.judge([("button--main", PALER), ("sidebar--empty", ENTRY)])?
+            let seen = s.owner("""
+                await page.getByRole('button', { name: 'What differs' }).click()
+                await page.getByRole('img', { name: 'What differs' }).waitFor()
+                await page.getByPlaceholder('Comment…').fill('Too pale, I can hardly read it')
+                await page.getByRole('button', { name: 'Comment', exact: true }).click()
+                await page.getByText('$ENTRY').waitFor()
+                $APPROVE
+                """)?
+            assert tools.json.text(seen, "round").contains("Round 1") && tools.json.list(seen, "screens").len() == 2
+            assert tools.json.text(seen, "reason") == PALER && tools.json.texts(seen, "pictures") == ["$main.png", "$commented.png"]
+            assert s.findings()? == ["button--main: Too pale, I can hardly read it"] && s.open()? == ["button--main"]
+            s.draw("button--main", "button--plain-disabled")?
+            s.r.sh("git add --all; git commit --quiet -m 'the button can be read'")?
+            let _ = s.judge([("button--main", "The button can be read again")])?
+            let again = s.owner("""
+                await page.getByText('Too pale, I can hardly read it').waitFor()
+                await page.getByRole('button', { name: 'Since your comment' }).click()
+                await page.getByRole('img', { name: 'What differs' }).waitFor()
+                seen.since = await page.getByRole('img', { name: 'When you commented' }).getAttribute('src')
+                $APPROVE
+                """)?
+            assert tools.json.text(again, "round").contains("Round 2") && tools.json.list(again, "screens").len() == 1
+            assert tools.json.text(again, "reason") == "The button can be read again"
+            assert tools.json.texts(again, "pictures") == ["$main.png", "${s.name("button--main")?}.png"]
+            assert tools.json.text(again, "since") == "/pictures/$commented.png"
+            assert s.findings()?.is_empty() && s.open()?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "a comment that changes nothing is among the closed ones" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("reviews") { folder =>
+            let s = session(folder)?
+            defer { let _ = try tools.review_server.stop(s.r.root) }
+            let _ = s.judge([("button--main", PALER), ("sidebar--empty", ENTRY)])?
+            let _ = s.owner("""
+                for (const [reason, comment] of [['$PALER', 'Too pale'], ['$ENTRY', 'Why this one?']]) {
+                  await page.getByText(reason).waitFor()
+                  await page.getByPlaceholder('Comment…').fill(comment)
+                  await page.getByRole('button', { name: 'Comment', exact: true }).click()
+                }
+                """)?
+            assert s.findings()? == ["button--main: Too pale", "sidebar--empty: Why this one?"]
+            s.draw("button--main", "button--plain-disabled")?
+            let _ = s.runs(["close", "sidebar--empty", "--outcome", "It's the one you opened last"])?
+            s.r.sh("git add --all; git commit --quiet -m 'a fix and an answer'")?
+            let prepared = s.judge([("button--main", "The button can be read again")])?
+            assert tools.json.line(tools.json.field(prepared, "closed")) == "[{\"stories\": [\"sidebar--empty\"], \"comment\": \"Why this one?\", \"outcome\": \"It's the one you opened last\"}]"
+            let seen = s.owner("""
+                await page.getByRole('button', { name: 'Closed comments · 1' }).click()
+                seen.closed = await page.locator('.closed-comments article .written').allInnerTexts()
+                await page.locator('.screens button:not(.closed)').click()
+                $APPROVE
+                """)?
+            assert tools.json.list(seen, "screens").len() == 1 && tools.json.texts(seen, "closed") == ["Why this one?", "It's the one you opened last"]
+            assert s.findings()?.is_empty() && s.open()?.is_empty()
+        }?
+    }
+}

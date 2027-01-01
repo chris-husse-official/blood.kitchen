@@ -1,0 +1,303 @@
+/// What a job of an agent can reach, with real Docker. Each probe first has to get through without the protection: one that
+/// can't proves nothing.
+namespace tests.isolation_real
+
+const NODE: str = "/opt/swarm/node/bin/node"
+
+priv fn tools() -> projects.settings.Tools { projects.settings.Tools { caches: [("CARGO_HOME", "cargo"), ("SCRIPTED", "scripted")], ..tests.real.tools() } }
+
+/// A worktree, and jobs in it, each of an agent that is a coder.
+struct Place { root: str, whose: run.Whose, home: sys.ProjectHome, checkout: str, variables: Vec<(str, str)>, crew: run.Crew }
+
+pub bundle Needed = { tests.real.Docks }
+
+priv fn git(folder: str, words: Vec<str>) needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    let all: Vec<str> = ["git", "-c", "user.name=Somebody", "-c", "user.email=somebody@example.com"]
+    all.append_cloned(words)
+    let done = sys.run(sys.Command { words: all, variables: sys.all_variables(), folder: folder.clone() }) catch { _ => {
+        assert "git can't be started" == ""
+        return
+    } }
+    assert done.code == 0
+}
+
+priv fn place(root: str) -> Place needs { Needed } fails { std.sys.IoError, sys.BadName, projects.settings.Wrong, run.BuildFailed, run.ContainersFailed } {
+    let whose = tests.real.own()
+    tests.real.forget_ended()
+    let _ = tests.real.shared()?
+    let home = sys.Home.new(std.path.join(root, "home"), whose.swarm)?.project("shop")
+    sys.make_folders(home.folder())?
+    sys.make_folders(home.of.shared())?
+    sys.write(std.path.join(home.of.folder(), "sign-ins.json"), std.bytes.of_str("{}"))?
+    let project = std.path.join(root, "project")
+    sys.make_folders(project)?
+    git(project, ["init", "--quiet", "--initial-branch=main"])
+    for title in ["first", "second"] { git(project, ["commit", "--quiet", "--allow-empty", "--message=$title"]) }
+    git(root, ["clone", "--quiet", "--bare", project.clone(), home.repo()])
+    let checkout = std.path.join(home.worktrees(), "1/shop")
+    git(home.repo(), ["worktree", "add", "--quiet", "--detach", checkout.clone(), "main"])
+    let settings = tests.settings.made("")?
+    settings.tools = tools()
+    let variables = run.package_folders(home.caches(), tools())?.1
+    tests.agents.put(std.path.join(home.caches(), "scripted"))?
+    Place { root: root.clone(), whose, home, checkout, variables, crew: run.Crew.new(home, settings) }
+}
+
+priv fn Place.over(move p: Place) needs { Needed, std.tasks.Tasks } {
+    let Place { crew, whose, .. } = move p
+    crew.stop()
+    crew.close()
+    tests.real.forget(whose)
+}
+
+priv fn Place.job(p: Place, words: Vec<str>) -> run.Job { run.Job { name: "run-1", command: words.clone(), folder: p.checkout.clone(), variables: p.variables.clone(), says: .Channel } }
+
+priv fn Place.runs(p: Place, words: Vec<str>) -> tests.real.Ended needs { Needed } fails { run.BuildFailed, run.ContainersFailed } {
+    p.crew.agent("Coder", .None, false) { container => tests.real.ended(container, p.job(words))? }?
+}
+
+priv fn Place.sh(p: Place, script: str) -> tests.real.Ended needs { Needed } fails { run.BuildFailed, run.ContainersFailed } { p.runs(["sh", "-c", script.clone()])? }
+
+/// These settings name no employees.
+priv fn Place.container(p: Place) -> str { "swarm-cafe-${p.whose.swarm}.shop.agent-1" }
+
+/// The same in an ordinary container, in which everything can be written.
+priv fn Place.unprotected(p: Place, words: Vec<str>) -> Vec<str> needs { Needed } fails { std.sys.IoError, run.BuildFailed, run.ContainersFailed } {
+    let user = sys.user_numbers()?
+    let all: Vec<str> = ["run", "--rm", "--user=${user.0}:${user.1}", "--workdir=${p.checkout}"]
+    for mount in run.what_it_sees(p.home, p.crew.settings, tools(), false)? { all.push("--mount=type=bind,source=${mount.source},target=${mount.source}") }
+    all.push(tests.real.shared()?.name.clone())
+    all.append_cloned(words)
+    tests.real.docker(all).1.lines()
+}
+
+/// The program that tries it, as it's in the container.
+priv fn Place.probe(p: Place, what: str, places: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = [std.path.join(p.home.caches(), "scripted/scripted"), "probe", what.clone()]
+    words.append_cloned(places)
+    words
+}
+
+/// Without the protection it gets through to all of these, and a job to none.
+priv fn Place.cannot(p: Place, what: str, places: Vec<str>, here: bool) needs { Needed } fails { std.sys.IoError, run.BuildFailed, run.ContainersFailed, sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+    let words = p.probe(what, places)
+    let without = if here { sys.run(sys.Command { words: words.clone(), variables: sys.all_variables() })?.said().lines() } else { p.unprotected(words)? }
+    assert without == places
+    let ended = p.runs(words)?
+    assert ended.code == 0 && ended.lines.len() == places.len() && ended.lines.all({ one => one.starts_with("not ") })
+}
+
+/// R8.2-2.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "[R8.2-2] a job cannot read your files, change the central copy, or start something on the machine" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("isolation") { root =>
+            let p = place(root)?
+            defer p.over()
+            let holder = std.path.join(p.home.of.holders(), "check/1.holder")
+            sys.make_folders(sys.parts(holder).0)?
+            sys.write(holder, std.bytes.of_str("another swarm, task 1"))?
+            sys.make_folders(std.path.join(p.home.of.slots(), "check"))?
+            sys.make_folders(p.home.agents())?
+            let repo = p.home.repo()
+            p.cannot("open", [
+                std.path.join(p.home.of.folder(), "sign-ins.json"), p.home.of.shared(), std.sys.Env.var("HOME") ?? "/root", p.home.agents(), holder
+                std.path.join(p.home.of.slots(), "check")
+            ], true)?
+            p.cannot("write", ["$repo/config", "$repo/HEAD", "$repo/new"], false)?
+            sys.make_folders("$repo/hooks")?
+            p.cannot("write", ["$repo/hooks/pre-commit"], false)?
+            p.cannot("docker", ["/var/run/docker.sock"], true)?
+        }?
+    } } }
+}
+
+/// R8.2-3.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "[R8.2-3] a job reaches the internet" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("isolation") { root =>
+            let p = place(root)?
+            defer p.over()
+            assert p.runs([NODE, "-e", "fetch('https://registry.npmjs.org/').then(r => console.log(r.status))"])?.lines == ["200"]
+        }?
+    } } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "files belong to you, and the cache is at the same path" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("isolation") { root =>
+            let p = place(root)?
+            defer p.over()
+            let ended = p.sh("echo x > made; mkdir \"$$CARGO_HOME/registry\"; echo \"$$CARGO_HOME\"; pwd; echo \"$$HOME\"; touch \"$$HOME/mine\"")?
+            let cargo = std.path.join(p.home.caches(), "cargo")
+            assert ended.code == 0 && ended.lines == [cargo.clone(), p.checkout.clone(), "/home/agent"]
+            for made in [std.path.join(p.checkout, "made"), std.path.join(cargo, "registry")] { assert tests.containers_real.owner(made) == tests.containers_real.me() }
+            assert p.runs(["ls", "-A", "/home/agent"])?.lines.is_empty() // nothing of it is left for the next one
+        }?
+    } } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a job can read the history, and has the tools of the swarm" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("isolation") { root =>
+            let p = place(root)?
+            defer p.over()
+            let ended = p.runs(["git", "log", "--format=%s"])?
+            assert ended.code == 0 && ended.lines == ["second", "first"]
+            let there = p.runs(["sh", "-ec", "acpx --version; claude --version; git --version > /dev/null; ! command -v node; ! command -v python3"])?
+            assert there.code == 0 && there.lines[0] == run.image.ACPX && there.lines[1].starts_with(run.image.CLAUDE)
+        }?
+    } } }
+}
+
+/// Its container stays, for the next one.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "a job that is killed or ends leaves nothing" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("isolation") { root =>
+            let p = place(root)?
+            defer p.over()
+            let sleeping = "grep -l sleep /proc/[0-9]*/comm 2> /dev/null; true"
+            let (begun, code) = p.crew.agent("Coder", .None, false) { container =>
+                let running = run.Docker.start(container, p.job(["sh", "-c", "echo begun; sleep 1000 & sleep 1000"]))?
+                let begun = running.line(60000) is .Line(said) && said == std.bytes.of_str("begun")
+                (begun && running.runs(), running.kill())
+            }?
+            assert "$begun ${code != 0} ${p.sh(sleeping)?.lines}" == "true true []"
+            let ended = p.sh("sleep 1000 > /dev/null & exit 3")?
+            assert "${ended.code} ${ended.lines} ${p.sh(sleeping)?.lines}" == "3 [] []"
+            assert "${tests.real.containers_of(p.whose.swarm)}" == "[${p.container()}]"
+            p.crew.stop()
+            assert tests.real.containers_of(p.whose.swarm).is_empty()
+        }?
+    } } }
+}
+
+/// Each has its own network.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "two agents at once" {
+    provide { tests.suites.Stage } { provide { run.docker.Real(sys.all_variables()) } { provide { tests.real.Sharing("") } {
+        std.r#test.with_temp_dir("isolation") { root =>
+            let p = place(root)?
+            defer p.over()
+            let serves = "$NODE -e \"require('http').createServer().listen(8000)\" & sleep 1; kill $$! && echo done"
+            let (one, other) = p.crew.agent("Coder", .None, false) { one => p.crew.agent("Coder", .None, false) { other =>
+                let first = run.Docker.start(one, p.job(["sh", "-c", serves.clone()]))?
+                let second = tests.real.ended(other, p.job(["sh", "-c", serves.clone()])) ?? tests.real.Ended { code: -1, lines: [] }
+                let lines: Vec<str> = []
+                while first.line(60000) is .Line(line) { lines.push(std.text.from_utf8_lossy(line)) }
+                (tests.real.Ended { code: first.ended(), lines }, second)
+            }? }?
+            for ended in [one, other] { assert ended == tests.real.Ended { code: 0, lines: ["done"] } }
+            assert tests.real.containers_of(p.whose.swarm).len() == 2
+        }?
+    } } }
+}
+
+/// One with these labels. Its number.
+priv fn starts(image: str, labels: Vec<str>) -> str needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    let words: Vec<str> = ["run", "--detach"]
+    words.append_cloned(labels)
+    words.append_cloned([image.clone(), "sleep", "300"])
+    tests.real.docker(words).1
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "clean only removes its own" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables()) } {
+        let whose = tests.real.own()
+        let image = tests.real.shared()?.name
+        let (label, project) = ("--label=${run.docker.LABEL}", "--label=${run.docker.PROJECT}")
+        let name = whose.swarm.clone()
+        let mine = starts(image, ["$label=$name", "$project=shop"])
+        let second = starts(image, ["$label=$name", "$project=web"])
+        let longer = starts(image, ["$label=$name.b"])
+        let without = starts(image, [])
+        let net = tests.real.docker(["network", "create", "$label=$name", "$project=shop", name.clone()]).1
+        let kept = tests.real.docker(["network", "create", "$name-kept"]).1
+        let removed = [(try run.Docker.clean(whose)).ok() ?? [], (try run.Docker.clean(whose)).ok() ?? []]
+        let there = tests.real.docker(["ps", "--all", "--quiet", "--no-trunc"]).1.lines()
+        let networks = tests.real.docker(["network", "ls", "--quiet", "--no-trunc"]).1.lines()
+        let rest = (try run.Docker.clean(run.Whose { swarm: name.clone() })).ok() ?? []
+        let _ = tests.real.docker(["rm", "--force", mine.clone(), second.clone(), longer.clone(), without.clone()])
+        let _ = tests.real.docker(["network", "rm", net.clone()])
+        let _ = tests.real.docker(["network", "rm", kept.clone()])
+        assert removed[0].len() == 2 && removed[1].is_empty() && rest.len() == 1 // that of the other project
+        assert !there.contains(mine) && there.contains(second) && there.contains(longer) && there.contains(without)
+        assert !networks.contains(net) && networks.contains(kept)
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "an image is built once and only its own are removed" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables()) } {
+        let shared = tests.real.shared()?.name // so all its layers are there
+        let whose = tests.real.own()
+        defer tests.real.forget(whose)
+        let image = run.Docker.build(whose, tests.real.tools())?
+        let looks: Vec<str> = ["image", "ls", "--quiet", "--filter=label=${run.docker.LABEL}=${whose.swarm}"]
+        let built = tests.real.docker(looks).1
+        assert run.Docker.build(whose, tests.real.tools())? == image && built != "" && tests.real.docker(looks).1 == built
+        assert run.Docker.remove_images(whose)?.len() == 1 && run.Docker.remove_images(whose)?.is_empty()
+        assert tests.real.docker(["image", "ls", "--quiet", shared]).1 != ""
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "an image that cannot be built says why" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables()) } {
+        let whose = tests.real.own()
+        defer tests.real.forget(whose)
+        let its = projects.settings.Tools { setup: ["no-such-tool --install"], ..tests.real.tools() }
+        let why = try { "it was built as ${run.Docker.build(whose, its)?.name}" } catch {
+            run.BuildFailed { said } => said
+            run.ContainersFailed { why } => "Docker: $why"
+        }
+        assert why.contains("no-such-tool") && !why.starts_with("Docker: ")
+    } }
+}
+
+/// It would end everything that you have running.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "the end of all processes is refused outside of a container that stays" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables()) } {
+        let (code, said) = tests.real.docker(["run", "--rm", tests.real.shared()?.name, run.INSIDE, "end"])
+        assert code == 1 && said.contains("only in a container")
+    } }
+}
+
+@tag("slow")
+test "docker that isn't running is a problem" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            // `docker` itself says it, so without it this is only about its program that isn't there
+            provide { run.docker.Real(run.machine.with(sys.all_variables(), [("DOCKER_HOST", "unix://$root/no.sock")])) } {
+                let wrong = run.Docker.problems()
+                assert wrong.len() == 1 && (wrong[0].starts_with("Docker: it isn't running. Start Docker.") || wrong[0].contains("Install Docker"))
+            }
+        }?
+    }
+}

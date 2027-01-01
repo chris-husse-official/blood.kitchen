@@ -1,0 +1,275 @@
+/// The folders of a namespace and of its projects, with the settings, the sign-ins and everything else they keep.
+namespace sys
+
+const SLOTS: str = "slots"
+
+@derive(Eq, Show)
+pub struct BadName { pub why: str }
+
+/// The file with the sign-ins can't be read. What is in it is never said.
+@derive(Eq, Show)
+pub struct Damaged { pub why: str }
+
+/// What all projects of a namespace share.
+/// `name`: of the namespace.
+pub struct Home { pub root: str, pub name: str }
+
+pub fn Home.new(root: str, name: str) -> Home fails { BadName } {
+    if !is_name(name) {
+        let allowed = "Use letters, digits, -, _ and ., and no . at the start"
+        fail BadName { why: "${quoted(name)} can't be the name of a namespace. $allowed" }
+    }
+    if name == SLOTS {
+        fail BadName { why: "${quoted(name)} can't be the name of a namespace. That folder belongs to all namespaces" }
+    }
+    Home { root: root.clone(), name: name.clone() }
+}
+
+priv fn is_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' && i > 0) { return false }
+    }
+    !name.is_empty()
+}
+
+pub fn Home.folder(h: Home) -> str { std.path.join(h.root, h.name) }
+
+priv fn Home.at(h: Home, name: str) -> str { std.path.join(h.folder(), name) }
+
+/// What a command needs to be about this namespace.
+pub fn Home.option(h: Home) -> str { if h.name == "default" { "" } else { " --namespace ${h.name}" } }
+
+/// What all projects share, and a folder for each of them.
+pub fn Home.settings(h: Home) -> str { h.at("settings") }
+
+pub fn Home.shared(h: Home) -> str { h.at("settings/shared.yaml") }
+
+pub fn Home.shared_database(h: Home) -> str { h.at("shared.db") }
+
+/// Of the shared database, each from before a migration. Only you remove one.
+pub fn Home.copies(h: Home) -> str { h.at("copies") }
+
+/// Of the container that answers questions for all projects.
+pub fn Home.thinker(h: Home) -> str { h.at("thinker") }
+
+/// What `#help` and its assistant have beside the shared database.
+pub fn Home.help(h: Home) -> str { h.at("help") }
+
+/// What you wrote there with a command, as long as the swarm hasn't taken it in.
+pub fn Home.help_letters(h: Home) -> str { h.at("help/chat") }
+
+/// What the session of the assistant needs to go on, while it's halted.
+pub fn Home.help_halted(h: Home) -> str { h.at("help/halted") }
+
+/// What you asked for with a command, such as another project, as long as the swarm hasn't done it.
+pub fn Home.orders(h: Home) -> str { h.at("orders") }
+
+/// Where a new sign-in is tried, which belongs to no project.
+pub fn Home.trials(h: Home) -> str { h.at("trials") }
+
+/// The machine's, which all namespaces share. Containers see them, so nothing else may be there.
+pub fn Home.slots(h: Home) -> str { std.path.join(h.root, SLOTS) }
+
+/// Who holds each slot. All namespaces share it, no container sees it, and no namespace can have this name.
+pub fn Home.holders(h: Home) -> str { std.path.join(h.root, ".holders") }
+
+/// A folder for each project that is being imported, which is gone afterwards.
+pub fn Home.imports(h: Home) -> str { h.at("imports") }
+
+priv fn Home.secrets(h: Home) -> str { h.at("sign-ins.json") }
+
+pub fn Home.project(h: Home, name: str) -> ProjectHome { ProjectHome { of: h.clone(), name: name.clone(), imports: false } }
+
+/// Those that have settings, by their names.
+pub fn Home.projects(h: Home) -> Vec<ProjectHome> needs { Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<ProjectHome> = []
+    for name in names_in(h.settings())? {
+        if leads_to(std.path.join(h.settings(), "$name/project.yaml")) != .Nothing { all.push(h.project(name)) }
+    }
+    all
+}
+
+/// Whether the settings are new. `shared`: what they are then.
+pub fn Home.create(h: Home, shared: str) -> bool needs { Linux, Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    std.sys.IoError
+} {
+    if leads_to(h.shared()) != .Nothing { return false }
+    write_whole(h.shared(), std.bytes.of_str(shared), 0o644)?
+    true
+}
+
+pub fn Home.remove(h: Home) needs { Linux, Points } fails { std.sys.IoError } { remove_folder(h.folder())? }
+
+pub fn Home.sign_in(h: Home, provider: str) -> Option<str> needs { std.sys.Fs } fails { Damaged, std.sys.IoError } {
+    for one in h.sign_ins()? { if one.0 == provider { return .Some(one.1.clone()) } }
+    .None
+}
+
+pub fn Home.save_sign_in(h: Home, provider: str, secret: str) needs { Linux, Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    Damaged
+    std.sys.IoError
+} {
+    let all = h.sign_ins()?.filter { one => one.0 != provider }
+    all.push((provider.clone(), secret.clone()))
+    h.save_sign_ins(all)?
+}
+
+pub fn Home.remove_sign_ins(h: Home, names: Vec<str>) needs { Linux, Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    Damaged
+    std.sys.IoError
+} {
+    h.save_sign_ins(h.sign_ins()?.filter { one => !names.contains(one.0) })?
+}
+
+priv fn Home.save_sign_ins(h: Home, all: Vec<(str, str)>) needs { Linux, Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    std.sys.IoError
+} {
+    let lines = ["  ${in_json(one.0)}: ${in_json(one.1)}" for one in all]
+    let text = if lines.is_empty() { "{}\n" } else { "{\n${std.text.join(lines, ",\n")}\n}\n" }
+    write_whole(h.secrets(), std.bytes.of_str(text), 0o600)?
+}
+
+priv fn in_json(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_non_ascii: true })
+    out.to_str() ?? ""
+}
+
+/// It's another one after each time that something was saved there. `.None`: nothing ever was.
+pub fn Home.sign_ins_saved(h: Home) -> Option<(u64, i64)> needs { std.sys.Fs } {
+    let there = std.sys.Fs.stat(h.secrets()) catch { std.sys.IoError { .. } => return .None }
+    .Some((there.inode, there.modified.ns))
+}
+
+/// The one that was saved last is the last one.
+pub fn Home.sign_ins(h: Home) -> Vec<(str, str)> needs { std.sys.Fs } fails { Damaged, std.sys.IoError } {
+    let .Some(text) = maybe_text(h.secrets())? else { return [] }
+    let all: Vec<(str, str)> = []
+    let good = std.bytes.of_str(text) == read(h.secrets())?.view_of() && try { // the same bytes, or some of them were no text
+        let found = std.json.Value.parse(text)?
+        let good = false
+        if found is .Object { keys, values } {
+            good = true
+            for i in 0..keys.len() {
+                let .Some(secret) = values[i].as_str() else {
+                    good = false
+                    break
+                }
+                all.retain { one => one.0 != keys[i] }
+                all.push((keys[i].clone(), secret.clone()))
+            }
+        }
+        good
+    } catch { std.json.Bad { .. } => false }
+    if !good {
+        let again = "Remove it, and sign in again with `swarmcafe login <provider>${h.option()}`"
+        fail Damaged { why: "${h.secrets()} is damaged. $again" }
+    }
+    all
+}
+
+/// What one project has for itself. `imports`: it's what the import of the project has, since the project can work on
+/// meanwhile. What that says and what its gates print is kept with the project's own.
+pub struct ProjectHome { pub of: Home, pub name: str, pub imports: bool }
+
+pub fn ProjectHome.folder(p: ProjectHome) -> str {
+    if p.imports { std.path.join(p.of.imports(), p.name) } else { p.of.at("projects/${p.name}") }
+}
+
+priv fn ProjectHome.at(p: ProjectHome, name: str) -> str { std.path.join(p.folder(), name) }
+
+/// Also of an import, the project's own.
+priv fn ProjectHome.its_own(p: ProjectHome, name: str) -> str { p.of.at("projects/${p.name}/$name") }
+
+pub fn ProjectHome.importing(p: ProjectHome) -> ProjectHome { ProjectHome { imports: true, ..p.clone() } }
+
+pub fn ProjectHome.settings(p: ProjectHome) -> str { std.path.join(p.of.settings(), p.name) }
+
+/// What `chat` and `tickets` need to be about this project.
+pub fn ProjectHome.its_option(p: ProjectHome) -> str { "${p.of.option()} --project ${p.name}" }
+
+pub fn ProjectHome.database(p: ProjectHome) -> str { p.at("swarm.db") }
+
+/// Of the database, each from before a migration. Only you remove one.
+pub fn ProjectHome.copies(p: ProjectHome) -> str { p.at("copies") }
+
+pub fn ProjectHome.runs(p: ProjectHome) -> str { p.its_own("runs") }
+
+/// A folder for the container of each agent, with all that can be written in it beside the project's files.
+pub fn ProjectHome.agents(p: ProjectHome) -> str { p.at("agents") }
+
+pub fn ProjectHome.gates(p: ProjectHome) -> str { p.its_own("gates") }
+
+/// The central copy of its first repository.
+pub fn ProjectHome.repo(p: ProjectHome) -> str { p.at("repo.git") }
+
+/// The central copy of another one of them.
+pub fn ProjectHome.repository(p: ProjectHome, name: str) -> str { p.at("repo-$name.git") }
+
+/// The one of the project's gates in the settings. It has more of them, so no container gets it.
+pub fn ProjectHome.gates_copy(p: ProjectHome) -> str { p.at("gates.git") }
+
+/// Which commits of all its repositories belong together.
+pub fn ProjectHome.versions(p: ProjectHome) -> str { p.at("versions.git") }
+
+pub fn ProjectHome.worktrees(p: ProjectHome) -> str { p.at("worktrees") }
+
+/// Which epic has which worktree. No container sees it.
+pub fn ProjectHome.owners(p: ProjectHome) -> str { p.at("worktree-owners") }
+
+pub fn ProjectHome.caches(p: ProjectHome) -> str { p.at("cache") }
+
+/// The one that CI has for all epics and tasks. No coder builds in it.
+pub fn ProjectHome.ci_worktree(p: ProjectHome) -> str { p.at("ci-worktree") }
+
+/// A folder for each session that is halted, with what it needs to go on. No container sees it.
+pub fn ProjectHome.halted(p: ProjectHome) -> str { p.at("halted") }
+
+/// CI's own package folders. No container but the CI agent's gets them.
+pub fn ProjectHome.ci_caches(p: ProjectHome) -> str { p.at("ci-cache") }
+
+/// What you wrote in the chat with a command, as long as the swarm hasn't taken it in.
+pub fn ProjectHome.chat(p: ProjectHome) -> str { p.at("chat") }
+
+/// What has to be observed when merging and releasing, in words.
+pub fn ProjectHome.requirements(p: ProjectHome) -> str { std.path.join(p.settings(), "requirements.md") }
+
+/// What the stand-in for a service with merge requests keeps.
+pub fn ProjectHome.merge_requests(p: ProjectHome) -> str { p.at("merge-requests.db") }
+
+/// What was heard from GitHub, and what the swarm has done there.
+pub fn ProjectHome.github(p: ProjectHome) -> str { p.at("github.db") }
+
+// ---- only of an import ----------------------------------------------------------------------------------------------
+
+/// The repositories that come into the project with it, when it's one that works already. It can be none.
+pub fn ProjectHome.wanted(p: ProjectHome) -> str { p.at("repositories.yaml") }
+
+/// What you're told about an import that failed, after a line with the key of that. It waits for your answer.
+pub fn ProjectHome.failed(p: ProjectHome) -> str { p.at("failed") }
+
+/// What the import found, once it has ended well. From then on it's only saved, also after a crash.
+pub fn ProjectHome.done(p: ProjectHome) -> str { p.at("done.json") }
+
+/// The commit of the settings that the import began with, however often it began again since.
+pub fn ProjectHome.begun(p: ProjectHome) -> str { p.at("begun") }
+
+/// What the import found when that couldn't be saved, since the settings were changed meanwhile.
+pub fn ProjectHome.last(p: ProjectHome) -> str { p.at("last.json") }
+
+/// What its agent is shown of the settings, and of what was found last.
+pub fn ProjectHome.known(p: ProjectHome) -> str { p.at("known") }
+
+/// What the folder is called once nobody needs it, so that it's gone at once. No project has such a name.
+pub fn ProjectHome.leftover(p: ProjectHome) -> str { std.path.join(p.of.imports(), ".${p.name}") }
+
+/// All of an import at once, whenever it's killed. `remove_leftover` has to come before and after it, which can take long.
+pub fn ProjectHome.throw_away(p: ProjectHome) needs { Linux, Points } fails { std.sys.IoError } {
+    let its = p.importing()
+    if exists(its.folder()) { move_to(its.folder(), its.leftover())? }
+}
+
+pub fn ProjectHome.remove_leftover(p: ProjectHome) needs { Linux, Points } fails { std.sys.IoError } {
+    if exists(p.leftover()) { remove_folder(p.leftover())? }
+}

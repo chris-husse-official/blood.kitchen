@@ -1,0 +1,77 @@
+/// What each role can do with `swarm` on a ticket, and what comes of it.
+namespace tests.roles
+
+const HAND_IN: str = "swarm hand-in --message 'It is one' --test 1=a.txt"
+const HANDS_IN: str = "hand-in --message 'It is one' --test 1=a.txt"
+
+test "a role has the commands of its kind of work and no others" {
+    let every: Vec<(str, flow.Level, flow.State, str)> = [
+        (core.PRODUCT_MANAGER, .Epic, .Ready, "start protect agreed epic order cancel ticket note ask message thread search react")
+        (core.PRODUCT_MANAGER, .Epic, .ProductReview, "review ticket note ask message thread search react protect agreed epic order cancel")
+        (core.PRODUCT_MANAGER, .Epic, .InProgress, "protect epic order cancel ticket note ask message thread search react")
+        (core.PRODUCT_MANAGER, .Task, .Blocked, "answer pass ticket note message thread search react epic order cancel")
+        (core.DEV_LEAD, .Story, .InProgress, "plan ticket note ask message thread search react require")
+        (core.DEV_LEAD, .Task, .CodeReview, "review ticket note ask message thread search react require")
+        (core.DEV_LEAD, .Epic, .CodeReview, "plan review ticket note ask message thread search react require")
+        (core.DEV_LEAD, .Epic, .Blocked, "answer pass ticket note message thread search react require")
+        (core.DEV_LEAD, .Task, .Blocked, "answer pass ticket note message thread search react require replace")
+        (core.CODER, .Task, .Ready, "ticket note ask message thread search react check hand-in")
+        (core.CODER, .Task, .Blocked, "answer pass ticket note message thread search react")
+        (core.QA_LEAD, .Task, .QaReview, "review ticket note ask message thread search react check")
+        (core.ENGINEERING_MANAGER, .Task, .Blocked, "answer pass ticket note message thread search react")
+    ]
+    for one in every {
+        let .Some(kind) = roles.kind_of(one.0, one.1, one.2) else { fail std.NotFound {} }
+        let .Some(does) = roles.does(kind, one.0) else { fail std.NotFound {} }
+        assert std.text.join(roles.commands(does, one.1), " ") == one.3
+        for verb in roles.commands(does, one.1) { assert run.commands.refusal(one.0, verb, roles.commands(does, one.1)).is_none() }
+    }
+    assert std.text.join(roles.commands(.Fixes, .Epic), " ") == "verify run hand-in again problems ticket note ask message thread search react"
+    assert roles.kind_of(core.SWARM, .Epic, .InProgress) == .Some(.Main) && roles.kind_of(core.OWNER, .Epic, .Blocked).is_none()
+    assert roles.kind_of(core.CI_AGENT, .Epic, .Ci) == .Some(.Suite) && roles.kind_of(core.CI_AGENT, .Story, .Ci).is_none()
+    assert roles.does(.Suite, core.CI_AGENT).is_none() && roles.does(.Merge, core.CI_AGENT).is_none()
+}
+
+test "the words of a script" {
+    assert in_words("swarm message '#dev' \"it's here\" a''b ''") == ["swarm", "message", "#dev", "it's here", "ab", ""]
+}
+
+@tag("slow")
+test "[R6.2-3, R6.3-1, R6.3-2] a task is built, reviewed and tested" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(tests.play.a_task(tests.play.at(""))) { mut b =>
+            let said = b.works(core.CODER, 3, "put bad no\nput one one\ncheck\ncheck now\nhand-in\n${in_script(HAND_IN)}\nrm bad\n${in_script(HAND_IN)}")?
+            assert said[0].contains("# Task 3") && said[1].contains("Check failed.\n\nbad is there")
+            assert said[2] == "`swarm check` takes nothing else. It always runs on all files as they are."
+            assert said[3].contains("- The message is missing") && said[3].contains("rule 1") && said[3].contains("Use `swarm hand-in --message")
+            assert said[4] == "Nothing is handed in, because check failed.\n\nbad is there"
+            assert said[5] == "It's handed in. You're finished, so stop now."
+            assert b.state(3) == "code_review"
+            let first = b.all("SELECT sha FROM result WHERE kind = 'commit'")[0].clone()
+            assert b.m.files(first) == [".gitignore", "a.txt", "docs/design/T1.md", "one", "src/main.txt"]
+
+            let good = "{\"findings\": [{\"what\": \"It is one\", \"place\": \"one\", \"fix\": \"Make it two\"}]}"
+            let bad = "{\"findings\": [{\"what\": \"w\", \"place\": \"p\", \"fix\": \"f\", \"needs_plan\": true}, {}]}"
+            let lead = b.works(core.DEV_LEAD, 3, "put one changed\nreview\nreview --findings nothing.json --text No\ngive f.json '$bad'\nreview --findings f.json --text No\ngive f.json '$good'\nreview more --findings=f.json --text No\nreview --findings=f.json --text=No")?
+            assert lead[0].contains("git diff") && lead[1].contains("- the text is missing") && lead[1].contains("Use `swarm review [--findings <file>]")
+            assert lead[2].contains("- there is no file nothing.json")
+            assert lead[3].contains("- findings[1].what: is missing\n- findings[1].place: is missing")
+            assert lead[4].contains("- 'more' isn't known here") && lead[5] == "It's reviewed. You're finished, so stop now."
+            assert b.m.at_ref("refs/swarm/reviewed/3/dev_lead") == first
+
+            let again = b.works(core.CODER, 3, "put one two\n${in_script(HAND_IN)}")?
+            assert again[0].contains("Make it two") && again[1].contains("It's handed in") // what the reviewer changed is gone
+            let second = b.all("SELECT sha FROM result WHERE kind = 'commit' ORDER BY id DESC")[0].clone()
+            assert b.m.show(["show", "$second:one"]) == "two"
+            let lead = b.works(core.DEV_LEAD, 3, "review --text Fine")?
+            assert lead[0].contains(first[0..8]) || lead[0].contains(first)
+            let tester = b.works(core.QA_LEAD, 3, "check\nreview --changed-test a_test --changed-test b_test --text Fine")?
+            assert tester[1] == "Check has passed on exactly these files before."
+            assert b.all("SELECT changed_tests FROM result WHERE kind = 'review' ORDER BY id DESC LIMIT 1") == ["[\"a_test\", \"b_test\"]"]
+            assert b.state(3) == "release"
+        }?
+    }
+}
+
+/// Without the word `swarm`, which every command here begins with anyway.
+priv fn in_script(line: str) -> str { line.replace("swarm ", "") }

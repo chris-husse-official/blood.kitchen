@@ -1,0 +1,345 @@
+/// The toolchain that builds the product: what is downloaded, what is built once, and what a red test looks like.
+namespace tests.tools_blood
+
+/// Where the tools are, whoever has started the tests.
+pub fn places() -> tools.Places needs { std.sys.Env, std.sys.Fs } fails { tools.Failed } {
+    let root = tests.outside.setting("SWARM_TEST_ROOT")
+    let cache = std.path.join(root, ".cache/blood")
+    let blood = ""
+    for name in tools.names_in(cache)? { if name.starts_with("blood-") { blood = std.path.join(cache, "$name/blood") } }
+    let libraries = std.path.parent(tests.outside.setting("SWARM_TEST_OPENSSL")) ?? ""
+    tools.Places { root, blood, musl: tests.outside.setting("BLOOD_MUSL_SYSROOT"), libraries }
+}
+
+/// A program, which `sh` runs.
+pub fn script(path: str, text: str) needs { tools.Machine } fails { tools.Failed } {
+    tools.make_folders(sys.parts(path).0)?
+    tools.write(path, "#!/bin/sh\n$text")?
+    sys.change_mode(path, 0o755) catch { e => fail tools.failed(e) }
+}
+
+/// A folder where one part is `src/tools` of the real thing, and Blood only says what it was asked.
+priv fn stand_ins(folder: str) needs { tools.Machine } fails { tools.Failed } {
+    let whole = tools.text_in(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tools.sh"))?
+    script(std.path.join(folder, "tools.sh"), whole)?
+    let recipe = """
+        make_system() { echo system >>"$$root/made"; }
+        make_libraries() { echo libraries >>"$$root/made"; touch "$$2/openssl" "$$2/libouter.a"; mkdir "$$2/include"; }
+        """
+    write(folder, "src/lite/libraries.sh", recipe)?
+    write(folder, "src/lite/curl_config.h", "")?
+    write(folder, "src/sys/sys.blood", "")?
+    write(folder, "src/machines/machines.blood", "")?
+    write(folder, "src/tools/main.blood", "")?
+    write(folder, "src/package.lock", "")?
+    write(folder, "src/workspace.blood", "Workspace { toolchain: \"0.0.26\" }")?
+    let built = """
+        echo blood >>"$$TOOLS_ROOT/made"
+        cat workspace.blood >"$$TOOLS_ROOT/workspace"
+        [ -e "$$TOOLS_ROOT/red" ] && echo "it doesn't compile" && exit 1
+        for word; do last=$$word; done
+        printf '#!/bin/sh\\necho "$$*"\\n' >"$$last"
+        chmod 755 "$$last"
+        """
+    script(std.path.join(folder, ".cache/blood/blood-59a6a7715ad0ee70/blood"), built)?
+}
+
+priv fn write(folder: str, path: str, text: str) needs { std.sys.Fs } fails { tools.Failed } {
+    let file = std.path.join(folder, path)
+    tools.make_folders(sys.parts(file).0)?
+    tools.write(file, text)?
+}
+
+priv fn starts(folder: str) -> sys.Done needs { tools.Machine } fails { tools.Failed } {
+    tools.run(tools.command([std.path.join(folder, "tools.sh"), "some", "words"], "/"))?
+}
+
+/// What was made since the last time.
+priv fn made(folder: str) -> str needs { tools.Machine } fails { tools.Failed } {
+    let file = std.path.join(folder, "made")
+    let all = if tools.is_file(file) { tools.text_in(file)? } else { "" }
+    tools.remove(file)?
+    std.text.join(all.lines(), " ")
+}
+
+@tag("slow")
+test "everything is made once, and again only when what it is made from changes" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            stand_ins(folder)?
+            assert starts(folder)?.said() == "some words\n"
+            assert made(folder)? == "system libraries blood"
+            assert tools.text_in(std.path.join(folder, "workspace"))? == "Workspace { members: [\"lite\", \"machines\", \"sys\", \"tools\", \"tools/main\"], toolchain: \"0.0.26\" }\n"
+            assert starts(folder)?.said() == "some words\n" && made(folder)? == ""
+            // the libraries are built again when their recipe changes
+            write(folder, "src/lite/curl_config.h", "#define ANOTHER")?
+            assert starts(folder)?.code == 0 && made(folder)? == "system libraries blood"
+            write(folder, "src/tools/main.blood", "another")?
+            assert starts(folder)?.code == 0 && made(folder)? == "blood"
+        }?
+    }
+}
+
+@tag("slow")
+test "what fails half way leaves nothing and is made again" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            stand_ins(folder)?
+            write(folder, "red", "")?
+            let done = starts(folder)?
+            assert done.code == 1 && done.said() == ""
+            assert done.said_wrong() == "it doesn't compile\nsrc/tools couldn't be built\n"
+            tools.remove(std.path.join(folder, "red"))?
+            assert starts(folder)?.code == 0
+            write(folder, "src/lite/libraries.sh", "make_system() { touch \"$$2/half\"; fail \"no space left\"; }\n")?
+            let before = tools.names_in(std.path.join(folder, ".cache/blood"))?
+            let stopped = starts(folder)?
+            assert stopped.code == 1 && stopped.said_wrong() == "no space left\n"
+            assert tools.names_in(std.path.join(folder, ".cache/blood"))? == before
+        }?
+    }
+}
+
+@tag("slow")
+test "a file with the wrong hash is refused and leaves nothing" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            stand_ins(folder)?
+            let cache = std.path.join(folder, ".cache/blood")
+            tools.remove(cache)?
+            write(folder, "there", "not what was pinned")?
+            let whole = tools.text_in(std.path.join(folder, "tools.sh"))?
+            let lines = [if line.starts_with("blood_from=") { "blood_from=file://$folder/there" } else { line.clone() } for line in whole.lines()]
+            tools.write(std.path.join(folder, "tools.sh"), "${std.text.join(lines, "\n")}\n")?
+            let done = starts(folder)?
+            assert done.code == 1 && done.said_wrong().contains("/there has the checksum ")
+            assert tools.names_in(cache)? == ["home", "lock"]
+        }?
+    }
+}
+
+/// A workspace with one package, which has these tests.
+priv fn workspace(folder: str, tests: str) -> tools.blood.Wanted needs { std.sys.Fs } fails { tools.Failed } {
+    write(folder, "workspace.blood", "Workspace { members: [\"some\"], toolchain: \"0.0.26\" }\n")?
+    write(folder, "some/package.blood", "Package { name: \"some\", version: \"0.1.0\" }\n")?
+    write(folder, "some/tests.blood", "namespace some\n\n$tests\n")?
+    tools.blood.Wanted { workspace: .Some(folder.clone()), workers: .Some(2) }
+}
+
+@tag("slow")
+test "red tests are named, and the others still report" { // one is wrong, one ends its process, and one never ends
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let there = workspace(folder, """
+                test "[R1.1-1] one and one are two" { assert 1u64 + 1 == 2 }
+                test "one and one are three" { let one: u64 = 1; assert one + 1 == 3 }
+                test "nothing is at the end" { let some: Vec<u64> = [1]; let end: u64 = 5; assert some[end] == 1 }
+                test "it goes on forever" { provide { std.sys.Host } { while true { std.sys.Clock.sleep(std.time.seconds(1)) } } }
+                test "the last one is fine" { assert "a".len() == 1 }
+                """)?
+            let done = tools.blood.tests(places()?, tools.blood.Wanted { limit_ms: 2000, ..there })?
+            assert done.red.len() == 3 && done.last.starts_with("2 passed, 3 failed")
+            let said = std.text.join(done.red, "\n")
+            for line in done.red {
+                assert !line.contains("three") || (line.contains("2 != 3") && line.contains("some/tests.blood"))
+                assert !line.contains("at the end") || line.contains("bounds_check")
+                assert !line.contains("forever") || line.contains("2000 ms")
+            }
+            assert said.contains("three") && said.contains("at the end") && said.contains("forever")
+        }?
+    }
+}
+
+@tag("slow")
+test "what a test leaves behind is gone after the run, and what another run has at the same time stays" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder => // in the folder of the run that this test is in
+            let there = workspace(folder, """
+                test "it never ends" { provide { std.sys.Host } {
+                    let c = std.sys.command("sh")
+                    c.args = ["-c", "mkdir -p \\"$$$$TMPDIR/closed/inside\\"; chmod 500 \\"$$$$TMPDIR/closed\\"; echo \\"$$$$TMPDIR\\" > '$folder/where'"]
+                    let _ = std.sys.Process.run(c)?
+                    while true { std.sys.Clock.sleep(std.time.seconds(1)) }
+                } }
+                """)?
+            assert tools.blood.tests(places()?, tools.blood.Wanted { limit_ms: 2000, ..there })?.red.len() == 1
+            let its = tools.text_in(std.path.join(folder, "where"))?.trim().clone()
+            assert its.contains("/bt-") && !sys.exists(its) && !sys.exists(std.path.parent(its) ?? "/")
+            assert sys.exists(std.path.join(folder, "workspace.blood"))
+        }?
+    }
+}
+
+@tag("slow")
+test "only some tests run, and none at all is red" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let there = workspace(folder, "test \"a cat\" { assert true }\n\ntest \"a dog\" { assert false }")?
+            let p = places()?
+            let cat = tools.blood.tests(p, tools.blood.Wanted { only: .Some("cat"), ..there.clone() })?
+            assert cat.red.is_empty() && cat.last.starts_with("1 passed, 0 failed")
+            // nothing has that name, and no file in tests/
+            let none = tools.blood.tests(p, tools.blood.Wanted { only: .Some("tests"), ..there })?
+            assert none.red.len() == 1 && none.red[0].contains("no matching tests")
+        }?
+    }
+}
+
+@tag("slow")
+test "what does not build is red and says where" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let there = workspace(folder, "test \"a cat\" { assert nobody_knows() }")?
+            let said = match try tools.blood.tests(places()?, there) { .Ok(done) => std.text.join(done.red, "\n"), .Err(e) => e.why }
+            assert said.contains("nobody_knows") && said.contains("some/tests.blood")
+        }?
+    }
+}
+
+@tag("slow")
+test "a skipped test is red" { // it would still count as the test of its rule
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let there = workspace(folder, "@skip(\"not yet\") test \"[R1.1-1] a cat\" { assert false }\n\ntest \"a dog\" { assert true }")?
+            let p = places()?
+            let done = tools.blood.tests(p, there)?
+            assert done.red == ["some.[R1.1-1] a cat: skipped, not yet"] && done.last.starts_with("1 passed, 1 failed")
+            // which leaves out the cat, but skips nothing
+            assert tools.blood.tests(p, tools.blood.Wanted { only: .Some("dog"), ..there })?.red.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "the slow ones are left out only when it is quick" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let there = workspace(folder, "@tag(\"slow\")\ntest \"it takes long\" { assert 1u64 == 2 }\ntest \"it is quick\" { assert \"a\".len() == 1 }")?
+            let p = places()?
+            let quick = tools.blood.tests(p, tools.blood.Wanted { quick: true, ..there.clone() })?
+            assert quick.red.is_empty() && quick.last.starts_with("1 passed, 0 failed")
+            let all = tools.blood.tests(p, there)?
+            assert all.red.len() == 1 && all.red[0].starts_with("some.it takes long")
+        }?
+    }
+}
+
+test "the reports of the compiler are told once, with the tests that did not run" {
+    let report = """
+        {"choices": [{"name": "a", "path": "x", "refusal": null, "observation": {"stop": "Complete"}}],
+         "refusals": [{"name": "b", "why": "no such name"}, {"name": "c", "why": "no such name"}, {"name": "d", "why": "odd"}],
+         "exclusions": []}
+        """
+    assert tools.blood.red_in(tools.json.parse(report)?) == ["no such name\n  so these didn't run: b, c", "odd\n  so these didn't run: d"]
+}
+
+@tag("slow")
+test "only what the machine files make differently is written" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let p = places()?
+            let flow = std.path.join(folder, "flow")
+            let page = std.path.join(folder, "workflow.md")
+            tools.copy_folder(p.at("src/flow"), flow)?
+            let whole = tools.text_in(p.at(tools.document.FILE))?
+            write(folder, "workflow.md", whole)?
+            assert tools.blood.machines(p, flow, page, true)?.code == 0
+            write(flow, "made/story.blood", "changed by hand\n")?
+            let looked = tools.blood.machines(p, flow, page, true)?
+            assert looked.code == 1 && looked.said_wrong().starts_with("made/story.blood isn't what the machine files make.")
+            let done = tools.blood.machines(p, flow, page, false)?
+            assert done.code == 0 && done.said_wrong() == "wrote made/story.blood\n"
+            assert tools.text_in(std.path.join(flow, "made/story.blood"))? == tools.text_in(p.at("src/flow/made/story.blood"))?
+            // what is written by hand stays, and what is made doesn't
+            let by_hand = whole.replace("# The ticket workflow\n", "# Another title\n")
+            write(folder, "workflow.md", by_hand.replace("| its epic is Ready |", "| its epic is there |"))?
+            let stale = tools.blood.machines(p, flow, page, true)?
+            assert stale.code == 1 && stale.said_wrong() == "the ticket workflow isn't what the machine files make. Run `./tools.sh machines`\n"
+            assert tools.blood.machines(p, flow, page, false)?.said_wrong() == "wrote the ticket workflow\n"
+            assert by_hand != whole && tools.text_in(page)? == by_hand
+        }?
+    }
+}
+
+@tag("slow")
+test "nothing is made from a machine file with a missing case" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let p = places()?
+            let flow = std.path.join(folder, "flow")
+            tools.copy_folder(p.at("src/flow"), flow)?
+            let line = "- { name: qa-findings, when: reviewed and not clean and not needs_plan,"
+            let whole = tools.text_in(std.path.join(flow, "spec/task.machine"))?
+            assert whole.contains(line)
+            write(flow, "spec/task.machine", whole.replace(line, line.replace("not clean", "not clean and requires_ci")))?
+            let done = tools.blood.machines(p, flow, p.at(tools.document.FILE), false)?
+            assert done.code == 1
+            assert done.said_wrong() == "task.machine: QaReview: no line applies when reviewed, not clean, not requires_ci, not needs_plan\n"
+        }?
+    }
+}
+
+test "the SQL is built in as it is, and written again only when it changes" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            write(folder, "chain/0001.sql", "SELECT '$$x \\ \"é\"';\n")?
+            write(folder, "chain/0003.sql", "SELECT 3;")?
+            write(folder, "chain/0003.yaml", "from: 1\noperations: []\n")?
+            write(folder, "chain/0003.run.sql", "SELECT 1;")?
+            let schema = std.path.join(folder, "chain/0003.sql")
+            let chains: Vec<tools.tables.Chain> = [tools.tables.Chain { name: "some", folder: std.path.join(folder, "chain"), schema }]
+            let file = std.path.join(folder, "made.blood")
+            tools.tables.write(file, chains)?
+            let text = tools.text_in(file)?
+            assert text.contains("number: 1, from: 0\n                snapshot: \"SELECT '$$$$x \\\\ \\\"é\\\"';\\n\"\n                run: \"\"")
+            assert text.contains("number: 3, from: 1\n                snapshot: \"SELECT 3;\"\n                run: \"SELECT 1;\"")
+            assert !tools.write_changed(file, tools.tables.made(chains)?)?
+            write(folder, "chain/0003.sql", "SELECT 4;")?
+            tools.tables.write(file, chains)?
+            let now = tools.text_in(file)?
+            assert !now.contains("SELECT 3") && now.split("SELECT 4;").len() == 3
+            assert tools.names_in(folder)? == ["chain", "made.blood"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a build after which nothing changed compiles nothing" { // it only links. Blood also asks Clang for its version
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            let p = places()?
+            let started = std.path.join(folder, "started")
+            for name in ["clang", "cc", "gcc", "make", "perl", "ar"] {
+                // always the same text: to Blood, another one would be another compiler, for which it builds everything again
+                let real = sys.which(name, std.sys.Env.vars()) ?? ""
+                let goes_on = if name == "clang" { "exec \"$real\" \"$$@\"" } else { "exit 1" }
+                script(std.path.join(folder, name), "echo \"$name $$*\" >> \"$$SWARM_TEST_STARTED\"\n$goes_on\n")?
+            }
+            let build: Vec<str> = ["build", "app.main.main", "--dev", "--slot", "build", "-o", std.path.join(folder, "program")]
+            for _ in 0..3 { // when nothing at all is there yet, Blood compiles parts of it once more in the second
+                tools.remove(started)?
+                let c = tools.blood.command(p, build, p.sources(), .None)?
+                c.variables = tools.with(c.variables, [("PATH", "$folder:${std.sys.Env.var("PATH") ?? ""}"), ("SWARM_TEST_STARTED", started.clone())])
+                // on some machines it would take the one of the system, whatever the PATH says
+                for name in ["BLOOD_CC", "BLOOD_DEV_CC"] { c.variables = tools.with(c.variables, [(name.clone(), std.path.join(folder, "clang"))]) }
+                let wrong = try {
+                    let _ = tools.answer(c)?
+                    ""
+                } catch { tools.Failed { why } => why }
+                assert wrong == ""
+            }
+            let links = false
+            for line in tools.text_in(started)?.lines() {
+                let words = line.split(" ")
+                let compiles = words[0] != "clang" || words.contains("-c") || words.contains("-S") || words.contains("-E")
+                assert "" == if compiles { line } else { "" }
+                if words.contains("-static") { links = true }
+            }
+            assert links // so what it starts is seen
+        }?
+    }
+}
+
+test "the cores that a program may use" {
+    assert tools.blood.numbers("0,2-4") == [0, 2, 3, 4] && tools.blood.numbers("7") == [7] && tools.blood.numbers("").is_empty()
+}

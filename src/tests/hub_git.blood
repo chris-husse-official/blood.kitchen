@@ -1,0 +1,184 @@
+/// Repositories in memory, as far as merge requests have to do with them. Much faster than Git, and a commit has the same
+/// name whenever it's made.
+namespace tests.hub_git
+
+@derive(Eq, Show)
+pub struct Commit {
+    pub tree: str
+    pub parents: Vec<str>
+    pub author: str
+    pub message: str
+}
+
+/// `at` is the name of the repository.
+pub shareable service Git {
+    fn branches(at: str) -> Vec<(str, str)>
+    /// None: the branch is gone.
+    fn set(at: str, branch: str, to: Option<str>) -> ()
+    /// These files on top of what is in the first parent. No branch has it yet.
+    fn commit(at: str, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str
+    fn commit_tree(at: str, tree: str, parents: Vec<str>, message: str) -> str
+    fn commit_of(at: str, name: str) -> Option<Commit>
+    /// Both changes together. `base`: what they are compared with, else what both have. None: they don't fit.
+    fn both(at: str, ours: str, theirs: str, base: Option<str>) -> Option<str>
+}
+
+struct Repository { trees: Map<str, Map<str, str>>, commits: Map<str, Commit>, branches: Map<str, str> }
+
+struct All { there: Map<str, Repository> }
+
+priv fn All.with<T>(mut all: All, at: str, work: (mut Repository) -> T) -> T {
+    let its = all.there.take_or(at, Repository { trees: Map.new(), commits: Map.new(), branches: Map.new() })
+    let out = work(mut its)
+    all.there.insert(at.clone(), move its)
+    out
+}
+
+pub layer Git.Memory: Git {
+    let all: std.sync.Mutex<All> = std.sync.Mutex.new(All { there: Map.new() })
+
+    fn branches(at: str) -> Vec<(str, str)> { listed(all, at) }
+    fn set(at: str, branch: str, to: Option<str>) -> () { moved(all, at, branch, to) }
+    fn commit(at: str, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str { made(all, at, files, parents, message) }
+    fn commit_tree(at: str, tree: str, parents: Vec<str>, message: str) -> str { made_of(all, at, tree, parents, message) }
+    fn commit_of(at: str, name: str) -> Option<Commit> { found(all, at, name) }
+    fn both(at: str, ours: str, theirs: str, base: Option<str>) -> Option<str> { merged(all, at, ours, theirs, base) }
+}
+
+priv fn listed(all: std.sync.Mutex<All>, at: str) -> Vec<(str, str)> {
+    all.with { mut a => a.with(at) { mut r => r.branches.entries() } }
+}
+
+priv fn moved(all: std.sync.Mutex<All>, at: str, branch: str, to: Option<str>) {
+    all.with { mut a => a.with(at) { mut r =>
+        if to is .Some(commit) {
+            r.branches.insert(branch.clone(), commit.clone())
+        } else {
+            let _ = r.branches.shift_remove(branch)
+        }
+    } }
+}
+
+priv fn found(all: std.sync.Mutex<All>, at: str, name: str) -> Option<Commit> {
+    all.with { mut a => a.with(at) { mut r => r.commits.get_cloned(name) } }
+}
+
+priv fn name_of(parts: Vec<str>) -> str {
+    let sum: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(std.bytes.of_str(std.text.join(parts, "\0")), mut sum)
+    std.text.to_hex(sum.to_vec())[0..40].clone()
+}
+
+priv fn kept(mut r: Repository, move files: Map<str, str>) -> str {
+    let names = files.keys()
+    names.sort()
+    let parts: Vec<str> = []
+    for name in names {
+        parts.push(files.get_cloned(name) ?? "")
+        parts.push(name.clone())
+    }
+    let tree = name_of(parts)
+    r.trees.insert(tree.clone(), move files)
+    tree
+}
+
+priv fn noted(mut r: Repository, tree: str, parents: Vec<str>, message: str) -> str {
+    let commit = Commit { tree: tree.clone(), parents: parents.clone(), author: "somebody", message: message.trim() }
+    let parts: Vec<str> = [tree.clone(), message.clone()]
+    parts.append_cloned(parents)
+    let name = name_of(parts)
+    r.commits.insert(name.clone(), move commit)
+    name
+}
+
+priv fn files_of(r: Repository, commit: str) -> Map<str, str> {
+    let .Some(there) = r.commits.get_view(commit) else { return Map.new() }
+    r.trees.get_cloned(there.tree) ?? Map.new()
+}
+
+priv fn made(all: std.sync.Mutex<All>, at: str, files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str {
+    all.with { mut a => a.with(at) { mut r =>
+        let its: Map<str, str> = if parents.is_empty() { Map.new() } else { files_of(r, parents[0]) }
+        for one in files { its.insert(one.0.clone(), one.1.clone()) }
+        let tree = kept(mut r, move its)
+        noted(mut r, tree, parents, message)
+    } }
+}
+
+priv fn made_of(all: std.sync.Mutex<All>, at: str, tree: str, parents: Vec<str>, message: str) -> str {
+    all.with { mut a => a.with(at) { mut r => noted(mut r, tree, parents, message) } }
+}
+
+priv fn merged(all: std.sync.Mutex<All>, at: str, ours: str, theirs: str, base: Option<str>) -> Option<str> {
+    all.with { mut a => a.with(at) { mut r =>
+        let from = if base is .Some(b) { b.clone() } else { common(r, ours, theirs) }
+        let (old, mine, yours) = (files_of(r, from), files_of(r, ours), files_of(r, theirs))
+        let out = mine.clone()
+        let fits = true
+        for one in yours.entries() {
+            let before = old.get_cloned(one.0)
+            if before == .Some(one.1.clone()) { continue }
+            let now = mine.get_cloned(one.0)
+            if now != before && now != .Some(one.1.clone()) { fits = false }
+            out.insert(one.0.clone(), one.1.clone())
+        }
+        for name in old.keys() {
+            if !yours.contains(name) { let _ = out.remove(name) }
+        }
+        if fits { Option.Some(kept(mut r, move out)) } else { .None }
+    } }
+}
+
+/// A commit that both have. Whichever is found first is right here, since nobody merges back and forth.
+priv fn common(r: Repository, ours: str, theirs: str) -> str {
+    let mine: Set<str> = Set.new()
+    let left: Vec<str> = [ours.clone()]
+    while (try left.pop()).ok() is .Some(name) {
+        if !mine.insert(name.clone()) { continue }
+        if r.commits.get_view(name) is .Some(commit) { left.append_cloned(commit.parents) }
+    }
+    let ahead: Vec<str> = [theirs.clone()]
+    let i: u64 = 0
+    while i < ahead.len() {
+        let name = ahead[i].clone()
+        if mine.contains(name) { return name }
+        if r.commits.get_view(name) is .Some(commit) { ahead.append_cloned(commit.parents) }
+        i += 1
+    }
+    ""
+}
+
+// ---- what everybody asks --------------------------------------------------------------------------------------------
+
+pub fn at(repository: str, branch: str) -> Option<str> needs { Git } {
+    for one in Git.branches(repository) { if one.0 == branch { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Whether `older` is in it.
+pub fn contains(repository: str, commit: str, older: str) -> bool needs { Git } { between(repository, commit, older).is_empty() }
+
+/// The commits that `newer` has and `older` hasn't, the oldest first.
+pub fn between(repository: str, older: str, newer: str) -> Vec<str> needs { Git } {
+    let known: Set<str> = Set.new()
+    let _ = walk(repository, older, mut known)
+    walk(repository, newer, mut known)
+}
+
+/// All that aren't known yet, each after its parents.
+priv fn walk(repository: str, from: str, mut known: Set<str>) -> Vec<str> needs { Git } {
+    let out: Vec<str> = []
+    let left: Vec<(str, bool)> = [(from.clone(), false)]
+    while (try left.pop()).ok() is .Some(one) {
+        if one.1 {
+            out.push(one.0.clone())
+            continue
+        }
+        if !known.insert(one.0.clone()) { continue }
+        left.push((one.0.clone(), true))
+        if Git.commit_of(repository, one.0) is .Some(commit) {
+            for parent in commit.parents { left.push((parent.clone(), false)) }
+        }
+    }
+    out
+}

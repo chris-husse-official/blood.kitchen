@@ -1,0 +1,133 @@
+/// What a message of yours settles for a ticket, and what whoever answers it is told about that.
+///
+/// It's saved as your agreement, approval or answer together with the message. Whether it is one, a model decides later.
+namespace chat.settling
+
+/// Decided together with your approval, but not about your message.
+const BY_SOMEBODY_ELSE: [str; 2] = ["mr-findings-while-waiting", "mr-findings-half-way"]
+const CHANGES_WANTED: [str; 2] = ["changes-wanted", "changes-wanted-half-way"]
+
+priv fn counts_as(use_: core.UsedAs) -> str {
+    match use_ {
+        .Agreement => "an agreement to"
+        .Approval => "an approval of"
+        .Answer => "an answer to the question of"
+    }
+}
+
+/// What it counts as. In a thread it can only be for an epic that comes from there.
+pub fn settle(db: lite.Db, event: i64, place: core.Place, text: str, id: str) -> Option<core.Use> needs { lite.Sqlite } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let .Some(ticket) = about(db, place)? else { return .None }
+    core.handin.settle(db, event, ticket, text, id)?
+}
+
+/// The ticket that your message there is about: the one it's on, or the only epic from this thread that waits.
+pub fn about(db: lite.Db, place: core.Place) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    if place.ticket.is_some() { return place.ticket }
+    let waits = epics_that_wait(db, place)?
+    if waits.len() == 1 { .Some(waits[0]) } else { .None }
+}
+
+priv fn epics_that_wait(db: lite.Db, place: core.Place) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let found: Vec<i64> = []
+    for epic in chat.reading.linked_epics(db, place)? {
+        if core.waiting.waits_for_you(store.facts.load(db, epic, [])?).is_some() { found.push(epic) }
+    }
+    found
+}
+
+/// In words, for whoever answers it. None: there is nothing to say about it.
+pub fn outcome(db: lite.Db, message: chat.Message) -> Option<str> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    if message.news.is_some() {
+        let how = "Answer it with `swarm message ${message.id} \"<text>\"`, which puts your answer there too."
+        return .Some("This was asked on the pull request. $how So everybody who sees the pull request can read it, and none of them knows this chat.")
+    }
+    if message.author != chat.HUMAN { return .None }
+    let .Some(used_as) = message.used_as else { return for_none(db, message.place)? }
+    let .Some(used_for) = message.used_for else { return for_none(db, message.place)? }
+    let .Some(there) = core.shown.place(db, used_for)? else { fail store.facts.NoTicket { ticket: used_for } }
+    let now = "Its state is now: ${spaced(there.state.word())}."
+    let ticket = "${there.level.word()} $used_for"
+    let counts = "This counts as ${counts_as(used_as)} $ticket."
+    // the newest question for a model that has this message in it
+    let question = db.rows("""
+        SELECT q.id, a.answers, p.to_role FROM result r
+          JOIN llm_question q ON q.ticket = r.ticket AND q.visit = r.visit AND q.about >= r.id AND q.transitions <> '[]'
+          LEFT JOIN llm_answer a ON a.question = q.id LEFT JOIN passed_on p ON p.id = a.id
+        WHERE r.id = ? ORDER BY q.id DESC LIMIT 1
+        """, [.Int(message.id)])?
+    if !question.is_empty() && question[0].maybe_text(1) is .Some(answers) {
+        let yes = [row.text(0) for row in db.rows("SELECT key FROM json_each(?) WHERE value = 1", [.Text(answers)])?]
+        let goes_on = if question[0].maybe_text(2) is .Some(to) {
+            " So the question was passed on to the ${spaced(to)}, who is tagged."
+        } else { "" }
+        return .Some("${decided(yes, counts, ticket)}$goes_on $now")
+    }
+    let why = ""
+    if has_moved_on(db, message.id)? {
+        why = "the ${there.level.word()} has moved on before a model decided whether it settles that"
+    } else if used_as == .Approval && store.facts.load(db, used_for, [])?.epic().approval != .Owner {
+        why = "it needs approvals on its merge request now, and only those count"
+    }
+    if !why.is_empty() { return .Some("This was taken as ${counts_as(used_as)} $ticket, but it no longer counts: $why. $now") }
+    if !question.is_empty() && core.runs.failed(db, question[0].int(0), 0)?.len() >= core.TRIES {
+        let how = "Say so, and ask the owner to say it in other words."
+        return .Some("$counts But a model couldn't decide ${core.TRIES} times whether it settles that, so it still waits. $how")
+    }
+    .Some("$counts Whether it settles that isn't decided yet. $now")
+}
+
+priv fn spaced(word: str) -> str { word.replace("_", " ") }
+
+/// Whether the ticket isn't waiting any more for what this message was about.
+priv fn has_moved_on(db: lite.Db, message: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let row = db.rows("""
+        SELECT t.visit <> r.visit OR t.state IN ('done', 'cancelled') FROM result r JOIN ticket t ON t.id = r.ticket WHERE r.id = ?
+        """, [.Int(message)])?
+    !row.is_empty() && row[0].bool(0)
+}
+
+/// `yes`: the transitions that a model said yes to. One of them can be about what somebody else wrote.
+priv fn decided(yes: Vec<str>, counts: str, ticket: str) -> str {
+    let (changes, others, own) = (false, false, false)
+    for name in yes {
+        for one in CHANGES_WANTED { if one == name { changes = true } }
+        let theirs = false
+        for one in BY_SOMEBODY_ELSE { if one == name { theirs = true } }
+        if theirs { others = true } else { own = true }
+    }
+    // it comes before an approval
+    let said = if changes {
+        "This is no approval of $ticket: a model decided that it asks for a change before the merge."
+    } else if own {
+        "$counts A model decided that it settles that."
+    } else {
+        "$counts A model decided that it doesn't settle that."
+    }
+    if others { said.push(" Somebody else asks for a change on the merge request, so it isn't merged yet.") }
+    said
+}
+
+/// Several could be meant, and nobody guesses.
+priv fn for_none(db: lite.Db, place: core.Place) -> Option<str> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let (asks, what): (Vec<(i64, str)>, str) = ([], "Several epics from this thread wait for the owner")
+    if place.ticket is .Some(ticket) {
+        asks = core.waiting.several(db, ticket)?
+        what = "Several tickets below epic $ticket ask the owner something"
+    } else {
+        let epics = epics_that_wait(db, place)?
+        if epics.len() > 1 { for epic in epics { asks.push((epic, core.shown.title(db, epic)?)) } }
+    }
+    if asks.is_empty() { return .None }
+    let lines: Vec<str> = []
+    for (ticket, text) in asks {
+        let .Some(there) = core.shown.place(db, ticket)? else { fail store.facts.NoTicket { ticket } }
+        lines.push("- ${there.level.word()} $ticket: ${std.text.join(chat.text.words(text), " ")}")
+    }
+    let how = "If it was meant for one of them, ask the owner which one, and name them with their numbers."
+    .Some("$what, so this counts for none of them:\n\n${std.text.join(lines, "\n")}\n\n$how")
+}

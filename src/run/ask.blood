@@ -1,0 +1,72 @@
+/// One short request to a model, in a container without a project. It knows nothing about what it's for.
+///
+/// The container can answer several at once: each has a folder of its own there, for all that it writes.
+namespace run.ask
+
+const LOOK_MS: i64 = 100
+const LONGEST: i64 = 120 // seconds that an answer may take
+/// What a sign-in is tried with.
+pub const TRY: str = "Reply with OK"
+
+pub enum Answer {
+    Said(str)
+    /// Why there is no answer.
+    Trouble(projects.providers.Trouble)
+}
+
+/// `name`: of its job and its folder, so no other request has it. `file`: it keeps what is said. `caches`: where the
+/// package folders are.
+pub struct Question { pub request: str, pub name: str, pub account: run.Account, pub file: str, pub caches: str }
+
+pub bundle Asks = { run.Docker, sys.Linux, sys.Points, std.sys.Fs, std.sys.Clock }
+
+pub fn model(q: Question, container: run.Container, stop: sys.Stop) -> Answer needs { Asks } fails { run.ContainersFailed, std.sys.IoError } {
+    let (folder, inside) = (std.path.join(container.folder, "swarm/${q.name}"), "${run.LIVES}/${q.name}")
+    for part in ["work", "home", "tmp"] { sys.make_folders(std.path.join(folder, part))? }
+    defer sys.remove(folder) ?? () // or else it goes with the container
+    let record = run.record.Record.open(q.file, q.account.secret)?
+    let variables = run.package_folders(q.caches, container.image.tools)?.1
+    variables.append_move([("HOME", "$inside/home"), ("TMPDIR", "$inside/tmp")])
+    let request = run.Request { name: q.name.clone(), account: q.account.clone(), folder: "$inside/work", variables, socket: "$inside/socket" }
+    let session = run.Session.start(container, request, record)?
+    let its = hears(mut session, q, stop)
+    let trouble = session.trouble.clone()
+    let _ = session.end()
+    let (said, how) = its?
+    if how == .Answered {
+        record.say("ended", std.sys.Clock.wall(), [("why", run.json.text("it has answered"))])?
+        return .Said(record.clean(said))
+    }
+    let why = if stop.is_set() || trouble.is_none() {
+        let what = if how == .Broke { "the agent broke" } else { "it didn't answer for $LONGEST seconds" }
+        projects.providers.Trouble { kind: .Passing, text: if stop.is_set() { "it was stopped" } else { "$what. ${q.file} says more" }, until: .None }
+    } else { trouble ?? projects.providers.Trouble { kind: .Passing, text: "", until: .None } }
+    record.say("ended", std.sys.Clock.wall(), [("why", run.json.text(why.text))])?
+    .Trouble(projects.providers.Trouble { text: record.clean(why.text), ..why })
+}
+
+@derive(Copy, Eq)
+enum Ended { Answered, Broke, TookTooLong }
+
+/// What it said, until its turn is over.
+priv fn hears(mut session: run.Session, q: Question, stop: sys.Stop) -> Result<(str, Ended), std.sys.IoError> needs { sys.Linux, std.sys.Fs, std.sys.Clock } {
+    let said = ""
+    let code: Option<i64> = .None
+    let until = std.sys.Clock.now() + LONGEST.to_u64() * 1000000000
+    while !stop.is_set() && std.sys.Clock.now() < until {
+        match (session.next(LOOK_MS) catch { e => return .Err(e) }) {
+            .Said(message) => said.push(run.record.said(message))
+            .Asked(one) => session.answers(one.number, match one.verb {
+                "request" if one.own => run.channel.Reply { ok: true, text: q.request.clone() }
+                "turn-ended" if one.own => {
+                    code = .Some(one.code)
+                    run.channel.Reply { ok: true, text: "", ends: true }
+                }
+                _ => run.channel.Reply { ok: false, text: "There is nothing to do with ${one.verb} here." }
+            })
+            .Nothing => {}
+            .Ended => return .Ok((said, if code == .Some(0) { .Answered } else { .Broke }))
+        }
+    }
+    .Ok((said, if code == .Some(0) { .Answered } else { .TookTooLong }))
+}

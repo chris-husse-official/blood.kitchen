@@ -1,0 +1,219 @@
+/// The versions of a database: a snapshot of each, and after the first one the SQL that leads to it.
+namespace store
+
+const STEP_4: i64 = 1946379707 // what databases from before the versions have. Their tables are those of version 1
+const UNKNOWN: i64 = 1000000 // no version comes this far, so a number from here on is something else
+
+pub struct Version {
+    pub number: i64
+    /// The one it starts from. 0: it's the first one.
+    pub from: i64
+    /// Its tables, as SQL.
+    pub snapshot: str
+    /// The statements that lead from the one before to it.
+    pub run: str
+}
+
+pub struct Chain {
+    /// Ascending. The number of one that was withdrawn is missing.
+    pub versions: Vec<Version>
+    /// What a new database is made from.
+    pub schema: str
+}
+
+/// The database has a version that comes after all we know.
+@derive(Eq, Show)
+pub struct NewerSchema { pub why: str }
+
+/// The database has a version that was wrong, and was replaced by one with another number.
+@derive(Eq, Show)
+pub struct WithdrawnSchema { pub why: str }
+
+/// The database can be brought up to date, and hasn't been yet.
+@derive(Eq, Show)
+pub struct OlderSchema { pub why: str }
+
+/// It's no database of the swarm.
+@derive(Eq, Show)
+pub struct OtherSchema { pub why: str }
+
+/// That of a project.
+pub fn project() -> Chain { store.made.project() }
+
+/// The one that all projects share.
+pub fn shared() -> Chain { store.made.shared() }
+
+pub fn Chain.last(c: Chain) -> i64 { c.versions[c.versions.len() - 1].number }
+
+pub fn Chain.has(c: Chain, number: i64) -> bool { c.at(number).is_some() }
+
+/// None: there is none with this number.
+pub fn Chain.at(c: Chain, number: i64) -> Option<view Version> {
+    for i in 0..c.versions.len() { if c.versions[i].number == number { return .Some(c.versions[i]) } }
+    .None
+}
+
+/// The versions to run, one after the other. Empty: it's the last one already. None: nothing leads on from it.
+pub fn Chain.way(c: Chain, found: i64) -> Option<Vec<i64>> {
+    let way: Vec<i64> = []
+    let number = c.last()
+    while number > found {
+        way.push(number)
+        let .Some(version) = c.at(number) else { return .None }
+        number = version.from
+    }
+    if number != found || found < 1 { return .None }
+    way.reverse()
+    .Some(way)
+}
+
+/// The statements that lead to this version.
+pub fn Chain.script(c: Chain, number: i64) -> Vec<str> needs { lite.Sqlite } {
+    let .Some(version) = c.at(number) else { return [] }
+    let found: Vec<str> = []
+    let statement = ""
+    for part in version.run.split(";") {
+        // `split` takes the semicolons away
+        if !statement.is_empty() { statement.push(";") }
+        if !statement.is_empty() && lite.is_whole(statement) {
+            found.push(statement.trim())
+            statement = ""
+        }
+        statement.push(part)
+    }
+    // SQLite refuses one that never ends
+    if !tokens(statement).is_empty() { found.push(move statement) }
+    found
+}
+
+/// Which one this database is. 0: it's empty.
+pub fn version_of(db: lite.Db, c: Chain) -> i64 needs { lite.Sqlite } fails {
+    lite.Refused
+    NewerSchema
+    WithdrawnSchema
+    OtherSchema
+} {
+    let found = number(db, "PRAGMA user_version")?
+    if found == STEP_4 { return 1 }
+    if c.has(found) { return found }
+    if found == 0 && number(db, "SELECT count(*) FROM sqlite_schema")? == 0 { return 0 }
+    let path = "The database"
+    for row in db.rows("SELECT file FROM pragma_database_list WHERE name = 'main' AND file <> ''", [])? { path = row.text(0) }
+    if found > c.last() && found < UNKNOWN {
+        fail NewerSchema { why: "$path was made by a newer version of swarm.cafe. Update swarm.cafe" }
+    }
+    if found > 0 && found < c.last() {
+        let how = "Put back the copy that was made before that, and remove $path-wal and $path-shm"
+        fail WithdrawnSchema { why: "$path was brought to version $found of the tables, which was wrong and has been withdrawn. $how" }
+    }
+    fail OtherSchema { why: "$path was made with other tables than this version of swarm.cafe has." }
+}
+
+/// The only value of the only row.
+priv fn number(db: lite.Db, sql: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } { db.rows(sql, [])?[0].int(0) }
+
+// ---- comparing schemas ----------------------------------------------------------------------------------------------
+
+/// The SQL of everything in a database by its type and name, without comments, spare spaces and quotes around names.
+/// What SQLite makes by itself is left out, such as the tables behind the search index.
+pub fn shape(db: lite.Db) -> Map<str, str> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Map<str, str> = Map.new()
+    let query = """
+        SELECT type, name, sql FROM main.sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+          AND name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow')
+        """
+    for row in db.rows(query, [])? { all.insert("${row.text(0)} ${row.text(1)}", plain(row.text(2))) }
+    all
+}
+
+/// SQL as it would be if everybody wrote it the same way.
+priv fn plain(sql: str) -> str { joined([if is_quoted(token) { as_needed(name_in(token)) } else { token.clone() } for token in tokens(sql)]) }
+
+/// SQL again. The same tokens always give the same text.
+pub fn joined(words: [str]) -> str {
+    let out = ""
+    let after_sign = true
+    for word in words {
+        let sticks = word == ")" || word == "," || word == "." || word == ";"
+        if !after_sign && !sticks { out.push(" ") }
+        out.push(word)
+        after_sign = word == "(" || word == "."
+    }
+    out
+}
+
+priv fn is_quoted(token: str) -> bool { token.len() > 1 && (token.byte(0) == '"' || token.byte(0) == '`' || token.byte(0) == '[') }
+
+/// The name that a token is, without its quotes.
+pub fn name_in(token: str) -> str {
+    if !is_quoted(token) { return token.clone() }
+    let inner = token[1..token.len() - 1].clone()
+    let quote = token[0..1]
+    if quote == "[" { inner } else { inner.replace("$quote$quote", quote) }
+}
+
+/// A name in quotes, which can be any text.
+pub fn in_quotes(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// A name as SQL needs it: in quotes only when it's more than letters, digits and underscores.
+pub fn as_needed(name: str) -> str {
+    let bare = !name.is_empty() && !std.text.is_ascii_digit(name.byte(0))
+    for i in 0..name.len() { if !is_word(name.byte(i)) { bare = false } }
+    if bare { name.clone() } else { in_quotes(name) }
+}
+
+priv fn is_word(b: u8) -> bool { b >= 128 || b == '_' || std.text.is_ascii_alnum(b) }
+
+/// The words, texts and signs of SQL, as they are written.
+pub fn tokens(sql: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at < sql.len() {
+        let end = end_of(sql, at)
+        let is_nothing = std.text.is_ascii_space(sql.byte(at)) || sql[at..].starts_with("--") || sql[at..].starts_with("/*")
+        if !is_nothing { found.push(sql[at..end].clone()) }
+        at = end
+    }
+    found
+}
+
+/// Where the token that begins here ends.
+priv fn end_of(sql: str, at: u64) -> u64 {
+    let (size, first) = (sql.len(), sql.byte(at))
+    let second: u8 = if at + 1 < size { sql.byte(at + 1) } else { 0 }
+    if first == '-' && second == '-' { return sql.find_from("\n", at) ?? size }
+    if first == '/' && second == '*' { return if std.text.find_sub_in(sql, at + 2, size, "*/") is .Some(end) { end + 2 } else { size } }
+    if first == '\'' || first == '"' || first == '`' { return quoted(sql, at) }
+    if first == '[' { return if std.text.find_sub_in(sql, at, size, "]") is .Some(end) { end + 1 } else { at + 1 } }
+    if (first == 'x' || first == 'X') && second == '\'' { return quoted(sql, at + 1) }
+    if std.text.is_ascii_space(first) { return std.text.skip_bytes(sql, at) { b => std.text.is_ascii_space(b) } }
+    if std.text.is_ascii_digit(first) {
+        let end = std.text.skip_bytes(sql, at) { b => is_word(b) || b == '.' }
+        let is_power = sql.byte(end - 1) == 'e' || sql.byte(end - 1) == 'E'
+        if is_power && end + 1 < size && (sql.byte(end) == '+' || sql.byte(end) == '-') && std.text.is_ascii_digit(sql.byte(end + 1)) {
+            end = std.text.skip_bytes(sql, end + 1) { b => std.text.is_ascii_digit(b) }
+        }
+        return end
+    }
+    if is_word(first) { return std.text.skip_bytes(sql, at) { b => is_word(b) || b == '$' } }
+    for sign in ["->>", "||", "<<", ">>", "<=", ">=", "<>", "!=", "==", "->"] {
+        if std.text.matches_at(sql, at, sign) { return at + sign.len() }
+    }
+    at + 1
+}
+
+/// After the quote that ends it. One that is there twice is a part of it.
+priv fn quoted(sql: str, at: u64) -> u64 {
+    let quote = sql.byte(at)
+    let i = at + 1
+    while i < sql.len() {
+        if sql.byte(i) != quote {
+            i += 1
+        } else if i + 1 < sql.len() && sql.byte(i + 1) == quote {
+            i += 2
+        } else {
+            return i + 1
+        }
+    }
+    sql.len()
+}

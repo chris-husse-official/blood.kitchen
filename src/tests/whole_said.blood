@@ -1,0 +1,198 @@
+/// What agents and models were asked in a whole epic, and all rows of the databases at its end, beside what the first version
+/// left of the same epic (`tests/said`). When something was said is chance, so only that it was said counts.
+namespace tests.whole_said
+
+/// What a name such as `<commit 5>` can stand for. Any value is as good as another there.
+const NAMES: [str; 9] = ["event", "commit", "time", "folder", "id", "run", "seconds", "news", "finding"]
+
+/// What only the order of threads decides, or `core.jsonl.gz` has already.
+const LEFT_OUT: [str; 4] = ["defined_move", "event", "sqlite_sequence", "chat_search"] // the words of what is compared already
+
+struct Row { table: str, row: std.json.Value }
+
+struct Said { asked: Vec<str> = [], rows: Vec<Row> = [] }
+
+bundle Files = { std.sys.Env, std.sys.Fs }
+
+/// It fails when something is different that `tests/said/allowed.toml` doesn't name. `name`: of the recording.
+pub fn same(t: tests.swarms.There, name: str) needs { Files, lite.Sqlite } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let before = recorded(name)?
+    let now = said(t)?
+    let out: Vec<str> = []
+    let unlike = now.asked.clone()
+    for one in before.asked { if !takes(mut unlike, one) { out.push("asked, no more: $one") } }
+    for one in unlike { if !before.asked.any({ other => like(other, one) }) { out.push("asked, new: $one") } }
+    let free = Vec.filled<bool>(now.rows.len(), true)
+    for one in before.rows {
+        let found = false
+        for i in 0..now.rows.len() {
+            if !free[i] || now.rows[i].table != one.table || !same_value(one.row, now.rows[i].row) { continue }
+            free[i] = false
+            found = true
+            break
+        }
+        if !found { out.push("row, no more: ${one.table} ${one.row.encode()}") }
+    }
+    for i in 0..now.rows.len() { if free[i] { out.push("row, new: ${now.rows[i].table} ${now.rows[i].row.encode()}") } }
+    tests.hub_said.equal(name, out)?
+}
+
+/// Takes the first one that is like it.
+fn takes(mut all: Vec<str>, one: str) -> bool {
+    for i in 0..all.len() {
+        if like(one, all[i]) {
+            let _ = all.remove(i) ?? ""
+            return true
+        }
+    }
+    false
+}
+
+fn recorded(name: str) -> Said needs { Files } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let its = Said {}
+    for line in tests.outside.file("tests/said/$name.jsonl")?.split("\n") {
+        if line == "" { continue }
+        let v = std.json.Value.parse(line)?
+        let .Some(what) = v.get_view("what") else { continue }
+        let to = run.record.word(v, "to")
+        if to == "database" {
+            let table = run.record.word(what, "table")
+            if what.get_view("row") is .Some(row) && !LEFT_OUT.any({ one => one == table }) { its.rows.push(Row { table, row: row.to_owned() }) }
+        } else if (to == "agent" || to == "model") && run.record.word(what, "method") == "session/prompt" {
+            let prompt = (what.get("params") ?? .Null).get("prompt") ?? .Null
+            for i in 0..prompt.len() { if prompt.at_view(i) is .Some(part) { its.asked.push(run.record.word(part.to_owned(), "text")) } }
+        }
+    }
+    its
+}
+
+fn said(t: tests.swarms.There) -> Said needs { Files, lite.Sqlite } fails { std.json.Bad } {
+    let its = Said {}
+    for file in tests.swarms.rows(t.home.database(), "SELECT file FROM run ORDER BY id") { its.asked.append_cloned(tests.under.asked_in(file)) }
+    for database in [t.home.database(), t.home.merge_requests()] {
+        for table in tests.swarms.rows(database, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'chat_search_%'") {
+            if LEFT_OUT.any({ one => one == table }) { continue }
+            let columns = ["'$one', \"$one\"" for one in tests.swarms.rows(database, "SELECT name FROM pragma_table_xinfo('$table')")]
+            for row in tests.swarms.rows(database, "SELECT json_object(${std.text.join(columns, ", ")}) FROM \"$table\"") { its.rows.push(Row { table: table.clone(), row: std.json.Value.parse(row)? }) }
+        }
+    }
+    its
+}
+
+// ---- what is as before ----------------------------------------------------------------------------------------------
+
+/// Columns without a value aren't recorded, and JSON in a column is recorded as JSON.
+fn same_value(before: std.json.Value, now: std.json.Value) -> bool {
+    if before.as_str() is .Some(text) { return like(text, now.as_str() ?? now.encode()) }
+    if now.as_str() is .Some(text) {
+        if before.is_object() || before.is_array() {
+            let read = std.json.Value.parse(text) ?? return false
+            return same_value(before, read)
+        }
+        return false
+    }
+    if before is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "clash" { continue } // the order of the groups in src/flow/spec decides that instead
+            if !same_value(before.get(key) ?? .Null, now.get(key) ?? .Null) { return false }
+        }
+        if now is .Object { keys: others, .. } {
+            for i in 0..others.len() { if before.get_view(others[i]).is_none() && !(now.get(others[i]) ?? .Null).is_null() { return false } }
+            return true
+        }
+        return false
+    }
+    if before.is_array() {
+        if !now.is_array() || before.len() != now.len() { return false }
+        for i in 0..before.len() { if !same_value(before.at(i) ?? .Null, now.at(i) ?? .Null) { return false } }
+        return true
+    }
+    before.encode() == now.encode()
+}
+
+/// The parts between the names in it.
+fn parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, i) = (0u64, 0u64)
+    while i < text.len() {
+        let size = if text.byte(i) == '<' { name_at(text, i) } else { 0 }
+        if size == 0 {
+            i += 1
+            continue
+        }
+        out.push(text[from..i].clone())
+        i += size
+        from = i
+    }
+    out.push(text[from..text.len()].clone())
+    out
+}
+
+/// How long the name is that begins here, such as `<commit 5, short>`. 0: there is none.
+fn name_at(text: str, at: u64) -> u64 {
+    for one in NAMES {
+        if !text[at + 1..text.len()].starts_with(one) { continue }
+        let i = at + 1 + one.len()
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) >= '0' && text.byte(i) <= '9') { i += 1 }
+        if text[i..text.len()].starts_with(", short") { i += 7 }
+        if i < text.len() && text.byte(i) == '>' { return i + 1 - at }
+    }
+    0
+}
+
+/// `before` with any words in place of its names.
+pub fn like(before: str, now: str) -> bool {
+    if before.starts_with("question-<") { return now.starts_with("question-") } // it ends with the number of a message
+    is_like(unnumbered(before), unnumbered(now))
+}
+
+/// All runs count messages and threads together, so which number one has is chance.
+fn unnumbered(text: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let bytes = sys.bytes_of(text)
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1
+        if !is_digit(bytes, i) || !NUMBERED.any({ one => ends_with(out, one) }) { continue }
+        while is_digit(bytes, i) { i += 1 }
+        out.push('#')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const NUMBERED: [str; 5] = ["essage ", "hread ", "epic-", "--for ", "\n{\""]
+
+fn is_digit(all: Vec<u8>, i: u64) -> bool { i < all.len() && all[i] >= '0' && all[i] <= '9' }
+
+fn ends_with(all: Vec<u8>, word: str) -> bool {
+    if all.len() < word.len() { return false }
+    for i in 0..word.len() { if all[all.len() - word.len() + i] != word.byte(i) { return false } }
+    true
+}
+
+fn is_like(before: str, now: str) -> bool {
+    let all = parts(before)
+    if all.len() == 1 { return before == now }
+    let last = all[all.len() - 1].clone()
+    if !now.starts_with(all[0]) || !now.ends_with(last) || now.len() < all[0].len() + last.len() { return false }
+    let at = all[0].len()
+    let end = now.len() - last.len()
+    for i in 1..all.len() - 1 {
+        let found: Option<u64> = try now[at..end].find(all[i])
+        let .Some(where) = found else { return false }
+        at += where + all[i].len()
+    }
+    true
+}
+
+test "what is like something recorded" {
+    assert like("<commit 5>", "abc") && like("a <event 1> b", "a 12 b") && !like("a <event 1> b", "a 12 c")
+    assert like("<folder 2>/home/<id 3>.log", "/tmp/x/home/1.log") && !like("<b> c", "x c") && like("<b> c", "<b> c")
+    assert like("is <commit 1, short>", "is abc") && !like("aba<id 1>ba", "aba")
+    let row = std.json.Value.parse("{\"id\": \"<event 4>\", \"given\": {\"said\": [\"Yes\"]}}")?
+    assert same_value(row, std.json.Value.parse("{\"id\": 17, \"given\": \"{\\\"said\\\": [\\\"Yes\\\"]}\", \"why\": null}")?)
+    assert !same_value(row, std.json.Value.parse("{\"id\": 17, \"given\": \"{\\\"said\\\": []}\"}")?)
+    assert !same_value(row, std.json.Value.parse("{\"id\": 17, \"given\": \"{\\\"said\\\": [\\\"Yes\\\"]}\", \"why\": \"new\"}")?)
+}

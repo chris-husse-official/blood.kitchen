@@ -1,0 +1,248 @@
+/// Commits that somebody else pushed to the branch of an epic or of a task's draft, once you've said what should happen.
+///
+/// They are imported or dropped before anything else happens to the ticket. Whatever is done here can be done again, so it also
+/// goes on after a crash. What the branch was before is saved first, since the connector forgets it on the way.
+namespace run
+
+const SHOWN_LINES: u64 = 200 // so many are shown of what was left out. A command shows the rest
+
+pub struct Imported {
+    /// What the epic or the task is with them.
+    pub commit: str
+    /// Protected files that they change, which only the product manager does.
+    pub left_out: Vec<str>
+    /// Other files that have changed here too, and that stayed as they were.
+    pub conflicts: Vec<str>
+    /// What their changes are compared with.
+    pub since: str
+}
+
+/// What they change comes on top of the epic, or of the task, as one commit. `theirs`: the last one of them. `at`: the
+/// repository that they were pushed to.
+///
+/// What also came from a newer main with them is no change of theirs.
+pub fn Shop.import_commits(s: Shop, ticket: i64, theirs: str, at: str) -> Imported needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let (w, place) = (s.w(), s.place(ticket)?)
+    let central: view repo.Central = w.one(at).central
+    let (epic, is_task) = (place.epic, place.level == .Task)
+    let main = w.commit_in(s.latest_main()?, at)?
+    let ours = s.ours(ticket, theirs, at)?
+    let remote = repo.Remote.new(central)
+    let both: Vec<str> = [theirs.clone()]
+    if ours is .Some(its) { both.push(its.clone()) }
+    for commit in both {
+        remote.fetch(commit)?
+        central.keep(epic, commit)?
+    }
+    sys.Points.reached("commits are fetched")
+    let base = central.common(ours ?? main, theirs)?
+    let globs = s.settings.protected.clone()
+    let left_out = [central.shown(name) for name in changed_themselves(central, base, theirs, main)? if repo.matches("${central.before}$name", globs)]
+    let commit = ""
+    let conflicts: Vec<str> = []
+    while commit == "" {
+        let before = w.newest(epic, if is_task { .Some(ticket) } else { .None })?
+        if !is_task { before = w.tip(epic)? }
+        let onto = w.commit_in(before, at)?
+        let merged = central.merge_trees(onto, theirs, base)?
+        conflicts = [central.shown(name) for name in merged.conflicts if !repo.matches("${central.before}$name", globs)]
+        let stay = left_out.clone()
+        for name in merged.conflicts { if !stay.contains(central.shown(name)) { stay.push(central.shown(name)) } }
+        let tree = central.with_files(merged.tree, onto, stay)?
+        if tree == central.tree(onto)? { // there is nothing else in them, or they are in already
+            commit = before
+            break
+        }
+        // a coder goes on with it, so to that one it's work that somebody has begun
+        let new = central.save(tree, [onto.clone()], "What somebody pushed to the pull request", store.Made { ticket, unfinished: is_task })?
+        let both_in = w.together(epic, before, [repo.Part { name: at.clone(), id: new }])?
+        let is_in = if is_task { w.advance_task(ticket, before, both_in)? } else { w.advance(epic, before, both_in, false)? }
+        if is_in { commit = both_in }
+    }
+    sys.Points.reached("commits are in")
+    hub.MergeRequests.accept(at, ticket, theirs)?
+    Imported { commit, left_out, conflicts, since: base }
+}
+
+/// The branch is again what the swarm had pushed. False: there are newer ones, and you're asked about those.
+pub fn Shop.drop_commits(s: Shop, ticket: i64, theirs: str, at: str) -> bool needs { Works } fails { hub.Failed, lite.Refused } {
+    let ours = s.ours(ticket, theirs, at)?
+    sys.Points.reached("commits will be dropped")
+    if !hub.MergeRequests.put_back(at, ticket, theirs, ours)? { return false }
+    sys.Points.reached("commits are dropped")
+    true
+}
+
+/// What the swarm had pushed before them.
+priv fn Shop.ours(s: Shop, ticket: i64, theirs: str, at: str) -> Option<str> needs { Works } fails { lite.Refused } {
+    let id = "ours-$ticket-$theirs"
+    let pushed: lite.Val = if hub.MergeRequests.pushed(at, ticket)? is .Some(commit) { .Text(commit.clone()) } else { .Null }
+    s.desk.ask() { mut o =>
+        let saved = o.core.send(id, "ours", ticket, [("commit", pushed.clone())])?
+        o.core.sent(id)?
+        saved.maybe_text("commit")
+    }?
+}
+
+/// The files that they changed themselves, and not only by bringing in a newer main.
+priv fn changed_themselves(central: repo.Central, base: str, theirs: str, main: str) -> Vec<str> needs { repo.Here } fails { repo.Failed } {
+    let newer = central.common(main, theirs)?
+    let since = central.changed(newer, theirs)?
+    let from_main = [name.clone() for name in central.changed(central.common(base, newer)?, newer)? if !since.contains(name)]
+    [name.clone() for name in central.changed(base, theirs)? if !from_main.contains(name)]
+}
+
+priv fn Shop.place(s: Shop, ticket: i64) -> core.Standing needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(place) = s.desk.ask({ mut o => o.core.place(ticket)? })? else { fail store.facts.NoTicket { ticket } }
+    place
+}
+
+// ---- what the loop starts -------------------------------------------------------------------------------------------
+
+/// Carries out what you've decided. Until that has worked, the ticket waits, so it's tried again and again.
+pub fn Shop.deal_with(s: Shop, one: core.Sending, stop: sys.Stop) needs { Works } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let (wait, level) = (s.service.pauses.first, s.place(one.ticket)?.level)
+    while !stop.is_set() {
+        let is_over = s.desk.ask({ mut o => // it was cancelled, or somebody has merged it
+            let its = o.core.is_final(one.ticket)?
+            if its { o.core.sent(one.id)? }
+            its
+        })?
+        if is_over { return }
+        let why = try {
+            s.carries_out(one, level, stop)?
+            return
+        } catch {
+            hub.Failed.Refused { why, .. } | hub.Failed.NotYet { why } => why.clone()
+            core.NotAllowed { problems } => bug(core.NotAllowed { problems: problems.clone() }.why())
+            lite.Refused { why, .. } => bug(why)
+            store.facts.NoTicket { ticket } => bug("there is no ticket $ticket")
+            repo.Failed.Unreachable { why } | repo.Failed.SignInRefused { why, .. } => why.clone()
+            repo.Failed.Git { why } | repo.Failed.TookTooLong { why } | repo.Failed.Stopped { why } => why.clone()
+            repo.Failed.LedAway { why } | repo.Failed.NotCheckedOut { why } | repo.Failed.Files { why } => why.clone()
+            hub.Failed.Unreachable { why } | hub.Failed.SignInRefused { why, .. } => why.clone()
+            hub.Failed.SomebodyPushed { why } | hub.Failed.NeverOpened { why } => bug(why)
+        }
+        let what = if one.payload.text("what") == "import" { "become part of it" } else { "be thrown away" }
+        let text = "What ${one.payload.text("by")} pushed can't $what yet, since this failed: $why\n\nUntil it works, the ${level.word()} stays as it is. The swarm tries it again by itself."
+        s.tell(one.ticket, "${one.id}-failed", text)?
+        let _ = stop.waits(wait)
+        wait = std.num.min(wait * 2, s.service.pauses.longest)
+    }
+}
+
+/// Again and again while its service is away.
+priv fn Shop.carries_out(s: Shop, one: core.Sending, level: flow.Level, stop: sys.Stop) needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let p = s.service.patience(stop)
+    while p.goes_on() {
+        s.imports_or_drops(one, level) catch {
+            hub.Failed.Unreachable { .. } | hub.Failed.SignInRefused { .. } => continue
+            repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } => continue
+            _ => ?
+        }
+        return
+    }
+}
+
+/// The repository that they were pushed to.
+priv fn Shop.pushed_to(s: Shop, one: core.Sending) -> str {
+    let name = one.payload.text("repository")
+    if name == "" { s.service.repository() } else { name }
+}
+
+priv fn Shop.imports_or_drops(s: Shop, one: core.Sending, level: flow.Level) needs { Works } fails {
+    hub.Failed
+    repo.Failed
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let (theirs, by, at) = (one.payload.text("commit"), one.payload.text("by"), s.pushed_to(one))
+    let called = "${level.word()} ${one.ticket}"
+    if one.payload.text("what") == "drop" {
+        let is_dropped = s.drop_commits(one.ticket, theirs, at)?
+        s.desk.ask({ mut o => o.core.sent(one.id)? })?
+        return Voice.say("$called: ${if is_dropped { "what $by pushed is thrown away" } else { "$by has pushed more, so you're asked again" }}")
+    }
+    let done = s.import_commits(one.ticket, theirs, at)?
+    s.says_what_is_left_out(one, done, level)?
+    let notes = s.notes(one, done, level)?
+    let wrong = s.desk.ask({ mut o =>
+        let wrong: Vec<str> = []
+        for given in notes { // it was cancelled at the same moment
+            let _ = o.hand_in(given) catch {
+                core.NotAllowed { problems } => {
+                    wrong.push(core.NotAllowed { problems: problems.clone() }.why())
+                    continue
+                }
+                _ => ?
+            }
+        }
+        o.core.sent(one.id)?
+        wrong
+    })?
+    for why in wrong { Voice.say("$called: what was left out isn't noted. $why") }
+    sys.Points.reached("commits are imported")
+    Voice.say("$called: what $by pushed is part of it now")
+}
+
+/// What whoever goes on has to know.
+priv fn Shop.notes(s: Shop, one: core.Sending, done: Imported, level: flow.Level) -> Vec<core.Input> needs { Works } fails { repo.Failed, lite.Refused, store.facts.NoTicket } {
+    let (at, theirs, by) = (s.pushed_to(one), one.payload.text("commit"), one.payload.text("by"))
+    let central: view repo.Central = s.w().one(at).central
+    let diff = "${s.w().in_git(at)} diff ${done.since} $theirs -- <file>"
+    let found: Vec<core.Input> = []
+    if !done.left_out.is_empty() {
+        let text = "$by pushed changes to protected files, and they were left out: ${std.text.join(done.left_out, ", ")}. The product manager makes those that fit the epic, in its review. ${shows(central, diff, done.since, theirs, done.left_out)?}"
+        found.push(.Note(core.Note { id: "${one.id}-protected", ticket: s.place(one.ticket)?.epic, role: SWARM, text }))
+    }
+    let files = std.text.join(done.conflicts, ", ")
+    if level == .Task {
+        let pushed = board.step.these_commits("to the draft of this task", central.titles(done.since, theirs)?)
+        let text = "$by pushed $pushed The owner wants them in the task, so they are on its branch. Look whether they fit the plan, put right what doesn't, and hand in."
+        if files != "" { text.push(" These files have changed here too, so build in yourself what was meant: $files. ${shows(central, diff, done.since, theirs, done.conflicts)?}") }
+        found.push(.Note(core.Note { id: "${one.id}-note", ticket: one.ticket, role: SWARM, text }))
+    } else if files != "" {
+        let problem = core.Problem {
+            what: "$by pushed changes to $files. They don't fit what is there now, so they were left out"
+            place: files
+            fix: "Build in what was meant. `$diff` shows it"
+            repository: if s.w().has_one() { .None } else { .Some(at) }
+        }
+        found.push(.DoesNotFit(core.DoesNotFit { id: "${one.id}-conflict", ticket: one.ticket, problem }))
+    }
+    found
+}
+
+priv fn shows(central: repo.Central, diff: str, since: str, theirs: str, files: Vec<str>) -> str needs { repo.Here } fails { repo.Failed } {
+    let names = [name.clone() for name in central.changed(since, theirs)? if files.contains(central.shown(name))]
+    let all = [line.clone() for line in central.diff(since, theirs, names)?.lines()]
+    let lines = all.slice(0, std.num.min(SHOWN_LINES, all.len()))
+    if all.len() > SHOWN_LINES { lines.push("(${all.len() - SHOWN_LINES} more lines)") }
+    let text = std.text.join([if line.trim() == "" { line.clone() } else { "    $line" } for line in lines], "\n")
+    "`$diff` shows what was meant:\n\n$text"
+}
+
+priv fn Shop.says_what_is_left_out(s: Shop, one: core.Sending, done: Imported, level: flow.Level) needs { Works } fails { lite.Refused, core.NotAllowed } {
+    let parts: Vec<str> = ["What ${one.payload.text("by")} pushed is part of the ${level.word()} now. It's reviewed again, and goes through CI."]
+    if !done.left_out.is_empty() {
+        parts.push("Its changes to protected files were left out: ${std.text.join(done.left_out, ", ")}. The product manager gets them in its review of the epic, and makes those that fit.")
+    }
+    if !done.conflicts.is_empty() {
+        let who = if level == .Task { "a coder builds" } else { "the team plans and builds" }
+        parts.push("These files have changed here too, so $who in what was meant: ${run.commands.listed(done.conflicts)}.")
+    }
+    if parts.len() > 1 { s.tell(one.ticket, "${one.id}-imported", std.text.join(parts, " "))? }
+}

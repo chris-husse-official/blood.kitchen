@@ -1,0 +1,427 @@
+/// Looks at whether everything is ready that a swarm and each of its projects need, before any work starts.
+namespace outer.looking
+
+/// What the look at the whole suite is about.
+pub const SUITE: str = "whole suite"
+const MERGING: str = "merging on GitHub"
+const GITHUB_SIGN_IN: str = "sign-in for github"
+
+/// With a service.
+@derive(Eq, Show)
+pub enum Trouble {
+    Away(str)
+    SignIn(str)
+}
+
+pub fn Trouble.said(t: Trouble) -> str {
+    match t {
+        .Away(why) | .SignIn(why) => why.clone()
+    }
+}
+
+pub fn trouble_of(f: repo.Failed) -> Option<Trouble> {
+    match f {
+        .Unreachable { why } => .Some(.Away(why.clone()))
+        .SignInRefused { why, .. } => .Some(.SignIn(why.clone()))
+        _ => .None
+    }
+}
+
+/// At one of the things that a swarm needs.
+@derive(Eq, Show)
+pub struct Look {
+    pub about: str
+    pub problems: Vec<str> = []
+    /// More about it when there is no problem.
+    pub ready: str = ""
+    /// What would be better. It's ready all the same.
+    pub hints: Vec<str> = []
+    /// A project starts all the same, and only waits where it needs this.
+    pub can_wait: bool = false
+    /// When the service is away, that is no problem here.
+    pub trouble: Option<Trouble> = .None
+    /// How that service is called.
+    pub at: str = ""
+    /// A project that runs hears of the trouble too, and waits. So one that has its code can start.
+    pub noticed: bool = true
+    /// The swarm tells it once for all projects, and they start all the same.
+    pub for_all: bool = false
+    /// It can pass by itself, or with a change outside of the project's settings.
+    pub outside: bool = false
+}
+
+/// How the service with this repository is called.
+pub fn service_of(address: str) -> str { if repo.github_repository(address).is_some() { run.GITHUB.clone() } else { repo.host(address) } }
+
+/// `only_coders`: nobody else is asked for, and no command for the whole suite. `network`: how remotes are asked. Once its
+/// `stop` is set, nothing waits for one any more.
+pub struct Looks {
+    pub home: sys.Home
+    pub providers: Vec<projects.providers.Provider>
+    pub network: projects.adding.Network = projects.adding.Network {}
+    pub only_coders: bool = false
+}
+
+pub fn Looks.until(l: Looks, stop: sys.Stop) -> Looks { Looks { network: projects.adding.Network { stop: .Some(stop), ..l.network.clone() }, ..l.clone() } }
+
+priv fn Looks.stopped(l: Looks) -> bool needs { sys.Linux } { if l.network.stop is .Some(stop) { stop.is_set() } else { false } }
+
+/// What all projects need.
+pub fn Looks.shared(l: Looks) -> Vec<Look> needs { run.Docker, std.sys.Fs } {
+    let wrong: Vec<str> = try {
+        let _ = projects.settings.shared_of(l.home, l.providers)?
+        []
+    } catch {
+        projects.settings.Wrong { problems } => [projects.settings.to_correct(l.home, one) for one in problems]
+        std.sys.IoError { path, kind } => ["$path can't be read: $kind"]
+    }
+    [Look { about: "settings", problems: wrong, ready: l.home.settings() }, Look { about: "Docker", problems: run.Docker.problems() }]
+}
+
+pub fn Looks.read(l: Looks, project: sys.ProjectHome, folders: bool) -> projects.settings.Settings needs { std.sys.Fs } fails { projects.settings.Wrong } {
+    projects.settings.read_now(project, l.providers, folders)?
+}
+
+/// Everything that has to be ready before its work can start. What depends on something wrong is left out. `seen` gets one
+/// look after the other. When there are no problems, there is an image for it.
+pub fn Looks.project(l: Looks, project: sys.ProjectHome, seen: Look -> () from {} fails E) needs { outer.Here } fails { E } {
+    let settings = l.read(project, false) catch {
+        projects.settings.Wrong { problems } => {
+            seen(Look { about: "settings", problems })?
+            return
+        }
+    }
+    let on_github = [one.clone() for one in settings.repositories if repo.github_repository(one.address).is_some()]
+    for one in settings.repositories {
+        let ready = "${project.name}, ${one.address}"
+        // coders alone push nothing
+        let is_asked = repo.github_repository(one.address).is_none() && !l.only_coders
+        seen(if is_asked { l.remote_look(one, ready) } else { Look { about: "project", ready } })?
+    }
+    if settings.author.is_none() && repo.person_of_machine().is_none() {
+        let how = "${repo.SAY_WHO}, or give them as `author` in ${project.settings()}/project.yaml"
+        seen(Look { about: "author", problems: ["author: all commits are in your name, and Git doesn't know it on this machine. $how"], outside: true })?
+    }
+    let (gates, wrong) = l.gates_now(project, settings)
+    if !wrong.is_empty() { seen(Look { about: "gates", problems: wrong.clone(), outside: true })? } // they can be in the project itself
+    if !l.only_coders {
+        seen(Look { about: "employees", problems: missing_roles(project, settings) })?
+        if gates is .Some(its) {
+            let problems = if its.verify.is_some() { Vec<str>.new() } else { missing_suite(project, settings) }
+            seen(Look { about: SUITE, problems, ready: its.verify.clone() ?? "" })?
+        } else if wrong.is_empty() { seen(Look { about: SUITE, ready: "but it couldn't be looked at now" })? }
+    }
+    let used = [one.model.provider.clone() for one in settings.employees]
+    if !l.only_coders { used.push(settings.transitions.provider.clone()) }
+    used.sort()
+    used.dedup()
+    for provider in used { seen(l.account_look(provider))? }
+    let reached = on_github.len() < settings.repositories.len()
+    for one in on_github {
+        let there = repo.github_repository(one.address) ?? ""
+        let sign_in = l.github_look(there)
+        let is_good = sign_in.problems.is_empty()
+        seen(sign_in)?
+        if is_good {
+            reached = true
+            seen(l.merging_look(there, settings, one))?
+        }
+    }
+    if reached {
+        let problems = l.missing_lfs(project, settings)
+        if !problems.is_empty() { seen(Look { about: "Git LFS", problems, outside: true })? }
+    }
+    if run.Docker.problems().is_empty() {
+        let whose = run.whose(project)
+        let problems = build(whose, settings.tools, "Correct `tools` in ${project.settings()}/gates/gates.yaml. ")
+        if problems.is_empty() && !l.stopped() && gates is .Some(its) && its.tools != settings.tools {
+            problems = build(whose, its.tools, "Correct `tools` in the ${repo.ADOPTED} of the project. ")
+        }
+        seen(Look { about: "tools", problems, outside: true })? // it also needs the network
+    }
+}
+
+/// The problems with it. `how`: what to do about them.
+pub fn build(whose: run.Whose, tools: projects.settings.Tools, how: str) -> Vec<str> needs { run.Docker, run.Voice } {
+    run.Voice.say("Getting the image with the tools ready. The first time, that takes a few minutes.")
+    let said = try {
+        let _ = run.Docker.build(whose, tools)?
+        return []
+    } catch {
+        run.BuildFailed { said } => said
+        run.ContainersFailed { why } => why
+    }
+    ["tools: the image can't be built. ${how}The end of what Docker said:\n$said"]
+}
+
+priv fn Looks.account_look(l: Looks, provider: str) -> Look needs { std.sys.Fs } {
+    let about = "sign-in for $provider"
+    let wrong: Vec<str> = []
+    let is_there = try { l.home.sign_in(provider)?.is_some() } catch {
+        sys.Damaged { why } => {
+            wrong.push("$about: $why")
+            true
+        }
+        std.sys.IoError { path, kind } => {
+            wrong.push("$about: $path can't be read: $kind")
+            true
+        }
+    }
+    // trying it again would cost a request each time
+    if is_there { return Look { about, problems: wrong, ready: "it worked when it was saved", outside: true, for_all: true } }
+    Look { about, problems: ["$about: there is none. Run `swarmcafe login $provider${l.home.option()}`"], can_wait: true }
+}
+
+/// What would keep it from being added.
+priv fn Looks.remote_look(l: Looks, one: projects.settings.Repository, ready: str) -> Look needs { outer.Here } {
+    let (about, at) = ("project", service_of(one.address))
+    try {
+        provide { projects.adding.Reach.Online(l.network.clone()) } {
+            let _ = projects.adding.looked_at(projects.adding.Asked { address: one.address.clone(), branch: .Some(one.branch.clone()) })?
+        }
+        Look { about, ready: ready.clone() }
+    } catch {
+        projects.adding.CanNot { address, why, how } => {
+            Look { about, problems: ["$about: ${projects.adding.CanNot { address, why, how }.said()}"], outside: true }
+        }
+        repo.Failed.Unreachable { why } => Look { about, ready: "$ready, but it couldn't be tried now: $why", trouble: .Some(.Away(why)), at }
+        repo.Failed.SignInRefused { why, .. } => Look { about, problems: ["$about: $why"], trouble: .Some(.SignIn(why)), at }
+        e => Look { about, problems: ["$about: ${e.why()}"], outside: true }
+    }
+}
+
+// ---- GitHub ---------------------------------------------------------------------------------------------------------
+
+priv fn Looks.github_look(l: Looks, there: str) -> Look needs { outer.Here } {
+    let (about, at) = (GITHUB_SIGN_IN.clone(), run.GITHUB.clone())
+    try {
+        let all = l.home.sign_ins()?
+        if !all.any({ one => hub.token.is_github(one.0) }) {
+            let how = "Run `swarmcafe login github${l.home.option()}`"
+            return Look { about, problems: ["$about: there is none. $how"], trouble: .Some(.SignIn("there is no sign-in for GitHub. $how")), at }
+        }
+        l.network.try_sign_in(there)?
+        Look { about, ready: "it works" }
+    } catch {
+        sys.Damaged { why } => Look { about, problems: ["$about: $why"], trouble: .Some(.SignIn(why)), at }
+        std.sys.IoError { path, kind } => Look { about, problems: ["$about: $path can't be read: $kind"], outside: true }
+        // nobody would notice before something is pushed
+        hub.Failed.SignInRefused { why, how: .LacksRights { everywhere: false }, .. } => Look { about, problems: ["$about: $why"], outside: true }
+        hub.Failed.SignInRefused { why, how, .. } => Look { about, problems: ["$about: $why"], trouble: .Some(.SignIn(why)), at, noticed: how != .LacksRights { everywhere: true } }
+        hub.Failed.Unreachable { why } => Look { about, ready: "but it couldn't be tried now: $why", trouble: .Some(.Away(why)), at }
+        e => Look { about, problems: ["$about: ${e.why()}"], outside: true }
+    }
+}
+
+/// Whether GitHub would merge an epic, and what the project should better require there.
+priv fn Looks.merging_look(l: Looks, there: str, settings: projects.settings.Settings, one: projects.settings.Repository) -> Look needs { outer.Here } {
+    let (about, at) = (MERGING.clone(), run.GITHUB.clone())
+    let api = hub.api.Api.new(l.network.asks())
+    defer api.close()
+    let needs = try {
+        provide { hub.api.SignIn.Shared } {
+            if api.branch(there, one.branch)?.is_none() {
+                return Look { about, problems: ["branch: there is no branch ${one.branch} in $there. Set it to one that exists"], outside: true }
+            }
+            api.needs(there, one.branch)?
+        }
+    } catch {
+        hub.Failed.Unreachable { why } => return Look { about, ready: "but it couldn't be tried now: $why", trouble: .Some(.Away(why)), at }
+        hub.Failed.SignInRefused { why, .. } => return Look { about, problems: ["$about: $why"], trouble: .Some(.SignIn(why)), at }
+        e => return Look { about, problems: ["$about: ${e.why()}"], outside: true }
+    }
+    let problems = wrong_way_to_merge(needs, one, there)
+    if one == settings.repository() { problems.append_move(move verify_runs_nowhere(needs, settings, there)) } // its CI is the one that runs the suite
+    problems.append_move(move wrong_approval(needs, settings.approval, one.branch, there))
+    if !problems.is_empty() { return Look { about, problems, outside: true } }
+    Look { about, hints: better_on_github(needs, settings.approval, one.branch, there) }
+}
+
+/// An epic is one commit, so a squash gives the same as a rebase.
+pub fn wrong_way_to_merge(needs: hub.Needs, one: projects.settings.Repository, there: str) -> Vec<str> {
+    let how = if one.merge == .Commit && !needs.methods.contains(.Merge) { "Set it to rebase, or allow merge commits" }
+        else if one.merge == .Rebase && !needs.methods.contains(.Rebase) && !needs.methods.contains(.Squash) { "Set it to commit, or allow rebase merging" }
+        else { return [] }
+    let place = "in https://github.com/$there/settings and in the rules of ${one.branch}"
+    ["merge: ${one.merge.word()} is something that $there doesn't allow. $how $place"]
+}
+
+priv fn rules(there: str) -> str { "https://github.com/$there/settings/rules" }
+
+/// Without a required check, an epic can be merged although nothing ran in the project's CI.
+pub fn verify_runs_nowhere(needs: hub.Needs, settings: projects.settings.Settings, there: str) -> Vec<str> {
+    if settings.gates.verify.place != .Project || !needs.checks.is_empty() { return [] }
+    let main = settings.repository().branch
+    let why = "as far as this sign-in can see, $main requires no checks, so nothing would guarantee that it ran at all"
+    let how = "Choose \"Require status checks to pass\" at ${rules(there)}, and add the checks, or set it to machine"
+    ["where: verify can't run only in the project's CI: $why. $how"]
+}
+
+/// An epic needs one kind of approval at most, and what GitHub requires is always one. When this sign-in can't see all
+/// that is required, `better_on_github` says what to look for.
+pub fn wrong_approval(needs: hub.Needs, approval: flow.Approval, main: str, there: str) -> Vec<str> {
+    let at = rules(there)
+    if approval == .Owner && needs.approvals > 0 {
+        let why = "$main requires approvals on GitHub, so every merge would need yours too"
+        return ["approval: owner doesn't fit. $why. Set it to merge_request, or turn off the required approvals of $main at $at"]
+    }
+    if approval == .MergeRequest && needs.approvals == 0 && needs.known {
+        let why = "as far as this sign-in can see, $main requires no approvals, so nobody would be asked for one"
+        let how = "Choose \"Require a pull request before merging\" with at least one approval at $at"
+        return ["approval: merge_request can't work: $why. $how, or set it to none or owner"]
+    }
+    []
+}
+
+/// Each with what to do, unless it's only to be known.
+pub fn better_on_github(needs: hub.Needs, approval: flow.Approval, main: str, there: str) -> Vec<str> {
+    let at = rules(there)
+    if !needs.known {
+        let who = "Somebody who manages the repository can look"
+        let approvals = if approval == .MergeRequest && needs.approvals == 0 { ". It also has to require at least one approval, since `approval` is merge_request" } else { "" }
+        return ["$MERGING: this sign-in can't see all that $main requires. $who at $at: $main should require the project's checks, and that a branch is up to date before it's merged$approvals"]
+    }
+    let hints: Vec<str> = []
+    if !needs.up_to_date {
+        let why = "Otherwise something can come into it in the same moment, and nobody has tested both together"
+        let how = "Choose \"Require branches to be up to date before merging\" at $at"
+        hints.push("$MERGING: $main should only take what was tested with the latest $main. $why. $how")
+    }
+    if needs.checks.is_empty() {
+        let why = "Otherwise a pull request can be merged although they fail, and your machine may be all that tests"
+        let how = "Choose \"Require status checks to pass\" at $at, and add the checks"
+        hints.push("$MERGING: $main should require the checks of the project's CI. $why. $how")
+    }
+    if needs.approvals > 0 && approval == .Nobody {
+        let why = "$main requires approvals, so every epic waits for them all the same, although `approval` is none"
+        hints.push("$MERGING: $why. Set it to merge_request, and the settings say so too")
+    }
+    if needs.approvals > 0 && needs.stale_dismissed {
+        let why = "So when an epic has to go through CI again, it has to be approved again"
+        let how = "If you don't want that, turn off \"Dismiss stale pull request approvals\" at $at"
+        hints.push("$MERGING: every push ends the approvals. $why. $how")
+    }
+    hints
+}
+
+// ---- the project's code ---------------------------------------------------------------------------------------------
+
+pub fn Looks.worktrees(l: Looks, project: sys.ProjectHome, settings: projects.settings.Settings) -> repo.Worktrees needs { projects.Here, hub.token.SignIns } fails { repo.Failed } {
+    let person: Option<repo.Person> = if settings.author is .Some(one) { .Some(repo.Person { name: one.name.clone(), address: one.address.clone() }) } else { .None }
+    repo.worktrees_of(project, l.sources(project, settings.repositories), settings.branch_prefix, [run.CHECK, run.VERIFY], repo.GitOptions { person, stop: l.network.stop })?
+}
+
+/// The first one's copy has no name.
+pub fn Looks.sources(l: Looks, project: sys.ProjectHome, repositories: Vec<projects.settings.Repository>) -> Vec<repo.Source> needs { hub.token.SignIns } {
+    let all: Vec<repo.Source> = []
+    for i in 0..repositories.len() {
+        let one: view projects.settings.Repository = repositories[i]
+        all.push(repo.Source {
+            name: one.name.clone()
+            repo: if i == 0 { project.repo() } else { project.repository(one.name) }
+            address: one.address.clone()
+            branch: one.branch.clone()
+            access: projects.adding.access_to(one.address, l.network.git)
+        })
+    }
+    all
+}
+
+/// Nothing is said about it when all is well, since most projects don't need it.
+priv fn Looks.missing_lfs(l: Looks, project: sys.ProjectHome, settings: projects.settings.Settings) -> Vec<str> needs { outer.Here } {
+    // the other looks say what is wrong, or `serve` does when it fetches main
+    let .Some(worktrees) = (try l.worktrees(project, settings)).ok() else { return [] }
+    (try worktrees.lfs_problems()).ok() ?? []
+}
+
+/// Whether its repositories were all fetched once, so that it can start without their services.
+pub fn Looks.has_code(l: Looks, project: sys.ProjectHome) -> bool needs { outer.Here } {
+    let settings = l.read(project, false) catch { projects.settings.Wrong { .. } => return false }
+    let .Some(worktrees) = (try l.worktrees(project, settings)).ok() else { return false }
+    for one in worktrees.each {
+        if one.name == repo.GATES { continue }
+        if !sys.exists(one.central.git.repo) { return false }
+        let main = (try one.central.commit(one.central.main)).ok() ?? .None
+        if main.is_none() { return false }
+    }
+    true
+}
+
+/// As main and the settings have them now, and what is wrong with them. None: they can't be looked at, and other looks say
+/// why.
+priv fn Looks.gates_now(l: Looks, project: sys.ProjectHome, settings: projects.settings.Settings) -> (Option<run.GatesThere>, Vec<str>) needs { outer.Here } {
+    let adopted: Vec<str> = []
+    let files = run.GateFiles { repositories: [] }
+    try {
+        sys.in_temporary(sys.temporary(std.sys.Env.vars())) { folder =>
+            for one in l.worktrees(project, settings)?.each {
+                if one.name == repo.GATES {
+                    files.settings = .Some(run.SettingsFiles {
+                        yaml: text_in(project, "gates.yaml")?
+                        check: text_in(project, run.CHECK)?
+                        verify: text_in(project, run.VERIFY)?
+                    })
+                    continue
+                }
+                let there = one.central.newest_only(std.path.join(folder, one.name))?
+                if there.is_adopted(there.main)? { adopted.push(one.name.clone()) }
+                files.repositories.push((one.name.clone(), there.text(there.main, repo.ADOPTED)?))
+            }
+        }?
+    } catch {
+        std.sys.IoError { .. } => return (.None, [])
+        repo.Failed.Git { .. } | repo.Failed.TookTooLong { .. } | repo.Failed.Stopped { .. } | repo.Failed.LedAway { .. }
+            | repo.Failed.NotCheckedOut { .. } | repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } | repo.Failed.Files { .. } => return (.None, [])
+    }
+    let gates = run.gates_in(files, settings, l.home.root) catch {
+        projects.settings.Wrong { problems } => return (.None, ["gates: $one. Correct it there" for one in problems])
+    }
+    (.Some(gates), l.wrongly_protected(project, adopted))
+}
+
+/// Of the settings, as the folder has it.
+priv fn text_in(project: sys.ProjectHome, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("${project.settings()}/${repo.GATES}/$name") catch { std.sys.IoError { kind: .NotFound, .. } => return .None, _ => ? }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Protected files of a repository that isn't among these. A project from before there were imports has all its gates in
+/// its settings and may protect its files as before.
+pub fn Looks.wrongly_protected(l: Looks, project: sys.ProjectHome, adopted: Vec<str>) -> Vec<str> needs { sys.Linux, std.sys.Fs } {
+    if sys.exists("${project.settings()}/${projects.takeover.OLD}") { return [] }
+    try {
+        let _ = projects.settings.settings_of(project, l.providers, .Some(adopted.clone()), true)?
+        []
+    } catch {
+        projects.settings.Wrong { problems } => [projects.settings.to_correct(l.home, one) for one in problems]
+        std.sys.IoError { path, kind } => ["$path can't be read: $kind"]
+    }
+}
+
+/// The lines to add are right as they are: with a model that these settings have already.
+pub fn missing_roles(project: sys.ProjectHome, settings: projects.settings.Settings) -> Vec<str> {
+    let roles = settings.missing_roles()
+    if roles.is_empty() { return [] }
+    let model = if settings.employees.is_empty() { settings.transitions.clone() } else { settings.employees[0].model.clone() }
+    let taken = [one.name.clone() for one in settings.employees]
+    let lines: Vec<str> = []
+    for role in roles {
+        let usual = run.commands.name_of(role) ?? role
+        let (name, number) = (usual.clone(), 2u64)
+        while taken.contains(name) {
+            name = "$usual $number"
+            number += 1
+        }
+        let effort = if model.effort is .Some(its) { " $its" } else { "" }
+        lines.push("  - name: $name\n    role: $role\n    provider: ${model.provider}\n    model: ${model.name}$effort")
+    }
+    let wrong = "employees: nobody is ${std.text.join(roles, ", ")}, and without them no epic gets to its end"
+    ["$wrong. Add these lines to `employees` in ${project.settings()}/project.yaml, with any names and models:\n${std.text.join(lines, "\n")}"]
+}
+
+priv fn missing_suite(project: sys.ProjectHome, settings: projects.settings.Settings) -> Vec<str> {
+    let wrong = "verify: there is no command for it, and without one no epic can be tested and merged"
+    let how = "Write the one that runs the project's whole suite into ${project.settings()}/gates/verify, such as:"
+    let runs = std.text.join(["(cd ${one.name} && just verify)" for one in settings.repositories], " && ")
+    ["$wrong. $how\n  $runs"]
+}

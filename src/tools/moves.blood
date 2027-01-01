@@ -1,0 +1,176 @@
+/// Compares what the ticket workflow, docs/implementation/workflow.md, says by hand about states and priorities with the
+/// machines, src/flow/spec. Its tables and diagrams are made from them. It refuses a page that it can't read.
+namespace tools.moves
+
+pub const SPEC: str = "src/flow/spec"
+
+/// The level, how its sections begin, and how the page names the section of all.
+const LEVELS: [(str, str); 3] = [("epic", "Epic"), ("story", "Story"), ("task", "Task")]
+const SHARED: str = "Shared transitions"
+const SOMEBODY_ELSE: str = "what somebody else does to its merge request"
+
+/// In a state, the first of the two is taken when both apply.
+@derive(Eq)
+pub struct Before { pub state: str, pub first: str, pub second: str }
+
+/// What the page says by hand about the tickets of a level.
+pub struct Written { pub level: str, pub states: Vec<str>, pub order: Vec<Before> }
+
+pub fn check(root: str) -> Vec<str> needs { std.sys.Fs } fails { tools.Failed } {
+    let all = spec(root)?
+    let out: Vec<str> = []
+    let page = read(tools.text_in(std.path.join(root, tools.document.FILE))?, all)?
+    for i in 0..all.len() { out.append_move(wrong(page[i], all[i])) }
+    out
+}
+
+/// The machines, in the order of the levels.
+pub fn spec(root: str) -> Vec<machines.Machine> needs { std.sys.Fs } fails { tools.Failed } {
+    let out: Vec<machines.Machine> = []
+    for level in LEVELS {
+        let file = "$SPEC/${level.0}.machine"
+        let text = tools.text_in(std.path.join(root, file))?
+        out.push(machines.read.machine(text) catch { e => fail tools.Failed { why: "$file: ${e.why}" } })
+    }
+    out
+}
+
+// ---- the page -------------------------------------------------------------------------------------------------------
+
+/// `spec`: all machines, in the order of the levels.
+pub fn read(page: str, spec: Vec<machines.Machine>) -> Vec<Written> fails { tools.Failed } {
+    let all = tools.document.sections(page)?
+    let out: Vec<Written> = []
+    for i in 0..LEVELS.len() { out.push(level_of(LEVELS[i].0, LEVELS[i].1, all, spec[i])?) }
+    out
+}
+
+priv fn failed(why: str) -> tools.Failed { tools.Failed { why: why.clone() } }
+
+priv fn level_of(level: str, title: str, all: Vec<tools.document.Section>, m: machines.Machine) -> Written fails { tools.Failed } {
+    let states: Vec<str> = []
+    for s in all {
+        let state = tools.after(s.title, "$title: ") ?? ""
+        if state.is_empty() || !is_made_of(state, "_") { continue }
+        if !s.blocks().view_of().any({ block => is_sentence(block) }) { fail failed("$level: nothing says what $state is for") }
+        states.push(state.clone())
+    }
+
+    let of_several: Vec<tools.document.Section> = []
+    for name in ["$title: $SOMEBODY_ELSE", SHARED.clone()] {
+        for s in all { if s.title == name { of_several.push(s.clone()) } }
+    }
+
+    let order: Vec<Before> = []
+    for state in states {
+        let here = leaving(m, state)
+        let pairs = order_in(section(all, "$title: $state")?, "$level $state", here, here)?
+        for s in of_several {
+            let known = in_the_table(s)
+            for one in order_in(s, s.title, known, here)? {
+                // what was said before wins over "everything else"
+                if !pairs.contains((one.1.clone(), one.0.clone())) || known.contains(one.1) { pairs.push(one.clone()) }
+            }
+        }
+        for one in pairs {
+            let it = Before { state: state.clone(), first: one.0.clone(), second: one.1.clone() }
+            if !order.contains(it) { order.push(it) }
+        }
+    }
+    Written { level: level.clone(), states, order }
+}
+
+priv fn section(all: Vec<tools.document.Section>, title: str) -> tools.document.Section fails { tools.Failed } {
+    for s in all { if s.title == title { return s.clone() } }
+    fail failed("the section $title is missing")
+}
+
+/// Small letters and this sign.
+priv fn is_made_of(name: str, sign: str) -> bool {
+    let letters = name.replace(sign, "")
+    !letters.is_empty() && std.text.skip_bytes(letters, 0) { b => b >= 'a' && b <= 'z' } == letters.len()
+}
+
+/// Whether it says what a state is for, and isn't one of the parts that every state has.
+priv fn is_sentence(block: str) -> bool {
+    for start in ["- ", "Priority: ", "Always true here", "Leaves behind"] { if block.starts_with(start) { return false } }
+    true
+}
+
+/// The transitions in its table.
+priv fn in_the_table(s: tools.document.Section) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.lines { if line.starts_with("| `") { out.push(tools.document.quoted(line)[0].clone()) } }
+    out
+}
+
+/// The pairs of lines like "Priority: `a` before `b` and `c` before everything else", for the transitions `here`.
+priv fn order_in(s: tools.document.Section, where_: str, known: Vec<str>, here: Vec<str>) -> Vec<(str, str)> fails { tools.Failed } {
+    let out: Vec<(str, str)> = []
+    for block in s.blocks() {
+        let line = tools.after(block, "- ") ?? block.clone()
+        let .Some(said) = tools.after(line, "Priority: ") else { continue }
+        let rule = said.split(".")[0].split(",")[0].clone()
+        let steps: Vec<Vec<str>> = []
+        for step in rule.split(" before ") {
+            let names = tools.document.quoted(step)
+            for name in names { if !known.contains(name) { fail failed("$where_: `$name` has a priority, but doesn't leave this state") } }
+            if step == "everything else" {
+                names = [name.clone() for name in here if !steps.view_of().any({ higher => higher.contains(name) })]
+            } else if names.is_empty() {
+                fail failed("$where_: this priority can't be read: $rule")
+            }
+            steps.push(names)
+        }
+        for i in 0..steps.len() {
+            for lower in steps.slice(i + 1, steps.len()) {
+                for first in steps[i] {
+                    for second in lower { if here.contains(first) && here.contains(second) { out.push((first.clone(), second.clone())) } }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- the machines ---------------------------------------------------------------------------------------------------
+
+/// What only one of the two has, and what they order differently.
+pub fn wrong(written: Written, m: machines.Machine) -> Vec<str> {
+    let level = written.level
+    let out = only_one("$level: the state", written.states, [machines.write.snake(s.name) for s in m.states])
+    for one in written.order {
+        let (first, second) = (group_of(m, one.state, one.first), group_of(m, one.state, one.second))
+        if first is .Some(a) && second is .Some(b) && a > b {
+            out.push("$level ${one.state}: `${one.first}` comes before `${one.second}` in the ticket workflow, and after it in $SPEC")
+        }
+    }
+    out
+}
+
+priv fn only_one(what: str, page: Vec<str>, code: Vec<str>) -> Vec<str> {
+    let out = ["$what $one is only in the ticket workflow" for one in page if !code.contains(one)]
+    out.append_move(["$what $one is only in $SPEC" for one in code if !page.contains(one)])
+    out
+}
+
+/// The transitions that lead out of a state.
+priv fn leaving(m: machines.Machine, state: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in m.groups {
+        if !g.states.view_of().any({ one => machines.write.snake(one) == state }) { continue }
+        for line in g.lines { if line.then is .Move(step) { out.push(step.name.clone()) } }
+    }
+    out
+}
+
+/// The place of its group among those of the state. In one group, only one line ever applies.
+priv fn group_of(m: machines.Machine, state: str, name: str) -> Option<u64> {
+    let place: u64 = 0
+    for g in m.groups {
+        if !g.states.view_of().any({ one => machines.write.snake(one) == state }) { continue }
+        for line in g.lines { if line.then is .Move(step) && step.name == name { return .Some(place) } }
+        place += 1
+    }
+    .None
+}

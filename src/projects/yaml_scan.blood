@@ -1,0 +1,772 @@
+/// The words of a YAML text: tokens, each with its line. PyYAML's scanner, with the same mistakes in the same lines.
+namespace projects.yaml
+
+@derive(Copy, Eq)
+priv enum Kind {
+    StreamStart
+    StreamEnd
+    Directive
+    DocumentStart
+    DocumentEnd
+    BlockSequence
+    BlockMapping
+    BlockEnd
+    OpenList
+    CloseList
+    OpenGroup
+    CloseGroup
+    Entry
+    Comma
+    Key
+    Value
+    Alias
+    Anchor
+    Tag
+    Scalar
+}
+
+/// How the messages call it.
+priv fn id_of(k: Kind) -> str {
+    match k {
+        .StreamStart => "<stream start>"
+        .StreamEnd => "<stream end>"
+        .Directive => "<directive>"
+        .DocumentStart => "<document start>"
+        .DocumentEnd => "<document end>"
+        .BlockSequence => "<block sequence start>"
+        .BlockMapping => "<block mapping start>"
+        .BlockEnd => "<block end>"
+        .OpenList => "["
+        .CloseList => "]"
+        .OpenGroup => "{"
+        .CloseGroup => "}"
+        .Entry => "-"
+        .Comma => ","
+        .Key => "?"
+        .Value => ":"
+        .Alias => "<alias>"
+        .Anchor => "<anchor>"
+        .Tag => "<tag>"
+        .Scalar => "<scalar>"
+    }
+}
+
+/// `text`: of a scalar, an alias, an anchor, a tag behind its handle, or the prefix that a directive gives a handle.
+priv struct Token { kind: Kind, line: u64, text: str = "", handle: Option<str> = .None, plain: bool = false }
+
+/// What can turn out to be a name, once a colon comes after it. `number`: of its token.
+@derive(Copy)
+priv struct Possible { number: u64, required: bool, at: u64, line: u64, column: i64 }
+
+priv struct Scanner {
+    /// With a 0 at the end.
+    text: Vec<u32>
+    at: u64 = 0
+    line: u64 = 1
+    column: i64 = 0
+    /// All of them. `next`: the first one that nobody took.
+    tokens: Vec<Token> = []
+    next: u64 = 0
+    done: bool = false
+    /// How many brackets are open.
+    level: u64 = 0
+    indent: i64 = -1
+    indents: Vec<i64> = []
+    allow_name: bool = true
+    /// One at most for each level.
+    possible: Vec<Option<Possible>> = [.None]
+}
+
+priv fn scanner_of(text: str) -> Scanner {
+    let all = codes(text)
+    all.push(0)
+    Scanner { text: all, tokens: [Token { kind: .StreamStart, line: 1 }] }
+}
+
+/// Its characters.
+priv fn codes(text: str) -> Vec<u32> {
+    let all: Vec<u32> = Vec.with_capacity(text.len() + 1)
+    for c in text.chars() {
+        let code: u32 = c
+        all.push(code)
+    }
+    all
+}
+
+priv fn wrong(line: u64, why: str) -> Wrong { Wrong { line: .Some(line), why: why.clone() } }
+
+// ---- characters -----------------------------------------------------------------------------------------------------
+
+priv fn is_break(c: u32) -> bool { c == 10 || c == 13 || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+/// The end of the text too.
+priv fn ends_line(c: u32) -> bool { c == 0 || is_break(c) }
+
+priv fn ends_word(c: u32) -> bool { c == ' ' || ends_line(c) }
+
+priv fn is_gap(c: u32) -> bool { c == '\t' || ends_word(c) }
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_hex(c: u32) -> bool { is_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+
+priv fn in_name(c: u32) -> bool { is_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_' }
+
+priv fn is_one_of(c: u32, all: str) -> bool {
+    for one in all.chars() { if one == c { return true } }
+    false
+}
+
+priv fn hex_value(c: u32) -> u32 { if is_digit(c) { c - 48 } else if c >= 'a' { c - 87 } else { c - 55 } }
+
+priv fn Scanner.peek(s: Scanner, further: u64) -> u32 { s.text[std.num.min(s.at + further, s.text.len() - 1)] }
+
+priv fn Scanner.forward(mut s: Scanner, count: u64) {
+    for _ in 0..count {
+        let c = s.peek(0)
+        s.at += 1
+        if is_break(c) && !(c == 13 && s.peek(0) == 10) {
+            s.line += 1
+            s.column = 0
+        } else if c != 0xFEFF {
+            s.column += 1
+        }
+    }
+}
+
+/// The next characters, which it goes past.
+priv fn Scanner.take(mut s: Scanner, count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(std.text.from_scalar(s.peek(i))) }
+    s.forward(count)
+    out
+}
+
+priv fn Scanner.found(s: Scanner, expected: str) -> Wrong { wrong(s.line, "$expected, but found ${shown_char(s.peek(0))}") }
+
+/// `---` or `...`, and nothing beside it.
+priv fn Scanner.at_document_mark(s: Scanner) -> bool {
+    let c = s.peek(0)
+    (c == '-' || c == '.') && s.peek(1) == c && s.peek(2) == c && is_gap(s.peek(3))
+}
+
+/// What it stands for in a text. Empty: there is none here.
+priv fn Scanner.line_break(mut s: Scanner) -> str {
+    let c = s.peek(0)
+    if !is_break(c) { return "" }
+    if c == 13 && s.peek(1) == 10 {
+        s.forward(2)
+    } else {
+        s.forward(1)
+    }
+    if c > 0x85 { std.text.from_scalar(c) } else { "\n" }
+}
+
+priv fn Scanner.skip_spaces(mut s: Scanner) { while s.peek(0) == ' ' { s.forward(1) } }
+
+priv fn Scanner.skip_comment(mut s: Scanner) {
+    if s.peek(0) == '#' { while !ends_line(s.peek(0)) { s.forward(1) } }
+}
+
+// ---- for the parser -------------------------------------------------------------------------------------------------
+
+/// The kind of the next token.
+priv fn next_kind(mut s: Scanner) -> Kind fails { Wrong } {
+    while s.needs_more()? { s.fetch()? }
+    s.tokens[s.next].kind
+}
+
+priv fn is_next(mut s: Scanner, kind: Kind) -> bool fails { Wrong } { next_kind(mut s)? == kind }
+
+/// The line of the next token. Only after `next_kind`.
+priv fn next_line(s: Scanner) -> u64 { s.tokens[s.next].line }
+
+/// It goes past it. Only after `next_kind`.
+priv fn get(mut s: Scanner) -> Token {
+    s.next += 1
+    s.tokens[s.next - 1].clone()
+}
+
+priv fn Scanner.needs_more(mut s: Scanner) -> bool fails { Wrong } {
+    if s.done { return false }
+    if s.next == s.tokens.len() { return true }
+    s.forget_old()?
+    for one in s.possible { if one is .Some(its) { return its.number == s.next } }
+    false
+}
+
+// ---- possible names -------------------------------------------------------------------------------------------------
+
+/// A name is in one line, and not longer than 1024 characters.
+priv fn Scanner.forget_old(mut s: Scanner) fails { Wrong } {
+    for level in 0..s.possible.len() {
+        let .Some(its) = s.possible[level] else { continue }
+        if its.line == s.line && s.at - its.at <= 1024 { continue }
+        if its.required { fail wrong(s.line, "could not find expected ':'") }
+        s.possible[level] = .None
+    }
+}
+
+priv fn Scanner.forget(mut s: Scanner) fails { Wrong } {
+    if s.possible[s.level] is .Some(its) { if its.required { fail wrong(s.line, "could not find expected ':'") } }
+    s.possible[s.level] = .None
+}
+
+/// The next token can be one.
+priv fn Scanner.can_be_name(mut s: Scanner) fails { Wrong } {
+    if !s.allow_name { return }
+    let required = s.level == 0 && s.indent == s.column
+    s.forget()?
+    s.possible[s.level] = .Some(Possible { number: s.tokens.len(), required, at: s.at, line: s.line, column: s.column })
+}
+
+// ---- indentation ----------------------------------------------------------------------------------------------------
+
+priv fn Scanner.unwind(mut s: Scanner, column: i64) {
+    if s.level > 0 { return }
+    while s.indent > column {
+        s.indent = s.indents.pop() ?? -1
+        s.tokens.push(Token { kind: .BlockEnd, line: s.line })
+    }
+}
+
+/// Whether a group or list begins there.
+priv fn Scanner.is_further_in(mut s: Scanner, column: i64) -> bool {
+    if s.indent >= column { return false }
+    s.indents.push(s.indent)
+    s.indent = column
+    true
+}
+
+// ---- the next token -------------------------------------------------------------------------------------------------
+
+priv fn Scanner.fetch(mut s: Scanner) fails { Wrong } {
+    s.to_next_token()
+    s.forget_old()?
+    s.unwind(s.column)
+    let c = s.peek(0)
+    if c == 0 { return s.fetch_end()? }
+    if s.column == 0 && c == '%' {
+        s.unwind(-1)
+        s.forget()?
+        s.allow_name = false
+        let its = s.scan_directive()?
+        s.tokens.push(move its)
+        return
+    }
+    if s.column == 0 && s.at_document_mark() {
+        s.unwind(-1)
+        s.forget()?
+        s.allow_name = false
+        return s.sign(if c == '-' { .DocumentStart } else { .DocumentEnd }, 3)
+    }
+    let is_block = s.level == 0
+    let before_gap = is_gap(s.peek(1))
+    match c {
+        '[' => s.fetch_open(.OpenList)?
+        '{' => s.fetch_open(.OpenGroup)?
+        ']' => s.fetch_close(.CloseList)?
+        '}' => s.fetch_close(.CloseGroup)?
+        ',' => {
+            s.allow_name = true
+            s.forget()?
+            s.sign(.Comma, 1)
+        }
+        '-' if before_gap => s.fetch_entry()?
+        '?' if !is_block || before_gap => s.fetch_key()?
+        ':' if !is_block || before_gap => s.fetch_value()?
+        '*' => s.fetch_word(.Alias)?
+        '&' => s.fetch_word(.Anchor)?
+        '!' => s.fetch_word(.Tag)?
+        '|' if is_block => s.fetch_block(false)?
+        '>' if is_block => s.fetch_block(true)?
+        '\'' => s.fetch_word(.Scalar)?
+        '"' => s.fetch_word(.Scalar)?
+        _ => {
+            let is_plain = !is_gap(c) && !is_one_of(c, "-?:,[]{}#&*!|>'\"%@`") || !before_gap && (c == '-' || is_block && (c == '?' || c == ':'))
+            if !is_plain { fail wrong(s.line, "found character ${shown_char(c)} that cannot start any token") }
+            s.can_be_name()?
+            s.allow_name = false
+            let its = s.scan_plain()
+            s.tokens.push(move its)
+        }
+    }
+}
+
+/// Of signs that are always the same.
+priv fn Scanner.sign(mut s: Scanner, kind: Kind, length: u64) {
+    s.tokens.push(Token { kind, line: s.line })
+    s.forward(length)
+}
+
+priv fn Scanner.to_next_token(mut s: Scanner) {
+    if s.at == 0 && s.peek(0) == 0xFEFF { s.forward(1) }
+    while true {
+        s.skip_spaces()
+        s.skip_comment()
+        if s.line_break().is_empty() { return }
+        if s.level == 0 { s.allow_name = true }
+    }
+}
+
+priv fn Scanner.fetch_end(mut s: Scanner) fails { Wrong } {
+    s.unwind(-1)
+    s.forget()?
+    s.allow_name = false
+    for level in 0..s.possible.len() { s.possible[level] = .None }
+    s.tokens.push(Token { kind: .StreamEnd, line: s.line })
+    s.done = true
+}
+
+priv fn Scanner.fetch_open(mut s: Scanner, kind: Kind) fails { Wrong } {
+    s.can_be_name()?
+    s.level += 1
+    s.possible.push(.None)
+    s.allow_name = true
+    s.sign(kind, 1)
+}
+
+priv fn Scanner.fetch_close(mut s: Scanner, kind: Kind) fails { Wrong } {
+    s.forget()?
+    // without an open one, the parser says that this is wrong
+    if s.level > 0 {
+        s.level -= 1
+        s.possible.truncate(s.level + 1)
+    }
+    s.allow_name = false
+    s.sign(kind, 1)
+}
+
+/// What begins a group or a list at this place, unless it has begun.
+priv fn Scanner.begins(mut s: Scanner, kind: Kind, what: str) fails { Wrong } {
+    if s.level > 0 { return }
+    if !s.allow_name { fail wrong(s.line, "$what are not allowed here") }
+    if s.is_further_in(s.column) { s.tokens.push(Token { kind, line: s.line }) }
+}
+
+priv fn Scanner.fetch_entry(mut s: Scanner) fails { Wrong } {
+    s.begins(.BlockSequence, "sequence entries")?
+    s.allow_name = true
+    s.forget()?
+    s.sign(.Entry, 1)
+}
+
+priv fn Scanner.fetch_key(mut s: Scanner) fails { Wrong } {
+    s.begins(.BlockMapping, "mapping keys")?
+    s.allow_name = s.level == 0
+    s.forget()?
+    s.sign(.Key, 1)
+}
+
+priv fn Scanner.fetch_value(mut s: Scanner) fails { Wrong } {
+    if s.possible[s.level] is .Some(its) {
+        s.possible[s.level] = .None
+        s.tokens.insert(its.number, Token { kind: .Key, line: its.line }) ?? ()
+        if s.level == 0 && s.is_further_in(its.column) {
+            s.tokens.insert(its.number, Token { kind: .BlockMapping, line: its.line }) ?? ()
+        }
+        s.allow_name = false
+    } else {
+        s.begins(.BlockMapping, "mapping values")?
+        s.allow_name = s.level == 0
+        s.forget()?
+    }
+    s.sign(.Value, 1)
+}
+
+/// What can be a name, and none can come right after it.
+priv fn Scanner.fetch_word(mut s: Scanner, kind: Kind) fails { Wrong } {
+    s.can_be_name()?
+    s.allow_name = false
+    let its = match kind {
+        .Tag => s.scan_tag()?
+        .Scalar => s.scan_quoted()?
+        _ => s.scan_anchor(kind)?
+    }
+    s.tokens.push(move its)
+}
+
+priv fn Scanner.fetch_block(mut s: Scanner, folded: bool) fails { Wrong } {
+    s.allow_name = true
+    s.forget()?
+    let its = s.scan_block(folded)?
+    s.tokens.push(move its)
+}
+
+// ---- directives, anchors and tags -----------------------------------------------------------------------------------
+
+/// `%YAML 1.1` has the number before the dot as its text, `%TAG` a handle too. Any other one has neither.
+priv fn Scanner.scan_directive(mut s: Scanner) -> Token fails { Wrong } {
+    let line = s.line
+    s.forward(1)
+    let name = s.scan_name(true)?
+    let its = Token { kind: .Directive, line }
+    if name == "YAML" {
+        s.skip_spaces()
+        its.text = s.scan_number()?
+        if s.peek(0) != '.' { fail s.found("expected a digit or '.'") }
+        s.forward(1)
+        let _ = s.scan_number()?
+        if !ends_word(s.peek(0)) { fail s.found("expected a digit or ' '") }
+    } else if name == "TAG" {
+        s.skip_spaces()
+        its.handle = .Some(s.scan_handle()?)
+        if s.peek(0) != ' ' { fail s.found("expected ' '") }
+        s.skip_spaces()
+        its.text = s.scan_uri()?
+        if !ends_word(s.peek(0)) { fail s.found("expected ' '") }
+    } else {
+        while !ends_line(s.peek(0)) { s.forward(1) }
+    }
+    s.end_line()?
+    its
+}
+
+/// Nothing but a comment is left in this line.
+priv fn Scanner.end_line(mut s: Scanner) fails { Wrong } {
+    s.skip_spaces()
+    s.skip_comment()
+    if !ends_line(s.peek(0)) { fail s.found("expected a comment or a line break") }
+    let _ = s.line_break()
+}
+
+priv fn Scanner.scan_name(mut s: Scanner, of_directive: bool) -> str fails { Wrong } {
+    let length: u64 = 0
+    while in_name(s.peek(length)) { length += 1 }
+    if length == 0 { fail s.found("expected alphabetic or numeric character") }
+    let name = s.take(length)
+    let c = s.peek(0)
+    if !(if of_directive { ends_word(c) } else { is_gap(c) || is_one_of(c, "?:,]}%@`") }) {
+        fail s.found("expected alphabetic or numeric character")
+    }
+    name
+}
+
+priv fn Scanner.scan_number(mut s: Scanner) -> str fails { Wrong } {
+    let length: u64 = 0
+    while is_digit(s.peek(length)) { length += 1 }
+    if length == 0 { fail s.found("expected a digit") }
+    s.take(length)
+}
+
+priv fn Scanner.scan_anchor(mut s: Scanner, kind: Kind) -> Token fails { Wrong } {
+    let line = s.line
+    s.forward(1)
+    Token { kind, line, text: s.scan_name(false)? }
+}
+
+priv fn Scanner.scan_tag(mut s: Scanner) -> Token fails { Wrong } {
+    let its = Token { kind: .Tag, line: s.line }
+    let c = s.peek(1)
+    if c == '<' {
+        s.forward(2)
+        its.text = s.scan_uri()?
+        if s.peek(0) != '>' { fail s.found("expected '>'") }
+        s.forward(1)
+    } else if is_gap(c) {
+        its.text = "!"
+        s.forward(1)
+    } else {
+        let length: u64 = 1
+        while !ends_word(s.peek(length)) && s.peek(length) != '!' { length += 1 }
+        if s.peek(length) == '!' {
+            its.handle = .Some(s.scan_handle()?)
+        } else {
+            its.handle = .Some("!")
+            s.forward(1)
+        }
+        its.text = s.scan_uri()?
+    }
+    if !ends_word(s.peek(0)) { fail s.found("expected ' '") }
+    its
+}
+
+/// `!`, `!!` or `!name!`.
+priv fn Scanner.scan_handle(mut s: Scanner) -> str fails { Wrong } {
+    if s.peek(0) != '!' { fail s.found("expected '!'") }
+    let length: u64 = 1
+    if s.peek(1) != ' ' {
+        while in_name(s.peek(length)) { length += 1 }
+        if s.peek(length) != '!' {
+            s.forward(length)
+            fail s.found("expected '!'")
+        }
+        length += 1
+    }
+    s.take(length)
+}
+
+priv fn Scanner.scan_uri(mut s: Scanner) -> str fails { Wrong } {
+    let out = ""
+    while true {
+        let c = s.peek(0)
+        if c == '%' {
+            out.push(s.scan_uri_bytes()?)
+        } else if in_name(c) || is_one_of(c, ";/?:@&=+$$,_.!~*'()[]") {
+            out.push(s.take(1))
+        } else {
+            break
+        }
+    }
+    if out.is_empty() { fail s.found("expected URI") }
+    out
+}
+
+priv fn Scanner.scan_uri_bytes(mut s: Scanner) -> str fails { Wrong } {
+    let bytes: Vec<u8> = []
+    while s.peek(0) == '%' {
+        s.forward(1)
+        for i in 0..2 {
+            if !is_hex(s.peek(i)) {
+                fail wrong(s.line, "expected URI escape sequence of 2 hexadecimal numbers, but found ${shown_char(s.peek(i))}")
+            }
+        }
+        bytes.push((hex_value(s.peek(0)) * 16 + hex_value(s.peek(1))).to_u8())
+        s.forward(2)
+    }
+    std.text.from_utf8(bytes) catch { std.Malformed => fail wrong(s.line, "the bytes of a tag aren't text in UTF-8") }
+}
+
+// ---- scalars --------------------------------------------------------------------------------------------------------
+
+/// Behind `|` or `>`.
+priv fn Scanner.scan_block(mut s: Scanner, folded: bool) -> Token fails { Wrong } {
+    let line = s.line
+    s.forward(1)
+    // `+` keeps the line breaks at the end, `-` takes all of them away
+    let chomps: u32 = 0
+    let further: i64 = 0
+    for _ in 0..2 {
+        let c = s.peek(0)
+        if chomps == 0 && (c == '+' || c == '-') {
+            chomps = c
+            s.forward(1)
+        } else if further == 0 && is_digit(c) {
+            if c == '0' { fail wrong(s.line, "expected indentation indicator in the range 1-9, but found 0") }
+            further = (c - 48).to_i64()
+            s.forward(1)
+        }
+    }
+    if !ends_word(s.peek(0)) { fail s.found("expected chomping or indentation indicators") }
+    s.end_line()?
+    let indent = std.num.max(s.indent + 1, 1)
+    let breaks = ""
+    if further > 0 {
+        indent = indent + further - 1
+        breaks = s.block_breaks(indent)
+    } else {
+        let deepest: i64 = 0
+        while s.peek(0) == ' ' || is_break(s.peek(0)) {
+            if s.peek(0) == ' ' {
+                s.forward(1)
+                deepest = std.num.max(deepest, s.column)
+            } else {
+                breaks.push(s.line_break())
+            }
+        }
+        indent = std.num.max(indent, deepest)
+    }
+    let out = ""
+    let line_break = ""
+    while s.column == indent && s.peek(0) != 0 {
+        out.push(breaks)
+        let begins_with_space = s.peek(0) == ' ' || s.peek(0) == '\t'
+        let length: u64 = 0
+        while !ends_line(s.peek(length)) { length += 1 }
+        out.push(s.take(length))
+        line_break = s.line_break()
+        breaks = s.block_breaks(indent)
+        if s.column != indent || s.peek(0) == 0 { break }
+        if folded && line_break == "\n" && !begins_with_space && s.peek(0) != ' ' && s.peek(0) != '\t' {
+            if breaks.is_empty() { out.push(" ") }
+        } else {
+            out.push(line_break)
+        }
+    }
+    if chomps != '-' { out.push(line_break) }
+    if chomps == '+' { out.push(breaks) }
+    Token { kind: .Scalar, line, text: out }
+}
+
+priv fn Scanner.block_breaks(mut s: Scanner, indent: i64) -> str {
+    let out = ""
+    while true {
+        while s.column < indent && s.peek(0) == ' ' { s.forward(1) }
+        if !is_break(s.peek(0)) { break }
+        out.push(s.line_break())
+    }
+    out
+}
+
+priv fn Scanner.scan_quoted(mut s: Scanner) -> Token fails { Wrong } {
+    let line = s.line
+    let quote = s.peek(0)
+    let out = ""
+    s.forward(1)
+    s.quoted_words(mut out, quote)?
+    while s.peek(0) != quote {
+        s.quoted_spaces(mut out)?
+        s.quoted_words(mut out, quote)?
+    }
+    s.forward(1)
+    Token { kind: .Scalar, line, text: out }
+}
+
+priv fn Scanner.quoted_words(mut s: Scanner, mut out: str, quote: u32) fails { Wrong } {
+    let double = quote == '"'
+    while true {
+        let c = s.peek(0)
+        if is_gap(c) { return }
+        if c == quote {
+            if double || s.peek(1) != '\'' { return }
+            out.push("'")
+            s.forward(2)
+        } else if double && c == '\\' {
+            s.forward(1)
+            s.escaped(mut out)?
+        } else {
+            out.push(s.take(1))
+        }
+    }
+}
+
+/// What comes after a backslash.
+priv fn Scanner.escaped(mut s: Scanner, mut out: str) fails { Wrong } {
+    let c = s.peek(0)
+    if is_break(c) {
+        let _ = s.line_break()
+        out.push(s.quoted_breaks()?)
+        return
+    }
+    let digits: u64 = match c {
+        'x' => 2
+        'u' => 4
+        'U' => 8
+        _ => 0
+    }
+    if digits == 0 {
+        let code = escape(c)
+        if code is .Some(its) { out.push(std.text.from_scalar(its)) } else {
+            fail wrong(s.line, "found unknown escape character ${shown_char(c)}")
+        }
+        s.forward(1)
+        return
+    }
+    s.forward(1)
+    let code: u64 = 0
+    for i in 0..digits {
+        let digit = s.peek(i)
+        if !is_hex(digit) {
+            fail wrong(s.line, "expected escape sequence of $digits hexadecimal numbers, but found ${shown_char(digit)}")
+        }
+        code = code * 16 + hex_value(digit).to_u64()
+    }
+    if code > 0x10FFFF || code >= 0xD800 && code <= 0xDFFF { fail unreadable() }
+    out.push(std.text.from_scalar(code.to_u32()))
+    s.forward(digits)
+}
+
+priv fn escape(c: u32) -> Option<u32> {
+    let code: u32 = match c {
+        '0' => 0
+        'a' => 7
+        'b' => 8
+        't' => 9
+        9 => 9
+        'n' => 10
+        'v' => 11
+        'f' => 12
+        'r' => 13
+        'e' => 27
+        ' ' => 32
+        '"' => 34
+        '\\' => 92
+        '/' => 47
+        'N' => 0x85
+        '_' => 0xA0
+        'L' => 0x2028
+        'P' => 0x2029
+        _ => { return .None }
+    }
+    .Some(code)
+}
+
+priv fn Scanner.quoted_spaces(mut s: Scanner, mut out: str) fails { Wrong } {
+    let length: u64 = 0
+    while s.peek(length) == ' ' || s.peek(length) == '\t' { length += 1 }
+    let spaces = s.take(length)
+    if s.peek(0) == 0 { fail wrong(s.line, "found unexpected end of stream") }
+    if !is_break(s.peek(0)) {
+        out.push(spaces)
+        return
+    }
+    let first = s.line_break()
+    let breaks = s.quoted_breaks()?
+    push_folded(mut out, first, breaks)
+}
+
+/// One line break is a space, and of several the first one goes.
+priv fn push_folded(mut out: str, first: str, others: str) {
+    if first != "\n" { out.push(first) } else if others.is_empty() { out.push(" ") }
+    out.push(others)
+}
+
+priv fn Scanner.quoted_breaks(mut s: Scanner) -> str fails { Wrong } {
+    let out = ""
+    while true {
+        if s.at_document_mark() { fail wrong(s.line, "found unexpected document separator") }
+        while s.peek(0) == ' ' || s.peek(0) == '\t' { s.forward(1) }
+        if !is_break(s.peek(0)) { return out }
+        out.push(s.line_break())
+    }
+    out
+}
+
+priv fn Scanner.scan_plain(mut s: Scanner) -> Token {
+    let line = s.line
+    let indent = s.indent + 1
+    let in_brackets = s.level > 0
+    let (out, spaces) = ("", "")
+    while s.peek(0) != '#' {
+        let length: u64 = 0
+        while true {
+            let c = s.peek(length)
+            if is_gap(c) || in_brackets && is_one_of(c, ",?[]{}") { break }
+            if c == ':' {
+                let after = s.peek(length + 1)
+                if is_gap(after) || in_brackets && is_one_of(after, ",[]{}") { break }
+            }
+            length += 1
+        }
+        if length == 0 { break }
+        s.allow_name = false
+        out.push(spaces)
+        out.push(s.take(length))
+        spaces = s.plain_spaces()
+        if spaces.is_empty() || !in_brackets && s.column < indent { break }
+    }
+    Token { kind: .Scalar, line, text: out, plain: true }
+}
+
+/// Empty: the text ends here.
+priv fn Scanner.plain_spaces(mut s: Scanner) -> str {
+    let length: u64 = 0
+    while s.peek(length) == ' ' { length += 1 }
+    let spaces = s.take(length)
+    if !is_break(s.peek(0)) { return spaces }
+    let first = s.line_break()
+    s.allow_name = true
+    if s.at_document_mark() { return "" }
+    let breaks = ""
+    while s.peek(0) == ' ' || is_break(s.peek(0)) {
+        if s.peek(0) == ' ' {
+            s.forward(1)
+        } else {
+            breaks.push(s.line_break())
+            if s.at_document_mark() { return "" }
+        }
+    }
+    let out = ""
+    push_folded(mut out, first, breaks)
+    out
+}

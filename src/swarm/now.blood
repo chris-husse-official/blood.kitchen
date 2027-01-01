@@ -1,0 +1,179 @@
+/// What the loop of one project knows between two turns, and what it has started.
+namespace swarm
+
+/// The worktree of CI, for the scheduler.
+const CI: i64 = -1
+/// The key of what waits when a model has to say who wakes up.
+const WAKE: str = "wake"
+
+/// What is going on now.
+struct Active {
+    /// Of its job.
+    number: u64 = 0
+    /// What it was before it started.
+    wait: core.plan.Wait
+    stop: sys.Stop
+    employee: Option<str> = .None
+    /// The number of its agent's run.
+    run: Option<i64> = .None
+    work: Option<i64> = .None
+    /// That a model decides.
+    question: Option<i64> = .None
+    /// The main that an epic is tested with in the project's CI.
+    base: Option<str> = .None
+    /// A task is there as a draft, or will be.
+    draft: bool = false
+    /// Into main.
+    merges: bool = false
+    /// A task that waits, for which it's looked whether that is over.
+    looks_for: Option<i64> = .None
+    /// The provider and the sign-in that it works with.
+    account: Option<(str, str)> = .None
+    /// That account can't be used any more, so it was told to end.
+    halted: bool = false
+}
+
+/// A job that has no thread yet. `facts`: of its agent.
+struct Begin { number: u64, stop: sys.Stop, what: What, facts: Option<run.agent.Facts> = .None }
+
+/// How something that waits is started.
+enum Can {
+    Agent(roles.Kind)
+    Plain(run.Does)
+    /// A task into its epic's branch.
+    Merges(core.Task)
+    Session(chat.SessionWait)
+    Decision(core.LlmQuestion)
+    Wakes
+    GoesOn(core.Halted, run.halting.Paused)
+}
+
+struct Now {
+    number: u64 = 0
+    active: Vec<Active> = []
+    begins: Vec<Begin> = []
+    /// Jobs that go on as long as the loop is there. Nothing waits for them.
+    beside: Vec<(u64, sys.Stop)> = []
+    can: Map<str, Can> = Map.new()
+    /// Tickets that can have branches.
+    left: Set<i64> = Set.new()
+    /// The halted ones that could go on, by their keys.
+    goes_on: Vec<(str, core.Halted, run.halting.Paused)> = []
+    /// What you were told since the start, and the last event that this was about.
+    told: Set<str> = Set.new()
+    told_until: i64 = -1
+    /// The last line about why no news comes.
+    trouble: Option<str> = .None
+    /// The number of the last news of each source.
+    heard: Map<str, i64> = Map.new()
+    /// Tickets for which somebody else's commits have to be dealt with first.
+    theirs: Set<i64> = Set.new()
+    /// Merges that were tried once more after the project was archived.
+    finished: Set<str> = Set.new()
+    /// Those that wait for something, and have a command that says if it's there. And when that was started last.
+    to_look_for: Vec<core.Task> = []
+    looked: Map<i64, i64> = Map.new()
+    /// Approvals that the core didn't take, by the epic.
+    refused: Map<i64, (i64, str, bool)> = Map.new()
+    /// Of each version that was looked at. None: that is wrong.
+    gates: Map<str, Option<run.GatesThere>> = Map.new()
+    /// The last event after which it was looked which agents aren't needed any more.
+    images_until: i64 = -1
+    /// Accounts that something waits for, but that nobody has signed in.
+    lacks: Vec<str> = []
+    halts: bool = false
+    closes: bool = false
+}
+
+fn wait_for(key: str, ticket: i64, epic: Option<i64>, counts: bool) -> core.plan.Wait {
+    core.plan.Wait { key: key.clone(), group: .Ci, role: core.SWARM.clone(), place: 0, ticket, epic, counts }
+}
+
+fn Now.is_active(n: Now, key: str) -> bool { n.active.any { one => one.wait.key == key } }
+
+/// In a thread of its own, once this turn is over.
+fn Now.starts(mut n: Now, move a: Active, move what: What, move facts: Option<run.agent.Facts>) {
+    n.number += 1
+    a.number = n.number
+    n.begins.push(Begin { number: n.number, stop: a.stop, what, facts })
+    n.active.push(a)
+}
+
+/// Goes on beside all that is active.
+fn Now.keeps_doing(mut n: Now, move what: What) needs { sys.Linux } {
+    n.number += 1
+    let stop = sys.Stop.new()
+    n.beside.push((n.number, stop))
+    n.begins.push(Begin { number: n.number, stop, what })
+}
+
+/// The same for what neither the scheduler nor an agent has to do with.
+fn Now.does(mut n: Now, wait: core.plan.Wait, move what: What) needs { sys.Linux } {
+    n.starts(Active { wait: wait.clone(), stop: sys.Stop.new() }, what, .None)
+}
+
+/// Those that work now. One that is being halted doesn't any more.
+fn Now.coders(n: Now) -> i64 {
+    let all = 0
+    for one in n.active { if one.wait.role == core.CODER && one.wait.counts && !one.halted { all += 1 } }
+    all
+}
+
+/// Why the core didn't take it. None: it did.
+fn hands(s: run.Shop, given: core.Input) -> Option<str> needs { sys.Linux, lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    s.desk.ask() { mut o =>
+        let _ = o.hand_in(given) catch {
+            core.NotAllowed { problems } => return Option<str>.Some(core.NotAllowed { problems }.why())
+            _ => ?
+        }
+        .None
+    }?
+}
+
+// ---- what is kept of halted sessions --------------------------------------------------------------------------------
+
+/// None also when what this needs of it isn't there: then the session is lost.
+fn kept(folder: str) -> Option<run.halting.Paused> needs { std.sys.Fs } {
+    let there = run.halting.paused(folder)?
+    let own = there.state.get_view("own")?
+    let _ = folder_in(there)?
+    let is_whole = word(own, "kind").is_some() || (own.get_view("messages").map({ move its => its.is_array() }) ?? false)
+    if is_whole { .Some(there) } else { .None }
+}
+
+fn word(group: std.json.Value, name: str) -> Option<str> {
+    let its = group.get_view(name)?
+    its.as_str()
+}
+
+fn folder_in(paused: run.halting.Paused) -> Option<str> { word(paused.state.get_view("checkout")?, "folder") }
+
+/// What it did for a ticket. None: it was in the chat.
+fn kind_in(paused: run.halting.Paused) -> Option<roles.Kind> {
+    let its = word(paused.state.get_view("own")?, "kind")?
+    roles.kind_named(its)
+}
+
+/// As the scheduler knows it.
+fn worktree_in(paused: run.halting.Paused, epic: i64) -> Option<i64> { worktree_for(kind_in(paused)?, epic) }
+
+fn worktree_for(kind: roles.Kind, epic: i64) -> Option<i64> {
+    if kind.is_in_ci() { .Some(CI) } else if kind.is_without_worktree() { .None } else { .Some(epic) }
+}
+
+/// The folder that nobody else gets, when it's one for those who only read.
+fn reads_in(paused: run.halting.Paused) -> Option<str> {
+    if kind_in(paused) is .Some(kind) && !kind.is_without_worktree() { return .None }
+    folder_in(paused)
+}
+
+/// The worktrees that the halted ones keep.
+fn Now.kept_worktrees(n: Now, s: run.Shop) -> Vec<i64> needs { sys.Linux, lite.Sqlite } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let found: Vec<i64> = []
+    for one in n.goes_on {
+        let .Some(ticket) = one.1.ticket else { continue }
+        let .Some(there) = s.desk.ask({ mut o => o.core.place(ticket)? })? else { continue }
+        if worktree_in(one.2, there.epic) is .Some(its) { found.push(its) }
+    }
+    found
+}

@@ -1,0 +1,538 @@
+/// Other programs: started with exactly what they are given, heard line by line or at the end, and ended with all that they
+/// have started.
+namespace sys
+
+/// `why`: as the system says it. `at_folder`: it's the folder that isn't there, and not the program.
+@derive(Eq, Show)
+pub struct NotStarted { pub why: str, pub at_folder: bool = false, pub is_missing: bool = false }
+
+/// It was given a limit, and was ended then.
+@derive(Copy, Eq, Show)
+pub struct TookTooLong {}
+
+/// Nothing came from it for longer than it may be silent, and it was ended then.
+@derive(Copy, Eq, Show)
+pub struct Silent {}
+
+/// Whoever wanted its answer doesn't any more, and it was ended.
+@derive(Copy, Eq, Show)
+pub struct Stopped {}
+
+pub enum Input {
+    Nothing
+    /// These, and then the end.
+    Bytes(Vec<u8>)
+    /// `Running.tells` and `Running.ends_input`.
+    Open
+    /// An open file, by its number. The caller closes it.
+    From(i32)
+}
+
+@derive(Copy)
+pub enum Output {
+    /// `Running.line`, `Running.done`.
+    Kept
+    Nowhere
+    /// An open file, by its number. The caller closes it.
+    Into(i32)
+    /// Only for the errors: in between the output, in the order in which it comes.
+    WithOutput
+}
+
+/// What it's together with.
+@derive(Copy, Eq)
+pub enum Alone {
+    /// It hears what the swarm hears, such as Ctrl-C.
+    No
+    /// Ctrl-C is for the swarm, which then still has work to save. It can be ended with all that it has started.
+    Group
+    /// The same, and it has no terminal.
+    Session
+}
+
+pub struct Command {
+    /// The program and its words. Without a slash, the program is looked for in the `PATH` of its variables. Words from
+    /// `text_of` arrive as the bytes that they were.
+    pub words: Vec<str>
+    /// All variables that it has.
+    pub variables: Vec<(str, str)>
+    /// Empty: the swarm's own.
+    pub folder: str = ""
+    pub input: Input = .Nothing
+    pub output: Output = .Kept
+    pub errors: Output = .Kept
+    pub alone: Alone = .Group
+    /// Milliseconds that it may take, for `run`.
+    pub limit: Option<u64> = .None
+    /// When it has to be over, by `std.sys.Clock.now`, for `run`.
+    pub until: Option<u64> = .None
+    /// Ends it, for `run`.
+    pub stop: Option<Stop> = .None
+    /// Milliseconds for which nothing may come from it, for `run`: neither output nor anything in the folders `grows`.
+    pub silence: Option<u64> = .None
+    pub grows: Vec<str> = []
+    /// Open files that it has too, by their numbers: a `Lock` is held until both have ended. It gets no others.
+    pub keeps: Vec<i32> = []
+}
+
+pub struct Done {
+    /// Below 0: the signal that ended it.
+    pub code: i32
+    pub out: Vec<u8>
+    pub errors: Vec<u8>
+}
+
+/// What is printed for people, with a sign in place of what is no text.
+pub fn Done.said(d: Done) -> str { std.text.from_utf8_lossy(d.out) }
+
+pub fn Done.said_wrong(d: Done) -> str { std.text.from_utf8_lossy(d.errors) }
+
+pub linear struct Running {
+    pub pid: i32
+    priv input: i32
+    priv output: i32
+    priv errors: i32
+    priv end: i32
+    priv alone: Alone
+    priv out: Vec<u8>
+    priv read: u64 // so many bytes of `out` were given away as lines
+    priv looked: u64 // and up to here there is no end of a line
+    priv err: Vec<u8>
+}
+
+pub shareable service Processes default Started { fn start(c: Command) -> Running fails { NotStarted } }
+
+pub layer Started: Processes needs { Linux } { fn start(c: Command) -> Running fails { NotStarted } { started(c)? } }
+
+pub const INT: i32 = 2 // as Ctrl-C
+pub const TERM: i32 = 15
+pub const KILL: i32 = 9
+/// Of whoever writes to somebody who is gone.
+pub const PIPE: i32 = 13
+const AT_FOLDER: i32 = 100000 // linux.c adds it to an error of the folder
+const ENOENT: i32 = 2
+const EAGAIN: i32 = 11
+const LOOKS_MS: u64 = 200 // until it's looked again whether something came
+const PIECE: u64 = 65536
+
+/// The numbers of the user and the group of this program.
+pub fn user_numbers() -> (i64, i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<i64> = []
+    for line in read_text("/proc/self/status")?.lines() {
+        if line.starts_with("Uid:") || line.starts_with("Gid:") {
+            found.push(std.num.parse_i64(line.split("\t")[1]) ?? fail std.sys.IoError { path: "/proc/self/status", kind: .Other { code: 0 } })
+        }
+    }
+    (found[0], found[1])
+}
+
+/// The name of this machine, or nothing when it can't be read.
+pub fn machine_name() -> str needs { std.sys.Fs } { (read_text("/proc/sys/kernel/hostname") ?? "").trim().clone() }
+
+/// Where the file of this program is.
+pub fn this_program() -> str needs { Linux } fails { std.sys.IoError } { read_link("/proc/self/exe")? }
+
+/// The processes that were started with this value of a variable, or with one that begins so, each with its value.
+/// `besides`: the numbers of those that aren't looked at.
+pub fn with_variable(name: str, value: str, begins: bool, besides: Map<str, bool>) -> Vec<(i32, str)> needs { std.sys.Fs } {
+    let found: Vec<(i32, str)> = []
+    let wanted = std.bytes.of_str("$name=$value")
+    for process in names_in("/proc") ?? [] {
+        if besides.contains(process) { continue }
+        let number = std.num.parse_i64(process) ?? continue
+        // it has ended, or it's somebody else's
+        let all = read("/proc/$process/environ") ?? continue
+        let from = 0u64
+        for i in 0..all.len() {
+            if all[i] != 0 { continue }
+            let one = all.view_of()[from..i]
+            if one.len() >= wanted.len() && one[0..wanted.len()].eq(wanted) && (begins || one.len() == wanted.len()) {
+                found.push((number.to_i32(), text_of(one[name.len() + 1..one.len()])))
+                break
+            }
+            from = i + 1
+        }
+    }
+    found
+}
+
+/// The usual places, for a program that gets no `PATH`.
+const PLACES: str = "/usr/local/bin:/usr/bin:/bin"
+
+/// The value of a variable.
+pub fn variable(variables: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..variables.len() {
+        let one = variables[variables.len() - 1 - i]
+        if one.0 == name { return .Some(one.1.clone()) }
+    }
+    .None
+}
+
+/// Where a program can be, in the order in which it's looked for.
+priv fn places_of(program: str, variables: Vec<(str, str)>) -> Vec<str> {
+    if program.contains("/") { return [program.clone()] }
+    let path = variable(variables, "PATH") ?? PLACES
+    [std.path.join(if folder.is_empty() { "." } else { folder }, program) for folder in path.split(":")]
+}
+
+/// Where this program is, or `.None`: it isn't on the machine.
+pub fn which(program: str, variables: Vec<(str, str)>) -> Option<str> needs { Linux } {
+    for place in places_of(program, variables) {
+        let there = std.path.normalize(place)
+        if real_mode(there) is .Some(mode) && mode & 0o111 != 0 { return .Some(there) }
+    }
+    .None
+}
+
+/// Of a file, also behind a link.
+priv fn real_mode(path: str) -> Option<u32> needs { Linux } {
+    provide { std.mem.Arena } {
+        let mode: u32 = 0
+        let kind = Linux.real_kind(c_path(path) catch { std.sys.IoError { .. } => return .None }, mut mode)
+        if kind == 1 { .Some(mode) } else { .None }
+    }
+}
+
+priv fn started(c: Command) -> Running needs { Linux } fails { NotStarted } {
+    let words = block(c.words)
+    let variables = block(["${one.0}=${one.1}" for one in c.variables])
+    if c.words.is_empty() || words.is_none() || variables.is_none() {
+        fail NotStarted { why: "a word of a command can't have a zero byte" }
+    }
+    let places = block(places_of(c.words[0], c.variables)) ?? []
+    let (in_child, input) = ends(if c.input is .Open | .Bytes(_) { true } else { false }, false)?
+    errdefer shut(in_child, input)
+    let (output, out_child) = ends(if c.output is .Kept { true } else { false }, true)?
+    errdefer shut(output, out_child)
+    let (errors, err_child) = ends(if c.errors is .Kept { true } else { false }, true)?
+    errdefer shut(errors, err_child)
+    let its_input = if c.input is .From(fd) { fd } else { in_child }
+    let its_output = match c.output { .Into(fd) => fd, _ => out_child }
+    let its_errors = match c.errors { .Into(fd) => fd, .WithOutput => its_output, _ => err_child }
+    let alone = match c.alone { .No => 0i32, .Group => 1, .Session => 2 }
+    let pid = -1i32
+    let wrong = 0i32
+    provide { std.mem.Arena } {
+        let folder = c_path(c.folder) catch {
+            std.sys.IoError { path, .. } => fail NotStarted { why: "a path can't have a zero byte: $path", at_folder: true }
+        }
+        let got = try Linux.start(words ?? [], variables ?? [], places, folder, its_input, its_output, its_errors, c.keeps, alone)
+        match got {
+            .Ok(number) => pid = number
+            .Err(std.os.Errno { code }) => wrong = code
+        }
+    }
+    if wrong != 0 {
+        let at_folder = wrong > AT_FOLDER
+        let code = if at_folder { wrong - AT_FOLDER } else { wrong }
+        let what = if at_folder { c.folder.clone() } else { c.words[0].clone() }
+        fail NotStarted { why: "${std.os.Errno { code }.message()}: $what", at_folder, is_missing: code == ENOENT }
+    }
+    shut(in_child, out_child)
+    shut(err_child, -1)
+    let end = Linux.end_of(pid) ?? -1
+    let r = Running { pid, input, output, errors, end, alone: c.alone, out: [], read: 0, looked: 0, err: [] }
+    if c.input is .Bytes(bytes) {
+        // as much as fits. The rest follows as soon as it reads, while its output is read
+        r.tells(bytes) catch { Gone { .. } => return r } // it needs no more of it, and its input is closed
+        r.ends_input()
+    }
+    r
+}
+
+/// A pipe, whose end for the swarm never waits, or -1 for both.
+priv fn ends(wanted: bool, swarm_reads: bool) -> (i32, i32) needs { Linux } fails { NotStarted } {
+    if !wanted { return (-1, -1) }
+    let reads = -1i32
+    let writes = -1i32
+    try {
+        Linux.pipe(mut reads, mut writes)?
+        Linux.never_waits(if swarm_reads { reads } else { writes })?
+        (reads, writes)
+    } catch { std.os.Errno { code } => fail NotStarted { why: std.os.Errno { code }.message() } }
+}
+
+priv fn shut(one: i32, other: i32) needs { Linux } {
+    Linux.close(one)
+    Linux.close(other)
+}
+
+/// Each text with a zero byte after it. `.None`: one of them has such a byte itself.
+priv fn block(texts: Vec<str>) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for text in texts {
+        let bytes = bytes_of(text)
+        if bytes.contains(0) { return .None }
+        out.append_copy(bytes)
+        out.push(0)
+    }
+    .Some(out)
+}
+
+// ---- while it runs --------------------------------------------------------------------------------------------------
+
+/// It reads nothing any more.
+@derive(Copy, Eq, Show)
+pub struct Gone {}
+
+/// All of these bytes go to its input. What it says meanwhile is kept, so that neither waits for the other.
+pub fn Running.tells(mut r: Running, bytes: [u8]) needs { Linux } fails { Gone } {
+    let at = 0u64
+    while at < bytes.len() {
+        if r.input < 0 { fail Gone {} }
+        let more = try { Linux.write(r.input, bytes[at..bytes.len()])? } catch {
+            std.os.Errno { code } => {
+                if code != EAGAIN {
+                    r.ends_input()
+                    fail Gone {}
+                }
+                0
+            }
+        }
+        at += more.to_u64()
+        if at < bytes.len() { r.hear(-1, true, .None) }
+    }
+}
+
+/// The way to its input, for another thread than the one that hears it. Several can tell it something at once.
+pub struct Teller { priv fd: std.sync.Mutex<i32> }
+
+pub fn Running.teller(r: Running) -> Teller needs { Linux } {
+    Teller { fd: std.sync.Mutex.new(if r.input < 0 { -1 } else { Linux.another(r.input) ?? -1 }) }
+}
+
+/// Nobody may hear it any more. Nothing comes between these bytes.
+pub fn Teller.tells(t: Teller, bytes: [u8]) needs { Linux } {
+    t.fd.with { mut fd =>
+        let at = 0u64
+        while fd >= 0 && at < bytes.len() {
+            let code = 0i32
+            let more: i64 = try { Linux.write(fd, bytes[at..bytes.len()])? } catch { std.os.Errno { code: its } => {
+                code = its
+                0
+            } }
+            at += more.to_u64()
+            if code == EAGAIN { waits([], fd, -1) } else if code != 0 {
+                Linux.close(fd)
+                fd = -1
+            }
+        }
+    }
+}
+
+pub fn Teller.close(move t: Teller) needs { Linux } {
+    let Teller { fd } = move t
+    let last = std.sync.Mutex.into_inner(move fd)
+    if last >= 0 { Linux.close(last) }
+}
+
+pub fn Running.ends_input(mut r: Running) needs { Linux } {
+    Linux.close(r.input)
+    r.input = -1
+}
+
+/// Waits until something comes or the time is up, and keeps what came. `ms` below 0: as long as it takes. True: `stop` is
+/// set.
+priv fn Running.hear(mut r: Running, ms: i64, also_input: bool, stop: Option<Stop>) -> bool needs { Linux } {
+    let flag = if stop is .Some(s) { s.flag } else { -1 }
+    let input = if also_input { r.input } else { -1 }
+    // once all that it prints is there, only its end can come
+    let end = if r.output < 0 && r.errors < 0 { r.end } else { -1 }
+    let ready = waits([r.output, r.errors, end, flag], input, ms)
+    if ready & 1 != 0 && !take(r.output, mut r.out) {
+        Linux.close(r.output)
+        r.output = -1
+    }
+    if ready & 2 != 0 && !take(r.errors, mut r.err) {
+        Linux.close(r.errors)
+        r.errors = -1
+    }
+    ready & 8 != 0
+}
+
+/// False: that was the end.
+priv fn take(fd: i32, mut into: Vec<u8>) -> bool needs { Linux } {
+    let piece: Vec<u8> = Vec.filled<u8>(PIECE, 0)
+    let got = try { Linux.read(fd, mut piece)? } catch { std.os.Errno { code } => return code == EAGAIN }
+    piece.truncate(got.to_u64())
+    into.append_copy(piece)
+    got > 0
+}
+
+pub enum Heard {
+    /// Without its end.
+    Line(Vec<u8>)
+    /// The time was up before a whole line was there.
+    Nothing
+    /// It prints nothing more. What it printed last without an end of a line came before as a line.
+    End
+}
+
+/// The next line of its output. `ms` below 0: it waits for one as long as it takes.
+pub fn Running.line(mut r: Running, ms: i64) -> Heard needs { Linux, std.sys.Clock } {
+    let until = std.sys.Clock.now() + std.num.max(ms, 0).to_u64() * 1000000
+    while true {
+        for i in r.looked..r.out.len() {
+            if r.out[i] == '\n' {
+                let line = r.out.view_of()[r.read..i].to_vec()
+                r.read = i + 1
+                r.looked = i + 1
+                r.forget_read()
+                return .Line(line)
+            }
+        }
+        r.looked = r.out.len()
+        if r.output < 0 {
+            if r.read == r.out.len() { return .End }
+            let rest = r.out.view_of()[r.read..r.out.len()].to_vec()
+            r.out.clear()
+            r.read = 0
+            r.looked = 0
+            return .Line(rest)
+        }
+        let now = std.sys.Clock.now()
+        if ms >= 0 && now >= until {
+            // what is there already still counts
+            let before = r.out.len()
+            r.hear(0, false, .None)
+            if r.out.len() == before && r.output >= 0 { return .Nothing }
+        } else {
+            r.hear(if ms < 0 { -1 } else { ms_until(now, until) }, false, .None)
+        }
+    }
+    .End
+}
+
+/// Lines that were given away take no room for long.
+priv fn Running.forget_read(mut r: Running) {
+    if r.read < PIECE || r.read * 2 < r.out.len() { return }
+    r.out = r.out.view_of()[r.read..r.out.len()].to_vec()
+    r.looked -= r.read
+    r.read = 0
+}
+
+/// Rounded up, so that it's never too early.
+priv fn ms_until(now: u64, until: u64) -> i64 { if until <= now { 0 } else { ((until - now + 999999) / 1000000).to_i64() } }
+
+/// Whether it hasn't ended. What it has started can go on after it.
+pub fn Running.runs(r: Running) -> bool needs { Linux } {
+    let ready = 0u32
+    Linux.wait([r.end], -1, 0, mut ready) ?? 0
+    ready == 0
+}
+
+/// To all that it has started.
+pub fn Running.signal(r: Running, number: i32) needs { Linux } { signal(r.pid, r.alone, number) }
+
+priv fn signal(pid: i32, alone: Alone, number: i32) needs { Linux } {
+    let _ = if alone == .No { Linux.signal_one(pid, number) } else { Linux.signal_group(pid, number) }
+}
+
+/// Waits for its end, and for that of all that prints to the same place. Its input is over.
+pub fn Running.done(move r: Running) -> Done needs { Linux } {
+    r.ends_input()
+    while r.output >= 0 || r.errors >= 0 { r.hear(-1, false, .None) }
+    waits([r.end], -1, -1)
+    r.buried()
+}
+
+/// It has at least closed what it prints to, or it was killed.
+priv fn Running.buried(move r: Running) -> Done needs { Linux } {
+    let code = 0i32
+    Linux.ended(r.pid, true, mut code) ?? 0
+    let Running { input, output, errors, end, out, err, read, .. } = move r
+    shut(input, output)
+    shut(errors, end)
+    Done { code, out: if read == 0 { out } else { out.view_of()[read..out.len()].to_vec() }, errors: err }
+}
+
+/// With all that it has started, at once.
+pub fn Running.kill(move r: Running) -> Done needs { Linux } {
+    r.signal(KILL)
+    r.buried()
+}
+
+/// First politely, and after so many milliseconds hard. What it says until then is there.
+pub fn Running.ends(move r: Running, patience: u64) -> Done needs { Linux, std.sys.Clock } {
+    r.ends_input()
+    r.signal(TERM)
+    let until = std.sys.Clock.now() + patience * 1000000
+    while r.runs() || r.output >= 0 || r.errors >= 0 {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        r.hear(ms_until(now, until), false, .None)
+    }
+    r.kill()
+}
+
+/// It goes on by itself, and nobody hears it any more. What the swarm starts is still its own, so this is for a program that
+/// is heard through files.
+pub fn Running.leave(move r: Running) -> i32 needs { Linux } {
+    let Running { pid, input, output, errors, end, .. } = move r
+    shut(input, output)
+    shut(errors, end)
+    pid
+}
+
+// ---- all of it at once ----------------------------------------------------------------------------------------------
+
+/// Runs it to its end. After its limit, or when nobody waits for it any more, it's ended with all that it has started.
+pub fn run(c: Command) -> Done needs { Processes, Linux, std.sys.Clock } fails { NotStarted, TookTooLong, Silent, Stopped } {
+    let until = earlier(c.until, if c.limit is .Some(ms) { .Some(std.sys.Clock.now() + ms * 1000000) } else { .None })
+    let bytes: Vec<u8> = if c.input is .Bytes(all) { all.clone() } else { [] }
+    let open = Command { input: if c.input is .Bytes(_) { .Open } else { c.input.clone() }, ..c.clone() }
+    let r = Processes.start(open)?
+    let at = 0u64
+    let seen = 0u64
+    let since = std.sys.Clock.now()
+    let looks = since
+    while true {
+        if at < bytes.len() && r.input >= 0 {
+            let more = try { Linux.write(r.input, bytes.view_of()[at..bytes.len()])? } catch {
+                std.os.Errno { code } => {
+                    if code != EAGAIN { r.ends_input() } // it needs no more of it
+                    0
+                }
+            }
+            at += more.to_u64()
+        }
+        let tells = at < bytes.len() && r.input >= 0
+        if !tells { r.ends_input() }
+        if !tells && r.output < 0 && r.errors < 0 && !r.runs() { return r.buried() }
+        let now = std.sys.Clock.now()
+        if until is .Some(end) && now >= end {
+            let _ = r.kill()
+            fail TookTooLong {}
+        }
+        let ms = if until is .Some(end) { ms_until(now, end) } else { -1 }
+        if c.silence is .Some(most) {
+            if now >= looks {
+                looks = now + LOOKS_MS * 1000000
+                let there = r.out.len() + r.err.len()
+                for folder in c.grows { there += size_of(folder) }
+                if there != seen {
+                    seen = there
+                    since = now
+                } else if now - since > most * 1000000 {
+                    let _ = r.kill()
+                    fail Silent {}
+                }
+            }
+            let next = ms_until(now, looks)
+            ms = if ms < 0 { next } else { std.num.min(ms, next) }
+        }
+        if r.hear(ms, tells, c.stop) {
+            let _ = r.kill()
+            fail Stopped {}
+        }
+    }
+    r.buried()
+}
+
+priv fn earlier(one: Option<u64>, other: Option<u64>) -> Option<u64> {
+    match (one, other) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
+        (.Some(a), .None) => .Some(a)
+        (.None, b) => b
+    }
+}

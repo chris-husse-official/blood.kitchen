@@ -1,0 +1,225 @@
+/// What the product manager and the dev lead do with `swarm`, beside reviews.
+namespace tests.roles
+
+const PM: str = core.PRODUCT_MANAGER
+const LEAD: str = core.DEV_LEAD
+const NEXT: str = "{\"title\": \"S\", \"text\": \"\", \"rules\": {\"1\": \"R\"}}"
+
+fn two(epic: str, story: str) -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    let _ = w.story(w.epic(tests.play.at(epic)), tests.play.at(story))
+    w
+}
+
+/// Each of these is in there.
+fn has(said: str, wanted: Vec<str>) needs { std.test.Asserts } { for one in wanted { if !said.contains(one) { std.test.assert_eq_str("it is missing", one, said) } } }
+
+@tag("slow")
+test "[R9.2-2] [R9.2-3] protect takes only protected files" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(two("ready", "ready")) { mut b =>
+            let _ = b.hands(.RoomForEpic(core.RoomForEpic { id: "room", ticket: 1 }))?
+            let script = """
+                put more.txt no
+                put docs/design/T2.md a new rule
+                put docs/design/bad
+                protect --message 'A new rule'
+                start now
+                protect more --quick
+                ask owner Well
+                rm more.txt
+                start
+                protect
+                protect --message 'A new rule'
+                protect --message Again
+                start
+                """
+            let said = b.works(PM, 1, script)?
+            assert said[1].contains("- more.txt isn't protected") && !said[1].contains("docs/design")
+            has(said[2], ["- 'now' isn't known here", "docs/design/T2.md", "Commit that with `swarm protect` first"])
+            has(said[3], ["- '--quick' isn't known", "- 'more' isn't known", "- The message is missing", "- more.txt isn't protected"])
+            has(said[4], ["- you changed ", "docs/design/T2.md"])
+            assert said[5].contains("docs/design/bad") && said[6].contains("The message is missing")
+            has(said[7], ["It's committed", "check fails", "bad is there"])
+            assert said[8].contains("nothing changed") && said[9] == "It's started. You're finished, so stop now."
+            let commit = b.all("SELECT sha FROM protected_change")[0].clone()
+            assert b.tip()? == commit && b.m.show(["show", "-s", "--format=%s", commit.clone()]) == "A new rule"
+            assert b.all("SELECT check_failed FROM protected_change")[0].contains("bad is there") && b.state(1) == "in_progress"
+            assert b.all("SELECT role, employee FROM result WHERE kind = 'main_checked'") == ["product_manager|Pam"]
+            let plan = b.works(LEAD, 2, "")?
+            has(plan[0], ["bad is there", "The first task has to make check pass again"])
+        }?
+    }
+}
+
+@tag("slow")
+test "[R4.6-4] an epic that changed starts only after your yes" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(two("ready", "ready")) { mut b =>
+            let _ = b.hands(.RoomForEpic(core.RoomForEpic { id: "room", ticket: 1 }))?
+            let script = """
+                give e.json '{"ticket": 1, "title": "An epic", "text": "Another purpose"}'
+                epic e.json
+                start
+                agreed
+                agreed 'Yes, like that'
+                give n.json '{"title": "Next", "text": "Later", "stories": [$NEXT, $NEXT]}'
+                epic n.json
+                give w.json '{"title": "Next", "text": "", "stories": [{"title": "S", "text": "", "rules": {"1": "R"}, "ticket": 2}]}'
+                epic w.json
+                order 3 1
+                order 1 98 99 x
+                order 3
+                cancel 99
+                cancel 3 'It is not needed'
+                note 99 ' '
+                start
+                """
+            let said = b.works(PM, 1, script)?
+            has(said[2], ["Nothing is handed in yet:\n- you haven't agreed to the current version of epic 1"])
+            assert said[3].contains("Use `swarm agreed") && said[5] == "It's epic 3, with the stories 4 and 5. The owner is asked to agree to it."
+            assert said[6].contains("- stories[0].ticket: ")
+            has(said[8], ["- 'x' isn't the number of an epic", "- ticket 98 isn't an epic", "- ticket 99 isn't an epic"])
+            assert said[9].contains("swarm order <epic> <epic>")
+            has(said[10], ["- the reason is missing", "- there is no ticket 99"])
+            has(said[12], ["- the text is missing", "- there is no ticket 99 in your epic"])
+            assert b.state(1) == "in_progress" && b.state(3) == "cancelled"
+            assert b.all("SELECT text FROM version WHERE ticket = 1 ORDER BY number DESC LIMIT 1") == ["Another purpose"]
+            assert b.all("SELECT new_order FROM reorder ORDER BY id DESC LIMIT 1") == ["[3, 1]"]
+        }?
+    }
+}
+
+@tag("slow")
+test "[R4.6-2] when something is open, you're asked, and the epic waits" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(two("ready", "ready")) { mut b =>
+            let _ = b.hands(.RoomForEpic(core.RoomForEpic { id: "room", ticket: 1 }))?
+            let said = b.works(PM, 1, "ask\nask me\nask product_manager Why\nask owner 'Main has a cart already. Still?'")?
+            for i in 1..4 { assert said[i].contains("Use `swarm ask <role>") }
+            assert said[4] == "The question is asked. You're finished, so stop now." && b.state(1) == "blocked"
+        }?
+    }
+}
+
+@tag("slow")
+test "a story is planned" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(two("in_progress", "in_progress")) { mut b =>
+            let script = """
+                plan
+                give p.json '{"tasks": [{"title": "Build", "text": "Build it", "covers": [8]}]}'
+                plan p.json
+                give p.json '{"tasks": [{"title": "Build", "text": "Build it", "covers": [1]}, {"title": "More", "text": "", "covers": [1], "after": [0]}]}'
+                plan p.json
+                """
+            let said = b.works(LEAD, 2, script)?
+            assert said[0].contains("Plan story 2") && said[1].contains("Use `swarm plan <file>`")
+            assert said[2].contains("Build: story 2 has no rules 8") || said[2].contains("Build: story 2 has no rule 8")
+            assert said[3].contains("It's planned") || said[3].contains("handed in")
+            assert b.all("SELECT id, level FROM ticket WHERE id > 2 ORDER BY id") == ["3|task", "4|task"]
+        }?
+    }
+}
+
+/// Task 3 is with the coder, who asks this.
+priv fn asks_first(mut b: Bench, text: str) needs { Needed, std.test.Asserts } fails { repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let said = b.works(core.CODER, 3, "ask coder Why\nask $text")?
+    assert said[1].contains("Use `swarm ask <role>") && said[2].starts_with("The question is asked.") && b.state(3) == "blocked"
+}
+
+@tag("slow")
+test "the dev lead changes the plan with its answer" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(tests.play.a_task(tests.play.at(""))) { mut b =>
+            asks_first(mut b, "dev_lead 'What now?'")?
+            let task = "{\"title\": \"A better plan\", \"text\": \"Do\", \"covers\": [1]}"
+            let script = """
+                plan x
+                answer
+                give p.json '{"tasks": [{"title": "Better", "text": "", "covers": [8, 9]}]}'
+                answer --plan p.json
+                give p.json '{"tasks": [$task, $task]}'
+                answer --plan p.json --quick
+                give p.json '{"tasks": [$task]}'
+                answer 'Do this' --plan=p.json
+                """
+            let said = b.works(LEAD, 3, script)?
+            assert said[1].starts_with("That isn't for this request: plan. ") && said[2].contains("Use `swarm answer ")
+            has(said[3], ["- the answer is missing", "- Better: story 2 has no rules 8, 9", "- no task covers rule 1 any more"])
+            has(said[4], ["- the answer is missing", "- '--quick' isn't known here", "the plan of a task that goes on has exactly"])
+            assert said[5] == "It's answered. You're finished, so stop now."
+            has(b.works(core.CODER, 3, "")?[0], ["# Task 3: A better plan", "The dev_lead answered: Do this"])
+        }?
+    }
+}
+
+@tag("slow")
+test "the dev lead replaces a task" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(tests.play.a_task(tests.play.at(""))) { mut b =>
+            asks_first(mut b, "dev_lead 'It is too big'")?
+            let part = "{\"title\": \"Part\", \"text\": \"\", \"covers\": [1]}"
+            let said = b.works(LEAD, 3, "give r.json '{\"text\": \"Too big\", \"tasks\": []}'\nreplace r.json\ngive r.json '{\"text\": \"Too big\", \"tasks\": [$part, $part]}'\nreplace r.json")?
+            assert said[1].contains("another task has to take over") && b.state(3) == "cancelled"
+            assert b.all("SELECT id FROM ticket WHERE id > 3 ORDER BY id") == ["4", "5"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a question is passed on but not back" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        benched(tests.play.a_task(tests.play.at(""))) { mut b =>
+            asks_first(mut b, "qa_lead 'How is it tested?'")?
+            let tester = b.works(core.QA_LEAD, 3, "pass qa_lead Well\npass dev-lead 'It is about the code'")?
+            assert tester[1].contains("Use `swarm pass <role>") && tester[2] == "It's passed on. You're finished, so stop now."
+            let lead = b.works(LEAD, 3, "pass qa_lead 'No, yours'\nanswer 'With a test'")?
+            assert lead[1].contains("the qa_lead has passed this question on") && lead[2].starts_with("It's answered")
+            assert b.all("SELECT text FROM result WHERE kind = 'reply'") == ["With a test"]
+        }?
+    }
+}
+
+@tag("slow")
+test "[R4.2-7] [R9.2-3] a story changes in the review after agreed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        let w = tests.constraints.World.new()
+        let _ = w.task(w.story(w.epic(tests.play.at("product_review")), tests.play.at("product_review")), tests.play.at("done"))
+        benched(w) { mut b =>
+            let story = "{\"ticket\": 2, \"title\": \"A story\", \"text\": \"What it does\", \"rules\": {\"1\": \"It works\", \"2\": \"It is blue\"}}"
+            let script = """
+                give f.json '{"findings": [{"what": "w", "place": "p", "fix": "f", "ticket": 3, "needs_plan": true}]}'
+                put docs/design/T2.md blue
+                give e.json '{"ticket": 1, "title": "An epic", "text": "What it is for", "stories": [$story]}'
+                epic e.json
+                review --findings f.json
+                give f.json '{"findings": [{}]}'
+                review more --findings f.json --text No
+                agreed 'Make it blue'
+                protect --message 'It is blue'
+                review --text Fine
+                """
+            let said = b.works(PM, 1, script)?
+            has(said[2], ["- the text is missing", "- you changed docs/design/T2.md. ", "- findings[0].needs_plan: only the QA lead", "- findings[0].ticket: a finding can't be on ticket 3", "- you haven't agreed to the current version of ", "Use `swarm review "])
+            has(said[3], ["- 'more' isn't known", "- findings[0].what: is missing", "- you changed docs/", "- you haven't agreed"])
+            assert said[5] == "It's committed." && said[6] == "It's reviewed. You're finished, so stop now."
+            assert b.all("SELECT DISTINCT ticket, what, place FROM finding WHERE ticket = 2") == ["2|It was changed in the review|its text"]
+            has(b.works(LEAD, 2, "")?[0], ["- Rule 2: It is blue", "It was changed in the review"])
+            assert b.all("SELECT sha FROM result WHERE kind = 'review' AND role = 'product_manager' ORDER BY id DESC LIMIT 1") == b.all("SELECT sha FROM protected_change")
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.2-3] a failed check in the review needs a finding" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        let w = tests.constraints.World.new()
+        let _ = w.task(w.story(w.epic(tests.play.at("product_review")), tests.play.at("product_review")), tests.play.at("done"))
+        benched(w) { mut b =>
+            let said = b.works(PM, 1, "put docs/design/bad\nleaves\nprotect --message 'A new rule'\nreview --text Fine")?
+            has(said[1], ["It's committed. But check fails with it", "bad is there", "These files changed while check ran:\n- left-over", "A coder puts that right only when your review has a finding for it, so hand one in"])
+            assert !b.m.files(b.all("SELECT sha FROM protected_change")[0]).contains("left-over")
+        }?
+    }
+}

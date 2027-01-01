@@ -1,0 +1,110 @@
+/// An agent at work in its container, as ACPX starts it there: what it says, what it asks the swarm, and its end.
+///
+/// The program beside the agent (src/inside/agent.blood) passes on each of its lines, asks for its request, and says when
+/// its turn has ended. Everything else that it asks is a command of the agent.
+namespace run
+
+pub const INSIDE: str = "/opt/swarm/inside"
+/// A container's own folder, which the swarm reads and writes too.
+pub const LIVES: str = "/run/swarm"
+
+/// The facts of a run of an employee: what `Request`, its part and its record are made from.
+pub struct RunFacts {
+    pub number: i64
+    pub employee: projects.settings.Employee
+    pub account: Account
+    /// Of its record.
+    pub file: str
+    /// How the last run for this ticket ended, if nothing was handed in.
+    pub before: Option<str> = .None
+}
+
+/// How an agent is started. What it's asked, it asks for itself.
+pub struct Request {
+    /// Of its job.
+    pub name: str
+    pub account: Account
+    /// Where it begins.
+    pub folder: str
+    pub variables: Vec<(str, str)> = []
+    /// Its session is in its home already, and goes on.
+    pub goes_on: bool = false
+    /// Where the agent's command `swarm` reaches the program beside it. Each request at the same time has its own.
+    pub socket: str = "/run/swarm/socket"
+}
+
+pub enum Event {
+    /// Something was said. `Session.cost` and `Session.trouble` know what of it matters.
+    Said(std.json.Value)
+    /// It wants an answer: `Session.answers`.
+    Asked(run.channel.Asked)
+    Nothing
+    /// It said nothing more, and its program has ended or was ended: `Session.ended` has the code.
+    Ended
+}
+
+pub linear struct Session {
+    priv running: Running
+    priv provider: projects.providers.Provider
+    pub record: run.record.Record
+    /// What it has cost until now, in US dollars.
+    pub cost: Option<f64>
+    /// What was last wrong with its account.
+    pub trouble: Option<projects.providers.Trouble>
+    /// It has said something about its work.
+    pub worked: bool
+    /// It began a new session, whether it should go on or not.
+    pub began_new: bool
+}
+
+/// The variable that says that the session is there already.
+pub const GOES_ON: str = "SWARM_GOES_ON"
+
+pub fn Request.job(r: Request) -> Job {
+    let (provider, model) = (r.account.provider.clone(), r.account.model.clone())
+    let words: Vec<str> = [INSIDE.clone(), "agent", model.effort.clone() ?? ""]
+    words.append_cloned(provider.agent(model))
+    let variables = r.variables.clone()
+    variables.push(("SWARM_SOCKET", r.socket.clone()))
+    if r.goes_on { variables.push((GOES_ON.clone(), "1")) }
+    let secrets: Vec<(str, str)> = [(provider.secret_variable.clone(), r.account.secret.clone())]
+    Job { name: r.name.clone(), command: words, folder: r.folder.clone(), variables, secrets, says: .Channel }
+}
+
+pub fn Session.start(container: Container, r: Request, record: run.record.Record) -> Session needs { Docker, sys.Linux, std.sys.Fs } fails { ContainersFailed } {
+    let running = Docker.start(container, r.job())?
+    Session { running, provider: r.account.provider.clone(), record: record.clone(), cost: .None, trouble: .None, worked: false, began_new: false }
+}
+
+/// What comes next. `ms` below 0: it waits as long as it takes.
+pub fn Session.next(mut s: Session, ms: i64) -> Event needs { sys.Linux, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    match s.running.line(ms) {
+        .Nothing => .Nothing
+        .End => .Ended
+        .Line(line) => match run.channel.read(line) {
+            .Asked(one) => .Asked(one)
+            .Line(text) | .Other(text) => .Said(s.heard(text)?)
+        }
+    }
+}
+
+priv fn Session.heard(mut s: Session, line: str) -> std.json.Value needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(message) = s.record.heard(line)? else { return .Null }
+    if projects.providers.trouble(message) is .Some(one) { s.trouble = .Some(one.clone()) }
+    if run.record.cost_of(message) is .Some(amount) && amount != 0.0 { s.cost = .Some(amount) }
+    let method = run.record.word(message, "method")
+    if method == "session/new" { s.began_new = true }
+    if method == "session/update" { s.worked = true }
+    message
+}
+
+pub fn Session.answers(mut s: Session, to: i64, reply: run.channel.Reply) needs { sys.Linux } { s.running.tells(reply.line(to)) }
+
+/// For another thread than the one that asks what comes next.
+pub fn Session.teller(s: Session) -> sys.Teller needs { sys.Linux } { s.running.teller() }
+
+/// Ends it, or what is left of it. Gives back its exit code.
+pub fn Session.end(move s: Session) -> i32 needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
+    let Session { running, .. } = move s
+    running.kill()
+}

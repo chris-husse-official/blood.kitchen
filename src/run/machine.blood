@@ -1,0 +1,68 @@
+/// Runs a job on the machine itself, as your user: the whole suite, and what the CI agent wants to try.
+///
+/// All that a job starts has its mark, also what leaves its process group. So it can all be ended, by the next start too.
+namespace run.machine
+
+/// The variable with the mark.
+pub const MARK: str = "SWARM_CAFE_JOB"
+const PAUSE_MS: i64 = 10 // until what was killed is looked for again
+const STOP: i32 = 19
+
+/// What a project's commands get of the swarm's own environment: no sign-in.
+pub fn environment(given: Vec<(str, str)>, providers: Vec<projects.providers.Provider>) -> Vec<(str, str)> {
+    given.filter { one => one.0 != "VIRTUAL_ENV" && !(providers.any { it => it.secret_variable == one.0 }) }
+}
+
+/// Whose jobs these are, and the environment of every one: `environment`. The folder is what tells it from one with the
+/// same name somewhere else, such as in a test. What a namespace cleans is that of all its projects, since their folders
+/// are in its own.
+pub struct Machine { pub folder: str, pub base: Vec<(str, str)> }
+
+/// Like `Docker.start`, but it sees the whole machine. It never gets a sign-in.
+pub fn Machine.start(m: Machine, job: run.Job) -> run.Running needs { sys.Processes, sys.Linux, std.sys.Fs } fails { run.ContainersFailed } {
+    let mark = "${m.folder}/${job.name}"
+    let variables = with(with(m.base, job.variables), [(MARK.clone(), mark.clone())])
+    run.started(job.command, variables, job.folder, .Here(mark), job) catch {
+        sys.NotStarted { why, .. } => fail run.ContainersFailed { why: "${job.name} can't be started on this machine: $why" }
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "${job.name} can't be started on this machine: $path: $kind" }
+    }
+}
+
+/// The later ones count.
+pub fn with(variables: Vec<(str, str)>, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all = variables.filter { one => !(more.any { other => other.0 == one.0 }) }
+    all.append_cloned(more)
+    all
+}
+
+/// Ends every job of this folder and of those in it, and says which there were.
+pub fn Machine.clean(m: Machine) -> Vec<str> needs { sys.Linux, std.sys.Fs } {
+    let ended = [one[m.folder.len() + 1..one.len()].clone() for one in end_marked("${m.folder}/", true)]
+    ended.sort()
+    ended
+}
+
+/// All processes with this mark, or whose mark begins so. Until none is left, since one that is just being started is only
+/// found the next time. Gives back the marks. `besides`: the numbers of processes that can't be any of them, which aren't
+/// looked at.
+pub fn end_marked(mark: str, begins: bool, besides: Map<str, bool> = Map.new()) -> Vec<str> needs { sys.Linux, std.sys.Fs } {
+    let ended: Vec<str> = []
+    while true {
+        let there = marked(mark, begins, besides)
+        if there.is_empty() { return ended }
+        for one in there { if !ended.contains(one.1) { ended.push(one.1.clone()) } }
+        kill([one.0 for one in there])
+        run.rests(PAUSE_MS)
+    }
+    ended
+}
+
+/// All are halted first. Else one could still see that another is gone, and report that as its result.
+pub fn kill(processes: Vec<i32>) needs { sys.Linux } {
+    for sent in [STOP, sys.KILL] { for one in processes { sys.Linux.signal_one(one, sent) } }
+}
+
+/// The processes with this mark, or whose mark begins so, each with its mark.
+pub fn marked(mark: str, begins: bool, besides: Map<str, bool> = Map.new()) -> Vec<(i32, str)> needs { std.sys.Fs } {
+    sys.with_variable(MARK, mark, begins, besides)
+}

@@ -1,0 +1,176 @@
+/// Tells you when a service can't be reached, once for all projects that use it, and once when that is over.
+namespace projects.outages
+
+const AWAY: i64 = 10 * 60 * 1000000000 // ns that a service can be away before you're told
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Away, SignIn }
+
+priv fn Kind.word(k: Kind) -> str {
+    match k {
+        .Away => "away"
+        .SignIn => "sign-in"
+    }
+}
+
+/// What a service said when it was asked. `Yes`: it has answered, also when that was no.
+pub enum Said {
+    Yes
+    Away(str)
+    SignIn(str)
+    /// The file with all sign-ins is damaged. You're told that apart, once.
+    Damaged(str)
+}
+
+@derive(Eq, Show)
+pub struct Outage {
+    pub kind: Kind
+    /// What the last try said.
+    pub text: str
+    pub since: std.time.Timestamp
+    /// When it was tried last.
+    pub last: std.time.Timestamp
+    /// What can't be reached, when that isn't the project's service.
+    pub service: Option<str>
+    pub of_all: bool = false
+}
+
+/// The one that has gone on for longest, tried last when any of them was. One that says something about its service comes
+/// before those that don't. None: there are none.
+priv fn as_one(all: Vec<Outage>) -> Option<Outage> {
+    let found: Option<Outage> = .None
+    let last: i64 = 0
+    for one in all {
+        if one.last.ns > last { last = one.last.ns }
+        let is_first = if found is .Some(its) {
+            if its.of_all == one.of_all { one.since.ns < its.since.ns } else { its.of_all }
+        } else {
+            true
+        }
+        if is_first { found = .Some(one.clone()) }
+    }
+    let .Some(its) = found else { return .None }
+    .Some(Outage { last: std.time.Timestamp { ns: last }, ..its })
+}
+
+/// What was noticed with everything that a project's service was asked.
+pub struct Contact {
+    /// By what was asked, which can fail alone: `api` and `git`, with the name of each repository.
+    outages: Vec<(str, Outage)> = []
+    /// The services that did, since the start of the swarm.
+    answers: Vec<Option<str>> = []
+}
+
+/// `service`: what was asked, unless it's the project's own.
+pub fn Contact.noted(mut c: Contact, way: str, said: Said, service: Option<str>, now: std.time.Timestamp) {
+    let before = c.outages.find { one => one.0 == way }
+    c.outages.retain { one => one.0 != way }
+    let (kind, text, of_all): (Kind, str, bool) = match said {
+        .Yes => {
+            if !c.answers.contains(service) { c.answers.push(service.clone()) }
+            return
+        }
+        .Away(text) => (.Away, text.clone(), false)
+        .SignIn(text) => (.SignIn, text.clone(), false)
+        .Damaged(text) => (.SignIn, text.clone(), true)
+    }
+    let since = if before is .Some(one) && one.1.kind == kind { one.1.since } else { now }
+    c.outages.push((way.clone(), Outage { kind, text, since, last: now, service: service.clone(), of_all }))
+}
+
+/// Whether it has since the start of the swarm. None: the project's service.
+pub fn Contact.answered(c: Contact, service: Option<str>) -> bool { c.answers.contains(service) }
+
+/// One for each service and kind.
+pub fn Contact.all(c: Contact) -> Vec<Outage> {
+    let found: Vec<Outage> = []
+    for one in c.outages {
+        let (kind, service) = (one.1.kind, one.1.service.clone())
+        if (found.any { its => its.kind == kind && its.service == service }) { continue }
+        if c.of_kind(kind, .Some(service)) is .Some(its) { found.push(its) }
+    }
+    found
+}
+
+/// The one that has gone on for longest. `service`: only of this one, where None is the project's own.
+pub fn Contact.of_kind(c: Contact, kind: Kind, service: Option<Option<str>>) -> Option<Outage> {
+    let all: Vec<Outage> = []
+    for one in c.outages {
+        let is_its = if service is .Some(its) { one.1.service == its } else { true }
+        if one.1.kind == kind && is_its { all.push(one.1.clone()) }
+    }
+    as_one(all)
+}
+
+/// What a project knows about the services that it uses. `name`: of its own, which `Contact` has no name for.
+pub struct Reached { pub contact: Contact, pub name: str }
+
+/// `told`: the key of each outage that you know and that isn't over, also from before.
+pub struct Outages { told: Vec<(Kind, str, str)> }
+
+pub fn Outages.of(shared: store.Store) -> Outages needs { lite.Sqlite } fails { lite.Refused } {
+    let told: Vec<(Kind, str, str)> = []
+    for one in store.swarm.outages(shared.db)? {
+        let key = one.0.clone()
+        for kind in [Kind.Away, Kind.SignIn] {
+            let begins = "outage ${kind.word()} of "
+            if !key.starts_with(begins) { continue }
+            let parts = std.text.rsplit_once(key[begins.len()..key.len()].clone(), " since ") ?? continue
+            told.retain { its => its.0 != kind || its.1 != parts.before }
+            told.push((kind, parts.before.clone(), key.clone()))
+        }
+    }
+    Outages { told }
+}
+
+/// At a sign-in that doesn't work you're told at once, and of the rest once it has lasted. That the file with the
+/// sign-ins is damaged, the accounts tell you. Gives back what has to be said here.
+pub fn Outages.look(mut o: Outages, shared: store.Store, projects: Vec<Reached>, now: std.time.Timestamp) -> Vec<str> needs {
+    lite.Sqlite
+    std.sys.Clock
+} fails { lite.Refused } {
+    let found: Vec<(Kind, str, Vec<Outage>)> = []
+    for one in projects {
+        for its in one.contact.all() {
+            let name = if its.service is .Some(other) { other.clone() } else { one.name.clone() }
+            let is_new = true
+            for i in 0..found.len() {
+                if found[i].0 == its.kind && found[i].1 == name {
+                    found[i].2.push(its.clone())
+                    is_new = false
+                }
+            }
+            if is_new { found.push((its.kind, name, [its.clone()])) }
+        }
+    }
+    let lines: Vec<str> = []
+    for one in found {
+        let (kind, name) = (one.0, one.1.clone())
+        let .Some(there) = as_one(one.2) else { continue }
+        let is_known = o.told.any { its => its.0 == kind && its.1 == name }
+        if there.of_all || is_known || kind == .Away && there.last.ns - there.since.ns < AWAY { continue }
+        let key = "outage ${kind.word()} of $name since ${store.times.text(there.since)}"
+        tell(shared, key, about(name, there, now), now, mut lines)?
+        o.told.push((kind, name, key))
+    }
+    for one in o.told.clone() {
+        let (kind, name, key) = (one.0, one.1.clone(), one.2.clone())
+        let answered = projects.any { its => its.contact.answered(if its.name == name { .None } else { .Some(name.clone()) }) }
+        if !answered || (found.any { its => its.1 == name }) { continue }
+        let what = if kind == .Away { "$name can be reached again" } else { "The sign-in for $name works again" }
+        tell(shared, "over $key", "$what, so everything goes on.", now, mut lines)?
+        o.told.retain { its => its.2 != key }
+    }
+    lines
+}
+
+priv fn about(name: str, there: Outage, now: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let waits = "Until then no new epic starts, and none is merged. What has started is still built"
+    if there.kind == .SignIn { return "The sign-in for $name doesn't work: ${there.text}. $waits. Afterwards it goes on by itself." }
+    "$name can't be reached since ${projects.times.shown(there.since, now)}. $waits. The swarm tries it again by itself."
+}
+
+priv fn tell(shared: store.Store, key: str, text: str, now: std.time.Timestamp, mut lines: Vec<str>) needs { lite.Sqlite } fails { lite.Refused } {
+    let is_new = shared.transaction() { db => store.swarm.tell(db, key, text, store.times.text(now))? }?
+    if is_new { lines.push("for you: $text") }
+}

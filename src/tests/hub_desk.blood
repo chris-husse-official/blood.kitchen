@@ -1,0 +1,134 @@
+/// You at your computer, as the sign-in sees you: the file with the sign-ins, GitHub's command `gh`, and the browser.
+namespace tests.hub_desk
+
+const PORT: u16 = 4711
+
+/// What you do in the browser.
+pub enum Click {
+    Goes(str)
+    /// GitHub sends the browser back with this code, and the state that was in the form last.
+    Comes(str)
+    /// You install the app, and GitHub sends the browser back.
+    Installs
+}
+
+pub struct Desk {
+    pub sign_ins: Vec<(str, str)> = []
+    pub damaged: bool = false
+    /// None: `gh` isn't there. Empty: it isn't signed in.
+    pub gh: Option<str> = .None
+    /// The token that signing in with `gh` gives. Empty: you don't agree.
+    pub agrees: str = ""
+    pub ran: Vec<str> = []
+    pub clicks: Vec<Click> = []
+    pub pages: Vec<hub.login.Page> = []
+    pub state: str = ""
+}
+
+pub shareable service Held {
+    fn take() -> Desk
+    fn put(move d: Desk) -> ()
+}
+
+pub layer Held.Here: Held {
+    let held: std.sync.Mutex<Option<Desk>> = std.sync.Mutex.new(Option.Some(Desk {}))
+    fn take() -> Desk { held.with { mut h => h.take() }.unwrap_or(Desk {}) }
+    fn put(move d: Desk) -> () { put_back(held, move d) }
+}
+
+priv fn put_back(held: std.sync.Mutex<Option<Desk>>, move d: Desk) { held.with { mut h => h = .Some(move d) } }
+
+pub fn desk<T>(work: (mut Desk) -> T) -> T needs { Held } {
+    let d = Held.take()
+    let out = work(mut d)
+    Held.put(move d)
+    out
+}
+
+// ---- the sign-ins ---------------------------------------------------------------------------------------------------
+
+pub layer hub.token.SignIns.Desk: hub.token.SignIns needs { Held } {
+    fn all() -> Vec<(str, str)> fails { hub.Failed } { all_of()? }
+    fn save(name: str, secret: str) -> () fails { hub.Failed } { save(name, secret) }
+    fn option() -> str { " --namespace shop" }
+}
+
+priv fn all_of() -> Vec<(str, str)> needs { Held } fails { hub.Failed } {
+    let damaged = desk() { mut d => d.damaged }
+    if damaged { fail .SignInRefused { why: "the file is damaged", fix: .None, how: .AllDamaged } }
+    desk() { mut d => d.sign_ins.clone() }
+}
+
+/// The one that was saved last is the last one.
+pub fn save(name: str, secret: str) needs { Held } {
+    desk() { mut d =>
+        d.sign_ins.retain { one => one.0 != name }
+        d.sign_ins.push((name.clone(), secret.clone()))
+    }
+}
+
+pub fn names() -> Vec<str> needs { Held } { desk() { mut d => [one.0.clone() for one in d.sign_ins] } }
+
+/// Empty: there is none.
+pub fn saved(name: str) -> str needs { Held } {
+    desk() { mut d =>
+        for one in d.sign_ins { if one.0 == name { return one.1.clone() } }
+        ""
+    }
+}
+
+// ---- `gh` -----------------------------------------------------------------------------------------------------------
+
+pub layer hub.token.Gh.Desk: hub.token.Gh needs { Held } {
+    fn token() -> str fails { hub.token.NoGh } { runs("auth token")? }
+    fn login() -> bool fails { hub.token.NoGh } { runs("auth login")? != "" }
+}
+
+priv fn runs(what: str) -> str needs { Held } fails { hub.token.NoGh } {
+    let said = desk() { mut d =>
+        d.ran.push(what.clone())
+        if what == "auth login" && d.gh.is_some() { d.gh = .Some(d.agrees.clone()) }
+        d.gh.clone()
+    }
+    let .Some(token) = said else { fail hub.token.NoGh {} }
+    token
+}
+
+// ---- the browser ----------------------------------------------------------------------------------------------------
+
+/// Nobody waits: when you do nothing more, the time is over at once.
+pub layer hub.login.Browser.Desk: hub.login.Browser needs { Held, tests.hub_fake.Held, std.sys.Clock.TestControl } {
+    fn port() -> u16 { PORT }
+    fn next(within_ns: u64) -> Option<hub.login.Visit> { clicked(within_ns) }
+    fn answer(_: u64, given: hub.login.Page) -> () { looks_at(given) }
+}
+
+priv fn clicked(within_ns: u64) -> Option<hub.login.Visit> needs { Held, tests.hub_fake.Held, std.sys.Clock.TestControl } {
+    let next = desk() { mut d => if d.clicks.is_empty() { Option.None } else { Option.Some(d.clicks.remove(0) catch { std.NotFound => Click.Installs }) } }
+    let .Some(click) = next else {
+        std.sys.Clock.TestControl.advance(std.time.nanos(within_ns))
+        return .None
+    }
+    let url = match click {
+        .Goes(there) => there.clone()
+        .Comes(code) => "/created?code=$code&state=${desk() { mut d => d.state.clone() }}"
+        .Installs => {
+            tests.hub_fake.tell() { mut f => f.installed = true }
+            "/installed?installation_id=9"
+        }
+    }
+    .Some(hub.login.Visit { id: 1, url })
+}
+
+priv fn looks_at(page: hub.login.Page) needs { Held } {
+    desk() { mut d =>
+        d.pages.push(page.clone())
+        if page.text.contains("?state=") { d.state = between(page.text, "?state=", "\"") }
+    }
+}
+
+/// What is between these two, or nothing.
+pub fn between(text: str, before: str, after: str) -> str {
+    let parts = std.text.splitn(text, before, 2)
+    if parts.len() < 2 { "" } else { std.text.splitn(parts[1], after, 2)[0].clone() }
+}

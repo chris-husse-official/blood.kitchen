@@ -1,0 +1,243 @@
+/// The release of an epic that changes two repositories: `api`, which is somewhere else, and `web`, which needs it and can be
+/// on GitHub.
+namespace tests.shops
+
+priv fn two() -> How { How { two: true, on_github: true } }
+
+/// Each has it once.
+priv fn There.are_merged_once(t: There, epic: i64) needs { Needed, std.test.Asserts } {
+    same("failures", t.all("SELECT text FROM result WHERE kind = 'failure'"), [])
+    if t.state(epic) != "done" { same("what was said", t.said(), []) }
+    for project in [t.api.clone(), t.project.clone()] { assert project.git(["show", "main:one"]) == "one" }
+    same("merged", t.merged(), ["api", "web"])
+    same("the epics in web", t.landed(), ["$epic"])
+    same("the merges that are left", t.all("SELECT id FROM outbox WHERE kind = 'merge' AND sent_at IS NULL"), [])
+    let open = t.shop.desk.ask({ mut o => o.core.open_work()? }) ?? []
+    assert open.is_empty()
+}
+
+@tag("slow")
+test "[R7.4-10] both are merged" {
+    provide { Ground } {
+        for (on_github, both_there) in [(true, false), (false, false), (true, true), (false, true)] {
+            opened(How { on_github, both_there, ..two() }, two_in_ci(1)) { mut t =>
+                t.both_built(1, "one")?
+                t.until_done(1)?
+                t.are_merged_once(1)
+                same("verify", t.gates(1, "verify"), ["1"])
+                assert !t.moves(1).contains("main-moved")
+                for (name, is_there) in [("web", on_github), ("api", both_there)] {
+                    if is_there { assert tests.hub_fake.tell_of(name) { mut f => f.requests.len() == 1 && f.requests[0].merged_as.is_some() } }
+                }
+                tests.hub_fake.tell() { mut f => f.requests = [] }
+            }?
+            tests.hub_fake.tell() { mut f => f.forgets_others() }
+        }
+    }
+}
+
+@tag("slow")
+test "[R7.4-10] pull requests link to each other" {
+    provide { Ground } {
+        opened(How { both_there: true, ..two() }, two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            t.until_done(1)?
+            t.are_merged_once(1)
+            for (name, other) in [("api", "acme/shop#1"), ("web", "acme/api#1")] {
+                let text = tests.hub_fake.tell_of(name) { mut f => f.requests[0].text.clone() }
+                assert text.ends_with("This belongs together with $other.")
+            }
+        }?
+    }
+}
+
+/// It passes once, on this machine and for both together.
+@tag("slow")
+test "[R7.3-1] nothing is pushed before the suite has passed" {
+    provide { Ground } {
+        opened(How { verify: "echo runs; test -e one && test -e ../web/one && test ! -e ../web/broken", ..two() }, two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            t.until_done(1)?
+            t.are_merged_once(1)
+            let points = t.points()
+            let (pushed, runs) = (points.len(), 0u64)
+            for i in 0..points.len() {
+                if points[i] == "pushed" && pushed == points.len() { pushed = i }
+                if points[i] == "gate runs" { runs = i }
+            }
+            assert runs > 0 && runs < pushed && pushed < points.len()
+            same("verify", t.gates(1, "verify"), ["1"])
+        }?
+    }
+}
+
+/// That is no finding. It runs again once `api` is merged, and then it has to pass.
+@tag("slow")
+test "a dependent's CI is red until its turn" {
+    provide { Ground } {
+        for passes in [true, false] {
+            opened(two(), two_in_ci(1)) { mut t =>
+                tests.hub_fake.tell() { mut f => f.passes = .None }
+                t.both_built(1, "one")?
+                t.until_open()?
+                t.ends("verify", "failure", "two is missing")
+                t.until_done(1)?
+                same("only the first one", t.merged(), ["api"])
+                assert t.points().contains("its CI runs again") && t.state(1) == "release"
+                tests.hub_fake.tell() { mut f => f.ends(f.newest("verify"), if passes { "success" } else { "failure" }) }
+                t.until_done(1)?
+                if passes { t.are_merged_once(1) } else {
+                    // it's a real problem, and a CI agent looks at it
+                    same("still", t.merged(), ["api"])
+                    let file = t.all("SELECT file FROM gate_run WHERE ticket = 1 AND ok = 0 ORDER BY id DESC LIMIT 1")
+                    assert file.len() == 1 && sys.read_text(file[0])?.contains("${core.PROJECT_CI} of web on ")
+                    assert t.next(1)? == "an agent"
+                }
+                tests.hub_fake.tell() { mut f => f.requests = [] }
+            }?
+        }
+    }
+}
+
+/// Only what isn't merged yet is brought up to date and tested again, together with all the rest.
+@tag("slow")
+test "main moves half way" {
+    provide { Ground } {
+        opened(two(), two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            t.happens = [("merge handed in", "echo yours > yours; git add yours; git -c user.name=Somebody -c user.email=somebody@example.com commit -qm Yours")]
+            t.until_done(1)?
+            t.are_merged_once(1)
+            assert t.project.git(["show", "main:yours"]) == "yours"
+            same("verify", t.gates(1, "verify"), ["1", "1"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict half way is a task there" {
+    provide { Ground } {
+        opened(two(), two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            t.happens = [("merge handed in", "echo yours > one; git add one; git -c user.name=Somebody -c user.email=somebody@example.com commit -qm Yours")]
+            t.until_done(1)?
+            same("merged", t.merged(), ["api"])
+            assert t.state(1) != "done" && t.landed() == []
+            let changes = t.all("SELECT p.repository FROM ticket t JOIN current_place p ON p.task = t.id WHERE t.epic = 1 AND p.kind = 'change'")
+            same("the task", changes, ["web"])
+        }?
+    }
+}
+
+/// You're asked, and after your answer it's tried again.
+@tag("slow")
+test "[R7.4-13] for good blocks and lets others through" {
+    provide { Ground } {
+        opened(two(), two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            t.until_open()?
+            let goes_there = tests.hub_fake.tell() { mut f => "PUT /repos/${tests.hub_fake.OURS}/pulls/${f.requests[0].number}/merge" }
+            let no = tests.hub_fake.Answer { status: 405, message: "Rebase merges are not allowed on this repository." }
+            tests.hub_fake.tell() { mut f => f.meanwhile(goes_there, .Refuses(no.clone())) }
+            t.until_done(1)?
+            assert t.state(1) == "blocked" && t.merged() == ["api"]
+            let asked = t.all("SELECT text FROM result WHERE ticket = 1 AND asked = 'owner'")
+            assert asked.len() == 1 && asked[0].contains("web") && asked[0].contains("trying again changes nothing") && asked[0].contains("Rebase merges are not allowed")
+            // the dev lead hears of it too
+            assert t.written(1, "`swarm require`").len() == 1
+            t.answers(1, "It's allowed now")?
+            t.until_done(1)?
+            t.are_merged_once(1)
+        }?
+    }
+}
+
+/// What is saved about the merge comes before the question. The next start tries it again, and asks then.
+@tag("slow")
+test "[R9.3-6] killed right before you are asked" {
+    provide { Ground } {
+        for is_saved in [false, true] {
+            std.r#test.with_temp_dir("shops") { root =>
+                let how = How { copies: ["told the dev lead"], ..two() }
+                let no = tests.hub_fake.Answer { status: 405, message: "Rebase merges are not allowed on this repository." }
+                first_start(root, how, two_in_ci(1)) { mut t =>
+                    tests.hub_fake.tell() { mut f => f.meanwhile("PUT */merge", .Refuses(no.clone())) }
+                    t.both_built(1, "one")?
+                    t.until_done(1)?
+                    assert t.state(1) == "blocked"
+                }?
+                sys.remove_folder("$root/all")?
+                sys.move_to("$root/copy told the dev lead", "$root/all")?
+                let t = There.new(root, How { copies: [], ..how.clone() }, .None)?
+                defer t.close()
+                assert t.state(1) == "release" && t.written(1, "`swarm require`").len() == 1
+                // else it was killed a moment later, when the merge was given up already
+                if is_saved { t.shop.desk.ask({ mut o => for one in o.core.sending("merge")? { o.core.not_sent(one.id)? } })? }
+                tests.hub_fake.tell() { mut f => f.meanwhile("PUT */merge", .Refuses(no.clone())) }
+                t.goes_on_after_a_kill()?
+                t.until_done(1)?
+                assert t.state(1) == "blocked" && t.merged() == ["api"]
+                same("asked", ["${t.all("SELECT 1 FROM result WHERE ticket = 1 AND asked = 'owner'").len()}"], ["1"])
+                assert t.written(1, "`swarm require`").len() == 1
+                t.answers(1, "It's allowed now")?
+                t.until_done(1)?
+                t.are_merged_once(1)
+            }?
+        }
+    }
+}
+
+/// Everything was ready for that, so it counts.
+@tag("slow")
+test "[R7.4-10] somebody else merges the rest" {
+    provide { Ground } {
+        opened(two(), two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            t.until_open()?
+            while t.merged() == [] { assert t.turn(1)? }
+            t.merges_by_hand("bob")
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.landed() == ["1"] && t.merged() == ["api", "web"]
+        }?
+    }
+}
+
+/// The next start goes on from there, and both are merged exactly once.
+@tag("slow")
+test "killed between any two steps" {
+    provide { Ground } {
+        std.r#test.with_temp_dir("shops") { root =>
+            // without GitHub, whose memory isn't copied
+            let points: Vec<str> = ["one is open", "epic is open", "merge begins", "main has it", "merge handed in"]
+            let how = How { on_github: false, copies: points.clone(), ..two() }
+            first_start(root, how, two_in_ci(1)) { mut t =>
+                t.both_built(1, "one")?
+                t.until_done(1)?
+                t.are_merged_once(1)
+            }?
+            for point in points {
+                next_start(root, how, point) { mut t =>
+                    t.until_done(1)?
+                    t.are_merged_once(1)
+                }?
+            }
+        }?
+    }
+}
+
+/// It's over when its command says so, and it's asked in the container of an idle coder.
+@tag("slow")
+test "the wait looks whether it's there" {
+    provide { Ground } {
+        opened(two(), two_in_ci(1)) { mut t =>
+            t.both_built(1, "one")?
+            let wait = core.Task { id: 3, epic: 1, state: .Ready, title: "Wait", visit: 1, tries: 0, kind: .Wait, command: .Some("test -e web/there") }
+            let _ = t.acts(.Waits(wait.clone()))?
+            same("said", t.said(), [])
+            assert t.points().contains("it was looked for")
+            let _ = t.acts(.Waits(core.Task { command: .Some("test -e api/one"), ..wait.clone() }))?
+            // this one doesn't wait, so the core doesn't take it
+            assert t.said().len() == 1 && t.said()[0].starts_with("task 3: that it's over came too late.")
+        }?
+    }
+}

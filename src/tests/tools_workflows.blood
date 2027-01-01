@@ -1,0 +1,361 @@
+/// What the workflows promise, read from their files: GitHub is never asked.
+namespace tests.tools_workflows
+
+bundle Here = { std.sys.Fs, sys.Linux, sys.Processes, std.sys.Clock, std.sys.Env }
+
+/// What the gates say about themselves in passed.lock.
+const LOCK: str = "passed.lock"
+/// How a gate starts, before its name.
+const STARTS: str = "./tools.sh gate"
+const RELEASES: str = "./tools.sh publish $${{ github.run_number }}"
+/// What the setup's stores of Blood and Nix are named after.
+const BLOODS: str = "'tools.sh', 'src/lite/libraries.sh', 'src/lite/curl_config.h'"
+const NIXES: str = "'website/nixpkgs.json', 'src/tools/website.blood'"
+
+/// A big machine of ours only for a branch of this repository, so for who can push here. Strangers' pull requests come from
+/// forks, and Dependabot brings what strangers wrote.
+const OURS_OR_GITHUBS: str = "$${{ github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]') && fromJSON('[\"self-hosted\", \"linux\", \"x64\", \"ec2-16\"]') || 'ubuntu-24.04' }}"
+
+/// The minutes for each on main, where nothing is left out.
+const ON_MAIN: u64 = 30
+
+/// For who gets one of GitHub's machines, `verify` may take longer: they have few cores.
+const FASTER_ON_OURS: str = "$${{ runner.environment == 'self-hosted' && 20 || 120 }}"
+
+/// The minutes after which each is ended, on a pull request and on your machine. The commands of a pull request rely on the records, but the one of the
+/// migrations, which have none.
+priv fn gates() -> Vec<(str, u64, str, str)> {
+    [
+        ("check", 10, "just check --recorded", "just check --full"), ("verify", 20, "just verify --recorded", "just verify --full"),
+        ("migrations", 20, "just prove-all-migrations --if-touched", "just prove-all-migrations"),
+    ]
+}
+
+priv fn path(name: str) -> str needs { std.sys.Env } { std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), name) }
+
+priv fn all_of(file: str) -> projects.yaml.Value needs { Here } fails { tools.Failed } {
+    let text = tools.text_in(path(".github/$file"))?
+    projects.yaml.read(text) catch { projects.yaml.Wrong { why, .. } => fail tools.Failed { why: "$file: $why" } }
+}
+
+priv fn workflow(name: str) -> projects.yaml.Value needs { Here } fails { tools.Failed } { all_of("workflows/$name.yml")? }
+
+/// In one line. YAML reads the key `on` as true.
+priv fn line(v: projects.yaml.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(it) => if it { "true" } else { "false" }
+        .Int(it) => "$it"
+        .Text(it) => it.clone()
+        .List(all) => "[${std.text.join([line(one) for one in all], ", ")}]"
+        .Group(all) => "{${std.text.join(["${line(one.0)}: ${line(one.1)}" for one in all], ", ")}}"
+        _ => "something else"
+    }
+}
+
+/// `names`: one inside of the other, with dots between them. Null when it isn't there.
+priv fn at(v: projects.yaml.Value, names: str) -> projects.yaml.Value {
+    let there = v.clone()
+    for name in names.split(".") {
+        let next: projects.yaml.Value = .Null
+        if there is .Group(all) { for one in all { if line(one.0) == name { next = one.1.clone() } } }
+        there = next
+    }
+    there
+}
+
+priv fn says(v: projects.yaml.Value, names: str) -> str { line(at(v, names)) }
+
+priv fn names_of(v: projects.yaml.Value) -> Vec<str> {
+    let out: Vec<str> = if v is .Group(all) { [line(one.0) for one in all] } else { [] }
+    out.sort()
+    out
+}
+
+priv fn steps(v: projects.yaml.Value) -> Vec<projects.yaml.Value> { if at(v, "steps") is .List(all) { all.clone() } else { [] } }
+
+/// The only step where this name has a value that begins like this.
+priv fn step(job: projects.yaml.Value, name: str, start: str) -> projects.yaml.Value fails { tools.Failed } {
+    let found = steps(job).filter { one => says(one, name).starts_with(start) }
+    if found.len() != 1 { fail tools.Failed { why: "${found.len()} steps have $name: $start" } }
+    found[0].clone()
+}
+
+/// The only step that runs this.
+priv fn runs(job: projects.yaml.Value, command: str) -> projects.yaml.Value fails { tools.Failed } {
+    let found = steps(job).filter { one => says(one, "run") == command }
+    if found.len() != 1 { fail tools.Failed { why: "${found.len()} steps run $command" } }
+    found[0].clone()
+}
+
+/// The pictures of the website, and CQL and E. Every gate needs some of them.
+priv fn with_lfs(job: str) -> str { if job == "release" { "" } else { ", lfs: true" } }
+
+priv fn sorted(all: Vec<str>) -> Vec<str> {
+    let out = all.clone()
+    out.sort()
+    out
+}
+
+priv fn gate_names() -> Vec<str> { sorted([one.0.clone() for one in gates()]) }
+
+test "CI runs only for pull requests" {
+    provide { std.sys.Host, sys.Machine } { assert says(workflow("ci")?, "true") == "{pull_request: {branches: [main]}}" }
+}
+
+test "every merge starts a release, only the newest waits, and nothing else runs on main" {
+    provide { std.sys.Host, sys.Machine } {
+        let all = tools.names_in(path(".github/workflows"))?
+        assert sorted(all) == ["ci.yml", "release.yml"]
+        assert says(workflow("release")?, "true") == "{push: {branches: [main]}}"
+        assert says(workflow("release")?, "concurrency") == "{group: release, cancel-in-progress: false}"
+    }
+}
+
+/// Every pull request has a group of its own.
+test "only a newer push to a pull request cancels a run" {
+    provide { std.sys.Host, sys.Machine } {
+        assert says(workflow("ci")?, "concurrency") == "{group: ci-$${{ github.ref }}, cancel-in-progress: true}"
+    }
+}
+
+test "the jobs are the gates with their limits" {
+    provide { std.sys.Host, sys.Machine } {
+        let jobs = at(workflow("ci")?, "jobs")
+        assert names_of(jobs) == gate_names()
+        for gate in gates() {
+            let job = at(jobs, gate.0)
+            assert says(job, "name") == gate.0 // the protection of main requires it by this name
+            assert says(job, "runs-on") == if gate.0 == "verify" { OURS_OR_GITHUBS } else { "ubuntu-24.04" }
+            assert at(job, "if").is_null() && at(job, "needs").is_null() // a skipped job would count as passed
+            let ran = runs(job, gate.2)?
+            let is_verify = gate.0 == "verify"
+            assert says(ran, "timeout-minutes") == if is_verify { FASTER_ON_OURS } else { "${gate.1}" }
+            assert says(ran, "env") == if is_verify { "{GATE_LIMIT: $${{ runner.environment == 'self-hosted' && '20m' || '120m' }}}" } else { "null" }
+            assert gate.1 < (tools.number_in(says(job, "timeout-minutes")) ?? 0)
+            assert at(ran, "if").is_null() && at(ran, "continue-on-error").is_null()
+        }
+    }
+}
+
+test "the protection requires exactly the jobs of CI" {
+    provide { std.sys.Host, sys.Machine } {
+        assert sorted(tools.setup.required_checks()) == names_of(at(workflow("ci")?, "jobs"))
+    }
+}
+
+test "the commit that was pushed is tested, not GitHub's own merge" {
+    provide { std.sys.Host, sys.Machine } {
+        let jobs = at(workflow("ci")?, "jobs")
+        for name in names_of(jobs) {
+            let wanted = "{ref: $${{ github.event.pull_request.head.sha }}, fetch-depth: 0, persist-credentials: false${with_lfs(name)}}"
+            assert says(step(at(jobs, name), "uses", "actions/checkout@")?, "with") == wanted
+        }
+    }
+}
+
+test "only the setup keeps something between runs" {
+    provide { std.sys.Host, sys.Machine } {
+        for name in ["ci", "release"] {
+            let jobs = at(workflow(name)?, "jobs")
+            for job in names_of(jobs) { for one in steps(at(jobs, job)) { assert !says(one, "uses").contains("actions/cache") } }
+        }
+    }
+}
+
+test "the setup pins what draws the pictures" {
+    provide { std.sys.Host, sys.Machine } {
+        let setup = at(all_of("actions/setup/action.yml")?, "runs")
+        let node = at(step(setup, "uses", "actions/setup-node@")?, "with")
+        assert says(node, "node-version-file") == ".node-version"
+        assert tools.is_file(path(says(node, "cache-dependency-path")))
+        // the version, and the list of the packages
+        assert says(step(setup, "uses", "nix-community/cache-nix-action@")?, "with.primary-key").contains("hashFiles($NIXES)")
+        assert says(step(setup, "uses", "actions/cache@")?, "with.key").contains("hashFiles($BLOODS)")
+        for file in "$NIXES, $BLOODS".split(", ") { assert tools.is_file(path(file.replace("'", ""))) }
+        let used = [says(one, "uses").split("@")[0].clone() for one in steps(setup)]
+        let nix = 0u64
+        let cache = 0u64
+        for i in 0..used.len() {
+            if used[i] == "cachix/install-nix-action" { nix = i }
+            if used[i] == "nix-community/cache-nix-action" { cache = i }
+        }
+        assert nix < cache
+    }
+}
+
+/// Else the containers of the tests get mounts below it, and an empty home folder to hold them.
+test "installing Nix leaves temporary files outside the home folder" {
+    provide { std.sys.Host, sys.Machine } {
+        let setup = at(all_of("actions/setup/action.yml")?, "runs")
+        assert says(step(setup, "uses", "cachix/install-nix-action@")?, "env") == "{TMPDIR: /tmp}"
+    }
+}
+
+/// Stand-ins for what a gate may start only show how they were called. Without them a gate that lost its limit would really
+/// run in here, and this test in it again.
+@tag("slow")
+test "the gates end themselves after the same limits" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("workflows") { folder =>
+            for name in ["timeout"] {
+                let file = std.path.join(folder, name)
+                tools.write(file, "#!/bin/sh\necho \"$${0##*/} $$@\"\n")?
+                tools.answer(tools.command(["chmod", "755", file.clone()], folder))?
+            }
+            let programs = "$folder:${std.sys.Env.var("PATH") ?? ""}"
+            for gate in ["check", "verify"] {
+                let minutes = gates().filter({ one => one.0 == gate })[0].1
+                for option in ["", " --full", " --recorded"] {
+                    let words: Vec<str> = [path("omc/bin/$gate")]
+                    if !option.is_empty() { words.push(option.trim()) }
+                    let c = sys.Command { variables: tools.variables([("PATH", programs.clone())]), ..tools.command(words, folder) }
+                    assert tools.answer(c)? == "timeout --kill-after=10 ${minutes}m $STARTS $gate$option\n"
+                }
+            }
+        }?
+    }
+}
+
+test "the page about the tests names these limits" {
+    provide { std.sys.Host, sys.Machine } {
+        let limits = tools.Pattern.of("^\\| `(\\w+)` \\| (\\d+) minutes \\|$$", tools.PatternOptions { lines: true })?
+        let found = ["${one[1]} ${one[2]}" for one in limits.all(tools.text_in(path("docs/architecture/testing.md"))?)?]
+        assert found == ["${one.0} ${one.1}" for one in gates()]
+    }
+}
+
+test "the job of the migrations keeps the proofs that failed" {
+    provide { std.sys.Host, sys.Machine } {
+        for name in ["ci", "release"] {
+            let kept = step(at(workflow(name)?, "jobs.migrations"), "uses", "actions/upload-artifact@")?
+            assert says(kept, "if") == "always()"
+            assert says(kept, "with.path") == ".cache/migrations/proofs/"
+        }
+    }
+}
+
+test "verify checks the design" {
+    provide { std.sys.Host, sys.Machine } {
+        assert at(runs(at(workflow("ci")?, "jobs.verify"), "just design-integrity-check")?, "if").is_null()
+    }
+}
+
+/// Runs a step's command in the folder, with the shell GitHub gives it.
+priv fn passes(one: projects.yaml.Value, folder: str) -> bool needs { Here } fails { tools.Failed } {
+    let shell: Vec<str> = if at(one, "shell").is_null() { ["bash", "-e"] } else { [
+        "bash", "--noprofile", "--norc", "-eo", "pipefail",
+    ] }
+    shell.push("-c")
+    shell.push(says(one, "run"))
+    tools.run(tools.command(shell, folder))?.code == 0
+}
+
+@tag("slow")
+test "a gate that changes a file fails" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("workflows") { folder =>
+            for name in ["clean", "recorded", "changed"] { tools.answer(tools.command(["git", "init", "--quiet", name.clone()], folder))? }
+            tools.write(std.path.join(folder, "recorded/$LOCK"), "")?
+            tools.write(std.path.join(folder, "changed/new.txt"), "")?
+            tools.make_folders(std.path.join(folder, "broken"))?
+            tools.write(std.path.join(folder, "broken/.git"), "no repository")? // so that git status itself fails
+            let seen: Vec<str> = []
+            for name in ["ci", "release"] {
+                for gate in gates() {
+                    let unchanged = step(at(workflow(name)?, "jobs.${gate.0}"), "name", "The gate changed no file")?
+                    assert says(unchanged, "if") == "success() || failure()"
+                    assert says(unchanged, "shell") == "bash"
+                    assert says(unchanged, "run").contains("git status --porcelain --untracked-files=all")
+                    if !seen.contains(says(unchanged, "run")) { // the same command needs one try
+                        seen.push(says(unchanged, "run"))
+                        assert passes(unchanged, std.path.join(folder, "clean"))?
+                        assert passes(unchanged, std.path.join(folder, "recorded"))? // on main it can be outdated after two merges
+                        assert !passes(unchanged, std.path.join(folder, "changed"))?
+                        assert !passes(unchanged, std.path.join(folder, "broken"))?
+                    }
+                }
+            }
+        }?
+    }
+}
+
+/// Every file below .github that GitHub reads, with its text.
+priv fn texts() -> Vec<(str, str)> needs { Here } fails { tools.Failed } {
+    let out: Vec<(str, str)> = []
+    for name in tools.stamp.files(path(".github"), ["**/*.yml"])? { out.push((name.clone(), tools.text_in(path(".github/$name"))?)) }
+    out
+}
+
+test "no workflow reads a secret or may write by itself" {
+    provide { std.sys.Host, sys.Machine } {
+        for one in texts()? { assert !one.1.contains("secrets") }
+        for name in ["ci", "release"] { assert says(workflow(name)?, "permissions") == "{contents: read}" }
+        let jobs = at(workflow("ci")?, "jobs")
+        for name in names_of(jobs) { assert at(at(jobs, name), "permissions").is_null() }
+    }
+}
+
+/// GitHub refuses any other, since a tag can be moved to other code. The version stands beside it for Dependabot.
+test "every action is pinned to a commit" {
+    provide { std.sys.Host, sys.Machine } {
+        let pinned = tools.Pattern.of("^[\\w./-]+@[0-9a-f]{40} # v\\d+\\.\\d+\\.\\d+$$")?
+        let seen = 0u64
+        for one in texts()? {
+            for line in one.1.lines() {
+                if !line.contains("uses:") || line.contains("uses: ./") { continue }
+                assert pinned.fits(line.split("uses:")[1].trim())?
+                seen += 1
+            }
+        }
+        assert seen > 10
+    }
+}
+
+test "pull requests never run with the rights of main" {
+    provide { std.sys.Host, sys.Machine } {
+        for one in texts()? { assert !one.1.contains("pull_request_target") && !one.1.contains("workflow_run") }
+    }
+}
+
+test "a release runs every gate in full first" {
+    provide { std.sys.Host, sys.Machine } {
+        let jobs = at(workflow("release")?, "jobs")
+        let all = gate_names()
+        all.push("release")
+        assert names_of(jobs) == sorted(all)
+        for name in all { assert at(at(jobs, name), "if").is_null() }
+        for gate in gates() {
+            let job = at(jobs, gate.0)
+            let ran = runs(job, gate.3)?
+            assert says(ran, "timeout-minutes") == "$ON_MAIN"
+            assert says(ran, "env") == if gate.0 == "migrations" { "{MIGRATION_SEEDS: new}" } else { "{GATE_LIMIT: ${ON_MAIN}m}" }
+            assert ON_MAIN < (tools.number_in(says(job, "timeout-minutes")) ?? 0)
+            for one in steps(job) { assert at(one, "continue-on-error").is_null() }
+        }
+        assert says(jobs, "release.needs") == "[check, verify, migrations]"
+    }
+}
+
+/// A pull request tries the migrations with the same ones each time, so that it can't fail by chance.
+test "the full run on main uses new seeds" {
+    provide { std.sys.Host, sys.Machine } {
+        let jobs = at(workflow("release")?, "jobs")
+        assert says(runs(at(jobs, "migrations"), "just prove-all-migrations")?, "env") == "{MIGRATION_SEEDS: new}"
+        assert !says(jobs, "verify").contains("MIGRATION_SEEDS")
+        assert !tools.text_in(path(".github/workflows/ci.yml"))?.contains("MIGRATION_SEEDS")
+    }
+}
+
+test "only the job that releases may write, and it takes the tested commit" {
+    provide { std.sys.Host, sys.Machine } {
+        let jobs = at(workflow("release")?, "jobs")
+        for name in names_of(jobs) {
+            let job = at(jobs, name)
+            assert says(job, "permissions") == if name == "release" { "{contents: write}" } else { "null" }
+            let wanted = "{ref: $${{ github.sha }}, fetch-depth: 0, persist-credentials: false${with_lfs(name)}}"
+            assert says(step(job, "uses", "actions/checkout@")?, "with") == wanted
+        }
+        assert says(runs(at(jobs, "release"), RELEASES)?, "env") == "{GH_TOKEN: $${{ github.token }}}"
+    }
+}

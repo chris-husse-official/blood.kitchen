@@ -1,0 +1,597 @@
+/// Who has to wake up, by which message, and when. No model is asked here, only what the call to one is about.
+///
+/// A thread and the comments on a ticket are both a place here. Its key is the number of the thread, or that of the
+/// ticket below zero.
+namespace chat
+
+/// Asks a model who has to wake up for these messages.
+@derive(Eq, Show)
+pub struct Call {
+    pub messages: Vec<Message>
+    /// One of them is yours.
+    pub by_you: bool
+    /// None: at once.
+    pub not_before: Option<std.time.Timestamp> = .None
+}
+
+/// An employee that has a reason to wake up.
+@derive(Eq, Show)
+pub struct SessionWait {
+    pub employee: str
+    /// A message of yours is a reason.
+    pub by_you: bool
+    /// All that is new for it, but for places that another session of it holds, where a model still decides what you
+    /// said, or that are at the limit.
+    pub messages: Vec<Message>
+    /// Those of them that it has to answer.
+    pub must: Vec<i64>
+    /// None: at once.
+    pub not_before: Option<std.time.Timestamp> = .None
+}
+
+/// Others wrote there meanwhile. Nothing was saved, and the same message is taken once they were read.
+@derive(Eq, Show)
+pub struct Newer { pub messages: Vec<Message> }
+
+pub fn Newer.why(n: Newer) -> str {
+    "there are messages that you haven't seen yet: ${std.text.join(["${one.id}" for one in n.messages], ", ")}"
+}
+
+namespace chat.waking
+
+/// For messages of employees. One of yours never waits.
+const BETWEEN_CALLS: i64 = 60
+
+/// A run that failed, and when.
+@derive(Copy, Eq, Show)
+pub struct Failure { pub run: i64, pub at: std.time.Timestamp }
+
+/// When something may be tried again. Failures from before the start don't count.
+@derive(Eq, Show)
+pub struct Pauses {
+    /// The last event before the start.
+    pub since: i64
+    /// By a moment of a run that lies in the future: when that was first noticed.
+    pub put_back: Vec<(Failure, std.time.Timestamp)> = []
+}
+
+/// The end of a pause that began at this moment of a run.
+///
+/// When that lies in the future, the clock was put back. The pause then begins when that is first noticed.
+priv fn Pauses.after(mut p: Pauses, its: Failure, pause: std.time.Duration, now: std.time.Timestamp) -> std.time.Timestamp {
+    if its.at.ns <= now.ns { return core.runs.later(its.at, pause) }
+    let noticed = now
+    if p.put_back.find_index({ one => one.0 == its }) is .Some(at) {
+        if p.put_back[at].1.ns < now.ns { noticed = p.put_back[at].1 }
+        p.put_back[at].1 = noticed
+    } else {
+        p.put_back.push((its, now))
+    }
+    core.runs.later(noticed, pause)
+}
+
+/// `failures`: of each message that waits, the runs that failed on it.
+///
+/// The one with the fewest decides, so something new is a reason to try again what was given up.
+priv fn Pauses.next_try(mut p: Pauses, failures: Vec<Vec<Failure>>, now: std.time.Timestamp) -> core.NextTry {
+    let fewest: Vec<Failure> = []
+    for i in 0..failures.len() { if i == 0 || failures[i].len() < fewest.len() { fewest = failures[i].clone() } }
+    if fewest.is_empty() { return core.NextTry {} }
+    let after = p.after(fewest[fewest.len() - 1], core.runs.pause(fewest.len()), now)
+    core.NextTry { given_up: fewest.len() >= core.TRIES, not_before: .Some(after) }
+}
+
+// ---- who follows what -----------------------------------------------------------------------------------------------
+
+/// In a new thread only the employees of the channel. Nobody follows `#instructions`.
+pub fn followers(db: lite.Db, team: chat.Team, place: core.Place) -> Vec<chat.Member> needs { lite.Sqlite } fails { lite.Refused } {
+    let channel = place.channel ?? ""
+    if channel == chat.INSTRUCTIONS { return [] }
+    let (which, number) = chat.reading.column(place)
+    let there = [row.text(0) for row in db.rows("SELECT employee FROM chat_follows WHERE $which = ?", [number])?]
+    there.append_move(team.channel(channel) ?? [])
+    [member.clone() for member in team.members if there.contains(member.name)]
+}
+
+/// Whether employees have written so much there since your last message that nobody is woken up any more.
+pub fn at_the_limit(db: lite.Db, team: chat.Team, place: core.Place) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let (which, number) = chat.reading.column(place)
+    let count = db.rows("""
+        SELECT count(*) FROM chat_message
+        WHERE $which = ?1 AND author <> ?2 AND told IS NULL AND news IS NULL
+          AND id > coalesce((SELECT max(id) FROM chat_message WHERE $which = ?1 AND author = ?2), 0)
+        """, [number, .Text(chat.HUMAN.clone())])?[0].int(0)
+    count >= team.limit
+}
+
+/// All at the limit where your next message lets them go on, the latest one first.
+pub fn stopped(db: lite.Db, team: chat.Team) -> Vec<core.Place> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT channel, thread, ticket FROM chat_message WHERE author <> ? AND told IS NULL AND news IS NULL
+        GROUP BY thread, ticket HAVING count(*) >= ? ORDER BY max(id) DESC
+        """, [.Text(chat.HUMAN.clone()), .Int(team.limit)])?
+    let found: Vec<core.Place> = []
+    for row in rows {
+        let place = chat.reading.place(row, 0)
+        let is_open = if place.channel is .Some(name) { team.channel(name).is_some() } else { true }
+        if is_open && at_the_limit(db, team, place)? { found.push(place) }
+    }
+    found
+}
+
+/// Who answers a message without a tag in any case. None: a model says who wakes up.
+pub fn always_answers(db: lite.Db, team: chat.Team, message: chat.Message) -> Option<chat.Member> needs { lite.Sqlite } fails { lite.Refused } {
+    if message.author != chat.HUMAN { return .None }
+    if team.of_help { return team.members.get_cloned(0) }
+    let .Some(ticket) = message.place.ticket else {
+        return if message.place.channel == .Some(chat.PRODUCT.clone()) { with_fewest_runs(db, team, core.PRODUCT_MANAGER)? } else { .None }
+    }
+    let level = db.rows("SELECT level FROM ticket WHERE id = ?", [.Int(ticket)])?
+    if level.is_empty() || level[0].text(0) != "task" { return with_fewest_runs(db, team, core.PRODUCT_MANAGER)? }
+    // The reply never waits for the work. So until a coder takes the task up again it's the dev lead, who then also
+    // replies when one takes it right after
+    let coder = db.rows("SELECT employee FROM work WHERE ticket = ? AND role = ? AND ended IS NULL", [.Int(ticket), .Text(core.CODER.clone())])?
+    if !coder.is_empty() && team.named(coder[0].text(0)) is .Some(member) { return .Some(member) }
+    with_fewest_runs(db, team, core.DEV_LEAD)?
+}
+
+/// That go on now. The first one in the team when several have as few.
+pub fn with_fewest_runs(db: lite.Db, team: chat.Team, role: str) -> Option<chat.Member> needs { lite.Sqlite } fails { lite.Refused } {
+    let runs: Map<str, i64> = Map.new()
+    for row in db.rows("SELECT employee, count(*) FROM run WHERE ended IS NULL GROUP BY employee", [])? { runs.insert(row.text(0), row.int(1)) }
+    let (best, fewest): (Option<chat.Member>, i64) = (.None, 0)
+    for member in team.members {
+        if member.role != role { continue }
+        let its = runs.get_cloned(member.name) ?? 0
+        if best.is_none() || its < fewest {
+            best = .Some(member.clone())
+            fewest = its
+        }
+    }
+    best
+}
+
+/// The places at the limit. Each is looked up once.
+struct Stopped { known: Map<i64, bool> }
+
+priv fn Stopped.has(mut s: Stopped, db: lite.Db, team: chat.Team, place: core.Place) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    if s.known.get_cloned(key(place)) is .Some(its) { return its }
+    let its = at_the_limit(db, team, place)?
+    s.known.insert(key(place), its)
+    its
+}
+
+/// 0: it's a thread that isn't there yet.
+priv fn key(place: core.Place) -> i64 { if place.ticket is .Some(ticket) { -ticket } else { place.thread ?? 0 } }
+
+// ---- a new message --------------------------------------------------------------------------------------------------
+
+/// Runs in the transaction that saves the message. Without a tag it may wait for a call, which needs no row.
+///
+/// `tagged`: whether anybody is, also you. `woken`: those that wake up by it.
+pub fn wake(db: lite.Db, team: chat.Team, message: i64, tagged: bool, woken: Vec<str>) needs { lite.Sqlite } fails { lite.Refused } {
+    for name in woken { wakes(db, message, name, "tag", .None)? }
+    if !woken.is_empty() || tagged && !team.of_help { return }
+    if chat.reading.one_of(db, message)? is .Some(there) && !is_replied_later(there) { wake_who_answers_it(db, team, there)? }
+}
+
+/// Wakes up somebody who always answers.
+pub fn wakes_always(db: lite.Db, message: i64, who: Option<chat.Member>) needs { lite.Sqlite } fails { lite.Refused } {
+    if who is .Some(member) { wakes(db, message, member.name, "always", .None)? }
+}
+
+priv fn wakes(db: lite.Db, message: i64, employee: str, why: str, call: Option<i64>) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("INSERT INTO chat_wake (message, employee, why, call) VALUES (?, ?, ?, ?)", [
+        .Int(message)
+        .Text(employee.clone())
+        .Text(why.clone())
+        chat.reading.maybe(call)
+    ])?
+}
+
+priv fn wake_who_answers_it(db: lite.Db, team: chat.Team, message: chat.Message) needs { lite.Sqlite } fails { lite.Refused } {
+    wakes_always(db, message.id, always_answers(db, team, message)?)?
+}
+
+/// Whether the state of the ticket says who answers, once what the message settles is decided.
+priv fn is_replied_later(message: chat.Message) -> bool { message.used_as.is_some() && message.place.ticket.is_some() }
+
+// ---- what your messages settle --------------------------------------------------------------------------------------
+
+/// Whether nothing about it is still being decided, or that was given up.
+///
+/// `questions`: what a model has to decide now. `since`: tries that failed before this event don't count.
+pub fn is_settled(db: lite.Db, message: i64, questions: Vec<core.LlmQuestion>, since: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(there) = chat.reading.one_of(db, message)? else { return true }
+    if there.used_as.is_none() { return true }
+    let its = key(there.place)
+    !undecided(db, questions, since)?.any { one => one.1 == its }
+}
+
+/// The messages of yours of which a model still has to decide what they settle, each with its place.
+priv fn undecided(db: lite.Db, questions: Vec<core.LlmQuestion>, since: i64) -> Vec<(i64, i64)> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Vec<(i64, i64)> = []
+    for question in questions {
+        if question.transitions.is_empty() || core.runs.failed(db, question.id, since)?.len() >= core.TRIES { continue }
+        let rows = db.rows("""
+            SELECT m.id, m.channel, m.thread, m.ticket FROM result r JOIN chat_message m ON m.id = r.id
+            WHERE r.ticket = ? AND r.visit = ? AND m.used_as IS NOT NULL
+            """, [.Int(question.ticket), .Int(question.visit)])?
+        for row in rows { found.push((row.int(0), key(chat.reading.place(row, 1)))) }
+    }
+    found
+}
+
+/// For your messages on tickets that have settled something, or were found not to.
+pub fn wake_who_answers(db: lite.Db, team: chat.Team, questions: Vec<core.LlmQuestion>, since: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT id FROM chat_message m WHERE used_as IS NOT NULL AND ticket IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM chat_tag WHERE message = m.id)
+          AND NOT EXISTS (SELECT 1 FROM chat_called WHERE message = m.id)
+          AND NOT EXISTS (SELECT 1 FROM chat_wake WHERE message = m.id)
+        """, [])?
+    if rows.is_empty() { return }
+    let open = [one.1 for one in undecided(db, questions, since)?]
+    for message in chat.reading.by_number(db, [row.int(0) for row in rows])? {
+        if !open.contains(key(message.place)) { wake_who_answers_it(db, team, message)? }
+    }
+}
+
+// ---- calls ----------------------------------------------------------------------------------------------------------
+
+/// None: nothing waits, one is going on, or it was given up until something new is written.
+pub fn next_call(db: lite.Db, team: chat.Team, mut pauses: Pauses, now: std.time.Timestamp) -> Option<chat.Call> needs { lite.Sqlite } fails { lite.Refused } {
+    if open_call(db)?.is_some() { return .None }
+    let messages = waiting(db, team)?
+    if messages.is_empty() { return .None }
+    let failed = failures(db, .Call, core.SWARM, pauses.since, messages)?
+    let by_you = messages.any { one => one.author == chat.HUMAN }
+    for i in 0..messages.len() {
+        if messages[i].author == chat.HUMAN && failed[i].is_empty() { return .Some(chat.Call { messages, by_you }) }
+    }
+    let after = pauses.next_try(failed, now)
+    if after.given_up { return .None }
+    let not_before = after.not_before
+    let last = db.rows("SELECT id, started FROM run WHERE chat = 'call' ORDER BY id DESC LIMIT 1", [])?
+    if !last.is_empty() {
+        let began = Failure { run: last[0].int(0), at: chat.reading.moment(last[0].text(1)) }
+        let end = pauses.after(began, std.time.seconds(BETWEEN_CALLS), now)
+        let is_later = if not_before is .Some(other) { end.ns > other.ns } else { true }
+        if is_later { not_before = .Some(end) }
+    }
+    .Some(chat.Call { messages, by_you, not_before })
+}
+
+/// About everything that waits now.
+pub fn start_call(db: lite.Db, event: i64, team: chat.Team, given: core.RunFacts) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    if open_call(db)? is .Some(there) { fail core.not_allowed("call $there is still going on") }
+    let messages = waiting(db, team)?
+    if messages.is_empty() { fail core.not_allowed("no message waits for a call") }
+    core.runs.start_in_chat(db, event, .Call, given, core.SWARM, core.SWARM)?
+    show(db, event, [message.id for message in messages])?
+}
+
+/// `chosen`: the names for each message of the call. None: it failed or broke off, and the messages still wait.
+pub fn end_call(
+    db: lite.Db
+    event: i64
+    team: chat.Team
+    given: core.RunEnded
+    chosen: Option<Vec<(i64, Vec<str>)>>
+) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let _ = core.runs.end(db, event, given, .Some(.Call))?
+    if chosen.is_some() != (given.how == .HandedIn) { fail core.not_allowed("a call that succeeded says whom it chose, and no other") }
+    let .Some(all) = chosen else { return }
+    let authors: Map<i64, str> = Map.new()
+    let rows = db.rows("SELECT s.message, m.author FROM chat_shown s JOIN chat_message m ON m.id = s.message WHERE s.run = ?", [.Int(given.run)])?
+    for row in rows { authors.insert(row.int(0), row.text(1)) }
+    if all.len() != authors.len() || !all.all({ one => authors.contains(one.0) }) {
+        fail core.not_allowed("a call says for every message it's about who wakes up, and for no other")
+    }
+    for (message, names) in all {
+        db.change("INSERT INTO chat_called (message, run) VALUES (?, ?)", [.Int(message), .Int(given.run)])?
+        for i in 0..names.len() {
+            let name = names[i]
+            if (names.index_of(name) ?? i) != i { continue }
+            if team.named(name).is_none() { fail core.not_allowed("there is no employee $name") }
+            if authors.get_cloned(message) == .Some(name.clone()) {
+                fail core.not_allowed("nobody is woken up by its own message, as $name by $message")
+            }
+            wakes(db, message, name, "model", .Some(given.run))?
+        }
+    }
+}
+
+/// Nobody can wake up for these, so no model is asked.
+pub fn pass_over(db: lite.Db, team: chat.Team, messages: Vec<i64>) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let there = [message.id for message in waiting(db, team)?]
+    if open_call(db)?.is_some() { fail core.not_allowed("a call is still going on") }
+    for message in messages {
+        if !there.contains(message) { fail core.not_allowed("message $message waits for no call") }
+        is_called(db, message)?
+    }
+}
+
+/// It's settled who wakes up for it, and no model was asked.
+pub fn is_called(db: lite.Db, message: i64) needs { lite.Sqlite } fails { lite.Refused } {
+    db.change("INSERT INTO chat_called (message) VALUES (?)", [.Int(message)])?
+}
+
+priv fn open_call(db: lite.Db) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("SELECT id FROM run WHERE chat = 'call' AND ended IS NULL", [])?
+    if rows.is_empty() { .None } else { .Some(rows[0].int(0)) }
+}
+
+/// What no tag and nobody who always answers has settled, and no call yet.
+priv fn waiting(db: lite.Db, team: chat.Team) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT id FROM chat_message m WHERE told IS NULL AND channel IS NOT ?
+          AND NOT EXISTS (SELECT 1 FROM chat_called WHERE message = m.id)
+          AND NOT EXISTS (SELECT 1 FROM chat_tag WHERE message = m.id)
+          AND NOT EXISTS (SELECT 1 FROM chat_wake WHERE message = m.id)
+        """, [.Text(chat.INSTRUCTIONS.clone())])?
+    if rows.is_empty() { return [] }
+    let stopped = Stopped { known: Map.new() }
+    let found: Vec<chat.Message> = []
+    for message in chat.reading.by_number(db, [row.int(0) for row in rows])? {
+        if stopped.has(db, team, message.place)? { continue }
+        if is_replied_later(message) && always_answers(db, team, message)?.is_some() { continue }
+        found.push(message.clone())
+    }
+    found
+}
+
+// ---- sessions -------------------------------------------------------------------------------------------------------
+
+/// In the order of the team. Who isn't in it any more is never woken up.
+pub fn sessions(
+    db: lite.Db
+    team: chat.Team
+    questions: Vec<core.LlmQuestion>
+    mut pauses: Pauses
+    now: std.time.Timestamp
+) -> Vec<chat.SessionWait> needs { lite.Sqlite } fails { lite.Refused } {
+    let stopped = Stopped { known: Map.new() }
+    let open = [one.1 for one in undecided(db, questions, pauses.since)?] // where nobody starts before a model has decided
+    let found: Vec<chat.SessionWait> = []
+    for member in team.members {
+        if session(db, team, member, mut stopped, open, mut pauses, now)? is .Some(one) { found.push(one) }
+    }
+    found
+}
+
+priv fn session(
+    db: lite.Db
+    team: chat.Team
+    member: chat.Member
+    mut stopped: Stopped
+    open: Vec<i64>
+    mut pauses: Pauses
+    now: std.time.Timestamp
+) -> Option<chat.SessionWait> needs { lite.Sqlite } fails { lite.Refused } {
+    let name: lite.Val = .Text(member.name.clone())
+    let rows = db.rows("""
+        SELECT message, why FROM chat_wake w WHERE employee = ? AND dropped IS NULL AND NOT EXISTS (
+          SELECT 1 FROM chat_handled WHERE employee = w.employee AND message = w.message)
+        """, [name.clone()])?
+    if rows.is_empty() { return .None }
+    let reasons: Map<i64, bool> = Map.new() // whether it has to answer
+    for row in rows { reasons.insert(row.int(0), row.text(1) != "model") }
+    let held = [row.int(0) for row in db.rows("SELECT place FROM chat_holds WHERE employee = ?", [name])?]
+    held.append_cloned(open)
+    held.append_move(halted_in(db, member.name)?)
+    let numbers = new_for(db, team, member)?
+    for row in rows { numbers.push(row.int(0)) }
+    let (free, woken): (Vec<chat.Message>, Vec<chat.Message>) = ([], [])
+    for one in chat.reading.by_number(db, numbers)? {
+        if held.contains(key(one.place)) || stopped.has(db, team, one.place)? { continue }
+        if reasons.contains(one.id) { woken.push(one.clone()) }
+        free.push(one.clone())
+    }
+    if woken.is_empty() { return .None }
+    let after = pauses.next_try(failures(db, .Session, member.name, pauses.since, woken)?, now)
+    if after.given_up { return .None }
+    .Some(chat.SessionWait {
+        employee: member.name.clone()
+        by_you: woken.any { one => one.author == chat.HUMAN }
+        messages: free
+        must: [one.id for one in woken if reasons.get_cloned(one.id) ?? false]
+        not_before: after.not_before
+    })
+}
+
+/// The places of its halted sessions, which go on there.
+priv fn halted_in(db: lite.Db, employee: str) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT DISTINCT m.channel, m.thread, m.ticket
+        FROM halted h JOIN run r ON r.id = h.run JOIN chat_shown s ON s.run = r.id JOIN chat_message m ON m.id = s.message
+        WHERE h.ended IS NULL AND r.employee = ? AND r.chat = 'session'
+        """, [.Text(employee.clone())])?
+    [key(chat.reading.place(row, 0)) for row in rows]
+}
+
+/// What others wrote in all that it follows, and it hasn't handled.
+priv fn new_for(db: lite.Db, team: chat.Team, member: chat.Member) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let own = [store.json.text(one.0) for one in team.channels if one.1.contains(member.name)]
+    let rows = db.rows("""
+        SELECT id FROM chat_message m WHERE author <> ?1 AND channel IS NOT ?2
+          AND (channel IN (SELECT value FROM json_each(?3))
+            OR thread IN (SELECT thread FROM chat_follows WHERE employee = ?1)
+            OR ticket IN (SELECT ticket FROM chat_follows WHERE employee = ?1))
+          AND NOT EXISTS (SELECT 1 FROM chat_handled WHERE employee = ?1 AND message = m.id)
+        """, [.Text(member.name.clone()), .Text(chat.INSTRUCTIONS.clone()), .Text("[${std.text.join(own, ", ")}]")])?
+    [row.int(0) for row in rows]
+}
+
+/// It holds the places of these messages until it ends. The database refuses a second one there. `continues`: the
+/// halted session that goes on in this one, so it knows what that one was shown.
+pub fn start_session(
+    db: lite.Db
+    event: i64
+    team: chat.Team
+    given: core.RunFacts
+    employee: str
+    messages: Vec<i64>
+    continues: Option<i64>
+) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let .Some(member) = team.named(employee) else { fail core.not_allowed("there is no employee $employee") }
+    if messages.is_empty() { fail core.not_allowed("a session is about messages") }
+    let there = chat.reading.by_number(db, messages)?
+    let shown = [one.id for one in there]
+    for number in messages { if !shown.contains(number) { fail core.not_allowed("there is no message $number") } }
+    core.runs.start_in_chat(db, event, .Session, given, member.role, employee)?
+    for row in db.rows("SELECT message FROM chat_shown WHERE run = ?", [chat.reading.maybe(continues)])? {
+        if !shown.contains(row.int(0)) { shown.push(row.int(0)) }
+    }
+    show(db, event, shown)?
+    if continues is .Some(before) {
+        let its = db.rows("SELECT 1 FROM run WHERE id = ? AND chat = 'session' AND employee = ?", [.Int(before), .Text(employee.clone())])?
+        if its.is_empty() { fail core.not_allowed("run $before is no session of $employee") }
+        core.runs.goes_on(db, event, before)?
+    }
+    let held: Vec<i64> = []
+    for message in there {
+        let place = key(message.place)
+        if held.contains(place) { continue }
+        db.change("INSERT INTO chat_holds (employee, place, run) VALUES (?, ?, ?)", [.Text(employee.clone()), .Int(place), .Int(event)])?
+        held.push(place)
+    }
+}
+
+/// What others wrote there that this session hasn't been shown, and its employee hasn't handled. Now it's shown.
+///
+/// But not what is left for the next session.
+pub fn newer(
+    db: lite.Db
+    run: i64
+    place: core.Place
+    questions: Vec<core.LlmQuestion>
+    since: i64
+) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let (there, later) = unseen(db, run, place, questions, since)?
+    let now = [message.clone() for message in there if !later.contains(message.id)]
+    show(db, run, [message.id for message in now])?
+    now
+}
+
+/// All that is new for this session there, and what of it is left for the next one.
+///
+/// That is what a model still has to decide, because whoever answers it is told what it settled. When the session wrote
+/// there meanwhile, it stays like that, or what it wrote would count as the answer.
+priv fn unseen(
+    db: lite.Db
+    run: i64
+    place: core.Place
+    questions: Vec<core.LlmQuestion>
+    since: i64
+) -> (Vec<chat.Message>, Vec<i64>) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let session = db.rows("SELECT employee FROM run WHERE id = ? AND chat = 'session' AND ended IS NULL", [.Int(run)])?
+    if session.is_empty() { fail core.not_allowed("there is no session $run that is still going on") }
+    if place.thread.is_none() && place.ticket.is_none() { return ([], []) } // a new thread
+    let (which, number) = chat.reading.column(place)
+    let rows = db.rows("""
+        SELECT id FROM chat_message m WHERE $which = ?1 AND author <> ?2
+          AND NOT EXISTS (SELECT 1 FROM chat_shown WHERE run = ?3 AND message = m.id)
+          AND NOT EXISTS (SELECT 1 FROM chat_handled WHERE employee = ?2 AND message = m.id)
+        """, [number.clone(), session[0].values[0].clone(), .Int(run)])?
+    let there = chat.reading.by_number(db, [row.int(0) for row in rows])?
+    let wrote = db.rows("SELECT coalesce(max(id), 0) FROM chat_message WHERE $which = ? AND run = ?", [number, .Int(run)])?[0].int(0)
+    let open = [one.0 for one in undecided(db, questions, since)?]
+    let later = [one.id for one in there if one.used_as.is_some() && (open.contains(one.id) || one.id < wrote)]
+    (there, later)
+}
+
+/// All of it but what is left for the next session. What this one didn't know yet counts as shown from now on.
+///
+/// But not where another session of its employee is: what is new there is for that one.
+pub fn read(
+    db: lite.Db
+    run: i64
+    place: core.Place
+    questions: Vec<core.LlmQuestion>
+    since: i64
+) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let (_, later) = unseen(db, run, place, questions, since)?
+    let other = db.rows("""
+        SELECT 1 FROM chat_holds h JOIN run r ON r.employee = h.employee WHERE r.id = ? AND h.place = ? AND h.run <> r.id
+        """, [.Int(run), .Int(key(place))])?
+    if other.is_empty() { let _ = newer(db, run, place, questions, since)? }
+    [message.clone() for message in chat.reading.messages(db, place)? if !later.contains(message.id)]
+}
+
+/// What this session was shown and has to answer, and no session of its employee that knew it has answered there.
+///
+/// What was asked on a merge request needs an answer there, each its own.
+pub fn unanswered(db: lite.Db, run: i64) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT m.id FROM run r JOIN chat_shown s ON s.run = r.id JOIN chat_message m ON m.id = s.message
+          JOIN chat_wake w ON w.message = m.id AND w.employee = r.employee
+        WHERE r.id = ? AND w.why <> 'model' AND w.dropped IS NULL
+          AND NOT EXISTS (SELECT 1 FROM chat_handled WHERE employee = r.employee AND message = m.id)
+          AND NOT EXISTS (SELECT 1 FROM outbox WHERE id = 'answer-' || m.news)
+          AND NOT EXISTS (SELECT 1 FROM chat_message a JOIN run o ON o.id = a.run
+              JOIN chat_shown k ON k.run = o.id AND k.message = m.id
+            WHERE m.news IS NULL AND o.chat = 'session' AND a.author = r.employee AND a.id > m.id
+              AND a.thread IS m.thread AND a.ticket IS m.ticket)
+        """, [.Int(run)])?
+    chat.reading.by_number(db, [row.int(0) for row in rows])?
+}
+
+/// Of the answer to this news on the merge request. There is never a second one.
+pub fn answer_id(news: i64) -> str { "answer-$news" }
+
+/// How the ID begins of all that a session hands in.
+pub fn handed_in_by(run: i64) -> str { "chat-$run-" }
+
+/// What earlier sessions of the same employee did about these messages before they failed or broke off.
+pub fn begun(db: lite.Db, run: i64) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT DISTINCT o.id FROM run r JOIN chat_shown s ON s.run = r.id
+          JOIN chat_shown t ON t.message = s.message JOIN run o ON o.id = t.run
+        WHERE r.id = ? AND o.id < r.id AND o.chat = 'session' AND o.employee = r.employee AND o.how <> 'handed_in'
+        ORDER BY o.id
+        """, [.Int(run)])?
+    let done: Vec<str> = []
+    for row in rows { done.append_move(core.told.done_by(db, handed_in_by(row.int(0)))?) }
+    done
+}
+
+pub fn is_session(db: lite.Db, run: i64) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    !db.rows("SELECT 1 FROM run WHERE id = ? AND chat = 'session'", [.Int(run)])?.is_empty()
+}
+
+/// All that it was shown is handled, unless it failed or broke off. The places it held are free again.
+pub fn end_session(db: lite.Db, event: i64, given: core.RunEnded) needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed } {
+    let _ = core.runs.end(db, event, given, .Some(.Session))?
+    if given.how != .HandedIn { return }
+    // another session of the same employee can have handled some of it
+    db.change("""
+        INSERT INTO chat_handled SELECT r.employee, s.message, r.id FROM run r JOIN chat_shown s ON s.run = r.id
+        WHERE r.id = ? ON CONFLICT DO NOTHING
+        """, [.Int(given.run)])?
+}
+
+priv fn show(db: lite.Db, run: i64, messages: Vec<i64>) needs { lite.Sqlite } fails { lite.Refused } {
+    for message in messages { db.change("INSERT INTO chat_shown VALUES (?, ?)", [.Int(run), .Int(message)])? }
+}
+
+/// For each of these messages the runs that failed on it, the first one first.
+priv fn failures(
+    db: lite.Db
+    kind: core.ChatRun
+    employee: str
+    since: i64
+    messages: Vec<chat.Message>
+) -> Vec<Vec<Failure>> needs { lite.Sqlite } fails { lite.Refused } {
+    let numbers = [one.id for one in messages]
+    let rows = db.rows("""
+        SELECT s.message, r.id, r.ended FROM chat_shown s JOIN run r ON r.id = s.run
+        WHERE s.message IN (SELECT value FROM json_each(?))
+          AND r.chat = ? AND r.employee = ? AND r.how = 'failed' AND r.id > ? ORDER BY r.id
+        """, [chat.reading.listed(numbers), .Text(kind.word()), .Text(employee.clone()), .Int(since)])?
+    let found: Vec<Vec<Failure>> = []
+    for number in numbers {
+        found.push([Failure { run: row.int(1), at: chat.reading.moment(row.text(2)) } for row in rows if row.int(0) == number])
+    }
+    found
+}

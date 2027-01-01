@@ -1,0 +1,160 @@
+/// A coder builds a task.
+namespace roles.coder
+
+const HAND_IN: str = "Use `swarm hand-in --message \"<what you changed>\" --test <rule>=<test>`, with a --test for each rule."
+
+/// The version of main that comes in with a task, and what the product manager solved of it before.
+pub struct Brought {
+    pub main: Option<str> = .None
+    pub extra: repo.Extra = repo.Extra {}
+    pub conflicts: Vec<str> = []
+}
+
+pub fn workplace(shop: run.Shop, job: roles.Job, mut brought: Brought) -> repo.Checkout needs { roles.Here } fails { repo.Failed, lite.Refused } {
+    let (w, me) = (shop.w(), job.ticket.clone())
+    let extra = repo.Extra {}
+    if shop.desk.ask({ mut o => o.core.main_to_bring(me.id)? })? is .Some(comes) {
+        if !w.versions.contains(w.tip(me.epic)?, comes.base)? {
+            extra = repo.Extra { main: .Some(comes.base.clone()), solution: comes.solution.clone(), solved: comes.solved.clone() }
+            brought.main = .Some(w.called(comes.base, [])?)
+        }
+    }
+    let checkout = w.prepare(me.epic, me.id, me.repository ?? "", true, extra)?
+    brought.extra = extra
+    brought.conflicts = checkout.conflicts.clone()
+    checkout
+}
+
+pub fn request(shop: run.Shop, job: roles.Job, brought: Brought) -> str {
+    let begun = roles.request.Begun { conflicts: brought.conflicts.clone(), ended: job.before.clone(), main: brought.main.clone() }
+    roles.request.coder(job.employee, job.ticket, begun, shop.w().is_alone())
+}
+
+/// What isn't handed in is saved for the next coder.
+pub fn over(shop: run.Shop, job: roles.Job, ending: run.Ending) needs { repo.Here } fails { repo.Failed } {
+    if ending.how != .HandedIn { let _ = shop.w().save_unfinished(job.ticket.epic, job.ticket.id, job.work.id, job.work.employee, ending.why)? }
+}
+
+pub fn hand_in(shop: run.Shop, job: roles.Job, brought: Brought, words: Vec<str>) -> run.channel.Reply needs { roles.Here } fails {
+    run.Refused
+    run.Misused
+    repo.Failed
+    std.sys.IoError
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (w, task, work) = (shop.w(), job.ticket.clone(), job.work.clone())
+    let wrong = run.commands.Problems.of(HAND_IN)
+    let given = run.commands.split(mut wrong, words, ["--message", "--test"], ["--require-ci"])
+    wrong.unknown(given.alone)
+    let tests = the_tests(mut wrong, given)
+    let message = roles.shared.the_message(mut wrong, given)
+    let requires_ci = given.has("--require-ci")
+    let tree = w.tree(task.epic)? // from here on, it's about this one and not about the files
+    wrong.add_all(w.refusals(task.epic, task.id, tree, shop.settings.protected, repo.Extra { main: .None, ..brought.extra.clone() })?)
+    for one in shop.desk.ask({ mut o => o.core.wrong_tests(task.id, tests)? })? { wrong.is_misused(one) }
+    wrong.done()?
+    let (result, now) = run.Run.gate(run.CHECK, tree)?
+    if result is .Some(its) {
+        if its.has_no_result() { return roles.shared.no_result(its, "Check") }
+        if !its.ok { return refused(shop, job, tree, now, its)? }
+    }
+    if now != tree { return roles.shared.files_changed(shop, "Nothing is handed in yet", tree, now, "hand in again")? }
+    sys.Points.reached("tree checked")
+    let done = run.undecided() {
+        // A commit alone doesn't say this. After a crash, it's read from here
+        let said: Vec<(str, std.json.Value)> = [
+            ("message", run.json.text(message))
+            ("tests", run.json.object([("${one.0}", run.json.texts(one.1)) for one in tests]))
+            ("requires_ci", run.json.flag(requires_ci))
+            ("tree", run.json.text(tree))
+            ("output", if result is .Some(its) { run.json.text(run.output(its)) } else { .Null })
+            ("seconds", if result is .Some(its) { std.json.Value.from_f64(its.seconds) } else { .Null })
+        ]
+        run.Run.note("hand-in", said)?
+        let sha = w.commit(task.epic, task.id, work.id, work.employee, message, tree)?
+        sys.Points.reached("committed")
+        let commit = handed_in(work, sha, w.branch(task.id), run.json.object(said))
+        // the commit is there already, so nothing can be put right if it isn't taken
+        run.Run.hand_in(.Commit(commit), roles.shared.handed_in("handed in"), "It's handed in") catch {
+            core.NotAllowed { problems } => fail repo.Failed.Git { why: std.text.join(problems, ", and ") }
+            _ => ?
+        }
+    }?
+    done ?? run.channel.over()
+}
+
+/// A hand-in that check refused. Too many of them and the task is stuck.
+priv fn refused(shop: run.Shop, job: roles.Job, tree: str, now: str, result: run.GateRun) -> run.channel.Reply needs { run.Run, repo.Here } fails {
+    run.Refused
+    repo.Failed
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let (shown, work) = (run.output(result), job.work.clone())
+    let given = core.CheckResult {
+        id: "work-${work.id}-refused-${stem(result.file)}"
+        ticket: job.ticket.id
+        employee: .Some(work.employee.clone())
+        work: .Some(work.id)
+        ok: false
+        tree: .Some(tree.clone())
+        output: .Some(shown.clone())
+        seconds: .Some(result.seconds)
+    }
+    let said = "Nothing is handed in, because check failed.\n\n$shown${roles.shared.also_changed(shop, tree, now)?}"
+    if roles.shared.hands_on(.CheckResult(given))?.goes_on { return roles.shared.no(said) }
+    let over = run.channel.over().text
+    run.channel.Reply { ok: false, text: "$said\n\nIt failed too often, so somebody else decides how it goes on. $over", ends: true }
+}
+
+/// The name of a file without its folder and its ending.
+priv fn stem(file: str) -> str {
+    let name = sys.parts(file).1
+    name.strip_suffix(".log") ?? name.clone()
+}
+
+/// By their rules.
+priv fn the_tests(mut wrong: run.commands.Problems, given: run.commands.Words) -> Vec<(i64, Vec<str>)> {
+    let tests: Vec<(i64, Vec<str>)> = []
+    for value in given.values("--test") {
+        let (before, after) = match (try std.text.split_once(value, "=")).ok() {
+            .Some(its) => (its.before.clone(), its.after.clone())
+            .None => (value.clone(), "")
+        }
+        let name = roles.texts.stripped(after)
+        let rule = run.commands.as_number(roles.texts.stripped(before))
+        if rule is .Some(number) && !name.is_empty() {
+            let known = false
+            for one in mut tests {
+                if one.0 == number {
+                    one.1.push(name.clone())
+                    known = true
+                }
+            }
+            if !known { tests.push((number, [name])) }
+        } else { wrong.is_misused("${sys.quoted(value)} isn't a rule's number and its test, such as 1=tests/test_a.py::test_b") }
+    }
+    tests
+}
+
+/// What the core gets, also after a crash. `said`: the line `hand-in` in the file of its run.
+pub fn handed_in(work: core.Work, sha: str, branch: str, said: std.json.Value) -> core.Commit {
+    let tests: Vec<(i64, Vec<str>)> = []
+    if said.get_view("tests") is .Some(group) && group is .Object { keys, .. } {
+        for i in 0..keys.len() { tests.push((run.commands.as_number(keys[i]) ?? 0, roles.json.texts_at(group, keys[i]))) }
+    }
+    let seconds: Option<f64> = if said.get_view("seconds") is .Some(its) { its.as_f64() } else { .None }
+    core.Commit {
+        id: "work-${work.id}-commit"
+        ticket: work.ticket
+        employee: .Some(work.employee.clone())
+        work: .Some(work.id)
+        sha: sha.clone()
+        branch: branch.clone()
+        text: .Some(roles.json.text_at(said, "message"))
+        requires_ci: roles.json.flag_at(said, "requires_ci")
+        tests
+        check: .Some(core.Checked { tree: roles.json.text_at(said, "tree"), output: roles.json.maybe_at(said, "output"), seconds })
+    }
+}

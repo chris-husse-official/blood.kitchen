@@ -1,0 +1,127 @@
+/// `just prove-all-migrations`, with parts that only note that they ran, and the words of the program.
+namespace migrations
+
+/// The parts in this folder, each of these scripts one command.
+priv fn beside(folder: str, all: Vec<(str, Vec<str>)>) -> Vec<Beside> {
+    [Beside { name: one.0.clone(), commands: [["sh", "-c", "cd $folder; $does"] for does in one.1] } for one in all]
+}
+
+/// The code, and what was said.
+priv fn ran(folder: str, all: Vec<(str, Vec<str>)>) -> (u8, str) needs { std.sys.Host, sys.Machine } {
+    provide { Notebook.Here, Halts.Never } {
+        provide { Says.Noted } {
+            let code = Places { root: folder.clone() }.run_parts(beside(folder, all)) catch { Halted { .. } => 9 }
+            (code, heard_so_far())
+        }
+    }
+}
+
+@tag("slow")
+test "the parts run side by side and show all that they say" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("all") { folder =>
+            // each one waits for the other
+            let waits = "touch NAME; while [ ! -e OTHER ]; do sleep 0.02; done; echo NAME is here"
+            let (code, said) = ran(folder, [("a", [waits.replace("NAME", "a").replace("OTHER", "b")]), ("b", [waits.replace("NAME", "b").replace("OTHER", "a"), "echo b goes on"])])
+            assert code == 0 && said.contains("a is here\na passed after ") && said.contains("b is here\nb goes on\nb passed after ")
+        }?
+    }
+}
+
+@tag("slow")
+test "it fails when one part fails" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("all") { folder =>
+            let (code, said) = ran(folder, [("a", ["echo it is wrong >&2; exit 1", "echo never"]), ("b", ["sleep 0.3; echo done"])])
+            assert code == 1 && said.contains("it is wrong\na failed after ") && !said.contains("never") && said.contains("done\nb passed after ")
+        }?
+    }
+}
+
+@tag("slow")
+test "ctrl c ends all parts" {
+    provide { std.sys.Host, sys.Machine, Notebook.Here } {
+        std.r#test.with_temp_dir("all") { folder =>
+            let waits = "touch kept; tail -f $folder/kept; true" // its name is in the command, so that it can be found
+            let code = provide { Halts.Once(folder.clone(), "tail -f"), Says.Noted } {
+                Places { root: folder.clone() }.run_parts(beside(folder, [("a", [waits.clone()]), ("b", [waits.clone()])])) catch { Halted { .. } => 9 }
+            }
+            assert code == 9 && processes_of(folder).is_empty()
+        }?
+    }
+}
+
+test "it proves our versions and the example" {
+    let all = parts_of("tool", ["the", "tests"], 8)
+    assert [one.name.clone() for one in all] == ["migration-tests", "proofs"]
+    assert std.text.join([std.text.join(one, " ") for one in all[1].commands], "; ") == "tool prove ${PROJECT.0} ${SHARED.0} ${EXAMPLE.0}; the tests --tag proofs --workers 2"
+    assert std.text.join(all[0].commands[0], " ") == "the tests --tag migrations --workers 4"
+}
+
+@tag("slow")
+test "the recipes run it" {
+    provide { std.sys.Host, sys.Machine } {
+        for (recipe, word) in [("migration", "make"), ("prove-all-migrations", "prove-all")] {
+            let its = sys.run(sys.Command { words: ["just", "--dry-run", recipe.clone(), "--some"], variables: std.sys.Env.vars(), folder: here().root.clone(), errors: .WithOutput })?
+            assert its.code == 0 && its.said().contains("migrations $word \"$$@\"")
+        }
+    }
+}
+
+/// Does what the words say in this folder, a repository whose main has nothing of the migrations.
+priv fn commanded(p: Places, words: Vec<str>) -> (u8, str) needs { std.sys.Host, sys.Machine, lite.Sqlite } {
+    provide { Notebook.Here, Halts.Never, Git.In(p.root.clone()), lite.web.Web.Nobody } {
+        provide { Says.Noted } {
+            provide { Tests.Real(p.clone()) } {
+                let code = p.command(words) catch { Halted { .. } => 9 }
+                (code, heard_so_far())
+            }
+        }
+    }
+}
+
+@tag("slow")
+test "a pull request only proves when it touches a migration" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("all") { folder =>
+            let _ = git_there(folder, ["init", "-b", "main"])?
+            let _ = git_there(folder, ["commit", "--allow-empty", "-m", "a start"])?
+            let _ = git_there(folder, ["update-ref", "refs/remotes/origin/main", "main"])?
+            let p = Places { root: folder.clone() }
+            let (code, said) = commanded(p, ["prove-all", "--if-touched"])
+            assert code == 0 && said.contains("touches no migration")
+            for words in [["prove-all", "--if-touched"].to_vec(), ["prove-all"].to_vec()] {
+                sys.make_folders(p.at("migrations"))?
+                if words.len() == 2 { sys.write(p.at("migrations/new"), [])? } else { sys.remove_file(p.at("migrations/new"))? }
+                provide { std.sys.Env.Overlay(patched([("SWARM_TESTS", "")])?) } {
+                    let (code, said) = commanded(p, words) // it goes on, and nothing says how the tests are run
+                    assert code == 1 && said.contains("SWARM_TESTS")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "it needs no terminal and makes a version" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("all") { folder =>
+            // only a view is new, so CQL has nothing to prove
+            let c = Chain.in_folder(folder)
+            sys.write(c.file(1, "sql"), std.bytes.of_str(SMALL))?
+            sys.write(c.schema, std.bytes.of_str("${SMALL}CREATE VIEW noted AS SELECT ticket FROM note;\n"))?
+            let (code, said) = commanded(here(), ["make", "--chain", folder.clone()])
+            assert code == 0 && said.contains("Version 2 is saved in $folder.")
+            assert sys.names_in(folder)?.filter({ name => name.starts_with("0002.") }).len() == 4
+        }?
+    }
+}
+
+test "words that nobody knows are refused" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        for words in ["", "drop", "make now", "check --all", "prove", "record"] {
+            let (code, said) = commanded(here(), if words == "" { [] } else { std.text.split(words, " ") })
+            assert code == 2 && said.starts_with("usage: make ")
+        }
+    }
+}

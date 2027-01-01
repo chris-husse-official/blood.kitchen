@@ -1,0 +1,80 @@
+/// Where the deliberate mistakes of `broken.blood` go into a workflow that knows nothing of them. Either the product's code
+/// is told something that isn't so, or what it changed is changed again after it.
+namespace proof
+
+priv fn change(mut f: flow.Facts, fits: flow.Ticket -> bool from {}, how: (mut flow.Ticket) -> ()) {
+    for i in 0..f.tickets.len() { if fits(f.tickets[i]) { how(mut f.tickets[i]) } }
+    if fits(f.ticket) { how(mut f.ticket) }
+}
+
+/// What the product looks at when this comes in for a ticket, with the mistake in it.
+fn Model.lies(m: Model, mut f: flow.Facts, input: Input) {
+    let .Some(what) = m.broken else { return }
+    let (me, at) = (f.ticket.id, f.ticket.state)
+    let is_epic = f.ticket.level == .Epic
+    let epic_at = f.epic().state
+    match what {
+        .FinalStaysFinal => if f.ticket.level == .Story && at == .Done {
+            change(mut f, { t => t.id == me }) { mut t => t.state = .ProductReview }
+            if input == .Cancel { f.cancelling.push(me) } // nobody looks for that on a ticket that is over
+        }
+        .EpicReleaseIsUndisturbed => if is_epic && input == .Cancel && at == .Release { change(mut f, { t => t.id == me }) { mut t => t.state = .Ci } }
+        .ManualNeedsApproval => if is_epic && input == .Good { change(mut f, { t => t.id == me }) { mut t => t.approval = .Nobody } }
+        .EpicNotStarted => if !is_epic && f.epic().counts_as() == .Ready {
+            change(mut f, { t => t.level == .Epic }) { mut t =>
+                t.state = .InProgress
+                t.came_from = .None
+            }
+        }
+        .StoryBuildsInItsEpic => if !is_epic && epic_at == .ProductReview { change(mut f, { t => t.level == .Epic }) { mut t => t.state = .InProgress } }
+        .StoriesBuiltForReview => if is_epic && input != .Cancel && at == .InProgress {
+            change(mut f, { t => t.level == .Story && !t.state.is_final() }) { mut t => t.state = .ProductReview }
+        }
+        .StoriesSettledAfterReview => if is_epic && input != .Cancel && at == .ProductReview {
+            change(mut f, { t => t.level == .Story && !t.state.is_final() }) { mut t => t.state = .Done }
+        }
+        .NothingOpenInReview => if is_epic && input != .Cancel && at == .InProgress {
+            change(mut f, { t => t.level == .Task && t.parent == .Some(me) && !t.state.is_final() }) { mut t => t.state = .Done }
+        }
+        .StoryBuiltIsClosed => if f.ticket.level == .Story && input != .Cancel && f.tickets.any({ t => t.parent == .Some(me) && t.state == .Done }) {
+            change(mut f, { t => t.parent == .Some(me) && !t.state.is_final() }) { mut t => t.state = .Done }
+        }
+        .DependencyIsMerged => if input == .Coder { change(mut f, { t => t.id == me }) { mut t => t.builds_on = [] } }
+        .TaskReleaseIsUndisturbed => if input == .Question && !is_epic && at == .Release { change(mut f, { t => t.id == me }) { mut t => t.state = .Ci } }
+        .OneTaskPerWorktree => if input == .Answer && f.ticket.level == .Task {
+            change(mut f, { t => t.level == .Task && t.id != me && !t.state.is_final() }) { mut t => t.state = .Ready }
+        }
+        // these are handed in without anything that comes in for the ticket
+        .StoryChangesOnlyInReview => if is_epic && input == .Nothing && at == .InProgress { change(mut f, { t => t.id == me }) { mut t => t.state = .ProductReview } }
+        .StoryNotStarted => if f.ticket.level == .Story && input == .Nothing && at == .Ready { change(mut f, { t => t.id == me }) { mut t => t.state = .InProgress } }
+        .TaskBuildsInItsStory => if input == .Nothing && at == .ProductReview && f.findings.any({ one => one.ticket == me }) && !is_epic { change(mut f, { t => t.id == me }) { mut t => t.state = .InProgress } }
+        .NothingMergedBeforeReady => if input is .Good | .Nothing {
+            change(mut f, { t => t.level == .Epic }) { mut t => t.approval = .Nobody }
+            f.missing = .None
+        }
+        _ => {}
+    }
+}
+
+/// The state after this step, with the mistake in it.
+fn Model.goes_wrong(m: Model, s: State, a: Act, mut n: State) {
+    let .Some(what) = m.broken else { return }
+    let .Moves(number) = a.doing else { return }
+    let line = m.lines.line(number)
+    if a.ticket == EPIC {
+        match what {
+            .EpicNeverStuck => if line.name == "interfered" { for i in 1..=m.shape.stories { n.stories[i].said = .None } }
+            .OldApprovalsAreGone => if line.name == "code-findings" { n.epic.passed = s.epic.passed }
+            .EpicReviewedInOrder => if line.name == "code-approved" { n.epic.passed = s.epic.passed }
+            .CancelledIsClosed => if line.name == "cancel" { n.tasks = s.tasks }
+            _ => {}
+        }
+    } else if a.ticket > TASK {
+        let k = (a.ticket - TASK).to_u64()
+        match what {
+            .BlockedKnowsTheWayBack => if line.name == "qa-findings-to-lead" { n.tasks[k].from = .None }
+            .TaskReviewedInOrder => if line.way == .Setback { n.tasks[k].passed = s.tasks[k].passed }
+            _ => {}
+        }
+    }
+}

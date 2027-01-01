@@ -1,0 +1,397 @@
+/// Every migration on fuzzed databases and on those that were recorded in the middle of an epic: our own ones, and an
+/// example that follows version 1. It's made like a real one, with `just migration --chain tests/migrations/example`.
+namespace migrations
+
+/// The names of the recorded databases, each with its version and without .db.gz: `0001/ci-runs`.
+priv fn moments() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for version in sys.names_in(here().at(RECORDED))? {
+        for name in sys.names_in(here().at("$RECORDED/$version"))? { if name.ends_with(END) { out.push("$version/${name[..name.len() - END.len()]}") } }
+    }
+    out.sort()
+    out
+}
+
+priv fn unpack(moment: str, path: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error } {
+    sys.write(path, std.compress.gzip.decompress(sys.read(here().at("$RECORDED/$moment$END"))?, 100_000_000)?)?
+}
+
+priv fn planned_in(c: Chain, number: i64) -> Plan needs { lite.Sqlite, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let (before, operations) = read(sys.read_text(c.file(number, "yaml"))?)?
+    plan(c.snapshot(before)?, c.snapshot(number)?, operations)?
+}
+
+/// Everything in a database, also what no user of it sees. Each row is as SQL writes it.
+priv fn content(db: lite.Db) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let out = ["version ${db.rows("PRAGMA user_version", [])?[0].int(0)}"]
+    for table in db.rows("SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY name", [])? {
+        out.push(table.text(1))
+        if table.text(1).starts_with("CREATE VIRTUAL") { continue }
+        let columns = db.rows("SELECT group_concat('quote(\"' || name || '\")', ' || '','' || ') FROM pragma_table_info(?)", [.Text(table.text(0))])?[0].text(0)
+        for row in db.rows("SELECT $columns FROM \"${table.text(0)}\" ORDER BY 1", [])? { out.push("${table.text(0)}: ${row.text(0)}") }
+    }
+    out
+}
+
+priv fn at_five() -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: 1767571200000000000 }) }
+
+/// As `serve` does it.
+priv fn brought_up(path: str, c: Chain) needs { lite.Sqlite, std.sys.Fs } fails {
+    lite.Refused, std.sys.IoError, Refused, store.NewerSchema, store.WithdrawnSchema, store.OtherSchema, store.migrate.NoCopy, store.migrate.MigrationFailed
+} { let _ = store.migrate.bring_up_to_date(path, "$path-copies", at_five(), c.whole()?) { _ => () }? }
+
+// ---- fuzzed ---------------------------------------------------------------------------------------------------------
+
+test "the example has what a real migration can have" {
+    provide { std.sys.Host } {
+        let (_, operations) = read(sys.read_text(here().example().file(2, "yaml"))?)?
+        let wanted: Vec<Operation> = [
+            .AddTable("example"), .AddColumn("version", "size", .Some(.Text("normal"))), .AddColumn("ticket", "example", .Some(.Null)), .Loosen("ticket", "approval")
+        ]
+        assert operations.len() == wanted.len() && wanted.all({ one => operations.contains(one) })
+    }
+}
+
+@tag("slow", "migrations")
+test "[R11.1-1] every migration keeps fuzzed data" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let problems: Vec<str> = []
+        std.r#test.with_temp_dir("fuzzed") { folder =>
+            for c in here().chains() {
+                for number in c.later() {
+                    let what = planned_in(c, number)?
+                    let (old, new, sql) = (c.snapshot(c.before(number)?)?, c.snapshot(number)?, sys.read_text(c.file(number, "run.sql"))?)
+                    for seed in seeds() { for one in try_out(old, new, what, sql, folder, seed) { problems.push("${c.folder}, version $number: $one") } }
+                }
+            }
+        }?
+        assert std.text.join(problems, "\n") == ""
+    }
+}
+
+@tag("slow", "migrations")
+test "[R11.1-1] a killed migration of fuzzed data changes nothing" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        // what is on the disk after a step is what a process leaves that is killed there: at the start, in the middle, at the
+        // last statement, and when only saving is left
+        for c in here().chains() {
+            if c.later().is_empty() { continue }
+            std.r#test.with_temp_dir("killed") { folder =>
+                let path = "$folder/swarm.db"
+                let db = lite.open(path)?
+                fill(db, c.snapshot(1)?, 1, ROWS)?
+                db.script("PRAGMA user_version = 1; PRAGMA journal_mode = WAL")?
+                let before = content(db)?
+                db.close()
+                let whole = c.whole()?
+                let statements: u64 = 0
+                for number in whole.way(1) ?? [] { statements += whole.script(number).len() }
+                let looks: Vec<u64> = [0, 1, statements / 4, statements / 2, statements, statements + 1]
+                let steps: Vec<str> = []
+                let _ = store.migrate.bring_up_to_date(path, "$folder/copies", at_five(), whole) { step =>
+                    if looks.any({ one => one == steps.len() }) || step == "saved" {
+                        let there = "$folder/killed-${steps.len()}"
+                        sys.make_folders(there)?
+                        for name in sys.names_in(folder)? { if name.starts_with("swarm.db") { std.sys.Fs.copy_file("$folder/$name", "$there/$name")? } }
+                    }
+                    steps.push(step.clone())
+                }?
+                assert steps.len() > statements + 1 && statements > 10
+                let count: u64 = 0
+                for i in 0..steps.len() {
+                    if !sys.exists("$folder/killed-$i") { continue }
+                    count += 1
+                    let left = lite.open("$folder/killed-$i/swarm.db")?
+                    defer left.close()
+                    if steps[i] == "saved" {
+                        assert left.rows("PRAGMA user_version", [])?[0].int(0) == c.numbers()[c.numbers().len() - 1]
+                    } else {
+                        assert content(left)? == before
+                    }
+                }
+                assert count >= 5
+            }?
+        }
+    }
+}
+
+// ---- recorded -------------------------------------------------------------------------------------------------------
+
+/// Version by version, each compared with what its operations say, and then all at once with the same end.
+priv fn wrong_after(moment: str, c: Chain, folder: str) -> Vec<str> needs { lite.Sqlite, std.sys.Env, std.sys.Fs } fails {
+    lite.Refused, std.sys.IoError, std.compress.gzip.Error, Refused, std.Malformed, std.Overflow
+    store.NewerSchema, store.WithdrawnSchema, store.OtherSchema, store.migrate.NoCopy, store.migrate.MigrationFailed
+} {
+    let (steps, once) = ("$folder/steps.db", "$folder/swarm.db")
+    unpack(moment, steps)?
+    unpack(moment, once)?
+    let out: Vec<str> = []
+    let whole = c.whole()?
+    let db = lite.open(steps)?
+    defer db.close()
+    for number in whole.way(std.text.parse_i64(moment[..4])?) ?? [] {
+        let what = planned_in(c, number)?
+        let wanted = expected(db, what)?
+        let rows: i64 = 0
+        for one in wanted.values_view() { for its in one.all.values_view() { rows += its.times } }
+        if rows <= 100 { out.push("only $rows rows were compared") }
+        db.script("PRAGMA foreign_keys = OFF; BEGIN")?
+        for statement in whole.script(number) { db.script(statement)? }
+        db.script("PRAGMA user_version = $number; COMMIT")?
+        out.append_move(compare(db, what, wanted, c.snapshot(number)?)?)
+    }
+    brought_up(once, c)?
+    let other = lite.open(once)?
+    defer other.close()
+    if content(db)? != content(other)? { out.push("all at once it ends in another way") }
+    [("$moment in ${c.folder}: $one") for one in out]
+}
+
+@tag("slow", "migrations")
+test "[R11.1-1] everything in a recorded database is still there" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        let problems: Vec<str> = []
+        for moment in moments()? {
+            std.r#test.with_temp_dir("recorded") { folder =>
+                problems.append_move(wrong_after(moment, here().project(), folder)?)
+                // the example only follows version 1
+                if moment.starts_with("0001/") {
+                    sys.make_folders("$folder/example")?
+                    problems.append_move(wrong_after(moment, here().example(), "$folder/example")?)
+                }
+            }?
+        }
+        assert std.text.join(problems, "\n") == ""
+    }
+}
+
+/// `check` can't see that the SQL loses a value, when somebody has made up the proof. The tests above, which CI's job
+/// `migrations` runs, do.
+@tag("slow", "migrations")
+test "a migration with a made up proof fails on a pull request" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, lite.web.Web.Nobody } {
+        std.r#test.with_temp_dir("recorded") { folder =>
+            let c = Chain.in_folder(folder)
+            for name in sys.names_in(here().example().folder)? { sys.write(std.path.join(folder, name), sys.read(std.path.join(here().example().folder, name))?)? }
+            let right = sys.read_text(c.file(2, "run.sql"))?
+            let wrong = right.replace("\"priority\", \"source\", NULL,", "\"priority\", NULL, NULL,")
+            assert wrong != right && here().fits(c, 2).is_empty()
+            sys.write(c.file(2, "run.sql"), std.bytes.of_str(wrong))?
+            assert here().fits(c, 2) == ["0002.proof.json: sql isn't what was proved"]
+            sys.write(c.file(2, "proof.json"), std.bytes.of_str(here().record_of(c, 2)?.proof.encode()))?
+            assert here().fits(c, 2).is_empty()
+            let found = try_out(c.snapshot(1)?, c.snapshot(2)?, planned_in(c, 2)?, sys.read_text(c.file(2, "run.sql"))?, folder, seeds()[0])
+            assert some_says(found, ["ticket: ", "rows are gone or changed"])
+        }?
+    }
+}
+
+/// Everything that is in the database, by table, apart from the times: a test's clock starts again with every database.
+priv fn saved(db: lite.Db) -> Map<str, Vec<Vec<lite.Val>>> needs { lite.Sqlite } fails { lite.Refused } {
+    let times: Vec<str> = ["event.at", "outbox.sent_at", "run.started", "run.ended", "pause.until", "provider_wait.until"]
+    let out: Map<str, Vec<Vec<lite.Val>>> = Map.new()
+    for table in db.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite%' AND name NOT LIKE 'chat_search%' ORDER BY name", [])? {
+        let name = table.text(0)
+        let columns = [store.in_quotes(one.text(0)) for one in db.rows("SELECT name FROM pragma_table_info(?)", [.Text(name.clone())])? if !times.contains("$name.${one.text(0)}")]
+        if columns.is_empty() { continue }
+        let order = std.text.join(["${i + 1}" for i in 0..columns.len()], ", ")
+        out.insert(name.clone(), [row.values.clone() for row in db.rows("SELECT ${std.text.join(columns, ", ")} FROM ${store.in_quotes(name)} ORDER BY $order", [])?])
+    }
+    out
+}
+
+priv fn place_of(db: lite.Db, table: str, column: str) -> Option<u64> needs { lite.Sqlite } fails { lite.Refused } {
+    let all = db.rows("SELECT name FROM pragma_table_info(?)", [.Text(table.clone())])?
+    for i in 0..all.len() { if all[i].text(0) == column { return .Some(i) } }
+    .None
+}
+
+/// Whether a transition applied, or whether a model was given something.
+priv fn has_something(v: std.json.Value) -> bool {
+    if v.get_view("applies") is .Some(its) { return its.as_bool() == .Some(true) }
+    match v {
+        .Null => false
+        .Str(text) => text != ""
+        _ => if v.is_array() || v.is_object() { v.len() > 0 } else { v.as_bool() != .Some(false) }
+    }
+}
+
+/// What a version wrote in its own way stays as it was written, whatever today's code would write there.
+priv fn as_written(old: lite.Db, db: lite.Db, mut end: Map<str, Vec<Vec<lite.Val>>>) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, std.json.Bad } {
+    let out: Vec<str> = []
+    let last = old.rows("SELECT max(id) FROM event", [])?[0].int(0)
+    for (table, column) in [("step", "asked"), ("llm_question", "given"), ("result", "tested")] {
+        let place = place_of(db, table, column)? ?? 0
+        let is_there = place_of(old, table, column)?.is_some()
+        let then: Map<i64, lite.Val> = Map.new()
+        // a column that came later says nothing about what was written before
+        for row in old.rows("SELECT id, ${if is_there { column } else { "NULL" }} FROM $table", [])? { then.insert(row.int(0), row.values[1].clone()) }
+        let rows = end.lookup(table) ?? []
+        let before: u64 = 0
+        for i in 0..rows.len() {
+            let .Int(id) = rows[i][0] else { continue }
+            if id <= last { before += 1 }
+            let .Some(was) = then.lookup(id) else { continue }
+            // what is new may only be there when it says nothing, and `clash` is gone
+            if column != "tested" && was is .Text(known) && rows[i][place] is .Text(now) {
+                let (known, now) = (std.json.Value.parse(known)?, std.json.Value.parse(now)?)
+                for one in [(known.clone(), now.clone()), (now.clone(), known.clone())] {
+                    if one.0 is .Object { keys, .. } {
+                        for j in 0..keys.len() {
+                            let its = one.0.get_view(keys[j]) ?? std.json.Value.Null
+                            match one.1.get_view(keys[j]) {
+                                .None => if has_something(its) { out.push("$table $id: `${keys[j]}` is only in one of them") }
+                                .Some(other) => if column == "given" && other.encode() != its.encode() { out.push("$table $id: `${keys[j]}` is another one") }
+                            }
+                        }
+                    }
+                }
+            }
+            rows[i][place] = was
+        }
+        if before != then.len() { out.push("$table has ${then.len()} rows from before, not $before") }
+        end.insert(table.clone(), rows)
+    }
+    // before version 3, only the result of the merge says that the epic is merged
+    let merged = [row.int(0) for row in db.rows("SELECT id FROM repository_merged", [])?]
+    let all = end.lookup("repository_merged") ?? []
+    end.insert("repository_merged", all.filter({ row => if row[0] is .Int(id) { id > last || merged.contains(id) } else { true } }))
+    out
+}
+
+/// Plays the epic to its end, and gives all that is saved then.
+priv fn played_on(path: str, c: Chain) -> Map<str, Vec<Vec<lite.Val>>> needs { lite.Sqlite, std.sys.Fs } fails { std.sys.IoError, Refused, lite.Refused, NotRecorded } {
+    provide { Seconds(std.sync.Atomic.new(0)) } {
+        let p = Played.open(path, c.whole()?)?
+        defer p.close()
+        p.play({ _ => () })?
+        saved(p.c.store.db)?
+    }
+}
+
+/// What is wrong in this part of all recorded databases. There are several, so that they can run side by side.
+priv fn going_on(part: u64) -> str needs { std.sys.Host, sys.Machine, lite.Sqlite } fails {
+    lite.Refused, std.sys.IoError, std.compress.gzip.Error, Refused, NotRecorded, std.json.Bad
+    store.NewerSchema, store.WithdrawnSchema, store.OtherSchema, store.migrate.NoCopy, store.migrate.MigrationFailed
+} {
+    let ours = here().project()
+    let problems: Vec<str> = []
+    let all = moments()?
+    std.r#test.with_temp_dir("played") { folder =>
+        // the same epic, played from its beginning on a new database
+        let whole = played_on("$folder/expected.db", ours)?
+        for at in 0..all.len() {
+            if at % PARTS != part { continue }
+            let moment = all[at].clone()
+            let name = moment.replace("/", "-")
+            let (path, recorded) = ("$folder/$name.db", "$folder/$name-recorded.db")
+            unpack(moment, path)?
+            unpack(moment, recorded)?
+            brought_up(path, ours)?
+            let (old, db) = (lite.open(recorded)?, lite.open(path)?)
+            let wanted = whole.clone()
+            for one in as_written(old, db, mut wanted)? { problems.push("$moment: $one") }
+            old.close()
+            db.close()
+            let found = played_on(path, ours)?
+            if found.len() != wanted.len() { problems.push("$moment: other tables") }
+            for (table, rows) in wanted.entries() {
+                let its = found.lookup(table) ?? []
+                // a database from before knows the moves of its version, and `clash` is one of them
+                if table == "defined_move" { continue }
+                for i in 0..std.num.max(rows.len(), its.len()) {
+                    if i < rows.len() && i < its.len() && rows[i] == its[i] { continue }
+                    let (one, other) = (if i < rows.len() { std.text.join([bare(v) for v in rows[i]], ", ") } else { "nothing" }, if i < its.len() { std.text.join([bare(v) for v in its[i]], ", ") } else { "nothing" })
+                    problems.push("$moment: $table has\n  $other, not\n  $one")
+                    break
+                }
+            }
+        }
+    }?
+    std.text.join(problems, "\n")
+}
+
+const PARTS: u64 = 4
+
+@tag("slow", "migrations")
+test "[R11.1-2] the epic goes on after the migration: part 1" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert going_on(0)? == "" } }
+
+@tag("slow", "migrations")
+test "[R11.1-2] the epic goes on after the migration: part 2" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert going_on(1)? == "" } }
+
+@tag("slow", "migrations")
+test "[R11.1-2] the epic goes on after the migration: part 3" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert going_on(2)? == "" } }
+
+@tag("slow", "migrations")
+test "[R11.1-2] the epic goes on after the migration: part 4" { provide { std.sys.Host, sys.Machine, lite.Sqlite } { assert going_on(3)? == "" } }
+
+const NEW_EVENT: str = "INSERT INTO event (at) VALUES ('2026');"
+const NEW_RUN: str = """
+    INSERT INTO run (id, work, ticket, employee, role, provider, model, file, started)
+      SELECT (SELECT max(id) FROM event), id, ticket, employee, role, 'claude', 'opus', 'run.ndjson', '2026' FROM work WHERE ticket = TASK LIMIT 1;
+    """
+
+@tag("slow", "migrations")
+test "the triggers still refuse what they should" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        for c in [here().project(), here().example()] {
+            std.r#test.with_temp_dir("triggers") { folder =>
+                unpack("0001/task-built", "$folder/swarm.db")?
+                brought_up("$folder/swarm.db", c)?
+                let db = lite.open("$folder/swarm.db")?
+                defer db.close()
+                db.script("PRAGMA foreign_keys = ON")?
+                let task = "${db.rows("SELECT ticket FROM move WHERE name = 'built' AND to_state = 'code_review'", [])?[0].int(0)}"
+                for (before, last, why) in [
+                    ("", "UPDATE chat_message SET text = 'I never said that'", "a-message-stays"), ("", "DELETE FROM ticket WHERE id = TASK", "tickets-are-kept")
+                    ("${NEW_EVENT}INSERT INTO move SELECT (SELECT max(id) FROM event), id, 'jumped', state, 'done' FROM ticket WHERE id = TASK;"
+                    , "UPDATE ticket SET state = 'done', step = (SELECT max(id) FROM event) WHERE id = TASK", "move-is-defined")
+                    ("$NEW_EVENT$NEW_RUN$NEW_EVENT", NEW_RUN, "UNIQUE constraint failed: run.work")
+                ] {
+                    db.script("BEGIN")?
+                    if before != "" { db.script(before.replace("TASK", task))? }
+                    assert refused_by(db, last.replace("TASK", task)) == why
+                    if db.is_changing() { db.script("ROLLBACK")? }
+                }
+            }?
+        }
+    }
+}
+
+@tag("slow", "migrations")
+test "every snapshot has recorded databases" {
+    provide { std.sys.Host, sys.Machine } {
+        let wanted: Vec<str> = []
+        for number in here().project().numbers() { for one in MOMENTS { wanted.push("${in_four(number)}/${one.0}") } }
+        wanted.sort()
+        assert moments()? == wanted
+        for moment in wanted { assert sys.read(here().at("$RECORDED/$moment$END"))?.len() < LARGEST }
+    }
+}
+
+@tag("slow", "migrations")
+test "a new version can be recorded" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        // with the number of the version, although it isn't one of ours yet
+        let schema = our_schema()?
+        std.r#test.with_temp_dir("record") { folder =>
+            record("$folder/0007", store.Chain { versions: [store.Version { number: 7, from: 0, snapshot: schema.clone(), run: "" }], schema: schema.clone() })?
+            let found = sys.names_in("$folder/0007")?
+            found.sort()
+            let wanted = ["${one.0}$END" for one in MOMENTS]
+            wanted.sort()
+            assert found == wanted
+            sys.write("$folder/one.db", std.compress.gzip.decompress(sys.read("$folder/0007/ci-runs$END")?, 100_000_000)?)?
+            let db = lite.open("$folder/one.db")?
+            defer db.close()
+            assert db.rows("PRAGMA user_version", [])?[0].int(0) == 7
+        }?
+    }
+}
+
+/// The same ones each time, and two by chance when MIGRATION_SEEDS=new.
+fn seeds() -> Vec<u64> needs { std.sys.Env, std.sys.Clock } {
+    let all: Vec<u64> = [1, 2, 3]
+    if std.sys.Env.var("MIGRATION_SEEDS") == .Some("new") { all.append_move(chance_seeds(2)) }
+    all
+}

@@ -1,0 +1,824 @@
+/// What comes in from agents, from you, and from outside.
+///
+/// Each has an ID from its caller. The same ID twice is the same input, and the second one changes nothing.
+namespace core
+
+// ---- parts of them --------------------------------------------------------------------------------------------------
+
+/// A finding: what is wrong, where, and what would fix it.
+@derive(Eq, Show)
+pub struct Problem {
+    pub what: str
+    pub place: str
+    pub fix: str
+    /// None: the reviewed ticket itself. A review of an epic can name one of its stories.
+    pub ticket: Option<i64> = .None
+    /// A coder can't fix it within the plan.
+    pub needs_plan: bool = false
+    /// The files that don't fit with main, when it's about bringing main in.
+    pub conflicts: Vec<str> = []
+    /// Those of them that only the product manager may change.
+    pub protected: Vec<str> = []
+    /// What it's about. None: nobody said it, or the epic has only one.
+    pub repository: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct StoryText {
+    pub title: str
+    pub text: str
+    /// Each with its number, which it keeps from version to version.
+    pub rules: Vec<(i64, str)> = []
+    /// None: a new story.
+    pub ticket: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct TaskPlan {
+    pub title: str
+    pub text: str
+    /// Rules of its story.
+    pub covers: Vec<i64> = []
+    /// Findings.
+    pub fixes: Vec<i64> = []
+    /// Tasks that exist already.
+    pub builds_on: Vec<i64> = []
+    /// Tasks of the same plan, by their place in it from 0.
+    pub after: Vec<i64> = []
+    pub requires_ci: bool = false
+    /// The one it works in. Empty: the project has only one, or it only waits.
+    pub repository: str = ""
+    /// The others are planned with the epic's review, and done while it's released.
+    pub kind: flow.Kind = .Work
+    /// Succeeds once a wait is over. None: you say it.
+    pub command: Option<str> = .None
+}
+
+/// Check passed on exactly this commit.
+@derive(Eq, Show)
+pub struct Checked {
+    /// Git's ID of the content it ran on.
+    pub tree: str
+    pub output: Option<str> = .None
+    pub seconds: Option<f64> = .None
+}
+
+/// Where a suite ran. `Project`: the whole suite only ran in the project's own CI.
+@derive(Copy, Eq, Show)
+pub enum Suite { Machine, Project }
+
+/// What somebody else did to a branch or a merge request.
+@derive(Copy, Eq, Show)
+pub enum Interfered { Commits, Closed, BranchDeleted }
+
+@derive(Copy, Eq, Show)
+pub enum Reason { Stopped, Crashed, MovedOn }
+
+@derive(Copy, Eq, Show)
+pub enum How { HandedIn, Asked, Failed, Interrupted }
+
+/// As it's saved.
+pub fn Suite.word(s: Suite) -> str { match s { .Machine => "machine", .Project => "project" } }
+
+/// As it's saved.
+pub fn Interfered.word(i: Interfered) -> str {
+    match i {
+        .Commits => "commits"
+        .Closed => "closed"
+        .BranchDeleted => "branch_deleted"
+    }
+}
+
+/// As it's saved.
+pub fn How.word(h: How) -> str {
+    match h {
+        .HandedIn => "handed_in"
+        .Asked => "asked"
+        .Failed => "failed"
+        .Interrupted => "interrupted"
+    }
+}
+
+/// What the work of a run ends with, when it isn't a result.
+@derive(Eq, Show)
+pub enum Then { FailedTry(FailedTry), Interrupted(Interrupted) }
+
+// ---- epics and stories ----------------------------------------------------------------------------------------------
+
+/// A new epic, or a new version of one and of its stories. What stays the same gets no new version.
+@derive(Eq, Show)
+pub struct WriteEpic {
+    pub id: str
+    pub title: str
+    pub text: str
+    pub stories: Vec<StoryText> = []
+    /// None: a new epic.
+    pub ticket: Option<i64> = .None
+    pub role: str = "product_manager"
+    // only of a new one
+    pub source: Option<str> = .None
+    pub from_improvement: bool = false
+    pub approval: flow.Approval = .Nobody
+    /// A message. The epic is linked to its thread, or to the ticket it's on.
+    pub wished_in: Option<i64> = .None
+    /// Only once you've agreed to a large change on the merge request: your words, after you've seen what is written here.
+    pub agreed: Option<str> = .None
+}
+
+/// You've seen what the stories would say with a large change on the merge request, and don't want it after all.
+@derive(Eq, Show)
+pub struct TurnDown {
+    pub id: str
+    pub ticket: i64
+    pub change: i64
+    /// Your words, which its author gets as the answer.
+    pub text: str
+    pub role: str = "product_manager"
+}
+
+/// What you said about an epic and its stories.
+///
+/// In Backlog a model decides whether it's a yes. In Ready, in Product Review, and in Backlog for an epic from an
+/// improvement, the product manager judges that, and only hands in a clear yes: there it counts at once.
+@derive(Eq, Show)
+pub struct Agree { pub id: str, pub ticket: i64, pub text: str }
+
+@derive(Eq, Show)
+pub struct RoomForEpic { pub id: str, pub ticket: i64, pub role: str = "swarm" }
+
+/// An epic is Ready at once, since you've said yes to the import, or to adopting a repository.
+@derive(Eq, Show)
+pub struct ReadyFromImport {
+    pub id: str
+    pub ticket: i64
+    /// No other epic starts before it's merged or cancelled.
+    pub holds_up: bool = true
+}
+
+/// These epics swap their places, so that they come in this order.
+@derive(Eq, Show)
+pub struct Reorder { pub id: str, pub epics: Vec<i64>, pub role: str = "product_manager" }
+
+/// Cancels an epic or a story, with everything below it.
+@derive(Eq, Show)
+pub struct Cancel {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "owner"
+    pub text: Option<str> = .None
+    /// You were told which repositories of the epic stay merged.
+    pub knows_what_stays: bool = false
+}
+
+/// Cancels a task together with a new plan for what it covered.
+@derive(Eq, Show)
+pub struct ReplaceTask {
+    pub id: str
+    pub ticket: i64
+    pub text: str
+    pub tasks: Vec<TaskPlan> = []
+    /// Findings, each with the finished task that fixed it.
+    pub settled: Vec<(i64, i64)> = []
+    pub role: str = "dev_lead"
+}
+
+/// What somebody found out about a ticket. It moves nothing.
+@derive(Eq, Show)
+pub struct Note { pub id: str, pub ticket: i64, pub role: str, pub employee: Option<str> = .None, pub text: str }
+
+// ---- work -----------------------------------------------------------------------------------------------------------
+//
+// What somebody hands in for the ticket it works on. In each of these:
+// `visit`: the one the work was started in. None: the current one.
+// `work`: the ID of the work it was started for, which says its visit too. None: the open one.
+
+@derive(Eq, Show)
+pub struct TakeWork { pub id: str, pub ticket: i64, pub role: str, pub employee: str }
+
+@derive(Eq, Show)
+pub struct CheckedAgainstMain {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "product_manager"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub ok: bool = true
+    pub text: Option<str> = .None
+}
+
+/// The tasks of a story, or the follow-ups of a story or an epic. In the epic's Code Review: what its release needs, in
+/// place of what was planned for it before.
+@derive(Eq, Show)
+pub struct Plan {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "dev_lead"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub tasks: Vec<TaskPlan>
+}
+
+/// The coder is finished.
+@derive(Eq, Show)
+pub struct Commit {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "coder"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub sha: str
+    pub branch: str
+    pub text: Option<str> = .None
+    /// By the number of their rule.
+    pub tests: Vec<(i64, Vec<str>)> = []
+    /// The coder asks for a CI run.
+    pub requires_ci: bool = false
+    /// None: its result comes later, as a `CheckResult`.
+    pub check: Option<Checked> = .None
+}
+
+/// Without a commit it's a hand-in that check refused.
+@derive(Eq, Show)
+pub struct CheckResult {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "coder"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub ok: bool
+    pub sha: Option<str> = .None
+    /// Git's ID of the content it ran on.
+    pub tree: Option<str> = .None
+    pub output: Option<str> = .None
+    pub seconds: Option<f64> = .None
+}
+
+/// Without findings it's an approval.
+@derive(Eq, Show)
+pub struct Review {
+    pub id: str
+    pub ticket: i64
+    pub role: str
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub sha: str
+    pub findings: Vec<Problem> = []
+    /// Existing ones that were changed or removed.
+    pub changed_tests: Vec<str> = []
+    pub text: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CiResult {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "ci_agent"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub ok: bool
+    pub sha: str
+    /// The version of main an epic was tested on.
+    pub base: Option<str> = .None
+    pub tested: Suite = .Machine
+    /// The real problems of an epic.
+    pub findings: Vec<Problem> = []
+    /// What the CI agent fixed itself.
+    pub small_fixes: Vec<str> = []
+    /// The repositories of these fixes. Only asked for once a part of the epic is merged.
+    pub fixed_in: Vec<str> = []
+    pub output: Option<str> = .None
+    pub seconds: Option<f64> = .None
+}
+
+/// The swarm itself merges, or the CI agent.
+@derive(Eq, Show)
+pub struct MergeResult {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "ci_agent"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub ok: bool
+    /// What was merged.
+    pub sha: Option<str> = .None
+    /// The version of main an epic was merged into.
+    pub base: Option<str> = .None
+    /// What main is afterwards. None: the merged commit itself.
+    pub main: Option<str> = .None
+    /// Main had moved in the moment of the merge, so it isn't exactly what was tested.
+    pub other_main: bool = false
+    /// The commit that a task became on the epic's branch.
+    pub merged: Option<str> = .None
+    pub text: Option<str> = .None
+}
+
+/// Main came into the epic's branch, or there was a conflict.
+@derive(Eq, Show)
+pub struct MainBroughtIn {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "swarm"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub ok: bool
+    pub base: str
+    /// What the epic is afterwards.
+    pub sha: Option<str> = .None
+    /// The files.
+    pub conflicts: Vec<str> = []
+    /// Those of them that only the product manager may change.
+    pub protected: Vec<str> = []
+    /// Main is in, but check fails now: what it said.
+    pub check_failed: Option<str> = .None
+    pub text: Option<str> = .None
+}
+
+/// The product manager solved the protected files of a conflict with main.
+@derive(Eq, Show)
+pub struct ConflictSolved {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "product_manager"
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub finding: i64
+    /// A commit.
+    pub solution: str
+    /// Nothing else was in conflict, so the solution is the epic with main in it.
+    pub main_is_in: bool
+    /// Main is in, but check fails now: what it said.
+    pub check_failed: Option<str> = .None
+}
+
+/// The work ended with a question.
+@derive(Eq, Show)
+pub struct Ask {
+    pub id: str
+    pub ticket: i64
+    pub role: str
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub asked: str
+    pub text: str
+}
+
+/// The work ended without anything to hand in.
+@derive(Eq, Show)
+pub struct FailedTry {
+    pub id: str
+    pub ticket: i64
+    pub role: str
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub text: str
+}
+
+/// The work ended for a reason that says nothing about it. It's no try.
+@derive(Eq, Show)
+pub struct Interrupted {
+    pub id: str
+    pub ticket: i64
+    pub role: str
+    pub employee: Option<str> = .None
+    pub visit: Option<i64> = .None
+    pub work: Option<i64> = .None
+    pub reason: Reason
+    pub text: str = ""
+}
+
+/// The product manager changed protected files while it works on an epic. Its work goes on.
+@derive(Eq, Show)
+pub struct ProtectedChanged {
+    pub id: str
+    pub ticket: i64
+    pub work: i64
+    pub sha: str
+    pub files: Vec<str>
+    pub check_failed: Option<str> = .None
+}
+
+/// Some of what somebody pushed to an epic's branch, and you want in the epic, has to be built in.
+@derive(Eq, Show)
+pub struct DoesNotFit { pub id: str, pub ticket: i64, pub problem: Problem }
+
+// ---- answers --------------------------------------------------------------------------------------------------------
+
+/// An answer to the question of a blocked ticket. The dev lead can change a task's plan with it.
+@derive(Eq, Show)
+pub struct Reply {
+    pub id: str
+    pub ticket: i64
+    pub role: str
+    pub text: str
+    pub plan: Option<TaskPlan> = .None
+    /// None: you.
+    pub employee: Option<str> = .None
+}
+
+/// Somebody else has to answer the question of a blocked ticket.
+@derive(Eq, Show)
+pub struct PassOn {
+    pub id: str
+    pub ticket: i64
+    /// Who was asked.
+    pub role: str
+    pub to: str
+    /// Why.
+    pub text: str
+    pub work: Option<i64> = .None
+    /// None: you.
+    pub employee: Option<str> = .None
+}
+
+/// What you said when you were asked to approve the merge. A model decides whether it's a yes.
+@derive(Eq, Show)
+pub struct Approval { pub id: str, pub ticket: i64, pub text: str, pub role: str = "owner" }
+
+/// What a task waited for has happened, since its command succeeded. Or it's what you said about it: whether that ends
+/// the wait, a model decides.
+@derive(Eq, Show)
+pub struct WaitOver {
+    pub id: str
+    pub ticket: i64
+    pub role: str = "swarm"
+    /// What you said.
+    pub text: str = ""
+}
+
+/// What a model said to one of `Core.questions`. One that comes too late is kept, and moves nothing.
+@derive(Eq, Show)
+pub struct LlmAnswer {
+    pub id: str
+    pub ticket: i64
+    pub question: i64
+    /// Yes or no for each of its transitions.
+    pub answers: Vec<(str, bool)> = []
+    /// Whether the comment that the question names asks something.
+    pub asks: bool = false
+    /// How much each comment on the merge request wants changed, by its ID. None: it wants no change.
+    pub sizes: Vec<(i64, Option<flow.Size>)> = []
+    /// The same for a review, or for each comment that isn't in `sizes`.
+    pub size: Option<flow.Size> = .None
+}
+
+// ---- from outside ---------------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MainMoved { pub id: str, pub sha: str }
+
+/// In these, `news` is the number that the connector gave it. Without one, it can't be answered there. `repository`:
+/// None: the epic has only one merge request.
+@derive(Eq, Show)
+pub struct MrComment {
+    pub id: str
+    pub ticket: i64
+    pub author: str
+    pub text: str
+    pub news: Option<i64> = .None
+    pub repository: Option<str> = .None
+}
+
+/// A review on the merge request requests changes. It says which, or the text is empty.
+@derive(Eq, Show)
+pub struct MrChangesRequested {
+    pub id: str
+    pub ticket: i64
+    pub author: str
+    pub text: str
+    pub news: Option<i64> = .None
+    pub repository: Option<str> = .None
+    /// How much it wants changed. None: a model says it.
+    pub size: Option<flow.Size> = .None
+}
+
+/// What this author requested in a review isn't wanted any more.
+@derive(Eq, Show)
+pub struct MrReviewWithdrawn { pub id: str, pub ticket: i64, pub author: str }
+
+/// Whether all approvals that are needed are there on the merge request.
+@derive(Eq, Show)
+pub struct MrApprovals {
+    pub id: str
+    pub ticket: i64
+    pub sha: str
+    pub ok: bool = true
+    /// The service requires some, whatever the project does. Then an epic waits for them too.
+    pub needed: bool = true
+}
+
+/// Somebody else changed the branch of an epic or of a task's draft, or closed its merge request.
+@derive(Eq, Show)
+pub struct MrInterfered {
+    pub id: str
+    pub ticket: i64
+    pub what: Interfered
+    pub by: str
+    /// What the branch is now, after commits.
+    pub commit: Option<str> = .None
+    /// Their titles.
+    pub commits: Vec<str> = []
+    pub repository: Option<str> = .None
+}
+
+/// Somebody else merged the epic's merge request, the only one that it has.
+@derive(Eq, Show)
+pub struct MrMergedByHand { pub id: str, pub ticket: i64, pub by: str, pub commit: str, pub passed_ci: bool }
+
+/// One of the repositories that an epic changes is in `main`.
+@derive(Eq, Show)
+pub struct RepositoryMerged {
+    pub id: str
+    /// The epic.
+    pub ticket: i64
+    pub repository: str
+    /// What it became.
+    pub sha: str
+    /// Somebody else merged it.
+    pub by_hand: bool = false
+    /// Who that was.
+    pub by: Option<str> = .None
+    /// The version of main afterwards, of all repositories. None: the merged commit itself.
+    pub main: Option<str> = .None
+    /// Its main had moved in the moment of the merge, so it isn't exactly what was tested.
+    pub other_main: bool = false
+}
+
+/// How much a comment or a review on the merge request wants changed, when no model could say it.
+@derive(Eq, Show)
+pub struct Sorted {
+    pub id: str
+    pub ticket: i64
+    /// Or the review.
+    pub comment: i64
+    pub size: flow.Size
+}
+
+// ---- runs -----------------------------------------------------------------------------------------------------------
+
+/// An agent was started for a piece of work, or a model was asked to decide something.
+///
+/// It's about exactly one of the two. The number this gets is the run's. The chat starts its own.
+@derive(Eq, Show)
+pub struct RunStarted {
+    pub id: str
+    pub ticket: i64
+    pub work: Option<i64> = .None
+    /// One of `Core.questions`.
+    pub question: Option<i64> = .None
+    pub provider: str
+    pub model: str
+    pub effort: Option<str> = .None
+    /// What happens in it.
+    pub file: str
+    /// The halted run whose session goes on in this one.
+    pub continues: Option<i64> = .None
+}
+
+/// With what a call or a session of the chat runs. The chat starts and ends those.
+@derive(Eq, Show)
+pub struct RunFacts {
+    pub provider: str
+    pub model: str
+    pub effort: Option<str> = .None
+    /// What happens in it.
+    pub file: str
+}
+
+@derive(Eq, Show)
+pub struct RunEnded {
+    pub id: str
+    /// That of the run. None: it's one of the chat.
+    pub ticket: Option<i64> = .None
+    pub run: i64
+    pub how: How
+    pub cost: Option<f64> = .None
+    /// What its work ends with, saved together with the end of the run.
+    pub then: Option<Then> = .None
+    /// Only without an end of its work, which says it otherwise.
+    pub why: Option<str> = .None
+    /// The folder that keeps its session, which can go on. Its work isn't over.
+    pub halted: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct GateEnded {
+    pub id: str
+    pub ticket: i64
+    pub gate: str
+    pub command: str
+    /// Git's ID of the content it ran on.
+    pub tree: str
+    pub ok: bool
+    /// Seconds until it had a slot.
+    pub waited: f64
+    /// Without the waiting.
+    pub seconds: f64
+    pub file: str
+    /// The run that asked for it.
+    pub run: Option<i64> = .None
+}
+
+/// The session of this halted run doesn't go on. Whatever its work was begins again, unless that is over too.
+@derive(Eq, Show)
+pub struct GivenUp { pub id: str, pub run: i64 }
+
+// ---- all of them ----------------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum Input {
+    WriteEpic(WriteEpic)
+    TurnDown(TurnDown)
+    Agree(Agree)
+    RoomForEpic(RoomForEpic)
+    CheckedAgainstMain(CheckedAgainstMain)
+    TakeWork(TakeWork)
+    Plan(Plan)
+    Commit(Commit)
+    CheckResult(CheckResult)
+    Review(Review)
+    CiResult(CiResult)
+    MergeResult(MergeResult)
+    MainMoved(MainMoved)
+    MainBroughtIn(MainBroughtIn)
+    ConflictSolved(ConflictSolved)
+    ProtectedChanged(ProtectedChanged)
+    Ask(Ask)
+    Reply(Reply)
+    PassOn(PassOn)
+    Note(Note)
+    DoesNotFit(DoesNotFit)
+    Approval(Approval)
+    MrComment(MrComment)
+    MrChangesRequested(MrChangesRequested)
+    MrReviewWithdrawn(MrReviewWithdrawn)
+    MrApprovals(MrApprovals)
+    MrInterfered(MrInterfered)
+    MrMergedByHand(MrMergedByHand)
+    RepositoryMerged(RepositoryMerged)
+    WaitOver(WaitOver)
+    ReadyFromImport(ReadyFromImport)
+    Sorted(Sorted)
+    Cancel(Cancel)
+    ReplaceTask(ReplaceTask)
+    FailedTry(FailedTry)
+    Interrupted(Interrupted)
+    RunStarted(RunStarted)
+    RunEnded(RunEnded)
+    GateEnded(GateEnded)
+    GivenUp(GivenUp)
+    LlmAnswer(LlmAnswer)
+    Reorder(Reorder)
+}
+
+/// The one that its caller gave it.
+pub fn Input.id(given: Input) -> view str {
+    match given {
+        .WriteEpic(one) => one.id
+        .TurnDown(one) => one.id
+        .Agree(one) => one.id
+        .RoomForEpic(one) => one.id
+        .CheckedAgainstMain(one) => one.id
+        .TakeWork(one) => one.id
+        .Plan(one) => one.id
+        .Commit(one) => one.id
+        .CheckResult(one) => one.id
+        .Review(one) => one.id
+        .CiResult(one) => one.id
+        .MergeResult(one) => one.id
+        .MainMoved(one) => one.id
+        .MainBroughtIn(one) => one.id
+        .ConflictSolved(one) => one.id
+        .ProtectedChanged(one) => one.id
+        .Ask(one) => one.id
+        .Reply(one) => one.id
+        .PassOn(one) => one.id
+        .Note(one) => one.id
+        .DoesNotFit(one) => one.id
+        .Approval(one) => one.id
+        .MrComment(one) => one.id
+        .MrChangesRequested(one) => one.id
+        .MrReviewWithdrawn(one) => one.id
+        .MrApprovals(one) => one.id
+        .MrInterfered(one) => one.id
+        .MrMergedByHand(one) => one.id
+        .RepositoryMerged(one) => one.id
+        .WaitOver(one) => one.id
+        .ReadyFromImport(one) => one.id
+        .Sorted(one) => one.id
+        .Cancel(one) => one.id
+        .ReplaceTask(one) => one.id
+        .FailedTry(one) => one.id
+        .Interrupted(one) => one.id
+        .RunStarted(one) => one.id
+        .RunEnded(one) => one.id
+        .GateEnded(one) => one.id
+        .GivenUp(one) => one.id
+        .LlmAnswer(one) => one.id
+        .Reorder(one) => one.id
+    }
+}
+
+/// The ticket that it's about. None: it's about none, or that is still to come.
+pub fn Input.ticket(given: Input) -> Option<i64> {
+    match given {
+        .WriteEpic(one) => one.ticket
+        .RunEnded(one) => one.ticket
+        .TurnDown(one) => .Some(one.ticket)
+        .Agree(one) => .Some(one.ticket)
+        .RoomForEpic(one) => .Some(one.ticket)
+        .CheckedAgainstMain(one) => .Some(one.ticket)
+        .TakeWork(one) => .Some(one.ticket)
+        .Plan(one) => .Some(one.ticket)
+        .Commit(one) => .Some(one.ticket)
+        .CheckResult(one) => .Some(one.ticket)
+        .Review(one) => .Some(one.ticket)
+        .CiResult(one) => .Some(one.ticket)
+        .MergeResult(one) => .Some(one.ticket)
+        .MainBroughtIn(one) => .Some(one.ticket)
+        .ConflictSolved(one) => .Some(one.ticket)
+        .ProtectedChanged(one) => .Some(one.ticket)
+        .Ask(one) => .Some(one.ticket)
+        .Reply(one) => .Some(one.ticket)
+        .PassOn(one) => .Some(one.ticket)
+        .Note(one) => .Some(one.ticket)
+        .DoesNotFit(one) => .Some(one.ticket)
+        .Approval(one) => .Some(one.ticket)
+        .MrComment(one) => .Some(one.ticket)
+        .MrChangesRequested(one) => .Some(one.ticket)
+        .MrReviewWithdrawn(one) => .Some(one.ticket)
+        .MrApprovals(one) => .Some(one.ticket)
+        .MrInterfered(one) => .Some(one.ticket)
+        .MrMergedByHand(one) => .Some(one.ticket)
+        .RepositoryMerged(one) => .Some(one.ticket)
+        .WaitOver(one) => .Some(one.ticket)
+        .ReadyFromImport(one) => .Some(one.ticket)
+        .Sorted(one) => .Some(one.ticket)
+        .Cancel(one) => .Some(one.ticket)
+        .ReplaceTask(one) => .Some(one.ticket)
+        .FailedTry(one) => .Some(one.ticket)
+        .Interrupted(one) => .Some(one.ticket)
+        .RunStarted(one) => .Some(one.ticket)
+        .GateEnded(one) => .Some(one.ticket)
+        .LlmAnswer(one) => .Some(one.ticket)
+        .MainMoved(_) | .Reorder(_) | .GivenUp(_) => .None
+    }
+}
+
+/// What it's called.
+pub fn Input.name(given: Input) -> str {
+    match given {
+        .WriteEpic(_) => "WriteEpic"
+        .TurnDown(_) => "TurnDown"
+        .Agree(_) => "Agree"
+        .RoomForEpic(_) => "RoomForEpic"
+        .CheckedAgainstMain(_) => "CheckedAgainstMain"
+        .TakeWork(_) => "TakeWork"
+        .Plan(_) => "Plan"
+        .Commit(_) => "Commit"
+        .CheckResult(_) => "CheckResult"
+        .Review(_) => "Review"
+        .CiResult(_) => "CiResult"
+        .MergeResult(_) => "MergeResult"
+        .MainMoved(_) => "MainMoved"
+        .MainBroughtIn(_) => "MainBroughtIn"
+        .ConflictSolved(_) => "ConflictSolved"
+        .ProtectedChanged(_) => "ProtectedChanged"
+        .Ask(_) => "Ask"
+        .Reply(_) => "Reply"
+        .PassOn(_) => "PassOn"
+        .Note(_) => "Note"
+        .DoesNotFit(_) => "DoesNotFit"
+        .Approval(_) => "Approval"
+        .MrComment(_) => "MrComment"
+        .MrChangesRequested(_) => "MrChangesRequested"
+        .MrReviewWithdrawn(_) => "MrReviewWithdrawn"
+        .MrApprovals(_) => "MrApprovals"
+        .MrInterfered(_) => "MrInterfered"
+        .MrMergedByHand(_) => "MrMergedByHand"
+        .RepositoryMerged(_) => "RepositoryMerged"
+        .WaitOver(_) => "WaitOver"
+        .ReadyFromImport(_) => "ReadyFromImport"
+        .Sorted(_) => "Sorted"
+        .Cancel(_) => "Cancel"
+        .ReplaceTask(_) => "ReplaceTask"
+        .FailedTry(_) => "FailedTry"
+        .Interrupted(_) => "Interrupted"
+        .RunStarted(_) => "RunStarted"
+        .RunEnded(_) => "RunEnded"
+        .GateEnded(_) => "GateEnded"
+        .GivenUp(_) => "GivenUp"
+        .LlmAnswer(_) => "LlmAnswer"
+        .Reorder(_) => "Reorder"
+    }
+}

@@ -1,0 +1,260 @@
+/// Merge requests without a service: for a project on a remote that has none the swarm knows, and for tests.
+///
+/// It has a small file of its own, and nobody but the swarm uses it. So comments and approvals only come from tests.
+namespace hub.stand_in
+
+/// The name of its news, by which it's known how far they were read.
+pub const SOURCE: str = "merge_requests"
+
+const TABLES: str = """
+    CREATE TABLE IF NOT EXISTS request (
+      number INTEGER PRIMARY KEY,
+      repository TEXT NOT NULL,              -- its name in the project
+      epic INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      text TEXT NOT NULL,
+      "commit" TEXT NOT NULL,
+      base TEXT NOT NULL,
+      merged TEXT,
+      UNIQUE (repository, epic)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS news (
+      number INTEGER PRIMARY KEY AUTOINCREMENT,
+      repository TEXT NOT NULL,
+      epic INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('comment', 'approvals', 'merged')),
+      what TEXT NOT NULL CHECK (json_valid(what)),
+      FOREIGN KEY (repository, epic) REFERENCES request (repository, epic)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS reply (
+      repository TEXT NOT NULL,
+      id TEXT NOT NULL,
+      epic INTEGER NOT NULL,
+      news INTEGER NOT NULL REFERENCES news (number),
+      text TEXT NOT NULL,
+      PRIMARY KEY (repository, id),
+      FOREIGN KEY (repository, epic) REFERENCES request (repository, epic)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS merge (
+      repository TEXT NOT NULL,
+      id TEXT NOT NULL,
+      epic INTEGER NOT NULL,
+      "commit" TEXT NOT NULL,
+      PRIMARY KEY (repository, id),
+      FOREIGN KEY (repository, epic) REFERENCES request (repository, epic)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS closed (
+      repository TEXT NOT NULL,
+      epic INTEGER NOT NULL,
+      PRIMARY KEY (repository, epic),
+      FOREIGN KEY (repository, epic) REFERENCES request (repository, epic)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS draft (
+      number INTEGER PRIMARY KEY,
+      repository TEXT NOT NULL,
+      task INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      "commit" TEXT NOT NULL,
+      closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1)),
+      UNIQUE (repository, task)
+    ) STRICT;
+    """
+
+/// All merge requests of a project that has them only here.
+@derive(Eq, Show)
+pub struct Request {
+    pub number: i64
+    pub epic: i64
+    pub title: str
+    pub text: str
+    pub commit: str
+    pub base: str
+    pub merged: Option<str>
+    /// Without a merge.
+    pub closed: bool
+}
+
+/// The file. `first`: the name of the project's first repository.
+pub fn open(path: str, first: str) -> lite.Db needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused, std.sys.IoError } {
+    hub.file.open(path, TABLES, first)?
+}
+
+pub layer hub.MergeRequests.StandIn(db: view lite.Db): hub.MergeRequests needs { hub.Remote, lite.Sqlite } {
+    fn open(repository: str, _: str, epic: i64, given: hub.Opening) -> str fails { lite.Refused } {
+        note_opening(db, repository, epic, given)?
+    }
+
+    fn sources() -> Vec<str> { [SOURCE] }
+
+    fn listen(_: str, after: i64) -> Vec<hub.News> fails { lite.Refused } { news(db, after)? }
+
+    fn reply(repository: str, id: str, epic: i64, to: i64, text: str) -> () fails { lite.Refused } {
+        let query = "INSERT INTO reply VALUES (?, ?, ?, ?, ?) ON CONFLICT (repository, id) DO NOTHING"
+        db.change(query, [.Text(repository.clone()), .Text(id.clone()), .Int(epic), .Int(to), .Text(text.clone())])?
+    }
+
+    fn merge(repository: str, id: str, epic: i64, commit: str, base: str) -> hub.Merge fails { hub.Failed, lite.Refused } {
+        let query = "SELECT \"commit\" FROM merge WHERE repository = ? AND id = ?"
+        let done = db.rows(query, [.Text(repository.clone()), .Text(id.clone())])?
+        if !done.is_empty() { return .As(done[0].text(0)) }
+        if db.rows("SELECT 1 FROM request WHERE repository = ? AND epic = ?", about(repository, epic))?.is_empty() {
+            fail hub.never_opened(epic)
+        }
+        // after a crash right behind this, `land` finds that it's done
+        if hub.Remote.land(repository, commit, base)? is .Some(no) { return .Blocked { why: no.why.clone(), by_service: no.by_service } }
+        note_merge(db, repository, id, epic, commit)?
+        .As(commit.clone())
+    }
+
+    fn merged(repository: str, id: str, epic: i64, commit: str) -> () fails { lite.Refused } {
+        note_merge(db, repository, id, epic, commit)?
+    }
+
+    fn landed(repository: str, epic: i64) -> Option<str> fails { lite.Refused } {
+        let found = db.rows("SELECT merged FROM request WHERE repository = ? AND epic = ?", about(repository, epic))?
+        if found.is_empty() { .None } else { found[0].maybe_text(0) }
+    }
+
+    /// There is nobody who could approve.
+    fn approved(_: str, _: i64) -> Option<hub.Approvals> { .None }
+
+    fn close(repository: str, epic: i64) -> () fails { lite.Refused } {
+        let query = """
+            INSERT INTO closed SELECT repository, epic FROM request
+            WHERE repository = ? AND epic = ? AND merged IS NULL ON CONFLICT DO NOTHING
+            """
+        db.change(query, about(repository, epic))?
+    }
+
+    /// There is nobody who could have approved.
+    fn renew_approvals(_: str, _: i64, _: str) -> () {}
+
+    /// There is no CI, and there never was.
+    fn checks(_: str, commit: str) -> hub.Checks {
+        hub.Checks { commit: commit.clone(), state: .None, since: std.time.Timestamp { ns: 0 } }
+    }
+
+    fn log(_: str, _: str) -> str { "" }
+
+    fn run_again(_: str, _: str) -> () fails { hub.Failed } { fail hub.refused("there is no CI that could run anything again") }
+
+    fn draft(repository: str, _: str, task: i64, title: str, commit: str) -> str fails { lite.Refused } {
+        let query = """
+            INSERT INTO draft (repository, task, title, "commit") VALUES (?, ?, ?, ?) ON CONFLICT (repository, task) DO UPDATE
+            SET title = excluded.title, "commit" = excluded."commit", closed = 0 RETURNING number
+            """
+        let made = db.rows(query, [.Text(repository.clone()), .Int(task), .Text(title.clone()), .Text(commit.clone())])?
+        "draft-${made[0].int(0)}"
+    }
+
+    fn end_draft(repository: str, task: i64) -> () fails { lite.Refused } {
+        db.change("UPDATE draft SET closed = 1 WHERE repository = ? AND task = ?", about(repository, task))?
+    }
+
+    fn drafts(repository: str) -> Vec<i64> fails { lite.Refused } {
+        let query = "SELECT task FROM draft WHERE repository = ? AND NOT closed ORDER BY task"
+        [row.int(0) for row in db.rows(query, [.Text(repository.clone())])?]
+    }
+
+    /// Nobody else can change a branch here, so nobody asks.
+    fn pushed(_: str, _: i64) -> Option<str> { .None }
+
+    fn accept(_: str, _: i64, _: str) -> () {}
+
+    fn put_back(_: str, _: i64, _: str, _: Option<str>) -> bool { true }
+
+    fn needs(_: str) -> hub.Needs {
+        hub.Needs { approvals: 0, checks: [], up_to_date: false, stale_dismissed: false, methods: [.Merge, .Rebase, .Squash], known: true }
+    }
+
+    fn link(_: str, _: i64) -> Option<str> { .None }
+
+    fn branch(_: str, _: i64) -> Option<hub.Branch> { .None }
+}
+
+priv fn about(repository: str, epic: i64) -> Vec<lite.Val> { [.Text(repository.clone()), .Int(epic)] }
+
+/// The epic says already which request it is, so the ID isn't needed here. And the settings let no epic wait for an
+/// approval where nobody can give one.
+priv fn note_opening(db: lite.Db, repository: str, epic: i64, given: hub.Opening) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        INSERT INTO request (repository, epic, title, text, "commit", base) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (repository, epic) DO UPDATE SET title = excluded.title, text = excluded.text,
+          "commit" = excluded."commit", base = excluded.base,
+          merged = CASE WHEN "commit" = excluded."commit" THEN merged END RETURNING number
+        """
+    let its: Vec<lite.Val> = [.Text(repository.clone()), .Int(epic), .Text(given.title.clone()), .Text(given.text.clone())]
+    its.append_move([.Text(given.commit.clone()), .Text(given.base.clone())])
+    db.transaction() {
+        let number = db.rows(query, its)?[0].int(0)
+        db.change("DELETE FROM closed WHERE repository = ? AND epic = ?", about(repository, epic))?
+        "$number"
+    }?
+}
+
+priv fn note_merge(db: lite.Db, repository: str, id: str, epic: i64, commit: str) needs { lite.Sqlite } fails { lite.Refused } {
+    db.transaction() {
+        let query = "INSERT INTO merge VALUES (?, ?, ?, ?) ON CONFLICT (repository, id) DO NOTHING"
+        db.change(query, [.Text(repository.clone()), .Text(id.clone()), .Int(epic), .Text(commit.clone())])?
+        if db.changes() > 0 {
+            let update = "UPDATE request SET merged = ? WHERE repository = ? AND epic = ?"
+            db.change(update, [.Text(commit.clone()), .Text(repository.clone()), .Int(epic)])?
+            add_news(db, repository, epic, "merged", [("commit", .Text(commit.clone()))])?
+        }
+    }?
+}
+
+priv fn add_news(db: lite.Db, repository: str, epic: i64, kind: str, what: Vec<(str, lite.Val)>) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "INSERT INTO news (repository, epic, kind, what) VALUES (?, ?, ?, ?)"
+    db.change(query, [.Text(repository.clone()), .Int(epic), .Text(kind.clone()), .Text(store.json.object(what))])?
+}
+
+pub fn news(db: lite.Db, after: i64) -> Vec<hub.News> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT number, epic, repository, kind, what ->> 'author', what ->> 'text', what ->> 'commit', what ->> 'ok', what ->> 'needed'
+        FROM news WHERE number > ? ORDER BY number
+        """
+    [hub.News { number: row.int(0), epic: row.int(1), repository: row.text(2), what: what(row) } for row in db.rows(query, [.Int(after)])?]
+}
+
+priv fn what(row: lite.Row) -> hub.What {
+    match row.text(3) {
+        "comment" => .Comment(.{ author: row.text(4), text: row.text(5) })
+        "approvals" => .Approvals(.{ commit: row.text(6), ok: row.bool(7), needed: row.bool(8) })
+        _ => .Merged { commit: row.text(6), by: .None, head: .None }
+    }
+}
+
+// ---- for tests only -------------------------------------------------------------------------------------------------
+
+pub fn comment(db: lite.Db, repository: str, epic: i64, author: str, text: str) needs { lite.Sqlite } fails { lite.Refused } {
+    add_news(db, repository, epic, "comment", [("author", .Text(author.clone())), ("text", .Text(text.clone()))])?
+}
+
+pub fn approve(db: lite.Db, repository: str, epic: i64, commit: str) needs { lite.Sqlite } fails { lite.Refused } {
+    let query = "INSERT INTO news (repository, epic, kind, what) VALUES (?, ?, 'approvals', ?)"
+    let what = "{\"commit\": ${store.json.text(commit)}, \"ok\": true, \"needed\": false}"
+    db.change(query, [.Text(repository.clone()), .Int(epic), .Text(what)])?
+}
+
+/// All of them, also what is merged or closed.
+pub fn opened(db: lite.Db, repository: str) -> Vec<Request> needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        SELECT number, epic, title, text, "commit", base, merged,
+          EXISTS (SELECT 1 FROM closed c WHERE c.repository = r.repository AND c.epic = r.epic)
+        FROM request r WHERE repository = ? ORDER BY number
+        """
+    [
+        Request {
+            number: row.int(0)
+            epic: row.int(1)
+            title: row.text(2)
+            text: row.text(3)
+            commit: row.text(4)
+            base: row.text(5)
+            merged: row.maybe_text(6)
+            closed: row.bool(7)
+        }
+        for row in db.rows(query, [.Text(repository.clone())])?
+    ]
+}

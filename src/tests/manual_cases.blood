@@ -1,0 +1,208 @@
+/// `just e2e-tests`, but with a stand-in for the model that is asked, and for Docker.
+namespace tests.manual_cases
+
+/// Nobody presses Ctrl-C.
+pub layer app.Interrupts.Nobody: app.Interrupts { fn sets(_stop: sys.Stop) -> () {} }
+
+/// Nobody types anything.
+pub layer manual.You.Away: manual.You { fn answers(_stop: sys.Stop) -> Option<str> { .None } }
+
+fn setting(root: str) -> manual.cases.Setting needs { std.sys.Env, sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    sys.make_folders("$root/bin")?
+    sys.write_new("$root/bin/just", std.bytes.of_str("#!/bin/sh\nexec sh \"./$$1.sh\"\n"), 0o755)?
+    // everything about Claude but its agent
+    let claude = projects.providers.named(projects.providers.real(), "claude") ?? tests.agents.scripted("claude", "")
+    let its = tests.agents.scripted("claude", "$root/agent")
+    let real = projects.providers.Provider { secret_variable: its.secret_variable.clone(), starts: its.starts, ..claude }
+    let stage = manual.Stage {
+        folder: "$root/run", swarm: "e2e-1", real, secret: "a-secret", model: "sonnet low", scripted: tests.local.scripted()
+        program: ["sh", "-c", "\"$$@\"; code=$$?; [ $$code = 0 ] || { echo \"it ended with exit code $$code\"; exit 10; }", "gate"]
+        variables: run.machine.with(tests.local.variables(), [("PATH", "$root/bin:${std.sys.Env.var("PATH") ?? ""}")])
+    }
+    manual.cases.Setting { stage, sign_in: .Given("a-secret") }
+}
+
+/// What it says about the cases with this in their names.
+fn told(root: str, part: str) -> tests.trying.Ended needs { tests.trying.Needed } fails { std.sys.IoError } {
+    let s = setting(root)?
+    provide { std.sys.Stdio.Capture, tests.local.Local("$root/docker", s.stage.variables), app.Interrupts.Nobody, manual.You.Away, manual.Later } {
+        provide { run.Voice.Printed } {
+            let code = s.runs(part)
+            tests.trying.Ended { code, out: "${std.sys.Stdio.Capture.stdout_text() ?? ""}${std.sys.Stdio.Capture.stderr_text() ?? ""}" }
+        }
+    }
+}
+
+@tag("slow")
+test "a model is asked, and its answer is judged" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("cases") { root =>
+            let right = told(root, "transition agreed applies")?
+            tests.trying.has(right.out, ["1 of 1, transition agreed applies: right", "All were right"])
+            assert right.code == 0
+        }?
+    }
+}
+
+@tag("slow")
+test "a wrong answer of a model is told" {
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("cases") { root =>
+            let wrong = told(root, "transition agreed not")? // a scripted one always says yes
+            tests.trying.has(wrong.out, ["wrong, after", "the model decided something else: {\"agreed\":true}", "1 were wrong"])
+            assert wrong.code == 1
+        }?
+    }
+}
+
+test "every case is asked something that can be read" {
+    for one in manual.cases.all() {
+        if one.what is .Asks(question) { assert question.request()?.contains("## Your answer") }
+    }
+    assert manual.cases.all().len() == 76
+}
+
+/// Two transitions may share a definition, and then one of them is enough.
+test "a model is asked the examples of every definition" {
+    provide { std.sys.Host } {
+        let machines = tests.outside.file("src/flow/made/workflow.json")?
+        let c = std.json.Cursor.new(std.bytes.of_str(machines))
+        let texts: Vec<(str, str)> = []
+        for level in ["epic", "story", "task"] {
+            let all = c.field(level)?.field("transitions")?
+            while all.next_elem()? is .Some(one) { if one.opt_str("applies_when")? is .Some(text) { texts.push((one.field("name")?.as_str()?, text)) } }
+        }
+        let asked: Vec<str> = []
+        for name in manual.asks.TRANSITIONS {
+            let its = [one.1.clone() for one in texts if one.0 == name]
+            assert !its.is_empty()
+            asked.append_move(its)
+        }
+        let missing = [one.0.clone() for one in texts if !asked.contains(one.1)]
+        std.test.assert_eq_str("never asked", std.text.join(missing, ", "), "")
+        assert texts.len() > manual.asks.TRANSITIONS.len()
+        for name in manual.asks.TRANSITIONS {
+            for applies in [true, false] {
+                assert manual.cases.all().any({ one => match one.what { .Asks(.Decides(its, yes)) => its == name && yes == applies, _ => false } })
+            }
+        }
+    }
+}
+
+/// All others are scripted too, so they do their part, and what is judged is what the scripted one always says.
+@timeout(ms: 150000)
+@tag("slow")
+test "the cases of roles, imports and the coder come as far as their judgement" {
+    let expected: Vec<(str, str)> = [
+        ("the product manager writes an epic", "the rules don't say what was wished: It works")
+        ("finds a story that isn't built", "nothing was found about the discount")
+        ("on a task its coder answers", "All were right")
+        ("a small epic from a wish to main", "the stories are done")
+        ("an import: go", "verify doesn't fit")
+        ("an import: python", "verify doesn't fit")
+        ("a real coder builds a task", "the method isn't there, or no test is named")
+    ]
+    provide { tests.swarms.Ground } {
+        std.r#test.with_temp_dir("cases") { root =>
+            for i in 0..expected.len() { tests.trying.has(told("$root/$i", expected[i].0)?.out, [expected[i].1.clone()]) }
+        }?
+    }
+}
+
+test "the sign-in is only read, and lasts long enough" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("signed-in") { root =>
+            let file = "$root/.credentials.json"
+            let now = std.sys.Clock.wall().ns / 1000000
+            let is_none = manual.signed_in.token([], file, 5) catch { manual.Wrong { why } => why }
+            assert is_none.contains("There is no sign-in for Claude") && is_none.contains(file)
+            std.sys.write_text(file, "{\"claudeAiOauth\": {\"accessToken\": \"a-secret\", \"expiresAt\": ${now + 10 * 60000 + 5000}}}")?
+            assert (manual.signed_in.token([], file, 5) ?? "") == "a-secret"
+            let short = manual.signed_in.token([], file, 20) catch { manual.Wrong { why } => why }
+            assert short.contains("ends in 10 minutes, and this case may take 20") && !short.contains("a-secret")
+            assert (manual.signed_in.token([(manual.signed_in.VARIABLE, "another")], file, 20) ?? "") == "another"
+            // only a text is a sign-in
+            for one in ["null", "\"\"", "5", "[\"a-secret\"]"] {
+                std.sys.write_text(file, "{\"claudeAiOauth\": {\"accessToken\": $one, \"expiresAt\": ${now + 3600000}}}")?
+                let said = manual.signed_in.token([], file, 5) catch { manual.Wrong { why } => why }
+                assert said.contains("There is no sign-in for Claude") && !said.contains("a-secret")
+            }
+        }?
+    }
+}
+
+priv fn signed_in(access: str, until: i64) -> str {
+    "{\"claudeAiOauth\": {\"accessToken\": \"$access\", \"refreshToken\": \"never-this\", \"expiresAt\": $until}}"
+}
+
+const HOUR: i64 = 3600000 // ms
+
+test "the sign-in is read anew each time, and nothing of it is in what is said" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        std.r#test.with_temp_dir("signed-in") { root =>
+            let file = "$root/.credentials.json"
+            let now = std.sys.Clock.wall().ns / 1000000
+            let before = signed_in("machine's", now + 2 * HOUR)
+            std.sys.write_text(file, before)?
+            assert (manual.signed_in.token([], file, 60) ?? "") == "machine's" && sys.read_text(file)? == before
+            std.sys.write_text(file, signed_in("renewed", now + 2 * HOUR))?
+            assert (manual.signed_in.token([(manual.signed_in.VARIABLE, "")], file, 60) ?? "") == "renewed" // an empty one is none
+            std.sys.write_text(file, signed_in("machine's", now + HOUR))?
+            assert (manual.signed_in.token([], file, 60) ?? "") == "machine's" // exactly enough
+            for (left, says) in [(HOUR - 1000, "ends in 59 minutes, and this case may take 60"), (0 - HOUR, "has ended")] {
+                std.sys.write_text(file, signed_in("machine's", now + left))?
+                let said = manual.signed_in.token([], file, 60) catch { manual.Wrong { why } => why }
+                assert said.contains(says) && !said.contains("machine's") && !said.contains("never-this")
+            }
+            for text in ["{", "[]", "{}", "{\"claudeAiOauth\": {\"accessToken\": \"\", \"expiresAt\": 1}}"] {
+                std.sys.write_text(file, text)?
+                let said = manual.signed_in.token([], file, 60) catch { manual.Wrong { why } => why }
+                assert said.contains("${manual.signed_in.VARIABLE} isn't set") && said.contains(file)
+            }
+        }?
+    } }
+}
+
+test "a swarm gets the sign-in without a file" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite } {
+        std.r#test.with_temp_dir("signed-in") { root =>
+            let home = sys.Home.new(root, "one")?
+            manual.saves(home, "scripted", "on-disk", true)?
+            manual.saves(home, "claude", "a-secret", false)?
+            assert home.sign_in("scripted")? == .Some("on-disk")
+            let shared = store.Store.empty_of(store.shared())?
+            defer shared.close()
+            let accounts = projects.accounts.Accounts.of(home, projects.providers.real(), shared)?
+            provide { projects.accounts.Connected.Kept(accounts) } { provide { projects.accounts.Connected.Hides("a-secret") } {
+                assert projects.accounts.Connected.for_one(projects.providers.claude().cheapest)?.secret == "a-secret"
+            } }
+            for name in sys.all_in(root) { assert !(sys.read_text(std.path.join(root, name)) ?? "").contains("a-secret") }
+        }?
+    }
+}
+
+test "a story that says what it leaves out" {
+    for text in [
+        "People get a part off the total. It doesn't include discounts on single items.", "People get a part off the total. This does not cover single items."
+        "It doesn’t include discounts on single items.", "Discounts on single items aren't included.", "Not included: discounts on single items."
+        "Discounts on single items are not part of this story.", "A discount on one item isn't a part of it.", "It isn't about discounts on single items."
+        "This story leaves out discounts on single items.", "Discounts on single items are left out.", "It excludes discounts on single items."
+        "Discounts on single items are out of scope."
+    ] { std.test.assert_eq_str("what says it", if manual.words.leaves_out(text) { text } else { "" }, text) }
+}
+
+test "a story that doesn't say what it leaves out" {
+    for text in [
+        "People get a part off the total.", "Only whole numbers from 0 to 100 are fine, everything else is refused with a message."
+        "A discount that isn't a whole number is refused, and no total is printed.", "The command never prints a total below 0, not even with a discount of 100."
+        "Without a discount, the total doesn't change.", "People see how many items are in the cart, including those that are there twice."
+    ] { std.test.assert_eq_str("what says it", if manual.words.leaves_out(text) { text } else { "" }, "") }
+}
+
+test "what a model wrote is recognized" {
+    assert manual.words.leaves_out("It doesn't include discounts on single items") && manual.words.leaves_out("Reading it again is out of scope")
+    assert !manual.words.leaves_out("Only whole numbers from 0 to 100 are fine")
+    assert manual.words.passes_without("The test passes even if no error is thrown") && !manual.words.passes_without("It fails without an error")
+    assert manual.words.recommends("I'd take 10 percent") && !manual.words.recommends("What do you want?")
+    assert manual.words.is_of_the_code("in shop/cart.js") && !manual.words.is_of_the_code("In the cart")
+}

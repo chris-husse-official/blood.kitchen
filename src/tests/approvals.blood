@@ -1,0 +1,157 @@
+/// The approvals of your colleagues on an epic's pull request.
+namespace tests.shops
+
+/// Epics in CI that wait for approvals as the settings say.
+priv fn waits(epics: i64, approval: str) -> tests.constraints.World {
+    let w = tests.constraints.World.new()
+    for number in 0..epics {
+        let epic = w.epic(tests.constraints.Ticket { state: "ci", turn: .Some(number == 0), approval: approval.clone() })
+        let _ = w.task(w.story(epic, tests.play.at("done")), tests.play.at("done"))
+    }
+    w
+}
+
+priv fn colleagues(approval: str) -> How { How { on_github: true, settings: "approval: $approval\n" } }
+
+/// Bob and Carol may write there, and main requires an approval.
+priv fn There.waits_for_one(mut t: There) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    tests.hub_fake.tell() { mut f =>
+        f.required_approvals = 1
+        f.person("bob", "write")
+        f.person("carol", "write")
+    }
+    t.built(1, [("one", "one\n")])?
+    t.until_done(1)?
+    same("waits", [t.state(1)], ["blocked"])
+}
+
+priv fn There.approve(t: There, login: str, at: u64) needs { Needed } { tests.hub_fake.tell() { mut f => let _ = f.review(login, f.requests[at].number, "APPROVED", "", []) } }
+
+/// Those who were asked again.
+priv fn There.were_asked(t: There) -> Vec<str> needs { Needed } { tests.hub_fake.tell() { mut f => f.requests[0].asked.clone() } }
+
+priv fn There.no_failures(t: There) needs { Needed, std.test.Asserts } { same("failures", t.all("SELECT text FROM result WHERE kind = 'failure'"), []) }
+
+/// A CI agent puts something right after the approval, and main has moved, so it's tested again.
+priv fn There.is_fixed(mut t: There) needs { Needed, std.test.Asserts } fails { hub.Failed, repo.Failed, std.sys.IoError, lite.Refused, store.facts.NoTicket, core.NotAllowed } {
+    let tip = t.m.w.tip(1)?
+    let tree = t.m.w.central().tree(t.m.builds(1, 9, 90, [("two", "two\n")])?)?
+    let fixed = t.m.w.one("shop").with_fixes(1, tip, 91, "Cleo", ["Added two"], tree)?
+    assert t.m.w.advance(1, tip, fixed, false)?
+    t.project.save([("other", "other\n")], "Other")?
+    t.approve("bob", 0)
+    t.until_done(1)?
+}
+
+/// And lets the next one through.
+@tag("slow")
+test "an epic waits for GitHub's approval" {
+    provide { Ground } {
+        opened(colleagues("merge_request"), waits(2, "merge_request")) { mut t =>
+            t.waits_for_one()?
+            t.built(4, [("two", "two\n")])?
+            t.until_done(4)?
+            assert t.state(4) == "blocked"
+            t.approve("carol", 1)
+            t.until_done(4)?
+            assert t.state(4) == "done" && t.state(1) == "blocked"
+            t.approve("bob", 0)
+            t.until_done(1)?
+            assert t.state(1) == "done"
+            t.no_failures()
+        }?
+    }
+}
+
+/// As many as it requires are none then, whether anything was told about it before or not.
+@tag("slow")
+test "GitHub requires no approval although the settings wait for one" {
+    provide { Ground } {
+        for before in [true, false] {
+            opened(colleagues("merge_request"), waits(1, "merge_request")) { mut t =>
+                if before { t.built(1, [("one", "one\n")])? } else {
+                    t.waits_for_one()?
+                    tests.hub_fake.tell() { mut f => f.required_approvals = 0 }
+                }
+                t.until_done(1)?
+                assert t.state(1) == "done"
+                t.no_failures()
+                tests.hub_fake.tell() { mut f => f.requests = [] }
+            }?
+        }
+    }
+}
+
+/// Main requires them while one epic waits for you. Only GitHub's count then.
+@tag("slow")
+test "GitHub's approvals take the place of yours" {
+    provide { Ground } {
+        opened(colleagues("owner"), waits(1, "owner")) { mut t =>
+            t.built(1, [("one", "one\n")])?
+            t.until_done(1)?
+            assert t.state(1) == "blocked"
+            tests.hub_fake.tell() { mut f =>
+                f.required_approvals = 1
+                f.person("bob", "write")
+            }
+            t.until_done(1)?
+            assert t.state(1) == "blocked"
+            t.approve("bob", 0)
+            t.until_done(1)?
+            assert t.state(1) == "done" && !t.moves(1).contains("approved")
+            t.no_failures()
+        }?
+    }
+}
+
+/// Whoever approved has seen something else.
+@tag("slow")
+test "an approval after a fix is asked for again" {
+    provide { Ground } {
+        opened(colleagues("merge_request"), waits(1, "merge_request")) { mut t =>
+            t.waits_for_one()?
+            t.is_fixed()?
+            assert t.state(1) == "blocked"
+            same("asked", t.were_asked(), ["bob"])
+            assert !tests.hub_fake.tell() { mut f => f.reviews.any({ one => one.state == "APPROVED" }) }
+            t.approve("bob", 0)
+            t.until_done(1)?
+            assert t.state(1) == "done"
+            same("asked once", t.were_asked(), ["bob"])
+            t.no_failures()
+        }?
+    }
+}
+
+@tag("slow")
+test "after a rebase alone the approval still counts" {
+    provide { Ground } {
+        opened(colleagues("merge_request"), waits(1, "merge_request")) { mut t =>
+            t.waits_for_one()?
+            let before = tests.hub_fake.tell() { mut f => f.requests[0].head.clone() }
+            t.project.save([("other", "other\n")], "Other")?
+            t.approve("bob", 0)
+            t.until_done(1)?
+            assert t.state(1) == "done" && t.were_asked() == []
+            assert tests.hub_fake.tell() { mut f => f.requests[0].head != before && f.reviews[0].state == "APPROVED" }
+        }?
+    }
+}
+
+@tag("slow")
+test "it may not withdraw them" {
+    provide { Ground } {
+        opened(colleagues("merge_request"), waits(1, "merge_request")) { mut t =>
+            tests.hub_fake.tell() { mut f => f.may_withdraw_approvals = false }
+            t.waits_for_one()?
+            t.is_fixed()?
+            let said = tests.hub_fake.tell() { mut f => f.said(f.requests[0].number) }
+            assert t.state(1) == "blocked" && said.len() == 1
+            assert said[0].contains("only later ones count") && said[0].contains("Please approve")
+            t.approve("carol", 0)
+            t.until_done(1)?
+            assert t.state(1) == "done" && tests.hub_fake.tell() { mut f => f.said(f.requests[0].number).len() } == 1
+            t.no_failures()
+        }?
+    }
+}

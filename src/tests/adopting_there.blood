@@ -1,0 +1,230 @@
+/// Adopting a repository in a whole swarm: an epic moves its gates into it, and from its merge on it has files for the swarm.
+namespace tests.together
+
+const ALL_THREE: str = "$HAND_IN --test 2=test_it --test 3=test_it"
+const ITS_GATES: str = "check: {}\nverify: {}\n${tests.swarms.TOOLS}\n"
+/// What a coder does to give it gates of its own, and then takes out of the others.
+const MOVED: str = "printf 'check: {}\\nverify: {}\\n${tests.swarms.TOOLS}\\n' > swarm.yaml\n$ALL_THREE"
+const NOTHING_LEFT: str = "rm ../gates/check ../gates/verify\n$ALL_THREE"
+
+/// An imported project that is ready.
+priv fn has_shop(g: Together, root: str) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    let _ = repository(root, "shop", [])?
+    g.imports("shop", ["shop"], tries())
+}
+
+/// The dev lead makes these tasks of a story: where each works, and what its coder does.
+priv fn planned(tasks: Vec<(str, str)>, covers: str = "1") -> str {
+    let all: Vec<str> = []
+    for i in 0..tasks.len() {
+        let after = std.text.join(["$one" for one in 0..i], ", ")
+        let does = text("```script coder\n${tasks[i].1}\n```")
+        all.push("{\"title\": \"Task $i\", \"text\": $does, \"covers\": [$covers], \"repository\": \"${tasks[i].0}\", \"after\": [$after]}")
+    }
+    tests.detours.plans(all)
+}
+
+/// The same for the epic that is written next. Its number.
+priv fn plans_next(g: Together, tasks: Vec<(str, str)>) -> i64 needs { Needed } {
+    let epic = tests.under.number(g.one("shop").one("SELECT coalesce(max(id), 0) + 1 FROM ticket"))
+    // an imported project has no package folder of its own for them
+    for name in ["", "shop"] { sys.write(std.path.join(g.scripted(name), "script-${epic + 1}-dev_lead"), std.bytes.of_str(planned(tasks, "1, 2, 3"))) ?? () }
+    epic
+}
+
+/// You ask for it, and it goes through every step.
+priv fn is_adopted(g: Together) -> i64 needs { Needed } {
+    let epic = plans_next(g, [("shop", MOVED), ("gates", NOTHING_LEFT)])
+    g.does(.Adopt, "shop")
+    g.until_done("shop", epic)
+    epic
+}
+
+priv fn tasks_of(g: Together, epic: i64) -> Vec<i64> needs { Needed } {
+    [tests.under.number(one) for one in g.one("shop").all("SELECT id FROM ticket WHERE epic = $epic AND level = 'task' ORDER BY id")]
+}
+
+/// Of each gate that ran for it: which one, and what its command was.
+priv fn first_lines(g: Together, ticket: i64) -> Vec<str> needs { Needed } {
+    let folder = g.one("shop").home.gates()
+    let names = [one.clone() for one in sys.names_in(folder) ?? [] if one.starts_with("$ticket-") && one.ends_with(".log")]
+    names.sort()
+    [(sys.read_text(std.path.join(folder, one)) ?? "").lines()[0].clone() for one in names]
+}
+
+@tag("slow")
+test "[R9.3-2] it is tested with its own gates, and the part in gates goes with a second task" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root =>
+        let g = there(root, [])?
+        g.runs() {
+            has_shop(g, root) ?? ()
+            g.until_is("shop", "ready")
+            let epic = is_adopted(g)
+            let its = g.one("shop")
+            let tasks = tasks_of(g, epic) // then one for each merge
+            // already before it's merged, and beside the ones in the settings until these are gone
+            for line in first_lines(g, tasks[0]) { assert line.contains("(cd shop && just check) && sh gates/check") }
+            for line in first_lines(g, tasks[1]) { assert line.ends_with(": (cd shop && just check)") }
+            assert first_lines(g, epic).any({ line => line.starts_with("verify") && line.contains("just verify") })
+            let roles = its.all("SELECT DISTINCT role FROM result WHERE kind = 'review'")
+            assert ["dev_lead", "qa_lead", "product_manager"].all({ role => roles.contains(role) })
+            assert its.project.git(["log", "-1", "--format=%B", "main"]).contains("Swarm-Ticket")
+            assert !sys.exists(std.path.join(its.home.settings(), "gates/check")) && !sys.exists(std.path.join(its.home.settings(), "gates/verify"))
+        }
+        g.runs() {
+            // nothing but the repository says what its gates are, also after a restart
+            g.until_is("shop", "ready")
+            let epic = g.epic("shop", "One", "echo 1 > one\n$HAND_IN")
+            g.until_done("shop", epic)
+            assert first_lines(g, tasks_of(g, epic)[0])[0].ends_with(": (cd shop && just check)")
+            assert g.its_imports("shop").len() == 1
+        }
+    }? }
+}
+
+@tag("slow")
+test "an epic under way keeps its gates" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root =>
+        let g = there(root, [])?
+        g.runs() {
+            has_shop(g, root) ?? ()
+            g.until_is("shop", "ready")
+            let epic = g.epic("shop", "One", "$HOLD\necho 1 > one\n$HAND_IN")
+            g.until_held()
+            let _ = is_adopted(g)
+            g.lets_go()
+            g.until_done("shop", epic)
+            // until main is brought into it
+            assert first_lines(g, tasks_of(g, epic)[0])[0].ends_with(": sh gates/check")
+            assert tests.under.last(first_lines(g, epic)).contains("just verify")
+        }
+    }? }
+}
+
+/// The assistant and the product manager can both be told. The second one finds the epic that is there.
+@tag("slow")
+test "[R9.3-2, R4.2-3] ready at once because you asked" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root =>
+        let g = there(root, [])?
+        g.runs() {
+            has_shop(g, root) ?? ()
+            g.until_is("shop", "ready")
+            let epic = plans_next(g, [("shop", HOLD)])
+            // it's ready a moment before it runs, and is refused until then
+            g.writes("Adopt it\n${tests.detours.does("until swarm adopt shop; do sleep 0.1; done\nswarm reply {here} Done")}")
+            g.until("it answers") { g.all("SELECT text FROM chat_message WHERE author = 'assistant'").contains("Done") }
+            let its = g.one("shop")
+            g.until("its story is there") { its.all("SELECT id || ' ' || epic FROM ticket WHERE level = 'story'") == ["${epic + 1} $epic"] }
+            g.until("it is Ready") { its.state(epic) != "backlog" }
+            let said = std.text.join([tests.under.printed_in(one) for one in g.all("SELECT file FROM run ORDER BY id")], "\n")
+            assert said.contains("epic $epic")
+            let texts = its.all("SELECT text FROM version ORDER BY ticket")
+            assert texts[0].contains("shop") && lacks(texts[1], ["shop", "`swarm.yaml`", "`just check`"]) == ""
+            g.until_held()
+            its.you("#product", "Adopt it\n${tests.detours.does("swarm adopt shop")}")
+            g.until("Pam finds it") {
+                its.all("SELECT file FROM run WHERE chat = 'session' AND role = 'product_manager'").any({ file => tests.under.printed_in(file).contains("epic $epic") })
+            }
+            assert its.all("SELECT id FROM ticket WHERE level = 'epic'") == ["$epic"]
+            g.builds("shop", "Another", "echo 1 > one\n$HAND_IN") // which doesn't wait for it
+            g.lets_go()
+        }
+    }? }
+}
+
+/// It's a file like any other, and counts from the commit that has it.
+@tag("slow")
+test "a coder may change swarm yaml under review" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root =>
+        let g = there(root, ["shop"])?
+        g.runs() {
+            g.until_is("shop", "ready")
+            let epic = g.epic("shop", "Slower", "echo 'check: {silence_minutes: 33}' > swarm.yaml\n$HAND_IN")
+            g.until_done("shop", epic)
+            let (its, task) = (g.one("shop"), tasks_of(g, epic)[0])
+            assert !first_lines(g, task).is_empty() && its.project.git(["show", "main:swarm.yaml"]).contains("33")
+            assert its.all("SELECT role FROM result WHERE kind = 'review' AND ticket = $task ORDER BY id") == ["dev_lead", "qa_lead"]
+        }
+    }? }
+}
+
+/// Both gates run. Only the adopted one shows the swarm, and only its files can be protected.
+@tag("slow")
+test "[R9.3-3] one adopted and one imported" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root =>
+        let g = there(root, [])?
+        let api = repository(root, "api", [("swarm.yaml", ITS_GATES)])?
+        let shop = repository(root, "shop", [])?
+        g.runs() {
+            g.imports("shop", ["api", "shop"], tries([("needs", BOTH)]))
+            g.until_is("shop", "ready")
+            let one = [("api", "echo 1 > api/one\n$HAND_IN"), ("shop", "echo 1 > shop/one\n$HAND_IN")].to_vec()
+            let epic = g.epic_of("shop", "Both", [("story dev_lead", planned(one))])
+            g.until_done("shop", epic)
+            let all = tasks_of(g, epic)
+            all.push(epic)
+            let lines: Vec<str> = []
+            for ticket in all { lines.append_move(first_lines(g, ticket)) }
+            assert lines.len() >= 3
+            for line in lines { assert line.contains("(cd api && just ") && (line.ends_with("sh gates/check") || line.ends_with("sh gates/verify")) }
+            assert api.git(["log", "-1", "--format=%B", "main"]).contains("Swarm-Ticket") && !shop.git(["log", "--format=%B", "main"]).contains("Swarm")
+        }
+        let file = std.path.join(g.t.home.settings(), "project.yaml")
+        let before = sys.read_text(file)?
+        sys.write(file, std.bytes.of_str("$before\nprotected: ['shop/docs/design/**']\n"))?
+        g.runs() {
+            g.until_is("shop", "wrong")
+            assert g.why("shop").contains("shop is only imported, so adopt it first")
+        }
+        sys.write(file, std.bytes.of_str("$before\nprotected: ['api/docs/design/**']\n"))?
+        g.runs() {
+            g.until_is("shop", "ready")
+            let lines = "echo mine > api/docs/design/T1.md\n$HAND_IN\ngit -C api checkout docs\necho 2 > api/two\n$HAND_IN"
+            let epic = g.epic_of("shop", "Protected", [("story dev_lead", planned([("api", lines)]))])
+            g.until_done("shop", epic)
+            let run = g.one("shop").one("SELECT file FROM run WHERE role = 'coder' AND ticket = ${tasks_of(g, epic)[0]}")
+            assert tests.under.printed_in(run).contains("api/docs/design/T1.md is protected")
+        }
+    }? }
+}
+
+/// The import runs again, once.
+priv fn comes_back_out(g: Together, root: str, while_it_runs: bool) needs { Needed, std.tasks.Tasks } fails { repo.Failed, std.sys.IoError } {
+    let shop = repository(root, "shop", [("swarm.yaml", ITS_GATES)])?
+    let gates = std.path.join(g.t.home.settings(), "gates/check")
+    g.runs() {
+        g.imports("shop", ["shop"], runs([tries([("check", text("")), ("verify", text(""))]), tries()]))
+        g.until_is("shop", "ready")
+        assert !sys.exists(gates)
+        if while_it_runs {
+            is_out(shop)
+            let _ = g.epic("shop", "One", "echo 1 > one\n$HAND_IN") // for which main is fetched
+            g.until("it's imported again") { sys.exists(gates) && g.is("shop", "ready") }
+        }
+    }
+    if !while_it_runs { is_out(shop) }
+    g.runs() {
+        g.until("it's imported again") { sys.exists(gates) && g.is("shop", "ready") }
+        assert g.file("shop", "gates/check") == "$CHECK_IT\n"
+    }
+    g.runs() {
+        g.until_is("shop", "ready")
+        run.rests(1000)
+        assert g.requests("shop").len() == 2 && g.none_is_left()
+    }
+}
+
+priv fn is_out(shop: tests.project.Project) needs { Needed } {
+    let _ = shop.git(["rm", "--quiet", "swarm.yaml"])
+    let _ = shop.git(["commit", "--quiet", "--message", "Without the swarm"])
+}
+
+@tag("slow")
+test "swarm yaml taken out again, while it runs" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root => comes_back_out(there(root, [])?, root, true)? }? }
+}
+
+@tag("slow")
+test "swarm yaml taken out again, before a start" {
+    provide { Ground } { std.r#test.with_temp_dir("adopting") { root => comes_back_out(there(root, [])?, root, false)? }? }
+}

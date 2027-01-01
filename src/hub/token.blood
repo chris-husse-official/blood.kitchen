@@ -1,0 +1,301 @@
+/// What lets the swarm in on GitHub: a token of its app, for one repository and an hour, or of your own account.
+///
+/// An app belongs to one owner of repositories, so there can be one for each. Your own account covers all that it can
+/// reach. What you signed in with last counts, where it covers the repository. It's read each time, so a new sign-in counts
+/// at once.
+namespace hub.token
+
+pub const GITHUB: str = "github" // in the file: your own account, or an app from when there was only one
+pub const INSTALL_GH: str = "`gh`, the command of GitHub, isn't on this machine. Install it as https://cli.github.com says"
+const EARLY: i64 = 300 // seconds before its end in which a token is renewed
+const KEY_FROM: i64 = -60 // seconds, in case GitHub's clock is behind ours
+const KEY_UNTIL: i64 = 300
+const GH_SECONDS: i64 = 30
+
+/// All sign-ins of a namespace.
+pub shareable service SignIns {
+    /// The name and the secret of each. What was saved last is the last one.
+    fn all() -> Vec<(str, str)> fails { hub.Failed }
+    fn save(name: str, secret: str) -> () fails { hub.Failed }
+    /// What a command needs to be about this namespace, such as ` --namespace shop`, or nothing.
+    fn option() -> str
+}
+
+/// GitHub's own command, `gh`. What it says about an error is never repeated.
+pub shareable service Gh {
+    /// Empty when it isn't signed in.
+    fn token() -> str fails { NoGh }
+    /// Whether you signed in. It talks to you in the terminal.
+    fn login() -> bool fails { NoGh }
+}
+
+/// It isn't on this machine.
+@derive(Copy, Eq, Show)
+pub struct NoGh {}
+
+/// `program`: how it's called.
+pub layer Gh.Live(program: str): Gh needs { std.sys.Process } {
+    fn token() -> str fails { NoGh } { its_token(program)? }
+    fn login() -> bool fails { NoGh } { asks_you(program)? }
+}
+
+priv fn its_token(program: str) -> str needs { std.sys.Process } fails { NoGh } {
+    let c = std.sys.command(program)
+    c.args = ["auth", "token", "--hostname", "github.com"]
+    std.sys.timeout(mut c, (GH_SECONDS * 1000000000).to_u64())
+    let done = std.sys.Process.run_status(c) catch { std.sys.IoError { kind: .NotFound, .. } => fail NoGh {}, std.sys.IoError { .. } => return "" }
+    if done.status is .Code { code: 0 } { done.stdout.trim() } else { "" }
+}
+
+/// Without the right for workflows, no branch that changes a file of the project's CI can be pushed.
+priv fn asks_you(program: str) -> bool needs { std.sys.Process } fails { NoGh } {
+    let c = std.sys.command(program)
+    c.args = ["auth", "login", "--hostname", "github.com", "--web", "--scopes", "workflow"]
+    let as_it_is = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let ended = try {
+        let child = std.sys.spawn_io(c, as_it_is)?
+        std.sys.IoChild.wait(move child)?
+    } catch { std.sys.IoError { kind: .NotFound, .. } => fail NoGh {}, std.sys.IoError { .. } => return false }
+    ended is .Code { code: 0 }
+}
+
+// ---- one sign-in ----------------------------------------------------------------------------------------------------
+
+/// What GitHub gives when an app is made. Nothing shows it, since `pem` is its key.
+pub struct App { pub id: i64, pub slug: str, pub client_id: str, pub pem: str }
+
+pub enum Way { App(App), Account }
+
+/// Where it's from: `secret`, as it's saved.
+struct SignedIn { secret: str, way: Way }
+
+/// `until`: when it ends.
+pub struct Token { pub text: str, pub until: std.time.Timestamp }
+
+/// The sign-in of the owner's app is saved under this name.
+pub fn name_for(owner: str) -> str { "$GITHUB:${std.text.lower(owner)}" }
+
+pub fn is_github(name: str) -> bool { name == GITHUB || name.starts_with("$GITHUB:") }
+
+pub fn install_link(slug: str) -> str { "https://github.com/apps/$slug/installations/new" }
+
+pub fn owner_of(repository: str) -> str { repository.split("/")[0].clone() }
+
+/// The command that signs in.
+pub fn command() -> str needs { SignIns } { "swarmcafe login github${SignIns.option()}" }
+
+pub fn App.saved(a: App) -> str {
+    store.json.object([
+        ("way", .Text("app")), ("id", .Int(a.id)), ("slug", .Text(a.slug.clone())), ("client_id", .Text(a.client_id.clone()))
+        ("pem", .Text(a.pem.clone()))
+    ])
+}
+
+/// Out of the file, or out of what GitHub says. None: something is missing in it.
+pub fn app_in(there: std.json.Value) -> Option<App> {
+    let (slug, client_id, pem) = (hub.api.maybe_text(there, "slug"), hub.api.maybe_text(there, "client_id"), hub.api.maybe_text(there, "pem"))
+    let .Some(id) = hub.api.in_it(there, "id") else { return .None }
+    if id.as_i64() is .Some(number) && slug is .Some(a) && client_id is .Some(b) && pem is .Some(c) {
+        return .Some(App { id: number, slug: a.clone(), client_id: b.clone(), pem: c.clone() })
+    }
+    .None
+}
+
+/// None: it can't be read.
+pub fn way_in(secret: str) -> Option<Way> {
+    let there = std.json.Value.parse(secret) catch { std.json.Bad { .. } => return .None }
+    match hub.api.maybe_text(there, "way") ?? "" {
+        "account" => .Some(.Account)
+        "app" => if app_in(there) is .Some(app) { .Some(.App(app)) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn refused(why: str, fix: str) -> hub.Failed { .SignInRefused { why: why.clone(), fix: .Some(fix.clone()), how: .Wrong } }
+
+/// What counts for this owner. `repository`: one that it's for, to say so when there is none.
+priv fn sign_in_for(owner: str, repository: Option<str>) -> SignedIn needs { SignIns } fails { hub.Failed } {
+    let there = SignIns.all()?
+    let its = there.filter { one => one.0 == GITHUB || one.0 == name_for(owner) }
+    if its.is_empty() { fail none(owner, if there.any({ one => is_github(one.0) }) { repository.clone() } else { .None }) }
+    let secret = its[its.len() - 1].1.clone()
+    let .Some(way) = way_in(secret) else { fail refused("the sign-in for GitHub is damaged. Run `${command()}`", command()) }
+    SignedIn { secret, way }
+}
+
+/// `repository`: when there are others, since then the command has to know for whom.
+priv fn none(owner: str, repository: Option<str>) -> hub.Failed needs { SignIns } {
+    let .Some(its) = repository else { return refused("there is no sign-in for GitHub. Run `${command()}`", command()) }
+    let how = "swarmcafe login github $its${SignIns.option()}"
+    refused("there is no sign-in for what $owner has on GitHub, only for others. Run `$how`", how)
+}
+
+/// The token of your own account.
+pub fn of_account() -> str needs { SignIns, Gh } fails { hub.Failed } {
+    let how = command()
+    let token = Gh.token() catch { NoGh => fail refused("$INSTALL_GH, and run `$how` again", how) }
+    if token == "" { fail refused("`gh` isn't signed in to GitHub. Run `$how`", how) }
+    token
+}
+
+// ---- as the app -----------------------------------------------------------------------------------------------------
+
+/// What GitHub is asked as the app, with its own key. That only gives tokens and says something about the app.
+priv fn ask(where: hub.api.Where, app: App, what: hub.api.Asked) -> std.json.Value needs {
+    lite.web.Web, lite.sign.Openssl, std.sys.Clock
+} fails { hub.Failed } {
+    let signed = signed_by(app, std.sys.Clock.wall()) catch {
+        lite.sign.BadKey { .. } => fail refused("the key for GitHub is damaged. Sign in again with `${where.sign_in}`", where.sign_in)
+    }
+    hub.api.value_in(hub.api.ask(where, "Bearer $signed", what)?.body)?
+}
+
+/// A JSON Web Token that says who asks, for the next minutes.
+pub fn signed_by(app: App, now: std.time.Timestamp) -> str needs { lite.sign.Openssl } fails { lite.sign.BadKey } {
+    let seconds = now.ns / 1000000000
+    let says = "{\"iat\":${seconds + KEY_FROM},\"exp\":${seconds + KEY_UNTIL},\"iss\":${store.json.text(app.client_id)}}"
+    let text = "${in_base64(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}"))}.${in_base64(std.bytes.of_str(says))}"
+    "$text.${in_base64(lite.sign.rs256(app.pem, std.bytes.of_str(text))?)}"
+}
+
+priv fn in_base64(bytes: Vec<u8>) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+pub fn owner_of_app(where: hub.api.Where, app: App) -> str needs { lite.web.Web, lite.sign.Openssl, std.sys.Clock } fails { hub.Failed } {
+    hub.api.text(ask(where, app, .{ path: "/app" })?, "owner.login")?
+}
+
+/// One for this repository only. None: the app isn't installed for it.
+pub fn for_app(where: hub.api.Where, app: App, repository: str) -> Option<Token> needs {
+    lite.web.Web, lite.sign.Openssl, std.sys.Clock
+} fails { hub.Failed } {
+    let made = try {
+        let installation = hub.api.int(ask(where, app, .{ path: "/repos/$repository/installation" })?, "id")?
+        let given = "{\"repositories\": [${store.json.text(repository.split("/")[1])}]}"
+        ask(where, app, .{ method: "POST", path: "/app/installations/$installation/access_tokens", given })?
+    } catch {
+        hub.Failed.Refused { status: 404, said: "Integration not found", .. } => {
+            fail refused("the app isn't on GitHub any more. Make a new one with `${where.sign_in}`", where.sign_in)
+        }
+        hub.Failed.Refused { status: 404 | 422, .. } => return .None
+        _ => ?
+    }
+    let ends = hub.api.text(made, "expires_at")?
+    let until = std.time.parse_rfc3339(ends) catch { std.Malformed { .. } => fail hub.api.odd("expires_at") }
+    .Some(Token { text: hub.api.text(made, "token")?, until })
+}
+
+// ---- for the repositories -------------------------------------------------------------------------------------------
+
+struct Kept { secret: str, token: Token }
+
+/// The tokens that are good still, by their repository. Several threads can use it.
+pub struct Tokens { pub where: hub.api.Where, priv kept: std.sync.Mutex<Map<str, Kept>> }
+
+pub fn Tokens.new(where: hub.api.Where) -> Tokens { Tokens { where: where.clone(), kept: std.sync.Mutex.new(Map.new<str, Kept>()) } }
+
+pub fn Tokens.close(move t: Tokens) {
+    let Tokens { kept, .. } = move t
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+
+/// All that a token takes.
+pub bundle There = { lite.web.Web, lite.sign.Openssl, std.sys.Clock, SignIns, Gh }
+
+/// What all threads share: Git and the pull requests have the same tokens, so a refused one is gone for both.
+pub shareable service Shared {
+    /// For this repository, such as `acme/shop`.
+    fn token(repository: str) -> str fails { hub.Failed }
+    fn forget(token: str) -> ()
+}
+
+pub layer Shared.Live(where: hub.api.Where): Shared needs { lite.web.Curl, lite.sign.Openssl, std.sys.Clock, SignIns, Gh } {
+    let t: Tokens = Tokens.new(where)
+    defer Tokens.close(move t)
+    fn token(repository: str) -> str fails { hub.Failed } { provide { lite.web.Web.Live } { t.for_repository(repository)? } }
+    fn forget(token: str) -> () { t.forget(token) }
+}
+
+pub layer hub.api.SignIn.Shared: hub.api.SignIn needs { Shared } {
+    fn token(there: str) -> str fails { hub.Failed } { Shared.token(there)? }
+    fn forget(token: str) -> () { Shared.forget(token) }
+    fn noted(_there: str, _wrong: Option<hub.Failed>) -> () {}
+}
+
+/// Only this one.
+layer hub.api.SignIn.Given(token: str): hub.api.SignIn {
+    fn token(_there: str) -> str { token.clone() }
+    fn forget(_token: str) -> () {}
+    fn noted(_there: str, _wrong: Option<hub.Failed>) -> () {}
+}
+
+/// One that is good for 5 minutes at least.
+pub fn Tokens.for_repository(t: Tokens, repository: str) -> str needs { There } fails { hub.Failed } {
+    let owner = owner_of(repository)
+    let now = sign_in_for(owner, .Some(repository.clone()))?
+    let .App(app) = now.way else { return of_account()? }
+    let from = std.sys.Clock.wall().ns + EARLY * 1000000000
+    let known = t.kept.with { mut all =>
+        if all.get_view(repository) is .Some(one) && one.secret == now.secret && from < one.token.until.ns { Option.Some(one.token.text.clone()) } else { Option<str>.None }
+    }
+    if known is .Some(token) { return token }
+    let token = t.of_app(app, repository)?
+    t.kept.with { mut all => all.insert(repository.clone(), Kept { secret: now.secret.clone(), token: token.clone() }) }
+    token.text
+}
+
+priv fn Tokens.of_app(t: Tokens, app: App, repository: str) -> Token needs { There } fails { hub.Failed } {
+    let how = command()
+    let where = hub.api.Where { sign_in: how.clone(), ..t.where.clone() }
+    let owner = owner_of(repository)
+    let made = try {
+        let made = for_app(where, app, repository)?
+        // it was made when there was only one, and nobody else can install it
+        if made.is_none() && std.text.lower(owner_of_app(where, app)?) != std.text.lower(owner) { fail none(owner, .Some(repository.clone())) }
+        made
+    } catch {
+        hub.Failed.Refused { said, .. } => { // it says nothing about any epic
+            let see = "https://github.com/apps/${app.slug}"
+            fail .SignInRefused { why: "GitHub gives the app ${app.slug} no token: $said. See $see, or run `$how`", fix: .None, how: .Wrong }
+        }
+        _ => ?
+    }
+    if made is .Some(token) { return token.clone() }
+    let link = install_link(app.slug)
+    fail .SignInRefused { why: "the app ${app.slug} isn't installed for $repository. Install it there: $link", fix: .Some(link), how: .NotInstalled }
+}
+
+/// GitHub refused it before its end, so the next one is new. One that came after it stays.
+pub fn Tokens.forget(t: Tokens, token: str) {
+    t.kept.with { mut all =>
+        for name in all.keys() { if all.get_view(name) is .Some(one) && one.token.text == token { let _ = all.remove(name) } }
+    }
+}
+
+/// The name that the app writes under. None with your own account, or without a sign-in.
+pub fn bot(owner: str) -> Option<str> needs { SignIns } {
+    let there: Option<SignedIn> = try sign_in_for(owner, .None)
+    if there is .Some(its) && its.way is .App(app) { .Some("${app.slug}[bot]") } else { .None }
+}
+
+/// Whether the swarm may write there. Else it fails with what to do.
+pub fn Tokens.try_it(t: Tokens, repository: str) needs { There } fails { hub.Failed } {
+    let token = t.for_repository(repository)?
+    if bot(owner_of(repository)).is_some() { return } // the app has its rights since it was made
+    provide { hub.api.SignIn.Given(token) } { account_may(.{ sign_in: command(), ..t.where.clone() }, repository)? }
+}
+
+/// Whether your own account may do there all that the swarm needs.
+pub fn account_may(where: hub.api.Where, repository: str) needs { lite.web.Web, hub.api.SignIn, std.sys.Clock } fails { hub.Failed } {
+    let api = hub.api.Api.new(.{ apart: 0, ..where.clone() })
+    defer api.close()
+    let may = api.may_push(repository) catch { hub.Failed.Refused { .. } => false, _ => ? } // GitHub doesn't say whether it exists
+    if !may {
+        let how = "Ask somebody who manages it for the right to write, or sign in as an app"
+        fail lacks("your account on GitHub may not write to $repository, or it isn't there. $how", false)
+    }
+    if api.may_change_ci(repository)? != .Some(false) { return }
+    let wrong = "`gh` is signed in without the right to change the workflows of a project's CI"
+    fail lacks("$wrong, so GitHub would refuse every branch that does. Run `gh auth refresh --scopes workflow`", true)
+}
+
+priv fn lacks(why: str, everywhere: bool) -> hub.Failed { .SignInRefused { why: why.clone(), fix: .None, how: .LacksRights { everywhere } } }

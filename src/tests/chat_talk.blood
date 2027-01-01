@@ -1,0 +1,447 @@
+/// A chat with a small team beside a core, and who says what where. The clock only moves when a test moves it.
+namespace tests.chat
+
+const PM: str = "product manager"
+const LEAD: str = "dev lead"
+const ADA: str = "Ada"
+const CODER: str = "coder"
+const QA: str = "QA lead"
+
+/// Until a test says something else.
+priv fn small_team() -> chat.Team { with_limit(chat.THREAD_MESSAGES) }
+
+priv fn with_limit(limit: i64) -> chat.Team {
+    let roles: Vec<(str, str)> = [(PM.clone(), core.PRODUCT_MANAGER.clone()), (LEAD.clone(), core.DEV_LEAD.clone()), (CODER.clone(), core.CODER.clone()), (QA.clone(), core.QA_LEAD.clone())]
+    chat.Team.of(roles, [("product", [PM.clone()]), ("dev", [LEAD.clone(), CODER.clone()])], limit)
+}
+
+/// `out`: who isn't there. `more`: who is there too, with their roles.
+priv fn another_team(out: Vec<str>, more: Vec<(str, str)>, channels: Vec<(str, Vec<str>)>) -> chat.Team {
+    let roles = [(one.name.clone(), one.role.clone()) for one in small_team().members if !out.contains(one.name)]
+    for one in more { roles.push(one.clone()) }
+    chat.Team.of(roles, channels, chat.THREAD_MESSAGES)
+}
+
+linear struct Talk {
+    c: core.Core
+    ch: chat.Chat
+    epic: i64
+    story: i64
+    task: i64
+    ids: i64
+    /// What the model that is asked says. To everything else it says yes.
+    says: Vec<(str, bool)>
+}
+
+fn Talk.new() -> Talk needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } { Talk.with(small_team())? }
+
+/// With an epic, a story and a task.
+fn Talk.with(team: chat.Team) -> Talk needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let w = tests.constraints.World.new()
+    let epic = w.epic(tests.constraints.Ticket {})
+    let story = w.story(epic, tests.constraints.Ticket {})
+    let task = w.task(story, tests.constraints.Ticket {})
+    let t = Talk.in_world(team, w)?
+    t.epic = epic
+    t.story = story
+    t.task = task
+    t
+}
+
+fn Talk.in_world(team: chat.Team, w: tests.constraints.World) -> Talk needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let c = core_on(filled(w)?)?
+    errdefer c.close()
+    let ch = chat.Chat.new(c, team)?
+    Talk { c, ch, epic: 0, story: 0, task: 0, ids: 0, says: [] }
+}
+
+priv fn filled(w: tests.constraints.World) -> store.Store needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let s = store.Store.empty()?
+    errdefer s.close()
+    s.allow(flow.made.moves.all())?
+    s.transaction() { db => db.script(w.sql())? }?
+    s
+}
+
+priv fn core_on(move s: store.Store) -> core.Core needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    core.Core.new(s, flow.order.Repositories { names: [], needs: Map.new() })?
+}
+
+fn Talk.close(move t: Talk) needs { lite.Sqlite, std.sys.Fs } {
+    let Talk { c, .. } = move t
+    c.close()
+}
+
+/// The swarm starts again with this team.
+fn Talk.starts_with(mut t: Talk, team: chat.Team) needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let again = core_on(t.c.store.twin()?)?
+    let old = std.mem.replace(mut t.c, again)
+    old.close()
+    t.ch = chat.Chat.new(t.c, team)?
+}
+
+fn Talk.id(mut t: Talk) -> str {
+    t.ids += 1
+    "chat-${t.ids}"
+}
+
+/// `#dev`, `#12` for ticket 12, `ticket`, or the number of a message for its thread.
+fn Talk.place(t: Talk, where_: str) -> core.Place needs { lite.Sqlite } fails { lite.Refused } {
+    if where_ == "ticket" { return core.Place { ticket: .Some(t.task) } }
+    let name = where_.replace("#", "")
+    let number: Option<i64> = try { .Some(std.num.parse_i64(name)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    let .Some(its) = number else { return core.Place { channel: .Some(name) } }
+    if where_.starts_with("#") { return core.Place { ticket: .Some(its) } }
+    chat.reading.place_of(t.c.store.db, its)? ?? core.Place {}
+}
+
+// ---- who says what ---------------------------------------------------------------------------------------------------
+
+fn Talk.hand(mut t: Talk, given: chat.Given) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} { t.ch.hand_in(mut t.c, given)? }
+
+/// A message whose author, place and text are all that is said about it.
+priv fn post(author: str, place: core.Place, text: str) -> chat.Post {
+    chat.Post { id: "refused", author: author.clone(), place: place.clone(), text: text.clone() }
+}
+
+fn Talk.says(mut t: Talk, author: str, where_: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let one = post(author, t.place(where_)?, text)
+    one.id = t.id()
+    t.hand(.Post(one))?
+}
+
+/// The same from one of its runs.
+fn Talk.says_in(mut t: Talk, run: i64, author: str, where_: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let one = post(author, t.place(where_)?, text)
+    one.id = t.id()
+    one.run = .Some(run)
+    t.hand(.Post(one))?
+}
+
+fn Talk.you(mut t: Talk, where_: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} { t.says(chat.HUMAN, where_, text)? }
+
+/// Instead of this message of yours.
+fn Talk.corrects(mut t: Talk, before: i64, where_: str, text: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let one = post(chat.HUMAN, t.place(where_)?, text)
+    one.id = t.id()
+    one.replaces = .Some(before)
+    t.hand(.Post(one))?
+}
+
+fn Talk.reacts(mut t: Talk, author: str, message: i64, emoji: str) needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let id = t.id()
+    let _ = t.hand(.React(chat.React { id, author: author.clone(), message, emoji: emoji.clone() }))?
+}
+
+fn Talk.seen(mut t: Talk, where_: str, until: i64) needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let id = t.id()
+    let _ = t.hand(.Seen(chat.Seen { id, place: t.place(where_)?, until }))?
+}
+
+/// What a test expects not to be taken. A run is ended with the ID `end`.
+enum Act {
+    Hands(chat.Given)
+    HandsCore(core.Input)
+    /// In a run, by whom, where, and the text.
+    Says(i64, str, str, str)
+    StartsCall
+    EndsCall(i64, core.RunEnded, Option<Vec<(i64, Vec<str>)>>)
+    EndsSession(i64, core.RunEnded)
+    StartsSession(str, Vec<i64>)
+    PassesOver(Vec<i64>)
+    Newer(i64, str)
+    Tells(core.Told)
+}
+
+/// Why it isn't taken: what the chat says, or the constraint of the database. Empty: it was taken.
+fn Talk.why(mut t: Talk, act: Act) -> str needs { lite.Sqlite, std.sys.Clock } {
+    try {
+        match act {
+            .Hands(given) => { let _ = t.hand(given)? }
+            .HandsCore(given) => { let _ = t.hands(given)? }
+            .Says(run, author, where_, text) => { let _ = t.says_in(run, author, where_, text)? }
+            .StartsCall => { let _ = t.call_starts()? }
+            .EndsCall(run, ending, chosen) => t.ch.end_call(mut t.c, run, ending, chosen)?
+            .EndsSession(run, ending) => t.ch.end_session(mut t.c, run, ending)?
+            .StartsSession(employee, messages) => { let _ = t.starts(employee, messages)? }
+            .PassesOver(messages) => {
+                let id = t.id()
+                t.ch.pass_over(mut t.c, id, messages)?
+            }
+            .Newer(run, where_) => { let _ = t.ch.newer(t.c, run, t.place(where_)?)? }
+            .Tells(one) => t.ch.tell(mut t.c, one)?
+        }
+        ""
+    } catch {
+        core.NotAllowed { problems } => core.NotAllowed { problems }.why()
+        lite.Refused { name, why, .. } => if name.is_empty() { why } else { name }
+        chat.Newer { messages } => chat.Newer { messages }.why()
+        store.facts.NoTicket { ticket } => "ticket $ticket isn't there"
+    }
+}
+
+/// The same, and nothing of it is saved.
+fn Talk.refused(mut t: Talk, given: chat.Given) -> str needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    let before = tests.outside.rows_of(t.c.store.db)?
+    let said = t.why(.Hands(given.clone()))
+    assert tests.outside.rows_of(t.c.store.db)? == before
+    said
+}
+
+// ---- what is there --------------------------------------------------------------------------------------------------
+
+fn Talk.messages(t: Talk, where_: str) -> Vec<chat.Message> needs { lite.Sqlite } fails { lite.Refused } {
+    chat.reading.messages(t.c.store.db, t.place(where_)?)?
+}
+
+priv fn numbers(all: Vec<chat.Message>) -> Vec<i64> { [one.id for one in all] }
+priv fn texts(all: Vec<chat.Message>) -> Vec<str> { [one.text.clone() for one in all] }
+
+fn Talk.new_for_you(t: Talk) -> Vec<i64> needs { lite.Sqlite } fails { lite.Refused } { numbers(chat.reading.new_for_you(t.c.store.db)?) }
+
+/// Each row as text, with a bar between two columns.
+fn Talk.all(t: Talk, query: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Vec<str> = []
+    for row in t.c.store.db.rows(query, [])? {
+        let parts: Vec<str> = []
+        for i in 0..row.values.len() {
+            parts.push(match row.values[i] {
+                .Int(n) => "$n"
+                .Text(text) => text.clone()
+                _ => ""
+            })
+        }
+        found.push(std.text.join(parts, "|"))
+    }
+    found
+}
+
+// ---- time, calls and sessions ---------------------------------------------------------------------------------------
+
+/// `seconds` from now. Below zero, that is before.
+priv fn from_now(seconds: i64) -> Option<std.time.Timestamp> needs { std.sys.Clock } {
+    .Some(core.runs.later(std.sys.Clock.wall(), std.time.seconds(seconds)))
+}
+
+priv fn passes(seconds: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(seconds)) }
+
+priv fn facts() -> core.RunFacts { core.RunFacts { provider: "claude", model: "sonnet", effort: .Some("low"), file: "run.ndjson" } }
+
+fn Talk.call(mut t: Talk) -> Option<chat.Call> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } { t.ch.call(t.c)? }
+
+fn Talk.call_starts(mut t: Talk) -> i64 needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    let id = t.id()
+    t.ch.start_call(mut t.c, id, facts())?
+}
+
+/// A call that isn't told whom it chose chose nobody.
+fn Talk.call_ends(mut t: Talk, run: i64, how: core.How, chosen: Vec<(i64, Vec<str>)>) needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+} {
+    let id = t.id()
+    let all: Vec<(i64, Vec<str>)> = []
+    for row in t.c.store.db.rows("SELECT message FROM chat_shown WHERE run = ?", [.Int(run)])? {
+        let its = row.int(0)
+        let names: Vec<str> = []
+        for one in chosen { if one.0 == its { names = one.1.clone() } }
+        all.push((its, names))
+    }
+    t.ch.end_call(mut t.c, run, ending(id, run, how), if how == .HandedIn { .Some(all) } else { .None })?
+}
+
+priv fn ending(id: str, run: i64, how: core.How) -> core.RunEnded {
+    core.RunEnded { id: id.clone(), run, how, why: if how == .HandedIn { .None } else { .Some("It broke") } }
+}
+
+fn Talk.a_call(mut t: Talk, how: core.How, chosen: Vec<(i64, Vec<str>)>) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    if t.call()?.is_none() { let _ = t.says(QA, "#general", "Hello")? }
+    let run = t.call_starts()?
+    t.call_ends(run, how, chosen)?
+    run
+}
+
+fn Talk.sessions(mut t: Talk) -> Vec<chat.SessionWait> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    t.ch.sessions(t.c)?
+}
+
+/// Who could start a session.
+fn Talk.awake(mut t: Talk) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    [one.employee.clone() for one in t.sessions()?]
+}
+
+fn Talk.waits(mut t: Talk, employee: str) -> Option<chat.SessionWait> needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    store.facts.NoTicket
+} { t.sessions()?.find { one => one.employee == employee } }
+
+/// What is new for it.
+fn Talk.new_for(mut t: Talk, employee: str) -> Vec<str> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } {
+    if t.waits(employee)? is .Some(there) { texts(there.messages) } else { [] }
+}
+
+fn Talk.starts(mut t: Talk, employee: str, messages: Vec<i64>) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+} {
+    let id = t.id()
+    t.ch.start_session(mut t.c, id, facts(), employee, messages, .None)?
+}
+
+/// Starts one with all that is new for it.
+fn Talk.session(mut t: Talk, employee: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let .Some(there) = t.waits(employee)? else { fail core.not_allowed("$employee has no reason to wake up") }
+    t.starts(employee, numbers(there.messages))?
+}
+
+fn Talk.ends(mut t: Talk, run: i64, how: core.How) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    let id = t.id()
+    t.ch.end_session(mut t.c, run, ending(id, run, how))?
+}
+
+/// As after a crash: what was open is ended, and is no try.
+fn Talk.starts_again(mut t: Talk) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails { lite.Refused, core.NotAllowed } {
+    let team = t.ch.team.clone()
+    t.starts_with(team)?
+    for row in t.c.store.db.rows("SELECT id, chat FROM run WHERE ended IS NULL AND chat IS NOT NULL", [])? {
+        if row.text(1) == "call" { t.call_ends(row.int(0), .Interrupted, [])? } else { t.ends(row.int(0), .Interrupted)? }
+    }
+}
+
+// ---- what is handed in beside the chat ------------------------------------------------------------------------------
+
+fn Talk.hands(mut t: Talk, given: core.Input) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} { t.ch.hand_in_work(mut t.c, given)? }
+
+fn Talk.takes(mut t: Talk, ticket: i64, role: str, employee: str) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let id = t.id()
+    t.hands(.TakeWork(core.TakeWork { id, ticket, role: role.clone(), employee: employee.clone() }))?
+}
+
+/// A new epic with a story, that waits for your yes. `wished_in`: the message that it comes from.
+fn Talk.an_epic(mut t: Talk, wished_in: Option<i64>) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let story = core.StoryText { title: "An empty cart", text: "What it does", rules: [(1, "A cart can be empty")] }
+    let event = t.hands(.WriteEpic(core.WriteEpic { id: t.id(), title: "Carts", text: "What it's for", stories: [story], wished_in }))?
+    let _ = t.c.run_until_quiet()?
+    t.c.created(event)?[0]
+}
+
+/// The clock now shows an hour less than all that was saved. It can't go back itself, so what was saved goes on.
+fn Talk.is_put_back(mut t: Talk) needs { lite.Sqlite } fails { lite.Refused } {
+    t.c.store.db.runs_triggers(false)
+    t.c.store.db.script("""
+        UPDATE run SET started = replace(datetime(started, '+1 hour'), ' ', 'T') || '+00:00', ended = replace(datetime(ended, '+1 hour'), ' ', 'T') || '+00:00';
+        """)?
+    t.c.store.db.runs_triggers(true)
+}
+
+// ---- the tickets ----------------------------------------------------------------------------------------------------
+
+/// In a story of a new epic.
+priv fn a_task(mut w: tests.constraints.World, its: tests.constraints.Ticket) -> i64 {
+    let epic = w.epic(tests.constraints.Ticket {})
+    let story = w.story(epic, tests.constraints.Ticket {})
+    w.task(story, its.clone())
+}
+
+/// Blocked by a question for you.
+priv fn asks_you() -> tests.constraints.Ticket {
+    tests.constraints.Ticket { state: "blocked", came_from: .Some("in_progress"), asked: .Some("owner") }
+}
+
+/// What the model that is asked says from now on, when it's about this transition.
+fn Talk.says_no(mut t: Talk, name: str) { t.says.push((name.clone(), false)) }
+fn Talk.says_yes(mut t: Talk, name: str) { t.says.push((name.clone(), true)) }
+
+fn Talk.model_answers(mut t: Talk, question: core.LlmQuestion) -> i64 needs { lite.Sqlite, std.sys.Clock } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+} {
+    let answers: Vec<(str, bool)> = []
+    for name in question.transitions {
+        let yes = true
+        for one in t.says { if one.0 == name { yes = one.1 } }
+        answers.push((name.clone(), yes))
+    }
+    let id = t.id()
+    t.hands(.LlmAnswer(core.LlmAnswer { id, ticket: question.ticket, question: question.id, answers }))?
+}
+
+/// All steps until it's quiet and no model has anything left to answer: the tickets, and the names of the steps.
+fn Talk.runs(mut t: Talk) -> Vec<(i64, str)> needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let steps = [(one.ticket, one.name.clone()) for one in t.c.run_until_quiet()?]
+    while true {
+        let questions = t.c.questions()?
+        if questions.is_empty() { return steps }
+        let _ = t.model_answers(questions[0])?
+        for one in t.c.run_until_quiet()? { steps.push((one.ticket, one.name.clone())) }
+    }
+    steps
+}
+
+fn Talk.state(t: Talk, ticket: i64) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    t.c.store.db.rows("SELECT state FROM ticket WHERE id = ?", [.Int(ticket)])?[0].text(0)
+}
+
+/// What you have to know now.
+fn Talk.told(t: Talk) -> Vec<core.Told> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } { t.ch.told(t.c, "")? }
+
+priv fn a_run(id: str, ticket: i64, work: Option<i64>, question: Option<i64>) -> core.RunStarted {
+    core.RunStarted { id: id.clone(), ticket, work, question, provider: "claude", model: "sonnet", effort: .Some("low"), file: "f" }
+}

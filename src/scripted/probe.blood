@@ -1,0 +1,78 @@
+/// What a job in a container could try: `probe <what> <where>…`. It prints each place where it got through.
+///
+/// `probe socket <where>` says there what comes to it, and prints the line that answers.
+namespace scripted.probe
+
+/// probe.c.
+pub shareable extern service Linux {
+    fn share() -> i32 fails { std.os.Errno } = "scripted_share"
+    fn connect(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "scripted_connect"
+    fn ping(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "scripted_ping"
+}
+
+pub fn run(words: Vec<str>) -> u8 needs { sys.Linux, Linux, std.sys.Fs, std.sys.Stdio } {
+    if words.is_empty() { return scripted.says_wrong("usage: scripted probe open|write|docker|share|socket <where>…") }
+    if words[0] == "share" {
+        let _ = Linux.share() catch { std.os.Errno { code } => return scripted.says_wrong(std.os.Errno { code }.message()) }
+        return 0
+    }
+    if words[0] == "socket" { return talks(words[1], words.len() == 2) }
+    for one in words.slice(1, words.len()) {
+        let got = match words[0] {
+            "open" => opens(one)
+            "write" => writes(one)
+            _ => pings(one)
+        }
+        if got { scripted.says(one) } else { std.sys.Stdio.eprintln("not $one") }
+    }
+    0
+}
+
+priv fn opens(path: str) -> bool needs { sys.Linux, std.sys.Fs } {
+    if sys.leads_to(path) == .Folder { return (try sys.names_in(path)).is_ok() }
+    let file = std.sys.Fs.open(path, .Read) ?? return false
+    std.sys.Fs.close_quiet(move file)
+    true
+}
+
+priv fn writes(path: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .Append) ?? return false
+    std.sys.Fs.close_quiet(move file)
+    true
+}
+
+priv fn pings(path: str) -> bool needs { Linux } {
+    provide { std.mem.Arena } {
+        let place = std.ffi.CStr.from_bytes(sys.bytes_of(path)) ?? return false
+        (try Linux.ping(place)).is_ok()
+    }
+}
+
+/// `waits`: for the answer. Else it's gone at once.
+priv fn talks(path: str, waits: bool) -> u8 needs { sys.Linux, Linux, std.sys.Stdio } {
+    let fd = provide { std.mem.Arena } {
+        let place = std.ffi.CStr.from_bytes(sys.bytes_of(path)) ?? return scripted.says_wrong("no place")
+        Linux.connect(place) catch { std.os.Errno { code } => return scripted.says_wrong(std.os.Errno { code }.message()) }
+    }
+    defer sys.Linux.close(fd)
+    let piece: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let is_heard = true // it can be refused before all of it was
+    while is_heard {
+        let size = (sys.Linux.read(0, mut piece) ?? 0).to_u64()
+        if size == 0 { break }
+        let at = 0u64
+        while at < size && is_heard {
+            let sent = sys.Linux.write(fd, piece.view_of()[at..size]) ?? -1
+            if sent < 0 { is_heard = false } else { at += sent.to_u64() }
+        }
+    }
+    if !waits { return 0 }
+    let got: Vec<u8> = []
+    while got.is_empty() || got[got.len() - 1] != '\n' {
+        let size = (sys.Linux.read(fd, mut piece) ?? 0).to_u64()
+        if size == 0 { break }
+        got.append_copy(piece.slice(0, size))
+    }
+    std.sys.Stdio.write_out(std.text.from_utf8_lossy(got)) ?? ()
+    0
+}

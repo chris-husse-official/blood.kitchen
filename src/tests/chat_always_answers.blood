@@ -1,0 +1,196 @@
+/// Who answers a message of yours that tags nobody, without a model that says so.
+namespace tests.chat
+
+/// Who has to answer what you write there. No model is asked.
+fn Talk.answers(mut t: Talk, where_: str) -> Vec<str> needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let number = t.you(where_, "How is it going?")?
+    assert t.call()?.is_none()
+    let there = [one.clone() for one in t.sessions()? if one.must.contains(number)]
+    for one in there { assert one.by_you && one.not_before.is_none() }
+    [one.employee.clone() for one in there]
+}
+
+priv fn both_channels() -> Vec<(str, Vec<str>)> { [("product", [PM.clone()]), ("dev", [LEAD.clone(), ADA.clone(), QA.clone()])] }
+
+test "always answers: in #product and on epics and stories the product manager" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#product", "I'd like carts")?
+        assert t.awake()? == [PM]
+        for where_ in ["#product", "$thread", "#${t.epic}", "#${t.story}"] { assert t.answers(where_)? == [PM] }
+    }
+}
+
+test "always answers: on a task its coder, or else the dev lead" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        t.starts_with(another_team([], [(ADA.clone(), core.CODER.clone())], both_channels()))?
+        assert t.answers("ticket")? == [LEAD]
+        let _ = t.takes(t.task, core.CODER, ADA)?
+        let _ = t.runs()?
+        assert t.answers("ticket")? == [ADA]
+    }
+}
+
+test "always answers: on a task that no coder works on the dev lead" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        for state in ["ready", "code_review", "blocked", "done"] {
+            let w = tests.constraints.World.new()
+            let its = tests.constraints.Ticket { state: state.clone(), came_from: if state == "blocked" { .Some("in_progress") } else { .None } }
+            let task = a_task(mut w, its)
+            let t = Talk.in_world(small_team(), w)?
+            defer t.close()
+            assert t.answers("#$task")? == [LEAD]
+        }
+    }
+}
+
+test "always answers: elsewhere a model says who" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        for where_ in ["#general", "#dev"] { let _ = t.you(where_, "How is it going?")? }
+        assert t.awake()?.is_empty()
+        assert t.next_call()?.messages.len() == 2
+    }
+}
+
+test "always answers: of two with that role the one with fewer runs" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        t.starts_with(another_team([], [("Pam", core.PRODUCT_MANAGER.clone())], both_channels()))?
+        assert t.answers("#product")? == [PM]
+        let run = t.session(PM)?
+        assert t.answers("#product")? == ["Pam"]
+        let _ = t.session("Pam")?
+        assert t.answers("#${t.epic}")? == [PM] // both have one
+        t.ends(run, .HandedIn)?
+        assert t.answers("#${t.story}")? == [PM]
+    }
+}
+
+test "always answers: with a tag only the tagged" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        for where_ in ["#product", "#${t.epic}", "ticket"] { let _ = t.you(where_, "@qa-lead, what do you say?")? }
+        assert t.awake()? == [QA] && t.call()?.is_none()
+        let _ = t.you("#product", "I told @human already")? // which is a tag too
+        assert t.awake()? == [QA] && t.call()?.is_none()
+    }
+}
+
+test "always answers: what an employee writes there waits for a model" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        for where_ in ["#general", "#${t.epic}", "ticket"] { let _ = t.says(QA, where_, "How is it going?")? }
+        assert t.awake()?.is_empty()
+        assert t.next_call()?.messages.len() == 3
+    }
+}
+
+test "always answers: when nobody has that role a model says who" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        t.starts_with(another_team([PM.clone(), LEAD.clone()], [], [("dev", [CODER.clone(), QA.clone()])]))?
+        let _ = t.you("#${t.epic}", "How is it going?")?
+        let _ = t.you("ticket", "And here?")?
+        assert t.awake()?.is_empty()
+        assert t.next_call()?.messages.len() == 2
+    }
+}
+
+// ---- when it settled something --------------------------------------------------------------------------------------
+
+/// A task whose coder asked you something. It's `t.task`.
+priv fn asked() -> Talk needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let w = tests.constraints.World.new()
+    let task = a_task(mut w, asks_you())
+    let t = Talk.in_world(small_team(), w)?
+    t.task = task
+    t
+}
+
+test "always answers: an answer gets a reply from who has the ticket then" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asked()?
+        defer t.close()
+        let number = t.you("ticket", "Blue")?
+        let _ = t.c.run_until_quiet()?
+        assert t.awake()?.is_empty() && t.call()?.is_none()
+        let _ = t.runs()?
+        assert t.state(t.task)? == "in_progress"
+        let _ = t.takes(t.task, core.CODER, CODER)?
+        assert t.wait_of(CODER)?.must == [number] && t.awake()? == [CODER]
+        assert t.call()?.is_none()
+    }
+}
+
+/// Also when a coder had it before. The reply doesn't wait for one, and stays with who was chosen.
+test "always answers: until a coder takes it up again the dev lead replies" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asked()?
+        defer t.close()
+        t.starts_with(another_team([], [(ADA.clone(), core.CODER.clone()), ("Bob", core.CODER.clone())], both_channels()))?
+        let first = t.you("ticket", "Blue")?
+        let _ = t.runs()?
+        assert t.awake()? == [LEAD] // nobody has had it
+        let run = t.session(LEAD)?
+        t.ends(run, .HandedIn)?
+        let work = t.takes(t.task, core.CODER, ADA)?
+        let ask = core.Ask { id: t.id(), ticket: t.task, role: core.CODER.clone(), employee: .Some(ADA.clone()), work: .Some(work), asked: "owner", text: "Which blue?" }
+        let _ = t.hands(.Ask(ask))?
+        let _ = t.runs()?
+        let number = t.you("ticket", "Dark blue")?
+        let _ = t.runs()?
+        assert t.state(t.task)? == "in_progress" && t.awake()? == [LEAD]
+        let _ = t.takes(t.task, core.CODER, "Bob")?
+        assert t.wait_of(LEAD)?.must == [number] && first < number && t.awake()? == [LEAD]
+        assert t.answers("ticket")? == ["Bob"]
+    }
+}
+
+test "always answers: when it was no answer the dev lead replies" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asked()?
+        defer t.close()
+        t.says_no("answered")
+        let _ = t.you("ticket", "What do you mean?")?
+        let _ = t.runs()?
+        assert t.state(t.task)? == "blocked" && t.awake()? == [LEAD]
+    }
+}
+
+test "always answers: a reply that fails blocks nothing" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asked()?
+        defer t.close()
+        let _ = t.you("ticket", "Blue")?
+        let _ = t.runs()?
+        let work = t.takes(t.task, core.CODER, CODER)?
+        let run = t.hands(.RunStarted(a_run(t.id(), t.task, .Some(work), .None)))?
+        for _ in 0..3 {
+            let its = t.session(CODER)?
+            t.ends(its, .Failed)?
+            passes(360)
+        }
+        assert t.awake()?.is_empty()
+        let _ = t.runs()?
+        assert t.state(t.task)? == "in_progress"
+        assert t.all("SELECT id FROM run WHERE ended IS NULL")? == ["$run"]
+        let told = t.told()?
+        assert told.len() == 1 && told[0].key.starts_with("nobody-answered-")
+        assert told[0].text.contains(CODER) && told[0].text.contains("Blue")
+        let _ = t.hands(.RunEnded(core.RunEnded { id: t.id(), ticket: .Some(t.task), run, how: .HandedIn }))?
+    }
+}

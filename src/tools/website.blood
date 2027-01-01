@@ -1,0 +1,195 @@
+/// Installs what the website in web/ needs, runs its scripts and builds its pages and its Storybook. Installing and
+/// building are skipped when nothing has changed.
+///
+/// The parts of a gate run side by side and all come through here, so whatever writes a folder holds a lock on it.
+namespace tools.website
+
+pub struct Website {
+    /// The folder web/.
+    pub web: str
+    /// .cache/website.
+    pub cache: str
+    /// The version of nixpkgs.
+    pub pin: str
+    /// Of all that is started here.
+    pub variables: Vec<(str, str)>
+    /// Milliseconds until a running command shows again that it still runs. A gate ends one that says nothing.
+    pub quiet: u64 = 15000
+}
+
+pub fn Website.of(root: str) -> Website needs { std.sys.Env } {
+    Website {
+        web: std.path.join(root, "web"), cache: std.path.join(root, ".cache/website"), pin: std.path.join(root, "website/nixpkgs.json")
+        variables: tools.variables([("STORYBOOK_DISABLE_TELEMETRY", "1"), ("NPM_CONFIG_UPDATE_NOTIFIER", "false")])
+    }
+}
+
+/// What the pages are built from, from web/. `*` passes over what begins with a dot, so .storybook is named itself.
+priv fn builds_read() -> Vec<str> { ["package.json", "package-lock.json", "tsconfig.json", "vite.config.ts", "src/**/*"] }
+
+pub fn storybook_reads() -> Vec<str> {
+    let all = builds_read()
+    all.push(".storybook/*")
+    all
+}
+
+pub fn page_reads() -> Vec<str> {
+    let all = builds_read()
+    all.push("index.html")
+    all
+}
+
+pub fn Website.locked(w: Website, name: str) -> sys.Lock needs { std.sys.Fs } fails { tools.Failed } {
+    tools.make_folders(w.cache)?
+    tools.blood.taken(std.path.join(w.cache, "$name.lock"))?
+}
+
+/// Its code. It prints where this program does.
+priv fn Website.call(w: Website, move words: Vec<str>) -> i32 needs { tools.Machine } fails { tools.Failed } {
+    tools.run(w.command(words))?.code
+}
+
+priv fn Website.command(w: Website, move words: Vec<str>) -> sys.Command {
+    sys.Command { words, variables: w.variables.clone(), folder: w.web.clone(), output: .Into(1), errors: .Into(2), alone: .No }
+}
+
+/// It says what is being done, and again and again until it has ended.
+priv fn Website.shown(w: Website, what: str, move words: Vec<str>) -> i32 needs { tools.Machine } fails { tools.Failed } {
+    let begun = std.sys.Clock.now()
+    let last = begun
+    tools.say(what)
+    let r = sys.Processes.start(w.command(words)) catch { sys.NotStarted { why, .. } => fail tools.Failed { why } }
+    while r.runs() {
+        tools.rest(20)
+        if std.sys.Clock.now() - last >= w.quiet * 1000000 {
+            last = std.sys.Clock.now()
+            tools.say("$what … ${tools.seconds_since(begun)}")
+        }
+    }
+    let done = r.done()
+    done.code
+}
+
+pub fn Website.node_version(w: Website) -> str needs { tools.Machine } fails { tools.Failed } {
+    if sys.which("node", w.variables).is_none() { fail tools.Failed { why: "The website needs Node, which isn't installed." } }
+    tools.answer(sys.Command { output: .Kept, errors: .Kept, ..w.command(["node", "--version"]) })?.trim()
+}
+
+priv fn read(file: str) -> str needs { std.sys.Fs } fails { tools.Failed } { (sys.maybe_text(file) catch { e => fail tools.failed(e) }) ?? "" }
+
+/// Installs the packages of the lock file, unless they are there already.
+pub fn Website.install(w: Website) needs { tools.Machine } fails { tools.Failed } {
+    let wanted = "${w.node_version()?} ${tools.stamp.digest(w.web, ["package-lock.json"])?}"
+    let installed = std.path.join(w.web, "node_modules/.installed") // npm deletes the whole folder first, and this file with it
+    let lock = w.locked("install")?
+    defer lock.release()
+    if read(installed)? == wanted { return }
+    let code = w.shown("Installing the website's packages", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])?
+    if code != 0 { fail tools.Failed { why: "npm ci failed, see above" } }
+    tools.write(installed, wanted)?
+}
+
+/// Runs a script of web/package.json, and says its code.
+pub fn Website.script(w: Website, script: str, more: Vec<str> = [], settings: Vec<(str, str)> = []) -> u8 needs { tools.Machine } fails { tools.Failed } {
+    w.install()?
+    let words: Vec<str> = ["npm", "run", "--silent", script.clone(), "--"]
+    words.append_cloned(more)
+    tools.code_of(tools.run(sys.Command { variables: tools.with(w.variables, settings), ..w.command(words) })?.code)
+}
+
+/// Builds the Storybook, unless it's there already and nothing it reads has changed. Its folder.
+pub fn Website.storybook(w: Website, into: str = "") -> str needs { tools.Machine } fails { tools.Failed } {
+    w.built("The Storybook", ["storybook", "--", "--output-dir"], storybook_reads(), if into.is_empty() { std.path.join(w.cache, "storybook") } else { into.clone() })?
+}
+
+/// The same with the review page, which `reviews serve` delivers.
+pub fn Website.page(w: Website, into: str = "") -> str needs { tools.Machine } fails { tools.Failed } {
+    w.built("The review page", ["page", "--", "--emptyOutDir", "--outDir"], page_reads(), if into.is_empty() { std.path.join(w.cache, "page") } else { into.clone() })?
+}
+
+priv fn Website.built(w: Website, what: str, script: Vec<str>, reads: Vec<str>, move into: str) -> str needs { tools.Machine } fails { tools.Failed } {
+    w.install()?
+    let wanted = "${w.node_version()?} ${tools.stamp.digest(w.web, reads)?}"
+    let built = std.path.join(into, ".built")
+    let lock = w.locked("build-${sys.parts(into).1}")?
+    defer lock.release()
+    if read(built)? == wanted { return into }
+    tools.remove(built)?
+    let words: Vec<str> = ["npm", "run", "--silent"]
+    words.append_cloned(script)
+    words.push(into.clone())
+    if w.shown("$what is being built", words)? != 0 { fail tools.Failed { why: "$what couldn't be built, see above" } }
+    tools.write(built, wanted)?
+    into
+}
+
+// ---- the browser ----------------------------------------------------------------------------------------------------
+
+/// The browser, the settings for drawing text, and the fonts for what the website's own fonts don't have. All from one
+/// version of nixpkgs.
+pub fn packages() -> Vec<str> { ["chromium", "fontconfig.out", "dejavu_fonts", "dejavu_fonts.minimal", "noto-fonts-color-emoji"] }
+
+/// How text is drawn. None of them reads the machine's own settings or adds a folder with fonts.
+priv fn rules() -> Vec<str> {
+    [
+        "10-hinting-slight", "10-scale-bitmap-fonts", "10-sub-pixel-none", "10-yes-antialias", "11-lcdfilter-default", "30-metric-aliases"
+        "45-generic", "45-latin", "48-spacing", "49-sansserif", "60-generic", "60-latin", "90-synthetic"
+    ]
+}
+
+@derive(Eq, Show)
+pub struct Browser {
+    pub chromium: str
+    /// The settings for fontconfig, which FONTCONFIG_FILE names.
+    pub fonts: str
+}
+
+/// Downloads the browser and the fonts, unless they are there already.
+pub fn Website.browser(w: Website) -> Browser needs { tools.Machine } fails { tools.Failed } {
+    let revision = tools.json.text(tools.json.parse(tools.text_in(w.pin)?)?, "revision")
+    let record = std.path.join(w.cache, "browser.json")
+    let settings = std.path.join(w.cache, "fonts.conf")
+    let lock = w.locked("browser")?
+    defer lock.release()
+    let there = tools.json.parse(if tools.is_file(record) { tools.text_in(record)? } else { "{}" })?
+    let store = tools.json.texts(there, "store")
+    let is_there = !store.is_empty() && tools.json.text(there, "revision") == revision && tools.json.texts(there, "packages") == packages()
+    for path in store { if !sys.exists(path) { is_there = false } }
+    if !is_there {
+        store = w.from_nix(revision)?
+        let whole = std.json.object()
+        whole.push("revision", .Str(revision))
+        whole.push("packages", tools.json.of_texts(packages()))
+        whole.push("store", tools.json.of_texts(store))
+        tools.write(record, tools.json.line(whole.finish()))?
+    }
+    let _ = tools.write_changed(settings, font_settings(store[1], [store[i].clone() for i in 2..store.len()], std.path.join(w.cache, "fonts")))?
+    Browser { chromium: std.path.join(store[0], "bin/chromium"), fonts: settings }
+}
+
+/// The folders of all packages in the Nix store. The links keep Nix from cleaning them up.
+priv fn Website.from_nix(w: Website, revision: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    if sys.which("nix", w.variables).is_none() { fail tools.Failed { why: "The pictures need Nix, which isn't installed." } }
+    tools.say("Getting the browser and the fonts from Nix")
+    let words: Vec<str> = ["nix", "build", "--extra-experimental-features", "nix-command flakes", "--json", "--out-link", std.path.join(w.cache, "browser")]
+    for one in packages() { words.push("github:NixOS/nixpkgs/$revision#$one") }
+    let done = tools.run(sys.Command { output: .Kept, ..w.command(words) })?
+    if done.code != 0 { fail tools.Failed { why: "Nix couldn't get the browser, see above" } }
+    let out: Vec<str> = []
+    for one in tools.json.all(tools.json.parse(done.said())?) {
+        let outputs = tools.json.field(one, "outputs")
+        out.push(tools.json.text(outputs, tools.json.names(outputs)[0]))
+    }
+    if out.len() != packages().len() { fail tools.Failed { why: "Nix has built ${out.len()} of ${packages().len()} packages" } }
+    out
+}
+
+/// Settings for fontconfig that name these fonts and none of the machine's.
+pub fn font_settings(fontconfig: str, fonts: Vec<str>, cache: str) -> str {
+    let lines: Vec<str> = ["<?xml version=\"1.0\"?>", "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">", "<fontconfig>"]
+    for font in fonts { lines.push("<dir>$font</dir>") }
+    lines.push("<cachedir>$cache</cachedir>")
+    for rule in rules() { lines.push("<include>$fontconfig/share/fontconfig/conf.avail/$rule.conf</include>") }
+    lines.push("</fontconfig>\n")
+    std.text.join(lines, "\n")
+}

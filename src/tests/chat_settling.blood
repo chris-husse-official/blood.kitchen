@@ -1,0 +1,773 @@
+/// What your message settles for a ticket, that whoever answers it waits for that, and what you're told.
+namespace tests.chat
+
+/// An epic in Release that waits for your approval, and is all there is. It's `t.epic`.
+priv fn asks_approval() -> Talk needs { lite.Sqlite, std.sys.Fs } fails { lite.Refused } {
+    let w = tests.constraints.World.new()
+    let epic = w.epic(for_approval())
+    let t = Talk.in_world(small_team(), w)?
+    t.epic = epic
+    t
+}
+
+priv fn for_approval() -> tests.constraints.Ticket {
+    tests.constraints.Ticket { state: "blocked", came_from: .Some("release"), approval: "owner" }
+}
+
+/// As what a message was used, and for which ticket. Empty: for nothing.
+fn Talk.used(t: Talk, message: i64) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(there) = chat.reading.one_of(t.c.store.db, message)? else { return "it isn't there" }
+    let .Some(as_) = there.used_as else { return "" }
+    "${as_.word()} ${there.used_for ?? 0}"
+}
+
+/// What whoever answers it is told about what it settled.
+fn Talk.says_of(t: Talk, message: i64) -> str needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    let .Some(there) = chat.reading.one_of(t.c.store.db, message)? else { return "it isn't there" }
+    chat.settling.outcome(t.c.store.db, there)? ?? ""
+}
+
+/// A model can't say what your message means.
+fn Talk.model_fails(mut t: Talk, ticket: i64) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let question = t.only_question()?.id
+    let id = t.id()
+    let run = t.hands(.RunStarted(a_run(id, ticket, .None, .Some(question))))?
+    let end = t.id()
+    let _ = t.hands(.RunEnded(core.RunEnded { id: end, ticket: .Some(ticket), run, how: .Failed, why: .Some("It said maybe") }))?
+}
+
+fn Talk.only_question(t: Talk) -> core.LlmQuestion needs { lite.Sqlite } fails { lite.Refused, core.NotAllowed, store.facts.NoTicket } {
+    let all = t.c.questions()?
+    if all.len() != 1 { fail core.not_allowed("there are ${all.len()} questions") }
+    all[0].clone()
+}
+
+/// What moves until no model has to answer anything.
+fn Talk.is_quiet(mut t: Talk) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused, store.facts.NoTicket } { let _ = t.c.run_until_quiet()? }
+
+// ---- what a message counts as ---------------------------------------------------------------------------------------
+
+test "settling: a yes on the epic counts and is answered" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let number = t.you("#$epic", "Yes. Next I'd like a dark theme.")?
+        assert t.used(number)? == "agreement $epic"
+        t.is_quiet()?
+        assert t.awake()?.is_empty() // whoever answers waits until a model has decided
+        assert t.runs()?[0] == (epic, "agreed")
+        let there = t.wait_of(PM)?
+        assert there.must == [number] && there.by_you
+        assert t.says_of(number)?.contains("settles that") && t.says_of(number)?.contains("ready")
+    }
+}
+
+test "settling: an approval and an answer count" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(for_approval())
+        let task = a_task(mut w, asks_you())
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        let first = t.you("#$epic", "Ok, merge it.")?
+        let second = t.you("#$task", "Blue")?
+        assert t.used(first)? == "approval $epic" && t.used(second)? == "answer $task"
+        let replies = t.all("SELECT ticket, role, text FROM result WHERE kind = 'reply' ORDER BY id")?
+        assert replies == ["$epic|owner|Ok, merge it.", "$task|owner|Blue"]
+    }
+}
+
+/// A change that somebody else asks for on the merge request is never put down to your message.
+priv fn told_of_approval(yes: Vec<str>, said: str, state: str) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    core.NotAllowed
+    store.facts.NoTicket
+    chat.Newer
+} {
+    let theirs = "mr-findings-while-waiting"
+    for has_comment in [false, true] {
+        let t = asks_approval()?
+        defer t.close()
+        let epic = t.epic
+        for name in ["approved", "changes-wanted"] { if yes.contains(name) { t.says_yes(name) } else { t.says_no(name) } }
+        t.says_yes(theirs)
+        let wanted = said.replace("{epic}", "epic $epic")
+        if has_comment {
+            let id = t.id()
+            let _ = t.hands(.MrComment(core.MrComment { id, ticket: epic, author: "Eve", text: "Please handle empty carts" }))?
+            wanted.push(" Somebody else asks for a change on the merge request, so it isn't merged yet.")
+        }
+        let number = t.you("#$epic", "What I think of it")?
+        t.is_quiet()?
+        let question = t.only_question()?
+        let _ = t.model_answers(question)?
+        let _ = t.c.step_once(epic)?
+        let now = if has_comment { "in progress" } else { state }
+        std.test.assert_eq_str("what is said", t.says_of(number)?, "$wanted Its state is now: $now.")
+    }
+}
+
+const NO_APPROVAL: str = "This is no approval of {epic}: a model decided that it asks for a change before the merge."
+
+test "settling: what is told about an approval" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let counts = "This counts as an approval of {epic}. A model decided that it"
+        told_of_approval(["approved"], "$counts settles that.", "ci")?
+        told_of_approval([], "$counts doesn't settle that.", "blocked")?
+    }
+}
+
+test "settling: what is told when you want a change" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        told_of_approval(["changes-wanted"], NO_APPROVAL, "in progress")?
+        told_of_approval(["changes-wanted", "approved"], NO_APPROVAL, "in progress")?
+    }
+}
+
+test "settling: an approval no longer counts once GitHub needs its own" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = asks_approval()?
+        defer t.close()
+        let epic = t.epic
+        let number = t.you("#$epic", "Ok, merge it.")?
+        t.is_quiet()?
+        assert t.awake()?.is_empty() // whoever answers waits until a model has decided
+        let id = t.id()
+        let _ = t.hands(.MrApprovals(core.MrApprovals { id, ticket: epic, sha: "c1", ok: false }))?
+        t.is_quiet()?
+        let why = "it needs approvals on its merge request now, and only those count"
+        assert t.says_of(number)? == "This was taken as an approval of epic $epic, but it no longer counts: $why. Its state is now: blocked."
+        assert t.awake()? == [PM]
+        let next = t.you("#$epic", "And now?")?
+        assert t.used(next)?.is_empty()
+    }
+}
+
+test "settling: what is told about an answer" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        for (yes, said) in [(true, "it settles that"), (false, "it doesn't settle that")] {
+            let t = asked()?
+            defer t.close()
+            let task = t.task
+            if !yes { t.says_no("answered") }
+            let number = t.you("ticket", "Blue")?
+            let _ = t.runs()?
+            let state = t.state(task)?.replace("_", " ")
+            let counts = "This counts as an answer to the question of task $task."
+            assert t.says_of(number)? == "$counts A model decided that $said. Its state is now: $state."
+        }
+    }
+}
+
+test "settling: what nobody waits for counts for nothing" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.constraints.Ticket { state: "in_progress" })
+        let story = w.story(epic, tests.constraints.Ticket {})
+        let task = w.task(story, tests.constraints.Ticket { state: "blocked", came_from: .Some("in_progress"), asked: .Some(core.DEV_LEAD.clone()) })
+        let done = w.epic(tests.constraints.Ticket { state: "done" })
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        for where_ in ["#product", "#$epic", "#$task", "#$done"] {
+            let number = t.you(where_, "How is it going?")?
+            assert t.used(number)?.is_empty() && t.says_of(number)?.is_empty()
+        }
+        assert t.all("SELECT 1 FROM result WHERE text = 'How is it going?'")?.is_empty()
+    }
+}
+
+test "settling: what an employee writes never counts" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let number = t.says(PM, "#$epic", "Yes, build it")?
+        assert t.used(number)?.is_empty()
+        t.is_quiet()?
+        assert t.c.questions()?.is_empty()
+    }
+}
+
+/// There a yes counts at once, so no model would look at it.
+test "settling: a changed epic that is ready waits for what the product manager judges" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let _ = t.you("#$epic", "Yes")?
+        let _ = t.runs()?
+        let id = t.id()
+        let _ = t.hands(.WriteEpic(core.WriteEpic { id, ticket: .Some(epic), title: "Carts", text: "Something else" }))?
+        let number = t.you("#$epic", "Yes, but what about the price?")?
+        assert t.used(number)?.is_empty()
+        assert t.c.not_agreed(epic)?.is_some()
+    }
+}
+
+test "settling: on an epic it answers the one question below" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.constraints.Ticket {})
+        let task = w.task(w.story(epic, tests.constraints.Ticket {}), asks_you())
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        let first = t.you("#$epic", "Blue")?
+        assert t.used(first)? == "answer $task"
+        t.is_quiet()?
+        assert t.awake()?.is_empty()
+        assert t.runs()?[0] == (task, "answered")
+        assert t.says_of(first)?.contains("task $task")
+        let next = t.you("#$epic", "Or rather green")? // now nobody asks anything there
+        assert t.used(next)?.is_empty()
+    }
+}
+
+test "settling: with two questions below an epic nobody guesses" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.constraints.Ticket {})
+        let task = w.task(w.story(epic, tests.constraints.Ticket {}), asks_you())
+        let story = w.story(epic, tests.constraints.Ticket { state: "in_progress" })
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        let id = t.id()
+        let _ = t.hands(.Ask(core.Ask { id, ticket: story, role: core.DEV_LEAD.clone(), asked: "owner", text: "Which one first?" }))?
+        let _ = t.runs()?
+        let number = t.you("#$epic", "Blue")?
+        assert t.used(number)?.is_empty() && t.awake()? == [PM]
+        let said = t.says_of(number)?
+        for part in ["task $task: How?", "story $story: Which one first?", "none of them"] { assert said.contains(part) }
+    }
+}
+
+test "settling: in the thread of a wish it counts when one epic waits" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#product", "I'd like carts")?
+        let there = t.an_epic(.Some(thread))?
+        let _ = t.an_epic(.None)? // from nowhere
+        assert chat.reading.linked_epics(t.c.store.db, t.place("$thread")?)? == [there]
+        assert chat.reading.linked_epics(t.c.store.db, t.place("#product")?)?.is_empty()
+        let number = t.you("$thread", "Yes")?
+        assert t.used(number)? == "agreement $there"
+        t.is_quiet()?
+        assert t.awake()?.is_empty()
+        assert t.runs()?[0] == (there, "agreed")
+        assert t.awake()? == [PM]
+    }
+}
+
+test "settling: in the thread of a wish with two epics nobody guesses" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#product", "I'd like carts")?
+        let there: Vec<i64> = [t.an_epic(.Some(thread))?]
+        there.push(t.an_epic(.Some(thread))?)
+        let _ = t.an_epic(.None)?
+        assert chat.reading.linked_epics(t.c.store.db, t.place("$thread")?)? == there
+        let number = t.you("$thread", "Yes")?
+        assert t.used(number)?.is_empty() && t.awake()? == [PM]
+        let said = t.says_of(number)?
+        for epic in there { assert said.contains("epic $epic") }
+        assert said.contains("none of them")
+        let _ = t.you("#${there[0]}", "Yes")?
+        let _ = t.runs()?
+        let next = t.you("$thread", "And yes to the other one")?
+        assert t.used(next)? == "agreement ${there[1]}"
+    }
+}
+
+test "settling: an epic can come from a ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let wish = t.you("#${t.epic}", "And carts, please")?
+        let epic = t.an_epic(.Some(wish))?
+        assert chat.reading.linked_epics(t.c.store.db, on_ticket(t.epic))? == [epic]
+        let number = t.you("#${t.epic}", "Yes")? // what you say there is about that ticket
+        assert t.used(number)?.is_empty()
+    }
+}
+
+test "settling: an epic comes from a message that is there" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let before = tests.outside.rows_of(t.c.store.db)?
+        let given = core.WriteEpic { id: "refused", title: "Carts", text: "What it's for", wished_in: .Some(999) }
+        assert t.why(.HandsCore(.WriteEpic(given.clone()))).contains("no message 999")
+        given.wished_in = .Some(1)
+        given.ticket = .Some(t.epic)
+        assert t.why(.HandsCore(.WriteEpic(given.clone()))).contains("only a new epic")
+        assert tests.outside.rows_of(t.c.store.db)? == before
+    }
+}
+
+/// The model has read the first one when the second one comes.
+test "settling: two messages in a row" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let there: Vec<i64> = [t.you("#$epic", "Yes")?]
+        t.is_quiet()?
+        let first = t.only_question()?
+        there.push(t.you("#$epic", "No, wait")?)
+        t.is_quiet()?
+        let second = t.only_question()?
+        assert second.id != first.id && second.given.said == ["Yes", "No, wait"]
+        for (question, yes) in [(first.id, true), (second.id, false)] {
+            assert t.awake()?.is_empty()
+            let id = t.id()
+            let _ = t.hands(.LlmAnswer(core.LlmAnswer { id, ticket: epic, question, answers: [("agreed", yes)] }))?
+            assert t.c.run_until_quiet()?.is_empty() && t.state(epic)? == "backlog"
+        }
+        assert numbers(t.wait_of(PM)?.messages) == there
+        for number in there { assert t.says_of(number)?.contains("doesn't settle") }
+    }
+}
+
+test "settling: the same letter twice is one message" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let letter = post(chat.HUMAN, on_ticket(epic), "Yes")
+        let number = t.hand(.Post(letter.clone()))?
+        let before = tests.outside.rows_of(t.c.store.db)?
+        assert t.hand(.Post(letter.clone()))? == number
+        assert tests.outside.rows_of(t.c.store.db)? == before
+    }
+}
+
+test "settling: what isn't taken" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        assert t.wrong(chat.HUMAN, on_ticket(t.epic), " \n")?.contains("empty")
+        assert t.wrong(chat.HUMAN, on_ticket(999), "Yes")?.contains("no ticket 999")
+    }
+}
+
+/// What the database says to this statement.
+fn Talk.changes(t: Talk, sql: str) -> str needs { lite.Sqlite } {
+    try {
+        t.c.store.transaction() { db => db.script(sql)? }?
+        ""
+    } catch { lite.Refused { name, why, .. } => if name.is_empty() { why } else { name } }
+}
+
+test "settling: where an epic comes from never changes" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let wish = t.you("#product", "I'd like carts")?
+        let _ = t.an_epic(.Some(wish))?
+        for change in ["DELETE FROM chat_epic", "UPDATE chat_epic SET message = 1"] { assert t.changes(change) == "what-was-handed-in-stays" }
+    }
+}
+
+const REFUSALS: str = "SELECT ticket, assumption, transition FROM refusal ORDER BY id"
+
+test "settling: what the database refuses of your yes is recorded with its epic" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#product", "I'd like carts")?
+        let epic = t.an_epic(.Some(thread))?
+        t.c.store.db.script("""
+            CREATE TRIGGER no_yes BEFORE INSERT ON result WHEN NEW.kind = 'agreement' BEGIN SELECT RAISE (ABORT, 'no-yes'); END
+            """)?
+        for place in [in_thread("product", thread), on_ticket(epic)] {
+            assert t.why(.Hands(.Post(post(chat.HUMAN, place, "Yes, like that")))).contains("no-yes")
+        }
+        assert t.all(REFUSALS)? == ["$epic|no-yes|Post", "$epic|no-yes|Post"]
+        let place = "{\"channel\": \"product\", \"thread\": $thread, \"ticket\": null}"
+        let rest = "\"text\": \"Yes, like that\", \"replaces\": null, \"run\": null, \"answers\": null}"
+        assert t.all("SELECT facts FROM refusal")?[0] == "{\"id\": \"refused\", \"author\": \"human\", \"place\": $place, $rest"
+        assert t.all("SELECT text FROM chat_message WHERE text LIKE 'Yes%'")?.is_empty()
+    }
+}
+
+test "settling: what the database refuses is recorded when it's on a ticket" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let thread = t.you("#dev", "Hello")?
+        let comment = t.you("ticket", "Hello")?
+        for table in ["chat_message", "chat_reaction", "chat_seen"] {
+            t.c.store.db.script("CREATE TRIGGER no_$table BEFORE INSERT ON $table BEGIN SELECT RAISE (ABORT, 'no-$table'); END")?
+        }
+        for (place, message) in [(in_thread("dev", thread), thread), (on_ticket(t.task), comment)] {
+            let acts: Vec<Act> = [
+                .Hands(.Post(post(LEAD, place, "Hello")))
+                .Hands(.React(chat.React { id: "refused", author: LEAD.clone(), message, emoji: "👍" }))
+                .Hands(.Seen(chat.Seen { id: "refused", place: place.clone(), until: message }))
+                .Tells(core.Told { key: "key", text: "It's merged", place: .Some(place.clone()) })
+            ]
+            if place.ticket.is_some() { assert t.all(REFUSALS)?.is_empty() } // it was about no ticket
+            for act in acts { assert t.why(act.clone()).contains("no-chat_") }
+        }
+        let task = t.task
+        assert t.all(REFUSALS)? == [
+            "$task|no-chat_message|Post"
+            "$task|no-chat_reaction|React"
+            "$task|no-chat_seen|Seen"
+            "$task|no-chat_message|Told"
+        ]
+    }
+}
+
+/// It's tried again, and nothing is wrong with the ticket.
+test "settling: a full disk is no refusal of the database" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let pages = t.c.store.db.rows("PRAGMA page_count", [])?[0].int(0)
+        let _ = t.c.store.db.rows("PRAGMA max_page_count = $pages", [])?
+        let long = "word ".repeat(10000)
+        assert t.why(.Hands(.Post(post(LEAD, on_ticket(t.task), long)))).contains("full")
+        let _ = t.c.store.db.rows("PRAGMA max_page_count = 1000000", [])?
+        assert t.all(REFUSALS)?.is_empty() && t.messages("ticket")?.is_empty()
+    }
+}
+
+// ---- who answers waits for it ---------------------------------------------------------------------------------------
+
+test "settling: after three tries it is answered all the same" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let number = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        for _ in 0..3 {
+            assert t.awake()?.is_empty()
+            t.model_fails(epic)?
+        }
+        assert t.awake()? == [PM]
+        let said = t.says_of(number)?
+        assert said.contains("couldn't") && said.contains("still waits")
+        t.starts_with(small_team())?
+        assert t.awake()?.is_empty() // the next start tries it again
+    }
+}
+
+test "settling: whether a message is settled" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let general = t.you("#general", "Hello")?
+        let number = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        assert chat.waking.is_settled(t.c.store.db, general, t.c.questions()?, 0)?
+        assert !chat.waking.is_settled(t.c.store.db, number, t.c.questions()?, 0)?
+        let _ = t.runs()?
+        assert chat.waking.is_settled(t.c.store.db, number, t.c.questions()?, 0)?
+    }
+}
+
+test "settling: a tagged employee waits for it too" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let _ = t.you("#$epic", "@dev-lead, yes, build it")?
+        let _ = t.you("#dev", "@coder, and you?")?
+        t.is_quiet()?
+        assert t.awake()? == [CODER]
+        let _ = t.runs()?
+        assert t.awake()? == [LEAD, CODER]
+    }
+}
+
+/// Else it would count as handled, and nobody would ever be told what it settled.
+test "settling: a running session isn't shown what is still undecided" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        t.says_no("agreed")
+        let first = t.you("#$epic", "@product-manager, what is it for?")?
+        let _ = t.runs()?
+        t.says_yes("agreed")
+        let run = t.session(PM)?
+        let place = on_ticket(epic)
+        let number = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        assert t.ch.newer(t.c, run, place)?.is_empty()
+        assert numbers(t.ch.read(t.c, run, place)?) == [first]
+        let said = t.says_in(run, PM, "#$epic", "For shops")? // nothing holds it up
+        let _ = t.runs()?
+        // it wrote that without knowing the message, so that is no answer to it, and another session gets it
+        assert t.ch.newer(t.c, run, place)?.is_empty()
+        assert numbers(t.ch.read(t.c, run, place)?) == [first, said]
+        t.ends(run, .HandedIn)?
+        let there = t.wait_of(PM)?
+        assert there.must == [number] && numbers(there.messages) == [number]
+        let later = t.session(PM)?
+        assert t.unanswered(later)? == [number]
+        assert t.says_of(number)?.contains("settles that")
+    }
+}
+
+test "settling: a running session is shown it once it is decided" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        t.says_no("agreed")
+        let _ = t.you("#$epic", "@product-manager, what is it for?")?
+        let _ = t.runs()?
+        let run = t.session(PM)?
+        let number = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        let other = t.says(LEAD, "#$epic", "It's for shops")?
+        assert numbers(t.ch.newer(t.c, run, on_ticket(epic))?) == [other]
+        let _ = t.runs()?
+        assert numbers(t.ch.newer(t.c, run, on_ticket(epic))?) == [number]
+        let _ = t.awake()?
+        assert t.unanswered(run)?.contains(number)
+    }
+}
+
+/// A second message on the same question asks a model about both.
+test "settling: what was handled stays readable while it is decided again" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        t.says_no("agreed")
+        let first = t.you("#$epic", "What about tips?")?
+        let _ = t.runs()?
+        let before = t.session(PM)?
+        t.ends(before, .HandedIn)?
+        let _ = t.you("#product", "Hello")?
+        let run = t.session(PM)?
+        let _ = t.you("#$epic", "And prices?")?
+        t.is_quiet()?
+        assert numbers(t.ch.read(t.c, run, on_ticket(epic))?) == [first]
+    }
+}
+
+test "settling: a ticket that has moved on before it was decided" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let number = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        let id = t.id()
+        let _ = t.hands(.Cancel(core.Cancel { id, ticket: epic, role: core.PRODUCT_MANAGER.clone(), text: .Some("Nobody needs it") }))?
+        t.is_quiet()?
+        assert t.awake()? == [PM]
+        let said = "This was taken as an agreement to epic $epic, but it no longer counts: the epic has moved on before"
+        assert t.says_of(number)? == "$said a model decided whether it settles that. Its state is now: cancelled."
+    }
+}
+
+// ---- runs without a ticket's work -----------------------------------------------------------------------------------
+
+test "settling: a run is about exactly one thing" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let _ = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        let question = t.only_question()?.id
+        let before = tests.outside.rows_of(t.c.store.db)?
+        let wrong: Vec<(Option<i64>, Option<i64>, str)> = [
+            (.None, .None, "exactly one")
+            (.Some(1), .Some(question), "exactly one")
+            (.None, .Some(999), "no question 999")
+        ]
+        for one in wrong { assert t.why(.HandsCore(.RunStarted(a_run("refused", epic, one.0, one.1)))).contains(one.2) }
+        assert tests.outside.rows_of(t.c.store.db)? == before
+        let id = t.id()
+        let run = t.hands(.RunStarted(a_run(id, epic, .None, .Some(question))))?
+        let open = t.c.open_runs()?
+        assert open.len() == 1 && open[0].id == run && open[0].work.is_none()
+        assert open[0].question == .Some(question) && open[0].ticket == .Some(epic)
+        assert t.why(.HandsCore(.RunStarted(a_run("again", epic, .None, .Some(question))))).contains("still going on")
+        let end = core.RunEnded { id: "end", ticket: .Some(epic), run, how: .HandedIn, cost: .Some(0.01) }
+        let _ = t.hands(.RunEnded(end))?
+        assert t.all("SELECT CAST(cost AS TEXT) FROM run WHERE id = $run")? == ["0.01"]
+    }
+}
+
+test "settling: the database refuses two runs about the same" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let _ = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        let question = t.only_question()?.id
+        let _ = t.hands(.RunStarted(a_run("one", epic, .None, .Some(question))))?
+        let _ = t.you("#general", "Hello")? // an event that is no run
+        let columns = "work, question, ticket, employee, role, provider, model, file, started"
+        assert t.changes("INSERT INTO run (id, $columns) SELECT (SELECT max(id) FROM event), $columns FROM run") == "one-open-run-of-a-question"
+    }
+}
+
+/// Nobody else is woken up there meanwhile, and what came since then is for the next one.
+test "settling: a halted session goes on with what it was shown" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let hello = t.you("#product", "Hello")?
+        let first = t.session(PM)?
+        t.ch.end_session(mut t.c, first, core.RunEnded { id: "halted", run: first, how: .Interrupted, halted: .Some("halted/1") })?
+        let halted = t.c.halted()?
+        assert halted.len() == 1 && halted[0].run == first && halted[0].work.is_none()
+        assert halted[0].ticket.is_none() && halted[0].employee == PM
+        assert t.waits(PM)?.is_none()
+        let again = t.ch.start_session(mut t.c, "again", facts(), PM, [hello], .Some(first))?
+        assert t.c.halted()?.is_empty()
+        t.ends(again, .HandedIn)?
+        assert t.waits(PM)?.is_none() // the message is handled
+    }
+}
+
+test "settling: a question that no model answers is told" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let _ = t.you("#$epic", "Yes")?
+        t.is_quiet()?
+        let question = t.only_question()?.id
+        assert t.told()?.is_empty() // it's being decided, so you have nothing to do
+        for minutes in [1i64, 5] {
+            t.model_fails(epic)?
+            let there = t.c.next_try(question)?
+            assert !there.given_up && there.not_before == from_now(60 * minutes)
+            assert t.told()?.is_empty()
+        }
+        t.model_fails(epic)?
+        assert t.c.next_try(question)?.given_up
+        let told = t.told()?
+        assert told.len() == 1 && told[0].key.contains("$question")
+        for part in ["It said maybe", "epic $epic", "waits", "swarmcafe chat write \"#$epic\""] { assert told[0].text.contains(part) }
+        t.starts_with(small_team())?
+        assert !t.c.next_try(question)?.given_up // but you still know about it
+        assert [one.key.clone() for one in t.told()?] == [told[0].key.clone()]
+    }
+}
+
+// ---- what was begun before a session broke off ----------------------------------------------------------------------
+
+test "settling: the next session knows what the last one has done" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.new()?
+        defer t.close()
+        let wish = t.you("#product", "I'd like carts")?
+        let run = t.session(PM)?
+        let story = core.StoryText { title: "An empty cart", text: "What it does", rules: [(1, "A cart can be empty")] }
+        let given = core.WriteEpic { id: "chat-$run-epic-1", title: "Carts", text: "What it's for", stories: [story], wished_in: .Some(wish) }
+        let event = t.hands(.WriteEpic(given.clone()))?
+        let epic = t.c.created(event)?[0]
+        let said = post(PM, t.place("$wish")?, "It's written")
+        said.id = "chat-$run-message-2"
+        said.run = .Some(run)
+        let _ = t.hand(.Post(said))?
+        t.ends(run, .Failed)?
+        given.id = "another"
+        given.wished_in = .None
+        let _ = t.hands(.WriteEpic(given))? // by somebody else
+        passes(60)
+        let later = t.session(PM)?
+        let done = t.ch.begun(t.c, later)?
+        assert done.len() == 2 && done[0].contains("epic $epic") && done[1].contains("It's written")
+    }
+}
+
+// ---- what you're told -----------------------------------------------------------------------------------------------
+
+/// Without any ticket.
+test "settling: you are told once, and for as long as it holds" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.in_world(small_team(), tests.constraints.World.new())?
+        defer t.close()
+        let epic = t.an_epic(.None)?
+        let told = t.told()?
+        assert told.len() == 1
+        let first = told[0].key.clone()
+        for part in ["epic $epic", "Carts", "swarmcafe chat write \"#$epic\""] { assert told[0].text.contains(part) }
+        assert t.told()? == told
+        t.starts_with(small_team())?
+        assert t.told()? == told
+        let id = t.id()
+        let _ = t.hands(.WriteEpic(core.WriteEpic { id, ticket: .Some(epic), title: "Carts", text: "Something else" }))?
+        let second = t.told()?
+        assert second.len() == 1 && second[0].key != first // it's another version, so you're asked again
+        let _ = t.you("#$epic", "Yes")?
+        let _ = t.runs()?
+        assert t.told()?.is_empty()
+    }
+}
+
+test "settling: you are told what you are asked" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(for_approval())
+        let task = a_task(mut w, asks_you())
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        let told = t.told()?
+        assert told.len() == 2
+        for part in ["epic $epic", "merge", "swarmcafe chat write \"#$epic\""] { assert told[0].text.contains(part) }
+        for part in ["task $task", "How?", "swarmcafe chat write \"#$task\""] { assert told[1].text.contains(part) }
+    }
+}
+
+test "[R5.5-4] settling: you are told why a colleague couldn't answer" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let its = asks_you()
+        its.asked = .Some(core.DEV_LEAD.clone())
+        let task = a_task(mut w, its)
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        assert t.told()?.is_empty()
+        let to = core.PRODUCT_MANAGER.clone()
+        let id = t.id()
+        let _ = t.hands(.PassOn(core.PassOn { id, ticket: task, role: core.DEV_LEAD.clone(), to: to.clone(), text: "It changes the product" }))?
+        for _ in 0..3 {
+            let next = t.id()
+            let _ = t.hands(.FailedTry(core.FailedTry { id: next, ticket: task, role: to.clone(), text: "Lost the connection" }))?
+        }
+        let told = t.told()?
+        assert told.len() == 1 && told[0].text.contains("How?") && told[0].text.contains("Lost the connection")
+    }
+}
+
+/// The tickets that the keys end with.
+priv fn last_parts(told: Vec<core.Told>) -> Vec<str> { [one.key.split("-")[one.key.split("-").len() - 1].clone() for one in told] }
+
+test "settling: the last merged epics are told" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let w = tests.constraints.World.new()
+        let done = [w.epic(tests.constraints.Ticket { state: "done" }) for _ in 0..6]
+        let epic = w.epic(tests.constraints.Ticket { state: "release" })
+        let t = Talk.in_world(small_team(), w)?
+        defer t.close()
+        assert last_parts(t.told()?) == ["$one" for one in done if one != done[0]]
+        let .Some(passed) = t.c.release(epic)? else { fail core.not_allowed("it can't be merged") }
+        let id = t.id()
+        let _ = t.hands(.MergeResult(core.MergeResult { id, ticket: epic, role: core.SWARM.clone(), ok: true, sha: .Some(passed.sha), base: .Some(passed.base) }))?
+        let _ = t.runs()?
+        assert t.state(epic)? == "done"
+        let all = ["$one" for one in done if one != done[0] && one != done[1]]
+        all.push("$epic")
+        let told = t.told()?
+        assert last_parts(told) == all
+        let last = told[told.len() - 1].text.clone()
+        assert last.contains("epic $epic") && last.contains("swarmcafe chat write \"#product\"")
+    }
+}

@@ -1,0 +1,177 @@
+/// What the swarm needs from containers. `run.docker.Real` does it for real, and tests have a stand-in without Docker.
+namespace run
+
+/// These tools can't be installed. `said`: the end of the output.
+@derive(Eq, Show)
+pub struct BuildFailed { pub said: str }
+
+/// Docker couldn't do what it was asked for, and that is nobody's fault.
+@derive(Eq, Show)
+pub struct ContainersFailed { pub why: str }
+
+@derive(Eq, Show)
+pub struct Mount {
+    pub source: str
+    pub writable: bool = false
+    /// None: the same path.
+    pub target: Option<str> = .None
+}
+
+pub fn Mount.place(m: Mount) -> str { m.target.clone() ?? m.source.clone() }
+
+/// Where what a job says goes.
+@derive(Eq, Show)
+pub enum Says {
+    /// To the swarm, which answers it: `run.channel`. It ends when the swarm does.
+    Channel
+    /// Into this file, which the swarm follows. So it goes on when the swarm is killed, and keeps what it was given.
+    File(str)
+}
+
+/// It can't be shown, since it has secrets.
+@derive(Eq)
+pub struct Job {
+    /// Of only one at a time in a project.
+    pub name: str
+    pub command: Vec<str>
+    pub folder: str
+    pub variables: Vec<(str, str)> = []
+    /// Variables too, but never shown.
+    pub secrets: Vec<(str, str)> = []
+    pub says: Says
+    /// Open files that whatever runs it has too, by their numbers: `Slot.number`.
+    pub keeps: Vec<i32> = []
+}
+
+/// `tools`: what it was built from. `volumes`: where it wants a volume, which can be written too.
+@derive(Eq, Show)
+pub struct Image { pub name: str, pub tools: projects.settings.Tools, pub volumes: Vec<str> = [] }
+
+/// Whose containers and images these are. `swarm`: its namespace. `project`: None for what belongs to none. Then `Docker.clean` and
+/// `Docker.remove_images` are about all of the namespace.
+@derive(Eq, Show)
+pub struct Whose { pub swarm: str, pub project: Option<str> = .None }
+
+/// An agent lives in it, for its whole life. It runs one job after the other, or several at once.
+@derive(Eq, Show)
+pub struct Container {
+    pub name: str
+    /// The one that it was started with.
+    pub image: Image
+    /// With all that is written in it beside the mounts, on the machine. The parts are `OWN`.
+    pub folder: str
+    /// Where something is mounted inside of its own folders.
+    pub kept: Vec<Kept> = []
+}
+
+/// Its home, on the machine.
+pub fn Container.home(c: Container) -> str { std.path.join(c.folder, "home") }
+
+/// What the swarm needs from Docker.
+pub shareable service Docker {
+    /// Why no container can be started. Changes nothing.
+    fn problems() -> Vec<str>
+    /// Again, it's the one that is there.
+    fn build(whose: Whose, tools: projects.settings.Tools) -> Image fails { BuildFailed, ContainersFailed }
+    /// One that stays until it's stopped. `folder`: for all that can be written in it beside the mounts. When it fails,
+    /// nothing of it is left.
+    fn begin(whose: Whose, name: str, folder: str, mounts: Vec<Mount>, image: Image) -> Container fails { ContainersFailed }
+    /// In a container that is gone, the job ends at once.
+    fn start(container: Container, job: Job) -> Running fails { ContainersFailed }
+    /// Ends all that this job has started.
+    fn end(container: Container, job: str) -> ()
+    /// Nothing of its jobs is left afterwards, but for the project's files.
+    fn clear(container: Container) -> () fails { ContainersFailed }
+    fn is_there(container: Container) -> bool
+    /// It's gone, with everything in it and its folders. Can be called twice.
+    fn stop(container: Container) -> ()
+    /// Removes the project's containers and networks, and says which.
+    fn clean(whose: Whose) -> Vec<str> fails { ContainersFailed }
+    fn remove_images(whose: Whose) -> Vec<str> fails { ContainersFailed }
+}
+
+// ---- its folders ----------------------------------------------------------------------------------------------------
+
+/// The folders of every container.
+pub const OWN: [str; 4] = ["swarm", "home", "tmp", "var-tmp"]
+
+/// A place, and which file or folder it is, whatever its path.
+@derive(Eq, Show)
+pub struct Kept { pub place: str, pub device: u64, pub inode: u64 }
+
+/// Those of `tools.caches` in this folder, which outlive the containers. And the variables that point to them.
+///
+/// One with a fixed path is mounted there and has no variable. All others are at the machine's own path.
+pub fn package_folders(folder: str, tools: projects.settings.Tools) -> (Vec<Mount>, Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mounts: Vec<Mount> = []
+    let variables: Vec<(str, str)> = []
+    for one in tools.caches {
+        let cache = std.path.join(folder, one.1)
+        sys.make_folders(cache)?
+        let mount = Mount { source: cache.clone(), writable: true, target: if one.0.starts_with("/") { .Some(one.0.clone()) } else { .None } }
+        if mount.target.is_none() { variables.push((one.0.clone(), cache.clone())) }
+        if !mounts.contains(mount) { mounts.push(mount) }
+    }
+    (mounts, variables)
+}
+
+/// The folders of a container that begins, with nothing in them but the places of `mounts`. Gives back these places.
+///
+/// `mounts`: those that are mounted inside of these folders, with their target there. Docker would make the missing
+/// folders as root, and then nobody else could remove them.
+pub fn create_own(folder: str, mounts: Vec<Mount>, names: Vec<str>) -> Vec<Kept> needs { sys.Linux, sys.Points, std.sys.Fs } fails { std.sys.IoError } {
+    if sys.exists(folder) { sys.remove(folder)? }
+    for name in names { sys.make_folders(std.path.join(folder, name))? }
+    for mount in mounts {
+        let place = mount.place()
+        if sys.leads_to(mount.source) == .Folder {
+            sys.make_folders(place)?
+        } else {
+            sys.make_folders(sys.parts(place).0)?
+            if !sys.exists(place) { sys.write_new(place, [], 0o644)? }
+        }
+    }
+    [identity(mount.place())? for mount in mounts]
+}
+
+/// They stay themselves, since the container has them mounted, and so do the places that `create_own` gave back.
+pub fn empty_own(folder: str, kept: Vec<Kept>) needs { sys.Linux, sys.Points, std.sys.Fs } fails { ContainersFailed } {
+    try {
+        for own in sys.names_in(folder)? { empty(std.path.join(folder, own), kept)? }
+    } catch { std.sys.IoError { path, kind } => fail ContainersFailed { why: "what a job left couldn't be removed: $path: $kind" } }
+    for one in kept {
+        // another one has files of the job in it, and nothing is mounted there
+        if !one.is_same() { fail ContainersFailed { why: "a job has removed or moved ${one.place}, where something is mounted" } }
+    }
+}
+
+priv fn empty(folder: str, kept: Vec<Kept>) needs { sys.Linux, sys.Points, std.sys.Fs } fails { std.sys.IoError } {
+    sys.change_mode(folder, 0o755)?
+    for name in sys.names_in(folder)? {
+        let path = std.path.join(folder, name)
+        // a job can put a link in the place of a folder that is kept
+        if sys.kind(path) == .Link {
+            sys.remove_file(path)?
+        } else if (kept.any { one => one.place == path }) {
+        } else if sys.is_folder(path) && (kept.any { one => is_in(one.place, path) }) {
+            empty(path, kept)?
+        } else {
+            sys.remove(path)?
+        }
+    }
+}
+
+/// Whether a path is inside of this folder, or the folder itself.
+pub fn is_in(path: str, folder: str) -> bool {
+    path == folder || folder == "/" || path.starts_with("${if folder.ends_with("/") { folder[0..folder.len() - 1].clone() } else { folder.clone() }}/")
+}
+
+pub fn identity(place: str) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = std.sys.Fs.lstat(place)?
+    Kept { place: place.clone(), device: there.dev, inode: there.inode }
+}
+
+pub fn Kept.is_same(k: Kept) -> bool needs { std.sys.Fs } {
+    let there = identity(k.place) catch { std.sys.IoError { .. } => return false }
+    there == k
+}

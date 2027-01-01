@@ -1,0 +1,216 @@
+/// What you ask of the swarm with a command: what is refused at once, and what waits in a file until the swarm does it.
+namespace tests.orders
+
+const API: str = "ssh://git@example.com/api.git"
+const MORE: str = "ssh://git@example.com/more.git"
+const SHOP: str = "ssh://git@example.com/shop.git"
+
+priv fn address(name: str) -> str { "ssh://git@example.com/$name.git" }
+
+/// A project that works.
+priv fn has(home: sys.Home, name: str, state: str) needs { tests.project.Needed } fails { std.sys.IoError, projects.Refusal, lite.Refused, store.InUse } {
+    let its = projects.settings.Repository { name: name.clone(), address: address(name), branch: "main", merge: .Rebase }
+    projects.settings.write_project(home.project(name), projects.settings.project_text([its], .None), .None, [])?
+    let shared = projects.stores.shared(home, store.Lock.take(home.shared_database(), "")?, { _ => () })?
+    defer shared.close()
+    shared.transaction() { db => store.swarm.comes_to(db, name, state, .None, projects.now())? }?
+}
+
+priv fn asked(name: str) -> Vec<projects.adding.Asked> { [projects.adding.Asked { address: address(name) }] }
+
+/// Why it isn't done, or nothing. `first`: the one before.
+priv fn does(y: projects.commands.Yours, what: str, first: str) -> str needs { projects.commands.Asks } fails { repo.Failed } {
+    let name = if first == "add" { "api" } else { "shop" }
+    try {
+        match what {
+            "add" => { let _ = y.add(asked(name), .None)? }
+            "add-repository" => { let _ = y.add_repository(name, asked("more"))? }
+            "adopt" => y.adopt(name, if first == "add-repository" { .Some("more") } else { .None })?
+            "archive" => y.archive(name)?
+            "unarchive" => y.unarchive(name)?
+            _ => y.delete(name, name)?
+        }
+        ""
+    } catch { projects.Refusal { why } => why, _ => ? }
+}
+
+priv fn yours(folder: str) -> projects.commands.Yours fails { sys.BadName } {
+    projects.commands.Yours { home: sys.Home.new(folder, "default")?, providers: tests.settings.both() }
+}
+
+priv fn begins(y: projects.commands.Yours, first: str) needs { projects.commands.Asks } fails { std.sys.IoError, projects.Refusal, lite.Refused, store.InUse, repo.Failed } {
+    has(y.home, "shop", if first == "unarchive" || first == "delete" { "archived" } else { "ready" })?
+    assert does(y, first, first)? == ""
+}
+
+/// Git knows somebody here.
+priv fn known(folder: str) -> std.sys.EnvPatch needs { std.sys.Fs, sys.Linux, sys.Points } fails { std.sys.IoError } {
+    sys.write_new("$folder/git", std.bytes.of_str("[user]\nname = Owner\nemail = owner@example.com\n"), 0o600)?
+    tests.project.changed([("GIT_CONFIG_GLOBAL", "$folder/git")])
+}
+
+@tag("slow")
+test "what is refused while another one waits" {
+    let cases: Vec<(str, str, str)> = [
+        ("add", "add", "it's there already as api")
+        ("add", "add-repository", "api is still being imported. Add more once that is done")
+        ("add", "adopt", "api is still being imported. Adopt it once that is done")
+        ("add", "unarchive", "api isn't archived")
+        ("add", "delete", "Archive api first")
+        ("add-repository", "add", "it's there already as shop")
+        ("add-repository", "add-repository", "other repositories are being added to shop")
+        ("add-repository", "adopt", "more is still being added to shop. Adopt it once that is done")
+        ("add-repository", "unarchive", "shop isn't archived")
+        ("add-repository", "delete", "Archive shop first")
+        ("adopt", "add", "it's there already as shop")
+        ("adopt", "unarchive", "shop isn't archived")
+        ("adopt", "delete", "Archive shop first")
+        ("archive", "add", "shop is archived, unarchive it")
+        ("archive", "add-repository", "shop is archived. Unarchive it first")
+        ("archive", "adopt", "shop is archived. Unarchive it first")
+        ("archive", "archive", "shop is being archived already")
+        ("unarchive", "add", "it's there already as shop")
+        ("unarchive", "add-repository", "shop is being unarchived. Add more once that is done")
+        ("unarchive", "unarchive", "shop is being unarchived already")
+        ("delete", "add", "it's there as shop, which is being deleted")
+        ("delete", "add-repository", "shop is being deleted")
+        ("delete", "adopt", "shop is being deleted")
+        ("delete", "archive", "shop is being deleted")
+        ("delete", "unarchive", "shop is being deleted")
+        ("delete", "delete", "shop is being deleted")
+    ]
+    provide { std.sys.Host, sys.Machine, repo.Usual, lite.Sqlite, projects.adding.Reach.Says(tests.adding.Says {}) } {
+        std.r#test.with_temp_dir("orders") { folder =>
+            provide { std.sys.Env.Overlay(known(folder)?) } {
+                let before = ""
+                for one in cases {
+                    let y = yours("$folder/${one.0}")?
+                    if one.0 != before { begins(y, one.0)? }
+                    before = one.0.clone()
+                    let why = does(y, one.1, one.0)?
+                    assert "" == if why.contains(one.2) { "" } else { "${one.0}, ${one.1}: $why" }
+                    assert y.coming()?.len() == 1
+                }
+            }
+        }?
+    }
+}
+
+test "what can be said at once about archiving and unarchiving" {
+    provide { std.sys.Host, sys.Machine, repo.Usual, lite.Sqlite, projects.adding.Reach.Says(tests.adding.Says {}) } {
+        std.r#test.with_temp_dir("orders") { folder =>
+            let y = yours(folder)?
+            for (name, state) in [("api", "ready"), ("shop", "archived")] { has(y.home, name, state)? }
+            assert why(try y.archive("nobody")).contains("there is no project nobody")
+            // its code is another project's by now, for which no remote has to be asked
+            let file = std.path.join(y.home.project("shop").settings(), "project.yaml")
+            sys.write_whole(file, std.bytes.of_str(sys.read_text(file)?.replace(address("shop"), address("api"))), 0o644)?
+            assert why(try y.unarchive("shop")).contains("it's there already as api")
+            assert y.coming()?.is_empty()
+        }?
+    }
+}
+
+priv fn why(how: Result<(), projects.Refusal>) -> str { if how is .Err(one) { one.why.clone() } else { "" } }
+
+@tag("slow")
+test "the last one counts while another one waits" {
+    let cases: Vec<(str, str)> = [
+        ("add", "archive"), ("add-repository", "archive"), ("adopt", "add-repository"), ("adopt", "adopt"), ("adopt", "archive")
+        ("archive", "unarchive"), ("archive", "delete"), ("unarchive", "adopt"), ("unarchive", "archive"), ("unarchive", "delete")
+    ]
+    provide { std.sys.Host, sys.Machine, repo.Usual, lite.Sqlite, projects.adding.Reach.Says(tests.adding.Says {}) } {
+        std.r#test.with_temp_dir("orders") { folder =>
+            provide { std.sys.Env.Overlay(known(folder)?) } {
+                for one in cases {
+                    let y = yours("$folder/${one.0}-${one.1}")?
+                    begins(y, one.0)?
+                    assert does(y, one.1, one.0)? == ""
+                    assert [its.what.word() for its in y.coming()?] == [one.0.clone(), one.1.clone()]
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "what you ask for is there as you asked for it" {
+    provide { std.sys.Host, sys.Machine, repo.Usual, lite.Sqlite, projects.adding.Reach.Says(tests.adding.Says {}) } {
+        std.r#test.with_temp_dir("orders") { folder =>
+            provide { std.sys.Env.Overlay(known(folder)?) } {
+                let y = yours(folder)?
+                assert y.projects()?.is_empty()
+                let (name, _) = y.add([projects.commands.asked_for("$API#main"), projects.commands.asked_for(MORE)], .Some("both"))?
+                assert name == "both"
+                let its = y.coming()?[0].clone()
+                assert its.said() == "add both, with $API and $MORE" && [one.name.clone() for one in its.repositories] == ["api", "more"]
+                // two that wait have two names
+                assert does(y, "add", "add")? == "" && y.add(asked("x/api"), .None)?.0 == "api-2"
+                assert does(y, "archive", "")? == "there is no project shop, and no other one either"
+                has(y.home, "shop", "ready")?
+                assert does(y, "archive", "")? == "" && y.projects()?[0].state == "ready"
+                y.back_up("ssh://git@example.com/settings.git")?
+                assert y.coming()?[4].said() == "back up the settings to ssh://git@example.com/settings.git"
+                let why = try {
+                    y.delete("shop", "shpo")?
+                    ""
+                } catch { projects.Refusal { why } => why }
+                assert why == "Deleting shop can't be undone. Type its name, shop, to confirm it"
+            }
+            // whoever Git doesn't know can't have commits in their name
+            provide { std.sys.Env.Overlay(tests.project.changed([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])) } {
+                assert does(yours("$folder/other")?, "add", "")?.contains("Git doesn't know your name and address on this machine")
+            }
+        }?
+    }
+    let whole = projects.commands.asked_for("$SHOP#")
+    assert whole == projects.adding.Asked { address: SHOP } && projects.commands.asked_for("#main").branch.is_none()
+}
+
+test "sign-ins are removed" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("orders") { folder =>
+            let home = sys.Home.new(folder, "default")?
+            assert gone(home, "claude", .None)? == "no account is connected for claude, and no other one either"
+            for name in ["claude", "github", "github:acme", "github:globex"] { home.save_sign_in(name, "s3cret")? }
+            assert gone(home, "other", .None)? == "no account is connected for other, only claude, github, github:acme and github:globex"
+            assert gone(home, "github", .Some("<Initech>"))?.starts_with("no account is connected for what Initech has on GitHub, only ")
+            assert gone(home, "github", .Some("Acme"))? == "github:acme" && gone(home, "github", .None)? == "github github:globex"
+            assert gone(home, "claude", .None)? == "claude" && home.sign_ins()?.is_empty()
+        }?
+    }
+}
+
+priv fn gone(home: sys.Home, name: str, owner: Option<str>) -> str needs { sys.Linux, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sys.Damaged, std.sys.IoError } {
+    try { std.text.join(projects.commands.sign_out(home, name, owner)?, " ") } catch { projects.Refusal { why } => why, _ => ? }
+}
+
+@tag("slow")
+test "[R9.3-2] what cannot be adopted, and one that is there or was cancelled" {
+    provide { std.sys.Host, sys.Machine, repo.Usual, lite.Sqlite } {
+        std.r#test.with_temp_dir("orders") { folder =>
+            let shop = tests.project.Project.new("$folder/shop")?
+            let m = tests.project.Manager.new(folder, shop.path)
+            m.w.sync()?
+            let ready = store.Store.empty()?
+            ready.allow(flow.made.moves.all()) ?? ()
+            let c = core.Core.new(ready, flow.order.Repositories { names: ["shop"], needs: Map.new() })?
+            defer c.close()
+            let no = tried(mut c, m.w, .Some("velvet"))?
+            assert no == "there is no repository velvet in shop, only shop"
+            let first = projects.adopting.adopt(mut c, m.w, "shop", .None, .Nobody, .None)?
+            assert c.not_agreed(first)?.is_none() && tried(mut c, m.w, .Some("shop"))? == "$first"
+            let _ = c.hand_in(.Cancel(core.Cancel { id: "no", ticket: first }))?
+            let _ = c.run_until_quiet()?
+            let second = projects.adopting.adopt(mut c, m.w, "shop", .None, .Nobody, .None)?
+            assert second != first && projects.adopting.adopted_in(m.w)?.is_empty()
+            shop.save([("swarm.yaml", "{}\n")], "Has gates of its own")?
+            m.w.sync()?
+            assert tried(mut c, m.w, .None)? == "shop is adopted already"
+        }?
+    }
+}
+
+priv fn tried(mut c: core.Core, w: repo.Worktrees, repository: Option<str>) -> str needs { projects.Here } fails { core.NotAllowed, lite.Refused, repo.Failed } {
+    try { "${projects.adopting.adopt(mut c, w, "shop", repository, .Nobody, .None)?}" } catch { projects.Refusal { why } => why, _ => ? }
+}

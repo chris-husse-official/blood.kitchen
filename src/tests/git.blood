@@ -1,0 +1,523 @@
+/// Git runs with no settings but the swarm's own, and what kind of project it can read.
+namespace tests.project
+
+pub fn new_git(folder: str, its: repo.GitOptions) -> repo.Git needs { Needed } fails { repo.Failed } {
+    let git = repo.Git.new("$folder/repo.git", its)
+    let _ = git.run(["init", "--quiet", "--bare"])?
+    git
+}
+
+/// A server with an empty repository, `shop.git`.
+priv fn empty_service(folder: str) -> Service needs { Needed, std.sys.Net } fails { std.sys.IoError } {
+    let _ = git_in(folder, ["init", "--quiet", "--bare", "--initial-branch=main", "there/shop.git"])
+    Service.open("$folder/there", "the-right-token")?
+}
+
+priv fn with_a_commit(git: repo.Git) -> str needs { Needed } fails { repo.Failed } {
+    let tree = git.says(["mktree"])?
+    sys.text_of(git.with(["commit-tree", tree], input: std.bytes.of_str("A change"))?).trim()
+}
+
+/// Each command that was started: its words, and its token if it has one.
+priv layer Notes(started: u64): sys.Processes needs { sys.Processes } {
+    fn start(c: sys.Command) -> sys.Running fails { sys.NotStarted } {
+        let token = ""
+        for one in c.variables { if one.0 == "SWARM_GIT_TOKEN" { token = one.1.clone() } }
+        let line = "$token|${std.text.join(c.words, " ")}"
+        std.hot.with_box_mut<Vec<str>, ()>(started, { (mut all: Vec<str>) -> () => all.push(line.clone()) })
+        sys.Processes.start(c)?
+    }
+}
+
+@tag("slow")
+test "a failure says what git said" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let git = repo.Git.new("$folder/repo.git", repo.GitOptions {})
+            let said = why(try git.run(["rev-parse", "HEAD"]))
+            assert said.starts_with("git rev-parse failed: ") && said.contains("not a git repository")
+            let _ = git.run(["init", "--quiet", "--bare"])?
+            assert git.with(["rev-parse", "--verify", "--quiet", "HEAD"], ok: [0, 1])?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "what waits for a remote ends when nobody needs it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            ssh("$folder/ssh", "exec sleep 60")?
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")) } {
+                let stop = sys.Stop.new()
+                defer stop.close()
+                let git = new_git(folder, repo.GitOptions { stop: .Some(stop) })?
+                let said = scope {
+                    let waits = fork { why(try git.run(["ls-remote", "--", "ssh://git@example.com/shop.git"])) }
+                    assert !stop.waits(100)
+                    stop.set()
+                    waits.join_ok()
+                }
+                assert said == "nobody waits for its answer any more"
+                assert why(try git.run(["rev-parse", "--git-dir"])) == "git rev-parse wasn't started, since nobody waits for it any more"
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a remote that hangs is ended at the limit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            ssh("$folder/ssh", "exec sleep 60")?
+            provide { std.sys.Env.Overlay(before_others("$folder/ssh")) } {
+                let git = new_git(folder, repo.GitOptions { limit: .Some(300) })?
+                let begun = std.sys.Clock.now()
+                assert why(try git.run(["ls-remote", "--", "ssh://git@example.com/shop.git"])) == "git ls-remote took longer than 0.3 seconds"
+                assert std.sys.Clock.now() - begun < 5000000000
+            }
+        }?
+    }
+}
+
+/// For `ssh`: a line on which a piece comes after each pause, in seconds, and nothing any more after so many bytes.
+pub fn slowly(pause: str, most: i64) -> str {
+    "for last; do :; done; exec 3>&1; sh -c \"$$last\" | { n=0; while :; do k=$$(dd bs=16384 count=1 2>/dev/null | tee /dev/fd/3 | wc -c); [ $$k = 0 ] && exit 0; sleep $pause; n=$$((n + k)); [ $$n -gt $most ] && sleep 60; done; }; exit 0"
+}
+
+/// Of half a megabyte, which can't be made smaller.
+pub fn has_a_big_file(there: Project) needs { Needed } fails { std.sys.IoError } {
+    let noise = std.bytes.Bytes.new()
+    for i in 0..15000 { noise.push_bytes(std.crypto.sha256(std.bytes.of_str("$i"))) }
+    sys.write("${there.path}/big", noise.view_of())?
+    there.save([], "One big file")?
+}
+
+@tag("slow")
+test "a fetch ends when nothing comes any more" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            // and never while something does, however long that takes
+            let there = Project.new("$folder/shop")?
+            has_a_big_file(there)?
+            ssh("$folder/slow", slowly("0.1", 100000000))?
+            ssh("$folder/stops", slowly("0.01", 100000))?
+            let words: Vec<str> = ["fetch", "--progress", "--", "ssh://git@example.com$folder/shop", "+refs/heads/main:refs/heads/there"]
+            provide { std.sys.Env.Overlay(before_others("$folder/slow")) } {
+                let git = new_git(folder, repo.GitOptions { silence: .Some(1000) })?
+                let begun = std.sys.Clock.now()
+                let _ = git.run(words)?
+                assert std.sys.Clock.now() - begun > 2000000000
+                assert git.says(["rev-parse", "there"])? == there.git(["rev-parse", "main"])
+            }
+            provide { std.sys.Env.Overlay(before_others("$folder/stops")) } {
+                sys.make_folders("$folder/other")?
+                let git = new_git("$folder/other", repo.GitOptions { silence: .Some(1000) })?
+                assert why(try git.run(words)) == "git fetch got nothing for 1 seconds"
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "all commands have one end" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let git = new_git(folder, repo.GitOptions { until: .Some(std.sys.Clock.now() + 60000000000) })?
+            let later = repo.Git.new(git.repo, repo.GitOptions { until: .Some(std.sys.Clock.now()) })
+            assert git.says(["rev-parse", "--git-dir"])? != ""
+            assert why(try later.run(["rev-parse", "--git-dir"])) == "git rev-parse wasn't started, since the time was up"
+        }?
+    }
+}
+
+@tag("slow")
+test "your own settings and variables don't count" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write(folder, [("home/.gitconfig", "[user]\nname = Me\n"), ("home/.config/git/ignore", "*.txt\n"), ("tree/a.txt", "a")])?
+            let yours = changed([("HOME", "$folder/home"), ("XDG_CONFIG_HOME", ""), ("GIT_CONFIG_GLOBAL", ""), ("GIT_AUTHOR_NAME", "Somebody"), ("GIT_INDEX_FILE", "$folder/elsewhere")])
+            provide { std.sys.Env.Overlay(move yours) } {
+                let git = new_git(folder, repo.GitOptions {})?
+                assert git.with(["config", "--get", "user.name"], ok: [0, 1])?.is_empty()
+                assert sys.text_of(git.with(["var", "GIT_AUTHOR_IDENT"], author: "Ada")?).starts_with("Ada <Ada@swarm.cafe.invalid>")
+                let _ = git.run(["--work-tree", "$folder/tree", "add", "--all", ":/"])?
+                assert git.says(["ls-files"])? == "a.txt"
+            }
+        }?
+    }
+}
+
+const HOOKS: [str; 4] = ["pre-commit", "post-checkout", "reference-transaction", "post-index-change"]
+
+@tag("slow")
+test "hooks, settings and filters of a worktree never run" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let ran = m.at("ran")
+            let home = m.at("home")
+            let hook = "#!/bin/sh\ntouch $ran\n"
+            let path = m.prepare(EPIC, 3)?.path
+            sys.remove_file("$path/.git")?
+            for name in HOOKS {
+                program("$home/hooks/$name", hook)?
+                program("$path/.git/hooks/$name", hook)?
+            }
+            let settings = "[filter \"x\"]\nclean = touch $ran\nsmudge = touch $ran\n[core]\nfsmonitor = touch $ran\n"
+            write(path, [(".git/config", settings.clone()), (".git/HEAD", "ref: refs/heads/x\n"), (".gitattributes", "* filter=x\n")])?
+            for name in ["objects", "refs"] { sys.make_folders("$path/.git/$name")? }
+            write(home, [(".gitconfig", "${settings}hooksPath = $home/hooks\n")])?
+            provide { std.sys.Env.Overlay(changed([("HOME", home), ("GIT_CONFIG_GLOBAL", "")])) } {
+                let yours = m.restarted()
+                let commit = yours.hand_in(EPIC, 3, 30)?
+                let _ = yours.prepare(EPIC, 3)?
+                let _ = yours.finish(3)?
+                assert yours.files(commit).contains(".gitattributes")
+            }
+            assert !sys.exists(ran) && sys.read_text("$path/.git")? == "gitdir: ${m.folder}/repo.git/worktrees/1\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "a changed git file leads the swarm nowhere" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // it names another repository, whose hooks and settings would run something
+            let ran = m.at("ran")
+            let other = m.at("other")
+            sys.make_folders(other)?
+            let _ = git_in(other, ["init", "--quiet"])
+            let runs = "#!/bin/sh\ntouch $ran\n"
+            program(m.at("script"), runs)?
+            for name in ["post-checkout", "post-index-change"] { program("$other/.git/hooks/$name", runs)? }
+            let _ = git_in(other, ["config", "core.fsmonitor", m.at("script")])
+            let path = m.prepare(EPIC, 3)?.path
+            write(path, [(".git", "gitdir: $other/.git\n")])?
+            let _ = git_in(path, ["status"])
+            assert sys.exists(ran) // an ordinary Git would run it
+            sys.remove_file(ran)?
+
+            write(path, [("b.txt", "b\n")])?
+            let _ = m.hand_in(EPIC, 3, 30)?
+            let _ = m.prepare(EPIC, 3)?
+            assert !sys.exists(ran) && sys.read_text("$path/.git")? == "gitdir: ${m.folder}/repo.git/worktrees/1\n"
+
+            write(m.folder, [("target", "yours\n")])?
+            sys.remove_file("$path/.git")?
+            sys.make_link(m.at("target"), "$path/.git")?
+            let _ = m.prepare(EPIC, 3)?
+            assert sys.read_text(m.at("target"))? == "yours\n" && sys.kind("$path/.git") == .File
+        }?
+    }
+}
+
+test "git never runs in what is no folder of the swarm" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let git = repo.Git.new("$folder/repo.git", repo.GitOptions {})
+            sys.make_folders("$folder/folder")?
+            sys.make_link("$folder/folder", "$folder/link")?
+            write(folder, [("file", "")])?
+            for name in ["link", "file", "nothing"] {
+                let done = try git.with(["status"], worktree: "$folder/$name")
+                assert done is .Err(.LedAway { why }) && why == "$folder/$name isn't a folder of the swarm any more"
+            }
+        }?
+    }
+}
+
+/// Each command that was started, with the names of its variables.
+priv layer Records(started: u64): sys.Processes needs { sys.Processes } {
+    fn start(c: sys.Command) -> sys.Running fails { sys.NotStarted } {
+        let names = [one.0.clone() for one in c.variables if (one.0.starts_with("GIT_") || one.0 == "LC_ALL") && one.0 != "GIT_CONFIG_NOSYSTEM"]
+        names.sort()
+        let line = "${std.text.join(c.words, "\n")}\n\n${std.text.join(names, "\n")}"
+        std.hot.with_box_mut<Vec<str>, ()>(started, { (mut all: Vec<str>) -> () => all.push(line.clone()) })
+        sys.Processes.start(c)?
+    }
+}
+
+priv fn all_of(v: std.json.Value, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if v.get_view(name) is .Some(all) {
+        for i in 0..all.len() { if all.at_view(i) is .Some(one) { found.push(one.as_str() ?? "") } }
+    }
+    found
+}
+
+@tag("slow")
+test "git is started as the recordings have it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let file = std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? "", "tests/said/docker/whole_epic/a_detour_ends_as_it_should-a-cancellation-in-Release.jsonl")
+            let address = "git://127.0.0.1:1/project/.git" // nobody is there, so some of them fail
+            let central = repo.Central.new("$folder/repo.git", address, "main", "swarm/", repo.GitOptions {}, sys.Turn.new(), repo.Memory.new())
+            let compared = 0u64
+            for line in sys.read_text(file)?.split("\n") {
+                if !line.contains("\"program\": \"git\", \"options\"") || line.contains("GIT_WORK_TREE") || line.contains("GIT_INDEX_FILE") || !line.contains("git:<folder 1>/project") { continue }
+                let said = std.json.Value.parse(line.replace("git:<folder 1>/project/.git", address))?
+                let .Some(what) = said.get_view("what") else { continue }
+                let started = texts([])
+                provide { Records(started), repo.Programs } { let _ = why(try central.git.run(all_of(what, "arguments"))) }
+                let words: Vec<str> = ["git"]
+                words.append_move(all_of(what, "options"))
+                words.append_move(all_of(what, "arguments"))
+                assert texts_in(started) == ["${std.text.join(words, "\n")}\n\n${std.text.join(all_of(what, "variables"), "\n")}"]
+                compared += 1
+            }
+            assert compared >= 2
+        }?
+    }
+}
+
+test "which files a pattern names" {
+    let same: Vec<(str, str)> = [
+        ("docs/design/T1.md", "docs/design/**"), ("docs/design/T1.md", "docs"), ("docs/design/T1.md", "docs/*/T?.md"), ("docs/design/T1.md", "/docs/design/")
+        ("a.md", "*.md"), ("a/b/c.md", "**/*.md"), ("a.md", "**/*.md"), ("a/b", "[!b]/[a-c]"), (".hidden/x", "*/x")
+    ]
+    for one in same { assert repo.matches(one.0, ["nothing", one.1.clone()]) }
+    let others: Vec<(str, str)> = [("docs/design/T1.md", "design/**"), ("a/b.md", "b.md"), ("a/b.MD", "a/*.md"), ("ab", "a"), ("a/b", "a/b/c"), ("docs", "docs/*")]
+    for one in others { assert !repo.matches(one.0, [one.1.clone()]) }
+}
+
+// ---- a service that wants a token -----------------------------------------------------------------------------------
+
+@tag("slow")
+test "git gets the token only from its environment" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let tokens = texts(["the-right-token"])
+            let started = texts([])
+            provide { Hands(tokens, texts([])), Notes(started), repo.Programs } {
+                let service = empty_service(folder)?
+                defer service.close()
+                let server = service.server
+                let git = new_git(folder, repo.GitOptions { access: .Some(server.access()) })?
+                let commit = with_a_commit(git)?
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let _ = git.run(["push", "--quiet", "${server.url}/shop.git", "$commit:refs/heads/main"])?
+                    assert git.says(["ls-remote", "${server.url}/shop.git", "refs/heads/main"])?.starts_with(commit)
+                    for one in server.told.now().given { assert one == "the-right-token" }
+                    for line in texts_in(started) {
+                        if line.contains("http-backend") || !line.contains("core.hooksPath") { continue }
+                        let there = line.ends_with(" refs/heads/main") || line.contains(" push ")
+                        assert line.starts_with("the-right-token|") == there && line.contains("credential") == there // only who needs it
+                        assert there || line.starts_with("|git ")
+                        assert !line[line.find("|")?..line.len()].contains("the-right-token")
+                    }
+                    server.told.does({ (mut a: Answers) -> () => a.token = "another" })
+                    let said = why(try git.run(["push", "${server.url}/shop.git", "$commit:refs/heads/other"]))
+                    assert said.contains("Authentication failed") && !said.contains("the-right-token")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "without a token git has no helper" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let started = texts([])
+            provide { Notes(started), repo.Programs } {
+                let service = empty_service(folder)?
+                defer service.close()
+                let server = service.server
+                let git = new_git(folder, repo.GitOptions { access: .Some(server.access()) })?
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    assert why(try repo.Git.new(git.repo, repo.GitOptions {}).run(["ls-remote", "${server.url}/shop.git"])) != ""
+                    let asks = [line.clone() for line in texts_in(started) if line.contains(" ls-remote ")]
+                    assert asks.len() == 1 && asks[0].starts_with("|") && !asks[0].contains("credential")
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "no other server gets the token" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            // files of the project can name one, such as those of Git LFS
+            provide { Hands(texts(["the-right-token"]), texts([])) } {
+                let service = empty_service(folder)?
+                defer service.close()
+                let server = service.server
+                let git = new_git(folder, repo.GitOptions { access: .Some(server.access()) })?
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let access = repo.Access { service: "https://github.example", ..server.access() }
+                    assert why(try repo.Git.new(git.repo, repo.GitOptions { access: .Some(access) }).run(["ls-remote", "${server.url}/shop.git"])) != ""
+                    assert server.told.now().given.is_empty()
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a token that ended during a push" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            provide { Hands(texts(["one-that-ended", "the-right-token"]), texts([])) } {
+                let service = empty_service(folder)?
+                defer service.close()
+                let server = service.server
+                let git = new_git(folder, repo.GitOptions { access: .Some(server.access()) })?
+                let commit = with_a_commit(git)?
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    let _ = git.run(["push", "--quiet", "${server.url}/shop.git", "$commit:refs/heads/main"])?
+                    let given = server.told.now().given
+                    assert given[0] == "one-that-ended" && given[given.len() - 1] == "the-right-token"
+                    assert server.git(["rev-parse", "main"]) == commit
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "a token that ended between the question and the upload" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            // Git says it in other words then
+            let refused = texts([])
+            let service = empty_service(folder)?
+            defer service.close()
+            let server = service.server
+            let git = new_git(folder, repo.GitOptions { access: .Some(server.access()) })?
+            let commit = with_a_commit(git)?
+            scope {
+                let answers = fork { service.answers() }
+                defer answers.cancel()
+                server.told.does({ (mut a: Answers) -> () => a.refuses_uploads_of = "the-right-token" })
+                provide { Changes(refused, server.told) } {
+                    let _ = git.run(["push", "--quiet", "${server.url}/shop.git", "$commit:refs/heads/main"])?
+                }
+                assert texts_in(refused) == ["the-right-token"] && server.git(["rev-parse", "main"]) == commit
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "the same token isn't tried twice" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("git") { folder =>
+            provide { Hands(texts(["a-wrong-one"]), texts([])) } {
+                let service = empty_service(folder)?
+                defer service.close()
+                let server = service.server
+                let git = new_git(folder, repo.GitOptions { access: .Some(server.access()) })?
+                scope {
+                    let answers = fork { service.answers() }
+                    defer answers.cancel()
+                    assert why(try git.run(["ls-remote", "${server.url}/shop.git"])).contains("Authentication failed")
+                    assert server.told.now().given == ["a-wrong-one"]
+                }
+            }
+        }?
+    }
+}
+
+// ---- projects -------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the central copy has main and nobody else's branches" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let _ = project.git(["tag", "swarm/epic-1"]) // would be taken for the branch
+            m.w.sync()?
+            assert m.branches().is_empty() && m.show(["tag"]) == "v1"
+            assert m.at_ref("HEAD") == project.git(["rev-parse", "main"])
+            project.save([("b.txt", "b\n")], "third")?
+            m.w.sync()?
+            assert m.at_ref("HEAD") == project.git(["rev-parse", "main"])
+        }?
+    }
+}
+
+@tag("slow")
+test "a repository without a commit is named" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            sys.make_folders("$folder/empty")?
+            let _ = git_in("$folder/empty", ["init", "--quiet", "--initial-branch=main"])
+            let m = Manager.new("$folder/namespace", "$folder/empty")
+            let said = why(try m.w.sync())
+            assert said.contains("main") && m.w.main()?.is_none()
+            let project = Project { path: "$folder/empty" }
+            project.save([("a.txt", "a\n")], "first")?
+            m.w.sync()?
+            assert m.w.main()? == .Some(project.git(["rev-parse", "main"]))
+        }?
+    }
+}
+
+@tag("slow")
+test "locks of a killed git are removed at the start" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.prepare(EPIC, 3)?
+            for name in ["worktrees/1/index.lock", "worktrees/1/HEAD.lock", "refs/heads/swarm/task-3.lock", "packed-refs.lock"] { write(m.at("repo.git"), [(name.clone(), "")])? }
+            let after = m.restarted()
+            after.w.sync()?
+            let _ = after.build(3, [("b.txt", "b\n")])?
+        }?
+    }
+}
+
+// ---- who the commits are from ---------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the tests have an identity of their own" {
+    // not that of the machine: GitHub's has none, and yours must not end up in what a test saves
+    provide { std.sys.Host, sys.Machine } { assert repo.person_of_machine() == .Some(repo.Person { name: "Ada", address: "ada@example.com" }) }
+}
+
+@tag("slow")
+test "your own git says who you are" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            write(folder, [("whole", "[user]\nname = Nora Lind\nemail = nora@example.com\n"), ("half", "[user]\nname = Nora Lind\n")])?
+            provide { std.sys.Env.Overlay(changed([("GIT_CONFIG_GLOBAL", "$folder/whole")])) } {
+                assert repo.person_of_machine() == .Some(repo.Person { name: "Nora Lind", address: "nora@example.com" })
+            }
+            provide { std.sys.Env.Overlay(changed([("GIT_CONFIG_GLOBAL", "$folder/half")])) } { assert repo.person_of_machine().is_none() }
+        }?
+    }
+}
+
+@tag("slow")
+test "a person is author and committer of everything" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            let git = new_git(folder, repo.GitOptions { person: .Some(repo.Person { name: "Nora Lind", address: "nora@example.com" }) })?
+            for role in ["AUTHOR", "COMMITTER"] {
+                assert sys.text_of(git.with(["var", "GIT_${role}_IDENT"], author: "Ada")?).starts_with("Nora Lind <nora@example.com>")
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "no commit is signed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        std.r#test.with_temp_dir("git") { folder =>
+            // it would wait for a passphrase
+            let there = "$folder/work"
+            sys.make_folders(there)?
+            let git = repo.Git.new("$there/.git", repo.GitOptions {})
+            let calls: Vec<Vec<str>> = [["init", "--quiet"], ["config", "commit.gpgSign", "true"], ["config", "gpg.program", "false"], ["commit", "--quiet", "--allow-empty", "-m", "One"]]
+            for words in calls { let _ = git.with(words, inside: there.clone())? }
+            assert !sys.text_of(git.with(["cat-file", "commit", "HEAD"], inside: there.clone())?).contains("gpgsig")
+        }?
+    }
+}

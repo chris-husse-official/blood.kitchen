@@ -1,0 +1,243 @@
+/// What is wrong with a plan for an epic's release, and when one of its repositories may be merged.
+namespace core.releasing
+
+/// A task that doesn't say where it works does so in the first repository.
+pub fn named(repository: str, r: flow.order.Repositories) -> str {
+    if !repository.is_empty() || r.names.is_empty() { repository.clone() } else { r.names[0].clone() }
+}
+
+pub fn placed(task: core.TaskPlan, r: flow.order.Repositories) -> board.step.Placed {
+    if task.kind == .Wait { return board.step.Placed { kind: .Wait, command: task.command.clone() } }
+    let name = named(task.repository, r)
+    board.step.Placed { kind: task.kind, repository: if name.is_empty() { .None } else { .Some(name) } }
+}
+
+/// How a task of a plan is called. One without a title is named by its place.
+pub fn called(task: core.TaskPlan, at: u64) -> str {
+    let title = task.title.trim()
+    if title.is_empty() { "tasks[$at]" } else { title }
+}
+
+/// Every task works in exactly one repository of the project, except one that waits. `release`: it's the plan of one.
+pub fn wrong_places(tasks: Vec<core.TaskPlan>, names: Vec<str>, release: bool) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let known = std.text.join(names, ", ")
+    for at in 0..tasks.len() {
+        let task = tasks[at]
+        let name = called(task, at)
+        if release && task.kind == .Work { wrong.push("$name can't be planned any more: only what is done during the release can be") }
+        if !release && task.kind != .Work {
+            wrong.push("$name: a ${task.kind.word()} belongs to the epic, and is planned when the epic is reviewed")
+        }
+        if task.kind == .Wait {
+            if !task.repository.is_empty() { wrong.push("$name only waits, so it works in no repository") }
+            if task.text.trim().is_empty() { wrong.push("$name has to say what it waits for") }
+            continue
+        }
+        if task.command.is_some() { wrong.push("$name: only a wait has a command") }
+        if task.repository.is_empty() {
+            if names.len() > 1 || (release && names.is_empty()) {
+                wrong.push("$name has to say in which repository it works${if known.is_empty() { "" } else { ": $known" }}")
+            }
+        } else if !names.is_empty() && !names.contains(task.repository) {
+            wrong.push("$name works in ${task.repository}, which is no repository of the project. It has $known")
+        }
+    }
+    wrong
+}
+
+/// What is wrong with the order of a release. The plan has no circle, and every task says where it works.
+///
+/// `replaced`: the tasks whose place this plan takes.
+pub fn wrong_release(f: flow.Facts, replaced: Vec<i64>, tasks: Vec<core.TaskPlan>, r: flow.order.Repositories) -> Vec<str> {
+    let wrong: Vec<str> = []
+    let before = all_after(tasks)
+    let where_: Vec<str> = [placed(task, r).repository.clone() ?? "" for task in tasks]
+    let merges: Vec<(str, u64)> = []
+    for at in 0..tasks.len() {
+        let task = tasks[at]
+        if !task.covers.is_empty() || !task.fixes.is_empty() {
+            wrong.push("${task.title} is only for the release, so it covers no rule and fixes no finding")
+        }
+        if task.kind != .Merge || where_[at].is_empty() { continue }
+        if merge_at(merges, where_[at]).is_some() {
+            wrong.push("${task.title}: ${where_[at]} is merged twice")
+            for one in mut merges { if one.0 == where_[at] { one.1 = at } }
+        } else {
+            merges.push((where_[at].clone(), at))
+        }
+    }
+    let changes: Vec<str> = []
+    let left = flow.Facts { ticket: f.ticket.clone(), tickets: [t.clone() for t in f.tickets if !replaced.contains(t.id)] }
+    for name in board.step.changed(left, r, []) { add(mut changes, named(name, r)) }
+    for at in 0..tasks.len() { if tasks[at].kind == .Change && !where_[at].is_empty() { add(mut changes, where_[at]) } }
+    for name in changes { if merge_at(merges, name).is_none() { wrong.push("no task merges $name, and the epic changes it") } }
+    for one in merges {
+        if !changes.contains(one.0) { wrong.push("the epic doesn't change ${one.0}, so there is nothing to merge") }
+    }
+    for at in 0..tasks.len() {
+        if tasks[at].kind != .Change { continue }
+        let title = tasks[at].title.clone()
+        if [on for on in before[at] if tasks[on].kind == .Merge].is_empty() {
+            wrong.push("$title comes before every merge, so it belongs into a story")
+        }
+        if merge_at(merges, where_[at]) is .Some(there) && !before[there].contains(at) {
+            wrong.push("${tasks[there].title} has to come after $title, which changes the same repository")
+        }
+    }
+    if merge_at(merges, flow.GATES) is .Some(gates) && merges.len() > 1 && !gates_are_second(tasks, before, merges, gates) {
+        wrong.push("${flow.GATES} has to be merged right after the first repository, and before all others")
+    }
+    wrong
+}
+
+priv fn gates_are_second(tasks: Vec<core.TaskPlan>, before: Vec<Vec<u64>>, merges: Vec<(str, u64)>, gates: u64) -> bool {
+    let first = [on for on in before[gates] if tasks[on].kind == .Merge]
+    if first.len() != 1 { return false }
+    for on in before[gates] { if on != first[0] && !before[first[0]].contains(on) { return false } }
+    for one in merges { if one.1 != gates && one.1 != first[0] && !before[one.1].contains(gates) { return false } }
+    true
+}
+
+priv fn merge_at(merges: Vec<(str, u64)>, name: str) -> Option<u64> {
+    for one in merges { if one.0 == name { return .Some(one.1) } }
+    .None
+}
+
+priv fn add(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+/// What has to be done before each of them, all the way, by their places in the plan. A place that isn't in the plan
+/// is left out, and one in a circle comes before itself.
+pub fn all_after(tasks: Vec<core.TaskPlan>) -> Vec<Vec<u64>> {
+    let found: Vec<Vec<u64>> = []
+    for task in tasks {
+        let seen: Vec<u64> = []
+        let open = places(task, tasks.len())
+        while !open.is_empty() {
+            let one = open.pop() ?? 0
+            if seen.contains(one) { continue }
+            seen.push(one)
+            open.append_copy(places(tasks[one], tasks.len()))
+        }
+        found.push(move seen)
+    }
+    found
+}
+
+priv fn places(task: core.TaskPlan, size: u64) -> Vec<u64> { [on.to_u64() for on in task.after if on >= 0 && on < size.to_i64()] }
+
+// ---- in which order -------------------------------------------------------------------------------------------------
+
+/// Everything that a task builds on, all the way.
+pub fn all_before(f: flow.Facts, task: i64) -> Vec<i64> { all_the_way(before_each(f), task) }
+
+priv fn before_each(f: flow.Facts) -> Map<i64, Vec<i64>> {
+    let found: Map<i64, Vec<i64>> = Map.new()
+    for t in f.tickets { if t.level == .Task { found.insert(t.id, t.builds_on.clone()) } }
+    found
+}
+
+priv fn all_the_way(before: Map<i64, Vec<i64>>, task: i64) -> Vec<i64> {
+    let found: Vec<i64> = []
+    let open = before.get_cloned(task) ?? []
+    while !open.is_empty() {
+        let one = open.pop() ?? 0
+        if found.contains(one) { continue }
+        found.push(one)
+        open.append_move(before.get_cloned(one) ?? [])
+    }
+    found
+}
+
+/// Another merge that this one has to wait for, although it doesn't build on it.
+///
+/// A plan stays as it is. So when the epic changes one more repository after that, the planned merges wait for the one
+/// that the swarm adds, unless it comes after them. And all but the first repository wait for `gates`.
+pub fn comes_first(f: flow.Facts, merge: flow.Ticket) -> Option<i64> {
+    let merges = [t.id for t in f.tickets if is_open_merge(t)]
+    let planned = [id for id in merges if f.planned_merges.contains(id)]
+    let before = before_each(f)
+    for one in merges { if !planned.contains(one) { wait_for(mut before, one, planned) } }
+    for one in merges { if f.at(one).repository == flow.GATES { wait_for(mut before, one, merges) } }
+    let first: Option<i64> = .None
+    for one in before.get_cloned(merge.id) ?? [] {
+        if merge.builds_on.contains(one) { continue }
+        if first is .Some(lowest) && lowest < one { continue }
+        first = .Some(one)
+    }
+    first
+}
+
+priv fn wait_for(mut before: Map<i64, Vec<i64>>, first: i64, others: Vec<i64>) {
+    for other in others {
+        if other == first || all_the_way(before, first).contains(other) { continue }
+        let its = before.get_cloned(other) ?? []
+        its.push(first)
+        before.insert(other, move its)
+    }
+}
+
+priv fn is_open_merge(t: flow.Ticket) -> bool { t.level == .Task && t.kind == .Merge && !t.state.is_final() }
+
+/// A task that still changes this repository during the release, so what is merged of it isn't all yet.
+pub fn change_left(f: flow.Facts, repository: str) -> Option<i64> {
+    for t in f.tickets {
+        if t.level == .Task && t.kind == .Change && t.repository == repository && !t.state.is_final() { return .Some(t.id) }
+    }
+    .None
+}
+
+/// The repositories that the epic still has to merge, in their order. Also one that is merged, and changes again.
+pub fn left(f: flow.Facts, r: flow.order.Repositories) -> Vec<str> {
+    let open = [named(t.repository, r) for t in f.tickets if t.level == .Task && t.kind is .Work | .Change && !t.state.is_final()]
+    [name.clone() for name in board.step.changed(f, r, []) if !f.in_main.contains(name) || open.contains(name)]
+}
+
+/// The repositories that need no other one that the epic still merges. So whatever is tested in one of them alone has to
+/// pass before anything is merged, and in all others only once it's their turn.
+///
+/// What the dev lead has planned says it, and otherwise what the repositories need. Where nobody has said that, only the
+/// first one needs no other.
+pub fn on_their_own(f: flow.Facts, r: flow.order.Repositories) -> Vec<str> {
+    let open = [t.id for t in f.tickets if is_open_merge(t)]
+    let first: Vec<str> = []
+    for id in open {
+        let waits = comes_first(f, f.at(id)).is_some()
+        for on in all_before(f, id) { if open.contains(on) { waits = true } }
+        if !waits { first.push(named(f.at(id).repository, r)) }
+    }
+    if !f.planned_merges.is_empty() { return first }
+    let there = [named(f.at(id).repository, r) for id in open]
+    if there.is_empty() { there = board.step.changed(f, r, []) }
+    if first.is_empty() && !there.is_empty() { first.push(there[0].clone()) }
+    let found: Vec<str> = []
+    for name in there {
+        let is_free = if r.needs.contains(name) {
+            let all = flow.order.all_needed(r.needs, name)
+            [other.clone() for other in there if all.contains(other)].is_empty()
+        } else { first.contains(name) }
+        if is_free { found.push(name.clone()) }
+    }
+    found
+}
+
+// ---- one merge ------------------------------------------------------------------------------------------------------
+
+/// Why this repository of an epic can't be merged now. `missing`: what the epic lacks for any merge.
+pub fn not_yet(f: flow.Facts, repository: str, missing: Option<str>) -> Option<str> {
+    if missing.is_some() { return missing.clone() }
+    if !f.epic().turn { return .Some("it's not the turn of epic ${f.epic().id}") }
+    let .Some(merge) = merge_of(f, repository) else { return .Some("no task merges $repository") }
+    for on in f.at(merge).builds_on { if f.at(on).state != .Done { return .Some("task $on comes first") } }
+    if comes_first(f, f.at(merge)) is .Some(other) { .Some("task $other comes first") } else { .None }
+}
+
+/// Whether everything was ready for what somebody else merged. The order and the turn are only the swarm's own.
+pub fn counts_by_hand(f: flow.Facts, repository: str, missing: Option<str>) -> bool {
+    merge_of(f, repository).is_some() && change_left(f, repository).is_none() && missing.is_none() && f.unexplained().is_none()
+}
+
+priv fn merge_of(f: flow.Facts, repository: str) -> Option<i64> {
+    for t in f.tickets { if is_open_merge(t) && t.repository == repository { return .Some(t.id) } }
+    .None
+}

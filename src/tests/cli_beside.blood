@@ -1,0 +1,354 @@
+/// The commands beside a running `serve`, which is a process of its own (src/tests/stand).
+namespace tests.cli
+
+/// You, with the files of this swarm.
+priv fn next_to(t: tests.swarms.There) -> You needs { std.sys.Env } {
+    let y = you(t.root)
+    y.s.providers = t.providers.clone()
+    // the containers in which a sign-in is tried are none of the swarm's
+    y.docker = "${t.root}/yours"
+    y.s.variables = run.machine.with(t.variables, [("SWARM_TEST_SCRIPTED", tests.local.scripted()), ("SCRIPTED", std.path.join(t.home.caches(), "scripted"))])
+    y
+}
+
+priv const PATIENCE: i64 = 20000 // ms
+
+/// Until this command prints this.
+priv fn You.until(y: You, words: Vec<str>, part: str) needs { Needed, std.sys.Clock } {
+    let end = std.sys.Clock.now() + PATIENCE.to_u64() * 1000000
+    let last = y.types(words)
+    while !last.out.contains(part) && std.sys.Clock.now() < end {
+        run.rests(50)
+        last = y.types(words)
+    }
+    has_all(last.out, [part.clone()])
+}
+
+@tag("slow")
+test "[R4.2-1] a wish from before the start is there, and tickets and chat work while it runs" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        let y = next_to(t)
+        let _ = y.does(["chat", "--project", "shop", "write", "#product", "I'd like a cart"])
+        let its = t.program([])?
+        t.until("SELECT 1 FROM ticket")
+        y.until(["tickets"], "I'd like a cart")
+        has_all(y.does(["tickets"]), ["backlog", "swarmcafe chat --project shop write \"#1\""])
+        let lock = sys.read_text("${t.home.database()}.lock") ?? ""
+        assert lock.contains("`swarmcafe serve`")
+        let taken = try { store.Lock.take(t.home.database(), "somebody else")?.release(); "" } catch { store.InUse { holder, .. } => holder, std.sys.IoError { path, .. } => path }
+        assert taken == lock
+        let _ = y.does(["chat", "--project", "shop", "write", "#dev", "@quinn is it slow?"])
+        y.until(["chat", "--project", "shop", "read", "#dev"], "woken up: Quinn")
+        assert its.stops() == 0
+        assert (sys.names_in(t.home.chat()) ?? []).is_empty() // nothing is left to be read
+        let before = std.sys.Fs.read(t.home.database())?
+        let _ = y.does(["tickets"])
+        let _ = y.does(["tickets", "1"])
+        assert std.sys.Fs.read(t.home.database())? == before
+    }? } }
+}
+
+@tag("slow")
+test "serve without an account says how to sign in, and that works while it runs" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        let y = next_to(t)
+        t.home.of.remove_sign_ins(["scripted", "other"])?
+        let its = t.program([])?
+        t.until_said("sign-in for scripted: there is none. Run `swarmcafe login scripted`")
+        t.until_said("is running")
+        assert !(sys.read_text("$root/out") ?? "").contains("doesn't run") && std.text.join(t.told(), "\n").contains("`swarmcafe login scripted`")
+        y.until(["projects"], "shop: ready")
+        let _ = y.does(["chat", "write", "#help", "What is an epic?"])
+        assert y.gives(["login", "scripted"], .Some("right")).code == 0
+        y.until(["chat"], "Fine")
+        assert its.stops() == 0
+    }? } }
+}
+
+@tag("slow")
+test "[R1.2-1] serve without a project, and one is added while it runs" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        let y = next_to(t)
+        sys.remove(t.home.settings())?
+        let its = t.program([])?
+        t.until_said("is running")
+        has_all(y.does(["check"]), ["project: there is none. Add one with `swarmcafe projects add <address>"])
+        let _ = y.does(["projects", "add", "ssh://git@example.com$root/project"])
+        // its settings are those of a new project, and none of their providers is here
+        y.until(["projects"], "project: import failed")
+        assert (y.asked() ?? ["unreadable"]).is_empty()
+        assert its.stops() == 0
+    }? } }
+}
+
+@tag("slow")
+test "[R1.2-6, R11.1-1] serve brings an old database to the last version and says so, but not without docker" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        let (chain, file) = (store.project(), t.home.database())
+        let first = chain.versions[0]
+        sys.make_folders(t.home.folder())?
+        tests.store.changed(file, "${first.snapshot}; PRAGMA user_version = ${first.number}")?
+        sys.make_folders("$root/docker")?
+        std.sys.write_text("$root/docker/broken", "")?
+        assert t.program([])?.ends() == 1
+        assert (sys.read_text("$root/out") ?? "").contains("Docker: it isn't running. Start Docker")
+        assert !sys.exists(t.home.copies()) && !sys.exists(t.home.of.shared_database())
+        sys.remove_file("$root/docker/broken")?
+        let its = t.program([])?
+        t.until_said("is running")
+        assert its.stops() == 0
+        let copies = sys.names_in(t.home.copies())?
+        assert copies.len() == 1
+        has_all(sys.read_text("$root/out")?, ["The database was brought from version ${first.number} to ${chain.last()}. The copy from before is ${t.home.copies()}/${copies[0]}. It's kept until you remove it."])
+        has_all(next_to(t).does(["remove"]), ["the copies of its database"])
+        assert !sys.exists(t.home.of.folder())
+    }? } }
+}
+
+/// The project needs a tool that isn't there, so there is no image.
+priv fn no_jsut(t: tests.swarms.There) needs { tests.project.Needed, std.test.Asserts } fails { repo.Failed, std.sys.IoError } {
+    t.project.save([("swarm.yaml", "check: {}\nverify: {}\ntools: {setup: [install jsut], caches: {SCRIPTED: scripted}}\n")], "Other tools")?
+    sys.make_folders("${t.root}/docker")?
+    tests.local.refuses("${t.root}/docker", "install jsut")
+}
+
+/// The project's database has version 1, with this message of yours.
+priv fn is_old(t: tests.swarms.There, text: str) needs { lite.Sqlite, sys.Linux, std.sys.Fs } fails { lite.Refused, std.sys.IoError } {
+    let first = store.project().versions[0]
+    sys.make_folders(t.home.folder())?
+    let message = "INSERT INTO event (id, at) VALUES (1, '2026-01-05T09:30:00+00:00'); INSERT INTO chat_message (id, author, text, channel, thread) VALUES (1, 'human', '$text', 'general', 1)"
+    let index = "INSERT INTO chat_search (rowid, title, text) VALUES (1, '', '$text')"
+    tests.store.changed(t.home.database(), "PRAGMA journal_mode = WAL; ${first.snapshot}; PRAGMA user_version = ${first.number}; $message; $index")?
+}
+
+priv fn version(t: tests.swarms.There) -> str needs { lite.Sqlite } { tests.swarms.rows(t.home.database(), "PRAGMA user_version")[0].clone() }
+
+@tag("slow")
+test "[R11.1-1] what an old database had is there after the start, and the next one has nothing to do" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        is_old(t, "An old basket")?
+        let its = t.program([])?
+        t.until_said("is running")
+        assert its.stops() == 0
+        let y = next_to(t)
+        let last = "${store.project().last()}"
+        let copies = sys.names_in(t.home.copies())?
+        assert version(t) == last && copies.len() == 1
+        for file in [t.home.database(), "${t.home.copies()}/${copies[0]}"] { assert tests.swarms.rows(file, "SELECT id, text FROM chat_message") == ["1|An old basket"] }
+        has_all(y.does(["chat", "--project", "shop", "search", "basket"]), ["An old basket"])
+        has_all(y.does(["tickets"]), ["There is no open epic"])
+        let _ = y.does(["chat", "--project", "shop", "write", "#product", "I'd like a cart"])
+        sys.remove_file("$root/out")?
+        let again = t.program([])?
+        t.until("SELECT 1 FROM ticket")
+        assert again.stops() == 0 && !sys.read_text("$root/out")?.contains("The database was")
+        assert sys.names_in(t.home.copies())?.filter({ one => one.ends_with(".db") }) == copies
+    }? } }
+}
+
+@tag("slow")
+test "[R1.2-3] nothing is migrated while something is wrong" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } {
+        isnt_migrated(["the shared settings", "the branch", "the image"])?
+    } }
+}
+
+@tag("slow")
+test "[R1.2-3] nothing is migrated when the copy doesn't fit on the disk" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { isnt_migrated(["the disk"])? } }
+}
+
+priv fn isnt_migrated(cases: Vec<str>) needs { tests.swarms.Needed, tests.project.Needed } fails { std.sys.IoError, repo.Failed, sys.BadName, lite.Refused, std.Malformed } {
+    for wrong in cases { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        is_old(t, "Long ".repeat(200000))?
+        let (settings, shared) = (std.path.join(t.home.settings(), "project.yaml"), t.home.of.shared())
+        match wrong {
+            "the shared settings" => std.sys.write_text(shared, sys.read_text(shared)?.replace("limits: {}", "limits: {coders: 0}"))?
+            "the branch" => std.sys.write_text(settings, sys.read_text(settings)?.replace("branch: main", "branch: nowhere"))?
+            "the image" => no_jsut(t)?
+            _ => ()
+        }
+        // the disk is full once a file has 1 MB. `serve` would end the swarm with the signal for that, which no real disk sends
+        let its = if wrong == "the disk" { t.program([("SWARM_TEST_BLOCKS", "2048"), ("BLOOD_THREADS", "254")], ["swarm", "--namespace", "default"])? } else { t.program([])? }
+        let said = match wrong {
+            "the shared settings" => {
+                assert its.ends() == 1
+                sys.read_text("$root/out")?
+            }
+            _ => {
+                t.until_said("is running")
+                t.until_said("The project shop doesn't run")
+                assert its.stops() == 0
+                std.text.join(t.told(), "\n")
+            }
+        }
+        has_all(said, match wrong {
+            "the shared settings" => ["limits.coders: 0 isn't allowed", "it has to be 1 or more"]
+            "the branch" => ["there is no branch nowhere"]
+            "the image" => ["install jsut: not found"]
+            _ => ["${t.home.database()} couldn't be copied to ${t.home.copies()}: ", "Nothing in it has changed. Make sure that there is room for a copy"]
+        })
+        assert version(t) == "1" && (sys.names_in(t.home.copies()) ?? []).is_empty() && !store.is_in_use(t.home.database())?
+        if wrong == "the disk" { // there is room again
+            let again = t.program([])?
+            t.until_said("The database was brought from version 1 to")
+            assert again.stops() == 0
+        }
+    }? }
+}
+
+@tag("slow")
+test "Ctrl-C in the middle of a migration changes nothing" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        is_old(t, "Hello")?
+        // the copy is made, and the first statement waits until somebody else has finished
+        let other = lite.open(t.home.database())?
+        defer other.close()
+        other.script("BEGIN IMMEDIATE")?
+        let its = t.program([])?
+        for _ in 0..1000 { if (sys.names_in(t.home.copies()) ?? []).filter({ one => one.contains("-version-1") }).is_empty() { run.rests(20) } }
+        its.signals(sys.INT)
+        t.until_said("Stopping")
+        run.rests(200)
+        let done = sys.names_in(t.home.copies()) ?? []
+        other.script("ROLLBACK") ?? ()
+        let code = its.ends()
+        assert done.len() == 1 && done[0].contains("-version-1") && code == 0
+        assert !sys.read_text("$root/out")?.contains("is running") && !sys.read_text("$root/out")?.contains("was brought from")
+        assert version(t) == "1" && !store.is_in_use(t.home.database())?
+        let again = t.program([])?
+        t.until_said("The database was brought from version 1 to")
+        assert again.stops() == 0 && sys.names_in(t.home.copies())?.len() == 1
+    }? } }
+}
+
+@tag("slow")
+test "a project that can't start says how to fix it, and the swarm goes on without it" {
+    let cases: Vec<(str, str, str)> = [
+        ("Ada, role: coder", "Ada, role: juggler", "juggler"), ("branch: main", "branch: 7", "branch: 7"), ("branch: main", "branch: nowhere", "there is no branch nowhere")
+    ]
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } {
+        for (old, new, wrong) in cases {
+            std.r#test.with_temp_dir("beside") { root =>
+                let t = tests.swarms.there(root, tests.swarms.How {})?
+                let file = std.path.join(t.home.settings(), "project.yaml")
+                std.sys.write_text(file, sys.read_text(file)?.replace(old, new))?
+                let its = t.program([])?
+                t.until_said("is running")
+                t.until_said("The project shop doesn't run")
+                assert its.stops() == 0
+                has_all(std.text.join(t.told(), "\n"), ["The project shop doesn't run", wrong.clone()])
+                has_all(next_to(t).does(["projects"]), ["shop: wrong", wrong.clone()])
+                assert t.all("SELECT 1 FROM run").is_empty()
+            }?
+        }
+    } }
+}
+
+@tag("slow")
+test "[R8.1-1] namespaces share nothing" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        let other = sys.Home.new("$root/home", "other")?
+        tests.swarms.configured(other, "shop", ["ssh://git@example.com$root/project"], tests.swarms.How { lines: "branch_prefix: others/\n" })?
+        let y = next_to(t)
+        assert y.gives(["login", "scripted", "--namespace", "other"], .Some("another")).code == 0
+        assert other.sign_in("scripted")? == .Some("another") && t.home.of.sign_in("scripted")? == .Some("a \"secret\" of Ada")
+        t.serves() { =>
+            t.you("#product", "I'd like a cart")
+            t.until("SELECT 1 FROM ticket")
+        }
+        let second = tests.swarms.There { home: other.project("shop"), providers: tests.swarms.providers(other), ..t.clone() }
+        second.serves() { => second.until("SELECT 1 FROM sqlite_master") }
+        assert tests.swarms.rows(t.home.database(), "SELECT 1 FROM ticket").len() > 0
+        std.test.assert_eq_str("tickets of the other", second.one("SELECT count(*) FROM ticket"), "0")
+        assert second.all("SELECT count(*) FROM chat_message WHERE text LIKE '%cart%'") == ["0"]
+    }? } }
+}
+
+/// Starts it with each of these wrong, and with what you're told then.
+priv fn keeps_out(cases: Vec<(str, Vec<str>)>) needs { tests.swarms.Needed, tests.project.Needed } fails { std.sys.IoError, repo.Failed, sys.BadName, lite.Refused, std.Malformed } {
+    for (wrong, parts) in cases { std.r#test.with_temp_dir("beside") { root =>
+        let gates: Vec<(str, str)> = if wrong == "no suite" { [("check", "true\n"), ("verify", "true\n")] } else { [] }
+        let t = tests.swarms.there(root, tests.swarms.How { gates })?
+        let settings = std.path.join(t.home.settings(), "project.yaml")
+        let more: Vec<(str, str)> = []
+        sys.make_folders(t.home.folder())?
+        match wrong {
+            "a folder" => std.sys.write_text(settings, sys.read_text(settings)?.replace("ssh://git@example.com$root/project", "$root/project"))?
+            "only reading" => {
+                let program = std.path.join(root, "ssh/ssh")
+                let refuses = "#!/bin/sh\ncase \"$$*\" in *receive-pack*) echo 'fatal: service not enabled' >&2; exit 128 ;; esac\n"
+                std.sys.write_text(program, sys.read_text(program)?.replace("#!/bin/sh\n", refuses))?
+            }
+            "the sign-ins" => std.sys.write_text(std.path.join(t.home.of.folder(), "sign-ins.json"), "{\"scripted\": \"right")?
+            "the caches" => {
+                let file = std.path.join(t.home.settings(), "gates/gates.yaml")
+                std.sys.write_text(file, sys.read_text(file)?.replace("SCRIPTED: scripted", "$root/home: x"))?
+            }
+            "no text" => sys.write(settings, [112, 58, 32, 255, 254])?
+            "other tables" => tests.store.changed(t.home.database(), "CREATE TABLE a (b); PRAGMA user_version = 12345678")?
+            "a damaged database" => std.sys.write_text(t.home.database(), "no database at all".repeat(1000))?
+            "a newer database" => {
+                tests.store.changed(t.home.database(), "CREATE TABLE a (b); PRAGMA user_version = 77")?
+                // nothing else is looked at
+                no_jsut(t)?
+            }
+            "no suite" => sys.remove_file(std.path.join(t.home.settings(), "gates/verify"))?
+            _ => {
+                t.project.save([(".gitattributes", "*.png filter=lfs\n")], "Pictures")?
+                sys.make_folders("$root/few")?
+                for name in ["git", "sh", "cat", "env"] { if sys.which(name, std.sys.Env.vars()) is .Some(path) { sys.make_link(path, "$root/few/$name")? } }
+                more = [("PATH", "$root/ssh:$root/few")]
+            }
+        }
+        let its = t.program(more)?
+        t.until_said("is running")
+        t.until_said("for you: ")
+        assert its.stops() == 0
+        let told = std.text.join(t.told(), "\n")
+        for part in parts { std.test.assert_eq_str(wrong, if told.contains(part) { "" } else { told }, "") }
+        assert !told.contains("jsut") && tests.local.jobs("$root/docker").is_empty()
+    }? }
+}
+
+@tag("slow")
+test "[R1.1-5, R1.2-1] a remote or a sign-in that keeps a project out is told with what to do" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } {
+        keeps_out([
+            ("a folder", ["a local folder can't be a project", "Push it to a remote"])
+            ("only reading", ["you can read it, but not push", "service not enabled"])
+            ("the sign-ins", ["sign-ins.json is damaged", "Remove it"])
+            ("pictures", ["it keeps files in Git LFS", "sudo apt install git-lfs"])
+        ])?
+    } }
+}
+
+@tag("slow")
+test "[R1.1-5, R1.2-1] settings that keep a project out are told with what to do" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } {
+        keeps_out([
+            ("the caches", ["can't be a package folder, since the swarm's own", "Choose another path"])
+            ("no text", ["isn't text in UTF-8", "Correct it in"])
+            ("no suite", ["verify: there is no command for it", "gates/verify"])
+        ])?
+    } }
+}
+
+@tag("slow")
+test "[R1.1-5, R1.2-1] a database that keeps a project out is told with what to do" {
+    provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } {
+        keeps_out([
+            ("other tables", ["made with other tables", "`swarmcafe remove --namespace default`"])
+            ("a damaged database", ["ut back a copy that works", "swarm.db-wal", "swarm.db-shm"])
+            ("a newer database", ["newer version of swarm.cafe. Update swarm.cafe"])
+        ])?
+    } }
+}

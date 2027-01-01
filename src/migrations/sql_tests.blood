@@ -1,0 +1,249 @@
+/// The SQL of a migration, run on real databases.
+namespace migrations
+
+const MORE: str = """
+    CREATE INDEX note_ticket ON note (ticket);
+    CREATE UNIQUE INDEX "one-source" ON ticket (source) WHERE source IS NOT NULL;
+    CREATE VIEW epic AS SELECT * FROM ticket WHERE level = 'epic';
+    CREATE TRIGGER note_d BEFORE DELETE ON note BEGIN SELECT RAISE (ABORT, 'notes-are-kept'); END;
+
+    """
+
+priv fn base() -> str { "$SMALL$MORE" }
+
+priv fn some_rows() -> Vec<Filling> {
+    [
+        Filling { table: "ticket", columns: ["id", "level", "source", "step"], rows: [[.Int(1), .Text("epic"), .Text("SHOP-1"), .Int(7)], [.Int(2), .Text("task"), .Null, .Null]] }
+        Filling { table: "step", columns: ["id", "ticket"], rows: [[.Int(7), .Int(1)]] }
+        Filling { table: "note", columns: ["id", "ticket", "role", "text"], rows: [[.Int(3), .Int(2), .Text("coder"), .Text("a; b")]] }
+    ]
+}
+
+priv fn with_a_size() -> (str, str) { ("role TEXT NOT NULL,", "role TEXT NOT NULL,\n  size TEXT NOT NULL CHECK (size <> ''),") }
+
+priv fn as_wish() -> Vec<(str, str)> { [("CREATE TABLE ticket", "CREATE TABLE wish"), ("ticket (id)", "wish (id)"), ("FROM ticket", "FROM wish"), ("ON ticket", "ON wish")] }
+
+priv fn in_another_order() -> (str, str) {
+    ("id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES ticket (id)", "ticket INTEGER NOT NULL REFERENCES ticket (id), id INTEGER PRIMARY KEY")
+}
+
+const AN_EXAMPLE: str = "CREATE TABLE example (id INTEGER PRIMARY KEY, note INTEGER REFERENCES note (id)) STRICT;CREATE INDEX example_note ON example (note);"
+
+priv fn all_at_once() -> (str, Vec<Operation>) {
+    let changes: Vec<(str, str)> = [in_another_order(), with_a_size(), LIST.clone(), ("source", "origin")]
+    changes.append_move(as_wish())
+    ("${changed(base(), changes)}$AN_EXAMPLE", [
+        .AddTable("example"), .AddColumn("note", "size", .Some(.Text("it's"))), .Rename("ticket", .None, "wish"), .Rename("wish", .Some("source"), "origin")
+        .Rebuild("step"), .Loosen("wish", "level")
+    ])
+}
+
+/// Whether the database is as if it had been made with this schema, and in order.
+priv fn is_as(db: lite.Db, schema: str) -> bool needs { lite.Sqlite } fails { lite.Refused, Refused } {
+    is_same(store.shape(db)?, shape_of(schema)?) && said(db, "PRAGMA foreign_key_check")?.is_empty() && said(db, "PRAGMA integrity_check")? == ["ok"]
+}
+
+@tag("slow")
+test "every operation gives the schema of a new database" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = base()
+        let cases: Vec<(str, Vec<Operation>)> = [
+            (old.clone(), []), ("$old$AN_EXAMPLE", [.AddTable("example")])
+            (changed(old, [with_a_size()]), [.AddColumn("note", "size", .Some(.Text("it's")))])
+            (changed(old, [("source", "origin")]), [.Rename("ticket", .Some("source"), "origin")])
+            (changed(old, as_wish()), [.Rename("ticket", .None, "wish")]), (changed(old, [in_another_order()]), [.Rebuild("step")])
+            (changed(old, [LIST.clone()]), [.Loosen("ticket", "level")]), all_at_once()
+        ]
+        for one in cases {
+            let db = migrated(old, one.0, one.1, some_rows())?
+            defer db.close()
+            assert is_as(db, one.0)?
+        }
+    }
+}
+
+@tag("slow")
+test "our own schema is rebuilt" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = our_schema()?
+        let new = changed(old, [("  source TEXT, -- the", "  origin TEXT, -- the"), ("OR source IS NULL", "OR origin IS NULL")])
+        let db = migrated(old, new, [.Rename("ticket", .Some("source"), "origin")], [])?
+        defer db.close()
+        assert is_as(db, new)?
+    }
+}
+
+test "the script leaves the transaction to its caller" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (new, operations) = all_at_once()
+        let words = store.tokens(script(plan(base(), new, operations)?, base(), new)?)
+        assert !words.contains("COMMIT") && !words.contains("PRAGMA") && !words.contains("IMMEDIATE")
+        let same = script(plan(base(), base(), [])?, base(), base())?
+        assert store.tokens(same).filter({ one => one == "CREATE" }).len() == 2 // the view and the trigger
+    }
+}
+
+test "all values stay" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE thing (id INTEGER PRIMARY KEY, t TEXT, i INTEGER, r REAL, b BLOB, a ANY, self INTEGER REFERENCES thing (id)) STRICT;"
+        let new = changed(old, [("t TEXT, i INTEGER", "i INTEGER, added TEXT, t TEXT")])
+        let least = -9223372036854775807 - 1
+        let rows: Vec<Vec<lite.Val>> = [
+            [.Int(1), .Null, .Null, .Null, .Null, .Null, .Int(1)], [.Int(least), .Null, .Null, .Null, .Null, .Null, .Int(9223372036854775807)]
+            [.Int(9223372036854775807), .Null, .Null, .Null, .Null, .Null, .Int(1)], [.Int(70), .Null, .Null, .Null, .Bytes([]), .Null, .Null]
+            [.Int(71), .Null, .Null, .Null, .Bytes([0, 255]), .Bytes([49]), .Null]
+        ]
+        for text in ["", "\0", "a\0b", "'", "\"", "a\r\nb", "😀", "\u{feff}", "1e5", "x".repeat(5000)] {
+            rows.push([.Int(100 + rows.len().to_i64()), .Text(text.clone()), .Null, .Null, .Null, .Text(text.clone()), .Null])
+        }
+        for number in [0i64, -1, 9223372036854775807, least, 9007199254740993] {
+            rows.push([.Int(100 + rows.len().to_i64()), .Null, .Int(number), .Null, .Null, .Int(number), .Null])
+        }
+        for real in [-0.0f64, 0.1, 1e308, 5e-324, 1.0 / 0.0, -1.0 / 0.0] {
+            rows.push([.Int(100 + rows.len().to_i64()), .Null, .Null, .Real(real), .Null, .Real(real), .Null])
+        }
+        let count = rows.len()
+        let all: Vec<Filling> = [Filling { table: "thing", columns: ["id", "t", "i", "r", "b", "a", "self"], rows }]
+        let each = "SELECT * FROM (SELECT ${std.text.join(["$name, typeof($name)" for name in ["id", "t", "i", "r", "b", "a", "self", "hex(t)"]], ", ")} FROM thing ORDER BY id)"
+        let before = filled(old, all)?
+        defer before.close()
+        let after = migrated(old, new, [.AddColumn("thing", "added", .Some(.Null)), .Rebuild("thing")], all)?
+        defer after.close()
+        assert said(before, each)?.len() == count
+        assert said(after, each)? == said(before, each)?
+        assert said(after, "SELECT count(*) FROM thing WHERE added IS NOT NULL")? == ["0"]
+    }
+}
+
+@tag("slow")
+test "a new column has its start in every row" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let cases: Vec<(str, Value, lite.Val)> = [
+            ("TEXT", .Text("it's; -- no comment"), .Text("it's; -- no comment")), ("TEXT", .Text(""), .Text("")), ("TEXT", .Text("a\0b\r\n"), .Text("a\0b\r\n"))
+            ("TEXT", .Text("1"), .Text("1")), ("INTEGER", .Int(-9223372036854775807 - 1), .Int(-9223372036854775807 - 1)), ("REAL", .Int(1), .Real(1.0))
+            ("REAL", .Real(1e308), .Real(1e308)), ("REAL", .Real(0.1), .Real(0.1)), ("TEXT", .Null, .Null)
+        ]
+        for one in cases {
+            let new = changed(base(), [("role TEXT NOT NULL,", "role TEXT NOT NULL,\n  size ${one.0},")])
+            let db = migrated(base(), new, [.AddColumn("note", "size", .Some(one.1.clone()))], some_rows())?
+            defer db.close()
+            let found = db.rows("SELECT size FROM note", [])?
+            assert found.len() == 1 && found[0].values[0] == one.2
+        }
+    }
+}
+
+/// What SQLite says about a statement that it refuses.
+fn refused_by(db: lite.Db, sql: str) -> str needs { lite.Sqlite } {
+    db.script(sql) catch { lite.Refused { why, .. } => return why }
+    "it was done"
+}
+
+test "circular references survive a rebuild" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let db = migrated(base(), changed(base(), [LIST.clone(), in_another_order()]), [.Loosen("ticket", "level"), .Rebuild("step")], some_rows())?
+        defer db.close()
+        assert said(db, "PRAGMA foreign_key_check")?.is_empty()
+        assert said(db, "SELECT t.step, s.ticket FROM ticket t JOIN step s ON s.id = t.step")? == ["7, 1"]
+        assert refused_by(db, "DELETE FROM step;").contains("FOREIGN KEY")
+    }
+}
+
+test "a table that refers to a renamed one follows" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let db = migrated(base(), changed(base(), as_wish()), [.Rename("ticket", .None, "wish")], some_rows())?
+        defer db.close()
+        assert said(db, "SELECT \"table\" FROM pragma_foreign_key_list('note')")? == ["wish"]
+        assert said(db, "SELECT w.level FROM note n JOIN wish w ON w.id = n.ticket")? == ["task"]
+    }
+}
+
+test "tables can swap their names" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT) STRICT;CREATE TABLE b (id INTEGER PRIMARY KEY, y TEXT) STRICT;"
+        let new = changed(old, [("TABLE a", "TABLE c"), ("TABLE b", "TABLE a"), ("TABLE c", "TABLE b")])
+        let db = migrated(old, new, [.Rename("a", .None, "b"), .Rename("b", .None, "a")], [
+            Filling { table: "a", columns: ["x"], rows: [[.Text("one")]] }, Filling { table: "b", columns: ["y"], rows: [[.Text("two")]] }
+        ])?
+        defer db.close()
+        assert said(db, "SELECT b.x, a.y FROM a, b")? == ["one, two"] && is_as(db, new)?
+    }
+}
+
+test "columns can swap their names under the same text" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE a (id INTEGER PRIMARY KEY, one TEXT, two TEXT) STRICT;"
+        let swap: Vec<Operation> = [.Rename("a", .Some("one"), "two"), .Rename("a", .Some("two"), "one"), .Rebuild("a")]
+        let db = migrated(old, old, swap, [Filling { table: "a", columns: ["one", "two"], rows: [[.Text("first"), .Text("second")]] }])?
+        defer db.close()
+        assert said(db, "SELECT one, two FROM a")? == ["second, first"] && is_as(db, old)?
+    }
+}
+
+test "a table that refers to a reused name is made anew" {
+    provide { std.sys.Host, lite.Sqlite } {
+        assert script(plan(REUSED, REUSED_NEW, reuses())?, REUSED, REUSED_NEW)?.contains("INSERT INTO \"new c\"")
+        let db = migrated(REUSED, REUSED_NEW, reuses(), [
+            Filling { table: "a", columns: ["id"], rows: [[.Int(1)]] }, Filling { table: "c", columns: ["id", "a"], rows: [[.Int(2), .Null]] }
+        ])?
+        defer db.close()
+        assert said(db, "SELECT b.id, c.id, c.a FROM b, c")? == ["1, 2, NULL"] && is_as(db, REUSED_NEW)?
+    }
+}
+
+test "tables without a key keep their rowid" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let old = "CREATE TABLE seen (rowid TEXT, until INTEGER) STRICT;CREATE TABLE named (name TEXT PRIMARY KEY, until INTEGER) STRICT;"
+        let new = changed(old, [("until INTEGER", "until INTEGER, more TEXT")])
+        let db = migrated(old, new, [.AddColumn("seen", "more", .Some(.Null)), .AddColumn("named", "more", .Some(.Null))], [
+            Filling { table: "seen", columns: ["_rowid_", "rowid", "until"], rows: [[.Int(5), .Text("x"), .Int(1)], [.Int(2), .Text("y"), .Int(1)]] }
+            Filling { table: "named", columns: ["rowid", "name"], rows: [[.Int(9), .Text("a")], [.Int(4), .Text("b")]] }
+        ])?
+        defer db.close()
+        assert said(db, "SELECT _rowid_, rowid FROM seen ORDER BY _rowid_")? == ["2, y", "5, x"]
+        assert said(db, "SELECT rowid, name FROM named ORDER BY rowid")? == ["4, b", "9, a"]
+    }
+}
+
+test "triggers dont see the migration" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let never = ""
+        for table in ["ticket", "note", "step"] {
+            for what in ["INSERT", "DELETE", "UPDATE"] { never.push("CREATE TRIGGER ${table}_$what BEFORE $what ON $table BEGIN SELECT RAISE (ABORT, 'never'); END;") }
+        }
+        let db = migrated("${base()}$never", "${changed(base(), [LIST.clone()])}$never", [.Loosen("ticket", "level")], some_rows())?
+        defer db.close()
+        assert said(db, "SELECT count(*) FROM ticket")? == ["2"]
+        assert refused_by(db, "DELETE FROM ticket;") == "never"
+    }
+}
+
+test "indexes follow the new schema" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let more = changed(base(), [
+            ("note_ticket ON note (ticket)", "note_ticket ON note (ticket, role)"), ("CREATE UNIQUE INDEX \"one-source\" ON ticket (source) WHERE source IS NOT NULL;", "")
+        ])
+        let moved = changed(base(), [("note_ticket ON note (ticket)", "note_ticket ON step (ticket)"), LIST.clone()])
+        let cases: Vec<(str, Vec<Operation>)> = [("${more}CREATE INDEX step_ticket ON step (ticket);", []), (moved, [.Loosen("ticket", "level")])]
+        for one in cases {
+            let db = migrated(base(), one.0, one.1, some_rows())?
+            defer db.close()
+            assert is_as(db, one.0)?
+        }
+    }
+}
+
+test "the search index stays unless its definition changes" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let search = "CREATE VIRTUAL TABLE search USING fts5 (text);"
+        let rows = some_rows()
+        rows.push(Filling { table: "search", columns: ["rowid", "text"], rows: [[.Int(3), .Text("a word")]] })
+        for one in [(search.clone(), "3"), ("CREATE VIRTUAL TABLE search USING fts5 (title, text);", "")] {
+            let new = "${changed(base(), [LIST.clone()])}${one.0}"
+            let db = migrated("${base()}$search", new, [.Loosen("ticket", "level")], rows)?
+            defer db.close()
+            assert std.text.join(said(db, "SELECT rowid FROM search WHERE search MATCH 'word'")?, ", ") == one.1
+            assert is_same(store.shape(db)?, shape_of(new)?)
+        }
+    }
+}

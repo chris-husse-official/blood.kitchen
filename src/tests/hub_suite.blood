@@ -1,0 +1,262 @@
+/// What every connector for merge requests has to pass. The tests of each provide it, and `People` of its own.
+namespace tests.hub_suite
+
+pub const SHOP: str = "shop" // the repository, as the project calls it
+pub const EPIC: i64 = 1
+pub const MAIN: str = "main"
+
+/// How a test plays the people who use the service.
+pub service People {
+    /// Whoever comments and approves, as the service calls them.
+    fn colleague() -> str
+    fn comment(epic: i64, author: str, text: str) -> () fails { hub.Failed, lite.Refused }
+    fn approve(epic: i64, commit: str) -> () fails { hub.Failed, lite.Refused }
+    /// Those of epics that are open.
+    fn number_of_requests() -> u64 fails { lite.Refused }
+    /// That its merge request is about now.
+    fn commit(epic: i64) -> str fails { lite.Refused }
+    /// What is asked for news. Everything that has happened is noticed before.
+    fn look() -> () fails { hub.Failed, lite.Refused }
+}
+
+// ---- the project's repository ---------------------------------------------------------------------------------------
+
+pub fn first() -> str needs { tests.hub_git.Git } { made([("README.md", "A shop\n")], [], "A change") }
+
+/// Before each test.
+pub fn begin() needs { tests.hub_git.Git } { tests.hub_git.Git.set(SHOP, MAIN, .Some(first())) }
+
+pub fn made(files: Vec<(str, str)>, parents: Vec<str>, message: str) -> str needs { tests.hub_git.Git } {
+    tests.hub_git.Git.commit(SHOP, files, parents, message)
+}
+
+pub fn main_at() -> str needs { tests.hub_git.Git } { tests.hub_git.at(SHOP, MAIN) ?? "" }
+
+/// Of main, the first one first.
+pub fn versions() -> Vec<str> needs { tests.hub_git.Git } {
+    let out: Vec<str> = [main_at()]
+    while tests.hub_git.Git.commit_of(SHOP, out[out.len() - 1]) is .Some(commit) {
+        if commit.parents.is_empty() { break }
+        out.push(commit.parents[0].clone())
+    }
+    out.reverse()
+    out
+}
+
+pub fn tree(commit: str) -> str needs { tests.hub_git.Git } {
+    if tests.hub_git.Git.commit_of(SHOP, commit) is .Some(there) { there.tree.clone() } else { "" }
+}
+
+/// What a remote does: main only moves from `base`, and again it changes nothing.
+pub fn land(repository: str, commit: str, base: str) -> Option<hub.NotMoved> needs { tests.hub_git.Git } {
+    let now = tests.hub_git.at(repository, MAIN) ?? ""
+    if now == base {
+        tests.hub_git.Git.set(repository, MAIN, .Some(commit.clone()))
+        return .None
+    }
+    if tests.hub_git.contains(repository, now, commit) { .None } else { .Some(hub.NotMoved { why: "main isn't at $base any more" }) }
+}
+
+/// What the swarm has built and tested for the epic, on the first main.
+pub fn work(epic: i64) -> str needs { tests.hub_git.Git } { made([("epic-$epic.txt", "done\n")], [first()], "Epic $epic") }
+
+/// The same with a fix, still as one commit.
+pub fn fixed(epic: i64) -> str needs { tests.hub_git.Git } { made([("epic-$epic.txt", "done and fixed\n")], [first()], "Epic $epic") }
+
+// ---- the swarm ------------------------------------------------------------------------------------------------------
+
+/// The same again gives the same.
+pub fn open(epic: i64) -> str needs { hub.MergeRequests, tests.hub_git.Git } fails { hub.Failed, lite.Refused } { open_with(epic, work(epic))? }
+
+pub fn open_with(epic: i64, commit: str) -> str needs { hub.MergeRequests, tests.hub_git.Git } fails { hub.Failed, lite.Refused } {
+    let given = hub.Opening { title: "An epic", text: "What it's for", commit: commit.clone(), base: first() }
+    hub.MergeRequests.open(SHOP, "epic-$epic-visit-5-open", epic, given)?
+}
+
+pub fn merge() -> hub.Merge needs { hub.MergeRequests, tests.hub_git.Git } fails { hub.Failed, lite.Refused } {
+    hub.MergeRequests.merge(SHOP, "epic-1-visit-8-merge", EPIC, work(EPIC), first())?
+}
+
+/// Once everything that has happened was noticed.
+pub fn listen(after: i64) -> Vec<hub.News> needs { hub.MergeRequests, People } fails { hub.Failed, lite.Refused } {
+    People.look()?
+    let out: Vec<hub.News> = []
+    for source in hub.MergeRequests.sources() { out.append_move(hub.MergeRequests.listen(source, after)?) }
+    out
+}
+
+/// What it's about alone. Nobody promises to know what a merged branch was.
+pub fn news() -> Vec<hub.What> needs { hub.MergeRequests, People } fails { hub.Failed, lite.Refused } {
+    [without_head(one.what) for one in listen(0)?]
+}
+
+pub fn without_head(what: hub.What) -> hub.What {
+    if what is .Merged { commit, by, .. } { .Merged { commit: commit.clone(), by: by.clone(), head: .None } } else { what.clone() }
+}
+
+pub fn said(author: str, text: str) -> hub.What { .Comment(.{ author: author.clone(), text: text.clone() }) }
+
+pub fn merged_as(commit: str, by: Option<str>) -> hub.What { .Merged { commit: commit.clone(), by: by.clone(), head: .None } }
+
+// ---- the tests ------------------------------------------------------------------------------------------------------
+
+/// The one with this name. Whoever provides the services can't be given a function that needs them.
+pub fn run(name: str) needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    match name {
+        "opening twice is one request" => opening_twice_is_one_request()?
+        "opening with the same id updates it" => opening_with_the_same_id_updates_it()?
+        "merging twice is one merge" => merging_twice_is_one_merge()?
+        "a merge that main has already is noted once" => a_merge_that_main_has_already_is_noted_once()?
+        "it doesnt merge onto another main" => it_doesnt_merge_onto_another_main()?
+        "listen goes on where it stopped" => listen_goes_on_where_it_stopped()?
+        "news says which epic its about" => news_says_which_epic_its_about()?
+        "a reply is there once and is no news" => a_reply_is_there_once_and_is_no_news()?
+        "what was never opened cant be merged" => what_was_never_opened_cant_be_merged()?
+        "landed says what main became" => landed_says_what_main_became()?
+        "closing twice is closing once" => closing_twice_is_closing_once()?
+        "a draft is no epics request" => a_draft_is_no_epics_request()?
+        "without a check there is none" => without_a_check_there_is_none()?
+        "nothing is required by default" => nothing_is_required_by_default()?
+        "no approvals can be renewed" => no_approvals_can_be_renewed()?
+        _ => { assert name == "one of the tests" }
+    }
+}
+
+priv fn opening_twice_is_one_request() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let number = open(EPIC)?
+    assert open(EPIC)? == number // again, after a crash
+    let given = hub.Opening { title: "An epic", text: "What it's for", commit: fixed(EPIC), base: first() }
+    assert hub.MergeRequests.open(SHOP, "epic-1-visit-9-open", EPIC, given)? == number // it's updated
+    assert People.number_of_requests()? == 1
+    assert open(2)? != number && People.number_of_requests()? == 2
+}
+
+/// The CI agent has fixed something in the same visit.
+priv fn opening_with_the_same_id_updates_it() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let number = open(EPIC)?
+    assert People.commit(EPIC)? == work(EPIC)
+    assert open_with(EPIC, fixed(EPIC))? == number
+    assert People.commit(EPIC)? == fixed(EPIC) && People.number_of_requests()? == 1
+}
+
+priv fn merging_twice_is_one_merge() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    let merged = merge()?
+    assert merged == .As(main_at()) && merge()? == merged
+    let there = versions()
+    assert there.len() == 2 && there[0] == first() && tree(there[1]) == tree(work(EPIC))
+    assert news()? == [merged_as(there[1], .None)]
+}
+
+/// The swarm was killed during it.
+priv fn a_merge_that_main_has_already_is_noted_once() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    assert land(SHOP, work(EPIC), first()) == .None
+    for _ in 0..2 { hub.MergeRequests.merged(SHOP, "epic-1-visit-8-merge", EPIC, work(EPIC))? }
+    assert news()? == [merged_as(work(EPIC), .None)]
+    assert merge()? == .As(work(EPIC))
+    assert versions() == [first(), work(EPIC)] && news()?.len() == 1
+}
+
+priv fn it_doesnt_merge_onto_another_main() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    let yours = made([("yours.txt", "yours\n")], [first()], "A change")
+    tests.hub_git.Git.set(SHOP, MAIN, .Some(yours.clone()))
+    assert merge()? is .Blocked { why, .. } && why.contains(first())
+    assert main_at() == yours && news()? == []
+    // what was blocked isn't remembered as done
+    let again = made([("epic-1.txt", "done\n")], [yours.clone()], "A change")
+    let given = hub.Opening { title: "An epic", text: "What it's for", commit: again.clone(), base: yours.clone() }
+    let _ = hub.MergeRequests.open(SHOP, "epic-1-visit-9-open", EPIC, given)?
+    let merged = hub.MergeRequests.merge(SHOP, "epic-1-visit-10-merge", EPIC, again, yours)?
+    assert merged == .As(main_at()) && tree(main_at()) == tree(again)
+}
+
+priv fn listen_goes_on_where_it_stopped() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    People.comment(EPIC, "bob", "Why cents?")?
+    People.approve(EPIC, work(EPIC))?
+    let two = listen(0)?
+    assert two.len() == 2 && two[0].epic == EPIC && two[0].what == said(People.colleague(), "Why cents?") && two[0].repository == SHOP
+    let needed = hub.MergeRequests.needs(SHOP)?.approvals > 0
+    assert two[1].epic == EPIC && two[1].what == .Approvals(.{ commit: work(EPIC), ok: true, needed })
+    let second = two[1].number
+    assert listen(two[0].number)? == [two[1].clone()] && listen(second)? == []
+    People.comment(EPIC, "bob", "And why now?")?
+    assert [one.what.clone() for one in listen(second)?] == [said(People.colleague(), "And why now?")]
+}
+
+priv fn news_says_which_epic_its_about() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    let _ = open(2)?
+    People.comment(2, "bob", "Why cents?")?
+    People.comment(EPIC, "bob", "Why now?")?
+    let found = [(one.epic, one.what.clone()) for one in listen(0)?]
+    assert found.len() == 2 && found.contains((2, said(People.colleague(), "Why cents?"))) && found.contains((EPIC, said(People.colleague(), "Why now?")))
+}
+
+priv fn a_reply_is_there_once_and_is_no_news() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    People.comment(EPIC, "bob", "Why cents?")?
+    let before = listen(0)?
+    assert before.len() == 1
+    for _ in 0..2 { hub.MergeRequests.reply(SHOP, "reply-1", EPIC, before[0].number, "They don't get rounded")? }
+    assert listen(0)? == before
+}
+
+priv fn what_was_never_opened_cant_be_merged() needs { hub.MergeRequests, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let opened = try { let _ = merge()?; true } catch {
+        hub.Failed.NeverOpened { why } => !why.contains("epic 1")
+        _ => ?
+    }
+    assert !opened && main_at() == first()
+}
+
+priv fn landed_says_what_main_became() needs { hub.MergeRequests, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    assert hub.MergeRequests.landed(SHOP, EPIC)? == .None
+    let _ = open(EPIC)?
+    assert hub.MergeRequests.landed(SHOP, EPIC)? == .None
+    assert merge()? == .As(main_at()) && hub.MergeRequests.landed(SHOP, EPIC)? == .Some(main_at())
+}
+
+priv fn closing_twice_is_closing_once() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    hub.MergeRequests.close(SHOP, EPIC)? // it was cancelled before it had one
+    let number = open(EPIC)?
+    for _ in 0..2 { hub.MergeRequests.close(SHOP, EPIC)? }
+    assert People.number_of_requests()? == 0 && listen(0)? == [] // we did it ourselves
+    assert main_at() == first()
+    assert open(EPIC)? == number && People.number_of_requests()? == 1 // the same one again
+}
+
+priv fn a_draft_is_no_epics_request() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    let title = "Not for merging: a task"
+    assert hub.MergeRequests.drafts(SHOP)? == []
+    let number = hub.MergeRequests.draft(SHOP, "task-12-visit-3-draft", 12, title, work(12))?
+    assert hub.MergeRequests.draft(SHOP, "task-12-visit-5-draft", 12, title, fixed(12))? == number
+    assert People.number_of_requests()? == 1 && hub.MergeRequests.drafts(SHOP)? == [12]
+    for _ in 0..2 {
+        hub.MergeRequests.end_draft(SHOP, 12)?
+        assert hub.MergeRequests.drafts(SHOP)? == []
+    }
+    assert listen(0)? == [] && main_at() == first() && People.number_of_requests()? == 1
+}
+
+priv fn without_a_check_there_is_none() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    People.look()?
+    let checks = hub.MergeRequests.checks(SHOP, work(EPIC))?
+    assert checks.commit == work(EPIC) && checks.state == .None && checks.failed == []
+    assert hub.MergeRequests.log(SHOP, work(EPIC))? == ""
+}
+
+priv fn nothing_is_required_by_default() needs { hub.MergeRequests, std.r#test.Asserts } fails { hub.Failed } {
+    let needs_ = hub.MergeRequests.needs(SHOP)?
+    assert needs_.approvals == 0 && needs_.checks == [] && !needs_.up_to_date && needs_.known && needs_.methods.contains(.Rebase)
+}
+
+priv fn no_approvals_can_be_renewed() needs { hub.MergeRequests, People, tests.hub_git.Git, std.r#test.Asserts } fails { hub.Failed, lite.Refused } {
+    let _ = open(EPIC)?
+    hub.MergeRequests.renew_approvals(SHOP, EPIC, "CI has fixed something")?
+    assert listen(0)? == []
+}

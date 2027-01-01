@@ -1,0 +1,358 @@
+/// Whether the old rules guarantee a new one, for what CQL can't state.
+///
+/// SQLite tries every combination of the values that matter: those that the rules name, NULL, and one that no rule names.
+/// That's a proof only while a rule compares columns with fixed values, because then all other values are alike. A rule
+/// that does anything else has to be the same as before.
+namespace migrations
+
+const MOST: u64 = 1_000_000 // combinations
+
+@derive(Eq, Show)
+pub enum Found {
+    /// The number of combinations that were tried. 0: an old rule already says it.
+    Holds(u64)
+    /// Part of a row that could be there, with the new names.
+    Broken(Vec<(str, lite.Val)>)
+    /// Why it can't be tried.
+    Unknown(str)
+}
+
+/// Whether every old row meets this rule of the new table, by the old rules and the constants.
+pub fn guaranteed(rule: str, change: Change, old: Table) -> Found needs { lite.Sqlite } {
+    let s = Search.of(change, old)
+    let text = same_names(rule, s.new)
+    for one in old.rules { if same_names(one.text, s.old) == text { return .Holds(0) } }
+    let wanted = tried(rule, s.new) catch { Other { why } => return .Unknown(why) }
+    s.look([wanted.clone()], "(${wanted.sql}) IS FALSE") // NULL counts as met, as in a CHECK
+}
+
+/// Whether two old rows can never have the same values in this index of the new table: an old index over some of its
+/// columns covers all rows that it covers. A primary key counts as an index.
+pub fn still_unique(unique: Unique, change: Change, old: Table) -> Found needs { lite.Sqlite } {
+    let s = Search.of(change, old)
+    if change.never(unique.columns) { return .Holds(1) } // NULL is never the same as NULL
+    let over = [s.called(column) for column in unique.columns]
+    let known: Vec<str> = []
+    let olds = [(one.columns.clone(), one.where_.clone()) for one in old.unique]
+    olds.push((old.key.clone(), .None))
+    for (columns, where_) in olds {
+        if columns.is_empty() || columns.any({ column => !over.contains(s.old.get(std.text.ascii_lower_str(column)) ?? "") }) { continue }
+        if where_ is .Some(condition) { known.push(condition.clone()) } else { return .Holds(0) }
+    }
+    // without an old index, no row may be covered
+    let wanted = Tried { sql: "TRUE", values: Map.new() }
+    if unique.where_ is .Some(condition) {
+        let text = same_names(condition, s.new)
+        for one in known { if same_names(one, s.old) == text { return .Holds(0) } }
+        wanted = tried(condition, s.new) catch { Other { why } => return .Unknown(why) }
+    }
+    let found = s.look([wanted.clone()], "(${wanted.sql}) IS TRUE")
+    for one in known {
+        if found is .Holds(_) { break }
+        let its = tried(one, s.old) catch {
+            Other { why } => {
+                found = .Unknown("the old index can't be compared: $why")
+                continue
+            }
+        }
+        found = s.look([wanted.clone(), its.clone()], "(${wanted.sql}) IS TRUE AND (${its.sql}) IS NOT TRUE")
+    }
+    found
+}
+
+// ---- names ----------------------------------------------------------------------------------------------------------
+
+/// A column that a search can set.
+struct Settable { type_: str, required: bool, collation: str, constant: Option<Value> }
+
+/// What the columns are called in a search: the same for an old column and the new one that has its values.
+struct Search {
+    table: Table
+    columns: Map<str, Settable> = Map.new()
+    /// By the names of the old columns in small letters, and by those of the new ones.
+    old: Map<str, str> = Map.new()
+    new: Map<str, str> = Map.new()
+    /// The new names, for people.
+    said: Map<str, str> = Map.new()
+}
+
+fn Search.of(change: Change, old: Table) -> Search {
+    let s = Search { table: old.clone() }
+    for i in 0..old.columns.len() {
+        let column = old.columns[i]
+        let name = "${if column.generated { "calculated" } else { "old" }}$i"
+        if !column.generated { s.columns.insert(name.clone(), settable(column, .None)) }
+        s.old.insert(std.text.ascii_lower_str(column.name), name)
+    }
+    for i in 0..change.new.columns.len() {
+        let column = change.new.columns[i]
+        let name = "new$i"
+        match change.columns.lookup(column.name) {
+            .Some(.Old(before)) => { name = s.old.get(std.text.ascii_lower_str(before)) ?? name }
+            .Some(.Constant(value)) => { s.columns.insert(name.clone(), settable(column, .Some(value))) }
+            .None => {}
+        }
+        s.new.insert(std.text.ascii_lower_str(column.name), name.clone())
+        s.said.insert(name, column.name.clone())
+    }
+    for column in change.new.columns { // one with the same formula has the same values
+        let .Some(formula) = column.formula else { continue }
+        for before in old.columns {
+            let .Some(its) = before.formula else { continue }
+            if column.type_ == before.type_ && same_names(formula, s.new) == same_names(its, s.old) {
+                s.new.insert(std.text.ascii_lower_str(column.name), s.old.get(std.text.ascii_lower_str(before.name)) ?? "")
+            }
+        }
+    }
+    s
+}
+
+priv fn settable(column: Column, constant: Option<Value>) -> Settable {
+    Settable { type_: column.type_.clone(), required: column.required, collation: column.collation.clone() ?? "BINARY", constant: constant.clone() }
+}
+
+/// The name in the search of a new column.
+fn Search.called(s: Search, column: str) -> str { s.new.get(std.text.ascii_lower_str(column)) ?? "" }
+
+/// The text of a rule in these names, so that two that mean the same columns are equal.
+priv fn same_names(sql: str, names: Map<str, str>) -> str {
+    let out: Vec<str> = []
+    for token in store.tokens(sql) {
+        let first = token.byte(0)
+        if first == '\'' {
+            out.push(token.clone())
+        } else if names.lookup(std.text.ascii_lower_str(store.name_in(token))) is .Some(name) {
+            out.push("<$name>")
+        } else {
+            out.push(if first == '"' || first == '`' || first == '[' { token.clone() } else { std.text.ascii_upper_str(token) })
+        }
+    }
+    store.joined(out)
+}
+
+// ---- reading a rule -------------------------------------------------------------------------------------------------
+
+/// The rule does something else than comparing columns with fixed values.
+struct Other { why: str }
+
+/// A rule that can be tried: its SQL in the names of the search, and what each column is compared with.
+struct Tried { sql: str, values: Map<str, Set<str>> }
+
+const EQUAL: Vec<str> = ["=", "==", "<>", "!=", "IS"]
+const KEYWORDS: Vec<str> = ["AND", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "END", "IS", "IN", "NULL"]
+
+priv fn tried(sql: str, names: Map<str, str>) -> Tried fails { Other } {
+    let words = store.tokens(sql)
+    let r = Reader { names: names.clone(), written: words.clone(), words }
+    r.either()?
+    if r.at < r.words.len() { r.other()? }
+    Tried { sql: std.text.join(r.words, " "), values: r.values.clone() }
+}
+
+/// Goes through a rule once. Each function takes what it's named after, with the precedence that SQLite gives it, and
+/// refuses everything that isn't a comparison with a fixed value, or something between such comparisons.
+struct Reader { names: Map<str, str>, written: Vec<str>, words: Vec<str>, at: u64 = 0, values: Map<str, Set<str>> = Map.new() }
+
+fn Reader.other(r: Reader) fails { Other } {
+    let start = if r.at > 3 { r.at - 3 } else { 0 }
+    let near = store.joined(r.written[start..std.num.min(r.at + 3, r.written.len())])
+    fail Other { why: "`${store.joined(r.written)}` does more than compare columns with fixed values, near `$near`" }
+}
+
+fn Reader.next(r: Reader) -> str { if r.at < r.words.len() { std.text.ascii_upper_str(r.words[r.at]) } else { "" } }
+
+fn Reader.take(mut r: Reader, word: str) -> bool {
+    if r.next() != word { return false }
+    r.at += 1
+    true
+}
+
+fn Reader.need(mut r: Reader, word: str) fails { Other } { if !r.take(word) { r.other()? } }
+
+fn Reader.either(mut r: Reader) fails { Other } {
+    r.all()?
+    while r.take("OR") { r.all()? }
+}
+
+fn Reader.all(mut r: Reader) fails { Other } {
+    r.negated()?
+    while r.take("AND") { r.negated()? }
+}
+
+fn Reader.negated(mut r: Reader) fails { Other } {
+    while r.take("NOT") {}
+    if r.column() is .Some(column) { return r.compared(column)? }
+    r.sum()?
+    while EQUAL.contains(r.next()) {
+        if r.take("IS") { r.take("NOT") } else { r.at += 1 }
+        r.sum()?
+    }
+}
+
+/// What comes after a column. Whatever stands behind the fixed value is up to the caller, who refuses all that would
+/// bind to it.
+fn Reader.compared(mut r: Reader, column: str) fails { Other } {
+    if r.take("IS") {
+        r.take("NOT")
+        return r.fixed(.Some(column.clone()))?
+    }
+    if EQUAL.contains(r.next()) {
+        r.at += 1
+        return r.fixed(.Some(column.clone()))?
+    }
+    r.take("NOT")
+    r.need("IN")?
+    r.need("(")?
+    r.fixed(.Some(column.clone()))?
+    while r.take(",") { r.fixed(.Some(column.clone()))? }
+    r.need(")")?
+}
+
+fn Reader.sum(mut r: Reader) fails { Other } {
+    r.part()?
+    while r.take("+") { r.part()? }
+}
+
+fn Reader.part(mut r: Reader) fails { Other } {
+    if r.take("(") {
+        r.either()?
+        return r.need(")")?
+    }
+    if !r.take("CASE") { return r.fixed(.None)? }
+    let column = r.column()
+    r.need("WHEN")?
+    r.at -= 1
+    while r.take("WHEN") {
+        if column.is_some() { r.fixed(column)? } else { r.either()? }
+        r.need("THEN")?
+        r.either()?
+    }
+    if r.take("ELSE") { r.either()? }
+    r.need("END")?
+}
+
+/// Takes a column when there is one, and puts its name in the search there.
+fn Reader.column(mut r: Reader) -> Option<str> {
+    let next = r.next()
+    if next == "" || KEYWORDS.contains(next) || next.byte(0) == '\'' { return .None }
+    let name = r.names.lookup(std.text.ascii_lower_str(store.name_in(r.words[r.at])))?
+    r.words[r.at] = "$name.value"
+    r.at += 1
+    if !r.values.contains(name) { r.values.insert(name.clone(), Set.new()) }
+    .Some(name)
+}
+
+fn Reader.fixed(mut r: Reader, column: Option<str>) fails { Other } {
+    let sign = if r.next() == "-" || r.next() == "+" { r.next() } else { "" }
+    if sign != "" { r.at += 1 }
+    let word = r.next()
+    let is_text = word.starts_with("'") || word.starts_with("X'") || word == "NULL"
+    if word == "" || !(std.text.is_ascii_digit(word.byte(0)) || sign == "" && is_text) { r.other()? }
+    let value = "$sign${r.words[r.at]}"
+    r.at += 1
+    if column is .Some(name) {
+        let its = r.values.lookup(name) ?? Set.new()
+        its.insert(value)
+        r.values.insert(name.clone(), its)
+    }
+}
+
+// ---- trying ---------------------------------------------------------------------------------------------------------
+
+/// Looks for a row that meets the old rules and this condition. It begins with the columns of the wanted rules, and
+/// takes in more only while it finds one, since most rules have nothing to do with it.
+fn Search.look(s: Search, wanted: Vec<Tried>, broken: str) -> Found needs { lite.Sqlite } {
+    let assumed: Vec<Tried> = []
+    for rule in s.table.rules {
+        // one assumption less only makes this stricter
+        let one = tried(rule.text, s.old) catch { Other { .. } => continue }
+        if one.values.keys().all({ name => s.columns.contains(name) }) { assumed.push(one) }
+    }
+    let chosen: Set<str> = Set.new()
+    for one in wanted { for name in one.values.keys() { chosen.insert(name.clone()) } }
+    for name in chosen.items_view() {
+        if !s.columns.contains(name) { return .Unknown("${s.said.lookup(name) ?? name.clone()} is calculated, and only the columns behind it can be tried") }
+    }
+    while true {
+        let (rules, conditions): (Vec<Tried>, Vec<str>) = (wanted.clone(), [])
+        for one in assumed {
+            if !one.values.keys().all({ name => chosen.contains(name) }) { continue }
+            rules.push(one.clone())
+            conditions.push("(${one.sql}) IS NOT FALSE")
+        }
+        conditions.push(broken.clone())
+        let found = s.combine(chosen, rules, conditions)
+        if !(found is .Broken(_)) { return found }
+        let more = chosen.clone()
+        for one in assumed { if one.values.keys().any({ name => chosen.contains(name) }) { for name in one.values.keys() { more.insert(name.clone()) } } }
+        if more.len() == chosen.len() { return found }
+        chosen = more
+    }
+    .Unknown("")
+}
+
+fn Search.combine(s: Search, chosen: Set<str>, rules: Vec<Tried>, conditions: Vec<str>) -> Found needs { lite.Sqlite } {
+    try {
+        let order = chosen.items()
+        order.sort()
+        let db = lite.open(":memory:")?
+        defer db.close()
+        let combinations: u64 = 1
+        for name in order {
+            let values: Set<str> = Set.new()
+            for one in rules { for value in (one.values.lookup(name) ?? Set.new()).items_view() { values.insert(value.clone()) } }
+            combinations = combinations.saturating_mul(s.fill(db, name, values.items())?)
+        }
+        if combinations > MOST { return .Unknown("there are $combinations combinations of values, and more than $MOST aren't tried") }
+        let columns = if order.is_empty() { "1" } else { std.text.join(["$name.value" for name in order], ", ") }
+        let from = if order.is_empty() { "" } else { " FROM ${std.text.join(order, ", ")}" }
+        let rows = db.rows("SELECT $columns$from WHERE ${std.text.join(conditions, " AND ")} LIMIT 1", [])?
+        if rows.is_empty() { return .Holds(combinations) }
+        .Broken([(s.said.lookup(order[i]) ?? order[i].clone(), rows[0].values[i].clone()) for i in 0..order.len()])
+    } catch { lite.Refused { why, .. } => .Unknown("SQLite can't try it: $why") }
+}
+
+/// A table with the values that this column can have, and how many there are. It has the column's type, so that SQLite
+/// compares as it does there.
+fn Search.fill(s: Search, db: lite.Db, name: str, values: Vec<str>) -> u64 needs { lite.Sqlite } fails { lite.Refused } {
+    let .Some(column) = s.columns.get_view(name) else { return 0 }
+    db.script("CREATE TABLE $name (value ${column.type_} UNIQUE COLLATE ${column.collation}) STRICT")?
+    if column.constant is .Some(value) {
+        db.change("INSERT INTO $name VALUES (?)", [value.in_lite()])?
+        return 1
+    }
+    let ordered = values.clone()
+    ordered.sort()
+    for value in ordered {
+        if std.text.ascii_upper_str(value) == "NULL" { continue }
+        // one that isn't of its type is never equal to it
+        db.change("INSERT OR IGNORE INTO $name VALUES ($value)", []) catch { lite.Refused { code, why, name: its } => if code & 0xFF != CONSTRAINT { fail lite.Refused { code, why, name: its } } }
+    }
+    let number: i64 = 2
+    while true { // one that no rule names
+        let other: lite.Val = match column.type_ {
+            "TEXT" | "ANY" => .Text("other$number")
+            "BLOB" => .Bytes(std.bytes.of_str("other$number"))
+            _ => .Int(number)
+        }
+        db.change("INSERT OR IGNORE INTO $name VALUES (?)", [other])?
+        if db.changes() > 0 { break }
+        number += 1
+    }
+    if !column.required { db.change("INSERT INTO $name VALUES (NULL)", [])? }
+    db.rows("SELECT count(*) FROM $name", [])?[0].int(0).to_u64()
+}
+
+const CONSTRAINT: i32 = 19 // the last byte of the codes of all refusals that are about values
+
+/// One that is too big for SQLite's whole numbers is a real one there.
+fn Value.in_lite(v: Value) -> lite.Val {
+    match v {
+        .Null => .Null
+        .Bool(is) => .Int(if is { 1 } else { 0 })
+        .Int(number) => .Int(number)
+        .Big(digits) => .Real(std.num.parse_f64(digits) ?? 0.0)
+        .Real(number) => .Real(number)
+        .Text(text) => .Text(text.clone())
+    }
+}

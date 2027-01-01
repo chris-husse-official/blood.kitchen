@@ -1,0 +1,150 @@
+/// `swarmcafe serve`. It starts this program again as `swarmcafe internal swarm`, which does all the work, and only watches
+/// it: when that breaks, it starts it anew, and what was saved goes on. A project in which it breaks twice in a row is left
+/// out until the next `serve`.
+namespace app
+
+/// The exit code of a program with a mistake in it that it noticed itself.
+const BROKE: i32 = 101
+const LONGEST: i64 = 60_000 // ms between two starts, when it isn't known in which project it breaks
+
+/// What `internal swarm` is told. `watcher`: the process that others are told about. `left_out`: projects that broke it.
+pub struct Serving { pub watcher: u32, pub left_out: Vec<str> = [] }
+
+/// All that the swarm needs from the program that runs it.
+pub bundle Runs = { Interrupts, std.sys.Stdio, outer.loop.Impatient, swarm.Runs }
+
+/// Where the name of the project goes in which it broke.
+priv fn broke_in(home: sys.Home) -> str { std.path.join(home.folder(), "broke") }
+
+// ---- who watches it -------------------------------------------------------------------------------------------------
+
+/// `program`: the words that start the swarm. The exit code is the swarm's.
+pub fn Command.watches(c: Command, program: Vec<str>) -> u8 needs { Interrupts, run.Voice, sys.Linux, sys.Processes, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { projects.Refusal } {
+    let (stop, over) = (sys.Stop.new(), sys.Stop.new())
+    defer {
+        stop.close()
+        over.close()
+    }
+    Interrupts.sets(stop)
+    let left_out: Vec<str> = []
+    let last = ""
+    let pause: i64 = 1000
+    while true {
+        let file = broke_in(c.home)
+        sys.remove_file(file) ?? ()
+        let words = program.clone()
+        words.append_cloned(["--namespace", c.home.name.clone(), "--for", "${std.sys.Process.pid()}"])
+        for one in left_out { words.append_cloned(["--leave-out", one.clone()]) }
+        // what waits in C holds a thread, and there are as many of those as agents and more
+        let variables = c.s.variables.filter { one => one.0 != "BLOOD_THREADS" }
+        variables.push(("BLOOD_THREADS", "254"))
+        // its input is only there to end: then this process is gone, and the swarm ends too
+        let its = sys.Command { words, variables, input: .Open, output: .Into(1), errors: .Into(2), alone: .Group }
+        let running = sys.Processes.start(its) catch { sys.NotStarted { why, .. } => fail no("the swarm can't be started: $why") }
+        let has_told = false
+        while running.runs() {
+            if !has_told && stop.waits(100) {
+                has_told = true
+                running.signal(sys.INT)
+            } else if has_told { let _ = over.waits(50) }
+        }
+        let code = running.done().code
+        if code >= 0 && code != BROKE { return code.to_u8() }
+        if stop.is_set() { return if code < 0 { STOPPED } else { code.to_u8() } }
+        let name = (sys.read_text(file) ?? "").trim()
+        let how = if code < 0 { "a signal ended it: ${-code}" } else { "there is a mistake in it" }
+        if name.is_empty() {
+            run.Voice.say("The swarm broke, $how. It starts again and goes on from here.")
+            last = ""
+            if stop.waits(pause) { return 0 }
+            pause = std.num.min(pause * 2, LONGEST)
+        } else if name == last {
+            run.Voice.say("The swarm broke in the project $name again, $how. It starts without that one.")
+            left_out.push(name.clone())
+            last = ""
+        } else {
+            run.Voice.say("The swarm broke in the project $name, $how. It starts again and goes on from here.")
+            last = name.clone()
+        }
+    }
+    0
+}
+
+// ---- the swarm ------------------------------------------------------------------------------------------------------
+
+/// The words after `internal swarm`: the namespace, and what it's told. None: they are others.
+pub fn told(words: Vec<str>) -> Option<(str, Serving)> {
+    let (its, watcher) = ("", 0u32)
+    let left_out: Vec<str> = []
+    for i in 0..words.len() / 2 {
+        let value = words[i * 2 + 1].clone()
+        match words[i * 2] {
+            "--namespace" => its = value
+            "--for" => watcher = (std.num.parse_i64(value) ?? 0).to_u32()
+            "--leave-out" => left_out.push(value)
+            _ => return .None
+        }
+    }
+    if its.is_empty() || words.len() % 2 == 1 { .None } else { .Some((its, Serving { watcher, left_out })) }
+}
+
+/// `gate`: the words that `sys.run_gate` is reached with. Until the first Ctrl-C. Everything is reported before any work.
+pub fn Command.swarms(c: Command, gate: Vec<str>, s: Serving) -> u8 needs { Runs } {
+    try {
+        c.starts(gate, s)?
+        0
+    } catch {
+        projects.Refusal { why } => wrong(why)
+        std.sys.IoError { path, kind } => wrong("$path: $kind")
+    }
+}
+
+priv fn Command.starts(c: Command, gate: Vec<str>, s: Serving) needs { Runs } fails { projects.Refusal, std.sys.IoError } {
+    let home = c.home
+    let asked = sys.Stop.new()
+    Interrupts.sets(asked)
+    if !projects.takeover.is_from_before(home) { c.create()? }
+    sys.says_last(broke_in(home))
+    let holder = holder_of("serve", s.watcher)
+    let lock = store.Lock.take(home.shared_database(), holder) catch {
+        store.InUse { holder, .. } => fail c.in_use_by(holder)
+        _ => ?
+    }
+    c.has_it(gate, s, holder, move lock, asked)?
+    say("Stopped. The next start goes on from here.")?
+}
+
+/// What others are told who find the lock of this command.
+pub fn holder_of(command: str, process: u32) -> str needs { std.sys.Fs } {
+    "`swarmcafe $command`, process $process on ${sys.machine_name()}, started in ${std.sys.Fs.resolve(".") ?? "."}"
+}
+
+/// Nothing of it is left afterwards, also nothing of a swarm that was killed before.
+priv fn Command.has_it(c: Command, gate: Vec<str>, s: Serving, holder: str, move lock: store.Lock, asked: sys.Stop) needs { Runs } fails {
+    projects.Refusal, std.sys.IoError
+} {
+    let looks = outer.looking.Looks { home: c.home.clone(), providers: c.s.providers.clone(), network: c.s.network.clone(), only_coders: c.s.only_coders }
+    c.is_ready(looks, holder) catch { e => {
+        swarm.cleans(c.home)
+        lock.release()
+        fail e
+    } }
+    let shared = projects.stores.shared(c.home, move lock) { line => run.Voice.say(line) } catch { e => {
+        swarm.cleans(c.home)
+        fail e
+    } }
+    let serving = swarm.Serving { looks, program: gate.clone(), holder: holder.clone(), chain: c.s.chain.clone(), variables: c.s.variables.clone(), left_out: s.left_out.clone(), watcher: 0 }
+    serving.goes(move shared, asked) catch {
+        lite.Refused { why, .. } => fail no("what is saved can't be read: $why")
+        projects.settings.Wrong { problems } => fail no(std.text.join(problems, "\n"))
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+}
+
+priv fn Command.is_ready(c: Command, looks: outer.looking.Looks, holder: str) needs { Runs } fails { projects.Refusal, std.sys.IoError } {
+    if projects.takeover.take_over(c.home, holder, c.s.chain)? is .Some(line) { say(line)? }
+    let problems: Vec<str> = []
+    for look in looks.shared() { problems.append_cloned(look.problems) }
+    if !problems.is_empty() { fail no(std.text.join(problems, "\n")) }
+    outer.answering.writes_docs(c.home)?
+}

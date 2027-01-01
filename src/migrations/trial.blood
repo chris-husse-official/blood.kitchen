@@ -1,0 +1,183 @@
+/// Tries a migration on a fuzzed database, and compares every value with what its operations say.
+namespace migrations
+
+/// The rows of a table by all that is in them. The first value of each is its number, where that counts and no column has it.
+pub struct Rows { all: Map<str, Several> }
+
+struct Several { times: i64, values: Vec<lite.Val> }
+
+/// The rows that each table has to have after the migration, from the database before it and the plan alone.
+pub fn expected(db: lite.Db, p: Plan) -> Map<str, Rows> needs { lite.Sqlite } fails { lite.Refused } {
+    let out: Map<str, Rows> = Map.new()
+    for table in p.new.values_view() {
+        let .Some(change) = p.change(table.name) else {
+            out.insert(table.name.clone(), rows_of(db, table, [.Old(one.clone()) for one in table.written()], true)?)
+            continue
+        }
+        let .Some(old) = change.old else {
+            out.insert(table.name.clone(), Rows { all: Map.new() })
+            continue
+        }
+        let values: Vec<Source> = []
+        for name in table.written() {
+            values.push(match change.columns.lookup(name) ?? .Old(name.clone()) {
+                // a constant as it is once it's in a column of this type
+                .Constant(.Int(number)) => if (if table.column(name) is .Some(column) { column.type_ == "REAL" } else { false }) { .Constant(.Real(number.to_f64())) } else { .Constant(.Int(number)) }
+                .Constant(.Big(digits)) => .Constant(.Real(std.num.parse_f64(digits) ?? 0.0))
+                .Constant(value) => .Constant(value)
+                .Old(column) => .Old(column)
+            })
+        }
+        out.insert(table.name.clone(), rows_of(db, old, values, are_numbered(change))?)
+    }
+    out
+}
+
+/// What is wrong with the database after the migration, compared with the expected rows and the new schema.
+pub fn compare(db: lite.Db, p: Plan, wanted: Map<str, Rows>, new: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused, Refused } {
+    let out = differences(store.shape(db)?, shape_of(new)?)
+    for table in p.new.values_view() {
+        let is_numbered = if p.change(table.name) is .Some(its) { are_numbered(its) } else { true }
+        let found = rows_of(db, table, [.Old(one.clone()) for one in table.written()], is_numbered) catch {
+            lite.Refused { why, .. } => {
+                out.push("${table.name} can't be read: $why")
+                continue
+            }
+        }
+        let .Some(its) = wanted.get_view(table.name) else { continue }
+        if missing_in(found, its) is .Some((count, row)) { out.push("${table.name}: $count rows are gone or changed, such as ${said_row(table, row)}") }
+        if missing_in(its, found) is .Some((count, row)) { out.push("${table.name}: $count rows are new or changed, such as ${said_row(table, row)}") }
+    }
+    for row in db.rows("SELECT \"table\", parent, count(*) FROM pragma_foreign_key_check GROUP BY \"table\", parent", [])? {
+        out.push("${row.text(0)}: ${row.int(2)} rows refer to a row of ${row.text(1)} that is missing")
+    }
+    for row in db.rows("PRAGMA integrity_check", [])? { if row.text(0) != "ok" { out.push("SQLite finds damage: ${row.text(0)}") } }
+    out
+}
+
+/// How many of these rows aren't in the first ones, and one of them. None: all are there.
+priv fn missing_in(there: Rows, wanted: Rows) -> Option<(i64, Vec<lite.Val>)> {
+    let (count, first): (i64, Vec<lite.Val>) = (0, [])
+    for (what, its) in wanted.all.entries() {
+        let more = its.times - (if there.all.get_view(what) is .Some(other) { other.times } else { 0 })
+        if more <= 0 { continue }
+        if count == 0 { first = its.values.clone() }
+        count += more
+    }
+    if count == 0 { .None } else { .Some((count, first)) }
+}
+
+/// Fills a database in this folder, migrates it and says what is wrong then.
+pub fn try_out(old: str, new: str, p: Plan, script: str, folder: str, seed: u64) -> Vec<str> needs { lite.Sqlite, sys.Linux } {
+    let path = std.path.join(folder, "seed-$seed.db")
+    let problems: Vec<str> = try {
+        let _ = try sys.remove_file(path)
+        let wanted = migrated_there(path, old, p, script, seed)?
+        let db = lite.open(path)? // what is really in the file
+        defer db.close()
+        compare(db, p, wanted, new)?
+    } catch {
+        NotReached { targets } => targets
+        Refused { reasons } => reasons
+        lite.Refused { why, .. } => ["SQLite refuses the SQL: $why"]
+    }
+    ["seed $seed: $one" for one in problems]
+}
+
+priv fn migrated_there(path: str, old: str, p: Plan, script: str, seed: u64) -> Map<str, Rows> needs { lite.Sqlite } fails { lite.Refused, NotReached, Refused } {
+    let db = lite.open(path)?
+    defer db.close()
+    db.script("PRAGMA synchronous = OFF")?
+    fill(db, old, seed, ROWS)?
+    let wanted = expected(db, p)?
+    db.script("PRAGMA foreign_keys = OFF")?
+    db.script("BEGIN IMMEDIATE;\n$script\nCOMMIT;")?
+    wanted
+}
+
+/// Between what a database has and what the schema says.
+pub fn differences(have: Map<str, str>, want: Map<str, str>) -> Vec<str> {
+    let all: Set<str> = Set.new()
+    for what in have.keys() { all.insert(what.clone()) }
+    for what in want.keys() { all.insert(what.clone()) }
+    let ordered = all.items()
+    ordered.sort()
+    let out: Vec<str> = []
+    for what in ordered {
+        match (have.lookup(what), want.lookup(what)) {
+            (.None, .Some(text)) => out.push("the $what is missing: $text")
+            (.Some(text), .None) => out.push("the $what isn't in the new schema: $text")
+            (.Some(is), .Some(should)) => if is != should { out.push("the $what is $is, and should be $should") }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the numbers of the rows have to stay. They can't when only the old or only the new table has them.
+priv fn are_numbered(change: Change) -> bool {
+    let .Some(old) = change.old else { return true }
+    number_of(old).is_some() && number_of(change.new).is_some()
+}
+
+/// The rows of a table with these values, each with its type.
+priv fn rows_of(db: lite.Db, table: Table, values: Vec<Source>, numbered: bool) -> Rows needs { lite.Sqlite } fails { lite.Refused } {
+    let number: Option<str> = if numbered { number_of(table) } else { .None }
+    let asked: Vec<str> = [number ?? "NULL"]
+    for one in values {
+        if one is .Old(name) {
+            let column = store.in_quotes(name)
+            asked.push("typeof($column)")
+            asked.push("CASE typeof($column) WHEN 'text' THEN CAST($column AS BLOB) ELSE $column END") // it can have bytes that are no text
+        }
+    }
+    let out: Map<str, Several> = Map.new()
+    for row in db.rows("SELECT ${std.text.join(asked, ", ")} FROM ${store.in_quotes(table.name)}", [])? {
+        let all: Vec<lite.Val> = [row.values[0].clone()]
+        let what = exact("", row.values[0])
+        let at: u64 = 1
+        for one in values {
+            if one is .Constant(value) {
+                let its: (lite.Val, str) = if value is .Text(text) { (.Bytes(std.bytes.of_str(text)), "text") } else { (value.in_lite(), "") }
+                what.push(exact(its.1, its.0))
+                all.push(its.0)
+            } else {
+                what.push(exact(row.text(at), row.values[at + 1]))
+                all.push(row.values[at + 1].clone())
+                at += 2
+            }
+        }
+        let _ = out.update_or_insert(what, { => Several { times: 1, values: all.clone() } }, { mut its => its.times += 1 })
+    }
+    Rows { all: out }
+}
+
+/// -0.0 equals 0.0, and is another value all the same.
+priv fn exact(kind: str, v: lite.Val) -> str {
+    match v {
+        .Null => " null"
+        .Int(number) => " $number"
+        .Real(number) => " real ${std.f64.to_bits(number)}"
+        .Text(text) => " text ${std.enc.hex_str(std.bytes.of_str(text))}"
+        .Bytes(bytes) => " ${if kind == "text" { kind } else { "blob" }} ${std.enc.hex_str(bytes)}"
+    }
+}
+
+/// For people.
+priv fn said_row(table: Table, row: Vec<lite.Val>) -> str {
+    let out: Vec<str> = []
+    if row[0] is .Int(number) { out.push("row $number") }
+    let names = table.written()
+    for i in 0..names.len() {
+        let text = shown(if row[i + 1] is .Bytes(bytes) { .Text(std.text.from_utf8_lossy(bytes)) } else { row[i + 1].clone() })
+        let short = ""
+        let count: u64 = 0
+        for c in text.chars() {
+            if count < 60 { short.push(std.text.from_scalar(c)) }
+            count += 1
+        }
+        if count > 60 { short.push("…") }
+        out.push("${names[i]}: $short")
+    }
+    std.text.join(out, ", ")
+}

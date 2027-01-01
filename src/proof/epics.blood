@@ -1,0 +1,596 @@
+/// Several epics on their way into `main`: only one at a time goes through CI and Release (workflow.md, "Several epics").
+///
+/// What one epic can do is found first, with the product's own code as in the model of the workflow (steps.blood): every
+/// state that it can come into from its last review on, with and without its turn. Whose turn it is decides
+/// `core.turns.decided`, which the product asks too. So all that is added here is which epics there are, that a merge of
+/// one moves `main` for all others, and what has to hold.
+///
+/// You can give the epics another order at any time. So whoever would be the next one in any order can get the turn here, and
+/// that every epic goes on is shown for whatever order there is, however often it changes.
+///
+/// What happens before CI is one state here, the last review. The model of the workflow has the details.
+namespace proof.epics
+
+const EPICS: u64 = 3
+const MOST_SETBACKS: u8 = 3u8
+
+// ---- what one epic can do -------------------------------------------------------------------------------------------
+
+/// One step of an epic by itself.
+@derive(Copy)
+struct Step {
+    act: proof.Act
+    /// The number of the state after it.
+    to: u32
+    /// It brings something into `main`, and whether that is a merge of the swarm.
+    moves_main: bool = false
+    is_merge: bool = false
+    /// The whole suite has passed on the latest `main`.
+    is_tested: bool = false
+    is_setback: bool = false
+}
+
+/// A state that one epic can be in.
+struct Node {
+    at: flow.State
+    has_turn: bool
+    /// Tested, and approved if that is required.
+    is_ready: bool
+    /// It waits for an answer, an approval, or something else outside of the swarm.
+    waits: bool
+    is_half_way: bool
+    changes: u8
+    left: u8
+    /// The number of what decides about its turn. The first one is that of an epic before CI, and one that is over counts
+    /// like that.
+    place: u64 = 0
+    steps: Vec<Step> = []
+    /// The numbers of the same state with its turn, without it, and after somebody else has moved `main`.
+    with_turn: u32 = 0u32
+    without_turn: u32 = 0u32
+    main_moved: u32 = 0u32
+}
+
+/// All epics of one shape, and what came of them so far. The numbers begin at `first`.
+priv struct Found { m: proof.Model, first: u64, numbers: std.Map<proof.State, u32>, nodes: Vec<Node> = [] }
+
+/// The first task of each repository is built already. `plans`: the dev lead can plan the release, with something to wait
+/// for between two merges.
+priv fn shape(repositories: Vec<u8>, plans: bool) -> proof.Shape {
+    let each = [proof.TaskShape {}; 9]
+    let k = 0u64
+    for r in repositories {
+        k += 1
+        each[k] = proof.TaskShape { story: 1u8, repository: r }
+    }
+    if plans {
+        each[3] = proof.TaskShape { kind: .Merge, repository: 1u8 }
+        each[4] = proof.TaskShape { kind: .Wait, builds_on: proof.task(3) }
+        each[5] = proof.TaskShape { kind: .Merge, repository: 2u8, builds_on: proof.task(4) }
+        k = 5
+    }
+    proof.Shape { stories: 1, planned: k, follow_ups: 1, repositories: 2, each, max_findings: 1u8 }
+}
+
+/// Before the last review, with all tasks built. `is_planned`: also the release.
+priv fn begins(m: proof.Model, approval: flow.Approval, is_planned: bool) -> proof.State {
+    let s = proof.start(m.shape, approval)
+    s.epic.has_turn = false
+    for k in 1..=m.shape.planned {
+        if s.tasks[k].kind == .Work {
+            s.tasks[k].at = .Some(.Done)
+            s.tasks[k].passed = proof.DEV | proof.QA
+        } else if is_planned { s.tasks[k].at = .Some(.Ready) }
+    }
+    reviewed(s)
+}
+
+/// The last review stands for all that comes before CI.
+priv fn reviewed(s: proof.State) -> proof.State {
+    let n = s
+    n.epic.at = .QaReview
+    n.epic.from = .None
+    n.epic.said = .None
+    n.epic.passed = proof.PM | proof.DEV
+    n.epic.approved = false
+    n.epic.writes = false
+    n.stories[1] = proof.Story { at: .Done }
+    n.findings = 0u8
+    n.found = 0u8
+    n
+}
+
+/// A change half way is built in two steps: somebody takes it, and it's done. What happens to a task in between is in the
+/// model of the workflow.
+priv fn shorter(m: proof.Model, s: proof.State) -> proof.State {
+    if s.epic.counts_as() is .Backlog | .Ready | .InProgress | .ProductReview | .CodeReview { return reviewed(s) }
+    let n = s
+    let goes_on = true
+    while goes_on {
+        goes_on = false
+        for k in 1..=m.shape.tasks() {
+            if goes_on || !(n.tasks[k].at is .Some(.CodeReview) | .Some(.QaReview) | .Some(.Ci) | .Some(.Release)) { continue }
+            let after: Option<proof.State> = .None
+            proof.each_step(m, n) { a, to => if a.ticket == proof.TASK + k.to_u32() && a.open.input == .Good && after.is_none() { after = .Some(to) } }
+            if after is .Some(to) {
+                n = to
+                goes_on = true
+            }
+        }
+    }
+    n
+}
+
+priv fn Found.number(mut f: Found, s: proof.State) -> u32 {
+    if f.numbers.get_cloned(s) is .Some(number) { return number }
+    let number = (f.first + f.nodes.len()).to_u32()
+    f.numbers.insert(s, number)
+    let e = s.epic
+    f.nodes.push(Node {
+        at: e.at
+        has_turn: e.has_turn
+        is_ready: e.at == .Release && e.passed & proof.CI != 0u8 && (e.approval == .Nobody || e.approved)
+        waits: e.at == .Blocked
+        is_half_way: f.m.is_half_way(s)
+        changes: 0u8
+        left: 0u8
+    })
+    number
+}
+
+/// The steps that aren't a setback, although their transition isn't one that brings the epic forward.
+const IS_NO_SETBACK: [str; 6] = ["cancel", "merged-by-hand", "import-wanted", "drop-wanted", "reopen-wanted", "review-withdrawn"]
+
+priv fn Found.step(mut f: Found, s: proof.State, a: proof.Act, n: proof.State) -> Step {
+    let (name, way) = if a.doing is .Moves(line) { (f.m.lines.line(line).name.clone(), f.m.lines.line(line).way) } else { ("", proof.Way.Neither) }
+    let is_by_hand = a.open.input is .ByHand | .PartByHand
+    let (is_landed, moves_main) = (false, false)
+    for r in 1..=f.m.shape.repositories { if n.landed[r] != s.landed[r] && n.landed[r] is .AsItIs | .ByHand { is_landed = true } }
+    if name == "merged" && a.ticket == proof.EPIC && !f.m.is_half_way(s) { is_landed = true } // as a whole
+    moves_main = is_landed || is_by_hand
+    // when `main` has moved, that was counted already. Else a merge has failed
+    let is_known = name == "main-moved" && a.open.input == .Nothing
+    let is_asked = a.doing is .Moves(_) && !is_known && way != .Forward && !IS_NO_SETBACK.any({ one => one == name })
+    Step {
+        act: a
+        to: f.number(n)
+        moves_main
+        is_merge: is_landed && !is_by_hand
+        is_tested: name == "ci-passed" || name == "ci-passed-half-way"
+        is_setback: is_asked || a.open.input == .Fixed || a.doing == .ReviewHolds
+    }
+}
+
+/// Every state that an epic of this shape comes into.
+priv fn found(mut f: Found, mut places: Vec<core.turns.Place>) {
+    let at = 0u64
+    while at < f.nodes.len() {
+        let s = f.numbers.keys_view()[at]
+        let all: Vec<(proof.Act, proof.State)> = []
+        proof.each_step(f.m, s) { a, n => all.push((a, n)) }
+        for one in all {
+            if one.0.doing == .MainMoves || one.0.open.input == .MainMoved { continue } // here that comes from outside
+            // the loop only sends the merge of what was tested on the latest `main`. That it moves right then is the next step
+            let is_whole = one.0.ticket == proof.EPIC && s.epic.at == .Release && !f.m.is_half_way(s)
+            if is_whole && one.0.open.input == .Good && s.epic.passed & proof.CI == 0u8 { continue }
+            let n = shorter(f.m, one.1)
+            if n == s { continue }
+            let step = f.step(s, one.0, n)
+            f.nodes[at].steps.push(step)
+        }
+        let (own, taken) = (s, s)
+        own.epic.has_turn = s.epic.at is .Ci | .Release
+        taken.epic.has_turn = false
+        f.nodes[at].with_turn = f.number(own)
+        f.nodes[at].without_turn = f.number(taken)
+        if s.epic.at.is_final() {
+            f.nodes[at].main_moved = (f.first + at).to_u32()
+        } else {
+            let c = proof.Coming { rows: proof.written(f.m, s, proof.Variant {}), now: proof.LAST }
+            if board.facts.of(c.rows, proof.EPIC.to_i64(), f.m.repositories.names) is .Some(facts) {
+                let place = core.turns.place_of(facts, f.m.repositories)
+                f.nodes[at].waits = f.nodes[at].waits || place.waits
+                f.nodes[at].changes = f.set_of(place.changes)
+                f.nodes[at].left = f.set_of(place.left)
+                let number = 0u64
+                while number < places.len() && places[number] != place { number += 1 }
+                if number == places.len() { places.push(place) }
+                f.nodes[at].place = number
+            }
+            c.main_moves()
+            f.nodes[at].main_moved = f.number(proof.state_of(c.rows, f.m, s, proof.ids_of(f.m, s)))
+        }
+        at += 1
+    }
+}
+
+priv fn Found.set_of(f: Found, names: Vec<str>) -> u8 {
+    let set = 0u8
+    for name in names { set = set | proof.one(f.m.number_of(name).to_u64()) }
+    set
+}
+
+// ---- states that can't be told apart --------------------------------------------------------------------------------
+
+/// The states with only one of all that go on in the same way: they look the same to everybody, and each step out of one is
+/// there out of the others, to states that can't be told apart either. So nothing that has to hold can differ between them.
+/// Gives back which state each has become.
+priv fn smaller(m: proof.Model, mut nodes: Vec<Node>) -> Vec<u32> {
+    let group = Vec.filled<u32>(nodes.len(), 0u32)
+    let count = 0u64
+    while true {
+        let groups = std.Map.new<Vec<u32>, u32>()
+        let next: Vec<u32> = []
+        for at in 0..nodes.len() {
+            let key = looks(m, nodes[at], group)
+            key.push(group[at])
+            if groups.get_cloned(key) is .Some(number) { next.push(number) } else {
+                next.push(groups.len().to_u32())
+                groups.insert(key, groups.len().to_u32())
+            }
+        }
+        group = next
+        if groups.len() == count { break }
+        count = groups.len()
+    }
+    let left: Vec<Node> = []
+    for at in 0..nodes.len() {
+        if group[at].to_u64() != left.len() { continue } // the first one of each stands for all
+        let one = nodes[at].clone()
+        one.with_turn = group[one.with_turn.to_u64()]
+        one.without_turn = group[one.without_turn.to_u64()]
+        one.main_moved = group[one.main_moved.to_u64()]
+        let known: std.Set<(u32, u32)> = Set.new()
+        one.steps = []
+        for step in nodes[at].steps {
+            let to = group[step.to.to_u64()]
+            if known.insert((kind_of(m, step), to)) { one.steps.push(Step { to, ..step }) }
+        }
+        left.push(one)
+    }
+    nodes = left
+    group
+}
+
+/// Everything that matters about a step but where it leads.
+priv fn kind_of(m: proof.Model, step: Step) -> u32 {
+    let kind = 0u32
+    for one in [step.moves_main, step.is_merge, step.is_tested, step.is_setback, is_work(m, step.act)] { kind = kind * 2u32 + if one { 1u32 } else { 0u32 } }
+    kind
+}
+
+/// Everything about a state that somebody could look at, and the groups that its steps lead to.
+priv fn looks(m: proof.Model, node: Node, group: Vec<u32>) -> Vec<u32> {
+    let bits = 0u32
+    for one in [node.has_turn, node.is_ready, node.waits, node.is_half_way, node.at is .Ci | .Release, node.at.is_final()] {
+        bits = bits * 2u32 + if one { 1u32 } else { 0u32 }
+    }
+    let all: Vec<u32> = [bits, node.changes.to_u32(), node.left.to_u32(), node.place.to_u32()]
+    for to in [node.with_turn, node.without_turn, node.main_moved] { all.push(group[to.to_u64()]) }
+    let steps = [(kind_of(m, step), group[step.to.to_u64()]) for step in node.steps]
+    steps.sort()
+    for i in 0..steps.len() {
+        if i > 0 && steps[i] == steps[i - 1] { continue }
+        all.push(steps[i].0)
+        all.push(steps[i].1)
+    }
+    all
+}
+
+// ---- several of them ------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    /// The number of the state that each is in. Epics are numbered from 1, so the first place is never used.
+    pub epics: [u32; 4]
+    /// The epics for which `main` has moved since they were tested, as a set. The product isn't asked about it: the
+    /// assumptions look at it.
+    pub stale: u8 = 0u8
+    pub setbacks: u8 = 0u8
+}
+
+/// Two sets of epics: those that get the turn in some order, and those that give it up.
+@derive(Copy)
+struct Turns { gets: u8 = 0u8, gives_up: u8 = 0u8 }
+
+/// What there is, the same for each core.
+pub struct World {
+    /// The states of all shapes, one shape after the other.
+    priv nodes: Vec<Node>
+    priv starts: Vec<State>
+    /// How many different places there are, and for every three of them what is decided about the turn.
+    priv places: u64
+    priv turns: Vec<Turns>
+}
+
+pub struct Model {
+    priv world: World
+    pub broken: Option<proof.Broken> = .None
+    priv words: proof.Model
+}
+
+pub fn Model.of(w: World, what: Option<proof.Broken>) -> Model { Model { world: w.clone(), broken: what, words: proof.Model.of(proof.small()) } }
+
+/// `apart`: the first epic shares a repository with each of the others. Otherwise all have only one, the same.
+pub fn World.of(apart: bool, what: Option<proof.Broken>) -> World {
+    // the first one changes both repositories, and either the dev lead plans its release or the swarm does
+    let shapes: Vec<(proof.Shape, [u64])> = if apart {
+        [(shape([1u8, 2u8], false), [1]), (shape([1u8, 2u8], true), [1]), (shape([2u8], false), [2]), (shape([1u8], false), [3])]
+    } else { [(shape([1u8], false), [1, 2, 3])] }
+    let places: Vec<core.turns.Place> = []
+    let nodes: Vec<Node> = []
+    let approvals = [flow.Approval.Nobody, flow.Approval.Owner, flow.Approval.MergeRequest]
+    let starts = [State { epics: [0u32; 4] } for _ in 0..2 * approvals.len()] // those with a plan come last
+    for one in shapes {
+        let m = proof.Model.of(one.0)
+        m.is_shared = true
+        m.broken = what
+        let is_planned = one.0.planned == 5
+        let f = Found { m: move m, first: nodes.len(), numbers: std.Map.new<proof.State, u32>() }
+        for a in 0..approvals.len() {
+            let number = f.number(begins(f.m, approvals[a], is_planned))
+            for i in one.1 {
+                if !is_planned { starts[a].epics[i] = number }
+                if is_planned || !apart || i != 1 { starts[approvals.len() + a].epics[i] = number }
+            }
+        }
+        found(mut f, mut places)
+        nodes.append_move(move f.nodes)
+    }
+    let group = smaller(proof.Model.of(proof.small()), mut nodes)
+    for k in 0..starts.len() { for i in 1..=EPICS { starts[k].epics[i] = group[starts[k].epics[i].to_u64()] } }
+    let w = World { nodes, starts, places: places.len(), turns: [] }
+    let orders = all_orders()
+    for a in places { for b in places { for c in places { w.turns.push(turns([a.clone(), b.clone(), c.clone()], orders, what)) } } }
+    w
+}
+
+/// Every order that you can give them, as the product saves it.
+priv fn all_orders() -> Vec<Vec<i64>> {
+    let all: Vec<Vec<i64>> = []
+    for a in 1i64..=3 { for b in 1i64..=3 { for c in 1i64..=3 {
+        let given = core.Reorder { id: "", epics: [a, b, c], role: "owner" }
+        let new = core.handin.reordered(given, [(1, 1), (2, 2), (3, 3)]) catch { core.NotAllowed { .. } => continue } // one is in it twice
+        new.sort()
+        all.push([one.1 for one in new])
+    } } }
+    assert all.len() == 6
+    all
+}
+
+/// What the product says about the turn of each epic, when they are in these places.
+priv fn turns(three: [core.turns.Place], orders: Vec<Vec<i64>>, what: Option<proof.Broken>) -> Turns {
+    let said = Turns {}
+    let free = 0u64 // the orders in which somebody gets it
+    for order in orders {
+        let is_taken = false
+        for i in 1..=EPICS {
+            let all: Vec<core.turns.Place> = []
+            for epic in order {
+                let j = epic.to_u64()
+                let its = three[j - 1].clone()
+                its.epic = epic
+                if what == .Some(.OneEpicAtATime) && i != j { its.has_turn = false }
+                if what == .Some(.WaitingHoldsUpNobody) && i == j && its.has_turn { its.waits = false }
+                if its.state is .Ci | .Release || !its.left.is_empty() { all.push(its) }
+            }
+            if core.turns.decided(all, i.to_i64(), Set.new()) is .Some(has_turn) {
+                if has_turn {
+                    said.gets = said.gets | proof.one(i)
+                    is_taken = true
+                } else { said.gives_up = said.gives_up | proof.one(i) }
+            }
+        }
+        if is_taken { free += 1 }
+    }
+    // or a free turn would be taken in one order, and by nobody in another
+    assert what.is_some() || free == 0 || free == orders.len()
+    said
+}
+
+fn Model.node(m: Model, number: u32) -> view Node { m.world.nodes[number.to_u64()] }
+
+fn Model.is_broken(m: Model, what: proof.Broken) -> bool { m.broken == .Some(what) }
+
+priv fn Model.turns(m: Model, s: State) -> Turns {
+    let at = 0u64
+    for j in 1..=EPICS { at = at * m.world.places + m.node(s.epics[j]).place }
+    m.world.turns[at]
+}
+
+// ---- steps ----------------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Doing {
+    /// The step with this number out of the state that the epic is in.
+    Own(u32)
+    TakesTurn
+    GivesUpTurn
+    /// Somebody who has nothing to do with these epics changes `main`.
+    MainMoves
+    /// Nobody does anything any more.
+    Standstill
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Act {
+    /// 0 when it's about no single epic.
+    pub epic: u8 = 0u8
+    pub doing: Doing
+    /// What an epic does by itself, for the words.
+    pub own: Option<proof.Act> = .None
+}
+
+fn each_step(m: Model, s: State, take: (Act, State) -> () from { take }) {
+    if moves_main(m, s, 0) is .Some(n) { take(Act { doing: .MainMoves }, n) }
+    let turns = m.turns(s)
+    for i in 1..=EPICS {
+        let its = m.node(s.epics[i])
+        for k in 0..its.steps.len() { if goes(m, s, i, its.steps[k]) is .Some(n) { take(Act { epic: i.to_u8(), doing: .Own(k.to_u32()), own: .Some(its.steps[k].act) }, n) } }
+        for has_turn in [true, false] {
+            if !proof.has(if has_turn { turns.gets } else { turns.gives_up }, i) { continue }
+            let n = s
+            n.epics[i] = if has_turn { its.with_turn } else { its.without_turn }
+            take(Act { epic: i.to_u8(), doing: if has_turn { .TakesTurn } else { .GivesUpTurn } }, n)
+        }
+    }
+}
+
+/// `main` has moved for all but one epic, 0 for all.
+priv fn moves_main(m: Model, s: State, but: u64) -> Option<State> {
+    let n = s
+    for j in 1..=EPICS {
+        if j == but || m.node(s.epics[j]).at.is_final() { continue }
+        if !m.is_broken(.MergedOnLatestMain) { n.epics[j] = m.node(s.epics[j]).main_moved }
+        n.stale = n.stale | proof.one(j)
+    }
+    if but == 0 { n.setbacks += 1u8 }
+    if n.setbacks > MOST_SETBACKS || n == s { .None } else { .Some(n) }
+}
+
+/// The state after an epic has done this. None: it's too much.
+priv fn goes(m: Model, s: State, i: u64, step: Step) -> Option<State> {
+    let n = s
+    if step.moves_main { n = moves_main(m, s, i) ?? s }
+    n.epics[i] = step.to
+    if step.is_tested || m.node(n.epics[i]).at.is_final() { n.stale = proof.without(n.stale, proof.one(i)) }
+    if step.is_setback { n.setbacks += 1u8 }
+    if n.setbacks > MOST_SETBACKS || n == s { .None } else { .Some(n) }
+}
+
+pub fn next(m: Model, s: State, a: Act) -> Option<State> {
+    let to: Option<State> = .None
+    each_step(m, s) { one, n => if one == a { to = .Some(n) } }
+    to
+}
+
+// ---- what has to hold -----------------------------------------------------------------------------------------------
+
+priv fn holds(m: Model, mut broken: Vec<verify.FailureId>, what: proof.Broken, is: bool) {
+    if !is && (m.broken ?? what) == what { broken.push(verify.FailureId.invariant(what.name(), .Custom("assumption"))) }
+}
+
+priv fn one_at_a_time(m: Model, s: State) -> bool {
+    let count = 0u64
+    for i in 1..=EPICS {
+        if !m.node(s.epics[i]).has_turn { continue }
+        if !(m.node(s.epics[i]).at is .Ci | .Release) { return false }
+        count += 1
+    }
+    count <= 1
+}
+
+/// The assumption that this step breaks. What somebody else merges keeps none of them.
+priv fn broken_by(m: Model, s: State, a: Act) -> Option<proof.Broken> {
+    let .Own(k) = a.doing else { return .None }
+    let i = a.epic.to_u64()
+    let its = m.node(s.epics[i])
+    if its.steps[k.to_u64()].is_tested && !its.has_turn { return .Some(.OneEpicAtATime) }
+    if !its.steps[k.to_u64()].is_merge { return .None }
+    if !its.has_turn { return .Some(.OneEpicAtATime) }
+    if proof.has(s.stale, i) && (m.broken ?? .MergedOnLatestMain) == .MergedOnLatestMain { return .Some(.MergedOnLatestMain) }
+    if its.is_ready { .None } else { .Some(.NothingMergedBeforeReady) }
+}
+
+/// It's finished, waits for people, or is held up by one that has merged a part and waits for people itself.
+priv fn has_rest(m: Model, s: State, i: u64) -> bool {
+    let its = m.node(s.epics[i])
+    if its.at.is_final() || its.waits { return true }
+    for j in 1..=EPICS {
+        let other = m.node(s.epics[j])
+        if j != i && other.is_half_way && !other.at.is_final() && other.waits && other.left & its.changes != 0u8 { return true }
+    }
+    false
+}
+
+impl verify.Model<State, Act> for Model {
+    fn init(m: Model, mut out: Vec<State>) { for s in m.world.starts { if !out.contains(s) { out.push(s) } } }
+    fn actions(m: Model, s: State, mut out: Vec<Act>) {
+        // people don't have to do anything. `verify` only sees that when it's a step
+        let goes_on = false
+        each_step(m, s) { a, _n =>
+            if verify.Temporal.law(m, a).is_some() { goes_on = true }
+            out.push(a)
+        }
+        if !goes_on { out.push(Act { doing: .Standstill }) }
+    }
+    fn step(m: Model, s: State, a: Act) -> Option<State> {
+        match a.doing {
+            .Standstill => .Some(s)
+            .Own(k) => goes(m, s, a.epic.to_u64(), m.node(s.epics[a.epic.to_u64()]).steps[k.to_u64()])
+            _ => next(m, s, a)
+        }
+    }
+    fn check(m: Model, s: State, mut broken: Vec<verify.FailureId>) {
+        holds(m, mut broken, .OneEpicAtATime, one_at_a_time(m, s))
+        each_step(m, s) { a, _n => if broken_by(m, s, a) is .Some(what) { holds(m, mut broken, what, false) } }
+    }
+}
+
+/// The epic of this number.
+@derive(Copy)
+pub enum Reached { Rest(u8) }
+
+@derive(Copy, Eq)
+pub enum Law {
+    GoesOn(u8)
+    /// Somebody gets the turn when it's free. Who that is depends on the order.
+    TurnIsTaken
+}
+
+impl verify.Temporal<State, Act, Reached, Law> for Model {
+    fn holds(m: Model, p: Reached, s: State) -> bool { match p { .Rest(i) => has_rest(m, s, i.to_u64()) } }
+    /// Everybody goes on working. Whether anybody ever approves, explains a review, says what should happen or publishes what
+    /// an epic waits for is left open.
+    fn law(m: Model, a: Act) -> Option<Law> {
+        if a.doing == .TakesTurn { return .Some(.TurnIsTaken) }
+        let is_work = match a.doing {
+            .GivesUpTurn => true
+            .Own(_) => if a.own is .Some(one) { is_work(m.words, one) } else { false }
+            _ => false
+        }
+        if is_work { .Some(.GoesOn(a.epic)) } else { .None }
+    }
+    fn law_bit(_m: Model, law: Law) -> u8 { match law { .GoesOn(i) => i, .TurnIsTaken => 0u8 } }
+    fn properties(_m: Model, mut props: Vec<verify.Property<Reached>>, mut fair: Vec<verify.Fairness<Law>>) {
+        fair.push(.Weak { law: .TurnIsTaken })
+        for i in 1u8..=3u8 {
+            props.push(.AlwaysEventually { pred: .Rest(i) })
+            fair.push(.Weak { law: .GoesOn(i) })
+        }
+    }
+}
+
+/// The swarm and its agents do it by themselves, with nothing from anybody else. Going back to CI is work too.
+priv fn is_work(m: proof.Model, a: proof.Act) -> bool {
+    let .Moves(line) = a.doing else { return false }
+    let is_own = a.open.cause == .Nothing && a.open.input is .Nothing | .Good | .Coder
+    is_own && (m.is_forward(a) || m.lines.line(line).name == "main-moved")
+}
+
+/// The step that breaks an assumption about steps, after the way to where it's possible.
+pub fn last_step(m: Model, way: Vec<Act>, assumption: str) -> Option<Act> {
+    let starts: Vec<State> = []
+    verify.Model.init(m, mut starts)
+    for s in starts {
+        let (at, fits) = (s, true)
+        for a in way { if next(m, at, a) is .Some(n) { at = n } else { fits = false } }
+        if !fits { continue }
+        let last: Option<Act> = .None
+        each_step(m, at) { a, _n => if last.is_none() && broken_by(m, at, a) is .Some(what) { if what.name() == assumption { last = .Some(a) } } }
+        if last.is_some() { return last }
+    }
+    .None
+}
+
+/// In the words of the machine files, as in `epic 2: ci-passed`.
+pub fn in_words(m: Model, a: Act) -> str {
+    let what = match a.doing {
+        .Own(_) => if a.own is .Some(one) { proof.in_words(m.words, one) } else { "" }
+        .TakesTurn => "it gets its turn"
+        .GivesUpTurn => "it gives up its turn"
+        .MainMoves => "main moves"
+        .Standstill => "nobody does anything any more"
+    }
+    if a.epic == 0u8 { what } else { "epic ${a.epic}: ${what.strip_prefix("epic: ") ?? what}" }
+}

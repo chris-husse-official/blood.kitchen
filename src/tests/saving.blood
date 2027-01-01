@@ -1,0 +1,175 @@
+/// Reads and saves the same as the first version did when it was recorded.
+namespace tests.saving
+
+/// Empty, with all its tables. The rows that a test puts in are gone when it's done with them.
+priv fn with_rows(s: store.Store, there: Map<str, Vec<str>>, work: lite.Db -> () from {} fails E) needs { lite.Sqlite } fails { lite.Refused, E } {
+    s.db.script("BEGIN; PRAGMA defer_foreign_keys = ON")?
+    defer { s.db.script("ROLLBACK") ?? () }
+    s.db.runs_triggers(false)
+    for table in there.keys_view() {
+        let rows = there.get_cloned(table) ?? []
+        s.db.script("INSERT INTO $table VALUES (${std.text.join(rows, "), (")})")?
+    }
+    s.db.runs_triggers(true)
+    work(s.db)?
+}
+
+fn rows_of(c: std.json.Cursor) -> Map<str, Vec<str>> fails { std.json.Bad } {
+    let found: Map<str, Vec<str>> = Map.new()
+    let tables = c
+    while tables.next_field()? is .Some(one) {
+        let rows: Vec<str> = []
+        let all = one.value
+        while all.next_elem()? is .Some(row) { rows.push(row.as_str()?) }
+        found.insert(one.key_str()?, move rows)
+    }
+    found
+}
+
+priv fn texts(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let found: Vec<str> = []
+    let all = c
+    while all.next_elem()? is .Some(one) { found.push(one.as_str()?) }
+    found
+}
+
+/// The rows that a step leaves: what was there, without what is gone and with what is new.
+priv fn after(there: Map<str, Vec<str>>, changes: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let left = there.clone()
+    let tables = changes
+    while tables.next_field()? is .Some(one) {
+        let name = one.key_str()?
+        let gone = texts(one.value.index(0)?)?
+        let rows = [row.clone() for row in left.get_cloned(name) ?? [] if !gone.contains(row)]
+        rows.append_move(texts(one.value.index(1)?)?)
+        left.insert(name, move rows)
+    }
+    let all: Vec<str> = []
+    for name in left.keys_view() { for row in left.get_cloned(name) ?? [] { all.push("$name: $row") } }
+    all.sort()
+    all
+}
+
+/// What isn't the same, one line for each.
+priv fn differs(found: Vec<str>, wanted: Vec<str>) -> Vec<str> {
+    let all = ["missing: $one" for one in wanted if !found.contains(one)]
+    for one in found { if !wanted.contains(one) { all.push("too much: $one") } }
+    if all.is_empty() && found.len() != wanted.len() { all.push("${found.len()} rows, not ${wanted.len()}") }
+    all
+}
+
+/// By the name of each part, what the facts say.
+priv fn told(f: flow.Facts) -> Vec<(str, str)> {
+    let passed = ["$who: ${f.passed.get_cloned(who)}" for who in f.passed.keys_view()]
+    passed.sort()
+    let answers = ["$name: ${f.answers.get_cloned(name)}" for name in f.answers.keys_view()]
+    answers.sort()
+    [
+        ("ticket", "${f.ticket}")
+        ("tickets", "${f.tickets}")
+        ("results", "${f.results}")
+        ("question", "${f.question}")
+        ("passed on", "${f.passed_on}")
+        ("replies", "${f.replies}")
+        ("requests", "${f.requests}")
+        ("small", "${f.small}")
+        ("reviews", "${f.reviews}")
+        ("wanted", "${f.wanted}")
+        ("interference", "${f.interference}")
+        ("merged by hand", "${f.merged_by_hand}")
+        ("merge begun", "${f.merge_begun}")
+        ("merging", "${f.merging}")
+        ("findings", "${f.findings}")
+        ("judgement", "${f.judgement}")
+        ("passed", "$passed")
+        ("on merge request", "${f.on_merge_request}")
+        ("missing", "${f.missing}")
+        ("cancelling", "${f.cancelling}")
+        ("answered", "${f.answered}")
+        ("asks you", "${f.asks_you}")
+        ("worker", "${f.worker}")
+        ("main", "${f.main}")
+        ("tested too", "${f.tested_too}")
+        ("planned merges", "${f.planned_merges}")
+        ("in main", "${f.in_main}")
+        ("in order", "${f.in_order}")
+        ("unmerged", "${f.unmerged}")
+        ("ever merged", "${f.ever_merged}")
+        ("at once", "${f.at_once}")
+        ("import first", "${f.import_first}")
+        ("about", "${f.about}")
+        ("written", "${f.written}")
+        ("answers", "$answers")
+        ("counts", "${f.counts}")
+    ]
+}
+
+/// What isn't as it was recorded.
+priv fn wrong_in(s: store.Store, line: str) -> Vec<str> needs { lite.Sqlite } fails {
+    lite.Refused
+    std.json.Bad
+    store.facts.NoTicket
+    board.step.NothingChosen
+} {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let there = rows_of(c.field("there")?)?
+    let ticket = c.field("ticket")?.as_i64()?
+    let names = texts(c.field("repositories")?)?
+    let wrong: Vec<str> = []
+    with_rows(s, there) { db =>
+        let f = store.facts.load(db, ticket, names)?
+        if c.opt_field("facts")? is .Some(wanted) {
+            let (found, all) = (told(f), told(tests.recorded.facts(wanted)?))
+            for i in 0..found.len() { if found[i] != all[i] { wrong.push("${found[i].0} is ${found[i].1}, not ${all[i].1}") } }
+            return
+        }
+        let choice = flow.ask.choose(f)
+        let repositories = flow.order.Repositories { names: names.clone(), needs: rows_of(c.field("needs")?)? }
+        store.search.refill(db)?
+        let step = store.save.take(db, c.field("event")?.as_i64()?, f, choice, repositories)?
+        if step.name != c.field("name")?.as_str()? { wrong.push("it took ${step.name}") }
+        let saved = [row.clone() for row in tests.outside.rows_of(db)? if !row.starts_with("defined_move: ") && !row.starts_with("chat_search: ")]
+        wrong.append_move(differs(saved, after(there, c.field("changes")?)?))
+        let searched = tests.outside.rows_of(db)?
+        store.search.refill(db)?
+        if tests.outside.rows_of(db)? != searched { wrong.push("the search doesn't know what was written") }
+        for row in db.rows("PRAGMA foreign_key_check", [])? { wrong.push("${row.text(0)} refers to nothing in ${row.text(2)}") }
+    }?
+    wrong
+}
+
+/// Every line whose number leaves `rest` when it's divided by `parts`, so that several tests share them.
+priv fn part(rest: u64, parts: u64) needs { lite.Sqlite, std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    lite.Refused
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+    store.facts.NoTicket
+    board.step.NothingChosen
+} {
+    let s = store.Store.empty()?
+    defer s.close()
+    s.allow(flow.made.moves.all())?
+    let all = tests.recorded.lines("saved.jsonl.gz")?
+    assert all.len() > 100
+    let wrong: Vec<str> = []
+    for i in 0..all.len() {
+        if i % parts != rest { continue }
+        let its: Vec<str> = wrong_in(s, all[i]) catch {
+            lite.Refused { why, name, .. } => ["it was refused: $why $name"]
+            _ => ?
+        }
+        for one in its { wrong.push("line ${i + 1}: $one") }
+    }
+    std.test.assert_eq_str("what differs", std.text.join(wrong, "\n"), "")
+}
+
+@tag("slow")
+test "what was recorded is read and saved the same, part 1" { provide { std.sys.Host, lite.Sqlite } { part(0, 3)? } }
+
+@tag("slow")
+test "what was recorded is read and saved the same, part 2" { provide { std.sys.Host, lite.Sqlite } { part(1, 3)? } }
+
+@tag("slow")
+test "what was recorded is read and saved the same, part 3" { provide { std.sys.Host, lite.Sqlite } { part(2, 3)? } }

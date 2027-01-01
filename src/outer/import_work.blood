@@ -1,0 +1,444 @@
+/// Who imports a project: fetches its code, gives an agent what it needs, and says how that ended.
+namespace outer.importing
+
+const TRIES: i64 = 3 // so many agents may fail before you're asked
+
+/// How one try has ended.
+enum Came {
+    /// Not at all: it was stopped, or has to wait.
+    Nothing
+    /// Its session is lost, so it begins again.
+    Lost
+    Found { text: str, found: roles.importer.Imported, tests: Option<Vec<str>> }
+    Over(End)
+}
+
+pub layer Works.Real(w: With): Works needs { Imports } {
+    fn found(i: Import) -> Import { found_in(i) }
+    fn work(i: Import, stop: sys.Stop) -> Import { w.works(i, stop) }
+    fn save(i: Import) -> () fails { NotSaved } { w.saves(i)? }
+}
+
+/// What was found before counts.
+pub fn found_in(i: Import) -> Import needs { std.sys.Fs } {
+    let .Some(done) = done_in(i.project.importing().done()) else { return i.clone() }
+    Import { repositories: done.repositories.clone(), end: .Some(done.end()), done: .Some(done), ..i.clone() }
+}
+
+fn With.works(w: With, given: Import, stop: sys.Stop) -> Import needs { Imports } {
+    let i = Import { waits: .None, ..given.clone() }
+    w.goes_on(mut i, stop) catch {
+        projects.settings.Wrong { problems } => i.end = .Some(gave_up(w, i, std.text.join(problems, "; "))) // you've changed the settings
+        std.sys.IoError { path, kind } => w.fails_once(mut i, "$path: $kind", stop)
+        repo.Failed.Stopped { .. } => return i
+        repo.Failed.Unreachable { why } | repo.Failed.SignInRefused { why, .. } => i.waits(why, false)
+        repo.Failed.Git { why } => w.fails_once(mut i, repo.in_one_line(why), stop)
+        failed => w.fails_once(mut i, failed.why(), stop)
+    }
+    i
+}
+
+fn With.goes_on(w: With, mut i: Import, stop: sys.Stop) needs { Imports } fails { repo.Failed, projects.settings.Wrong, std.sys.IoError } {
+    let home = i.project.importing()
+    while true {
+        match w.tries_once(mut i, stop)? {
+            .Nothing => return
+            .Lost => {}
+            .Over(end) => {
+                i.end = .Some(end.clone())
+                return
+            }
+            .Found { text, found, tests } => {
+                let done = Done { id: outer.requests.random()[0..16].clone(), text: text.clone(), found: found.clone(), tests: tests.clone(), begun: i.begun.clone(), repositories: i.repositories.clone() }
+                if !w.is_behind(i, done) {
+                    done.write(home.done())?
+                    i.end = .Some(done.end())
+                    i.done = .Some(done)
+                    return
+                }
+                done.write(home.last())? // the project works on while somebody brings the two together
+            }
+        }
+        if stop.is_set() { return }
+    }
+}
+
+fn Import.waits(mut i: Import, why: str, account: bool) needs { std.sys.Clock, std.sys.Fs, sys.Linux } {
+    i.waits = .Some(Waits { why: why.clone(), since: std.sys.Clock.wall(), sign_ins: i.project.of.sign_ins_saved(), account })
+}
+
+fn Import.waits_for(mut i: Import, account: str) needs { std.sys.Clock, std.sys.Fs, sys.Linux } { i.waits("It waits for an account: $account", true) }
+
+/// Somebody else tries it, up to a point.
+fn With.fails_once(w: With, mut i: Import, why: str, stop: sys.Stop) needs { std.sys.Clock, std.sys.Fs, sys.Linux, run.Voice } {
+    i.failed += 1
+    if stop.is_set() { return }
+    if i.failed >= TRIES {
+        i.end = .Some(gave_up(w, i, "It was tried $TRIES times. The last time: $why"))
+        return
+    }
+    i.waits("The import failed and is tried again. $why", false)
+    run.Voice.say("the import of ${i.project.name} failed, and is tried again. $why")
+}
+
+fn With.tries_once(w: With, mut i: Import, stop: sys.Stop) -> Came needs { Imports } fails { repo.Failed, projects.settings.Wrong, std.sys.IoError } {
+    let home = i.project.importing()
+    if i.halted.clone() is .Some(halted) {
+        let account = w.account() catch { projects.accounts.NotNow { why } => {
+            i.waits_for(why)
+            return .Nothing
+        } }
+        i.halted = .None
+        let worktrees = w.worktrees(i, halted.settings, stop)
+        return w.works_on(mut i, halted, worktrees, account, stop)?
+    }
+    run.halting.forget(home.halted())? // it begins again
+    i.repositories = w.all_repositories(i)?
+    let text = w.text(i)?
+    let settings = w.settings_as(i.project.name, text, .None)?
+    let worktrees = w.worktrees(i, settings, stop)
+    let fetched = worktrees.main()?.is_some()
+    let refused = try { worktrees.sync()?; "" } catch {
+        repo.Failed.Git { why } => repo.in_one_line(why)
+        repo.Failed.TookTooLong { why } => repo.in_one_line(why)
+        _ => ?
+    }
+    if refused != "" {
+        let comes = w.comes(i)
+        if fetched || !i.new && comes == "" { return .Over(gave_up(w, i, refused)) } // it was all there once
+        let what = if i.new { "The project ${i.project.name} isn't added, and nothing of it is left here." } else { "$comes can't be added to ${i.project.name}, which works on as before." }
+        return .Over(.NotAdded("$what $refused"))
+    }
+    let account = w.account() catch { projects.accounts.NotNow { why } => {
+        i.waits_for(why)
+        return .Nothing
+    } }
+    let version = worktrees.main()? ?? fail repo.Failed.Git { why: "it has no main" }
+    let required = required(i.repositories)?
+    let (requirements, gates, last) = w.begins(mut i)?
+    let folder = worktrees.reading(version, .None)?.folder.clone()
+    let about = roles.importer.About {
+        project: i.project.name.clone()
+        repositories: adopted_in(worktrees, version)?
+        folder: folder.clone()
+        requirements
+        talked: [(one.author.clone(), one.text.clone()) for one in i.talked]
+        gates
+        last
+        needs: needs_of(i.repositories)
+        required
+    }
+    let file = next(home.runs(), ".jsonl")?
+    let halted = Halted { text, settings, version, folder, so_far: SoFar { role: roles.importer.Imports.new(about) }, file }
+    w.works_on(mut i, halted, worktrees, account, stop)?
+}
+
+/// The one of its agent.
+fn With.account(w: With) -> run.Account needs { projects.accounts.Connected } fails { projects.accounts.NotNow } {
+    let its = projects.accounts.Connected.for_one(w.shared.importer)?
+    let provider = projects.providers.named(w.looks.providers, w.shared.importer.provider) ?? fail projects.accounts.NotNow { why: "nobody knows ${w.shared.importer.provider}" }
+    run.Account { provider, model: its.model.clone(), secret: its.secret.clone() }
+}
+
+/// Also when its agent goes on after it was halted.
+fn With.works_on(w: With, mut i: Import, there: Halted, move worktrees: repo.Worktrees, account: run.Account, stop: sys.Stop) -> Came needs { Imports } fails {
+    repo.Failed
+    std.sys.IoError
+} {
+    let home = i.project.importing()
+    let adopted = adopted_in(worktrees, there.version)?
+    let trying = std.sync.Shared.new(Trying { w: w.clone(), home: home.clone(), text: there.text.clone(), settings: there.settings.clone(), worktrees: move worktrees, version: there.version.clone(), adopted, stop, now: std.sync.Mutex.new(there.so_far.clone()) })
+    let share = std.sync.Shared.share(trying)
+    let lives = run.Thinker.new(container_for(i))
+    let work = run.alone.Work { folder: there.folder.clone(), account: account.clone(), file: there.file.clone(), limit: there.settings.limits.coder, kept: home.halted() }
+    let done = provide { run.alone.Role.Importer(move share) } { try run.alone.works(work, lives, stop) }
+    lives.stop()
+    lives.close()
+    let so_far = std.sync.Shared.with(trying) { t => t.now.with { mut n => n.clone() } }
+    let told = std.sync.Shared.with(trying) { t => if so_far.role.ready is .Some(found) { w.told(i, t, found, so_far.role.failing) } else { "" } }
+    let_go(move trying)
+    let role = so_far.role.clone()
+    let ending = done?.ending.clone()
+    if stop.is_set() { return .Nothing }
+    if !role.is_done() { // what it tried last can have passed meanwhile
+        if ending.halts() {
+            i.halted = .Some(Halted { so_far, ..there.clone() })
+            i.waits_for(if (try w.account()) is .Err(projects.accounts.NotNow { why }) { why.clone() } else { ending.why.clone() })
+            return .Nothing
+        }
+        if ending.how == .Interrupted { return .Lost }
+        if ending.how != .HandedIn {
+            w.fails_once(mut i, "${ending.why}. ${there.file} has everything", stop)
+            return .Nothing
+        }
+    }
+    if role.needs is .Some(needs) { return .Over(.NeedsYourMachine(w.asks_you(i, "Install what its whole suite needs on the machine that the swarm runs on: $needs"))) }
+    if role.gave_up is .Some(why) { return .Over(gave_up(w, i, why)) }
+    let found = role.ready.clone() ?? fail repo.Failed.Git { why: "nothing was handed in" }
+    .Found { text: told, found, tests: if role.failing.is_empty() { .None } else { .Some(role.failing.clone()) } }
+}
+
+/// It sees the code of its project, which its agent can try things out with, and nothing else.
+fn container_for(i: Import) -> run.ThinkerAt {
+    let home = i.project.importing()
+    let sees: Vec<run.Mount> = [run.Mount { source: home.worktrees(), writable: true }, run.Mount { source: home.known() }]
+    for one in i.repositories { sees.push(run.Mount { source: copy_of(home, i.repositories, one.name) }) }
+    run.ThinkerAt {
+        whose: run.Whose { swarm: i.project.of.name.clone() }
+        name: "importer-${i.project.name}"
+        folder: std.path.join(home.agents(), "importer")
+        caches: home.caches()
+        tools: run.with_just(projects.settings.usual_tools())
+        sees
+    }
+}
+
+// ---- its agent ------------------------------------------------------------------------------------------------------
+
+layer run.alone.Role.Importer(move given: std.sync.Shared<Trying>): run.alone.Role needs { Imports } {
+    let there: std.sync.Shared<Trying> = move given
+    defer let_go(move there)
+    fn name() -> str { roles.importer.IMPORTER.clone() }
+    fn commands() -> Vec<str> { roles.importer.commands() }
+    fn request() -> str fails { run.alone.Broke } { role_of(there).request() }
+    fn again() -> str { "" }
+    fn stopped() -> run.alone.Stops fails { run.alone.Broke } { stops(there) }
+    fn command(verb: str, words: Vec<str>, files: Vec<(str, str)>) -> run.channel.Reply fails { run.Refused, run.Misused, run.alone.Broke } {
+        answers(there, verb, words, files)?
+    }
+    fn waited() -> i64 { waited(there) }
+}
+
+/// What the current command names.
+layer roles.Files.Given(files: Vec<(str, str)>): roles.Files {
+    fn file(name: str) -> str fails { run.Refused } { text_in(files, name) ?? fail run.refused("$name can't be read") }
+}
+
+layer roles.importer.Tries.Real(t: view Trying): roles.importer.Tries needs { Imports } {
+    fn read(raw: roles.importer.Raw) -> roles.importer.Imported fails { run.Refused } { t.read(raw)? }
+    fn tried(given: roles.importer.Imported) -> roles.importer.Tried { t.tried(given) }
+    fn whole_suite() -> Option<roles.importer.Tried> { t.whole_suite() }
+    fn look_through(texts: Vec<str>) -> () fails { run.Refused } { if has_a_secret(texts) { fail run.refused(projects.secrets.FOUND) } }
+}
+
+/// Gives back a share of it.
+fn let_go(move there: std.sync.Shared<Trying>) { std.sync.Shared.release_with(move there) { move t => t.close() } }
+
+fn Trying.role(t: Trying) -> roles.importer.Imports { t.now.with { mut n => n.role.clone() } }
+
+fn role_of(there: std.sync.Shared<Trying>) -> roles.importer.Imports { std.sync.Shared.with(there) { t => t.role() } }
+
+fn waited(there: std.sync.Shared<Trying>) -> i64 { std.sync.Shared.with(there) { t => t.now.with { mut n => n.waited } } }
+
+fn stops(there: std.sync.Shared<Trying>) -> run.alone.Stops {
+    match std.sync.Shared.with(there, { t => t.now.with { mut n => n.role.stopped() } }) {
+        .Reminded(text) => .GoesOn(text.clone())
+        .Ends(ending) => .Ends(ending.clone())
+    }
+}
+
+/// Why nothing came of a command.
+enum No { Refused(run.Refused), Misused(run.Misused), Broke(run.alone.Broke) }
+
+fn answers(there: std.sync.Shared<Trying>, verb: str, words: Vec<str>, files: Vec<(str, str)>) -> run.channel.Reply needs { Imports } fails {
+    run.Refused
+    run.Misused
+    run.alone.Broke
+} {
+    std.sync.Shared.with(there) { t => try t.answers(verb, words, files) }? catch {
+        No.Refused(why) => fail why
+        No.Misused(why) => fail why
+        No.Broke(why) => fail why
+    }
+}
+
+/// A command can take long, and meanwhile others ask what has come of it.
+fn Trying.answers(t: Trying, verb: str, words: Vec<str>, files: Vec<(str, str)>) -> run.channel.Reply needs { Imports } fails { No } {
+    let role = t.role()
+    let wrong: Option<No> = .None
+    let said = provide { roles.importer.Tries.Real(t), roles.Files.Given(files) } {
+        role.command(verb, words) catch {
+            run.Refused { problems, usage } => {
+                wrong = .Some(.Refused(run.Refused { problems, usage }))
+                run.channel.over()
+            }
+            run.Misused { usage } => {
+                wrong = .Some(.Misused(run.Misused { usage }))
+                run.channel.over()
+            }
+        }
+    }
+    let broke = t.now.with { mut n => n.broke.take() }
+    if broke is .Some(why) { fail No.Broke(run.alone.Broke { why }) }
+    t.now.with { mut n => n.role = role.clone() }
+    if wrong is .Some(why) { fail why }
+    said
+}
+
+// ---- what it works with ---------------------------------------------------------------------------------------------
+
+/// Those that the settings have now, and those that come. Again after they're saved, they're the same.
+fn With.all_repositories(w: With, i: Import) -> Vec<projects.settings.Repository> needs { std.sys.Fs } fails { projects.settings.Wrong } {
+    let found = w.looks.read(i.project, true)?.repositories.clone()
+    for one in i.comes {
+        if found.any({ other => other.address == one.address && other.branch == one.branch }) { continue }
+        let names = [other.name.clone() for other in found]
+        found.push(if names.contains(one.name) { projects.settings.Repository { name: projects.adding.name_of(one.address, names), ..one.clone() } } else { one.clone() })
+    }
+    found
+}
+
+/// What GitHub says that the branches require now, in words. Empty: nobody can say.
+fn required(repositories: Vec<projects.settings.Repository>) -> str needs { projects.adding.Reach } fails { repo.Failed } {
+    let all: Vec<Option<hub.Needs>> = []
+    for one in repositories {
+        all.push(projects.adding.Reach.needs(one.address, one.branch) catch {
+            repo.Failed.Git { .. } => Option<hub.Needs>.None // its code was fetched, so the agent finds out what it can without this
+            _ => ?
+        })
+    }
+    projects.adding.CanBeAdded { repositories: repositories.clone(), required: all }.requirements()
+}
+
+/// Remembers what the settings are now, and puts there what its agent is shown of them: the requirements, the folder with a
+/// copy of the gates, and what was found before.
+fn With.begins(w: With, mut i: Import) -> (str, Option<str>, Option<roles.importer.Last>) needs { repo.Here } fails { repo.Failed, std.sys.IoError } {
+    let (name, home) = (i.project.name.clone(), i.project.importing())
+    let _ = w.settings.commit(repo.BY_HAND)?
+    i.begun = w.settings.now()? ?? fail repo.Failed.Git { why: "the settings have no commit" }
+    if !sys.exists(home.begun()) { sys.write_whole(home.begun(), std.bytes.of_str(i.begun), 0o644)? }
+    let files = w.settings.files(name, i.begun)?
+    let (folder, gates) = (home.known(), gates_among(files))
+    if sys.exists(folder) { sys.remove(folder)? }
+    sys.make_folders(folder)?
+    for one in gates {
+        if one.mode == repo.SYMLINK { continue } // it could lead anywhere
+        let path = std.path.join(folder, "${repo.GATES}/${one.name}")
+        sys.make_folders(sys.parts(path).0)?
+        sys.write(path, one.data)?
+    }
+    let last: Option<roles.importer.Last> = .None
+    if done_in(home.last()) is .Some(before) {
+        let file = std.path.join(folder, "import.json")
+        sys.write(file, std.bytes.of_str(roles.importer.handed_in(before.found)))?
+        last = .Some(roles.importer.Last { file, changed: differing(gates_among(w.settings.files(name, before.begun)?), gates) })
+    }
+    (words_in(files, sys.parts(i.project.requirements()).1), if gates.is_empty() { .None } else { .Some(std.path.join(folder, repo.GATES)) }, last)
+}
+
+/// The names of those that aren't the same in both.
+fn differing(one: Vec<repo.File>, other: Vec<repo.File>) -> Vec<str> {
+    let all: Vec<str> = []
+    for file in one { if !other.contains(file) { all.push(file.name.clone()) } }
+    for file in other { if !one.contains(file) && !all.contains(file.name) { all.push(file.name.clone()) } }
+    all.sort()
+    all
+}
+
+/// Of `project.yaml`, as it's afterwards. You can change that file meanwhile.
+fn With.text(w: With, i: Import) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = sys.read_text(std.path.join(i.project.settings(), "project.yaml"))?
+    let before = projects.yaml.read(text) ?? projects.yaml.Value.Null
+    let was_alone = if before.get("repositories") is .Some(there) && there is .List(all) { all.len() == 1 } else { false }
+    if was_alone && i.repositories.len() > 1 && before.get("protected") is .Some(there) && there is .List(globs) && !globs.is_empty() {
+        // the only one until now is the first of several, and then each glob begins with a name
+        text = projects.yaml.changed(text, "protected", projects.yaml.texts(["${i.repositories[0].name}/${one.as_text() ?? ""}" for one in globs]))
+    }
+    projects.yaml.changed(text, "repositories", projects.settings.repositories_of(i.repositories))
+}
+
+/// The central copy of this one of them. The first one's has no name.
+fn copy_of(home: sys.ProjectHome, repositories: Vec<projects.settings.Repository>, name: str) -> str {
+    if name == repositories[0].name { home.repo() } else { home.repository(name) }
+}
+
+/// Without the gates: those that the settings have are what is looked for.
+fn With.worktrees(w: With, i: Import, settings: projects.settings.Settings, stop: sys.Stop) -> repo.Worktrees needs { projects.Here, hub.token.SignIns } {
+    let home = i.project.importing()
+    let author: Option<repo.Person> = if settings.author is .Some(one) { .Some(repo.Person { name: one.name.clone(), address: one.address.clone() }) } else { repo.person_of_machine() }
+    let at = repo.WorktreesAt { folder: home.worktrees(), owners: home.owners(), versions: home.versions(), prefix: settings.branch_prefix.clone() }
+    repo.Worktrees.new(w.looks.sources(home, i.repositories), at, repo.GitOptions { person: author, stop: .Some(stop), silence: .Some(w.silence) })
+}
+
+fn adopted_in(worktrees: repo.Worktrees, version: str) -> Vec<(str, bool)> needs { repo.Here } fails { repo.Failed } {
+    let all: Vec<(str, bool)> = []
+    for part in worktrees.parts(version)? { all.push((part.name.clone(), worktrees.one(part.name).central.is_adopted(part.id)?)) }
+    all
+}
+
+// ---- whether it can still be saved ----------------------------------------------------------------------------------
+
+/// When that can't be said, saving it says why.
+fn With.is_behind(w: With, i: Import, done: Done) -> bool needs { repo.Here } {
+    if (try w.settings.commit(repo.BY_HAND)) is .Err(_) { return false }
+    let .Some(files) = (try w.settings.files(i.project.name, "HEAD")).ok() else { return false }
+    w.differs(i, done, files) catch {
+        projects.settings.Wrong { .. } => false
+        repo.Failed.Git { .. } | repo.Failed.TookTooLong { .. } | repo.Failed.Stopped { .. } | repo.Failed.LedAway { .. }
+            | repo.Failed.NotCheckedOut { .. } | repo.Failed.Unreachable { .. } | repo.Failed.SignInRefused { .. } | repo.Failed.Files { .. } => false
+    }
+}
+
+/// `files`: those that the settings have now. When it was killed while it was saved, they're what it found.
+fn With.differs(w: With, i: Import, done: Done, files: Vec<repo.File>) -> bool needs { repo.Here } fails { repo.Failed, projects.settings.Wrong } {
+    let now = w.all_repositories(i)?
+    if [(one.name.clone(), one.address.clone(), one.branch.clone()) for one in now] != [(one.name.clone(), one.address.clone(), one.branch.clone()) for one in done.repositories] { return true }
+    let (needs, then) = (needs_of(now), needs_of(done.repositories))
+    if !same_needs(needs, then) && !same_needs(needs, with_needs(then, done.found.needs)) { return true }
+    let gates = gates_among(files)
+    if differing(gates, gates_among(w.settings.files(i.project.name, done.begun)?)).is_empty() { return false }
+    !differing(gates, [file(one.0, one.1) for one in gate_files(done.found)]).is_empty()
+}
+
+fn same_needs(one: Map<str, Vec<str>>, other: Map<str, Vec<str>>) -> bool {
+    if one.len() != other.len() { return false }
+    for name in one.keys_view() { if one.get_cloned(name) != other.get_cloned(name) { return false } }
+    true
+}
+
+// ---- what you're told -----------------------------------------------------------------------------------------------
+
+fn With.told(w: With, i: Import, t: Trying, found: roles.importer.Imported, failing: Vec<str>) -> str needs { std.sys.Fs } {
+    let name = i.project.name.clone()
+    let parts: Vec<str> = ["The project $name is ready."]
+    if !i.new {
+        let comes = w.comes(i)
+        parts = ["The project $name is imported again${if comes == "" { "" } else { ", with $comes in it" }}."]
+    }
+    for gate in projects.settings.SCRIPTS {
+        let took = if t.run_of(gate) is .Some(ran) { " took ${long(ran.seconds)}${if ran.ok { "" } else { ", failed" }} and" } else { "" }
+        let what = if gate == run.CHECK { "is for the coders" } else { "is the whole suite, before each merge" }
+        parts.push("`$gate` $what. It$took runs:\n\n```\n${t.shown(found, gate)}\n```")
+    }
+    if !found.has_tests { parts.push("There are no tests, so the two only run what there is, such as the build and the linter.") }
+    if !failing.is_empty() {
+        let tests = std.text.join(["- $one" for one in failing], "\n")
+        parts.push("Some tests fail in its main branch already:\n\n$tests\n\nFixing them is its first epic, which is Ready already. Nothing else starts there until that is merged or cancelled.")
+    }
+    if i.repositories.len() > 1 {
+        let there = flow.order.Repositories { names: [one.name.clone() for one in i.repositories], needs: with_needs(needs_of(i.repositories), found.needs) }
+        parts.push("When something changes several of its repositories, they're merged in this order: ${std.text.join(there.in_order(), ", ")}. It follows from what they need of each other, which `project.yaml` has as `needs`:\n\n${flow.order.in_words(there.needs, there.names)}")
+    }
+    parts.push("All of it is in ${i.project.settings()}, also what merging requires. You can change it there.")
+    std.text.join(parts, "\n\n")
+}
+
+/// The repositories that come into a project that is there, in words. Empty: none do.
+fn With.comes(w: With, i: Import) -> str needs { std.sys.Fs } {
+    let there: Vec<str> = if (try w.looks.read(i.project, true)) is .Ok(its) { [one.address.clone() for one in its.repositories] } else { [] }
+    projects.listed([one.name.clone() for one in i.comes if !there.contains(one.address)])
+}
+
+fn gave_up(w: With, i: Import, why: str) -> End needs { std.sys.Fs } { .GaveUp(w.asks_you(i, why)) }
+
+fn With.asks_you(w: With, i: Import, why: str) -> str needs { std.sys.Fs } {
+    let name = i.project.name.clone()
+    let what = "The project $name couldn't be imported"
+    if !i.new {
+        let comes = w.comes(i)
+        what = "The project $name couldn't be imported again${if comes == "" { "" } else { ", with $comes in it" }}. It works on as before"
+    }
+    let clean = roles.texts.stripped(why)
+    while clean.ends_with(".") { clean = clean[0..clean.len() - 1].clone() }
+    "$what. $clean.\n\nAnswer here, in this thread, and the import begins again with your answer."
+}

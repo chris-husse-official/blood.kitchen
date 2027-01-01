@@ -1,0 +1,615 @@
+/// Epics of a whole swarm on the stand-in for GitHub, from CI to the merge, also while it's away. Each step of plain code is
+/// in src/tests/on_github.blood, and the kills are in src/tests/github_killed.blood.
+namespace tests.whole_on_github
+
+const HAND_IN: str = tests.under.HAND_IN
+const ONE: str = "echo one > one\n${tests.under.HAND_IN}"
+const TWO: str = "echo two > two\n${tests.under.HAND_IN}"
+/// The whole suite fails on it, and the CI agent removes it.
+const BROKEN: str = "echo no > broken\n${tests.under.HAND_IN}"
+const BACK: str = "GitHub can be reached again, so everything goes on."
+const OPEN: str = "SELECT id FROM ticket WHERE state NOT IN ('done', 'cancelled')"
+
+bundle Needed = { tests.under.Needed }
+
+/// Main requires `verify`, which passes for every commit there.
+priv fn there() -> tests.swarms.How needs { tests.hub_fake.Held } {
+    tests.hub_fake.tell() { mut f =>
+        f.required_checks = ["verify"]
+        f.passes = .Some("verify")
+        f.person("bob", "write")
+    }
+    tests.swarms.How { on_github: true }
+}
+
+/// You approve each epic.
+priv fn approved() -> tests.swarms.How needs { tests.hub_fake.Held } { tests.swarms.How { lines: "approval: owner\n", ..there() } }
+
+priv fn main(u: tests.under.Under) -> str needs { Needed } { u.t.project.git(["rev-parse", "main"]) }
+
+/// The epics in main, the first one first. Each is there with one commit.
+priv fn landed(u: tests.under.Under) -> Vec<str> needs { Needed } {
+    let all = u.t.project.git(["log", "--first-parent", "--reverse", "--format=%B", "main"]).lines()
+    [one["Swarm-Ticket: ".len()..one.len()].clone() for one in all if one.starts_with("Swarm-Ticket: ")]
+}
+
+priv fn until_done(u: tests.under.Under, epics: Vec<i64>) needs { Needed } { u.until() { epics.all({ one => u.state(one) == "done" }) && !u.looks() } }
+
+priv fn until_blocked(u: tests.under.Under, epic: i64) needs { Needed } { u.until() { u.state(epic) == "blocked" && !u.looks() } }
+
+priv fn failures(u: tests.under.Under) -> Vec<str> needs { Needed } { u.all("SELECT ticket, text FROM result WHERE kind = 'failure'") }
+
+priv fn requests(epic: i64) -> Vec<tests.hub_fake.Request> needs { Needed } { tests.hub_fake.tell() { mut f => f.requests.filter({ one => one.branch == "swarm/epic-$epic" }) } }
+
+priv fn at_github(u: tests.under.Under, branch: str) -> str needs { Needed } { u.t.project.git(["for-each-ref", "--format=%(objectname)", "refs/heads/$branch"]) }
+
+/// One commit of Bob's there.
+priv fn pushes(u: tests.under.Under, branch: str, file: str, text: str) -> str needs { Needed } {
+    provide { tests.hub_git.Git.Real(u.t.project.path, std.sys.Env.var("PATH") ?? "") } { tests.hub_fake.tell() { mut f => f.push("bob", branch, file, text, "One thing") } }
+}
+
+priv fn merges_by_hand(u: tests.under.Under, epic: i64) needs { Needed } {
+    let number = requests(epic)[0].number
+    provide { tests.hub_git.Git.Real(u.t.project.path, std.sys.Env.var("PATH") ?? "") } {
+        tests.hub_fake.tell() { mut f => // Bob may do that whatever main requires
+            let required = std.mem.take(mut f.required_checks)
+            let _ = f.merge_by_hand("bob", number)
+            f.required_checks = required
+        }
+    }
+}
+
+priv fn passed_ci(u: tests.under.Under, epic: i64) -> str needs { Needed } { u.one("SELECT sha FROM result WHERE ticket = $epic AND kind = 'ci' AND ok = 1 ORDER BY id DESC LIMIT 1") }
+
+priv fn has_no_branches(u: tests.under.Under) -> bool needs { Needed } { u.git(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/swarm"]) == "" }
+
+/// And nothing of it is left there or here.
+priv fn is_merged_once(u: tests.under.Under, epic: i64) needs { Needed } {
+    let (its, me) = (requests(epic), tests.hub_fake.tell() { mut f => f.me.clone() })
+    assert its.len() == 1 && its[0].merged_as.is_some() && its[0].merged_by == .Some(me)
+    assert landed(u).filter({ one => one == "$epic" }).len() == 1 && failures(u).is_empty()
+    assert at_github(u, "swarm/epic-$epic") == "" && has_no_branches(u)
+    assert u.asks_for(.Counts).made[2] == 0 && u.asks_for(.Counts).made[3] == 0
+}
+
+// ---- it goes away ---------------------------------------------------------------------------------------------------
+
+priv fn is_away() -> bool needs { Needed } { tests.hub_fake.tell() { mut f => f.away } }
+
+priv fn goes_away(u: tests.under.Under) needs { Needed } {
+    u.git_fails()
+    tests.hub_fake.tell() { mut f => f.away = true }
+}
+
+/// Once it's away for one of the two ways to it, it is for both.
+priv fn is_gone(u: tests.under.Under) -> bool needs { Needed } {
+    if !is_away() && !u.is_git_failing() { return false }
+    goes_away(u)
+    true
+}
+
+/// The longest pause between two tries is over too.
+priv fn comes_back(u: tests.under.Under) needs { Needed } {
+    u.git_works()
+    tests.hub_fake.tell() { mut f => f.away = false }
+    u.moves_clock(6)
+}
+
+/// A coder that waits for this file.
+priv fn waits_for(name: str, then: str) -> str { "while [ ! -e \"$$SCRIPTED/$name\" ]; do sleep 0.02; done\n$then" }
+
+priv fn puts(u: tests.under.Under, name: str) needs { Needed } { sys.write(std.path.join(u.t.home.caches(), "scripted/$name"), []) ?? () }
+
+/// What was said about GitHub itself.
+priv fn told(u: tests.under.Under) -> Vec<str> needs { Needed } { u.t.told().filter { one => one.starts_with("GitHub") || one.starts_with("The sign-in for GitHub") } }
+
+/// The outage begins when this is asked for. Another epic goes on, and you're told once.
+priv fn is_away_at(u: tests.under.Under, n: u64, asked: str) needs { Needed } {
+    let before = told(u).len()
+    if asked == "listen" { tests.hub_fake.tell() { mut f => f.passes = .None } }
+    let epic = u.epic(["echo $n > one-$n\n$HAND_IN"])
+    let second = u.epic([waits_for("on-$n", "echo $n > two-$n\n$HAND_IN")])
+    let task = u.tasks(second)[0]
+    match asked {
+        "listen" => {
+            u.until() { !requests(epic).is_empty() }
+            let number = requests(epic)[0].number
+            tests.hub_fake.tell() { mut f => f.meanwhile("GET */pulls/$number", .GoesAway) }
+        }
+        "push" => u.git_fails(" at push")
+        "fetching main" => u.t.at("github has merged", "echo 'fatal: Could not resolve host' | tee ../git-fails-at-fetch > ../git-fails-at-ls-remote")
+        _ => tests.hub_fake.tell() { mut f => f.meanwhile(asked, .GoesAway) }
+    }
+    u.until() { is_gone(u) }
+    puts(u, "on-$n")
+    u.until() { u.state(task) == "done" }
+    assert told(u).len() == before
+    u.moves_clock(11)
+    u.until() { told(u).len() > before }
+    for _ in 0..3 {
+        u.moves_clock(20)
+        let _ = u.looks()
+    }
+    let said = told(u)
+    assert said.len() == before + 1 && said[before].starts_with("GitHub can't be reached since ") && u.state(epic) != "done"
+    comes_back(u)
+    if asked == "listen" {
+        tests.hub_fake.tell() { mut f =>
+            f.passes = .Some("verify")
+            let _ = f.check("verify", f.requests[f.requests.len() - 1].head, "success", "", true)
+        }
+    }
+    until_done(u, [epic, second])
+    let all = told(u)
+    if all.len() != before + 2 || all[before + 1] != BACK { u.t.has_failed("$asked: ${std.text.join(all, "\n")}") }
+    is_merged_once(u, epic)
+    is_merged_once(u, second)
+}
+
+// ---- the usual way --------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the next epic begins on what GitHub has merged" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let first = u.epic([ONE])
+            until_done(u, [first])
+            let second = u.epic([TWO])
+            until_done(u, [second])
+            assert landed(u) == ["$first", "$second"] && !u.moves(second).contains("main-moved")
+            let said = std.text.join(u.said_at("#$first"), " ")
+            assert said.contains("is merged into main.") && !said.contains("isn't exactly") && told(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a fix of the CI agent is pushed too" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = u.epic([BROKEN])
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+            assert u.ends(epic, "ci_agent") == ["handed_in"] && !u.files("origin/main").contains("broken")
+        }
+        u.close()
+    }? } }
+}
+
+/// What is tested is a version then, and what GitHub has is one commit of the project. With the fix, nothing is left that the
+/// epic changes, and it's merged all the same.
+priv fn has_its_gates_in_the_settings(u: tests.under.Under, lines: str) needs { Needed } {
+    let before = main(u)
+    let epic = u.epic([lines.clone()])
+    until_done(u, [epic])
+    assert u.t.project.git(["log", "--format=%s", "$before..main"]) == "An epic"
+    let its = requests(epic)
+    assert its.len() == 1 && its[0].merged_as == .Some(main(u)) && failures(u).is_empty()
+    let tested = passed_ci(u, epic)
+    let its_commit = u.t.project.git(["--git-dir=${u.t.home.versions()}", "rev-parse", "$tested:shop"])
+    assert u.git(["rev-parse", "$its_commit^{tree}"]) == u.t.project.git(["rev-parse", "main^{tree}"])
+    assert u.ends(epic, "ci_agent") == if lines == ONE { [] } else { ["handed_in"] }
+    assert !u.t.project.git(["log", "--format=%B", "main"]).contains("Swarm-") && has_no_branches(u)
+}
+
+const GATES: [(str, str); 2] = [("check", "cd shop\n${tests.swarms.CHECK}"), ("verify", "cd shop\n${tests.swarms.VERIFY}")]
+
+@tag("slow")
+test "an epic of a project whose gates are only in the settings" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { gates: [one.clone() for one in GATES], ..there() })?
+        u.runs() {
+            has_its_gates_in_the_settings(u, ONE)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "an epic of a project whose gates are only in the settings, with a fix" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, tests.swarms.How { gates: [one.clone() for one in GATES], ..there() })?
+        u.runs() {
+            has_its_gates_in_the_settings(u, BROKEN)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "main moves between CI and the merge, when the epic is open" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.t.at("epic is open", tests.swarms.yours("yours.txt"))
+            let epic = u.epic([ONE])
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+            let tested = passed_ci(u, epic)
+            assert u.moves(epic).contains("main-moved") && u.t.project.git(["diff", tested.clone(), "main"]) == ""
+            assert u.t.project.git(["log", "-1", "--format=%s", "$tested^"]) == "Yours"
+        }
+        u.close()
+    }? } }
+}
+
+// ---- GitHub is away -------------------------------------------------------------------------------------------------
+
+@timeout(ms: 150000)
+@tag("slow")
+test "[R11.2-5] GitHub is away: it listens, and pushes" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.puts_git()
+            is_away_at(u, 1, "listen")
+            is_away_at(u, 2, "push")
+        }
+        u.close()
+    }? } }
+}
+
+@timeout(ms: 150000)
+@tag("slow")
+test "[R11.2-5] GitHub is away: the pull request, and its checks" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.puts_git()
+            is_away_at(u, 1, "POST */pulls")
+            is_away_at(u, 2, "GET */check-runs")
+        }
+        u.close()
+    }? } }
+}
+
+@timeout(ms: 150000)
+@tag("slow")
+test "[R11.2-5] GitHub is away: the merge, and main after it" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.puts_git()
+            is_away_at(u, 1, "PUT */merge")
+            is_away_at(u, 2, "fetching main")
+        }
+        u.close()
+    }? } }
+}
+
+/// An epic that waits for GitHub doesn't keep CI's only worktree.
+priv fn others_go_on(u: tests.under.Under, before: bool, lines: str) needs { Needed } {
+    u.puts_git()
+    let second = u.epic([waits_for("on", "$TWO --require-ci")])
+    let task = u.tasks(second)[0]
+    let epic = u.epic_of([[("coder", lines.clone())]])
+    if before {
+        // it goes away before the epic is in CI
+        u.script("product_manager", epic, waits_for("reviewed", tests.under.APPROVE))
+        u.until() { u.state(epic) == "product_review" }
+        goes_away(u)
+        puts(u, "reviewed")
+        u.until() { u.state(epic) == "ci" }
+    } else {
+        u.git_fails(" at push")
+        u.until() { is_gone(u) }
+    }
+    puts(u, "on")
+    u.until() { u.state(task) == "done" }
+    assert u.gates(task, "verify") == ["1"] && is_away() && u.state(epic) == "ci"
+    comes_back(u)
+    until_done(u, [epic, second])
+    assert failures(u).is_empty() && landed(u).len() == 2
+    assert u.ends(epic, "ci_agent") == if lines == BROKEN { ["interrupted"] } else { [] }
+}
+
+@tag("slow")
+test "CI goes on with others while GitHub is away: before the suite" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            others_go_on(u, true, ONE)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "CI goes on with others while GitHub is away: after the suite" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            others_go_on(u, false, ONE)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "CI goes on with others while GitHub is away: after a fix of the CI agent" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            others_go_on(u, false, BROKEN)
+            let lines = u.t.project.git(["log", "--format=%B", "main"]).lines()
+            assert lines.filter({ one => one == "Swarm-Fix: Removed what was broken" }).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+/// However long it is. What the agent fixed is on the epic's branch, so plain code goes on from there.
+@tag("slow")
+test "an outage is no failed try of the CI agent" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.puts_git()
+            u.git_fails(" at push")
+            let epic = u.epic([BROKEN])
+            u.until() { is_gone(u) }
+            u.moves_clock(181)
+            u.until() { !u.ends(epic, "ci_agent").is_empty() && u.ends(epic, "ci_agent")[0] != "" }
+            assert u.ends(epic, "ci_agent") == ["interrupted"] && failures(u).is_empty()
+            comes_back(u)
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+            assert u.ends(epic, "ci_agent") == ["interrupted"] && u.gates(epic, "verify") == ["0", "1"]
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "a short outage isn't told" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = u.epic([ONE])
+            u.until() { u.state(epic) == "ci" }
+            tests.hub_fake.tell() { mut f => f.away = true }
+            let asked = tests.hub_fake.tell() { mut f => f.heard.len() }
+            u.until() { tests.hub_fake.tell({ mut f => f.heard.len() }) > asked + 2 }
+            u.moves_clock(5)
+            for _ in 0..5 { let _ = u.looks() }
+            comes_back(u)
+            until_done(u, [epic])
+            assert told(u).is_empty()
+        }
+        u.close()
+    }? } }
+}
+
+/// Its merge was asked for, and nobody knows whether it was done. It wasn't.
+@tag("slow")
+test "an epic can be cancelled while GitHub is away" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let before = main(u)
+            tests.hub_fake.tell() { mut f => f.meanwhile("PUT */merge", .GoesAway) }
+            let epic = u.epic([ONE])
+            u.until() { is_away() }
+            u.cancels(epic)
+            for _ in 0..10 { let _ = u.looks() }
+            if u.state(epic) != "release" { u.t.has_failed("it's in ${u.state(epic)}") }
+            comes_back(u)
+            u.until() { u.state(epic) == "cancelled" && !u.looks() }
+            let its = requests(epic)
+            assert main(u) == before && its.len() == 1 && !its[0].open && its[0].merged_as.is_none() && at_github(u, "swarm/epic-$epic") == ""
+        }
+        u.close()
+    }? } }
+}
+
+/// It's merged all the same, so it can only be tried again. Whoever reads along has to know why nothing goes on.
+@tag("slow")
+test "why a merge can't be fetched is said once" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.t.at("github has merged", "mv ../github/acme/shop.git ../github/acme/gone.git")
+            let epic = u.epic([ONE])
+            let line = "epic $epic: it's merged, but it isn't done yet, since what was merged can't be fetched: "
+            u.until() { !u.said(line).is_empty() }
+            for _ in 0..3 {
+                u.moves_clock(6)
+                for _ in 0..5 { let _ = u.looks() }
+            }
+            assert u.state(epic) == "release"
+            std.sys.Fs.rename("${u.t.root}/github/acme/gone.git", "${u.t.root}/github/acme/shop.git") ?? ()
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+            assert u.said(line).len() == 1 && u.t.said().filter({ one => one.ends_with("It's tried again") }).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+// ---- the start ------------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "serve starts while GitHub is away" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.puts_git()
+            let epic = u.epic([ONE])
+            u.closes()
+            goes_away(u)
+            u.opens()
+            u.until() { u.state(u.tasks(epic)[0]) == "done" }
+            assert u.t.said().filter({ one => one.contains("The swarm starts with the main that it has") }).len() == 1
+            comes_back(u)
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+        }
+        u.close()
+    }? } }
+}
+
+@tag("slow")
+test "the first start needs GitHub" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            u.puts_git()
+            u.closes()
+            let _ = u.git(["update-ref", "-d", "refs/remotes/origin/main"])
+            goes_away(u)
+            let why = u.cannot_open()
+            assert why.contains("It waits for a service that it needs before it can start. GitHub can't be reached")
+            // its API answers again, and Git doesn't get through yet
+            tests.hub_fake.tell() { mut f => f.away = false }
+            why = u.cannot_open()
+            assert why.contains("the first start needs the project's remote, to get the code. ") && why.contains("can't be reached")
+            u.git_fails("", "fatal: Authentication failed for 'https://github.com/'")
+            why = u.cannot_open()
+            assert why.contains("the first start needs the project's remote") && why.contains("`swarmcafe login github`")
+            comes_back(u)
+            u.opens()
+        }
+        u.close()
+    }? } }
+}
+
+// ---- the sign-in ----------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "the sign-in stopped working" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            let epic = u.epic([ONE])
+            u.until() { u.state(epic) == "ci" }
+            tests.hub_fake.tell() { mut f => f.withdrawn = [tests.hub_fake.TOKEN.clone()] }
+            u.until() { !told(u).is_empty() }
+            for _ in 0..20 { let _ = u.looks() }
+            let said = told(u)
+            assert said.len() == 1 && said[0].starts_with("The sign-in for GitHub doesn't work") && said[0].contains("`swarmcafe login github`")
+            assert !said[0].contains(tests.hub_fake.TOKEN) && u.state(epic) != "done"
+            tests.hub_fake.tell() { mut f => f.withdrawn = [] }
+            u.moves_clock(6)
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+            assert told(u).len() == 2 && told(u)[1] == "The sign-in for GitHub works again, so everything goes on."
+        }
+        u.close()
+    }? } }
+}
+
+// ---- cancelled, and somebody else -----------------------------------------------------------------------------------
+
+@tag("slow")
+test "a cancelled epic keeps the commits of somebody else" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, approved())?
+        u.runs() {
+            let epic = u.epic([ONE])
+            until_blocked(u, epic)
+            let theirs = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n")
+            u.cancels(epic)
+            u.until() { u.state(epic) == "cancelled" && !u.looks() }
+            assert at_github(u, "swarm/epic-$epic") == theirs
+            assert u.t.said().filter({ one => one.contains("commits of somebody else, so it stays") }).len() == 1
+        }
+        u.close()
+    }? } }
+}
+
+/// Also a comment on a line, and whoever builds it reads it.
+@tag("slow")
+test "what somebody says there reaches the epic" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, approved())?
+        u.runs() {
+            let epic = u.epic([ONE])
+            until_blocked(u, epic)
+            tests.hub_fake.tell() { mut f =>
+                let _ = f.review("bob", f.requests[0].number, "CHANGES_REQUESTED", "Name it two", [tests.hub_fake.Lines { path: "one", last: 1, says: "Why?" }])
+            }
+            u.until_some("SELECT 1 FROM change_request")
+            let its = u.all("SELECT kind, author, text FROM change_request")
+            assert its == ["review|bob|Name it two\n\none:1: Why?"]
+            u.until() { !u.requests(epic, "dev_lead").is_empty() && u.requests(epic, "dev_lead")[0].contains("Name it two") }
+            assert u.requests(epic, "dev_lead")[0].contains("one:1: Why?")
+        }
+        u.close()
+    }? } }
+}
+
+/// `other`: with a commit of their own, which nobody has tested. Their branch stays then.
+@tag("slow")
+test "somebody merges it by hand, and you read whether it had passed CI" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, approved())?
+        u.runs() {
+            for other in [false, true] {
+                let epic = u.epic([if other { TWO.clone() } else { ONE.clone() }])
+                until_blocked(u, epic)
+                if other { let _ = pushes(u, "swarm/epic-$epic", "bobs.txt", "bob\n") }
+                merges_by_hand(u, epic)
+                until_done(u, [epic])
+                let said = std.text.join(u.said_at("#$epic"), " ")
+                assert said.contains("bob merged it, and not the swarm. It ${if other { "hadn't" } else { "had" }} passed CI.")
+                assert landed(u).contains("$epic") && (at_github(u, "swarm/epic-$epic") == "") != other
+            }
+        }
+        u.close()
+    }? } }
+}
+
+priv fn refused() -> u64 needs { Needed } { tests.hub_fake.tell() { mut f => f.heard.filter({ one => one.verb == "PUT" && one.path.ends_with("/merge") && one.status == 405 }).len() } }
+
+/// Until somebody resolves a conversation there, for example. You're told once with the reason, also over a restart.
+@tag("slow")
+test "[R7.4-2, R11.3-2, R11.3-3] GitHub goes on refusing the merge, also after a restart" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = tests.under.there(root, there())?
+        u.runs() {
+            tests.hub_fake.tell() { mut f => f.open_conversation = true }
+            let epic = u.epic([ONE])
+            let about = "SELECT text FROM chat_message WHERE text LIKE '%doesn''t let this epic into main%'"
+            u.until() { refused() == 1 && u.state(epic) == "ci" }
+            assert u.all(about).is_empty() // that can be over at once, such as when a check has just begun again
+            u.until(120000) { refused() >= 4 }
+            assert u.all(about).len() == 1 && u.one(about).contains("A conversation must be resolved") && u.one(about).contains("no other epic is merged")
+            u.starts_again()
+            u.until(120000) { refused() >= 7 }
+            assert u.all(about).len() == 1 && failures(u).is_empty()
+            tests.hub_fake.tell() { mut f => f.open_conversation = false }
+            until_done(u, [epic])
+            assert landed(u) == ["$epic"]
+        }
+        u.close()
+    }? } }
+}
+
+// ---- Git LFS --------------------------------------------------------------------------------------------------------
+
+/// With one picture.
+priv fn with_a_picture(root: str) -> tests.under.Under needs { Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    let t = tests.swarms.there(root, there())?
+    let _ = t.project.git(["lfs", "install", "--local", "--skip-repo"])
+    t.project.save([(".gitattributes", "*.png filter=lfs diff=lfs merge=lfs -text\n"), ("one.png", "a picture\n")], "One")?
+    tests.under.of(t)
+}
+
+@tag("slow")
+test "an epic with files in Git LFS" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
+        let u = with_a_picture(root)?
+        u.runs() {
+            let epic = u.epic(["cat one.png > two.png; echo more >> two.png\n$HAND_IN"])
+            until_done(u, [epic])
+            is_merged_once(u, epic)
+            assert u.t.project.git(["show", "main:two.png"]).starts_with("version https://git-lfs")
+            let oid = std.text.trim(u.shell("printf 'a picture\\nmore\\n' | sha256sum | cut -d' ' -f1")).clone()
+            assert (sys.read_text("$root/project/.git/lfs/objects/${oid[0..2]}/${oid[2..4]}/$oid") ?? "") == "a picture\nmore\n"
+        }
+        u.close()
+    }? } }
+}

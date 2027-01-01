@@ -1,0 +1,137 @@
+/// What the gates of a project are, for exactly these files.
+namespace run
+
+pub const CHECK: str = "check"
+/// The whole suite.
+pub const VERIFY: str = "verify"
+
+const JUST: str = "command -v just || { apt-get update && apt-get install -y --no-install-recommends just && rm -rf /var/lib/apt/lists/*; }"
+
+@derive(Eq, Show)
+pub struct GatesThere {
+    pub check: str
+    /// None: nobody has said yet what it is.
+    pub verify: Option<str>
+    /// Of the image that check runs in.
+    pub tools: projects.settings.Tools
+    /// Minutes that each may print nothing: check, and the whole suite.
+    pub silence: (i64, i64)
+    /// They run in the folder with everything beside each other, not in the only repository.
+    pub beside: bool = false
+}
+
+pub fn GatesThere.command(g: GatesThere, gate: str) -> Option<str> { if gate == VERIFY { g.verify.clone() } else { .Some(g.check.clone()) } }
+
+/// What a project's files say about its gates.
+pub struct GateFiles {
+    /// Each repository with its `swarm.yaml`, if it has one.
+    pub repositories: Vec<(str, Option<str>)>
+    /// What it has in the settings. None: nothing.
+    pub settings: Option<SettingsFiles> = .None
+}
+
+pub struct SettingsFiles { pub yaml: Option<str>, pub check: Option<str>, pub verify: Option<str> }
+
+/// `version`: also only its content. A gate is what each adopted repository has as such, and then the script in the
+/// settings for everything else. It's `Wrong`, for example when an epic breaks a file that says so.
+pub fn gates_of(w: repo.Worktrees, settings: projects.settings.Settings, swarm: str, version: str) -> GatesThere needs { repo.Here } fails {
+    repo.Failed
+    projects.settings.Wrong
+} {
+    let files = GateFiles { repositories: [] }
+    for part in w.parts(version)? {
+        let central: view repo.Central = w.one(part.name).central
+        if part.name == repo.GATES {
+            files.settings = .Some(SettingsFiles {
+                yaml: central.text(part.id, "gates.yaml")?
+                check: central.text(part.id, CHECK)?
+                verify: central.text(part.id, VERIFY)?
+            })
+        } else { files.repositories.push((part.name.clone(), central.text(part.id, repo.ADOPTED)?)) }
+    }
+    gates_in(files, settings, swarm)?
+}
+
+pub fn gates_in(files: GateFiles, settings: projects.settings.Settings, swarm: str) -> GatesThere fails { projects.settings.Wrong } {
+    let slots = projects.settings.Slots { check: settings.gates.check.slots, verify: settings.gates.verify.slots }
+    let names = [one.0.clone() for one in files.repositories]
+    let beside = names.len() > 1 || files.settings.is_some()
+    let wrong: Vec<str> = []
+    let own: Vec<str> = [] // those that are adopted
+    let sources: Vec<(projects.settings.Gates, projects.settings.Tools)> = []
+    for one in files.repositories {
+        let .Some(yaml) = one.1 else { continue }
+        own.push(one.0.clone())
+        let file = if names.len() > 1 { "${one.0}/${repo.ADOPTED}" } else { repo.ADOPTED.clone() }
+        sources.push(projects.settings.read_gates(file, yaml, slots, swarm) catch {
+            projects.settings.Wrong { problems } => {
+                wrong.append_cloned(problems)
+                continue
+            }
+        })
+    }
+    let shared = (settings.gates.clone(), settings.tools.clone())
+    let scripts: (Option<str>, Option<str>) = (.None, .None)
+    if files.settings is .Some(its) {
+        try { shared = projects.settings.read_gates("${repo.GATES}/gates.yaml", its.yaml.clone() ?? "", slots, swarm)? } catch {
+            projects.settings.Wrong { problems } => wrong.append_cloned(problems)
+        }
+        scripts = (script(CHECK, its.check), script(VERIFY, its.verify))
+    }
+    if !wrong.is_empty() { fail projects.settings.Wrong { problems: wrong } }
+    let adopted = [one.1.clone() for one in sources]
+    if own.len() != names.len() || scripts.0.is_some() || scripts.1.is_some() { sources.push(shared.clone()) }
+    let silence: (i64, i64) = (0, 0)
+    for one in sources { silence = (std.num.max(silence.0, one.0.check.silence), std.num.max(silence.1, one.0.verify.silence)) }
+
+    // as long as nobody has said anything, check is the usual one
+    let check = command(CHECK, own, beside, scripts.0)
+    if check == "" { check = command(CHECK, names, beside, scripts.0) }
+    let verify = command(VERIFY, own, beside, scripts.1)
+    let tools = if !adopted.is_empty() && names.len() == 1 { adopted[0].clone() } else { with_tools(shared.1, adopted) }
+    GatesThere {
+        check
+        verify: if verify == "" { .None } else { .Some(verify) }
+        tools: if own.is_empty() { tools } else { with_just(tools) }
+        silence
+        beside
+    }
+}
+
+/// One that names its program needs the right to run, and any other is for the shell.
+priv fn script(gate: str, text: Option<str>) -> Option<str> {
+    let .Some(its) = text else { return .None }
+    .Some(if its.starts_with("#!") { "./${repo.GATES}/$gate" } else { "sh ${repo.GATES}/$gate" })
+}
+
+priv fn command(gate: str, of: Vec<str>, beside: bool, script: Option<str>) -> str {
+    let all = [if beside { "(cd $name && just $gate)" } else { "just $gate" } for name in of]
+    if script is .Some(its) { all.push(its.clone()) }
+    std.text.join(all, " && ")
+}
+
+/// The image of the settings, with what each adopted repository installs in it.
+priv fn with_tools(base: projects.settings.Tools, own: Vec<projects.settings.Tools>) -> projects.settings.Tools {
+    let all = base.clone()
+    for one in own {
+        all.setup.append_cloned(one.setup)
+        for cache in one.caches {
+            let known = false
+            for i in 0..all.caches.len() {
+                if all.caches[i].0 == cache.0 {
+                    all.caches[i] = cache.clone()
+                    known = true
+                }
+            }
+            if !known { all.caches.push(cache.clone()) }
+        }
+    }
+    all
+}
+
+/// What the gates of an adopted repository need. The line does nothing when it's there already.
+pub fn with_just(tools: projects.settings.Tools) -> projects.settings.Tools {
+    let all = tools.clone()
+    all.setup.push(JUST.clone())
+    all
+}

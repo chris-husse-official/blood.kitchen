@@ -1,0 +1,249 @@
+/// That a state says everything that matters.
+///
+/// The search looks at each state once, with rows of its own for it (rows.blood). The product comes there on many ways, with
+/// all rows that these leave behind. So here some epics are followed from their beginning to their end, by chance, and in
+/// every state on the way everything is tried twice: on the rows that really came of it, and on those of the search. Both
+/// have to lead to the same transitions and the same states. And the search has to have found each of them.
+namespace proof
+
+const MOST_STEPS: u64 = 80 // most epics are over by then
+const NEW_TICKET: i64 = 100 // the first number for a ticket that isn't in the state yet
+
+@derive(std.Json)
+pub struct Through {
+    pub epics: u64 = 0
+    /// In which everything was tried.
+    pub states: u64 = 0
+    pub tries: u64 = 0
+    /// The first ones.
+    pub differences: Vec<str> = []
+}
+
+const SHOWN: u64 = 10
+
+/// What came of one try.
+priv struct Outcome { act: Act, state: State, rows: board.Rows, ids: Ids }
+
+pub fn through(m: Model, seed: u64, epics: u64) -> Through {
+    let found = Through {}
+    for i in 0..epics {
+        let chance = std.rand.seeded(seed * 1_000_000 + i)
+        follow(m, mut chance, mut found)
+        found.epics += 1
+    }
+    found
+}
+
+priv fn follow(m: Model, mut chance: std.rand.Rng, mut found: Through) {
+    let s = start(m.shape, [flow.Approval.Nobody, flow.Approval.Owner, flow.Approval.MergeRequest][chance.below(3)])
+    let rows = written(m, s, Variant {})
+    rows.next_ticket = NEW_TICKET
+    let way: Vec<str> = []
+    for _ in 0..MOST_STEPS {
+        if s.epic.at.is_final() || is_stuck(m, s, rows) { return }
+        found.states += 1
+        let real = all_from(m, s, rows, last_event(rows), .None, mut found)
+        let before = found.differences.len()
+        // after a merge the approvals on the merge request are taken back, and count again at once if they are still there.
+        // To the search they come in once more. So this step is taken, and what is there after it is compared
+        let again = [i for i in 0..real.len() if real[i].act.open.input == .Nothing && in_words(m, real[i].act).contains("mr-approved-half-way")]
+        if again.is_empty() { compared(m, s, rows, real, mut found) }
+        if found.differences.len() > before { found.differences.push("the way there: ${std.text.join(way, ", ")}") }
+        if real.is_empty() || found.differences.len() >= SHOWN { return }
+        // mostly towards the end
+        let forward = [i for i in 0..real.len() if m.is_forward(real[i].act)]
+        let next = if !again.is_empty() { again[0] } else if !forward.is_empty() && chance.unit() < 0.7 { forward[chance.below(forward.len())] } else { chance.below(real.len()) }
+        if real[next].state.epic.at.is_final() && chance.unit() < 0.7 { continue }
+        // something came in, but the ticket went on as without it. To the search it comes in later, when it matters
+        if waits_on(m, real[next].act) || (real[next].act.open.input != .Nothing && real.any({ one => is_without(one, real[next]) })) { continue }
+        way.push("${in_words(m, real[next].act)} after ${said_short(real[next].act.open)}")
+        s = real[next].state
+        rows = renumbered(real[next].rows, real[next].ids)
+        // the only epic has its turn at once
+        for j in 0..rows.tickets.len() { if rows.tickets[j].level == .Epic { rows.tickets[j].turn = s.epic.at is .Ci | .Release } }
+    }
+}
+
+/// A ticket that came back too often, which no state counts.
+priv fn is_stuck(m: Model, s: State, rows: board.Rows) -> bool {
+    for ticket in open_tickets(m, s) {
+        if board.facts.of(rows, ticket.to_i64(), m.repositories.names) is .Some(f) {
+            if f.counts.merges != 0 || f.counts.follow_ups >= 3 || f.counts.reviews >= 10 { return true }
+        }
+    }
+    false
+}
+
+priv fn compared(m: Model, s: State, rows: board.Rows, real: Vec<Outcome>, mut found: Through) {
+    let own = all_from(m, s, written(m, s, Variant {}), LAST, .Some(rows.clone()), mut found)
+    for one in real { if !own.any({ other => is_same(one, other) }) { differs(m, s, one, "only on the real rows", mut found) } }
+    for one in own { if !real.any({ other => is_same(one, other) }) { differs(m, s, one, "only on the rows of the search", mut found) } }
+    let steps: Vec<(Act, State)> = []
+    each_step(m, s) { a, n => steps.push((a, n)) }
+    for one in own {
+        let is_there = steps.any { it => it.0.ticket == one.act.ticket && it.0.doing == one.act.doing && it.0.instead == one.act.instead && it.1 == one.state }
+        if !is_there { differs(m, s, one, "not found by the search", mut found) }
+    }
+}
+
+/// Whatever else it was that came in.
+priv fn is_same(one: Outcome, other: Outcome) -> bool {
+    one.act.ticket == other.act.ticket && one.act.doing == other.act.doing && one.act.open.input == other.act.open.input
+    && one.act.open.repository == other.act.open.repository && one.act.instead == other.act.instead && one.state == other.state
+}
+
+/// Whether what came in is still open after this step, since another transition went first.
+priv fn waits_on(m: Model, a: Act) -> bool {
+    let .Moves(line) = a.doing else { return false }
+    let name = m.lines.line(line).name.clone()
+    match a.open.input {
+        .Cancel => name != "cancel"
+        .Commits | .Closed | .Wish => name != "interfered"
+        .Unexplained => name != "needs-explanation"
+        .Comment | .Request => !name.starts_with("mr-findings")
+        _ => false
+    }
+}
+
+/// Whether it's the same transition with nothing coming in.
+priv fn is_without(one: Outcome, other: Outcome) -> bool {
+    one.act.ticket == other.act.ticket && one.act.doing == other.act.doing && one.act.open.input == .Nothing
+}
+
+priv fn differs(m: Model, s: State, one: Outcome, how: str, mut found: Through) {
+    if found.differences.len() < SHOWN {
+        found.differences.push("$how: ${in_words(m, one.act)} after ${one.act.open} ${one.act.instead}, from ${in_short(m, s)} to ${in_short(m, one.state)}")
+    }
+}
+
+/// Everything that can happen, and all of it. `real`: rows that say what each ticket was blocked with, unless these do.
+priv fn all_from(m: Model, s: State, rows: board.Rows, last: i64, real: Option<board.Rows>, mut found: Through) -> Vec<Outcome> {
+    let all: Vec<Outcome> = []
+    let ids = ids_of(m, s)
+    for ticket in open_tickets(m, s) {
+        let cause = if real is .Some(others) { cause_of(others, ticket.to_i64()) } else { cause_of(rows, ticket.to_i64()) }
+        for open in possible(m, s, ticket) {
+            // whether an epic comes from an improvement is known from its beginning
+            if open.cause != cause || open.input == .Improvement { continue }
+            found.tries += 1
+            let its = own(m, s, rows, variant(ticket, open), real.is_some() && open.cause != .Nothing)
+            if open.input == .Cancel && ticket > TASK {
+                for a in ways_to_cancel(m, s, ticket, open) {
+                    if replaced(m, s, Coming { rows: its.clone(), now: last }, a) is .Some(there) { m.adds(s, a, move there, ids, [], mut all) }
+                }
+                continue
+            }
+            let .Some(f) = board.facts.of(its, ticket.to_i64(), m.repositories.names) else { continue }
+            if moved(m, s, its, last, f, open) is .Some(it) { m.adds(s, Act { ticket, doing: .Moves(it.0), open }, it.1.clone(), ids, [], mut all) }
+        }
+    }
+    let is_blocked = if real is .Some(others) { has_conflict(others) } else { has_conflict(rows) }
+    for a in works_of(m, s) {
+        if (a.doing == .ConflictSolved) != is_blocked && a.doing is .ConflictSolved | .PlanFollowUp && a.ticket == EPIC { continue }
+        found.tries += 1
+        let its = own(m, s, rows, Variant { protected: true }, real.is_some() && a.doing == .ConflictSolved)
+        if worked(m, s, Coming { rows: move its, now: last }, a) is .Some(there) { m.adds(s, a, there.0.clone(), ids, there.1, mut all) }
+    }
+    all
+}
+
+priv fn Model.adds(m: Model, s: State, a: Act, move rows: board.Rows, ids: Ids, planned: Vec<u64>, mut all: Vec<Outcome>) {
+    let .Some(state) = after(m, s, a, rows, ids, planned) else { return }
+    let .Some(there) = ids.with_new(rows, m, planned) else { return }
+    all.push(Outcome { act: a, state, rows, ids: there })
+}
+
+/// The rows that one step starts from, for itself: these, or newly written ones where the reason for being blocked matters.
+priv fn own(m: Model, s: State, rows: board.Rows, one: Variant, is_written: bool) -> board.Rows {
+    if is_written { written(m, s, one) } else { rows.clone() }
+}
+
+priv fn has_conflict(rows: board.Rows) -> bool { rows.findings.any { one => one.is_unsolved() && rows.is_open(one) } }
+
+/// What a ticket was blocked with.
+priv fn cause_of(rows: board.Rows, ticket: i64) -> Cause {
+    let .Some(f) = board.facts.of(rows, ticket, []) else { return .Nothing }
+    if f.ticket.state != .Blocked { return .Nothing }
+    match f.ticket.blocked_by ?? "" {
+        "qa-findings-to-lead" => .Plan
+        "needs-approval" => .Approval
+        "needs-explanation" => .Explanation
+        "interfered" => if f.wanted.any({ one => one.asked }) { .Wished } else if f.interference.any({ one => one.asked && one.what == "commits" }) { .Commits } else { .Closed }
+        _ => .Ask
+    }
+}
+
+priv fn last_event(rows: board.Rows) -> i64 {
+    let last = LAST
+    for one in rows.steps { last = std.num.max(last, one.id) }
+    for one in rows.results { last = std.num.max(last, one.id) }
+    for one in rows.moves { last = std.num.max(last, one.step) }
+    for one in rows.answers { last = std.num.max(last, one.question) }
+    for one in rows.mains { last = std.num.max(last, one.id) }
+    for one in rows.requests { last = std.num.max(last, one.id) }
+    for one in rows.interference { last = std.num.max(last, one.id) }
+    for one in rows.findings { last = std.num.max(last, one.event) }
+    for one in rows.work { last = std.num.max(last, one.id) }
+    for one in rows.merged { last = std.num.max(last, one.id) }
+    last
+}
+
+// ---- the tickets get the numbers that the search has for them -------------------------------------------------------
+
+/// The same rows, with every task at its place in the state. One that the state has forgotten makes room.
+priv fn renumbered(before: board.Rows, ids: Ids) -> board.Rows {
+    let rows = before.clone()
+    let names: Map<i64, i64> = Map.new()
+    for k in 1..9u64 { if ids.all[k] != 0 { names.insert(ids.all[k], TASK.to_i64() + k.to_i64()) } }
+    for t in before.tickets {
+        if t.level != .Task || t.id >= NEW_TICKET || names.contains(t.id) { continue }
+        names.insert(t.id, rows.next_ticket)
+        rows.next_ticket += 1
+    }
+    for i in 0..rows.tickets.len() {
+        rows.tickets[i].id = to(names, rows.tickets[i].id)
+    }
+    for i in 0..rows.moves.len() { rows.moves[i].ticket = to(names, rows.moves[i].ticket) }
+    for i in 0..rows.versions.len() { rows.versions[i].ticket = to(names, rows.versions[i].ticket) }
+    parts(mut rows.covers, names, false)
+    parts(mut rows.fixes, names, false)
+    parts(mut rows.builds_on, names, true)
+    for i in 0..rows.places.len() { rows.places[i].task = to(names, rows.places[i].task) }
+    for i in 0..rows.results.len() { rows.results[i].ticket = to(names, rows.results[i].ticket) }
+    for i in 0..rows.findings.len() { rows.findings[i].ticket = to(names, rows.findings[i].ticket) }
+    for i in 0..rows.passed.len() { rows.passed[i].ticket = to(names, rows.passed[i].ticket) }
+    for i in 0..rows.interference.len() { rows.interference[i].ticket = to(names, rows.interference[i].ticket) }
+    for i in 0..rows.work.len() { rows.work[i].ticket = to(names, rows.work[i].ticket) }
+    for i in 0..rows.answers.len() { rows.answers[i].ticket = to(names, rows.answers[i].ticket) }
+    rows.paused = [to(names, one) for one in rows.paused]
+    rows.tickets.sort_by { a, b => a.id.cmp(b.id) }
+    rows.versions.sort_by { a, b => (a.ticket, a.number).cmp((b.ticket, b.number)) }
+    rows.places.sort_by { a, b => (a.task, a.version).cmp((b.task, b.version)) }
+    rows.paused.sort()
+    rows.in_order()
+    rows
+}
+
+priv fn to(names: Map<i64, i64>, ticket: i64) -> i64 { names.get_cloned(ticket) ?? ticket }
+
+priv fn parts(mut all: Vec<board.Part>, names: Map<i64, i64>, both: bool) {
+    for i in 0..all.len() {
+        all[i].ticket = to(names, all[i].ticket)
+        if both { all[i].number = to(names, all[i].number) }
+    }
+    all.sort_by { a, b => (a.ticket, a.version, a.number).cmp((b.ticket, b.version, b.number)) }
+}
+
+priv fn in_short(m: Model, s: State) -> str {
+    let e = s.epic
+    let all: Vec<str> = ["epic ${e.at} ${e.from} approval ${e.approval} ${e.approved} passed ${e.passed} said ${e.said} findings ${s.findings} found ${s.found}"]
+    for i in 1..=m.shape.stories { all.push("story $i ${s.stories[i].at} ${s.stories[i].from} said ${s.stories[i].said}") }
+    for k in 1..=m.shape.tasks() {
+        let t = s.tasks[k]
+        if t.at is .Some(at) { all.push("task $k ${t.kind} in ${t.repository} of ${t.owner} $at ${t.from} passed ${t.passed} on ${t.builds_on}") }
+    }
+    for i in 1..=m.shape.repositories { all.push("repository $i ${s.landed[i]}") }
+    std.text.join(all, "; ").replace("State.", "").replace("Option.", "").replace("Kind.", "").replace("Landed.", "").replace("Approval.", "")
+}
+
+priv fn said_short(o: Open) -> str { "${o.cause} ${o.input} ${o.repository}".replace("Cause.", "").replace("Input.", "") }

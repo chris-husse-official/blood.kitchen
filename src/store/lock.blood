@@ -1,0 +1,58 @@
+/// Only one process has a database open to change it.
+namespace store
+
+/// Another process has it. `holder` is what that one says about itself, or empty.
+@derive(Eq, Show)
+pub struct InUse { pub why: str, pub holder: str }
+
+/// Nobody else can open the database while somebody has this.
+pub linear struct Lock { priv file: std.os.Fd }
+
+/// The file beside the database that is locked. Every version takes the same lock.
+priv fn lock_file(path: str) -> str { "$path.lock" }
+
+/// `holder`: what others are told who find it locked.
+pub fn Lock.take(path: str, holder: str) -> Lock needs { std.sys.Fs, std.sys.Clock } fails { InUse, std.sys.IoError } {
+    let name = lock_file(path)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let file = std.sys.Fs.open(name, .Append)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let left: u64 = 5 // tries, since `is_in_use` has it for an instant too
+    while !locked(file, .ExclusiveNonBlocking)? {
+        if left == 0 {
+            let who = std.sys.Fs.read_text(name) ?? "" // only to say more
+            let by = if who.is_empty() { "" } else { " ($who)" }
+            fail InUse { why: "$path is already open in another process$by. Only one can use it at a time.", holder: who }
+        }
+        left -= 1
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Fs.truncate(file, 0)?
+    std.sys.Fs.write_all(file, std.bytes.of_str(holder))?
+    Lock { file }
+}
+
+pub fn Lock.release(move lock: Lock) needs { std.sys.Fs } {
+    let Lock { file } = move lock
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// False: somebody else has it.
+priv fn locked(file: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.lock(file, how)?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        _ => ?
+    }
+}
+
+/// Whether a process has this database open now.
+pub fn is_in_use(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = lock_file(path)
+    if !std.sys.Fs.exists(name)? { return false }
+    let file = std.sys.Fs.open(name, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    !locked(file, .SharedNonBlocking)?
+}

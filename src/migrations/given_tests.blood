@@ -1,0 +1,121 @@
+/// What the tests of the migrations share.
+namespace migrations
+
+const SMALL: str = """
+    CREATE TABLE ticket (
+      id INTEGER PRIMARY KEY,
+      level TEXT NOT NULL CHECK (level IN ('epic', 'task')),
+      source TEXT, -- where it comes from
+      step INTEGER REFERENCES step (id),
+      CHECK (level = 'epic' OR source IS NULL)
+    ) STRICT;
+    CREATE TABLE step (id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES ticket (id)) STRICT;
+    CREATE TABLE note (
+      id INTEGER PRIMARY KEY,
+      ticket INTEGER NOT NULL REFERENCES ticket (id),
+      role TEXT NOT NULL,
+      text TEXT NOT NULL CONSTRAINT "a-note-says-something" CHECK (text <> '')
+    ) STRICT;
+
+    """
+
+/// The repository that the tests run in.
+fn here() -> Places needs { std.sys.Env } { Places { root: std.sys.Env.var("SWARM_TEST_ROOT") ?? "." } }
+
+/// The tables of a project.
+fn our_schema() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { sys.read_text(here().project().schema)? }
+
+fn changed(schema: str, changes: Vec<(str, str)>) -> str {
+    let out = schema.clone()
+    for one in changes {
+        assert out.contains(one.0)
+        out = out.replace(one.0, one.1)
+    }
+    out
+}
+
+/// Whether one of them has all of these words.
+fn some_says(reasons: Vec<str>, words: Vec<str>) -> bool { reasons.any({ one => words.all({ word => one.contains(word) }) }) }
+
+/// The rows of a table: the names of some columns, and the values of each row.
+struct Filling { table: str, columns: Vec<str>, rows: Vec<Vec<lite.Val>> }
+
+/// A database with these rows. Its triggers haven't seen them.
+fn filled(schema: str, all: Vec<Filling>) -> lite.Db needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(":memory:")?
+    errdefer db.close()
+    db.script("PRAGMA foreign_keys = OFF;")?
+    db.script(schema)?
+    db.runs_triggers(false)
+    for one in all {
+        let names = std.text.join([store.in_quotes(name) for name in one.columns], ", ")
+        let marks = std.text.join(["?" for _ in one.columns], ", ")
+        for row in one.rows { db.change("INSERT INTO ${store.in_quotes(one.table)} ($names) VALUES ($marks)", row)? }
+    }
+    db.runs_triggers(true)
+    db.script("PRAGMA foreign_keys = ON;")?
+    db
+}
+
+/// A database with these rows, after its migration from the old schema to the new one.
+fn migrated(old: str, new: str, operations: Vec<Operation>, all: Vec<Filling>) -> lite.Db needs { lite.Sqlite } fails { lite.Refused, Refused } {
+    let sql = script(plan(old, new, operations)?, old, new)?
+    let db = filled(old, all)?
+    errdefer db.close()
+    db.script("PRAGMA foreign_keys = OFF;")?
+    db.script("BEGIN IMMEDIATE;\n$sql\nCOMMIT;")?
+    db.script("PRAGMA foreign_keys = ON;")?
+    db
+}
+
+fn bare(v: lite.Val) -> str { if v is .Text(text) { text.clone() } else { shown(v) } }
+
+/// Each row, with its values as they are.
+fn said(db: lite.Db, sql: str) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    [std.text.join([bare(one) for one in row.values], ", ") for row in db.rows(sql, [])?]
+}
+
+/// Every reason for which this list can't be a migration, or none.
+fn refused(old: str, new: str, operations: Vec<Operation>) -> Vec<str> needs { lite.Sqlite } {
+    let _ = plan(old, new, operations) catch { Refused { reasons } => return reasons }
+    []
+}
+
+/// The variables of the tests, with these in addition.
+fn patched(all: Vec<(str, str)>) -> std.sys.EnvPatch fails { std.Malformed } {
+    let out = std.sys.EnvPatch.new()
+    for one in all { out = out.set(one.0, one.1)? }
+    out
+}
+
+/// What the stand-ins of a test heard.
+service Notebook {
+    fn note(line: str)
+    fn notes() -> Vec<str>
+}
+
+layer Notebook.Here: Notebook {
+    let all: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn note(line: str) { noted(all, line) }
+    fn notes() -> Vec<str> { all.with { its => its.clone() } }
+}
+
+priv fn noted(all: std.sync.Mutex<Vec<str>>, line: str) { all.with { mut its => its.push(line.clone()) } }
+
+layer Says.Noted: Says needs { Notebook } { fn say(line: str) { Notebook.note(line) } }
+
+/// All that was said.
+fn heard_so_far() -> str needs { Notebook } { std.text.join(Notebook.notes(), "\n") }
+
+/// A program for a test, which every shell can run.
+fn shell_script(path: str, does: str) needs { sys.Linux } fails { std.sys.IoError } { sys.write_new(path, std.bytes.of_str("#!/bin/sh\n$does\n"), 0o755)? }
+
+/// No test asks the real internet.
+layer lite.web.Web.Nobody: lite.web.Web { fn ask(_r: lite.web.Request) -> lite.web.Response fails { lite.web.NoAnswer } { fail lite.web.NoAnswer { code: 7, why: "nobody is there" } } }
+
+/// Runs Git in this folder, as somebody.
+fn git_there(root: str, words: Vec<str>) -> str needs { std.sys.Env, std.sys.Clock, sys.Linux, sys.Processes } fails { GitFailed } {
+    let all: Vec<str> = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgsign=false"]
+    all.append_move(words.clone())
+    provide { Git.In(root.clone()) } { Git.run(all)? }
+}

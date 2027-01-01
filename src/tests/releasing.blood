@@ -1,0 +1,770 @@
+/// An epic that changes several repositories: nothing is merged before all is ready, then one after the other.
+namespace tests.releasing
+
+const PM: str = tests.play.PM
+const DEV: str = tests.play.DEV
+const QA: str = tests.play.QA
+const CI: str = tests.play.CI
+const OWNER: str = tests.play.OWNER
+const SHA: str = tests.play.SHA
+const MAIN: str = tests.play.MAIN
+
+fn at(state: str) -> tests.constraints.Ticket { tests.play.at(state) }
+
+/// In CI, with its turn.
+fn in_turn() -> tests.constraints.Ticket { tests.constraints.Ticket { state: "ci", turn: .Some(true) } }
+
+/// An epic that changes these repositories, in a task each.
+fn add(mut w: tests.constraints.World, move its: tests.constraints.Ticket, repositories: Vec<str>) -> i64 {
+    let epic = w.epic(its)
+    let story = w.story(epic, at("done"))
+    for one in repositories { let _ = w.task(story, tests.constraints.Ticket { state: "done", repository: .Some(one.clone()) }) }
+    epic
+}
+
+fn with(w: tests.constraints.World) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    let r = tests.play.with_repositories(w, ["api", "web", "app", "gates"])?
+    errdefer r.close()
+    let _ = moves_main(mut r, MAIN)?
+    r
+}
+
+/// The epic has the number 1.
+fn an_epic(move its: tests.constraints.Ticket, repositories: Vec<str>) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    let w = tests.constraints.World.new()
+    let _ = add(mut w, its, repositories)
+    with(w)?
+}
+
+/// It has come into Release just now, so nothing is merged yet.
+fn released(repositories: Vec<str>) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let r = an_epic(in_turn(), repositories)?
+    errdefer r.close()
+    suite_passes(mut r, 1, MAIN)?
+    std.test.assert_eq_str("the state", r.state(1)?, "release")
+    r
+}
+
+/// The first one of `api` and `web` is merged.
+fn half_way() -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let r = released(["api", "web"])?
+    errdefer r.close()
+    merge(mut r, 1, "api")?
+    r
+}
+
+fn moves_main(mut r: tests.play.Running, sha: str) -> i64 needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } { r.hand { move id => .MainMoved(core.MainMoved { id, sha: sha.clone() }) }? }
+
+fn suite(id: str, epic: i64, base: str) -> core.Input { .CiResult(core.CiResult { id: id.clone(), ticket: epic, ok: true, sha: SHA.clone(), base: .Some(base.clone()) }) }
+
+fn suite_passes(mut r: tests.play.Running, epic: i64, base: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => suite(id, epic, base) }?
+    let _ = r.run()?
+}
+
+/// The version of main afterwards is another one.
+fn merged(id: str, epic: i64, repository: str) -> core.RepositoryMerged {
+    core.RepositoryMerged { id: id.clone(), ticket: epic, repository: repository.clone(), sha: "$repository-merged" }
+}
+
+fn merge(mut r: tests.play.Running, epic: i64, repository: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => .RepositoryMerged(merged(id, epic, repository)) }?
+    let _ = r.run()?
+}
+
+/// Ben merges it himself.
+fn by_hand(mut r: tests.play.Running, epic: i64, repository: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => .RepositoryMerged(core.RepositoryMerged { by_hand: true, by: .Some("Ben"), ..merged(id, epic, repository) }) }?
+    let _ = r.run()?
+}
+
+/// It isn't taken, and says this.
+fn no_merge(mut r: tests.play.Running, epic: i64, repository: str, why: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    r.refused(why) { move id => .RepositoryMerged(merged(id, epic, repository)) }?
+}
+
+/// The swarm has sent this merge, and doesn't know yet what became of it.
+fn begins(r: tests.play.Running, repository: str) needs { lite.Sqlite, std.sys.Clock } fails { lite.Refused } {
+    let _ = r.c.send("merge-$repository", "merge", 1, [("repository", lite.text(repository))])?
+}
+
+fn lands(mut r: tests.play.Running, repository: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => .RepositoryMerged(merged(id, 1, repository)) }?
+    r.c.sent("merge-$repository")?
+    let _ = r.run()?
+}
+
+/// The release tasks, each with what it is, where it works, and its state.
+fn tasks(r: tests.play.Running) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    r.all("SELECT kind, coalesce(repository, '-'), state FROM release_task WHERE epic = 1 AND state <> 'cancelled' ORDER BY id")?
+}
+
+/// The last one of this kind.
+fn task(r: tests.play.Running, kind: str) -> i64 needs { lite.Sqlite } fails { lite.Refused } {
+    std.num.parse_i64(r.one("SELECT max(id) FROM release_task WHERE epic = 1 AND kind = '$kind' AND state <> 'cancelled'")?) ?? 0
+}
+
+/// The epic whose turn it is.
+fn turn(r: tests.play.Running) -> str needs { lite.Sqlite } fails { lite.Refused } { r.one("SELECT id FROM ticket WHERE turn = 1")? }
+
+/// What is in main, and whether it moved in that moment.
+fn in_main(r: tests.play.Running) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    r.all("SELECT repository, other_main FROM repository_merged WHERE epic = 1 ORDER BY id")?
+}
+
+fn step(title: str, kind: flow.Kind, repository: str, after: Vec<i64>) -> core.TaskPlan {
+    core.TaskPlan { title: title.clone(), text: "Text", kind, repository: repository.clone(), after: after.clone() }
+}
+
+/// The next version of one package is needed in the other one.
+fn published() -> Vec<core.TaskPlan> {
+    [
+        step("Merge api", .Merge, "api", [])
+        core.TaskPlan { command: .Some("curl registry"), ..step("Published", .Wait, "", [0]) }
+        step("Raise the version", .Change, "web", [1])
+        step("Merge web", .Merge, "web", [2])
+    ]
+}
+
+/// The dev lead plans these steps, and the epic goes on into Release.
+fn plan(mut r: tests.play.Running, steps: Vec<core.TaskPlan>) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.hand { move id => .Plan(core.Plan { id, ticket: 1, tasks: steps.clone() }) }?
+    for role in [DEV, QA] {
+        let _ = r.reviews(1, role, [])?
+        let _ = r.run()?
+    }
+    suite_passes(mut r, 1, MAIN)?
+}
+
+fn planned(steps: Vec<core.TaskPlan>) -> tests.play.Running needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let r = an_epic(at("code_review"), ["api", "web"])?
+    errdefer r.close()
+    plan(mut r, steps)?
+    r
+}
+
+/// A coder takes it, and it goes through all reviews into the epic's branch.
+fn build(mut r: tests.play.Running, task: i64) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = r.takes(task, "coder", "Ada")?
+    let _ = r.run()?
+    let _ = r.hand { move id => .Commit(core.Commit { id, ticket: task, sha: SHA.clone(), branch: "task-$task" }) }?
+    let _ = r.checks(task, SHA, true)?
+    let _ = r.run()?
+    for role in [DEV, QA] {
+        let _ = r.reviews(task, role, [])?
+        let _ = r.run()?
+    }
+    let _ = r.merges(task)?
+    let _ = r.run()?
+}
+
+fn requests(mut r: tests.play.Running, repository: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused } {
+    let _ = r.hand {
+        move id => .MrChangesRequested(core.MrChangesRequested { id, ticket: 1, author: "Eve", text: "Handle empty carts", repository: .Some(repository.clone()), size: .Some(.Small) })
+    }?
+}
+
+fn blocked_by_ben(r: tests.play.Running, repository: str) needs { lite.Sqlite, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    std.test.assert_eq_str("the state", r.state(1)?, "blocked")
+    assert r.told()?.contains("Ben merged $repository before the epic was ready")
+}
+
+// ---- before the first merge -----------------------------------------------------------------------------------------
+
+test "nothing is merged while something is missing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for who in [PM, DEV, QA] {
+            let r = released(["api", "web"])?
+            defer r.close()
+            r.refuses = true
+            r.c.store.db.script("DELETE FROM passed WHERE ticket = 1 AND who = '$who'")?
+            // the hand-in takes it that nobody passes the reviews but by them. So this is refused by the database
+            let refused = ""
+            let _ = r.c.hand_in(.RepositoryMerged(merged("too-early", 1, "api"))) catch {
+                lite.Refused { name, .. } => {
+                    refused = name
+                    0i64
+                }
+                _ => ?
+            }
+            assert refused == "NothingMergedBeforeReady"
+            assert tasks(r)? == ["merge api ready", "merge web ready"]
+        }
+        for approval in ["owner", "merge_request"] {
+            let r = an_epic(tests.constraints.Ticket { approval: approval.clone(), ..in_turn() }, ["api", "web"])?
+            defer r.close()
+            let _ = r.hand { move id => suite(id, 1, MAIN) }?
+            let _ = r.c.step_once(1)?
+            assert r.state(1)? == "release"
+            no_merge(mut r, 1, "api", "can't be merged yet")?
+        }
+        let r = released(["api", "web"])? // the whole suite
+        defer r.close()
+        let _ = moves_main(mut r, "m2")?
+        no_merge(mut r, 1, "api", "can't be merged yet")?
+        assert in_main(r)?.is_empty()
+    }
+}
+
+test "[R4.4-5] an epic is done with its last repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        assert (r.state(1)?, turn(r)?) == ("release", "1")
+        merge(mut r, 1, "web")?
+        assert (r.state(1)?, turn(r)?) == ("done", "nothing")
+    }
+}
+
+// ---- half way -------------------------------------------------------------------------------------------------------
+
+/// What the epic itself merged counts as expected. After anything else, the rest is tested again.
+test "main moves half way" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        let _ = moves_main(mut r, "m2")?
+        let _ = r.run()?
+        assert r.state(1)? == "release"
+        no_merge(mut r, 1, "web", "main has moved")?
+        suite_passes(mut r, 1, "m2")?
+        merge(mut r, 1, "web")?
+        assert r.state(1)? == "done"
+    }
+}
+
+/// One that still waits for a merge itself doesn't hold it up, or that merge would never come.
+test "the suite waits for a change that can be built" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = an_epic(at("code_review"), ["api", "web", "app"])?
+        defer r.close()
+        plan(
+            mut r
+            [
+                step("Merge api", .Merge, "api", [])
+                step("Merge web", .Merge, "web", [0])
+                step("Link to web", .Change, "app", [1])
+                step("Merge app", .Merge, "app", [2])
+            ]
+        )?
+        merge(mut r, 1, "api")?
+        let _ = moves_main(mut r, "m2")?
+        let _ = r.run()?
+        assert r.facts(1)?.next_change().is_none()
+        assert core.turns.has_to_act(r.facts(1)?) is .Some(who) && who == CI
+        suite_passes(mut r, 1, "m2")?
+        merge(mut r, 1, "web")?
+        let _ = moves_main(mut r, "m3")?
+        let _ = r.run()?
+        let change = task(r, "change")?
+        assert r.facts(1)?.next_change() is .Some(following) && following == change
+        assert core.turns.has_to_act(r.facts(1)?).is_none()
+        r.refused("nothing to test") { move id => suite(id, 1, "m3") }?
+    }
+}
+
+test "a change of what is merged already is merged again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        requests(mut r, "api")?
+        let _ = r.run()?
+        // and in the order of the project again
+        assert tasks(r)? == ["merge api done", "change api ready", "merge api ready", "merge web ready"]
+        let change = task(r, "change")?
+        no_merge(mut r, 1, "web", "task $change isn't done yet")?
+        build(mut r, change)?
+        no_merge(mut r, 1, "web", "hasn't passed since")?
+        suite_passes(mut r, 1, "api-merged")?
+        no_merge(mut r, 1, "web", "comes first")?
+        merge(mut r, 1, "api")?
+        assert r.state(1)? == "release"
+        merge(mut r, 1, "web")?
+        assert r.state(1)? == "done"
+    }
+}
+
+/// So no other epic that changes it gets the turn meanwhile.
+test "a repository that changes again is still to be merged" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let _ = add(mut w, in_turn(), ["api", "web"])
+        let other = add(mut w, at("ci"), ["api"])
+        let r = with(w)?
+        defer r.close()
+        suite_passes(mut r, 1, MAIN)?
+        merge(mut r, 1, "api")?
+        requests(mut r, "api")?
+        let _ = r.run()?
+        let _ = r.asks(1, CI, OWNER)?
+        let _ = r.run()?
+        assert (r.state(1)?, r.state(other)?, turn(r)?) == ("blocked", "ci", "nothing")
+    }
+}
+
+// ---- merged by hand -------------------------------------------------------------------------------------------------
+
+test "merged by hand when ready" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = released(["api", "web"])?
+        defer r.close()
+        by_hand(mut r, 1, "api")?
+        assert tasks(r)? == ["merge api done", "merge web ready"]
+        by_hand(mut r, 1, "web")?
+        assert r.state(1)? == "done"
+    }
+}
+
+/// Everything was ready for it, so it counts as merged, and the epic goes on with the rest.
+test "merged by hand in another order" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = released(["api", "web", "app"])?
+        defer r.close()
+        by_hand(mut r, 1, "web")?
+        assert (r.state(1)?, turn(r)?) == ("release", "1")
+        assert tasks(r)? == ["merge api ready", "merge web done", "merge app ready"]
+        let _ = moves_main(mut r, "m2")? // it's half way now, so the rest is tested again there
+        let _ = r.run()?
+        assert core.turns.has_to_act(r.facts(1)?) is .Some(who) && who == CI
+        suite_passes(mut r, 1, "m2")?
+        merge(mut r, 1, "api")?
+        merge(mut r, 1, "app")?
+        assert r.state(1)? == "done"
+    }
+}
+
+test "merged by hand without a change that was planned for it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = planned(published())?
+        defer r.close()
+        by_hand(mut r, 1, "web")?
+        blocked_by_ben(r, "web")?
+    }
+}
+
+test "merged by hand before" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = an_epic(at("qa_review"), ["api", "web"])?
+        defer r.close()
+        by_hand(mut r, 1, "api")?
+        blocked_by_ben(r, "api")?
+        let _ = r.replies(1, OWNER, "Go on")?
+        let _ = r.run()?
+        let _ = r.reviews(1, QA, [])?
+        let _ = r.run()?
+        suite_passes(mut r, 1, MAIN)?
+        assert tasks(r)? == ["merge api done", "merge web ready"] // it counts from here on
+    }
+}
+
+test "the last one is merged by hand" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        let _ = moves_main(mut r, "m2")?
+        by_hand(mut r, 1, "web")?
+        assert r.state(1)? == "done"
+    }
+}
+
+/// Whether it's a task or only a finding so far, `api` isn't finished.
+test "the last one is merged by hand while another one is still built" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for is_task in [true, false] {
+            let w = tests.constraints.World.new()
+            let epic = w.epic(at("in_progress"))
+            let story = w.story(epic, tests.constraints.Ticket { rules: 2 })
+            let state = if is_task { "ready" } else { "done" }
+            for (repository, its) in [("api", state), ("web", "done")] { let _ = w.task(story, tests.constraints.Ticket { state: its.clone(), repository: .Some(repository.clone()) }) }
+            let r = with(w)?
+            defer r.close()
+            by_hand(mut r, 1, "api")?
+            if !is_task {
+                let sql = "${tests.constraints.event()}${tests.constraints.finding(1, tests.constraints.NOW, [("repository", "'api'")])}"
+                r.c.store.db.script(sql)?
+            }
+            by_hand(mut r, 1, "web")?
+            blocked_by_ben(r, "web")?
+        }
+    }
+}
+
+/// The change isn't in main yet, whichever repository it's about. So it isn't cancelled, and you're asked.
+test "the last one is merged by hand while a change is open" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for repository in ["api", "web"] {
+            let r = half_way()?
+            defer r.close()
+            requests(mut r, repository)?
+            let _ = r.run()?
+            let change = task(r, "change")?
+            by_hand(mut r, 1, "web")?
+            assert r.state(change)? == "ready"
+            blocked_by_ben(r, "web")?
+            let _ = r.replies(1, OWNER, "Go on")?
+            let _ = r.run()?
+            build(mut r, change)?
+            suite_passes(mut r, 1, "api-merged")?
+            assert r.state(1)? == "release"
+            merge(mut r, 1, repository)?
+            assert r.state(1)? == "done"
+        }
+    }
+}
+
+test "the last one is merged by hand before a task came of what somebody wants" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for what in ["review", "comment", "commits"] {
+            let r = half_way()?
+            defer r.close()
+            r.says.insert("drop-wanted", false)
+            let _ = r.hand {
+                move id => match what {
+                    "review" => .MrChangesRequested(core.MrChangesRequested { id, ticket: 1, author: "Eve", text: "Handle empty carts", repository: .Some("api"), size: .Some(.Small) })
+                    "comment" => .MrComment(core.MrComment { id, ticket: 1, author: "Eve", text: "Handle empty carts", repository: .Some("api") })
+                    _ => .MrInterfered(core.MrInterfered { id, ticket: 1, what: .Commits, by: "Ben", commit: .Some("x1"), commits: ["Fix"], repository: .Some("api") })
+                }
+            }?
+            by_hand(mut r, 1, "web")?
+            assert r.state(1)? == "blocked"
+            let _ = r.replies(1, OWNER, "Go on, and keep them")?
+            let _ = r.run()?
+            assert r.state(1)? == "release"
+            assert tasks(r)?.contains("change api ready")
+        }
+    }
+}
+
+test "a merge by hand says which repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = released(["api", "web"])?
+        defer r.close()
+        r.refused("say which one") { move id => .MrMergedByHand(core.MrMergedByHand { id, ticket: 1, by: "Ben", commit: "x1", passed_ci: true }) }?
+    }
+}
+
+// ---- during a merge -------------------------------------------------------------------------------------------------
+
+/// What is merged is saved all the same, and the rest is tested again.
+test "another main moves during a merge" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for is_first in [true, false] {
+            let r = released(["api", "web", "app"])?
+            defer r.close()
+            if !is_first { merge(mut r, 1, "api")? }
+            let repository = if is_first { "api" } else { "web" }
+            begins(r, repository)?
+            let _ = moves_main(mut r, "m2")?
+            let _ = r.run()?
+            assert r.state(1)? == "release"
+            lands(mut r, repository)?
+            assert r.state(1)? == "release"
+            assert in_main(r)?.contains("$repository 1")
+            assert core.turns.has_to_act(r.facts(1)?) is .Some(who) && who == CI
+        }
+    }
+}
+
+/// Another main moved, and somebody tests that already. The merge is saved first, and then the rest is tested.
+test "the suite ends during a merge" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for ok in [true, false] {
+            let r = released(["api", "web", "app"])?
+            defer r.close()
+            merge(mut r, 1, "api")?
+            begins(r, "web")?
+            let _ = moves_main(mut r, "m2")?
+            let _ = r.run()?
+            assert core.turns.has_to_act(r.facts(1)?).is_none()
+            let findings: Vec<core.Problem> = if ok { [] } else { [tests.play.wrong()] }
+            let _ = r.hand { move id => .CiResult(core.CiResult { id, ticket: 1, ok, sha: SHA.clone(), base: .Some("m2"), findings: findings.clone() }) }?
+            let _ = r.run()?
+            lands(mut r, "web")?
+            assert in_main(r)? == ["api 0", "web 1"]
+            if ok { no_merge(mut r, 1, "app", "main has moved")? } else { assert task(r, "change")? > 0 }
+        }
+    }
+}
+
+test "somebody pushes during a merge" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        begins(r, "web")?
+        let _ = r.hand {
+            move id => .MrInterfered(core.MrInterfered { id, ticket: 1, what: .Commits, by: "Ben", commit: .Some("x1"), commits: ["Fix"], repository: .Some("web") })
+        }?
+        let _ = r.run()?
+        assert r.state(1)? == "release"
+        lands(mut r, "web")?
+        assert (r.state(1)?, in_main(r)?) == ("blocked", ["api 0", "web 0"].to_vec())
+        assert r.told()?.contains("Ben pushed a commit to its branch: Fix.")
+    }
+}
+
+/// Nobody could tell you before, since nothing was in main yet.
+test "cancel during the first merge says what stays" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = released(["api", "web"])?
+        defer r.close()
+        begins(r, "api")?
+        let _ = r.cancels(1)?
+        let _ = r.run()?
+        assert r.state(1)? == "release"
+        lands(mut r, "api")?
+        assert (r.state(1)?, in_main(r)?) == ("cancelled", ["api 0"].to_vec())
+        assert r.told()?.contains("is cancelled, but api is in main already, and stays so.")
+    }
+}
+
+test "approvals that are needed after the last merge change nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        let _ = r.hand { move id => .RepositoryMerged(merged(id, 1, "web")) }?
+        let _ = r.c.step_once(task(r, "merge")?)?
+        let _ = r.approvals(1, false)?
+        let _ = r.run()?
+        assert r.state(1)? == "done"
+    }
+}
+
+// ---- its turn -------------------------------------------------------------------------------------------------------
+
+/// An epic that waits after its first merge, and another one in CI that changes this repository.
+fn two(repository: str) -> (tests.play.Running, i64) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let w = tests.constraints.World.new()
+    let _ = add(mut w, at("code_review"), ["api", "web"])
+    let other = add(mut w, at("qa_review"), [repository.clone()])
+    let r = with(w)?
+    errdefer r.close()
+    plan(mut r, published())?
+    let _ = r.reviews(other, QA, [])?
+    let _ = r.run()?
+    merge(mut r, 1, "api")?
+    (r, other)
+}
+
+test "a wait lets others through" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (r, other) = two("app")?
+        defer r.close()
+        assert (r.state(1)?, turn(r)?) == ("release", "$other")
+        r.refused("turn") { move id => .TakeWork(core.TakeWork { id, ticket: 1, role: CI.clone(), employee: "Cy" }) }?
+        suite_passes(mut r, other, "api-merged")?
+        let _ = r.hand {
+            move id => .MergeResult(core.MergeResult { id, ticket: other, ok: true, sha: .Some(SHA.clone()), base: .Some("api-merged"), main: .Some("m3") })
+        }?
+        let _ = r.run()?
+        assert (r.state(other)?, turn(r)?) == ("done", "nothing") // nothing is left to do for the one that waits
+    }
+}
+
+/// Everything else is there for it.
+test "one of several repositories is not merged without the turn" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let _ = add(mut w, at("code_review"), ["api", "web"])
+        let other = add(mut w, at("qa_review"), ["app"])
+        let r = with(w)?
+        defer r.close()
+        plan(mut r, [step("Merge api", .Merge, "api", []), step("Wait", .Wait, "", [0]), step("Merge web", .Merge, "web", [1])])?
+        let _ = r.reviews(other, QA, [])?
+        let _ = r.run()?
+        merge(mut r, 1, "api")?
+        assert turn(r)? == "$other"
+        let wait = task(r, "wait")?
+        let _ = r.hand { move id => .WaitOver(core.WaitOver { id, ticket: wait }) }?
+        let _ = r.run()?
+        assert (r.state(1)?, turn(r)?) == ("release", "$other") // the other one is being tested
+        no_merge(mut r, 1, "web", "turn")?
+        suite_passes(mut r, other, "api-merged")?
+        let _ = r.hand {
+            move id => .MergeResult(core.MergeResult { id, ticket: other, ok: true, sha: .Some(SHA.clone()), base: .Some("api-merged"), main: .Some("m3") })
+        }?
+        let _ = r.run()?
+        assert turn(r)? == "1"
+        suite_passes(mut r, 1, "m3")?
+        merge(mut r, 1, "web")?
+        assert r.state(1)? == "done"
+    }
+}
+
+test "not one that changes the same repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (r, other) = two("web")?
+        defer r.close()
+        assert (r.state(1)?, r.state(other)?, turn(r)?) == ("release", "ci", "nothing")
+        let _ = r.hand { move id => .Cancel(core.Cancel { id, ticket: 1, knows_what_stays: true }) }?
+        let _ = r.run()?
+        assert turn(r)? == "$other"
+    }
+}
+
+test "one that changes what is merged already goes on" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (r, other) = two("api")?
+        defer r.close()
+        assert turn(r)? == "$other"
+    }
+}
+
+/// A change that was asked for half way also holds up the merges that could come next.
+test "a change that waits for your answer lets others through" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let _ = add(mut w, at("code_review"), ["api", "web"])
+        let other = add(mut w, at("qa_review"), ["app"])
+        let r = with(w)?
+        defer r.close()
+        plan(mut r, published())?
+        merge(mut r, 1, "api")?
+        requests(mut r, "web")?
+        let _ = r.run()?
+        let _ = r.reviews(other, QA, [])?
+        let _ = r.run()?
+        assert (r.state(other)?, turn(r)?) == ("ci", "1")
+        let change = task(r, "change")?
+        let _ = r.takes(change, "coder", "Ada")?
+        let _ = r.run()?
+        let _ = r.asks(change, "coder", OWNER)?
+        let _ = r.run()?
+        assert (r.state(1)?, r.state(change)?, turn(r)?) == ("release", "blocked", "$other")
+    }
+}
+
+/// Not in the one that is merged first.
+test "a task that names no repository works in the first that was given" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(at("ci"))
+        let story = w.story(epic, at("done"))
+        let _ = w.task(story, at("done"))
+        let r = tests.play.with(w)?
+        defer r.close()
+        let needs: Map<str, Vec<str>> = Map.new()
+        needs.insert("web", ["api"])
+        needs.insert("api", [])
+        let c = core.Core.new(r.c.store.twin()?, flow.order.Repositories { names: ["web", "api"], needs })?
+        defer c.close()
+        assert c.merges(epic)?.left == ["web"]
+    }
+}
+
+// ---- a wait ends when you say so ------------------------------------------------------------------------------------
+
+/// An epic that has merged `api` and waits before it merges `web`, and the task that waits.
+fn waiting(command: Option<str>) -> (tests.play.Running, i64) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let r = planned([step("Api", .Merge, "api", []), core.TaskPlan { command: command.clone(), ..step("Published", .Wait, "", [0]) }, step("Web", .Merge, "web", [1])])?
+    errdefer r.close()
+    let wait = task(r, "wait")?
+    assert told_at(r, wait)?.is_empty() // nothing waits for it yet
+    merge(mut r, 1, "api")?
+    (r, wait)
+}
+
+/// What you're told on this ticket, each with its key.
+fn told_at(r: tests.play.Running, ticket: i64) -> Vec<(str, str)> needs { lite.Sqlite } fails { lite.Refused, store.facts.NoTicket } {
+    [(one.key.clone(), one.text.clone()) for one in r.c.told("", core.Staff {}, [])? if one.place is .Some(place) && place.ticket == .Some(ticket)]
+}
+
+fn you_say(mut r: tests.play.Running, ticket: i64, text: str) needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails { lite.Refused, store.facts.NoTicket } {
+    let _ = tests.replay.you_write(mut r.c, "say-$text", ticket, text)?
+    let _ = r.run()?
+}
+
+test "[R7.4-12] you are told what a wait is for and your word ends it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let commands: Vec<Option<str>> = [.None, .Some("curl registry")]
+        for command in commands {
+            let (r, wait) = waiting(command)?
+            defer r.close()
+            let told = told_at(r, wait)?
+            assert told.len() == 1 && told[0].1.contains("Published") && told[0].1.contains("write \"#$wait\"")
+            assert told[0].1.contains("curl registry") == command.is_some()
+            let _ = tests.replay.you_write(mut r.c, "said", wait, "It's there")?
+            let _ = r.quiet()?
+            let asked = r.c.questions()?
+            assert asked.len() == 1 && asked[0].ticket == wait && asked[0].transitions == ["said-over"] && asked[0].given.said == ["It's there"]
+            assert asked[0].given.question is .Some(its) && its.contains("Published")
+            let _ = r.run()?
+            assert (r.state(wait)?, turn(r)?) == ("done", "1")
+            assert r.all("SELECT role FROM result WHERE ticket = $wait AND kind = 'waited'")? == ["owner"]
+            assert told_at(r, wait)?.is_empty()
+        }
+    }
+}
+
+/// It's the same key then, so it isn't written again.
+test "a wait goes on when you say something else" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (r, wait) = waiting(.None)?
+        defer r.close()
+        let before = told_at(r, wait)?
+        r.says.insert("said-over", false)
+        you_say(mut r, wait, "Which registry?")?
+        assert r.state(wait)? == "ready" && before.len() == 1 && [one.0.clone() for one in told_at(r, wait)?] == [before[0].0.clone()]
+        r.says.insert("said-over", true)
+        you_say(mut r, wait, "Ah, that one. It's there")?
+        assert r.state(wait)? == "done"
+    }
+}
+
+test "the command does not wait for what a model makes of your message" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (r, wait) = waiting(.Some("curl registry"))?
+        defer r.close()
+        let _ = tests.replay.you_write(mut r.c, "said", wait, "I'll look")?
+        let _ = r.quiet()?
+        assert [one.ticket for one in r.c.questions()?] == [wait]
+        let _ = r.hand { move id => .WaitOver(core.WaitOver { id, ticket: wait }) }?
+        let _ = r.quiet()?
+        assert r.state(wait)? == "done" && r.c.questions()?.is_empty()
+    }
+}
+
+/// You were told once, so it counts whenever you say it.
+test "what you say while the epic is blocked ends the wait afterwards" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let (r, wait) = waiting(.None)?
+        defer r.close()
+        let _ = r.hand { move id => .MrInterfered(core.MrInterfered { id, ticket: 1, what: .Closed, by: "Ben", repository: .Some("web") }) }?
+        let _ = r.run()?
+        assert r.state(1)? == "blocked" && told_at(r, wait)?.is_empty()
+        you_say(mut r, wait, "It's there")?
+        assert r.state(wait)? == "ready"
+        let _ = r.replies(1, OWNER, "Open it again")?
+        let _ = r.run()?
+        assert (r.state(1)?, r.state(wait)?) == ("release", "done")
+    }
+}
+
+/// One from before there were several. What somebody merged before it was finished isn't all of it.
+test "a task without a place changes the first repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(at("in_progress"))
+        let story = w.story(epic, at("in_progress"))
+        let old = w.task(story, at("release"))
+        let _ = w.task(story, tests.constraints.Ticket { state: "done", repository: .Some("web") })
+        let r = with(w)?
+        defer r.close()
+        by_hand(mut r, epic, "api")?
+        let _ = r.merges(old)?
+        let _ = r.run()?
+        assert r.facts(epic)?.in_main.is_empty()
+        assert store.facts.load(r.c.store.db, epic, ["other", "api"])?.in_main == ["api"]
+    }
+}
+
+test "a comment half way that wants no change moves nothing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let r = half_way()?
+        defer r.close()
+        r.says.insert("mr-findings-half-way", false)
+        let _ = r.hand { move id => .MrComment(core.MrComment { id, ticket: 1, author: "Eve", text: "Why a queue?", repository: .Some("web") }) }?
+        assert r.run()?.is_empty() && r.asked == ["mr-findings-half-way"] && r.state(1)? == "release"
+        merge(mut r, 1, "web")?
+        assert r.state(1)? == "done"
+    }
+}

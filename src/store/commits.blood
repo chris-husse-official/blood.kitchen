@@ -1,0 +1,73 @@
+/// What the swarm knows about the commits that it made, in the database of the project. Epics commit beside the loop,
+/// which has its transaction, so this is the one other writer, with a connection of its own.
+namespace store
+
+const PATIENCE_MS: i32 = 60000 // that it waits for the loop's transactions, which are short
+const AT_ONCE: u64 = 500 // so many commits are asked for in one query
+
+@derive(Eq, Show)
+pub struct Made {
+    pub ticket: i64
+    pub work: Option<i64> = .None
+    /// None: the swarm itself.
+    pub employee: Option<str> = .None
+    /// It was saved when its work was stopped.
+    pub unfinished: bool = false
+    /// What CI put right with it, each in one line.
+    pub fixes: Vec<str> = []
+}
+
+pub linear struct CommitFacts { priv db: lite.Db }
+
+/// `path`: a database that is open already, so it has its tables.
+pub fn CommitFacts.open(path: str) -> CommitFacts needs { lite.Sqlite } fails { lite.Refused } {
+    let db = lite.open(path)?
+    errdefer db.close()
+    db.waits(PATIENCE_MS)
+    db.script("PRAGMA synchronous = FULL")?
+    CommitFacts { db }
+}
+
+pub fn CommitFacts.close(move c: CommitFacts) needs { lite.Sqlite } {
+    let CommitFacts { db, .. } = move c
+    db.close()
+}
+
+/// It's saved when this returns, so the branch can move. Again, it changes nothing. False: something else is known about
+/// this commit already.
+pub fn CommitFacts.add(c: CommitFacts, repository: str, commit: str, made: Made) -> bool needs { lite.Sqlite } fails { lite.Refused } {
+    let query = """
+        INSERT INTO commit_fact (repository, sha, ticket, work, employee, unfinished, fix)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (repository, sha) DO NOTHING RETURNING 1
+        """
+    let new = c.db.rows(query, [
+        .Text(repository.clone())
+        .Text(commit.clone())
+        .Int(made.ticket)
+        if made.work is .Some(work) { .Int(work) } else { .Null }
+        if made.employee is .Some(name) { .Text(name.clone()) } else { .Null }
+        .Int(if made.unfinished { 1 } else { 0 })
+        if made.fixes.is_empty() { .Null } else { .Text(std.text.join(made.fixes, "\n")) }
+    ])?
+    if !new.is_empty() { return true }
+    c.of(repository, [commit.clone()])?.get_cloned(commit) == .Some(made.clone())
+}
+
+/// What is known of these commits, by their names.
+pub fn CommitFacts.of(c: CommitFacts, repository: str, commits: Vec<str>) -> Map<str, Made> needs { lite.Sqlite } fails { lite.Refused } {
+    let found: Map<str, Made> = Map.new()
+    let start = 0u64
+    while start < commits.len() {
+        let end = if start + AT_ONCE < commits.len() { start + AT_ONCE } else { commits.len() }
+        let args: Vec<lite.Val> = [.Text(repository.clone())]
+        for i in start..end { args.push(.Text(commits[i].clone())) }
+        let places = std.text.join(["?" for _ in start..end], ", ")
+        let query = "SELECT sha, ticket, work, employee, unfinished, fix FROM commit_fact WHERE repository = ? AND sha IN ($places)"
+        for row in c.db.rows(query, args)? {
+            let fixes: Vec<str> = if row.maybe_text(5) is .Some(all) { [one.clone() for one in all.split("\n")] } else { [] }
+            found.insert(row.text(0), Made { ticket: row.int(1), work: row.maybe_int(2), employee: row.maybe_text(3), unfinished: row.bool(4), fixes })
+        }
+        start = end
+    }
+    found
+}

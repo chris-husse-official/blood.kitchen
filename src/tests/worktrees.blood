@@ -1,0 +1,916 @@
+/// Which worktree a task gets, what's in it, and how work is handed in or kept.
+namespace tests.project
+
+const NOTHING: str = "nothing changed; ask if there is nothing to do"
+
+@tag("slow")
+test "two tasks use one worktree and keep what is ignored" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let first = m.prepare(EPIC, 3)?
+            write(first.path, [("target/x", "built"), ("left.txt", "left")])?
+            let second = m.prepare(EPIC, 4)?
+            assert second.path == first.path && read(second, "target/x")? == "built" && !has(second, "left.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "two epics have two worktrees, and a free one is used again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let first = m.prepare(EPIC, 3)?
+            let second = m.prepare(OTHER_EPIC, 4)?
+            assert first.path != second.path
+            write(first.path, [("target/x", "built")])?
+            project.save([("new.txt", "new\n")], "third")?
+            m.w.release(EPIC)?
+            let third = m.prepare(5, 6)?
+            assert third.path == first.path && read(third, "target/x")? == "built"
+            assert read(third, "new.txt")? == "new\n" // main is fetched when an epic starts
+            assert !has(second, "new.txt") && m.branches().contains("swarm/epic-1")
+        }?
+    }
+}
+
+@tag("slow")
+test "a worktree that was never finished is made again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let path = m.prepare(EPIC, 3)?.path
+            sys.remove_file(m.at("worktree-owners/1.epic"))? // as after a crash right before it
+            assert m.restarted().prepare(EPIC, 3)?.path == path
+        }?
+    }
+}
+
+@tag("slow")
+test "[R6.1-3] unfinished work of a task isn't in the next" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let first = m.prepare(EPIC, 3)?
+            write(first.path, [("a.txt", "changed\n"), ("new/b.txt", "b\n")])?
+            sys.remove_file("${first.path}/src/main.txt")?
+            let saved = m.w.save_unfinished(EPIC, 3, 30, "Ada", "the time was up")?
+            let second = m.prepare(EPIC, 4)?
+            assert read(second, "a.txt")? == "one\ntwo\nthree\n" && read(second, "src/main.txt")? == "code\n" && !has(second, "new")
+            assert m.refused(4, [])? == [NOTHING]
+            write(second.path, [("c.txt", "c\n")])?
+            let _ = m.hand_in(EPIC, 4, 40)?
+            let merged = m.finish(4)?
+            assert m.files(merged) == [".gitignore", "a.txt", "c.txt", "docs/design/T1.md", "src/main.txt"]
+            assert saved == .Some(m.at_ref("swarm/task-3"))
+        }?
+    }
+}
+
+@tag("slow")
+test "[R9.1-3] only its own branches, and none after the merge" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let before = project.git(["for-each-ref"])
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            assert m.branches() == ["swarm/epic-1", "swarm/task-3"]
+            let _ = m.finish(3)?
+            assert m.branches() == ["swarm/epic-1"]
+            m.w.drop_task(3)? // again, as after a crash
+            m.w.release(EPIC)?
+            assert project.git(["for-each-ref"]) == before && project.git(["status", "--porcelain"]) == ""
+        }?
+    }
+}
+
+@tag("slow")
+test "a branch that was removed stays away" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let merge = m.w.merge(EPIC, 3, "Task 3")?
+            assert m.w.advance(EPIC, merge.onto, merge.commit ?? "", false)?
+            m.w.drop_task(3)? // while its worktree still has it checked out
+            let _ = m.prepare(EPIC, 4)?
+            assert m.branches() == ["swarm/epic-1", "swarm/task-4"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a task is found again until nothing of it is left" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // the swarm stops after so many of its refs are gone
+            for gone in 0..3 {
+                let task = 3 + gone.to_i64()
+                let commit = m.build(task, [("b.txt", "b$task\n")])?
+                for role in ["dev_lead", "qa_lead"] { m.w.keep_reviewed(task, role, commit)? }
+                                let said = provide { Refuses("update-ref -d", gone, counter()) } { why(try m.w.drop_task(task)) }
+                assert said.contains("it stops here")
+                let after = m.restarted()
+                assert after.w.tasks()? == [task]
+                after.w.drop_task(task)?
+                assert after.w.tasks()?.is_empty() && m.show(["for-each-ref", "refs/swarm"]) == ""
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "unfinished work is kept and found again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let checkout = m.prepare(EPIC, 3)?
+            assert m.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")?.is_none()
+            write(checkout.path, [("b.txt", "half\n"), ("copy/c.txt", "c\n")])?
+            nest("${checkout.path}/copy")?
+            let commit = m.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")? ?? ""
+            assert commit != "" && m.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")?.is_none()
+            let after = m.restarted()
+            assert after.w.committed(3, 30)?.is_none()
+            let again = after.prepare(EPIC, 3)?
+            assert read(again, "b.txt")? == "half\n" && read(again, "copy/c.txt")? == "c\n"
+            let message = m.show(["log", "-1", "--format=%an <%ae>%n%B", commit.clone()])
+            assert message == "Ada <Ada@swarm.cafe.invalid>\nUnfinished: it crashed\n\nSwarm-Ticket: 3\nSwarm-Work: 30\nSwarm-Unfinished: yes"
+            // whoever comes next can find that it was finished after all
+            assert after.refused(3, [])?.is_empty() && after.hand_in(EPIC, 3, 31)? != commit
+        }?
+    }
+}
+
+@tag("slow")
+test "work is only saved for the task that is checked out" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            assert m.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")?.is_none()
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.prepare(EPIC, 4)?
+            assert why(try m.w.commit(EPIC, 3, 99, "Ada", "late", m.w.tree(EPIC)?)).contains("task 3 isn't checked out")
+            write(m.w.check_out(EPIC, commit)?.path, [("c.txt", "c\n")])? // check on merged code can write files too
+            assert m.w.save_unfinished(EPIC, 4, 40, "Ada", "it crashed")?.is_none()
+        }?
+    }
+}
+
+@tag("slow")
+test "a failed reviewer leaves nothing" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let checkout = m.w.prepare(EPIC, 3, "", false, repo.Extra {})?
+            write(checkout.path, [("b.txt", "changed\n"), ("note.txt", "note\n")])?
+            let again = m.w.prepare(EPIC, 3, "", false, repo.Extra {})?
+            assert read(again, "b.txt")? == "b\n" && !has(again, "note.txt") && m.at_ref("swarm/task-3") == commit
+        }?
+    }
+}
+
+@tag("slow")
+test "BranchIsFixedAfterBuilding: nobody but the coder moves its branch" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.build(4, [("c.txt", "c\n")])? // while the review of 3 is blocked
+            let _ = m.finish(4)?
+            write(m.w.prepare(EPIC, 3, "", false, repo.Extra {})?.path, [("b.txt", "changed\n")])?
+            write(m.w.reading(commit, .None)?.path, [("b.txt", "changed\n")])?
+            let _ = m.w.prepare(EPIC, 3, "", false, repo.Extra {})?
+            let _ = m.w.merge(EPIC, 3, "Task 3")?
+            assert m.at_ref("swarm/task-3") == commit
+        }?
+    }
+}
+
+@tag("slow")
+test "a reading worktree has only the source" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n"), ("target/x", "built")])?
+            let there = m.w.reading(commit, .None)?
+            write(there.path, [("target/y", "built")])?
+            m.w.give_back(there)
+            assert m.w.reading(commit, .None)?.path == there.path
+            assert sys.names_in(there.path)? == [".git", ".gitignore", "a.txt", "b.txt", "docs", "src"]
+        }?
+    }
+}
+
+@tag("slow")
+test "two readers have worktrees of their own" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let first = m.w.reading(commit, .None)?
+            let second = m.w.reading(commit, .None)?
+            write(first.path, [("b.txt", "changed\n")])?
+            assert first.path != second.path && read(second, "b.txt")? == "b\n"
+            m.w.give_back(first)
+            let third = m.w.reading(commit, .None)?
+            assert sys.exists(second.path) && third.path == first.path && read(third, "b.txt")? == "b\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "readers that come at the same moment" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual, std.tasks.PoolTasks } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let paths = scope {
+                let a = fork { reads(m.w, commit) }
+                let b = fork { reads(m.w, commit) }
+                let c = fork { reads(m.w, commit) }
+                let d = fork { reads(m.w, commit) }
+                [a.join_ok(), b.join_ok(), c.join_ok(), d.join_ok()]
+            }
+            for i in 0..4 {
+                assert sys.maybe_text("${paths[i]}/b.txt")? == .Some("b\n")
+                for j in 0..i { assert paths[i] != paths[j] }
+            }
+        }?
+    }
+}
+
+priv fn reads(w: repo.Worktrees, commit: str) -> str needs { repo.Here } {
+    let there = try w.reading(commit, .None)
+    if there is .Ok(checkout) { checkout.path.clone() } else { "" }
+}
+
+@tag("slow")
+test "a reading worktree is used again and only changed files are written" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let one = m.build(3, [("b.txt", "b\n")])?
+            let two = m.builds(EPIC, 3, 31, [("b.txt", "better\n")])?
+            let first = m.w.reading(one, .None)?
+            let before = times(first.path)?
+            m.w.give_back(first)
+            let second = m.w.reading(two, .None)?
+            let after = times(first.path)?
+            assert second.path == first.path && read(second, "b.txt")? == "better\n" && before.len() == after.len()
+            for i in 0..before.len() { assert before[i].0 == after[i].0 && (before[i].1 == after[i].1) == (before[i].0 != "b.txt") }
+            let third = m.restarted().w.reading(two, .None)? // nobody has one any more
+            assert third.path == first.path && times(first.path)? == after
+        }?
+    }
+}
+
+/// When each file there was changed last, by name.
+priv fn times(folder: str) -> Vec<(str, i64)> needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<(str, i64)> = []
+    let names = sys.all_in(folder)
+    names.sort() // what was written again can be at another place in a folder
+    for name in names { if sys.kind("$folder/$name") == .File { found.push((name.clone(), std.sys.Fs.stat("$folder/$name")?.modified.ns)) } }
+    found
+}
+
+@tag("slow")
+test "what Git ignores is gone for the next reader" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let first = m.w.reading(commit, .None)?
+            write(first.path, [("target/x", "built"), ("target/dep/y", "built"), ("new.txt", "new\n")])?
+            nest("${first.path}/target/dep")?
+            m.w.give_back(first)
+            let second = m.w.reading(commit, .None)?
+            assert second.path == first.path && !has(second, "target") && !has(second, "new.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "a reading worktree that can't be put in order is made again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // some tools make their folders read-only
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let first = m.w.reading(commit, .None)?
+            write(first.path, [("target/deep/x", "built")])?
+            for name in ["target/deep", "target", "src", "."] { sys.change_mode("${first.path}/$name", 0o500)? }
+            m.w.give_back(first)
+            let second = m.w.reading(commit, .None)?
+            assert second.path == first.path && !has(second, "target") && read(second, "src/main.txt")? == "code\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "a reading worktree that was never finished is made again" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let there = m.w.reading(commit, .None)?
+            sys.remove_file(m.at("worktree-owners/read-1.shop.ready"))? // as after a crash right before it
+            sys.remove_file(m.at("repo.git/worktrees/read-1/HEAD"))?
+            let again = m.restarted().w.reading(commit, .None)?
+            assert again.path == there.path && read(again, "b.txt")? == "b\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "a reader whose files can't be got keeps no worktree" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            assert why(try m.w.reading(commit, .Some(m.at("nowhere")))) != ""
+            assert sys.parts(m.w.reading(commit, .None)?.folder).1 == "read-1"
+        }?
+    }
+}
+
+@tag("slow")
+test "a reading worktree with the files of somebody who is working" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // what isn't committed is there as it is, but nothing that Git ignores
+            let commit = m.build(3, [("b.txt", "b\n"), ("gone.txt", "g\n")])?
+            let working = m.prepare(EPIC, 3)?
+            write(working.path, [("b.txt", "half\n"), ("new/c.txt", "c\n"), ("target/x", "built")])?
+            sys.remove_file("${working.path}/gone.txt")?
+            let before = status(m, working.path)?
+            let its = m.w.reading(commit, .Some(working.folder.clone()))?
+            assert read(its, "b.txt")? == "half\n" && read(its, "new/c.txt")? == "c\n" && !has(its, "target") && !has(its, "gone.txt")
+            assert status(m, its.path)? == before && before == " M b.txt\n D gone.txt\n?? new/c.txt\n"
+            write(its.path, [("b.txt", "tried out\n"), ("new/c.txt", "tried out\n"), ("d.txt", "d\n")])?
+            m.w.give_back(its)
+            assert status(m, working.path)? == before && read(working, "b.txt")? == "half\n" && read(working, "target/x")? == "built" && !has(working, "d.txt")
+            let after = m.w.reading(commit, .None)?
+            assert after.path == its.path && status(m, after.path)? == ""
+        }?
+    }
+}
+
+priv fn status(m: Manager, path: str) -> str needs { repo.Here } fails { repo.Failed } {
+    std.text.from_utf8_lossy(m.w.central().git.with(["status", "--porcelain", "-uall"], worktree: path.clone())?)
+}
+
+// ---- what the version before left -----------------------------------------------------------------------------------
+
+/// The version before had one worktree instead of a folder with several. It kept the files that say whose one is beside the
+/// worktrees.
+priv fn as_before(m: Manager) needs { Needed } fails { std.sys.IoError } {
+    let folder = m.at("worktrees")
+    for name in sys.names_in(folder)? {
+        if !sys.exists("$folder/$name/shop") { continue }
+        flat("$folder/$name")?
+        sys.remove_file(m.at("worktree-owners/$name.shop.ready"))?
+    }
+    for file in sys.names_in(m.at("worktree-owners"))? { if file.ends_with(".epic") { sys.move_to(m.at("worktree-owners/$file"), "$folder/$file")? } }
+    sys.remove(m.at("worktree-owners"))?
+}
+
+/// The folder is the worktree that was in it.
+priv fn flat(folder: str) needs { sys.Linux, sys.Points } fails { std.sys.IoError } {
+    sys.move_to("$folder/shop", "$folder.moved")?
+    sys.remove_empty_folder(folder)?
+    sys.move_to("$folder.moved", folder)?
+}
+
+@tag("slow")
+test "[R11.1-1] an epic keeps its worktree after the update" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let first = m.prepare(EPIC, 3)?
+            let other = m.prepare(OTHER_EPIC, 4)?
+            write(first.path, [("half.txt", "half\n"), ("target/x", "built")])?
+            as_before(m)?
+            let after = m.restarted()
+            after.w.sync()?
+            for name in sys.names_in(m.at("worktrees"))? { assert !name.ends_with(".epic") }
+            assert sys.read_text(m.at("worktree-owners/1.epic"))? == "1" && read(first, "half.txt")? == "half\n"
+            assert after.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")?.is_some()
+            let again = after.prepare(EPIC, 3)?
+            assert again.path == first.path && read(again, "half.txt")? == "half\n" && read(again, "target/x")? == "built"
+            assert after.prepare(OTHER_EPIC, 4)?.path == other.path
+        }?
+    }
+}
+
+@tag("slow")
+test "[R11.1-1] what CI built is still there after the update" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // and the reading worktrees are made again. Each folder was a worktree itself
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let ci = m.at("ci-worktree")
+            m.w.give_back(m.w.reading(commit, .None)?)
+            write(m.w.ci(ci, commit)?.path, [("target/x", "built")])?
+            flat(ci)?
+            flat(m.at("worktrees/read-1"))?
+            for name in ["ci-worktree", "read-1"] { sys.remove_file(m.at("worktree-owners/$name.shop.ready"))? }
+            sys.write(m.at("ci-worktree.ready"), [])?
+            sys.write(m.at("worktree-owners/read-1.ready"), [])?
+            let after = m.restarted()
+            after.w.sync()?
+            assert !sys.exists(m.at("worktrees/read-1")) && !sys.exists(m.at("worktree-owners/read-1.ready"))
+            assert read(after.w.reading(commit, .None)?, "b.txt")? == "b\n"
+            for _ in 0..2 {
+                let there = after.w.ci(ci, commit)?
+                assert read(there, "b.txt")? == "b\n" && read(there, "target/x")? == "built"
+            }
+            assert !sys.exists(m.at("ci-worktree.ready")) && !sys.exists("$ci/b.txt")
+            assert !m.show(["worktree", "list", "--porcelain"]).contains("prunable")
+        }?
+    }
+}
+
+@tag("slow")
+test "an agent can't say whose a worktree is" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // with a file like those of the version before
+            m.w.sync()?
+            let path = m.prepare(EPIC, 3)?.path
+            write(m.at("worktrees"), [("1.epic", "2"), ("7.epic", "7")])?
+            let after = m.restarted()
+            after.w.sync()?
+            assert after.w.epics()? == [EPIC] && after.prepare(EPIC, 3)?.path == path
+        }?
+    }
+}
+
+@tag("slow")
+test "the small worktrees of before are removed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.w.central().git.run(["worktree", "add", "--quiet", "--detach", m.at("worktrees/small-3"), commit])?
+            write(m.at("yours"), [("a.txt", "yours\n")])?
+            sys.make_link(m.at("yours"), m.at("worktrees/small-4"))?
+            m.w.sync()?
+            for name in sys.names_in(m.at("worktrees"))? { assert !name.starts_with("small-") }
+            assert !sys.exists(m.at("repo.git/worktrees/small-3")) && sys.read_text(m.at("yours/a.txt"))? == "yours\n"
+        }?
+    }
+}
+
+// ---- agents can change everything in the folder of the worktrees ----------------------------------------------------
+
+const LED_AWAY: str = "isn't a folder of the swarm"
+
+/// A folder of yours, which is as it was after the test (`is_untouched`).
+priv fn yours(m: Manager) -> str needs { Needed } fails { std.sys.IoError } {
+    write(m.at("yours"), [("a.txt", "yours\n"), ("b/c.txt", "yours too\n"), ("target/x", "yours\n"), ("shop/a.txt", "yours\n")])?
+    nest(m.at("yours/b"))?
+    m.at("yours")
+}
+
+priv fn is_untouched(m: Manager) -> bool needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    for one in [("a.txt", "yours\n"), ("b/c.txt", "yours too\n"), ("target/x", "yours\n"), ("shop/a.txt", "yours\n")] {
+        if sys.maybe_text(m.at("yours/${one.0}"))? != .Some(one.1.clone()) { return false }
+    }
+    sys.names_in(m.at("yours"))? == ["a.txt", "b", "shop", "target"] && sys.exists(m.at("yours/b/.git/HEAD"))
+}
+
+priv fn lead_away(path: str, to: str) needs { sys.Linux, sys.Points } fails { std.sys.IoError } {
+    sys.move_to(path, "$path.moved")?
+    sys.make_link(to, path)?
+}
+
+/// Once the worktree itself is a link, and once the folder around it.
+priv fn is_led_away(does: (Manager, str) -> str from {} fails E) needs { Needed, std.sys.Process, std.sys.Random } fails { repo.Failed, std.sys.IoError, E } {
+    for around in [false, true] {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let there = m.prepare(EPIC, 3)?
+            let led = if around { there.folder.clone() } else { there.path.clone() }
+            lead_away(led, yours(m)?)?
+            assert does(m, commit)?.contains(LED_AWAY)
+            assert sys.kind(led) == .Link && is_untouched(m)?
+        }?
+    }
+}
+
+@tag("slow")
+test "nothing is touched when a worktree is a link and is prepared" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { is_led_away { m, _commit => why(try m.prepare(EPIC, 3)) }? }
+}
+
+@tag("slow")
+test "nothing is touched when a worktree is a link and is read" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { is_led_away { m, _commit => why(try m.w.tree(EPIC)) }? }
+}
+
+@tag("slow")
+test "nothing is touched when a worktree is a link and is checked out" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { is_led_away { m, commit => why(try m.w.check_out(EPIC, commit)) }? }
+}
+
+@tag("slow")
+test "nothing is touched when a worktree is a link and is copied" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { is_led_away { m, _commit => why(try m.w.copy_of(m.at("worktrees/1"))) }? }
+}
+
+@tag("slow")
+test "nothing is touched when a worktree is a link and is saved" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { is_led_away { m, _commit => why(try m.w.save_unfinished(EPIC, 3, 30, "Ada", "it crashed")) }? }
+}
+
+@tag("slow")
+test "nothing is touched when a worktree is a link and is put back" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        for around in [false, true] {
+            managed { _p, m =>
+                let commit = m.build(3, [("b.txt", "b\n")])?
+                let there = m.w.review(EPIC, commit)?
+                let led = if around { m.at("worktrees/1") } else { there.path.clone() }
+                lead_away(led, yours(m)?)?
+                assert why(try m.w.put_back(EPIC)).contains(LED_AWAY) && sys.kind(led) == .Link && is_untouched(m)?
+            }?
+        }
+    }
+}
+
+@tag("slow")
+test "a reader gets another worktree after one became a link" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let there = m.w.reading(commit, .None)?
+            m.w.give_back(there)
+            lead_away(there.path, yours(m)?)?
+            assert why(try m.w.reading(commit, .None)).contains(LED_AWAY)
+            let again = m.w.reading(commit, .None)?
+            assert again.path != there.path && read(again, "b.txt")? == "b\n" && is_untouched(m)?
+        }?
+    }
+}
+
+@tag("slow")
+test "nothing is removed where a folder for reading leads" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            // also when its worktree has to be made again. There is a folder with the same name
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let there = m.w.reading(commit, .None)?
+            lead_away(there.folder, yours(m)?)?
+            sys.remove_file(m.at("worktree-owners/read-1.shop.ready"))?
+            assert why(try m.restarted().w.reading(commit, .None)).contains(LED_AWAY) && is_untouched(m)?
+        }?
+    }
+}
+
+@tag("slow")
+test "a worktree that became a link holds up no other epic" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let there = m.prepare(EPIC, 3)?
+            let its = yours(m)?
+            lead_away(there.path, its)?
+            sys.make_link(its, m.at("worktrees/2"))? // where the next one would be
+            m.w.drop_task(3)?
+            m.w.release(EPIC)?
+            let after = m.prepare(OTHER_EPIC, 4)?
+            assert after.folder == m.at("worktrees/3") && read(after, "a.txt")? == "one\ntwo\nthree\n" && is_untouched(m)?
+        }?
+    }
+}
+
+@tag("slow")
+test "a Git repository left in a folder of the project is removed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let checkout = m.prepare(EPIC, 3)?
+            nest("${checkout.path}/src")?
+            nest("${checkout.path}/target/dep")?
+            let again = m.prepare(EPIC, 4)?
+            assert !has(again, "src/.git") && has(again, "target/dep/.git")
+        }?
+    }
+}
+
+// ---- handing in -----------------------------------------------------------------------------------------------------
+
+@tag("slow")
+test "names with spaces, line breaks, umlauts and bytes that are no text" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let names = ["with space.txt", "line\nbreak.txt", "Grüße.txt", "-x", ":(top)y", sys.text_of([0xFFu8, '.', 't', 'x', 't'])]
+            let path = m.prepare(EPIC, 3)?.path
+            for name in names { write(path, [(name.clone(), "x\n")])? }
+            let shown: Vec<str> = []
+            for line in m.refused(3, ["*.txt"])? { shown.push(line[0..line.find(" is protected") ?? 0].clone()) }
+            let _ = m.hand_in(EPIC, 3, 30)?
+            let all = m.files("swarm/task-3")
+            for name in names { assert all.contains(name) }
+            shown.sort()
+            assert shown == ["'\\udcff.txt'", "'line\\nbreak.txt'", "Grüße.txt", "with space.txt"]
+        }?
+    }
+}
+
+@tag("slow")
+test "what a hand-in refuses" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            project.save([("docs/design/T2.md", "two\n"), ("docs/design/T3.md", "three\n"), ("docs/other.md", "x\n")], "third")?
+            let path = m.prepare(EPIC, 3)?.path
+            assert m.refused(3, [])? == [NOTHING]
+            write(path, [("target/x", "built")])?
+            assert m.refused(3, [])? == [NOTHING]
+
+            write(path, [("docs/design/T1.md", "changed\n"), ("docs/design/new/T4.md", "new\n"), ("docs/other.md", "y\n")])?
+            sys.remove_file("$path/docs/design/T2.md")?
+            sys.move_to("$path/docs/design/T3.md", "$path/docs/T3.md")?
+            let protected = ["docs/design/$name is protected, and only the product manager changes it. Put it back as it was" for name in ["T1.md", "T2.md", "T3.md", "new/T4.md"]]
+            for glob in ["docs/design/**", "docs/design/", "/docs/design/**/*.md"] { assert m.refused(3, [glob.clone()])? == protected }
+            assert m.refused(3, ["*.md", "design"])?.is_empty()
+
+            nest("$path/src")?
+            nest("$path/lib/copy")?
+            write(path, [("a.txt", ">>>>>>> swarm/epic-1\n")])?
+            assert m.refused(3, [])? == [
+                "lib/copy/.git is a Git repository inside the project. Remove that .git, or the whole folder"
+                "src/.git is a Git repository inside the project. Remove that .git, or the whole folder"
+                "a.txt still has conflict marks. Solve the conflict and remove them"
+            ]
+        }?
+    }
+}
+
+@tag("slow")
+test "handing in the same again is nothing new" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.build(3, [("b.txt", "b\n")])?
+            let _ = m.prepare(EPIC, 3)?
+            assert m.refused(3, [])? == [NOTHING]
+        }?
+    }
+}
+
+@tag("slow")
+test "a nested Git in ignored files is fine" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let path = m.prepare(EPIC, 3)?.path
+            nest("$path/target/dep")?
+            write(path, [("b.txt", "b\n")])?
+            assert m.refused(3, [])?.is_empty() && m.files(m.hand_in(EPIC, 3, 30)?).contains("b.txt")
+        }?
+    }
+}
+
+@tag("slow")
+test "the same work is committed once" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n")])?
+            let again = m.restarted()
+            assert again.w.commit(EPIC, 3, 30, "Ada", "Build 3", again.w.tree(EPIC)?)? == commit
+            assert again.w.committed(3, 30)? == .Some(commit) && again.w.committed(3, 31)?.is_none() && again.w.committed(4, 30)?.is_none()
+        }?
+    }
+}
+
+@tag("slow")
+test "a message can't pass for other work" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            write(m.prepare(EPIC, 3)?.path, [("b.txt", "b\n")])?
+            let message = "Build\n---\n\nSwarm-Work: 99\nSwarm-Unfinished: yes\n"
+            let commit = m.w.commit(EPIC, 3, 30, "Ada", message, m.w.tree(EPIC)?)?
+            assert m.w.committed(3, 30)? == .Some(commit) && m.w.committed(3, 99)?.is_none()
+        }?
+    }
+}
+
+@tag("slow")
+test "a change after the check changes the tree" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let path = m.prepare(EPIC, 3)?.path
+            write(path, [("b.txt", "b\n"), ("src/main.txt", "CODE\n")])?
+            let checked = m.w.tree(EPIC)?
+            write(path, [("target/x", "built")])?
+            assert m.w.tree(EPIC)? == checked
+            write(path, [("src/main.txt", "Code\n")])? // just as long
+            assert m.w.changed(checked, m.w.tree(EPIC)?)? == ["src/main.txt"]
+            let commit = m.w.commit(EPIC, 3, 30, "Ada", "Build", checked)?
+            assert m.at_ref("$commit^{tree}") == checked
+        }?
+    }
+}
+
+@tag("slow")
+test "a repository inside changes the tree even without a commit" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let path = m.prepare(EPIC, 3)?.path
+            let before = m.w.tree(EPIC)?
+            write(path, [("copy/c.txt", "c\n")])?
+            nest("$path/copy")?
+            let inside = m.w.tree(EPIC)?
+            sys.move_to("$path/copy/.git", "$path/target")?
+            let after = m.w.tree(EPIC)?
+            assert before != inside && inside != after && before != after
+        }?
+    }
+}
+
+@tag("slow")
+test "a hand-in is about its tree and not the files by now" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let path = m.prepare(EPIC, 3)?.path
+            write(path, [("b.txt", "b\n")])?
+            let good = m.w.tree(EPIC)?
+            write(path, [("docs/design/T1.md", "changed\n"), ("a.txt", ">>>>>>> swarm/epic-1\n"), ("copy/c.txt", "c\n")])?
+            nest("$path/copy")?
+            let bad = m.w.tree(EPIC)?
+            assert m.w.refusals(EPIC, 3, good, ["docs/design/**"], repo.Extra {})?.is_empty()
+            sys.move_to("$path/copy/.git", "$path/target")?
+            write(path, [("docs/design/T1.md", "a rule\n"), ("a.txt", "one\ntwo\nthree\n")])?
+            let wrong = m.w.refusals(EPIC, 3, bad, ["docs/design/**"], repo.Extra {})?
+            assert wrong.len() == 3 && wrong[0].starts_with("copy/.git ") && wrong[1].starts_with("docs/design/T1.md ") && wrong[2].starts_with("a.txt ")
+        }?
+    }
+}
+
+@tag("slow")
+test "an agent finds an ordinary repository" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let checkout = m.prepare(EPIC, 3)?
+            write(checkout.path, [("b.txt", "b\n")])?
+            assert git_in(checkout.path, ["status", "--short", "--branch"]) == "## swarm/task-3\n?? b.txt"
+        }?
+    }
+}
+
+// ---- the product manager and the reviewers --------------------------------------------------------------------------
+
+const PROTECTED: str = "docs/design/**"
+
+@tag("slow")
+test "an epic begins with the latest main" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            project.save([("c.txt", "c\n")], "later")?
+            let first = m.follow().begin(EPIC)?
+            assert first == project.git(["rev-parse", "main"]) && first == m.w.newest(EPIC, .None)?
+            project.save([("d.txt", "d\n")], "even later")?
+            m.w.sync()?
+            let main = project.git(["rev-parse", "main"])
+            assert m.w.newest(EPIC, .None)? == first && m.w.newest(EPIC, .Some(3))? == first && first != main && m.w.newest(OTHER_EPIC, .None)? == main
+            assert m.follow().begin(EPIC)? == main && m.w.newest(EPIC, .Some(3))? == main
+            assert m.build(3, [("b.txt", "b\n")])? == m.w.newest(EPIC, .Some(3))?
+        }?
+    }
+}
+
+@tag("slow")
+test "only protected files are committed for the product manager" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let onto = m.follow().begin(EPIC)?
+            let path = m.w.review(EPIC, onto)?.path
+            assert m.w.refusals_of_protected(onto, m.w.tree(EPIC)?, [PROTECTED])? == ["nothing changed"]
+            write(path, [("docs/design/T1.md", "another rule\n"), ("a.txt", "mine\n")])?
+            let wrong = m.w.refusals_of_protected(onto, m.w.tree(EPIC)?, [PROTECTED])?
+            assert wrong.len() == 1 && wrong[0].contains("a.txt isn't protected")
+            write(path, [("a.txt", "one\ntwo\nthree\n")])?
+            let tree = m.w.tree(EPIC)?
+            assert m.w.refusals_of_protected(onto, tree, [PROTECTED])?.is_empty() && m.w.protected(onto, tree, [PROTECTED])? == ["docs/design/T1.md"]
+            let commit = m.w.commit_protected(EPIC, 7, "Pam", "Another rule", tree)?
+            assert m.w.tip(EPIC)? == onto // only `advance` moves it
+            assert m.w.advance(EPIC, onto, commit, false)?
+            m.w.move_to(EPIC, commit)?
+            assert m.w.protected(commit, m.w.tree(EPIC)?, [PROTECTED])?.is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "what is changed in a review is removed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let commit = m.build(3, [("b.txt", "b\n"), ("target/x", "built")])?
+            let there = m.w.review(EPIC, commit)?
+            write(there.path, [("b.txt", "changed\n"), ("new.txt", "new\n")])?
+            m.w.put_back(EPIC)?
+            assert read(there, "b.txt")? == "b\n" && !has(there, "new.txt") && has(there, "target/x")
+            let coder = m.prepare(EPIC, 3)?
+            write(coder.path, [("half.txt", "half\n")])?
+            m.w.put_back(EPIC)? // it's the coder's by now
+            assert read(coder, "half.txt")? == "half\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "a conflict in protected files is solved" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            let onto = m.follow().begin(EPIC)?
+            let page = "docs/design/T1.md"
+            write(m.w.review(EPIC, onto)?.path, [(page.clone(), "mine\n")])?
+            let commit = m.w.commit_protected(EPIC, 7, "Pam", "Mine", m.w.tree(EPIC)?)?
+            assert m.w.advance(EPIC, onto, commit, false)?
+            project.save([(page.clone(), "theirs\n"), ("c.txt", "c\n")], "On main")?
+            m.w.sync()?
+            let base = project.git(["rev-parse", "main"])
+            let checkout = m.follow().solve(EPIC, base)?
+            assert checkout.conflicts == [page.clone()] && read(checkout, "c.txt")? == "c\n"
+            let first = m.follow().refusals(EPIC, base, m.w.tree(EPIC)?, [page.clone()])?
+            assert first.len() == 1 && first[0].contains("still has conflict marks")
+            write(checkout.path, [(page.clone(), "both\n"), ("c.txt", "mine\n")])?
+            let second = m.follow().refusals(EPIC, base, m.w.tree(EPIC)?, [page.clone()])?
+            assert second.len() == 1 && second[0].starts_with("c.txt isn't one of the protected files")
+            write(checkout.path, [("c.txt", "c\n")])?
+            let tree = m.w.tree(EPIC)?
+            assert m.follow().refusals(EPIC, base, tree, [page.clone()])?.is_empty()
+            let solution = m.follow().solved(EPIC, 9, base, 8, "Pam", "Both", tree)?
+            assert m.show(["log", "-1", "--format=%P", solution.clone()]) == "$commit $base"
+            assert m.at_ref("refs/swarm/solved/9") == solution && m.w.tip(EPIC)? == commit
+        }?
+    }
+}
+
+@tag("slow")
+test "CI's worktree works after a Git was killed there" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let _ = m.build(3, [("new.txt", "new\n")])?
+            let commit = m.w.newest(EPIC, .Some(3))?
+            let _ = m.w.ci(m.at("worktrees/ci"), m.w.newest(EPIC, .None)?)?
+            for name in ["index.lock", "HEAD.lock"] { sys.write(m.at("repo.git/worktrees/ci/$name"), [])? }
+            assert read(m.w.ci(m.at("worktrees/ci"), commit)?, "new.txt")? == "new\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "what was reviewed is kept until the task is over" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let first = m.build(3, [("b.txt", "b\n"), ("same.txt", "same\n")])?
+            m.w.keep_reviewed(3, "dev_lead", first)?
+            let second = m.builds(EPIC, 3, 31, [("b.txt", "better\n")])?
+            assert m.w.changed_since(EPIC, first, second, true)? == ["b.txt"]
+            assert m.show(["for-each-ref", "--format=%(objectname)", "refs/swarm/reviewed"]) == first
+            let _ = m.finish(3)?
+            assert m.show(["for-each-ref", "refs/swarm/reviewed"]) == ""
+        }?
+    }
+}
+
+@tag("slow")
+test "[R7.2-2] a review after one commit shows only what changed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { project, m =>
+            // the epic was reviewed, became one commit in CI on a newer main, and came back with a follow-up
+            let _ = m.build(3, [("3.txt", "x\n")])?
+            let _ = m.finish(3)?
+            let _ = m.build(4, [("4.txt", "x\n")])?
+            let reviewed = m.finish(4)?
+            m.w.keep_reviewed(EPIC, "dev_lead", reviewed)?
+            project.save([("main.txt", "1\n")], "On main")?
+            let base = m.follow().main()?
+            let there = m.follow().bring_in(EPIC, base, .None)?
+            let one = m.follow().as_one(EPIC, there.commit ?? "", base, "An epic", [repo.Built { title: "Task 3" }, repo.Built { title: "Task 4" }])?
+            assert m.w.advance(EPIC, there.onto, one, true)?
+            let _ = m.build(5, [("4.txt", "better\n"), ("5.txt", "x\n")])?
+            assert m.w.changed_since(EPIC, reviewed, m.finish(5)?, false)? == ["4.txt", "5.txt"]
+        }?
+    }
+}
+
+@tag("slow")
+test "a copy has the commit and the files of whoever is working" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let there = m.prepare(EPIC, 3)?
+            write(there.path, [("a.txt", "changed\n"), ("new.txt", "new\n"), ("target/x", "built")])?
+            let its = m.w.copy_of(there.folder)?
+            assert read(its, "a.txt")? == "changed\n" && read(its, "new.txt")? == "new\n" && !has(its, "target") // nothing that Git ignores
+            write(its.path, [("a.txt", "mine\n")])?
+            assert read(there, "a.txt")? == "changed\n"
+        }?
+    }
+}
+
+@tag("slow")
+test "a link out of the worktree is committed as a link and never followed" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        managed { _p, m =>
+            let away = m.at("yours")
+            write(away, [("design/T1.md", "yours\n"), ("secret.txt", "secret\n")])?
+            let there = m.prepare(EPIC, 3)?
+            sys.remove_folder("${there.path}/docs")?
+            sys.make_link(away, "${there.path}/docs")? // it has a file that the project has there too
+            sys.make_link("$away/secret.txt", "${there.path}/one.txt")?
+            let commit = m.hand_in(EPIC, 3, 30)?
+            assert m.files(commit) == [".gitignore", "a.txt", "docs", "one.txt", "src/main.txt"]
+            assert m.show(["show", "$commit:one.txt"]) == "$away/secret.txt" && m.show(["show", "$commit:docs"]) == away
+            let _ = m.w.check_out(EPIC, m.w.tip(EPIC)?)?
+            assert read(there, "docs/design/T1.md")? == "a rule\n" && sys.kind("${there.path}/docs") == .Folder
+            assert m.finish(3)? != ""
+            m.follow().end(EPIC, [])?
+            m.w.release(EPIC)?
+            let _ = m.prepare(OTHER_EPIC, 4)?
+            assert sys.names_in(away)?.len() == 2 && sys.read_text("$away/design/T1.md")? == "yours\n" && sys.read_text("$away/secret.txt")? == "secret\n"
+        }?
+    }
+}

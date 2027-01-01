@@ -1,0 +1,129 @@
+/// Which pictures in web/pictures/ a branch changes, compared with the commit of `main` where it started.
+///
+/// A picture's name here is the SHA-256 of its contents, as in Git LFS. So no picture has to be there to compare.
+namespace tools.changes
+
+pub const FOLDER: str = "web/pictures"
+const MAIN: str = "origin/main"
+const POINTER: str = "version https://git-lfs"
+
+@derive(Eq, Show)
+pub struct Pair {
+    pub story: str
+    /// `.None`: it's new.
+    pub before: Option<str>
+    /// `.None`: it was removed.
+    pub after: Option<str>
+}
+
+/// The names of pictures by their story.
+pub struct Pictures { priv all: std.BTreeMap<str, str> }
+
+pub fn Pictures.name(p: Pictures, story: str) -> Option<str> { p.all.get_cloned(story) }
+
+/// Sorted by their stories.
+pub fn changed(root: str) -> Vec<Pair> needs { tools.Machine } fails { tools.Failed } {
+    let before = of_main(root)?
+    let after = now(root)?
+    let stories: std.BTreeSet<str> = std.BTreeSet.new()
+    for all in [before.all.keys_cloned(), after.all.keys_cloned()] { for story in all { stories.insert(story.clone()) } }
+    let out: Vec<Pair> = []
+    for story in stories.to_vec_cloned() {
+        let one = Pair { story: story.clone(), before: before.name(story), after: after.name(story) }
+        if one.before != one.after { out.push(one) }
+    }
+    out
+}
+
+/// Where the branch left `main`.
+pub fn of_main(root: str) -> Pictures needs { tools.Machine } fails { tools.Failed } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for one in committed(root, base(root)?)? { out.insert(one.0.clone(), name_of(one.1)) }
+    Pictures { all: out }
+}
+
+/// In the working tree.
+pub fn now(root: str) -> Pictures needs { tools.Machine } fails { tools.Failed } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for file in files(root)? { out.insert(story_of(file), name_of(bytes_in(file)?)) }
+    Pictures { all: out }
+}
+
+priv fn files(root: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    [std.path.join(root, name) for name in tools.stamp.files(root, ["$FOLDER/*.png"])?]
+}
+
+priv fn story_of(file: str) -> str {
+    let name = sys.parts(file).1
+    tools.cut(name, 0, name.len() - 4)
+}
+
+pub fn bytes_in(file: str) -> Vec<u8> needs { std.sys.Fs } fails { tools.Failed } { sys.read(file) catch { e => fail tools.failed(e) } }
+
+/// Also when this is only the pointer that Git LFS keeps in its place.
+pub fn name_of(content: [u8]) -> str { pointed(content) ?? tools.stamp.hash(content) }
+
+priv fn pointed(content: [u8]) -> Option<str> {
+    if content.len() > 1024 { return .None } // a pointer is shorter
+    let lines = std.text.from_utf8_lossy(content).lines()
+    if lines.is_empty() || !lines[0].starts_with(POINTER) { return .None }
+    for line in lines { if tools.after(line, "oid sha256:") is .Some(it) && it.len() == 64 { return .Some(it) } }
+    .None
+}
+
+/// From Git LFS or the working tree. One that is only on the server of Git LFS is fetched.
+pub fn picture(root: str, name: str) -> Vec<u8> needs { tools.Machine } fails { tools.Failed } {
+    let common = said(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let stored = std.path.join(common, "lfs/objects/${tools.cut(name, 0, 2)}/${tools.cut(name, 2, 4)}/$name")
+    if tools.is_file(stored) { return bytes_in(stored)? }
+    for file in files(root)? {
+        let content = bytes_in(file)?
+        if tools.stamp.hash(content) == name { return content }
+    }
+    for commit in [base(root)?, "HEAD"] {
+        for one in committed(root, commit)? {
+            if name_of(one.1) != name { continue }
+            let content = if pointed(one.1).is_some() { git(root, ["lfs", "smudge"], one.1.clone())? } else { one.1.clone() }
+            if tools.stamp.hash(content) == name { return content }
+        }
+    }
+    fail tools.Failed { why: "There is no picture $name here, and Git LFS has none either" }
+}
+
+/// What it prints. No variable that begins with GIT_ gets there: one from a hook would name another repository.
+pub fn git(root: str, words: Vec<str>, move input: Vec<u8> = []) -> Vec<u8> needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<str> = ["git"]
+    all.append_cloned(words)
+    let variables = [one.clone() for one in std.sys.Env.vars() if !one.0.starts_with("GIT_")]
+    let done = tools.run(sys.Command { words: all, variables, folder: root.clone(), input: .Bytes(input) })?
+    if done.code != 0 { fail tools.Failed { why: "git ${words[0]} failed: ${done.said_wrong().trim()}" } }
+    done.out
+}
+
+pub fn said(root: str, words: Vec<str>) -> str needs { tools.Machine } fails { tools.Failed } { std.text.from_utf8_lossy(git(root, words)?).trim() }
+
+priv fn base(root: str) -> str needs { tools.Machine } fails { tools.Failed } { said(root, ["merge-base", "HEAD", MAIN])? }
+
+/// What Git itself has for each story in this commit, which is a pointer for a picture in Git LFS.
+priv fn committed(root: str, commit: str) -> Vec<(str, Vec<u8>)> needs { tools.Machine } fails { tools.Failed } {
+    let stories: Vec<(str, str)> = [] // each with the name of what Git has
+    for entry in std.text.from_utf8_lossy(git(root, ["ls-tree", "-z", commit.clone(), "--", "$FOLDER/"])?).split("\0") {
+        let tab = tools.place(entry, "\t") ?? continue
+        if entry.ends_with(".png") { stories.push((story_of(tools.cut(entry, tab + 1, entry.len())), tools.cut(entry, 0, tab).split(" ")[2].clone())) }
+    }
+    if stories.is_empty() { return [] }
+    let asked = std.text.join(["${one.1}\n" for one in stories], "")
+    let answer = git(root, ["cat-file", "--batch"], std.bytes.of_str(asked))?
+    let out: Vec<(str, Vec<u8>)> = []
+    let at = 0u64
+    for one in stories {
+        let start = at
+        while start < answer.len() && answer[start] != '\n' { start += 1 }
+        let head = std.text.from_utf8_lossy(answer[at..start]).split(" ")
+        if head.len() != 3 { fail tools.Failed { why: "git cat-file says ${std.text.join(head, " ")}" } }
+        let size = tools.number_in(head[2]) ?? fail tools.Failed { why: "git cat-file says ${std.text.join(head, " ")}" }
+        out.push((one.0.clone(), answer[start + 1..start + 1 + size].to_vec()))
+        at = start + size + 2
+    }
+    out
+}

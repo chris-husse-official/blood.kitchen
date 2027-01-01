@@ -1,0 +1,277 @@
+/// The parts of a step that `store.save` writes, where the recorded steps only have one of several ways. The rows are
+/// looked at as they are: what the database refuses has tests of its own.
+namespace tests.constraints
+
+/// Every row, its values with a space between them, and the rows with a comma.
+priv fn shown(db: lite.Db, query: str) -> str needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<str> = []
+    for row in db.rows(query, [])? { all.push(std.text.join([in_words(one) for one in row.values], " ")) }
+    std.text.join(all, ", ")
+}
+
+priv fn in_words(v: lite.Val) -> str {
+    match v {
+        .Int(n) => "$n"
+        .Text(t) => t.clone()
+        _ => "-"
+    }
+}
+
+/// A transition as the machines have it, with these effects.
+priv fn goes(name: str, source: flow.State, target: flow.State, effects: Vec<flow.Effect>) -> flow.Choice {
+    let its = flow.Transition { name: name.clone(), source, target: .To(target), effects: effects.clone(), new_visit: true }
+    flow.Choice { taken: .Move(its), asked: [] }
+}
+
+priv fn steps(db: lite.Db, ticket: i64, c: flow.Choice) -> store.save.Step needs { lite.Sqlite } fails {
+    lite.Refused
+    store.facts.NoTicket
+    board.step.NothingChosen
+} {
+    let f = store.facts.load(db, ticket, ["api", "web"])?
+    let event = store.save.new_event(db, "2026", .None)?
+    store.save.take(db, event, f, c, flow.order.Repositories { names: ["api", "web"], needs: Map.new() })?
+}
+
+test "saving: an event has its time and what its caller called it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        in_world(World.new(), "") { db =>
+            assert store.save.new_event(db, "2026-01-01", .None)? == 1
+            assert store.save.new_event(db, "2026-01-02", .Some("a7"))? == 2
+            assert shown(db, "SELECT * FROM event")? == "1 2026-01-01 -, 2 2026-01-02 a7"
+        }?
+    }
+}
+
+test "saving: a version has its rules, and the search finds it" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let story = w.story(w.epic(at("backlog")), at("backlog"))
+        in_world(w, "") { db =>
+            let event = store.save.new_event(db, "2026", .None)?
+            let text = board.Text { ticket: story, number: 2, event, title: "Payments", text: "How it is paid", rules: [(1i64, "By card"), (3, "By transfer")] }
+            store.sql.change(db, .Says(text))?
+            assert shown(db, "SELECT number, text FROM current_rule JOIN rule USING (story, number) WHERE version = 2")? == "1 By card, 3 By transfer"
+            assert shown(db, "SELECT version, event = $event FROM rule JOIN version v ON v.ticket = story AND v.number = version WHERE version = 2")? == "2 1, 2 1"
+            assert shown(db, "SELECT rowid, title FROM chat_search WHERE chat_search MATCH 'transfer'")? == "-$story Payments"
+        }?
+    }
+}
+
+test "saving: a plan has each number once, and says where only when somebody did" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket { rules: 3 })
+        let task = w.task(story, Ticket {})
+        w.finding(epic, [])
+        w.finding(epic, [])
+        let cases: Vec<(board.step.Placed, str)> = [
+            (board.step.Placed {}, "")
+            (board.step.Placed { kind: .Wait }, "wait - -")
+            (board.step.Placed { kind: .Wait, command: .Some("make") }, "wait - make")
+            (board.step.Placed { repository: .Some("api") }, "work api -")
+            (board.step.Placed { command: .Some("make") }, "work - make")
+        ]
+        in_world(w, "") { db =>
+            let event = store.save.new_event(db, "2026", .None)?
+            let aims = board.step.Aims { builds_on: [story, epic, story], covers: [3, 1, 3, 2, 1], fixes: [2, 1, 2] }
+            store.sql.save(db, board.step.planned(event, task, 2, "Pay", "", board.step.Placed {}, aims))?
+            assert shown(db, "SELECT other FROM current_builds_on WHERE task = $task")? == "$epic, $story"
+            assert shown(db, "SELECT rule FROM current_covers WHERE task = $task")? == "1, 2, 3"
+            assert shown(db, "SELECT finding FROM current_fixes WHERE task = $task")? == "1, 2"
+            db.script("PRAGMA ignore_check_constraints = ON")?
+            let number = 2i64
+            for one in cases {
+                number += 1
+                store.sql.save(db, board.step.planned(event, task, number, "Pay", "", one.0, board.step.Aims {}))?
+                assert shown(db, "SELECT kind, repository, command FROM current_place")? == one.1
+            }
+        }?
+    }
+}
+
+test "saving: your yes is for what you haven't agreed to yet, and what isn't cancelled" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket { state: "ready", agreed: false })
+        let _ = w.story(epic, at("ready"))
+        let new = w.story(epic, Ticket { state: "ready", agreed: false })
+        let _ = w.story(epic, Ticket { state: "cancelled", agreed: false })
+        in_world(w, "") { db =>
+            let before = store.save.new_event(db, "2026", .None)?
+            store.save.agree(db, before, store.facts.load(db, epic, [])?)?
+            assert shown(db, "SELECT ticket, version FROM agreement WHERE event = $before")? == "$epic 1, $new 1"
+        }?
+    }
+}
+
+test "saving: reviews without words are those of their author" {
+    let silent = flow.ChangeReview { id: 1, author: "Eve", text: "" }
+    let f = flow.Facts { ticket: flow.Ticket { id: 1, level: .Epic, epic: 1, state: .Ci, visit: 1, step: 1, entered: 1, version: 1 }, tickets: [] }
+    f.reviews = [silent.clone(), flow.ChangeReview { id: 2, text: "So", ..silent.clone() }, flow.ChangeReview { id: 3, author: "Ben", ..silent }]
+    assert board.step.says_nothing(f, "Eve") == [1i64]
+}
+
+priv fn merges(ticket: i64, id: str, given_up: str) -> str {
+    "INSERT INTO outbox (id, event, kind, payload, given_up) VALUES ('$id', 1, 'merge', '{\"ticket\": $ticket}', $given_up);\n"
+}
+
+test "saving: only a merge that an epic still waits for is given up" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("release"))
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("release"))
+        in_world(w, "${merges(epic, "a", "2")}${merges(epic, "b", "NULL")}${merges(task, "c", "NULL")}") { db =>
+            let back = steps(db, task, goes("merge-failed", .Release, .InProgress, []))?
+            assert back.moves == [store.save.Move { ticket: task, name: "merge-failed", source: "release", target: "in_progress" }]
+            let step = steps(db, epic, goes("main-moved", .Release, .Ci, []))?.id
+            assert shown(db, "SELECT id, given_up FROM outbox WHERE kind = 'merge' ORDER BY id")? == "a 2, b $step, c -"
+        }?
+    }
+}
+
+test "saving: an approval on the merge request is needed while something is still merged" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (left, wanted) in [("merge", "merge_request"), ("wait", "none"), ("nothing", "none")] {
+            let w = World.new()
+            let there = w.changes_two(at("release"), true, ["wait"])
+            let closed: Vec<i64> = if left == "merge" { [] } else if left == "wait" { [there.last] } else { [there.last, there.more[0]] }
+            let more = "${event()}INSERT INTO approval_needed (epic, id, instead_of) VALUES (${there.epic}, $NOW, 'none');\n"
+            if !closed.is_empty() { more.push(cancels(closed)) }
+            in_world(w, more) { db =>
+                let _ = steps(db, there.epic, goes("ci-failed-half-way", .Release, .Release, []))?
+                assert shown(db, "SELECT approval FROM ticket WHERE id = ${there.epic}")? == wanted
+            }?
+        }
+    }
+}
+
+test "saving: who still works on it starts again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let ended = "${works(epic, "Ada")}UPDATE work SET ended = $NOW;\n"
+        for (more, wanted) in [(ended.clone(), ""), ("$ended${works(epic, "Bob")}", "Bob")] {
+            in_world(w, more) { db =>
+                let step = steps(db, epic, goes("ci-failed", .Ci, .InProgress, [.StartWork]))?.id
+                assert shown(db, "SELECT employee FROM work WHERE id = $step")? == wanted
+                assert shown(db, "SELECT count(*) FROM work WHERE ended = $step")? == if wanted.is_empty() { "0" } else { "1" }
+            }?
+        }
+    }
+}
+
+test "saving: a review that somebody interfered with is dropped, and nothing else" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("code_review"))
+        let settled = finding(epic, NOW, [("settled", "'accepted'"), ("settled_by", "1")])
+        let more = "${finds(epic, DEV, epic)}$settled${result(epic, "failure", [("text", "'No'")])}${finding(epic, NOW, [])}"
+        in_world(w, more) { db =>
+            let step = steps(db, epic, goes("code-findings", .CodeReview, .InProgress, [.DropReview]))?.id
+            assert shown(db, "SELECT id, settled, settled_by FROM finding")? == "1 dropped $step, 2 accepted 1, 3 - -"
+        }?
+    }
+}
+
+test "saving: a fix of CI takes an approval of the commit before away" {
+    provide { std.sys.Host, lite.Sqlite } {
+        for (kind, ok, sha, comes_after, left) in [
+            ("ci", "1", "c2", true, "")
+            ("ci", "1", "c1", true, "approval")
+            ("ci", "1", "c2", false, "approval")
+            ("ci", "0", "c2", true, "approval")
+            ("review", "1", "c2", true, "approval")
+        ] {
+            let w = World.new()
+            let epic = w.epic(Ticket { state: "ci", approval: "owner" })
+            let (yes, fix) = (passes(epic, "approval", []), fixed_by_ci(epic, kind, ok, sha))
+            in_world(w, if comes_after { "$yes$fix" } else { "$fix$yes" }) { db =>
+                let _ = steps(db, epic, goes("ci-failed", .Ci, .InProgress, [.LoseApprovalIfFixed]))?
+                assert shown(db, "SELECT who FROM passed WHERE who = 'approval'")? == left
+            }?
+        }
+    }
+}
+
+test "saving: only small reviews become findings at once" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let more = ""
+        for (text, size) in [("small", "'small'"), ("large", "'large'"), ("new", "NULL")] {
+            more.push("${event()}INSERT INTO change_request (id, epic, kind, author, text, size) VALUES ($NOW, $epic, 'review', '$text', '$text', $size);\n")
+        }
+        in_world(w, more) { db =>
+            let _ = steps(db, epic, goes("mr-findings", .Ci, .InProgress, [.FindingsFromRequests]))?
+            assert shown(db, "SELECT what FROM finding")? == "small: small"
+            assert shown(db, "SELECT author, state FROM change_request ORDER BY id")? == "small finding, large open, new open"
+        }?
+    }
+}
+
+test "saving: what you decide is about the last commits of each repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(from("ci"))
+        let more = ""
+        let its = of(epic, "question")
+        for (what, repository, sha, question) in [
+            ("commits", "'api'", "'b1'", its.clone())
+            ("commits", "'api'", "'b2'", its.clone())
+            ("closed", "'api'", "NULL", its.clone())
+            ("commits", "'web'", "'b3'", its)
+            ("commits", "'web'", "'b4'", "NULL") // you haven't been asked about those
+        ] {
+            more.push("${event()}INSERT INTO interference (id, ticket, what, who, sha, commits, repository, question) VALUES ($NOW, $epic, '$what', 'Ben', $sha, '[]', $repository, $question);\n")
+        }
+        in_world(w, more) { db =>
+            let _ = steps(db, epic, goes("drop-wanted", .Blocked, .Ci, []))?
+            let sent = "SELECT payload ->> 'repository', payload ->> 'commit', payload ->> 'what' FROM outbox WHERE kind = 'theirs' ORDER BY 1"
+            assert shown(db, sent)? == "api b2 drop, web b3 drop"
+        }?
+    }
+}
+
+test "saving: a repository that the project doesn't have any more comes last" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), false, []).epic
+        let more = [w.task(epic, Ticket { kind: "change", repository: .Some(name.clone()) }) for name in ["old", "docs", "old"]]
+        assert more.len() == 3
+        in_world(w, "") { db =>
+            let f = store.facts.load(db, epic, [])?
+            let known = flow.order.Repositories { names: ["web", "api"], needs: Map.new() }
+            assert board.step.changed(f, known, []) == ["web", "api", "docs", "old"]
+            assert board.step.changed(f, known, ["new"]) == ["web", "api", "docs", "new", "old"]
+        }?
+    }
+}
+
+test "saving: a merge that is added waits for the open changes of its repository" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let there = w.changes_two(at("release"), true, [])
+        let epic = there.epic
+        let change = w.task(epic, Ticket { kind: "change", repository: .Some("web") })
+        let _ = w.task(epic, Ticket { state: "cancelled", kind: "change", repository: .Some("web") })
+        let _ = w.task(epic, Ticket { kind: "change", repository: .Some("api") })
+        in_world(w, cancels([there.last])) { db =>
+            let _ = steps(db, epic, goes("ci-failed-half-way", .Release, .Release, [.PlanMerges]))?
+            let web = "SELECT other FROM current_builds_on JOIN current_place p ON p.task = current_builds_on.task WHERE p.kind = 'merge' AND p.repository = 'web' AND p.task > $change"
+            assert shown(db, web)? == "$change, ${change + 3}" // and for the one of `api`, which comes before it
+        }?
+    }
+}
+
+test "saving: what came up is changed in the repository that is merged next" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.changes_two(at("release"), true, []).epic
+        in_world(w, "${event()}${finding(epic, NOW, [])}") { db =>
+            let _ = steps(db, epic, goes("ci-failed-half-way", .Release, .Release, [.PlanChanges]))?
+            assert shown(db, "SELECT repository FROM current_place WHERE kind = 'change'")? == "web"
+        }?
+    }
+}

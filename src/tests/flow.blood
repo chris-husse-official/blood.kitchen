@@ -1,0 +1,384 @@
+/// How tickets move: the made machines decide as the first version did, and say why.
+namespace tests.flow
+
+const PARTS: u64 = 4
+
+fn answers(all: Vec<(str, flow.Answer)>) -> str {
+    let lines: Vec<str> = []
+    for one in all {
+        let applies = if one.1.applies is .Some(yes) { "$yes" } else { "a model" }
+        lines.push("${one.0}: $applies, ${one.1.reason}")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn effect(e: flow.Effect) -> str { machines.write.spaced("$e".replace("Effect.", "")) }
+
+fn move_said(name: str, source: str, to: str, effects: Vec<str>, new_visit: bool) -> str {
+    let visit = if new_visit { "a new visit" } else { "the same visit" }
+    "$name from $source to $to, $visit (${std.text.join(effects, ", ")})"
+}
+
+fn target(to: flow.Target) -> str {
+    match to {
+        .To(state) => state.word()
+        .WhereItWas => "back"
+    }
+}
+
+const MODEL: str = "a model to decide "
+
+/// What is decided now, in words, as the first version wrote it down. So a difference shows what it is.
+/// `state`: of the ticket. When it stays in Blocked, it isn't told what for, since it always waits for the answer.
+fn now(c: flow.Choice, state: flow.State) -> str {
+    match c.taken {
+        .Move(step) => {
+            let effects = [effect(e) for e in step.effects]
+            move_said(step.name, step.source.word(), target(step.target), effects, step.new_visit)
+        }
+        .Stays(why) => if state == .Blocked { "stays" } else { "stays: $why" }
+        .Waits(names) => "waits for $MODEL${std.text.join(names, " and ")}"
+        .Impossible(why) => "impossible: $why"
+    }
+}
+
+fn then(o: tests.recorded.Outcome, state: flow.State) -> str {
+    if o.taken is .Some(name) { return move_said(name, state.word(), o.to, o.effects, o.new_visit) }
+    if o.waits_for.starts_with(MODEL) { return "waits for ${o.waits_for}" }
+    if state == .Blocked { "stays" } else { "stays: ${o.waits_for}" }
+}
+
+/// Compares a part of the recorded decisions with what is decided now.
+fn decides_the_same(rest: u64) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let count: u64 = 0
+    for d in tests.recorded.part(rest, PARTS)? {
+        if d.outcome.taken == .Some("clash") { continue }
+        count += 1
+        let c = flow.ask.choose(d.facts)
+        assert now(c, d.facts.ticket.state) == then(d.outcome, d.facts.ticket.state)
+        assert answers(c.asked) == answers(d.outcome.asked)
+    }
+    assert count > 1000
+}
+
+test "a recorded decision is made again, first part" { provide { std.sys.Host } { decides_the_same(0)? } }
+
+test "a recorded decision is made again, second part" { provide { std.sys.Host } { decides_the_same(1)? } }
+
+test "a recorded decision is made again, third part" { provide { std.sys.Host } { decides_the_same(2)? } }
+
+test "a recorded decision is made again, fourth part" { provide { std.sys.Host } { decides_the_same(3)? } }
+
+/// Where several transitions applied and nothing said which one comes first, the ticket was blocked by `clash`. The order
+/// of the groups decides now. `tests/said/allowed.toml` names the line for each.
+test "what clashed before is decided by the order of the groups" {
+    let decided: Vec<str> = []
+    provide { std.sys.Host } {
+        for d in tests.recorded.that_took("clash")? {
+            let c = flow.ask.choose(d.facts)
+            assert answers(c.asked) == answers(d.outcome.asked)
+            decided.push("${d.facts.ticket.level.word()} in ${d.facts.ticket.state.word()}: ${taken(c)}")
+        }
+    }
+    decided.sort()
+    assert std.text.join(decided, "\n")
+        == "epic in ci: mr-findings\nstory in in_progress: ask\ntask in in_progress: ask"
+}
+
+fn sorted(names: Set<str>) -> str {
+    let all: Vec<str> = [name.clone() for name in names.items_view()]
+    all.sort()
+    std.text.join(all, "\n")
+}
+
+/// Never taken from there. The merge of a task that is running is finished first, so none is ever cancelled from Release.
+fn never_taken() -> Vec<str> { ["task release: cancel"] }
+
+/// The tests before this one make each of the recorded decisions again.
+test "every transition was taken from every state it leaves, and seen not to apply there" {
+    provide { std.sys.Host } {
+        let seen = tests.recorded.seen()?
+        let all: Set<str> = Set.new()
+        for one in flow.made.moves.all() { all.insert("${one.0} ${one.1}: ${one.2}") }
+        assert all.len() == 120
+        let missing: Set<str> = Set.new()
+        for one in all.items_view() {
+            if !seen.taken.contains(one) && !never_taken().contains(one) { missing.insert("$one was never taken") }
+            if !seen.not_applying.contains(one) { missing.insert("$one was never seen not to apply") }
+        }
+        assert sorted(missing) == ""
+        for name in never_taken() { assert all.contains(name) && !seen.taken.contains(name) }
+        let unknown: Set<str> = Set.new()
+        for one in seen.taken.items_view() { if !all.contains(one) && !one.ends_with(": clash") { unknown.insert(one.clone()) } }
+        assert sorted(unknown) == ""
+    }
+}
+
+/// The order that the ticket workflow gives, each as the state and both names.
+fn order_on_the_page() -> Set<(str, str, str)> needs { std.sys.Env, std.sys.Fs } fails { tools.Failed } {
+    let out: Set<(str, str, str)> = Set.new()
+    let root = tests.outside.setting("SWARM_TEST_ROOT")
+    for level in tools.moves.read(tools.text_in(std.path.join(root, tools.document.FILE))?, tools.moves.spec(root)?)? {
+        for one in level.order { out.insert(("${level.level} ${one.state}", one.first.clone(), one.second.clone())) }
+    }
+    out
+}
+
+/// Those that applied together although the ticket workflow doesn't say which one comes first.
+fn undecided(together: Set<(str, str, str)>, order: Set<(str, str, str)>) -> str {
+    let out: Set<str> = Set.new()
+    for one in together.items_view() {
+        if order.contains((one.0.clone(), one.1.clone(), one.2.clone())) || order.contains((one.0.clone(), one.2.clone(), one.1.clone())) { continue }
+        out.insert("${one.0}: ${one.1} and ${one.2}")
+    }
+    sorted(out)
+}
+
+test "of two that apply together, the ticket workflow says which one is first" {
+    provide { std.sys.Host } {
+        let together = tests.recorded.seen()?.together
+        assert together.len() > 20
+        let order = order_on_the_page()?
+        assert undecided(together, order) == ""
+        together.insert(("task ci", "ci-passed", "ci-failed"))
+        assert undecided(together, order) == "task ci: ci-passed and ci-failed"
+    }
+}
+
+// ---- every case -----------------------------------------------------------------------------------------------------
+
+/// Decides a part of the cases that `tests/support/every_case.py` made, and tells what differs, each once. And which
+/// transitions apply together without an order on the page.
+fn differences(rest: u64) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+    tools.Failed
+} {
+    let all = tests.recorded.cases()?
+    assert all.len() > 200_000
+    let found: Set<str> = Set.new()
+    let order = order_on_the_page()?
+    let together: Set<(str, str, str)> = Set.new()
+    let i = rest
+    while i < all.len() {
+        let (f, number) = all.at(i)
+        i += PARTS
+        let c = flow.ask.choose(f)
+        let (is, was) = (now(c, f.ticket.state), then(all.outcomes[number], f.ticket.state))
+        let place = "${f.ticket.level.word()} in ${f.ticket.state.word()}"
+        if is != was { found.insert("$place: $was, and now $is") }
+        // there are many, so they're only put into words when they differ
+        if c.asked != all.outcomes[number].asked {
+            found.insert("$place: ${answers(all.outcomes[number].asked)}, and now ${answers(c.asked)}")
+        }
+        let applying = [one.0.clone() for one in c.asked if one.1.applies == .Some(true)]
+        for a in 0..applying.len() {
+            for b in a + 1..applying.len() { together.insert(("${f.ticket.level.word()} ${f.ticket.state.word()}", applying[a].clone(), applying[b].clone())) }
+        }
+    }
+    "${undecided(together, order)}${sorted(found)}"
+}
+
+@tag("slow")
+test "every case is decided as before, first part" { provide { std.sys.Host } { assert differences(0)? == "" } }
+
+@tag("slow")
+test "every case is decided as before, second part" { provide { std.sys.Host } { assert differences(1)? == "" } }
+
+@tag("slow")
+test "every case is decided as before, third part" { provide { std.sys.Host } { assert differences(2)? == "" } }
+
+@tag("slow")
+test "every case is decided as before, fourth part" { provide { std.sys.Host } { assert differences(3)? == "" } }
+
+test "the next merge of an epic still needs the same" {
+    provide { std.sys.Host } {
+        let all = tests.recorded.merges()?
+        assert all.len() > 2000
+        for i in 0..all.len() {
+            let (f, number) = all.at(i)
+            assert (flow.facts.missing(f, false) ?? "nothing") == (all.outcomes[number].missing ?? "nothing")
+            assert (flow.facts.missing(f, true) ?? "nothing") == (all.outcomes[number].landed ?? "nothing")
+        }
+    }
+}
+
+// ---- what a model hasn't said yet -----------------------------------------------------------------------------------
+
+/// What was taken, or why nothing was.
+fn taken(c: flow.Choice) -> str {
+    match c.taken {
+        .Move(step) => step.name.clone()
+        .Stays(why) => "stays: $why"
+        .Waits(names) => "waits for ${std.text.join(names, ", ")}"
+        .Impossible(why) => "impossible: $why"
+    }
+}
+
+fn ticket(level: flow.Level, state: flow.State) -> flow.Ticket {
+    flow.Ticket { id: 1, level, epic: 1, state, visit: 1, step: 1, entered: 1, version: 1 }
+}
+
+fn facts(t: flow.Ticket) -> flow.Facts { flow.Facts { ticket: t.clone(), tickets: [t.clone()] } }
+
+fn result(id: i64, kind: str, role: str, ok: Option<bool>) -> flow.Result {
+    flow.Result { id, kind: kind.clone(), version: .Some(1), role: .Some(role.clone()), ok }
+}
+
+/// An epic in CI that somebody wrote about, so that a model has to say whether it's a change.
+fn commented() -> flow.Facts {
+    let t = flow.Ticket { turn: true, ..ticket(.Epic, .Ci) }
+    let f = facts(t)
+    f.main = .Some("m1")
+    f.requests = [flow.Request { id: 9, text: "Ben: Is this right?" }]
+    f
+}
+
+fn passes(mut f: flow.Facts) {
+    f.results.push(flow.Result { base: .Some("m1"), ..result(8, "ci", "ci_agent", .Some(true)) })
+}
+
+test "what a model hasn't said holds back the later groups" {
+    let f = commented()
+    passes(mut f)
+    assert taken(flow.ask.choose(f)) == "waits for mr-findings"
+    f.answers.insert("mr-findings", false)
+    assert taken(flow.ask.choose(f)) == "ci-passed"
+    f.answers.insert("mr-findings", true)
+    assert taken(flow.ask.choose(f)) == "mr-findings"
+}
+
+test "what a model hasn't said holds back no earlier group" {
+    let f = commented()
+    f.reviews = [flow.ChangeReview { id: 7, author: "Eve", text: "Rename it", size: .Some(.Small) }]
+    assert taken(flow.ask.choose(f)) == "mr-changes-requested"
+    f.cancelling = [1]
+    assert taken(flow.ask.choose(f)) == "cancel"
+}
+
+test "a model is asked about a reply also while another task has the worktree" {
+    let t = flow.Ticket { came_from: .Some(.InProgress), blocked_by: .Some("ask"), ..ticket(.Task, .Blocked) }
+    let f = facts(t)
+    f.tickets.push(flow.Ticket { id: 2, ..ticket(.Task, .CodeReview) })
+    f.replies = [result(9, "reply", "owner", .None)]
+    assert taken(flow.ask.choose(f)) == "waits for answered"
+    f.answers.insert("answered", true)
+    assert flow.ask.choose(f).taken is .Stays(_)
+    f.tickets.truncate(1)
+    assert taken(flow.ask.choose(f)) == "answered"
+}
+
+test "a line that applies whatever a model says is taken" {
+    assert flow.ask.line([true, false]) == .One(0)
+    assert flow.ask.line([false, true, false]) == .One(1)
+    assert flow.ask.line([true, false, true]) == .Open
+    // the model could say that it's there, but it isn't the wait's turn yet, so nobody is asked
+    let t = flow.Ticket { kind: .Wait, ..ticket(.Task, .Ready) }
+    assert flow.ask.choose(facts(t)).taken is .Stays(_)
+}
+
+test "what never happens moves nothing" {
+    let f = facts(ticket(.Task, .QaReview))
+    f.results = [flow.Result { needs_plan: true, ..result(5, "review", "qa_lead", .Some(true)) }]
+    assert taken(flow.ask.choose(f)) == "impossible: a review without findings has none that needs a new plan"
+    f.results[0].needs_plan = false
+    assert taken(flow.ask.choose(f)) == "qa-approved"
+}
+
+test "an improvement that comes from an import is ready at once" {
+    let t = flow.Ticket { from_improvement: true, agreed: true, ..ticket(.Epic, .Backlog) }
+    let f = facts(t)
+    f.at_once = true
+    f.tickets.push(flow.Ticket { id: 2, parent: .Some(1), rules: [1], agreed: true, ..ticket(.Story, .Backlog) })
+    let c = flow.ask.choose(f)
+    assert taken(c) == "ready-at-once"
+    assert answers(c.asked).contains("\nagreed: false, it comes from an improvement you approved\n")
+}
+
+test "a state that a level doesn't have moves nothing" {
+    assert taken(flow.ask.choose(facts(ticket(.Task, .Backlog)))) == "impossible: no task is ever in this state"
+    assert taken(flow.ask.choose(facts(ticket(.Story, .Done)))) == "stays: nothing"
+}
+
+// ---- what the core asks too -----------------------------------------------------------------------------------------
+
+fn task(id: i64, parent: i64, state: flow.State, builds_on: Vec<i64>) -> flow.Ticket {
+    flow.Ticket { id, parent: .Some(parent), builds_on: builds_on.clone(), ..ticket(.Task, state) }
+}
+
+test "what stops with a ticket" {
+    let f = facts(ticket(.Epic, .InProgress))
+    f.tickets.append_move([
+        flow.Ticket { id: 2, parent: .Some(1), ..ticket(.Story, .InProgress) }
+        flow.Ticket { id: 3, parent: .Some(1), ..ticket(.Story, .Done) }
+        task(4, 2, .InProgress, [8]) // it comes after what it builds on
+        task(5, 2, .Done, [])
+        task(6, 3, .Ready, [4])
+        task(7, 3, .Ready, [5])
+        task(8, 2, .Ready, [])
+        task(9, 3, .Cancelled, [4])
+        task(10, 3, .Ready, [6])
+    ])
+    assert flow.facts.below(f, f.at(1)) == [1, 2, 4, 6, 7, 8, 10]
+    assert flow.facts.below(f, f.at(2)) == [2, 4, 6, 8, 10]
+    assert flow.facts.below(f, f.at(3)) == [3, 6, 7, 10]
+    assert flow.facts.below(f, f.at(4)) == [4, 6, 10]
+    assert flow.facts.below(f, f.at(8)) == [4, 6, 8, 10]
+    assert flow.facts.below(f, f.at(5)) == [5]
+}
+
+/// Who is asked, and why, with a finding and these failed tries.
+fn asked(level: flow.Level, state: flow.State, counts: flow.Counts) -> str {
+    let f = facts(ticket(level, state))
+    f.counts = counts
+    f.findings = [flow.Finding { id: 1, ticket: 1 }]
+    if flow.facts.stuck(f) is .Some(s) { "${s.asked}: ${s.why}" } else { "nobody" }
+}
+
+test "who is asked when work gets nowhere" {
+    let tries = flow.Counts { tries: 3 }
+    assert asked(.Epic, .InProgress, flow.Counts { follow_ups: 3 }) == "owner: after 3 rounds of follow-ups there are still findings"
+    assert asked(.Epic, .Ready, tries) == "owner: 3 tries to start it failed"
+    assert asked(.Epic, .Release, tries) == "nobody"
+    assert asked(.Epic, .Ci, tries) == "dev_lead: 3 tries failed"
+    assert asked(.Task, .InProgress, flow.Counts { merges: 3 }) == "dev_lead: its merge failed 3 times"
+    assert asked(.Task, .InProgress, flow.Counts { checks: 10 }) == "dev_lead: check failed 10 times in a row"
+    assert asked(.Task, .InProgress, flow.Counts { reviews: 10 }) == "dev_lead: it had 10 rounds of review"
+    assert asked(.Task, .Release, tries) == "dev_lead: 3 tries failed"
+    let f = facts(ticket(.Epic, .Release))
+    f.tickets.push(flow.Ticket { id: 2, kind: .Merge, ..ticket(.Task, .Done) })
+    f.counts = tries
+    if flow.facts.stuck(f) is .Some(s) { assert s.asked == "owner" } else { assert "somebody" == "nobody" }
+}
+
+test "a cancelled epic needs no yes" {
+    let f = facts(ticket(.Epic, .InProgress))
+    assert flow.facts.not_agreed(f) == .Some("you haven't agreed to the current version of epic 1")
+    assert flow.facts.not_agreed(facts(ticket(.Epic, .Cancelled))) == .None
+}
+
+test "words are saved as they are read" {
+    for word in "backlog ready in_progress product_review code_review qa_review ci release blocked done cancelled".split(" ") {
+        assert tests.recorded.state(word).word() == word
+    }
+    assert flow.Kind.Work.word() == "work" && flow.Kind.Merge.word() == "merge"
+    assert flow.Kind.Wait.word() == "wait" && flow.Kind.Change.word() == "change"
+}
+
+test "what nobody has said is not so" {
+    let t = ticket(.Task, .Ready)
+    assert !t.from_improvement && !t.turn && !t.requires_ci && !t.agreed
+    let f = facts(t)
+    assert !f.passed_on && !f.merge_begun && !f.merging && !f.at_once
+    assert !result(1, "review", "qa_lead", .None).needs_plan
+    let wanted = flow.WantedChange { id: 1, author: "Eve", text: "please", size: .Large }
+    assert !wanted.asked && !flow.Interference { id: 1, what: "commits", by: "Ben" }.asked
+    assert !flow.Finding { id: 1, ticket: 1 }.lost && !flow.Finding { id: 1, ticket: 1 }.unsolved
+}

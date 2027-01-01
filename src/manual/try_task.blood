@@ -1,0 +1,426 @@
+/// `just try-task <repository> <task-file>`: has a coder build one task in a repository of yours.
+///
+/// It plays everybody but the coder: the epic with your yes, the plan, and both reviews. You answer the coder's questions.
+/// Everything happens in a namespace of its own, and the repository is only read: a project is a remote, so this serves a
+/// copy of it to this machine while it runs.
+namespace manual.try_task
+
+const HELP: str = """
+    usage: just try-task [-h] repository task_file
+
+    Has a coder build one task in a repository of yours. It plays everybody but the
+    coder: the epic with your yes, the plan, and both reviews. You answer the coder's
+    questions. Everything happens in a namespace of its own, and the repository is
+    only read: a project is a remote, so this serves a copy of it to this machine
+    while it runs.
+
+    positional arguments:
+      repository
+      task_file   its first line is the title, the rest says what to build
+
+    options:
+      -h, --help  show this help message and exit
+    """
+
+/// `variables`: all that this program has. `program`: the words that `sys.run_gate` is reached with. `in_file`: whether the
+/// sign-in may be saved, as in any namespace.
+pub struct Setting {
+    pub root: str
+    pub providers: Vec<projects.providers.Provider>
+    pub variables: Vec<(str, str)>
+    pub program: Vec<str>
+    pub chain: store.Chain = store.project()
+    pub in_file: bool = true
+}
+
+pub struct Wanted { pub title: str, pub text: str }
+
+/// `used`: whom the coders need, each with its sign-in.
+pub struct Try { pub wanted: Wanted, pub repository: str, pub used: Vec<(projects.providers.Provider, str)> }
+
+/// 0 when the task is built and merged.
+pub fn Setting.runs(s: Setting, words: Vec<str>) -> u8 needs { manual.Ground } {
+    if words.contains("--help") || words.contains("-h") {
+        std.sys.Stdio.write_out("$HELP\n") ?? ()
+        return 0
+    }
+    if words.len() != 2 {
+        std.sys.Stdio.eprintln("usage: just try-task [-h] repository task_file")
+        return 2
+    }
+    try { s.tries(words[0], words[1])? } catch { manual.Wrong { why } => {
+        run.Voice.say(why)
+        1
+    } }
+}
+
+priv fn Setting.tries(s: Setting, folder: str, file: str) -> u8 needs { manual.Ground } fails { manual.Wrong } {
+    let wanted = wanted_in(file)?
+    let repository = repository_at(folder)?
+    let home = sys.Home.new(s.root, "try-${name_for(std.path.file_name(repository) ?? "")}") catch { sys.BadName { why } => fail manual.no(why) }
+    let copy = std.path.join(home.folder(), "repository.git")
+    let daemon = manual.Daemon.serves(copy)?
+    defer daemon.close()
+    let project = its_home(home, repository, copy, daemon)?
+    let settings = projects.settings.read_now(project, s.providers, false) catch { w => fail manual.no(w.said()) }
+    if missing(check_of(project, settings, repository)?, repository, settings.repository().branch)? is .Some(wrong) {
+        let (where, how) = ("${project.settings()}/gates/check", "cd ${settings.repository().name} && <your command>")
+        fail manual.no("check's command doesn't fit the project: $wrong. Write another one into $where: `$how`")
+    }
+    let names = [one.model.provider.clone() for one in settings.employees if one.role == core.CODER]
+    names.sort()
+    names.dedup()
+    let used: Vec<(projects.providers.Provider, str)> = []
+    for name in names {
+        let .Some(provider) = projects.providers.named(s.providers, name) else { continue }
+        used.push((provider, s.sign_in(home, provider)?))
+    }
+    let command = app.Command { home: home.clone(), s: app.Setting {
+        root: s.root.clone(), providers: s.providers.clone(), variables: s.variables.clone(), chain: s.chain.clone(), only_coders: true
+    } }
+    let ready = command.check() catch {
+        projects.Refusal { why } => fail manual.no(why)
+        std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+    }
+    if ready != 0 { return 1 }
+    let secret: Option<(str, str)> = if s.in_file || used.is_empty() { .None } else { .Some((used[0].0.name.clone(), used[0].1.clone())) }
+    let given = manual.Given {
+        home, project: project.name.clone(), providers: s.providers.clone(), program: s.program.clone(), holder: "`just try-task`, process ${std.sys.Process.pid()}"
+        variables: s.variables.clone(), chain: s.chain.clone(), only_coders: true, secret
+    }
+    given.plays(.Task(Try { wanted, repository, used }))?
+}
+
+// ---- before it starts -----------------------------------------------------------------------------------------------
+
+priv fn wanted_in(file: str) -> Wanted needs { std.sys.Fs } fails { manual.Wrong } {
+    let all = sys.read_text(file) catch { std.sys.IoError { path, kind } => fail manual.no("$path: $kind") }
+    let cut = all.find("\n") ?? all.len()
+    let title = all[0..cut].trim()
+    let text = if cut == all.len() { "" } else { all[cut + 1..all.len()].trim() }
+    if title.is_empty() { fail manual.no("$file has no title. Write it in the first line, and below it what to build") }
+    Wanted { title: title.clone(), text: if text.is_empty() { title } else { text } }
+}
+
+priv fn repository_at(folder: str) -> str needs { manual.Runs, std.sys.Fs } fails { manual.Wrong } {
+    let path = std.sys.Fs.resolve(folder) ?? folder.clone()
+    if !sys.is_folder(path) || manual.asked_git(path, ["rev-parse", "--git-dir"])?.is_none() {
+        fail manual.no("$path is no Git repository. Give the folder of one")
+    }
+    path
+}
+
+/// As a part of the name of a namespace.
+priv fn name_for(folder: str) -> str {
+    let out = ""
+    for i in 0..folder.len() {
+        let c = folder.byte(i)
+        if c >= 0x80 && c < 0xC0 { continue } // the rest of a sign that has several bytes
+        let fine = std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-'
+        out.push(if fine { folder[i..i + 1] } else { "-" })
+    }
+    out
+}
+
+/// The project of a namespace that belongs to this repository, with its settings and a new copy of it.
+priv fn its_home(home: sys.Home, repository: str, copy: str, daemon: manual.Daemon) -> sys.ProjectHome needs { manual.Ground } fails { manual.Wrong } {
+    try {
+        let _ = home.create(projects.settings.SHARED)?
+        let address = daemon.address(copy)
+        let there = home.projects()?
+        if there.is_empty() {
+            copies(repository, copy)?
+            let project = home.project("project")
+            let its = projects.settings.Repository { name: "project", address, branch: "main", merge: .Rebase }
+            projects.settings.write_project(project, projects.settings.project_text([its], .None), .Some(projects.settings.GATES_YAML), [])?
+            run.Voice.say("Its settings are in ${home.settings()}. `tools` in gates.yaml has to have what the project needs.")
+            return project
+        }
+        let file = "${there[0].settings()}/project.yaml"
+        let text = sys.read_text(file)?
+        let remove = "remove it with `swarmcafe remove${home.option()}`"
+        let .Some(its) = belongs_to(copy, text)? else {
+            let named = if address_in(text) is .Some(other) { "the address ${projects.adding.hidden(other)}" } else { "no address" }
+            fail manual.no("$file has $named, which isn't one of a copy that this serves, so nobody can say to which repository the namespace ${home.name} belongs. If it's $repository, write ${daemon.address(repository)} there. Otherwise $remove")
+        }
+        if its != repository {
+            fail manual.no("the namespace ${home.name} belongs to $its already, which has the same folder name. Rename one of the two folders, or $remove")
+        }
+        copies(repository, copy)?
+        let now = text.clone()
+        for old in served_in(text) { now = now.replace(old, address) } // each time it's served at another port
+        sys.write_whole(file, std.bytes.of_str(now), 0o644)?
+        there[0].clone()
+    } catch {
+        std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+        _ => ?
+    }
+}
+
+/// The next copy, until it's in the place of this one.
+priv fn new_one(copy: str) -> str { "$copy.new" }
+
+/// The repository of a namespace that is there. `project`: its settings, which once named the repository itself.
+priv fn belongs_to(copy: str, project: str) -> Option<str> needs { manual.Runs } fails { manual.Wrong } {
+    for one in [copy.clone(), new_one(copy)] {
+        if !sys.exists(one) { continue }
+        let .Some(its) = manual.asked_git(one, ["config", "remote.origin.url"])? else { return .None }
+        return .Some(its.strip_suffix("\n") ?? its)
+    }
+    let all = served_in(project)
+    if all.is_empty() { return .None }
+    let path = all[0][SERVED.len()..all[0].len()].clone()
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, path[(path.find("/") ?? path.len())..path.len()])
+    .Some(out)
+}
+
+const SERVED: str = "git://127.0.0.1:"
+
+/// The addresses of Git's server in this text.
+priv fn served_in(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let parts = text.split(SERVED)
+    for i in 1..parts.len() {
+        let one = parts[i]
+        let digits: u64 = 0
+        while digits < one.len() && std.text.is_ascii_digit(one.byte(digits)) { digits += 1 }
+        if digits == 0 || digits == one.len() || one.byte(digits) != '/' { continue }
+        let end = digits
+        while end < one.len() && one.byte(end) > ' ' && one.byte(end) != '\'' && one.byte(end) != '"' { end += 1 }
+        found.push("$SERVED${one[0..end]}")
+    }
+    found
+}
+
+/// The one in these settings, which can be broken by hand.
+priv fn address_in(project: str) -> Option<str> {
+    let all = projects.yaml.read(project) catch { projects.yaml.Wrong { .. } => return .None }
+    if all.get("repositories") is .Some(.List(there)) && !there.is_empty() && there[0].get("address") is .Some(its) { its.as_text() } else { .None }
+}
+
+/// Its branches and tags as they are now.
+priv fn copies(repository: str, to: str) needs { manual.Runs, sys.Points } fails { manual.Wrong, std.sys.IoError } {
+    let new = new_one(to)
+    if sys.exists(new) { sys.remove_folder(new)? }
+    let done = manual.ran("", ["git", "clone", "--quiet", "--bare", repository.clone(), new.clone()])?
+    if done.code != 0 { fail manual.no("$repository couldn't be copied: ${done.said_wrong().trim()}") }
+    if sys.exists(to) { sys.remove_folder(to)? }
+    sys.move_to(new, to)?
+}
+
+/// What check runs, as the project and the settings are now.
+priv fn check_of(project: sys.ProjectHome, settings: projects.settings.Settings, repository: str) -> str needs { manual.Runs, std.sys.Fs } fails { manual.Wrong } {
+    let one = settings.repository()
+    let files = run.GateFiles { repositories: [(one.name.clone(), manual.asked_git(repository, ["cat-file", "blob", "${one.branch}:${repo.ADOPTED}"])?)] }
+    let folder = "${project.settings()}/gates"
+    try {
+        let (check, verify) = (sys.maybe_text("$folder/check")?, sys.maybe_text("$folder/verify")?)
+        if check.is_some() || verify.is_some() { files.settings = .Some(run.SettingsFiles { yaml: sys.maybe_text("$folder/gates.yaml")?, check, verify }) }
+        run.gates_in(files, settings, project.of.root)?.check
+    } catch {
+        projects.settings.Wrong { problems } => fail manual.no(std.text.join(problems, "\n"))
+        std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+    }
+}
+
+/// Only this command copies one. The namespaces of the product share nothing.
+priv fn Setting.sign_in(s: Setting, home: sys.Home, provider: projects.providers.Provider) -> str needs { manual.Ground } fails { manual.Wrong } {
+    let secret = (sys.variable(s.variables, provider.secret_variable) ?? "").trim()
+    if secret.is_empty() {
+        let there = sys.Home { root: s.root.clone(), name: "default" }.sign_in(provider.name) catch {
+            sys.Damaged { why } => fail manual.no(why)
+            std.sys.IoError { path, kind } => fail manual.no("$path: $kind")
+        }
+        secret = there ?? fail manual.no("there is no sign-in for ${provider.name}. ${how_to_sign_in(provider)}")
+    }
+    manual.saves(home, provider.name, secret, s.in_file)?
+    secret
+}
+
+priv fn how_to_sign_in(provider: projects.providers.Provider) -> str {
+    "Set ${provider.secret_variable}, or run `swarmcafe login ${provider.name}`, and try again"
+}
+
+// ---- whether check's command is there -------------------------------------------------------------------------------
+
+/// What this command needs of the project and isn't there. A missing program is found when check runs.
+///
+/// Only of a simple command. What a longer one needs, only a shell knows.
+pub fn missing(command: str, repository: str, branch: str) -> Option<str> needs { manual.Runs } fails { manual.Wrong } {
+    let .Some(words) = simple(command) else { return .None }
+    let first = words.get_cloned(0) ?? ""
+    if first == "just" {
+        let text = ""
+        for name in ["justfile", "Justfile", ".justfile"] {
+            if text.is_empty() { text = manual.asked_git(repository, ["cat-file", "blob", "$branch:$name"])? ?? "" }
+        }
+        if text.is_empty() { return .Some("`$command` needs a justfile, and $branch has none") }
+        let recipe = words.get_cloned(1) ?? ""
+        return if !is_name(recipe) || has_recipe(text, recipe) { .None } else { .Some("the justfile of $branch has no recipe $recipe") }
+    }
+    let by_shell = (first == "sh" || first == "bash") && words.len() > 1
+    let script = if by_shell { words[1].clone() } else { first }
+    if !(by_shell || script.contains("/")) || script.starts_with("-") || script.starts_with("/") { return .None }
+    let name = std.path.normalize(script)
+    if manual.asked_git(repository, ["cat-file", "-e", "$branch:$name"])?.is_none() { .Some("$branch has no file $name") } else { .None }
+}
+
+priv fn is_name(word: str) -> bool {
+    for i in 0..word.len() { if !(std.text.is_ascii_alnum(word.byte(i)) || word.byte(i) == '_' || word.byte(i) == '-') { return false } }
+    !word.is_empty()
+}
+
+/// What is imported can have it too.
+priv fn has_recipe(text: str, recipe: str) -> bool {
+    for line in text.lines() {
+        if line.starts_with("import") && !is_name(line[0..std.num.min(7, line.len())]) { return true }
+        let words = [one.clone() for one in line.split(" ") if !one.is_empty()]
+        if words.len() > 1 && words[0] == "alias" && words[1] == recipe { return true }
+        let rest = (line.strip_prefix("@") ?? line.clone()).strip_prefix(recipe) ?? continue
+        if !rest.is_empty() && rest.byte(0) != ':' && rest.byte(0) != ' ' && rest.byte(0) != '\t' { continue }
+        for i in 0..rest.len() { if rest.byte(i) == ':' && (i + 1 == rest.len() || rest.byte(i + 1) != '=') { return true } }
+    }
+    false
+}
+
+/// The words of a command that has nothing but words. None: it's more than that.
+priv fn simple(command: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word: Option<str> = .None
+    let quote: u8 = 0
+    for i in 0..command.len() {
+        let c = command.byte(i)
+        let its = [c].to_vec()
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word = .Some("${word ?? ""}${sys.text_of(its)}") }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            word = .Some(word ?? "")
+        } else if c == ' ' || c == '\t' || c == '\n' {
+            if word is .Some(one) { words.push(one) }
+            word = .None
+        } else if std.bytes.of_str("();<>|&\\").contains(c) {
+            return .None
+        } else { word = .Some("${word ?? ""}${sys.text_of(its)}") }
+    }
+    if quote != 0 { return .None }
+    if word is .Some(one) { words.push(one) }
+    if !words.is_empty() && sets_a_variable(words[0]) { .None } else { .Some(words) }
+}
+
+priv fn sets_a_variable(word: str) -> bool {
+    let at = word.find("=") catch { NotFound { .. } => return false }
+    let name = word[0..at]
+    let its = name.strip_suffix("+") ?? name
+    is_name(its) && !its.contains("-") && !std.text.is_ascii_digit(its.byte(0))
+}
+
+// ---- while it runs --------------------------------------------------------------------------------------------------
+
+/// Until it's built, or something keeps it from that.
+pub fn Try.goes(one: Try, mut t: manual.Table) -> u8 needs { manual.Plays } fails { manual.Wrong } {
+    let task = one.task(mut t)?
+    let stopped = one.until_merged(mut t, task)?
+    one.says(t, task, stopped)?
+}
+
+/// The one from before if it isn't finished, or else a new one. All others are cancelled, but for those that are built:
+/// their branches stay for you.
+priv fn Try.task(one: Try, mut t: manual.Table) -> i64 needs { manual.Plays } fails { manual.Wrong } {
+    let found: Option<core.Shown> = .None
+    for ticket in t.numbers("SELECT id FROM ticket WHERE level = 'task' AND state NOT IN ('done', 'cancelled') ORDER BY id", [])? {
+        let there = t.shown(ticket)?
+        if there.title == one.wanted.title && there.text == one.wanted.text { found = .Some(there) }
+    }
+    let open = "SELECT id FROM ticket e WHERE level = 'epic' AND state NOT IN ('done', 'cancelled') AND NOT EXISTS (SELECT 1 FROM ticket WHERE epic = e.id AND level = 'task' AND state = 'done') ORDER BY id"
+    for epic in t.numbers(open, [])? {
+        if found is .Some(its) && its.epic == epic { continue }
+        let _ = t.hands(.Cancel(core.Cancel { id: manual.id(), ticket: epic }))?
+    }
+    plays(mut t)?
+    if found is .Some(its) {
+        run.Voice.say("Going on with task ${its.id}, which was begun before.")
+        return its.id
+    }
+    let (title, text) = (one.wanted.title.clone(), one.wanted.text.clone())
+    let story = core.StoryText { title: title.clone(), text: text.clone(), rules: [(1, title.clone())] }
+    let made = t.created(t.hands(.WriteEpic(core.WriteEpic { id: manual.id(), title: title.clone(), text: text.clone(), stories: [story] }))?)?
+    t.begins(made[0])?
+    let plan = core.TaskPlan { title, text, covers: [1] }
+    t.created(t.hands(.Plan(core.Plan { id: manual.id(), ticket: made[1], tasks: [plan] }))?)?[0]
+}
+
+/// Everything that a model is asked gets a yes.
+priv fn plays(mut t: manual.Table) needs { manual.Plays } fails { manual.Wrong } {
+    t.quiet()?
+    let asked = t.questions()?
+    while !asked.is_empty() {
+        t.says_yes(asked[0])?
+        asked = t.questions()?
+    }
+}
+
+/// Why it ended before that.
+priv fn Try.until_merged(one: Try, mut t: manual.Table, task: i64) -> Option<str> needs { manual.Plays } fails { manual.Wrong } {
+    while !t.stop.is_set() {
+        t.tick()?
+        plays(mut t)?
+        let state = t.shown(task)?.state
+        if state == .Done && !t.works { return .None }
+        if state == .CodeReview || state == .QaReview {
+            let role = if state == .CodeReview { core.DEV_LEAD } else { core.QA_LEAD }
+            let _ = t.hands(.Review(core.Review { id: manual.id(), ticket: task, role: role.clone(), sha: commit_of(t, task)? }))?
+        } else if state == .Blocked {
+            let .Some(text) = answer(t, task)? else { return .Some(if t.stop.is_set() { "you stopped it" } else { "it waits for your answer" }) }
+            let _ = t.hands(.Reply(core.Reply { id: manual.id(), ticket: task, role: core.OWNER.clone(), text }))?
+        } else if one.refused() is .Some(provider) {
+            return .Some("${provider.name} refused the sign-in. ${how_to_sign_in(provider)}")
+        } else if !t.works && state != .Done { t.rests() }
+    }
+    run.Voice.say("Stopping, and saving what isn't finished. Another Ctrl-C stops at once.")
+    .Some("you stopped it")
+}
+
+/// The last one that was handed in.
+priv fn commit_of(t: manual.Table, task: i64) -> str needs { lite.Sqlite } fails { manual.Wrong } {
+    t.texts("SELECT sha FROM result WHERE ticket = ? AND kind = 'commit' AND late = 0 ORDER BY id DESC LIMIT 1", [.Int(task)])?.get_cloned(0) ?? ""
+}
+
+/// None: there is none.
+priv fn answer(t: manual.Table, task: i64) -> Option<str> needs { manual.Plays } fails { manual.Wrong } {
+    let all = t.shown(task)?.questions
+    if all.is_empty() { return .None }
+    let asked = all[all.len() - 1].clone()
+    let text = "\nThe ${asked.by.replace("_", " ")} asks the ${asked.role.replace("_", " ")}: ${asked.text}\nYour answer, in one line:\n"
+    std.sys.Stdio.write_out(text) ?? ()
+    while manual.You.answers(t.stop) is .Some(line) { if !line.trim().is_empty() { return .Some(line.trim()) } }
+    .None
+}
+
+priv fn Try.refused(one: Try) -> Option<projects.providers.Provider> needs { projects.accounts.Connected } {
+    for its in one.used { if projects.accounts.Connected.refuses(its.0.name, its.1) == .Some(.SignInRefused) { return .Some(its.0.clone()) } }
+    .None
+}
+
+// ---- afterwards -----------------------------------------------------------------------------------------------------
+
+priv fn Try.says(one: Try, t: manual.Table, number: i64, stopped: Option<str>) -> u8 needs { manual.Plays } fails { manual.Wrong } {
+    let task = t.shown(number)?
+    let runs = t.rows("SELECT file, how, cost FROM run WHERE ticket = ? ORDER BY id", [.Int(number)])?
+    let cost = 0.0
+    for row in runs { if row.values[2] is .Real(its) { cost += its } }
+    let lines: Vec<str> = [""]
+    lines.push(if stopped is .Some(why) { "Task $number isn't finished, because $why. The same command goes on with it." } else {
+        "Task $number is built and merged into its epic's branch: ${task.title}"
+    })
+    lines.push("It cost $$${std.text.fmt_f64_fixed(cost, 2)}. What happened in each run:")
+    for row in runs { lines.push("  ${row.text(0)} (${(row.maybe_text(1) ?? "None").replace("_", " ")})") }
+    if stopped.is_none() {
+        let branch = "${t.settings.branch_prefix}epic-${task.epic}"
+        let words: Vec<str> = ["git", "-C", one.repository.clone(), "fetch", t.home.repo(), "$branch:$branch"]
+        lines.push("To get it as the branch $branch of your repository:\n  ${std.text.join([manual.for_shell(word) for word in words], " ")}")
+    }
+    std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n") ?? ()
+    if stopped.is_none() { 0 } else { 1 }
+}

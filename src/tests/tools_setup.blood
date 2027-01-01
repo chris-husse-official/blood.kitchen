@@ -1,0 +1,249 @@
+/// What `just ci-setup` sets on GitHub, with a stand-in for git and gh.
+namespace tests.tools_setup
+
+const REPOSITORY: str = "repos/swarm-cafe/swarm.cafe"
+
+/// One repository, with its settings and rulesets. Any other repository is an error.
+struct Its {
+    settings: std.json.Value
+    rulesets: Vec<(u64, std.json.Value)>
+    switches: Vec<(str, std.json.Value)>
+    changes: Vec<Vec<str>>
+    said: Vec<str>
+}
+
+service Kept {
+    fn said() -> Vec<str>
+    fn changes() -> u64
+    fn forget() -> ()
+    fn ruleset(name: str) -> std.json.Value
+    fn rulesets() -> u64
+    /// Changes a field of a ruleset, as an administrator can.
+    fn spoil(name: str, field: str, value: std.json.Value) -> ()
+    fn add(id: u64, ruleset: std.json.Value) -> ()
+}
+
+/// The object with these fields instead of its own.
+priv fn changed(have: std.json.Value, given: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for name in tools.json.names(have) { if given.get_view(name).is_none() { out.push(name, tools.json.field(have, name)) } }
+    for name in tools.json.names(given) { out.push(name, tools.json.field(given, name)) }
+    out.finish()
+}
+
+priv fn json(text: str) -> std.json.Value { tools.json.parse(text) ?? .Null }
+
+priv fn first_settings() -> std.json.Value {
+    json("""
+        {"id": 1, "name": "swarm.cafe", "allow_merge_commit": true, "allow_rebase_merge": true, "delete_branch_on_merge": false,
+         "security_and_analysis": {"secret_scanning": {"status": "disabled"}}}
+        """)
+}
+
+/// Dependabot's alerts are off: GitHub answers that with an error.
+priv fn first_switches() -> Vec<(str, std.json.Value)> { [("/${one.path}", json("{}")) for one in tools.setup.switches() if one.path != "vulnerability-alerts"] }
+
+/// A pull request's rule has a field of its own there, and each ruleset too.
+priv fn as_github_keeps(id: u64, given: std.json.Value) -> std.json.Value {
+    let text = given.encode().replace("\"allowed_merge_methods\"", "\"required_reviewers\":[],\"allowed_merge_methods\"")
+    changed(json(text), json("{\"id\": $id, \"source_type\": \"Repository\"}"))
+}
+
+layer GitHub(move origin: str): tools.github.Outside, Kept {
+    let now: std.sync.Mutex<Its> = std.sync.Mutex.new(Its { settings: first_settings(), rulesets: [], switches: first_switches(), changes: [], said: [] })
+    fn said() -> Vec<str> { now.with { mut s => s.said.clone() } }
+    fn changes() -> u64 { now.with { mut s => s.changes.len() } }
+    fn forget() -> () {
+        now.with { mut s => {
+            s.said = []
+            s.changes = []
+        } }
+    }
+    fn ruleset(name: str) -> std.json.Value {
+        now.with { mut s => {
+            let found: std.json.Value = .Null
+            for one in s.rulesets { if tools.json.text(one.1, "name") == name { found = one.1.clone() } }
+            found
+        } }
+    }
+    fn rulesets() -> u64 { now.with { mut s => s.rulesets.len() } }
+    fn spoil(name: str, field: str, value: std.json.Value) -> () {
+        let its = std.json.object()
+        its.push(field, value)
+        let other = its.finish()
+        now.with { mut s => { for i in 0..s.rulesets.len() { if tools.json.text(s.rulesets[i].1, "name") == name { s.rulesets[i] = (s.rulesets[i].0, changed(s.rulesets[i].1, other)) } } } }
+    }
+    fn add(id: u64, ruleset: std.json.Value) -> () { now.with { mut s => s.rulesets.push((id, ruleset.clone())) } }
+    fn wait(seconds: u64) -> () { assert seconds == 0 }
+    fn say(line: str) -> () { now.with { mut s => s.said.push(line.clone()) } }
+    fn call(words: Vec<str>, given: Option<str>) -> str fails { tools.github.NotDone } {
+        if words == ["git", "remote", "get-url", "origin"] { return "$origin\n" }
+        assert words[0] == "gh" && words[1] == "api"
+        let method = if words[2] == "-X" { words[3].clone() } else { "GET" }
+        let whole = if words[2] == "-X" { words[4].clone() } else { words[2].clone() }
+        assert whole == REPOSITORY || whole.starts_with("$REPOSITORY/")
+        let path = tools.after(whole, REPOSITORY) ?? ""
+        let sends = words.len() == 7 && words[5] == "--input" && words[6] == "-"
+        assert sends == given.is_some()
+        if method != "GET" { now.with { mut s => s.changes.push(words.clone()) } }
+        let body = json(given ?? "null")
+        let answer: Option<str> = now.with { mut s => {
+            if path.is_empty() {
+                assert method == "GET" || method == "PATCH"
+                if method == "PATCH" { s.settings = changed(s.settings, body) }
+                return .Some(s.settings.encode())
+            }
+            if path == "/rulesets" {
+                if method == "GET" { // the list has no rules in it
+                    let names = ["{\"id\": ${one.0}, \"name\": \"${tools.json.text(one.1, "name")}\"}" for one in s.rulesets]
+                    return .Some("[${std.text.join(names, ", ")}]")
+                }
+                assert method == "POST"
+                let id = 101 + s.rulesets.len()
+                s.rulesets.push((id, as_github_keeps(id, body)))
+                return .Some("{}")
+            }
+            if tools.after(path, "/rulesets/") is .Some(text) {
+                assert method == "GET" || method == "PUT"
+                for i in 0..s.rulesets.len() {
+                    if "${s.rulesets[i].0}" != text { continue }
+                    if method == "PUT" { s.rulesets[i] = (s.rulesets[i].0, as_github_keeps(s.rulesets[i].0, body)) }
+                    return .Some(s.rulesets[i].1.encode())
+                }
+                return .None
+            }
+            if method == "GET" {
+                for one in s.switches { if one.0 == path { return .Some(if path == "/vulnerability-alerts" { "" } else { one.1.encode() }) } }
+                return .None
+            }
+            for one in tools.setup.switches() {
+                if "/${one.path}" != path { continue }
+                assert one.sends == sends && method == if path == "/code-scanning/default-setup" { "PATCH" } else { "PUT" }
+                let others = [it.clone() for it in s.switches if it.0 != path]
+                others.push((path.clone(), if sends { body.clone() } else { json(one.want) }))
+                s.switches = others
+                return .Some("")
+            }
+            .None
+        } }
+        answer ?? fail tools.github.NotDone { words: words.clone(), code: 1, errors: "gh: disabled (HTTP 404)" }
+    }
+}
+
+const ORIGIN: str = "https://github.com/swarm-cafe/swarm.cafe.git"
+
+priv fn main_rules() -> std.json.Value { json(tools.setup.MAIN) }
+
+priv fn rule(kind: str) -> std.json.Value {
+    for one in tools.json.list(main_rules(), "rules") { if tools.json.text(one, "type") == kind { return tools.json.field(one, "parameters") } }
+    .Null
+}
+
+priv fn kinds(ruleset: std.json.Value) -> Vec<str> {
+    let out = [tools.json.text(one, "type") for one in tools.json.list(ruleset, "rules")]
+    out.sort()
+    out
+}
+
+test "main is protected from everyone" {
+    let its = main_rules()
+    assert tools.json.text(its, "enforcement") == "active" && tools.json.text(its, "target") == "branch"
+    assert tools.json.field(its, "bypass_actors").encode() == "[]"
+    assert tools.json.field(its, "conditions").encode() == "{\"ref_name\":{\"include\":[\"refs/heads/main\"],\"exclude\":[]}}"
+    // non_fast_forward is what refuses a force push
+    assert kinds(its) == ["deletion", "non_fast_forward", "pull_request", "required_status_checks"]
+    assert tools.json.field(rule("pull_request"), "required_approving_review_count").encode() == "0"
+    assert tools.json.field(rule("pull_request"), "allowed_merge_methods").encode() == "[\"merge\",\"rebase\"]"
+    let checks = rule("required_status_checks")
+    // the full run on main comes after the merge
+    assert tools.json.field(checks, "strict_required_status_checks_policy").encode() == "false"
+    // GitHub Actions, so nobody else can report them
+    let wanted = ["{\"context\":\"$name\",\"integration_id\":15368}" for name in tools.setup.required_checks()]
+    assert tools.json.field(checks, "required_status_checks").encode() == "[${std.text.join(wanted, ",")}]"
+    assert tools.setup.required_checks() == ["check", "verify", "migrations"]
+}
+
+test "the tag of a release can be created but never moved or removed" {
+    let its = json(tools.setup.TAGS)
+    assert tools.json.text(its, "enforcement") == "active" && tools.json.text(its, "target") == "tag"
+    assert tools.json.field(its, "bypass_actors").encode() == "[]"
+    assert tools.json.field(its, "conditions").encode() == "{\"ref_name\":{\"include\":[\"refs/tags/v*\"],\"exclude\":[]}}"
+    assert kinds(its) == ["deletion", "non_fast_forward", "update"]
+}
+
+test "the ways to merge are those that main allows" {
+    let settings = json(tools.setup.SETTINGS)
+    let ways: Vec<str> = []
+    for one in [("merge", "allow_merge_commit"), ("rebase", "allow_rebase_merge"), ("squash", "allow_squash_merge")] {
+        if tools.json.flag(settings, one.1) { ways.push(one.0.clone()) }
+    }
+    assert ways == ["merge", "rebase"]
+}
+
+test "the first setup turns everything on and the second changes nothing" {
+    provide { GitHub(ORIGIN.clone()) } {
+        tools.setup.setup()?
+        let wanted: Vec<str> = ["changed the settings of swarm-cafe/swarm.cafe"]
+        for one in tools.setup.switches() { wanted.push("${one.name}: turned on") }
+        wanted.push("created the ruleset main")
+        wanted.push("created the ruleset releases")
+        assert Kept.said() == wanted
+        Kept.forget()
+        tools.setup.setup()?
+        let right: Vec<str> = ["the settings of swarm-cafe/swarm.cafe are right"]
+        for one in tools.setup.switches() { right.push("${one.name}: on") }
+        right.push("the ruleset main is right")
+        right.push("the ruleset releases is right")
+        assert Kept.said() == right && Kept.changes() == 0
+    }
+}
+
+test "a changed ruleset is put right in place" {
+    let rules = tools.json.list(main_rules(), "rules")
+    let fewer = std.text.join([rules[i].encode() for i in 1..rules.len()], ",")
+    let wrong: Vec<(str, str)> = [
+        ("enforcement", "\"disabled\""), ("bypass_actors", "[{\"actor_type\": \"OrganizationAdmin\", \"bypass_mode\": \"always\"}]"), ("rules", "[$fewer]")
+    ]
+    for one in wrong {
+        provide { GitHub(ORIGIN.clone()) } {
+            tools.setup.setup()?
+            Kept.spoil("main", one.0, json(one.1))
+            assert !tools.setup.holds(Kept.ruleset("main"), main_rules())
+            Kept.forget()
+            tools.setup.setup()?
+            let said = Kept.said()
+            assert said[said.len() - 2] == "changed the ruleset main" && said[said.len() - 1] == "the ruleset releases is right"
+            assert Kept.rulesets() == 2 && tools.setup.holds(Kept.ruleset("main"), main_rules())
+        }
+    }
+}
+
+test "other rulesets are left alone" {
+    provide { GitHub(ORIGIN.clone()) } {
+        let other = json("{\"id\": 7, \"name\": \"another\"}")
+        Kept.add(7, other)
+        tools.setup.setup()?
+        assert Kept.ruleset("another").encode() == other.encode() && Kept.rulesets() == 3
+    }
+}
+
+test "the repository is origin's, however its address is written" { // it fails for any other repository
+    for origin in ["git@github.com:swarm-cafe/swarm.cafe.git", "https://github.com/swarm-cafe/swarm.cafe"] {
+        provide { GitHub(origin.clone()) } { tools.setup.setup()? }
+    }
+}
+
+test "an origin elsewhere is refused, and a password in it isn't shown" {
+    provide { GitHub("https://me:hidden@gitlab.com/a/b.git") } {
+        let why = try { tools.setup.setup()?; "" } catch {
+            tools.github.Refused { why } => why
+            tools.github.NotDone { .. } | tools.Failed { .. } => "another"
+        }
+        assert why == "origin is not a repository on GitHub: https://gitlab.com/a/b.git" && Kept.changes() == 0
+    }
+}
+
+test "what gh said is shown when a call fails" {
+    let failed = tools.github.NotDone { words: ["gh", "api"], code: 1, errors: "gh: Must have admin rights to Repository. (HTTP 403)" }
+    assert failed.told().contains("Must have admin rights") && failed.told().contains("gh api")
+}

@@ -1,0 +1,165 @@
+/// Tickets that the version in Python has blocked by `clash`, which no machine has any more. Each is answered here.
+///
+/// The rows are those that it saved: `saved.jsonl.gz` has them at the moment after the clash. What it did next with the story
+/// and the task is in `tests/said/core/epics/detours`.
+namespace tests.clashed
+
+const DETOURS: str = "tests/said/core/epics/detours/it_ends_as_its_script_says-a-clash-of-"
+
+/// The rows at the moment when this ticket was blocked by a clash, and nobody had answered yet.
+fn rows_after_the_clash(level: str) -> Map<str, Vec<str>> needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails {
+    std.sys.IoError
+    std.Malformed
+    std.json.Bad
+    std.compress.gzip.Error
+} {
+    let found: Vec<Map<str, Vec<str>>> = []
+    for line in tests.recorded.lines("saved.jsonl.gz")? {
+        if !line.contains("\"blocked_by\": \"clash\"") { continue }
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        let f = tests.recorded.facts(c.field("facts")?)?
+        if f.ticket.level.word() == level && f.ticket.is_blocked_by("clash") && f.replies.is_empty() { found.push(tests.saving.rows_of(c.field("there")?)?) }
+    }
+    assert found.len() == 1
+    found[0].clone()
+}
+
+/// The recorded lines of this detour.
+fn detour(level: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.compress.gzip.Error } {
+    tests.replay.lines(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "$DETOURS$level.jsonl.gz"))?
+}
+
+/// The moves that were defined in Python, `clash` among them.
+fn moves_of_python(lines: [str]) -> Vec<str> fails { std.json.Bad } {
+    let all: Vec<str> = []
+    for line in lines {
+        let .Some(tables) = std.json.Cursor.new(std.bytes.of_str(line)).opt_field("there")? else { continue }
+        let rows = tables.field("defined_move")?.field("rows")?
+        while rows.next_elem()? is .Some(row) { all.push(std.text.join(["'${row.index(i)?.as_str()?}'" for i in 0..4], ", ")) }
+        break
+    }
+    all
+}
+
+/// A database file with these rows, as the version in Python left it.
+fn left_by_python(path: str, rows: Map<str, Vec<str>>, moves: Vec<str>) needs { lite.Sqlite, std.sys.Fs, std.sys.Clock } fails {
+    store.InUse, store.NewerSchema, store.OlderSchema, store.WithdrawnSchema, store.OtherSchema, lite.Refused, std.sys.IoError
+} {
+    let s = store.Store.open(path, "")?
+    defer s.close()
+    s.db.script("PRAGMA foreign_keys = OFF")?
+    s.db.runs_triggers(false)
+    s.transaction() { db =>
+        db.script("INSERT INTO defined_move VALUES (${std.text.join(moves, "), (")})")?
+        for table in rows.keys_view() { db.script("INSERT INTO $table VALUES (${std.text.join(rows.get_cloned(table) ?? [], "), (")})")? }
+        store.search.refill(db)?
+    }?
+    s.db.runs_triggers(true)
+    s.db.script("PRAGMA foreign_keys = ON")?
+    assert s.db.rows("PRAGMA foreign_key_check", [])?.is_empty()
+}
+
+/// What nobody may change or remove. A ticket, and what is still to be sent, change as it goes on.
+fn history(db: lite.Db) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    tests.outside.rows_of(db)?.filter { row => ["event: ", "step: ", "move: ", "result: ", "llm_question: ", "llm_answer: "].any({ one => row.starts_with(one) }) }
+}
+
+/// Opens the one of this level, and does this with it.
+fn opened(level: str, work: (mut tests.play.Running) -> () from {} fails E) needs { lite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    store.InUse, store.NewerSchema, store.OlderSchema, store.WithdrawnSchema, store.OtherSchema, lite.Refused, std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error, E
+} {
+    let moves = moves_of_python(detour(if level == "epic" { "an-epic" } else { "a-$level" })?)?
+    assert moves.any({ one => one.contains("'clash'") })
+    let rows = rows_after_the_clash(level)?
+    std.r#test.with_temp_dir("clashed") { folder =>
+        let path = std.path.join(folder, "swarm.db")
+        left_by_python(path, rows, moves)?
+        let r = tests.play.Running {
+            c: core.Core.new(store.Store.open(path, "")?, flow.order.Repositories { names: [], needs: Map.new() })?
+            says: Map.new(), asked: [], refuses: false, names: [], number: 100
+        }
+        defer r.close()
+        assert r.all("SELECT name FROM defined_move WHERE name = 'clash'")?.is_empty()
+        work(mut r)?
+    }?
+}
+
+/// The dev lead answers, and the ticket starts its state again with a new visit. Gives back what moved after that.
+fn answered(mut r: tests.play.Running, ticket: i64, back_in: str) -> Vec<str> needs { lite.Sqlite, std.sys.Clock, std.test.Asserts } fails {
+    lite.Refused
+    store.facts.NoTicket
+} {
+    let before = history(r.c.store.db)?
+    let old = r.facts(ticket)?.ticket
+    assert r.run()?.is_empty() && old.state == .Blocked && old.is_blocked_by("clash")
+    let _ = r.replies(ticket, tests.play.DEV, "Go on")?
+    assert r.quiet()?.is_empty()
+    let questions = r.c.questions()?
+    assert questions.len() == 1 && questions[0].transitions == ["answered"]
+    r.answer(questions[0])?
+    // only this step, since the next one can begin a visit too
+    assert r.c.step_once(ticket)? is .Some(_)
+    let t = r.facts(ticket)?.ticket
+    assert t.visit == t.step && t.visit != old.visit && t.came_from is .None && t.question is .None
+    assert r.all("SELECT name, from_state, to_state FROM move WHERE ticket = $ticket AND step = ${t.step}")? == ["answered blocked $back_in"]
+    let steps = r.run()?
+    let after = history(r.c.store.db)?
+    for row in before { assert (if after.contains(row) { "" } else { row }) == "" }
+    assert r.all("SELECT name, from_state, to_state FROM move WHERE ticket = $ticket AND name = 'clash'")? == ["clash $back_in blocked"]
+    steps
+}
+
+test "an epic that a clash has blocked is answered, and starts CI again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        opened("epic") { mut r =>
+            r.says.insert("mr-findings", false)
+            assert answered(mut r, 1, "ci")?.is_empty() && r.state(1)? == "ci"
+            // the run that failed before the clash doesn't count, and neither do its findings
+            assert r.reason(1, "ci-failed")? == "the suite hasn't run"
+            assert r.facts(1)?.findings.is_empty()
+        }?
+        // as in Python, what somebody asked for on the merge request is still asked for
+        opened("epic") { mut r =>
+            assert answered(mut r, 1, "ci")? == ["1 mr-findings"]
+            assert r.state(1)? == "in_progress"
+        }?
+    }
+}
+
+test "a story that a clash has blocked is answered, and starts again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        opened("story") { mut r =>
+            assert answered(mut r, 2, "in_progress")?[0] == "2 built" // all its tasks are done
+        }?
+    }
+}
+
+test "a task that a clash has blocked is answered, and starts again" {
+    provide { std.sys.Host, lite.Sqlite } {
+        opened("task") { mut r =>
+            // the coder has to hand it in again
+            assert answered(mut r, 3, "in_progress")?.is_empty() && r.state(3)? == "in_progress"
+            assert r.reason(3, "built")? != "the coder is finished, and check passes"
+        }?
+    }
+}
+
+/// The recording of this level from the answer on: the same is handed in, and the same steps and rows have to come of it.
+fn goes_on(level: str) needs { lite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock, std.test.Asserts } fails {
+    store.InUse, store.NewerSchema, store.OlderSchema, store.WithdrawnSchema, store.OtherSchema, lite.Refused, std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error
+    store.facts.NoTicket
+} {
+    let lines = detour("a-$level")?
+    let clash: Option<u64> = .None
+    for i in 0..lines.len() { if clash.is_none() && lines[i].contains("\"step\": \"clash\"") { clash = .Some(i) } }
+    assert clash.is_some()
+    let rest = lines[(clash ?? 0) + 1..]
+    assert rest.len() > 10 && rest.any({ one => one.contains("\"in the end\"") })
+    opened(level) { mut r =>
+        std.test.assert_eq_str("what differs", std.text.join(tests.replay.wrong_in(r.c.store, rest, "")?, "\n"), "")
+    }?
+}
+
+test "an epic with a story that a clash has blocked ends as it did in Python" { provide { std.sys.Host, lite.Sqlite } { goes_on("story")? } }
+
+test "an epic with a task that a clash has blocked ends as it did in Python" { provide { std.sys.Host, lite.Sqlite } { goes_on("task")? } }

@@ -1,0 +1,346 @@
+/// The tree of a YAML text, before anybody knows what its values are. PyYAML's parser and composer: whatever is wrong
+/// is found in the same order.
+namespace projects.yaml
+
+const CORE: str = "tag:yaml.org,2002:"
+const DEEPEST: u64 = 400 // groups and lists in each other
+
+@derive(Copy, Eq)
+priv enum Form { Scalar, List, Group }
+
+priv fn form_name(f: Form) -> str {
+    match f {
+        .Scalar => "scalar"
+        .List => "sequence"
+        .Group => "mapping"
+    }
+}
+
+/// `items`: the numbers of those in it. A group has each name before its value.
+priv struct Node { form: Form, tag: str, line: u64, text: str = "", items: Vec<u64> = [], merged: bool = false }
+
+priv struct Parser {
+    scanner: Scanner
+    nodes: Vec<Node> = []
+    anchors: Map<str, u64>
+    handles: Map<str, str>
+    depth: u64 = 0
+}
+
+/// All nodes, and which is the first one. None: the text is empty.
+priv fn nodes_of(text: str) -> (Vec<Node>, Option<u64>) fails { Wrong } {
+    let p = Parser { scanner: scanner_of(text), anchors: Map.new(), handles: Map.new() }
+    p.usual_handles()
+    let _ = next_kind(mut p.scanner)?
+    let _ = get(mut p.scanner)
+    let root: Option<u64> = .None
+    let first = next_kind(mut p.scanner)?
+    if first is .Directive | .DocumentStart | .StreamEnd {
+        if p.begins_document()? is .None { return (p.nodes, .None) }
+        root = .Some(match next_kind(mut p.scanner)? {
+            .Directive | .DocumentStart | .DocumentEnd | .StreamEnd => p.empty(next_line(p.scanner))
+            _ => p.node(true, false)?
+        })
+    } else {
+        root = .Some(p.node(true, false)?)
+    }
+    if is_next(mut p.scanner, .DocumentEnd)? { let _ = get(mut p.scanner) }
+    if p.begins_document()? is .Some(line) { fail wrong(line, "but found another document") }
+    (p.nodes, root)
+}
+
+priv fn Parser.usual_handles(mut p: Parser) {
+    if !p.handles.contains("!") { p.handles.insert("!", "!") }
+    if !p.handles.contains("!!") { p.handles.insert("!!", CORE.clone()) }
+}
+
+/// The line in which the next document begins. None: there is none.
+priv fn Parser.begins_document(mut p: Parser) -> Option<u64> fails { Wrong } {
+    while is_next(mut p.scanner, .DocumentEnd)? { let _ = get(mut p.scanner) }
+    if is_next(mut p.scanner, .StreamEnd)? { return .None }
+    let line = next_line(p.scanner)
+    p.handles = Map.new()
+    let has_version = false
+    while is_next(mut p.scanner, .Directive)? {
+        let its = get(mut p.scanner)
+        if its.handle is .Some(handle) {
+            if p.handles.contains(handle) { fail wrong(its.line, "duplicate tag handle ${shown_text(handle)}") }
+            p.handles.insert(handle.clone(), its.text.clone())
+        } else if !its.text.is_empty() {
+            if has_version { fail wrong(its.line, "found duplicate YAML directive") }
+            if its.text.trim_matches("0") != "1" || its.text.ends_with("0") {
+                fail wrong(its.line, "found incompatible YAML document (version 1.* is required)")
+            }
+            has_version = true
+        }
+    }
+    p.usual_handles()
+    let kind = next_kind(mut p.scanner)?
+    if kind != .DocumentStart {
+        fail wrong(next_line(p.scanner), "expected '<document start>', but found ${shown_text(id_of(kind))}")
+    }
+    let _ = get(mut p.scanner)
+    .Some(line)
+}
+
+priv fn Parser.add(mut p: Parser, move node: Node) -> u64 {
+    p.nodes.push(move node)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.empty(mut p: Parser, line: u64) -> u64 { p.add(Node { form: .Scalar, tag: "${CORE}null", line }) }
+
+priv fn Parser.has_wrong(p: Parser, expected: str, kind: Kind) -> Wrong {
+    wrong(next_line(p.scanner), "$expected ${shown_text(id_of(kind))}")
+}
+
+/// `block`: outside of brackets. `bare_list`: one that isn't further in than the name before it is allowed too.
+priv fn Parser.node(mut p: Parser, block: bool, bare_list: bool) -> u64 fails { Wrong } {
+    let kind = next_kind(mut p.scanner)?
+    if kind == .Alias {
+        let its = get(mut p.scanner)
+        let .Some(there) = p.anchors.get_view(its.text) else {
+            fail wrong(its.line, "found undefined alias ${shown_text(its.text)}")
+        }
+        return there
+    }
+    let (anchor, tag, begin): (Option<str>, Option<Token>, Option<u64>) = (.None, .None, .None)
+    for _ in 0..2 {
+        if kind == .Anchor && anchor.is_none() || kind == .Tag && tag.is_none() {
+            let its = get(mut p.scanner)
+            if begin.is_none() { begin = .Some(its.line) }
+            if kind == .Anchor { anchor = .Some(its.text.clone()) } else { tag = .Some(move its) }
+            kind = next_kind(mut p.scanner)?
+        }
+    }
+    // None and `!`: what it is follows from the text
+    let own: Option<str> = .None
+    let is_open = false
+    if tag is .Some(its) {
+        let whole = its.text.clone()
+        if its.handle is .Some(handle) {
+            let .Some(prefix) = p.handles.get_view(handle) else {
+                fail wrong(its.line, "found undefined tag handle ${shown_text(handle)}")
+            }
+            whole = "$prefix${its.text}"
+        }
+        if whole == "!" { is_open = true } else { own = .Some(whole) }
+    }
+    let line = begin ?? next_line(p.scanner)
+    let is_known = kind is .Scalar | .OpenList | .OpenGroup || block && kind is .BlockSequence | .BlockMapping || bare_list && kind == .Entry
+    if !is_known && begin.is_none() {
+        fail p.has_wrong("expected the node content, but found", kind)
+    }
+    let scalar: Option<Token> = if kind == .Scalar { .Some(get(mut p.scanner)) } else { .None }
+    if anchor is .Some(name) { if p.anchors.contains(name) { fail wrong(line, "second occurrence") } }
+    if scalar is .Some(its) {
+        let tag = own ?? if its.plain || is_open { kind_of(its.text) } else { "${CORE}str" }
+        let id = p.add(Node { form: .Scalar, tag, line, text: its.text.clone() })
+        if anchor is .Some(name) { p.anchors.insert(name.clone(), id) }
+        return id
+    }
+    if !is_known {
+        let id = p.add(Node { form: .Scalar, tag: own ?? "${CORE}null", line })
+        if anchor is .Some(name) { p.anchors.insert(name.clone(), id) }
+        return id
+    }
+    let form: Form = if kind is .OpenGroup | .BlockMapping { .Group } else { .List }
+    let id = p.add(Node { form, tag: own ?? if form == .Group { "${CORE}map" } else { "${CORE}seq" }, line })
+    if anchor is .Some(name) { p.anchors.insert(name.clone(), id) }
+    p.depth += 1
+    if p.depth > DEEPEST { fail unreadable() }
+    let items = match kind {
+        .OpenGroup => p.flow_group()?
+        .OpenList => p.flow_list()?
+        .BlockMapping => p.block_group()?
+        .BlockSequence => p.block_list()?
+        _ => p.bare_list()?
+    }
+    p.depth -= 1
+    p.nodes[id].items = move items
+    id
+}
+
+/// Behind a sign: what comes next, or nothing when one of these does.
+priv fn Parser.after(mut p: Parser, line: u64, ends: Vec<Kind>, block: bool, bare_list: bool) -> u64 fails { Wrong } {
+    let kind = next_kind(mut p.scanner)?
+    if ends.contains(kind) { return p.empty(line) }
+    p.node(block, bare_list)?
+}
+
+priv fn Parser.block_list(mut p: Parser) -> Vec<u64> fails { Wrong } {
+    let items: Vec<u64> = []
+    let _ = get(mut p.scanner)
+    while is_next(mut p.scanner, .Entry)? {
+        let its = get(mut p.scanner)
+        items.push(p.after(its.line, [.Entry, .BlockEnd], true, false)?)
+    }
+    p.block_ends()?
+    items
+}
+
+priv fn Parser.block_ends(mut p: Parser) fails { Wrong } {
+    let kind = next_kind(mut p.scanner)?
+    if kind != .BlockEnd { fail p.has_wrong("expected <block end>, but found", kind) }
+    let _ = get(mut p.scanner)
+}
+
+priv fn Parser.bare_list(mut p: Parser) -> Vec<u64> fails { Wrong } {
+    let items: Vec<u64> = []
+    while is_next(mut p.scanner, .Entry)? {
+        let its = get(mut p.scanner)
+        items.push(p.after(its.line, [.Entry, .Key, .Value, .BlockEnd], true, false)?)
+    }
+    items
+}
+
+priv fn Parser.block_group(mut p: Parser) -> Vec<u64> fails { Wrong } {
+    let items: Vec<u64> = []
+    let _ = get(mut p.scanner)
+    while is_next(mut p.scanner, .Key)? {
+        let its = get(mut p.scanner)
+        items.push(p.after(its.line, [.Key, .Value, .BlockEnd], true, true)?)
+        items.push(p.value([.Key, .Value, .BlockEnd], true)?)
+    }
+    p.block_ends()?
+    items
+}
+
+/// Of a name that was just read. It can be left out.
+priv fn Parser.value(mut p: Parser, ends: Vec<Kind>, block: bool) -> u64 fails { Wrong } {
+    if !is_next(mut p.scanner, .Value)? { return p.empty(next_line(p.scanner)) }
+    let its = get(mut p.scanner)
+    p.after(its.line, ends, block, block)?
+}
+
+/// Goes past the comma before each but the first. False: the bracket is closed.
+priv fn Parser.has_another(mut p: Parser, is_first: bool, close: Kind) -> bool fails { Wrong } {
+    let kind = next_kind(mut p.scanner)?
+    if kind != close && !is_first {
+        if kind != .Comma { fail p.has_wrong("expected ',' or '${id_of(close)}', but got", kind) }
+        let _ = get(mut p.scanner)
+        kind = next_kind(mut p.scanner)?
+    }
+    if kind != close { return true }
+    let _ = get(mut p.scanner)
+    false
+}
+
+priv fn Parser.flow_list(mut p: Parser) -> Vec<u64> fails { Wrong } {
+    let items: Vec<u64> = []
+    let _ = get(mut p.scanner)
+    while p.has_another(items.is_empty(), .CloseList)? {
+        if is_next(mut p.scanner, .Key)? { // a group with only this name
+            let its = get(mut p.scanner)
+            let id = p.add(Node { form: .Group, tag: "${CORE}map", line: its.line })
+            let name = p.after(its.line, [.Value, .Comma, .CloseList], false, false)?
+            let value = p.value([.Comma, .CloseList], false)?
+            p.nodes[id].items = [name, value]
+            items.push(id)
+        } else {
+            items.push(p.node(false, false)?)
+        }
+    }
+    items
+}
+
+priv fn Parser.flow_group(mut p: Parser) -> Vec<u64> fails { Wrong } {
+    let items: Vec<u64> = []
+    let _ = get(mut p.scanner)
+    while p.has_another(items.is_empty(), .CloseGroup)? {
+        if is_next(mut p.scanner, .Key)? {
+            let its = get(mut p.scanner)
+            items.push(p.after(its.line, [.Value, .Comma, .CloseGroup], false, false)?)
+            items.push(p.value([.Comma, .CloseGroup], false)?)
+        } else {
+            items.push(p.node(false, false)?)
+            let _ = next_kind(mut p.scanner)?
+            items.push(p.empty(next_line(p.scanner)))
+        }
+    }
+    items
+}
+
+// ---- what a word is -------------------------------------------------------------------------------------------------
+
+/// The tag of a word without quotes.
+priv fn kind_of(text: str) -> str {
+    let name = match text {
+        "" | "~" | "null" | "Null" | "NULL" => "null"
+        "<<" => "merge"
+        "=" => "value"
+        "!" | "&" | "*" => "yaml"
+        _ => {
+            if bool_of(text).is_some() { "bool" }
+            else if is_float(text) { "float" }
+            else if is_int(text) { "int" }
+            else if moment_of(text) is .Some(its) { if its.is_whole { "timestamp" } else { "str" } }
+            else { "str" }
+        }
+    }
+    "$CORE$name"
+}
+
+priv fn bool_of(text: str) -> Option<bool> {
+    match text {
+        "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => .Some(true)
+        "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Where the first byte is that isn't one of these.
+priv fn past(text: str, from: u64, allowed: str) -> u64 {
+    let at = from
+    while at < text.len() && is_one_of(text.byte(at).to_u32(), allowed) { at += 1 }
+    at
+}
+
+const DIGITS: str = "0123456789"
+const DIGITS_: str = "0123456789_"
+
+priv fn past_sign(text: str) -> u64 { if !text.is_empty() && (text.byte(0) == '-' || text.byte(0) == '+') { 1 } else { 0 } }
+
+/// Behind the parts such as `:30` of a number with minutes and seconds. `from`: there is none.
+priv fn past_sixties(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) == ':' {
+        let end = past(text, at + 1, DIGITS)
+        if end == at + 1 || end > at + 3 || end == at + 3 && text.byte(at + 1) > '5' { break }
+        at = end
+    }
+    at
+}
+
+priv fn is_int(text: str) -> bool {
+    let start = past_sign(text)
+    if start == text.len() { return false }
+    let rest = text[start..].clone()
+    let end = rest.len()
+    if rest == "0" { return true }
+    if rest.byte(0) == '0' {
+        if rest.starts_with("0b") { return end > 2 && past(rest, 2, "01_") == end }
+        if rest.starts_with("0x") { return end > 2 && past(rest, 2, "0123456789abcdefABCDEF_") == end }
+        return past(rest, 1, "01234567_") == end
+    }
+    if !std.text.is_ascii_digit(rest.byte(0)) { return false }
+    past_sixties(rest, past(rest, 0, DIGITS_)) == end
+}
+
+priv fn is_float(text: str) -> bool {
+    let sign = past_sign(text)
+    let rest = text[sign..].clone()
+    if rest is ".inf" | ".Inf" | ".INF" { return true }
+    if text is ".nan" | ".NaN" | ".NAN" { return true }
+    let end = rest.len()
+    let whole = if end > 0 && std.text.is_ascii_digit(rest.byte(0)) { past(rest, 0, DIGITS_) } else { 0 }
+    let before = if whole == 0 { 0 } else { past_sixties(rest, whole) }
+    if before == end || rest.byte(before) != '.' { return false }
+    // without digits before the dot, one has to come after it, and no sign may be there
+    if whole == 0 && (sign > 0 || before + 1 == end || !std.text.is_ascii_digit(rest.byte(before + 1))) { return false }
+    let at = past(rest, before + 1, DIGITS_)
+    if at == end { return true }
+    if before > whole || rest.byte(at) != 'e' && rest.byte(at) != 'E' || at + 1 == end { return false }
+    if rest.byte(at + 1) != '+' && rest.byte(at + 1) != '-' { return false }
+    at + 2 < end && past(rest, at + 2, DIGITS) == end
+}

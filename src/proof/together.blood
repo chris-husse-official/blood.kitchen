@@ -1,0 +1,295 @@
+/// The search on all cores.
+///
+/// It goes round by round: the states of a round are looked at at the same time, and what they lead to is the next round.
+/// Each state belongs to one part, by its hash, so no two parts look at the same one. It only says that everything holds,
+/// or that it doesn't know. Then the search of `verify` has to say what is wrong, with the shortest way to it.
+namespace proof
+
+/// How many states and steps there are.
+pub struct Size {
+    pub states: u64
+    pub steps: u64
+}
+
+/// A state, the number of the one that leads to it, and the laws that this step follows.
+priv struct Led<S> {
+    state: S
+    from: u32
+    laws: u8
+}
+
+/// A step to the state at this place of a part.
+@derive(Copy)
+priv struct Back { to: u32, from: u32, laws: u8 }
+
+/// Some of the states. A state's number is its place in the part, times the number of parts, plus the part's number.
+priv struct Part<M, S> {
+    /// Each part has its own, because a model remembers what the machines said.
+    m: M
+    number: u64
+    parts: u64
+    /// Whether it's also asked what always happens in the end.
+    endings: bool
+    /// In the order in which they were found.
+    seen: std.Map<S, ()>
+    /// All states before this place were looked at.
+    looked: u64 = 0
+    steps: u64 = 0
+    is_fine: bool = true
+    /// What is for the other parts, by their number, and what is from them.
+    out: Vec<Vec<Led<S>>> = []
+    got: Vec<Vec<Led<S>>> = []
+
+    // only for the endings, by the place
+    /// Which of the things that have to happen are so in this state, a bit for each.
+    there: Vec<u8> = []
+    /// The laws that some step from here follows.
+    possible: Vec<u8> = []
+    back: Vec<Back> = []
+}
+
+priv fn part_of<S: std.Hash>(s: S, parts: u64) -> u64 { (std.Hash.hash(s) >> 33u32) % parts }
+
+/// What has to happen again and again, or once. Both are asked for in every state, which is enough for either.
+priv fn wanted<P: std.Clone>(all: Vec<verify.Property<P>>) -> Vec<P> {
+    let out: Vec<P> = []
+    for one in all {
+        match one {
+            .Eventually { pred } | .AlwaysEventually { pred } => out.push(pred.clone())
+            _ => assert false // no model asks for anything else
+        }
+    }
+    assert out.len() <= 8
+    out
+}
+
+/// The bit of the law that this step follows.
+priv fn law_of<M: verify.Temporal<S, A, P, K>, S, A, P, K>(m: M, a: A) -> u8 {
+    let .Some(law) = verify.Temporal.law(m, a) else { return 0u8 }
+    let bit = verify.Temporal.law_bit(m, law)
+    assert bit < 8u8
+    1u8 << bit
+}
+
+/// Checks each new state and its steps.
+priv fn looks<M: verify.Model<S, A> + verify.Temporal<S, A, P, K> + std.Storable, S: std.Clone + std.Eq + std.Hash + std.Storable, A: std.Clone, P: std.Clone, K>(mut p: Part<M, S>) -> () from {} {
+    let broken: Vec<verify.FailureId> = []
+    let acts: Vec<A> = []
+    let (props, fair): (Vec<verify.Property<P>>, Vec<verify.Fairness<K>>) = ([], [])
+    verify.Temporal.properties(p.m, mut props, mut fair)
+    let preds = wanted(props)
+    for place in p.looked..p.seen.len() {
+        let s = p.seen.keys_view()[place].clone()
+        verify.Model.check(p.m, s, mut broken)
+        if !broken.is_empty() {
+            p.is_fine = false
+            return
+        }
+        let (number, count, possible) = ((place * p.parts + p.number).to_u32(), 0u64, 0u8)
+        acts.clear()
+        verify.Model.actions(p.m, s, mut acts)
+        for a in acts {
+            let .Some(n) = verify.Model.step(p.m, s, a) else { continue }
+            count += 1
+            let laws = if p.endings { law_of<M, S, A, P, K>(p.m, a) } else { 0u8 }
+            possible = possible | laws
+            p.out[part_of(n, p.parts)].push(Led { state: n, from: number, laws })
+        }
+        p.steps += count
+        if p.endings {
+            let there = 0u8
+            for i in 0..preds.len() { if verify.Temporal.holds(p.m, preds[i], s) { there = there | (1u8 << i.to_u8()) } }
+            p.there.push(there)
+            p.possible.push(possible)
+            // nothing happens any more, so it has to be there
+            if count == 0 && there.popcount().to_u64() < preds.len() { p.is_fine = false }
+        }
+    }
+    p.looked = p.seen.len()
+}
+
+/// Keeps the states that are new.
+priv fn keeps<M: std.Storable, S: std.Clone + std.Eq + std.Hash + std.Storable>(mut p: Part<M, S>) {
+    for some in std.mem.take(mut p.got) {
+        for one in some {
+            let place = p.seen.len()
+            if p.seen.index_of_opt(one.state) is .Some(at) { place = at } else { p.seen.insert(one.state.clone(), ()) }
+            if p.endings { p.back.push(Back { to: place.to_u32(), from: one.from, laws: one.laws }) }
+        }
+    }
+}
+
+/// Whether a state wasn't looked at yet.
+priv fn has_new<M: std.Storable, S: std.Storable>(all: Vec<Part<M, S>>) -> bool {
+    for i in 0..all.len() { if all[i].looked < all[i].seen.len() { return true } }
+    false
+}
+
+priv fn is_wrong<M: std.Storable, S: std.Storable>(all: Vec<Part<M, S>>) -> bool {
+    for i in 0..all.len() { if !all[i].is_fine { return true } }
+    false
+}
+
+/// Every state and step of these models, which are all the same, with a core for each. `endings`: also that what has to
+/// happen does happen. None: something doesn't hold.
+pub fn all_hold<
+    M: verify.Model<S, A> + verify.Temporal<S, A, P, K> + std.Portable + std.Storable
+    S: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable
+    A: std.Clone
+    P: std.Clone
+    K
+>(move models: Vec<M>, endings: bool) -> Option<Size> needs { std.tasks.Tasks } {
+    let parts = models.len()
+    let starts: Vec<S> = []
+    verify.Model.init(models[0], mut starts)
+    let (props, fair): (Vec<verify.Property<P>>, Vec<verify.Fairness<K>>) = ([], [])
+    verify.Temporal.properties(models[0], mut props, mut fair)
+    let laws = 0u8
+    for one in fair {
+        match one {
+            .Weak { law } => laws = laws | (1u8 << verify.Temporal.law_bit(models[0], law))
+            _ => assert false // no model has a stronger one
+        }
+    }
+    let all: Vec<Part<M, S>> = []
+    while (try models.pop()) is .Ok(m) {
+        all.push(Part { m, number: all.len(), parts, endings, seen: std.Map.new<S, ()>(), out: [Vec.new<Led<S>>() for _ in 0..parts] })
+    }
+    for s in starts { all[part_of(s, parts)].seen.insert(s.clone(), ()) }
+
+    while has_new(all) {
+        std.tasks.par_for_chunks_mut(mut all, 1, { _i, mut some => looks<M, S, A, P, K>(mut some[0]) })
+        if is_wrong(all) { return .None }
+        for from in 0..parts {
+            for to in 0..parts {
+                let some = std.mem.take(mut all[from].out[to])
+                all[to].got.push(some)
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut all, 1, { _i, mut some => keeps(mut some[0]) })
+    }
+    let size = Size { states: 0, steps: 0 }
+    for i in 0..parts {
+        size.states += all[i].seen.len()
+        size.steps += all[i].steps
+    }
+    if endings {
+        let g = graph(all)
+        let bits: Vec<u8> = [1u8 << i.to_u8() for i in 0..props.len()]
+        let held = std.tasks.par_map(bits, { bit => always_comes(g, bit, laws) })
+        if held.contains(false) { return .None }
+    }
+    .Some(size)
+}
+
+// ---- whether what has to happen does happen -------------------------------------------------------------------------
+
+/// All states, numbered without gaps, and the steps to each of them. The steps to a state begin at `begins`.
+priv struct Graph {
+    there: Vec<u8> = []
+    possible: Vec<u8> = []
+    begins: Vec<u32> = []
+    from: Vec<u32> = []
+    laws: Vec<u8> = []
+}
+
+priv fn graph<M, S>(all: Vec<Part<M, S>>) -> Graph {
+    let g = Graph {}
+    let (first, steps): (Vec<u64>, u64) = ([], 0)
+    for k in 0..all.len() {
+        first.push(g.there.len())
+        for i in 0..all[k].there.len() {
+            g.there.push(all[k].there[i])
+            g.possible.push(all[k].possible[i])
+        }
+        steps += all[k].back.len()
+    }
+    g.begins = Vec.filled<u32>(g.there.len() + 1, 0u32)
+    for k in 0..all.len() { for one in all[k].back { g.begins[first[k] + one.to.to_u64() + 1] += 1u32 } }
+    for i in 1..g.begins.len() { g.begins[i] += g.begins[i - 1] }
+    let next = g.begins.clone()
+    g.from = Vec.filled<u32>(steps, 0u32)
+    g.laws = Vec.filled<u8>(steps, 0u8)
+    for k in 0..all.len() {
+        for one in all[k].back {
+            let to = first[k] + one.to.to_u64()
+            let at = next[to].to_u64()
+            let from = one.from.to_u64()
+            g.from[at] = (first[from % all.len()] + from / all.len()).to_u32()
+            g.laws[at] = one.laws
+            next[to] += 1u32
+        }
+    }
+    g
+}
+
+const NEW: u32 = 0u32
+
+/// Whether nobody can go round for ever without coming to a state where this is so. Whoever goes round has to follow the
+/// laws: what one of them asks for is done some time, or isn't possible at some point of the circle.
+///
+/// This is Tarjan's search for the states that all lead to each other. It goes against the steps, which finds the same.
+priv fn always_comes(g: Graph, bit: u8, laws: u8) -> bool {
+    let count = g.there.len()
+    // In which order they were met, from 1, and the earliest that each leads to.
+    let met = Vec.filled<u32>(count, NEW)
+    let low = Vec.filled<u32>(count, 0u32)
+    // The group that each belongs to, from 1. 0: it's still open.
+    let group = Vec.filled<u32>(count, 0u32)
+    let (groups, time) = (0u32, 0u32)
+    let open: Vec<u32> = []
+    let way: Vec<(u32, u32)> = [] // each with its next step
+    for root in 0..count {
+        if met[root] != NEW || g.there[root] & bit != 0u8 { continue }
+        time += 1u32
+        met[root] = time
+        low[root] = time
+        open.push(root.to_u32())
+        way.push((root.to_u32(), g.begins[root]))
+        while !way.is_empty() {
+            let last = way.len() - 1
+            let (v, at) = (way[last].0.to_u64(), way[last].1)
+            if at < g.begins[v + 1] {
+                way[last].1 = at + 1u32
+                let u = g.from[at.to_u64()].to_u64()
+                if g.there[u] & bit != 0u8 { continue }
+                if met[u] == NEW {
+                    time += 1u32
+                    met[u] = time
+                    low[u] = time
+                    open.push(u.to_u32())
+                    way.push((u.to_u32(), g.begins[u]))
+                } else if group[u] == 0u32 { low[v] = std.num.min(low[v], met[u]) }
+                continue
+            }
+            way.truncate(last)
+            if last > 0 {
+                let before = way[last - 1].0.to_u64()
+                low[before] = std.num.min(low[before], low[v])
+            }
+            if low[v] != met[v] { continue }
+            // v and all that are open after it lead to each other
+            groups += 1u32
+            let begin = open.len()
+            while begin > 0 {
+                begin -= 1
+                group[open[begin].to_u64()] = groups
+                if open[begin].to_u64() == v { break }
+            }
+            let (goes_round, followed, possible) = (false, 0u8, 255u8)
+            for i in begin..open.len() {
+                let one = open[i].to_u64()
+                possible = possible & g.possible[one]
+                for k in g.begins[one].to_u64()..g.begins[one + 1].to_u64() {
+                    if group[g.from[k].to_u64()] != groups { continue }
+                    goes_round = true
+                    followed = followed | g.laws[k]
+                }
+            }
+            open.truncate(begin)
+            // no law is left waiting for ever, so they could go on like this
+            if goes_round && laws & possible & ~followed == 0u8 { return false }
+        }
+    }
+    true
+}
