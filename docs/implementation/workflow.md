@@ -372,8 +372,8 @@ are one of these:
 
 - **Small:** it's clear what is meant, and little work. It becomes a finding, as `mr-findings` and `mr-changes-requested`
   say.
-- **Unclear:** it can be meant in two ways, or contradicts something. With `interfered`, you're asked what to do. If you
-  want it, it becomes a finding with your words.
+- **Unclear:** it can be meant in two ways, doesn't say what has to change, or contradicts something. With `interfered`, you're
+  asked what to do. If you want it, it becomes a finding with your words.
 - **Large:** it needs much rework, or changes the direction. You're asked too. If you want it, the stories change first, in
   In Progress.
 

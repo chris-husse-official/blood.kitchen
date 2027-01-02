@@ -1,0 +1,83 @@
+/// Packages from the one version of nixpkgs that website/nixpkgs.json names: the browser and the fonts, and Go and Rust.
+///
+/// CI keeps what they download under a name made from this file, website.blood and that version.
+namespace tools.nix
+
+pub struct Packages {
+    pub names: Vec<str>
+    /// What they are, for whoever waits for them.
+    pub called: str
+    /// What to say on a machine without Nix.
+    pub without_nix: str
+    /// Keeps Nix from cleaning them up. Beside it are the record of what is there, and the lock.
+    pub link: str
+    /// The file with the version of nixpkgs.
+    pub pin: str
+    pub variables: Vec<(str, str)>
+}
+
+/// A gate downloads nothing (docs/architecture/testing.md, section 3).
+pub fn may_download(variables: Vec<(str, str)>, missing: str) fails { tools.Failed } {
+    if !(sys.variable(variables, "SWARM_OFFLINE") ?? "").is_empty() { fail tools.Failed { why: "$missing. Run: just prepare" } }
+}
+
+/// The folder of each in the Nix store. They are downloaded unless they are there already, from this version.
+pub fn Packages.store(its: Packages) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    let revision = tools.json.text(tools.json.parse(tools.text_in(its.pin)?)?, "revision")
+    let record = "${its.link}.json"
+    tools.make_folders(sys.parts(its.link).0)?
+    let lock = tools.blood.taken("${its.link}.lock")?
+    defer lock.release()
+    let there = tools.json.parse(if tools.is_file(record) { tools.text_in(record)? } else { "{}" })?
+    let store = tools.json.texts(there, "store")
+    let is_there = !store.is_empty() && tools.json.text(there, "revision") == revision && tools.json.texts(there, "packages") == its.names
+    for path in store { if !sys.exists(path) { is_there = false } }
+    if is_there { return store }
+    may_download(its.variables, "Nix hasn't got ${its.called} yet")?
+    store = its.downloaded(revision)?
+    let whole = std.json.object()
+    whole.push("revision", .Str(revision))
+    whole.push("packages", tools.json.of_texts(its.names))
+    whole.push("store", tools.json.of_texts(store))
+    tools.write(record, tools.json.line(whole.finish()))?
+    store
+}
+
+priv fn Packages.downloaded(its: Packages, revision: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    if sys.which("nix", its.variables).is_none() { fail tools.Failed { why: its.without_nix.clone() } }
+    tools.say("Getting ${its.called} from Nix")
+    let words: Vec<str> = ["nix", "build", "--extra-experimental-features", "nix-command flakes", "--json", "--out-link", its.link.clone()]
+    for one in its.names { words.push("github:NixOS/nixpkgs/$revision#$one") }
+    let done = tools.run(sys.Command { words, variables: its.variables.clone(), folder: sys.parts(its.link).0, output: .Kept, errors: .Into(2), alone: .No })?
+    if done.code != 0 { fail tools.Failed { why: "Nix couldn't get ${its.called}, see above" } }
+    let out: Vec<str> = []
+    for one in tools.json.all(tools.json.parse(done.said())?) {
+        let outputs = tools.json.field(one, "outputs")
+        let usual = tools.json.text(outputs, "out") // others are its manual and the like
+        out.push(if usual.is_empty() { tools.json.text(outputs, tools.json.names(outputs)[0]) } else { usual })
+    }
+    if out.len() != its.names.len() { fail tools.Failed { why: "Nix has built ${out.len()} of ${its.names.len()} packages" } }
+    out
+}
+
+/// Where the languages are that this machine doesn't have: three imports of `e2e-tests` run the tests of their projects here.
+pub fn languages(p: tools.Places) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    languages_in(p.cache(), p.at("website/nixpkgs.json"), sys.all_variables())?
+}
+
+pub fn languages_in(cache: str, pin: str, variables: Vec<(str, str)>) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
+    let out: Vec<str> = []
+    let all: Vec<(str, str, Vec<str>)> = [
+        ("go", "Go", ["go"])
+        ("cargo", "Rust", ["cargo", "rustc", "rustfmt", "clippy", "gcc"]) // gcc links what Rust builds
+    ]
+    for (program, called, names) in all {
+        if sys.which(program, variables).is_some() { continue }
+        let its = Packages {
+            names: names.clone(), called: called.clone(), without_nix: "The imports need $called. Install it, or Nix, which gets it"
+            link: std.path.join(cache, program), pin: pin.clone(), variables: variables.clone()
+        }
+        for path in its.store()? { out.push(std.path.join(path, "bin")) }
+    }
+    out
+}

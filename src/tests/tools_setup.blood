@@ -8,6 +8,10 @@ struct Its {
     settings: std.json.Value
     rulesets: Vec<(u64, std.json.Value)>
     switches: Vec<(str, std.json.Value)>
+    /// Of the e2e-tests. None: it isn't there.
+    environment: Option<std.json.Value>
+    /// What it says when it's asked for the environment, in place of an answer.
+    environment_fails: Option<str>
     changes: Vec<Vec<str>>
     said: Vec<str>
 }
@@ -18,6 +22,10 @@ service Kept {
     fn forget() -> ()
     fn ruleset(name: str) -> std.json.Value
     fn rulesets() -> u64
+    fn environment() -> std.json.Value
+    /// As an administrator can change it, or GitHub makes it for a job that names it.
+    fn put_environment(its: std.json.Value) -> ()
+    fn fail_environment(why: str) -> ()
     /// Changes a field of a ruleset, as an administrator can.
     fn spoil(name: str, field: str, value: std.json.Value) -> ()
     fn add(id: u64, ruleset: std.json.Value) -> ()
@@ -35,7 +43,7 @@ priv fn json(text: str) -> std.json.Value { tools.json.parse(text) ?? .Null }
 
 priv fn first_settings() -> std.json.Value {
     json("""
-        {"id": 1, "name": "swarm.cafe", "allow_merge_commit": true, "allow_rebase_merge": true, "delete_branch_on_merge": false,
+        {"id": 1, "name": "swarm.cafe", "owner": {"id": 77, "type": "User"}, "allow_merge_commit": true, "allow_rebase_merge": true, "delete_branch_on_merge": false,
          "security_and_analysis": {"secret_scanning": {"status": "disabled"}}}
         """)
 }
@@ -49,8 +57,17 @@ priv fn as_github_keeps(id: u64, given: std.json.Value) -> std.json.Value {
     changed(json(text), json("{\"id\": $id, \"source_type\": \"Repository\"}"))
 }
 
+const ENVIRONMENT: str = "/environments/e2e-tests"
+
+/// GitHub answers in another form than it's told, with the whole account.
+priv fn environment_as_kept(given: std.json.Value) -> std.json.Value {
+    let all = ["{\"type\": \"${tools.json.text(one, "type")}\", \"reviewer\": {\"login\": \"nora\", \"id\": ${tools.json.number(one, "id")}}}" for one in tools.json.list(given, "reviewers")]
+    let rule = "{\"id\": 5, \"type\": \"required_reviewers\", \"prevent_self_review\": ${tools.json.flag(given, "prevent_self_review")}, \"reviewers\": [${std.text.join(all, ", ")}]}"
+    json("{\"id\": 9, \"name\": \"e2e-tests\", \"protection_rules\": [$rule], \"deployment_branch_policy\": null}")
+}
+
 layer GitHub(move origin: str): tools.github.Outside, Kept {
-    let now: std.sync.Mutex<Its> = std.sync.Mutex.new(Its { settings: first_settings(), rulesets: [], switches: first_switches(), changes: [], said: [] })
+    let now: std.sync.Mutex<Its> = std.sync.Mutex.new(Its { settings: first_settings(), rulesets: [], switches: first_switches(), environment: .None, environment_fails: .None, changes: [], said: [] })
     fn said() -> Vec<str> { now.with { mut s => s.said.clone() } }
     fn changes() -> u64 { now.with { mut s => s.changes.len() } }
     fn forget() -> () {
@@ -66,6 +83,9 @@ layer GitHub(move origin: str): tools.github.Outside, Kept {
             found
         } }
     }
+    fn environment() -> std.json.Value { now.with { mut s => s.environment.clone() ?? .Null } }
+    fn put_environment(its: std.json.Value) -> () { now.with { mut s => s.environment = .Some(its.clone()) } }
+    fn fail_environment(why: str) -> () { now.with { mut s => s.environment_fails = .Some(why.clone()) } }
     fn rulesets() -> u64 { now.with { mut s => s.rulesets.len() } }
     fn spoil(name: str, field: str, value: std.json.Value) -> () {
         let its = std.json.object()
@@ -85,6 +105,7 @@ layer GitHub(move origin: str): tools.github.Outside, Kept {
         let path = tools.after(whole, REPOSITORY) ?? ""
         let sends = words.len() == 7 && words[5] == "--input" && words[6] == "-"
         assert sends == given.is_some()
+        if path == ENVIRONMENT && now.with({ mut s => s.environment_fails.clone() }) is .Some(why) { fail tools.github.NotDone { words: words.clone(), code: 1, errors: why } }
         if method != "GET" { now.with { mut s => s.changes.push(words.clone()) } }
         let body = json(given ?? "null")
         let answer: Option<str> = now.with { mut s => {
@@ -111,6 +132,11 @@ layer GitHub(move origin: str): tools.github.Outside, Kept {
                     return .Some(s.rulesets[i].1.encode())
                 }
                 return .None
+            }
+            if path == ENVIRONMENT {
+                assert method == "GET" || method == "PUT"
+                if method == "PUT" { s.environment = .Some(environment_as_kept(body)) }
+                return if s.environment is .Some(its) { .Some(its.encode()) } else { .None }
             }
             if method == "GET" {
                 for one in s.switches { if one.0 == path { return .Some(if path == "/vulnerability-alerts" { "" } else { one.1.encode() }) } }
@@ -185,16 +211,48 @@ test "the first setup turns everything on and the second changes nothing" {
         tools.setup.setup()?
         let wanted: Vec<str> = ["changed the settings of swarm-cafe/swarm.cafe"]
         for one in tools.setup.switches() { wanted.push("${one.name}: turned on") }
+        wanted.push("e2e-tests wait for the owner's approval now")
         wanted.push("created the ruleset main")
         wanted.push("created the ruleset releases")
         assert Kept.said() == wanted
+        // the owner also approves those of their own pull requests
+        let rule = tools.json.list(Kept.environment(), "protection_rules")[0].encode()
+        assert rule == "{\"id\":5,\"type\":\"required_reviewers\",\"prevent_self_review\":false,\"reviewers\":[{\"type\":\"User\",\"reviewer\":{\"login\":\"nora\",\"id\":77}}]}"
         Kept.forget()
         tools.setup.setup()?
         let right: Vec<str> = ["the settings of swarm-cafe/swarm.cafe are right"]
         for one in tools.setup.switches() { right.push("${one.name}: on") }
+        right.push("e2e-tests wait for the owner's approval")
         right.push("the ruleset main is right")
         right.push("the ruleset releases is right")
         assert Kept.said() == right && Kept.changes() == 0
+    }
+}
+
+/// GitHub makes an environment without any protection when a job names one that isn't there. Each push would cost money then.
+test "e2e-tests that wouldn't wait for the owner are put right" {
+    let other = environment_as_kept(json("{\"reviewers\": [{\"type\": \"User\", \"id\": 78}]}"))
+    for wrong in [json("{\"name\": \"e2e-tests\", \"protection_rules\": []}"), other, environment_as_kept(json("{\"prevent_self_review\": true, \"reviewers\": [{\"type\": \"User\", \"id\": 77}]}"))] {
+        provide { GitHub(ORIGIN.clone()) } {
+            Kept.put_environment(wrong)
+            tools.setup.setup()?
+            assert Kept.said().contains("e2e-tests wait for the owner's approval now")
+            Kept.forget()
+            tools.setup.setup()?
+            assert Kept.said().contains("e2e-tests wait for the owner's approval") && Kept.changes() == 0
+        }
+    }
+}
+
+test "the setup stops when GitHub doesn't say whether e2e-tests wait" {
+    provide { GitHub(ORIGIN.clone()) } {
+        Kept.fail_environment("gh: Server Error (HTTP 502)")
+        let why = try { tools.setup.setup()?; "" } catch {
+            tools.github.NotDone { errors, .. } => errors
+            tools.github.Refused { why } | tools.Failed { why } => "another: $why"
+        }
+        assert why == "gh: Server Error (HTTP 502)"
+        assert Kept.environment().is_null() && Kept.rulesets() == 0
     }
 }
 

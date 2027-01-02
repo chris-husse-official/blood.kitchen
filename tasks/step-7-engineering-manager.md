@@ -2,7 +2,8 @@
 
 **Goal:** stuck work gets moving by itself, and you get proposals that make the team faster.
 
-**Builds on:** steps 4 to 6.
+**Builds on:** steps 4 to 6, and [the other test suites](test-suites.md), since a time limit for a suite (R12.4-1, R12.4-5)
+needs the suite.
 
 ## What to build
 

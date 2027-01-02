@@ -6,11 +6,11 @@
 
 | Gate | What it runs | When |
 |---|---|---|
-| `check` | what answers in seconds: lint, links, the quick tests, the state machines, the core with whole epics, the storage in memory against SQLite, the connectors' test suites in memory, whether every rule has a test, whether every change of the schema has its migration, and the website's own checks | all the time |
+| `check` | what answers in seconds: lint, links, the quick tests, the state machines, the core with whole epics, the storage in memory against SQLite, the connectors' test suites in memory, whether every rule has a test, whether the constraints of the schema that need a test have one, whether every change of the schema has its migration, and the website's own checks | all the time |
 | `check --full` | everything in `check`, every search of the workflow, and random epics that show that the search leaves nothing out | while you work on the code or the workflow |
 | `verify` | everything in `check --full` but the comparison of the migrations with `main`, every test that plays the swarm, Git or other programs, the connectors' test suite over HTTP, many more random changes in both storages, whether each migration still fits its proof, the pictures of the website's stories, crashes of every scripted epic, every detour in whole epics, also killed after everything that it saves, a whole review of changed screens in a real browser, whether you approved every changed screen, three epics at once with scripted agents in real containers, and a swarm with real containers that is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `just prove-all-migrations` | the proofs of all migrations, and migrations of fuzzed and recorded databases | in CI, in the job `migrations`: for a pull request that touches a migration, and after each merge |
-| `e2e-tests` | real models and real agents | only on demand |
+| `e2e-tests` | real models and real agents | on a pull request once the owner approves them, before each release, and on demand |
 | `github-tests` | the GitHub connector and small epics on the real GitHub | on demand, and before the push of a branch that changes the connector |
 
 - `check` and `verify` never ask a model. All answers in them are scripted.
@@ -40,7 +40,8 @@
   `check`, and in `verify` also as a web server on the same machine. It answers as the real one was seen to.
 
 **`github-tests`** show that it does. They ask no model and take a few minutes. They are part of no gate and don't run in CI,
-so no secret is kept there.
+which has no sign-in for the test project. The only secret that CI keeps is the one for `e2e-tests`, and only the two steps
+that run them can read it.
 
 - They only ever use the repository `swarm-cafe/test-project`, and `swarm-cafe/test-project-2` for an epic over two
   repositories. While that one doesn't exist, this test is skipped and says so. The swarm signs in as an app from the file that
@@ -56,9 +57,11 @@ so no secret is kept there.
 
 ## 2. When `e2e-tests` run
 
-- An epic that changes how models or agents work has to pass them in CI: how agents are started, their instructions and
-  commands, the definitions of LLM transitions, or the wake-up calls.
-- Whether an epic does that is decided by code, from a list of the files where these things are.
+- **On a pull request**, they wait until the owner approves them there, with "Review deployments" at its checks. Without that, they
+  never run and cost nothing. After a new push they wait again, for the new commit, and a run of the commit before ends.
+- The result shows on the pull request, but it's no required check, so it never stops a merge.
+- A pull request from a fork or of Dependabot never runs them and never gets the sign-in.
+- **Before each release**, they have to pass, unless they have already passed on a pull request with exactly the same files.
 - Otherwise they only run when somebody starts them, with `just e2e-tests`.
 - They take their sign-in from `CLAUDE_CODE_OAUTH_TOKEN` when it's set, as in CI. Otherwise they use the one that Claude
   Code has on this machine, so you don't have to do anything. They only read it, anew for each test, and never save or
@@ -66,6 +69,13 @@ so no secret is kept there.
   says so.
 - They always use Sonnet with medium effort at most, and lower effort where that's enough. The models in the swarm's
   settings don't matter for them.
+- They need Docker, and Go and Rust for three of the imports. What the machine doesn't have of these two, they get from Nix, in
+  the same fixed version of nixpkgs as the browser for the pictures.
+- All of them take at most 20 minutes together. The longest is the small epic from a wish to `main`, so it starts first, and
+  the others run beside it, up to 14 programs at once. They share the images of their containers.
+- A test fails as soon as it's clear that it can't pass any more, and at the latest after its own time limit.
+- When a model doesn't answer a short question at all, the question is asked once more. A wrong answer counts at once.
+- With a part of a name, as in `just e2e-tests import`, only the tests with that in their name run.
 
 They test:
 
@@ -154,8 +164,9 @@ These rules hold for every test in `check` and `verify`. There are no exceptions
   fails. It also fails when a rule on the list has a test by now.
 - A rule that depends on what a role decides is named by its test in `e2e-tests`.
 - Every assumption marked "(code)" has a test that names it, or is on the same list.
-- For every constraint in the database, a test writes to the database directly and tries to break it. It has to be
-  refused.
+- For every constraint in the database that has a name, and for every one between several columns, a test writes to the
+  database directly and tries to break it. It has to be refused. Without such a test, `check` fails. A `CHECK` on a single
+  column, foreign keys, `NOT NULL` and plain `UNIQUE` need none.
 - Every assumption is either a constraint or on the list with the reason why the database can't check it.
   It has a step there when a later one will test it.
 - Every check of the [workflow](workflow.md) in sections 6 and 7 has a test that breaks something and sees it fail.
@@ -218,14 +229,23 @@ workflow, and the random epics that they are compared with.
   already in `main`. **Before its release**, a new branch replaces it with one under a new number, which starts from the same
   version. **After its release**, swarms may have used it, so the owner is asked. `check` refuses to change a migration in `main`,
   to use its number again, or to remove a released one.
-- **When `check`, `verify` and `migrations` pass**, the tested commit gets a tag and a GitHub release,
+- **A release also needs `e2e-tests`**, the fourth job there. It runs nothing when they have already passed on a pull request with
+  exactly the same files. Whoever wants that approves them on the pull request ([section 2](#2-when-e2e-tests-run)). When GitHub
+  doesn't say whether they passed, they run.
+- When only `e2e-tests` fails, GitHub can repeat this job alone, and the release follows when it passes.
+- **When all four pass**, the tested commit gets a tag and a GitHub release,
   `vYYYY.MM.DD.BuildNumber`: the UTC date and the number of the run. The program is built from that commit before, and attached
   with its checksum. When the build or an upload fails, there is no release. Failed and replaced runs leave gaps in the numbers.
 - **When one fails**, there is no release, and merging goes on. The next green run releases everything since the last release.
+- **The owner can release without `e2e-tests`**: they start the workflow `release` by hand on `main` and tick "Release without
+  e2e-tests". It releases the newest commit there. `check`, `verify` and `migrations` run in full and have to pass, and the
+  release notes say that it was released without `e2e-tests`. On another branch it releases nothing. An agent never does this on
+  its own.
 - Repeating an old run whose commit is in a release creates nothing. Don't repeat one while another is waiting, since it
   takes the waiting one's place.
 - When `passed.lock` has a conflict, take either side and run `just verify`.
-- `just ci-setup` puts the protection of `main` and the repository's security settings in place.
+- `just ci-setup` puts the protection of `main`, the repository's security settings and the approval of `e2e-tests` in place.
+  Run it before the first pull request: without it, `e2e-tests` would start with each push.
 
 These limits only end a run that hangs. They are the same on your machine and on a pull request, but `migrations` has its
 limit only in CI. On GitHub's machines, which only have 4 cores, `verify` has 120 minutes:
@@ -243,7 +263,8 @@ two checks and a `verify` can run at the same time on your machine, and share th
 only a few.
 
 In CI, `verify` runs on a machine of our own with 16 cores when the branch is in this repository. Pull requests from forks and
-those of Dependabot always get one of GitHub's, and our machines refuse them. All other jobs run on GitHub's machines.
+those of Dependabot always get one of GitHub's, and our machines refuse them. The `verify` of a release and
+`e2e-tests` always run on such a machine of our own. All other jobs run on GitHub's machines.
 
 ## 9. Pictures of the website
 

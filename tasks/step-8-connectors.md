@@ -10,6 +10,9 @@
 - **One external board**, with changes made there by hand set back, and comments taken over.
 - **One notifier.**
 - **One source**, such as your company's Jira: fetching a ticket with what explains it, and following the epic.
+- **The start of a connector** that is connected later: a board first gets every epic, story and task once, as it is then,
+  also the finished ones, and a chat the questions that are still open. After that, only what comes later is sent. Older
+  lines of the outbox stay saved and are never sent.
 - **The website with external tools:** it shows what is connected, and everything links to its original. You can still write
   in the chat and on tickets there, and what you write is sent to the connected chat or board.
 
@@ -30,6 +33,7 @@ More than one product for each of them.
 - A whole scripted epic runs with the external chat and board, and the website shows the same as they do.
 - A ticket from the source follows its epic through all stages.
 - After an outage of any of them, everything is brought up to date, with nothing missing and nothing twice.
+- A connector that is connected late shows each ticket once as it is then, and sends no older line of the outbox.
 
 ## Try out first
 

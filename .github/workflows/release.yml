@@ -1,18 +1,33 @@
 # An official release of main, started by every merge into it. One run at a time: of the waiting ones only the newest
-# stays, and it covers all merges before it. All gates run in full on the commit. When they pass, exactly that commit
-# gets a version as its tag and a GitHub release with the package, even if main has moved since.
+# stays, and it covers all merges before it. All gates run in full on the commit, and e2e-tests with real models. When
+# they pass, exactly that commit gets a version as its tag and a GitHub release with the package, even if main has moved
+# since.
+# The job e2e-tests runs nothing when they have already passed on a pull request with exactly the same files. When it fails,
+# GitHub can repeat this job alone, and the release follows when it passes.
+# A release of the newest commit can also be started by hand, with a box to release it without e2e-tests. GitHub lets
+# everybody with write access do that, but only the owner may. The three gates have to pass all the same, and the notes say
+# that e2e-tests were left out. On another branch than main nothing runs.
 name: release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      without_e2e_tests:
+        description: Release without e2e-tests
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: release # one at a time, and a newer waiting run replaces the older waiting one
+  # One at a time, and a newer waiting run replaces the older waiting one. Each branch has a group of its own: a run started
+  # by hand on another one releases nothing, and would otherwise replace a waiting run of main.
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   check:
     name: check
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 40 # the setup's share beside the gate's own limit
     steps:
@@ -42,6 +57,7 @@ jobs:
           if-no-files-found: ignore
   verify:
     name: verify
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, ec2-16] # a big machine of ours, as in ci.yml
     timeout-minutes: 35 # the setup's share beside the gate's own limit
     steps:
@@ -76,6 +92,7 @@ jobs:
           if-no-files-found: ignore
   migrations:
     name: migrations
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 40 # the setup's share beside the command's own limit
     steps:
@@ -102,9 +119,42 @@ jobs:
           path: .cache/migrations/proofs/ # the programs that CQL didn't prove, and what it said
           include-hidden-files: true
           if-no-files-found: ignore
+  e2e-tests:
+    name: e2e-tests
+    if: github.ref == 'refs/heads/main' && !inputs.without_e2e_tests
+    runs-on: [self-hosted, linux, x64, ec2-16] # a big machine of ours, as in e2e-tests.yml
+    timeout-minutes: 45 # the setup's share beside the command's own limit
+    permissions:
+      contents: read
+      actions: read # the earlier runs of e2e-tests.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: true # as in ci.yml
+      - uses: ./.github/actions/setup
+      # Have they passed on a pull request with the same files? When GitHub doesn't say, they run
+      - id: before
+        run: ./tools.sh e2e-needed "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Its records stay on the machine, as in e2e-tests.yml
+      - run: just e2e-tests
+        if: steps.before.outputs.needed == 'true'
+        timeout-minutes: 30
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
   release:
     name: release
-    needs: [check, verify, migrations]
+    needs: [check, verify, migrations, e2e-tests]
+    # Without this, GitHub would skip it whenever e2e-tests is left out. It names each result, since a job can also be skipped
+    # because something went wrong
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && needs.check.result == 'success' && needs.verify.result == 'success'
+      && needs.migrations.result == 'success'
+      && (needs.e2e-tests.result == 'success' || inputs.without_e2e_tests && needs.e2e-tests.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 30 # it builds the C libraries, the tools and the program, which takes a few minutes
     permissions:
@@ -123,6 +173,6 @@ jobs:
       # this job may write, so no action runs in it but GitHub's own. It keeps nothing of the
       # other jobs, and builds the tools itself, then the program, which it attaches to the release with its checksum. Clang is
       # on GitHub's machines, and tools.sh fetches Blood by its checksum
-      - run: ./tools.sh publish ${{ github.run_number }}
+      - run: ./tools.sh publish ${{ github.run_number }} ${{ inputs.without_e2e_tests && '--without-e2e-tests' || '' }}
         env:
           GH_TOKEN: ${{ github.token }}

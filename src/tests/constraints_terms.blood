@@ -12,14 +12,50 @@ test "a ticket has only what one of its level can have" {
         let epic = w.epic(at("ci"))
         let story = w.story(epic, at("done"))
         let _ = w.task(story, at("done"))
-        let only_epic = "level = 'epic' OR source"
         tries(w, [
-            (only_epic.clone(), sets(story, "source = 'SHOP-412'"))
-            (only_epic.clone(), sets(story, "from_improvement = 1"))
-            (only_epic.clone(), sets(story, "approval = 'owner'"))
+            ("level = 'epic' OR source", sets(story, "source = 'SHOP-412'"))
+            ("level = 'epic' OR source", sets(story, "from_improvement = 1"))
+            ("level = 'epic' OR source", sets(story, "approval = 'owner'"))
             ("", sets(epic, "source = 'SHOP-412', from_improvement = 1, approval = 'owner'"))
             // an epic is in no other one
             ("(level = 'epic') = (epic = id)", "${event()}${create_in(9, "epic", .None, epic, [("priority", "9")])}")
+        ])?
+    }
+}
+
+test "a ticket is in a state of its level" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let (story, task) = (w.story(epic, at("ready")), w.task(w.story(epic, Ticket {}), Ticket {}))
+        // as if the machines had these moves
+        let moves = "INSERT INTO defined_move VALUES ('story', 'ready', 'x', 'code_review'), ('task', 'ready', 'x', 'backlog');\n"
+        tries(w, [
+            ("WHEN 'story' THEN state IN", "$moves${take(story, "x", "code_review", [])}")
+            ("", take(story, "started", "in_progress", []))
+            ("ELSE state IN", "$moves${take(task, "x", "backlog", [])}")
+            ("", take(task, "take", "in_progress", []))
+        ])?
+    }
+}
+
+test "a ticket has its place, its CI, its wait and its question" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let story = w.story(epic, Ticket {})
+        let task = w.task(story, Ticket {})
+        tries(w, [
+            ("(level = 'epic') = (priority IS NOT NULL)", sets(epic, "priority = NULL"))
+            ("(level = 'epic') = (priority IS NOT NULL)", sets(story, "priority = 3"))
+            ("", sets(epic, "priority = 3"))
+            ("level = 'task' OR requires_ci = 0", sets(story, "requires_ci = 1"))
+            ("", sets(task, "requires_ci = 1"))
+            ("(waits_for IS NULL) = (waits_since IS NULL)", sets(task, "waits_for = NULL"))
+            ("(waits_for IS NULL) = (waits_since IS NULL)", sets(task, "waits_since = NULL"))
+            ("", sets(task, "waits_for = NULL, waits_since = NULL"))
+            ("question IS NULL OR state = 'blocked'", "${question(task, DEV)}${sets(task, "question = ${asked(task)}")}")
+            ("", ask(task))
         ])?
     }
 }
@@ -44,6 +80,45 @@ test "a result has all that its kind needs" {
     }
 }
 
+test "a result says what its kind is about" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let task = w.task(w.story(w.epic(Ticket {}), Ticket {}), at("code_review"))
+        let (sha, text, asks) = (("sha", SHA.clone()), ("text", "'So'"), ("asked", "'$DEV'"))
+        tries(w, [
+            ("ok IS NOT NULL OR kind NOT IN", result(task, "ci", [sha.clone()]))
+            ("", result(task, "ci", [sha.clone(), ("ok", "0")]))
+            ("text IS NOT NULL OR kind NOT IN", result(task, "failure", []))
+            ("", result(task, "failure", [text.clone()]))
+            ("kind <> 'commit' OR branch IS NOT NULL", result(task, "commit", [sha.clone()]))
+            ("", result(task, "commit", [sha, ("branch", "'task'")]))
+            ("(kind = 'question') = (asked IS NOT NULL)", result(task, "question", [text.clone()]))
+            ("(kind = 'question') = (asked IS NOT NULL)", result(task, "failure", [text.clone(), asks.clone()]))
+            ("", result(task, "question", [text.clone(), asks]))
+            ("(kind = 'reply') = (question IS NOT NULL)", result(task, "reply", [text.clone()]))
+            ("(kind = 'reply') = (question IS NOT NULL)", result(task, "failure", [text.clone(), ("question", asked(task))]))
+            ("", result(task, "reply", [text, ("question", asked(task))]))
+        ])?
+    }
+}
+
+test "a finding is settled by something" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        let done = w.task(epic, at("done"))
+        w.finding(epic, [])
+        tries(w, [
+            ("(settled IS NULL) = (settled_by IS NULL)", "UPDATE finding SET settled = 'accepted';")
+            ("(settled IS NULL) = (settled_by IS NULL)", "UPDATE finding SET settled_by = $NOW;")
+            ("", settles("accepted", "NULL"))
+            ("(settled IS 'covered') = (covered_by IS NOT NULL)", settles("covered", "NULL"))
+            ("(settled IS 'covered') = (covered_by IS NOT NULL)", settles("accepted", "$done"))
+            ("", settles("covered", "$done"))
+        ])?
+    }
+}
+
 /// `more`: its state, and whether it asks something.
 priv fn of_kind(epic: i64, kind: str, more: str) -> str {
     adds("change_request", "id, epic, author, text, kind, state, asks", "$NOW, $epic, 'Eve', 'So', '$kind', $more")
@@ -60,6 +135,105 @@ test "a request for a change fits to its kind" {
             ("", of_kind(epic, "comment", "'open', 1"))
             ("answered IS NOT NULL", of_kind(epic, "comment", "'declined', NULL"))
             ("", "${of_kind(epic, "comment", "'open', NULL")}UPDATE change_request SET state = 'declined', answered = $NOW WHERE id = $NOW;")
+        ])?
+    }
+}
+
+test "a request for a change has what its state and its question need" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("product_review"))
+        w.finding(epic, [])
+        let asks = "UPDATE change_request SET question = ${asked(epic)}"
+        tries(w, [
+            ("state <> 'withdrawn' OR kind = 'review'", of_kind(epic, "comment", "'withdrawn', NULL"))
+            ("", of_kind(epic, "review", "'withdrawn', NULL"))
+            ("(state = 'finding') = (finding IS NOT NULL)", "UPDATE change_request SET state = 'finding';")
+            ("(state = 'finding') = (finding IS NOT NULL)", "UPDATE change_request SET finding = 1;")
+            ("", "UPDATE change_request SET state = 'finding', finding = 1;")
+            ("", question(epic, "owner"))
+            ("question IS NULL OR size IS NOT NULL", "$asks;")
+            ("question IS NULL OR size IS NOT NULL", "$asks, size = 'small';")
+            ("", "$asks, size = 'large';")
+        ])?
+    }
+}
+
+test "commits of somebody else say what the branch is now" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let columns = "id, ticket, who, commits, what, sha"
+        tries(w, [
+            ("what <> 'commits' OR sha IS NOT NULL", adds("interference", columns, "$NOW, $epic, 'Ben', '[]', 'commits', NULL"))
+            ("", adds("interference", columns, "$NOW, $epic, 'Ben', '[]', 'commits', 'b1'"))
+            ("", adds("interference", columns, "$NOW, $epic, 'Ben', '[]', 'closed', NULL"))
+        ])?
+    }
+}
+
+test "a run is about one thing" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(at("ci"))
+        let about_work = "(SELECT id FROM work), NULL, NULL"
+        tries(w, [
+            ("", works(epic, "Ada"))
+            ("(work IS NOT NULL) + (question IS NOT NULL)", runs("NULL, NULL, NULL, $epic"))
+            ("(work IS NOT NULL) + (question IS NOT NULL)", runs("(SELECT id FROM work), NULL, 'session', NULL"))
+            ("(chat IS NULL) = (ticket IS NOT NULL)", runs("$about_work, NULL"))
+            ("(chat IS NULL) = (ticket IS NOT NULL)", runs("NULL, NULL, 'session', $epic"))
+            ("", runs("$about_work, $epic"))
+        ])?
+    }
+}
+
+test "a run says how it ended" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let fails = starts(2, "session").replace("started)", "started, why)").replace("'run.ndjson', '2026'", "'run.ndjson', '2026', 'No connection'")
+        tries_in_both([
+            ("", starts(1, "session"))
+            ("(ended IS NULL) = (how IS NULL)", "UPDATE run SET ended = '2027';")
+            ("ended IS NOT NULL OR why IS NULL", fails)
+            ("", "UPDATE run SET ended = '2027', how = 'failed', why = 'No connection';")
+        ])?
+    }
+}
+
+test "a provider is waited for until a time or a sign-in" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let waits = "INSERT INTO provider_wait (provider, reason, until) VALUES"
+        tries(World.new(), [
+            ("(reason = 'sign_in') = (until IS NULL)", "$waits ('claude', 'sign_in', '2027');")
+            ("(reason = 'sign_in') = (until IS NULL)", "$waits ('claude', 'usage_limit', NULL);")
+            ("", "$waits ('claude', 'sign_in', NULL), ('codex', 'usage_limit', '2027');")
+        ])?
+    }
+}
+
+test "a wake-up has its reason" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let wakes = "INSERT INTO chat_wake (message, employee, why, call) VALUES (1, 'coder'"
+        tries_in_both([
+            ("", "${says(1, "human", "dev", 1, "NULL")}${starts(2, "call")}")
+            ("(why = 'model') = (call IS NOT NULL)", "$wakes, 'model', NULL);")
+            ("(why = 'model') = (call IS NOT NULL)", "$wakes, 'tag', 2);")
+            ("", "$wakes, 'model', 2);")
+        ])?
+    }
+}
+
+test "what was read has its place" {
+    provide { std.sys.Host, lite.Sqlite } {
+        let w = World.new()
+        let epic = w.epic(Ticket {})
+        let message = "(SELECT id FROM chat_message)"
+        let seen = "INSERT INTO chat_seen (thread, ticket, until) VALUES"
+        tries(w, [
+            ("", comment("human", "'dev', $NOW, NULL", "NULL"))
+            ("(thread IS NULL) <> (ticket IS NULL)", "$seen (NULL, NULL, $message);")
+            ("(thread IS NULL) <> (ticket IS NULL)", "$seen ($message, $epic, $message);")
+            ("", "$seen ($message, NULL, $message);")
         ])?
     }
 }
