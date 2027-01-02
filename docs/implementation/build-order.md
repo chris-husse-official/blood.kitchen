@@ -45,6 +45,7 @@ protected: [docs/design/**]
 ```sh
 set -e
 cd swarm-cafe
+just prepare check
 just check
 ```
 
@@ -53,6 +54,7 @@ just check
 ```sh
 set -e
 cd swarm-cafe
+just prepare
 just verify
 ```
 
@@ -83,11 +85,13 @@ tools:
     /nix: nix
 ```
 
-- Clang, make and perl build the program in Blood and its C libraries. Clang has to be 16 or newer. `check` downloads Blood
-  itself and builds the libraries once for each worktree, which takes about a minute.
-- Node, uv, just and Dart are for `check`, and Nix is for the browser that draws the pictures. The first
-  check downloads it into a package folder, which takes about a minute, and it stays there for all containers. The CI agent
-  has package folders of its own, so its first check downloads it once more.
+- Clang, make and perl build the program in Blood and its C libraries. Clang has to be 16 or newer. `just prepare` downloads Blood
+  and builds the libraries once for each worktree, which takes about a minute.
+- Node, uv, just and Dart are for `check`, and Nix is for the browser that draws the pictures. Only the
+  whole suite needs that one, so `just prepare` downloads it there, into a package folder of the CI agent.
+- **Still open: this repository's own check can't run in an agent's container yet.** The gates start on a network of their own
+  without the internet ([Testing](../architecture/testing.md#3-what-a-test-may-use)), and Docker refuses that in a container. It
+  has to be decided before the swarm builds this repository.
 - The whole suite runs on the machine itself, so that needs what [Testing](../architecture/testing.md) names. It brings
   `passed.lock` up to date, so its first run on an epic changes a file and counts as failed. The CI agent runs it once more and
   hands in the new `passed.lock` as a small fix. The run after that changes nothing, and passes.

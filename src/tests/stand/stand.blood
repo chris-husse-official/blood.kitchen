@@ -31,13 +31,15 @@ priv fn breaks() {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sys.Machine, lite.Sqlite, lite.web.Curl, lite.sign.Openssl, Saves } {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, lite.web.Curl, lite.sign.Openssl, Saves, Networks } {
         let words = std.os.args()
         let root = std.sys.Env.var("SWARM_STAND") ?? ""
         if words.is_empty() || root.is_empty() { return 2 }
         let rest = [words[i].clone() for i in 1..words.len()]
         match words[0] {
             "gate" => sys.run_gate(rest)
+            "unaware" => unaware(rest)
+            "images" => images()
             "serve" => serves(root)
             "lives" => { provide { std.tasks.PoolTasks, std.sim.SimClockStore() } { lives(root, rest) } }
             "swarm" => { provide { std.tasks.PoolTasks } { swarms(root, rest) } }
@@ -47,6 +49,29 @@ pub fn main() -> u8 {
 }
 
 layer app.Interrupts.Here: app.Interrupts needs { sys.Linux } { fn sets(stop: sys.Stop) -> () { stop.is_set_by_ctrl_c() } }
+
+/// For `just prepare`.
+priv fn images() -> u8 needs { std.sys.Host, sys.Machine } {
+    provide { run.docker.Real(sys.all_variables()) } {
+        try {
+            tests.real.prepare()?
+            0
+        } catch {
+            run.BuildFailed { said } => {
+                std.sys.Stdio.eprintln(said)
+                1
+            }
+            run.ContainersFailed { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            }
+        }
+    }
+}
 
 priv fn itself() -> str needs { sys.Linux } { sys.this_program() ?? "" }
 
@@ -65,7 +90,31 @@ priv fn serves(root: str) -> u8 needs { std.sys.Host, sys.Machine } {
     }
 }
 
-shareable extern service Saves { fn tells(saved: i32, goes_on: i32) -> i32 = "stand_tells" }
+shareable extern service Saves {
+    fn tells(saved: i32, goes_on: i32) -> i32 = "stand_tells"
+    fn changed(mut out: [u8]) -> u64 = "stand_changed"
+}
+
+shareable extern service Networks { fn hides() -> i32 = "stand_hides_networks" }
+
+/// Runs this program, which doesn't notice when a network of the machine comes or goes, as one does with every container. Chromium
+/// gives up the requests that it's just sending then, also those to this machine.
+priv fn unaware(words: Vec<str>) -> u8 needs { Networks, std.sys.Host, sys.Machine } {
+    if Networks.hides() != 0 { return 2 }
+    let c = sys.Command { words: words.clone(), variables: sys.all_variables(), output: .Into(1), errors: .Into(2), alone: .No }
+    let code = try { sys.Processes.start(c)?.done().code } catch { sys.NotStarted { why, .. } => {
+        std.sys.Stdio.eprintln(why)
+        2
+    } }
+    if code == 0 { 0 } else { 1 } // below 0 it was a signal
+}
+
+/// The tables in which something was saved since the last time. `?`: it can be any.
+priv fn changed() -> Vec<str> needs { Saves } {
+    let all: Vec<u8> = Vec.filled<u8>(2000, 0)
+    all.truncate(Saves.changed(mut all))
+    std.text.from_utf8_lossy(all).split(" ").filter { one => !one.is_empty() }
+}
 
 layer std.test.Asserts.Ends: std.test.Asserts needs { sys.Linux } { fn check(_site: u64, ok: bool) -> () { if !ok { sys.ends_now(1) } } }
 
@@ -74,7 +123,7 @@ priv fn lives(root: str, words: Vec<str>) -> u8 needs { std.sim.ClockCtrl, std.t
     let (saved, goes_on, over) = (sys.Stop.new(), sys.Stop.new(), sys.Stop.new())
     let _ = Saves.tells(saved.number(), goes_on.number())
     scope {
-        let watch = fork { tests.life.watches(root, saved, goes_on, over) }
+        let watch = fork { tests.life.watches(root, saved, goes_on, over) { changed() } }
         let c = at(root)
         let how = provide { tests.git_memory.Usual, lite.web.Web.Of(root), lite.web.Wire.Of(root), hub.token.SignIns.OfHome(c.home), hub.token.Gh.Live("gh"), tests.hub_git.Git.Memory, tests.hub_fake.Held.Here, std.test.Asserts.Ends } {
             provide { hub.token.Shared.Live(c.s.network.github) } { tests.detours.lives(root, words[0]) }
@@ -99,10 +148,49 @@ priv fn swarms(root: str, words: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sy
     } {
         provide { hub.token.Shared.Live(c.s.network.github), app.Interrupts.Here } { provide { repo.Tokens.OfGitHub } {
             if tests.swarms.is_real(root) {
-                provide { run.docker.Real(c.s.variables) } { provide { tests.real.Sharing("$root/agents") } { provide { outer.loop.Impatient.Ends(c.home, app.STOPPED) } { c.swarms([itself(), "gate"], serving) } } }
+                provide { run.docker.Real(c.s.variables) } { provide { tests.real.Sharing("$root/agents", tests.real.stand_in()) } { provide { outer.loop.Impatient.Ends(c.home, app.STOPPED) } { c.swarms([itself(), "gate"], serving) } } }
             } else {
                 provide { tests.local.Local("$root/docker", c.s.variables) } { provide { outer.loop.Impatient.Ends(c.home, app.STOPPED) } { c.swarms([itself(), "gate"], serving) } }
             }
         } }
+    }
+}
+
+test "a project's database says in which tables something was saved, or that it can be any" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, Saves } {
+        std.r#test.with_temp_dir("saves") { root =>
+            assert Saves.tells(-1, -1) == 0
+            sys.make_folders("$root/projects/shop")?
+            let db = lite.open("$root/projects/shop/swarm.db")?
+            defer db.close()
+            db.script("CREATE TABLE run(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE run_kind(id INTEGER PRIMARY KEY); CREATE TABLE shown(run INTEGER PRIMARY KEY) WITHOUT ROWID")?
+            // both fit with one sign more, and only just: 997 + 997 + 1, and a space after each
+            let (long, longer) = ("a".repeat(997), "b".repeat(997))
+            for name in [long.clone(), longer.clone(), "c", "d"] { db.script("CREATE TABLE $name(id INTEGER PRIMARY KEY)")? }
+            let _ = changed()
+            for (does, tables) in [
+                ("SELECT * FROM run", "")
+                ("INSERT INTO run VALUES (1, 'Pam'), (2, 'Quinn')", "run")
+                ("UPDATE run SET name = 'Rae' WHERE id = 1", "run")
+                ("DELETE FROM run WHERE id = 1", "run")
+                ("INSERT INTO run_kind VALUES (1); INSERT INTO run VALUES (3, 'Sam'); INSERT INTO run VALUES (4, 'Tom')", "run_kind run")
+                // SQLite tells of no row in these
+                ("INSERT INTO shown VALUES (1)", "?")
+                ("DELETE FROM run", "?")
+                ("BEGIN; INSERT INTO run VALUES (5, 'Uma'); INSERT INTO shown VALUES (2); END", "?")
+                ("INSERT INTO run VALUES (6, 'Val')", "run") // nothing is left of that
+                ("BEGIN; INSERT INTO $long VALUES (1); INSERT INTO $longer VALUES (1); INSERT INTO c VALUES (1); END", "$long $longer c")
+                ("BEGIN; INSERT INTO $long VALUES (2); INSERT INTO $longer VALUES (2); INSERT INTO c VALUES (2); INSERT INTO d VALUES (2); END", "?")
+                ("INSERT INTO $long VALUES (3); INSERT INTO $longer VALUES (3); INSERT INTO c VALUES (3); INSERT INTO d VALUES (3)", "?")
+                ("INSERT INTO d VALUES (4)", "d")
+            ] {
+                db.script(does)?
+                std.test.assert_eq_str(does, std.text.join(changed(), " "), tables)
+            }
+            db.script("BEGIN; INSERT INTO run VALUES (7, 'Wes')")?
+            assert changed().is_empty() // not saved yet
+            db.script("END")?
+            assert changed() == ["run"]
+        }?
     }
 }

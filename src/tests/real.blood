@@ -26,19 +26,44 @@ priv fn alone<T>(work: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Env } f
     work()?
 }
 
-/// It's built when it isn't there.
+/// Nothing in it leads out of this machine (tests/support/bin/docker).
+pub const NETWORK: str = "swarm-cafe-tests"
+
+/// All that the tests need from Docker: the images that theirs are made from, theirs, and their network. Downloads what isn't
+/// there.
+pub fn prepare() needs { run.Docker, sys.Processes, sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    for image in ["node:${run.image.NODE}-slim", tools().base] {
+        if docker(["image", "inspect", "--format={{.Id}}", image.clone()]).0 != 0 { asked(["pull", "--quiet", image.clone()])? }
+    }
+    let _ = shared()?
+    // a test that builds an image of its own finds all steps of this one
+    let _ = alone({ => run.Docker.build(of_all(), run.with_just(tools()))? })?
+    if docker(["network", "inspect", "--format={{.Id}}", NETWORK]).0 != 0 { asked(["network", "create", "--internal", NETWORK])? }
+}
+
+priv fn asked(words: Vec<str>) needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } fails { run.ContainersFailed } {
+    let (code, said) = docker(words)
+    if code != 0 { fail run.ContainersFailed { why: said } }
+}
+
+/// It's built when it isn't there. A test can only do that from what Docker still has.
 pub fn shared() -> run.Image needs { run.Docker, std.sys.Fs, std.sys.Env, sys.Linux } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
     alone({ =>
-        let image = run.Docker.build(of_all(), tools())?
+        let image = run.Docker.build(of_all(), tools()) catch {
+            run.BuildFailed { said } => fail run.BuildFailed { said: "The image of the tests can't be built. Run: just prepare\n$said" }
+            run.ContainersFailed { why } => fail run.ContainersFailed { why }
+        }
         sys.write(std.path.join(used(), image.name), [])?
         image
     })?
 }
 
-/// One that a container still uses stays.
+/// One that a container still uses stays, and that of this checkout.
 pub fn remove_old() needs { sys.Processes, sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let own: Vec<str> = [run.image.name(of_all(), tools()), run.image.name(of_all(), run.with_just(tools()))]
     alone({ =>
         for name in docker(["image", "ls", "--format={{.Repository}}:{{.Tag}}", "--filter=label=${run.docker.LABEL}=tests"]).1.lines() {
+            if own.contains(name) { continue }
             let sign = std.path.join(used(), name)
             if (try std.sys.Fs.stat(sign)).ok() is .Some(there) {
                 if (std.sys.Clock.wall().ns - there.modified.ns) / 1000000000 < DAY { continue }
@@ -61,17 +86,42 @@ pub fn containers_of(name: str) -> Vec<str> needs { sys.Processes, sys.Linux, st
     docker(["ps", "--all", "--format={{.Names}}", "--filter=label=${run.docker.LABEL}=$name"]).1.lines()
 }
 
+/// What starts the stand-in, in this file. Another test can write it at the same time.
+priv fn starter(file: str) needs { sys.Linux, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let new = "$file-${std.sys.Clock.now()}"
+    sys.make_folders(sys.parts(file).0)?
+    sys.write_new(new, std.bytes.of_str("#!/bin/sh\nexec /scripted/program acpx \"$$@\"\n"), 0o755)?
+    std.sys.Fs.rename(new, file)?
+}
+
+/// The stand-in for ACPX (src/scripted/acpx.blood), in place of the one in the image. It answers at once. The real one starts Node
+/// several times and then waits for a second, so only tests about it do without this.
+pub fn stand_in() -> Vec<run.Mount> needs { sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let starts = std.path.join(sys.parts(used()).0, "acpx")
+    if !sys.exists(starts) { starter(starts) ?? () } // no container can begin without it
+    [
+        run.Mount { source: sys.parts(tests.local.scripted()).0, target: .Some("/scripted") }
+        run.Mount { source: starts, target: .Some("/opt/swarm/bin/acpx") }
+    ]
+}
+
 /// The real Docker, with the shared image for the tools of the tests. Only for other tools it builds one.
 /// `also`: a folder that all containers see, unless it's empty. With the scripted agents in it, for projects that a swarm
 /// adds by itself.
-pub layer Sharing(also: str): run.Docker needs { run.Docker, sys.Linux, std.sys.Fs } {
+/// `acpx`: the mounts of `stand_in`, or none for the real one.
+pub layer Sharing(also: str, acpx: Vec<run.Mount>): run.Docker needs { run.Docker, sys.Linux, std.sys.Fs } {
     fn problems() -> Vec<str> { run.Docker.problems() }
     fn build(whose: run.Whose, its: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } {
-        run.Docker.build(if its.setup == tools().setup && its.base == tools().base { of_all() } else { whose.clone() }, its)?
+        // the shared image has `just`. The swarm adds a line for it too, two repositories bring it twice, and the assistant has none
+        let known = run.with_just(tools()).setup
+        let is_shared = its.base == tools().base && its.setup.all({ line => known.contains(line) })
+        if !is_shared { return run.Docker.build(whose, its)? }
+        run.Image { tools: its.clone(), ..run.Docker.build(of_all(), tools())? }
     }
     fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
         let all = mounts.clone()
         if !also.is_empty() && sys.exists(also) && !mounts.any({ one => one.source == also }) { all.push(run.Mount { source: also.clone(), writable: true }) }
+        all.append_cloned(acpx)
         run.Docker.begin(whose, name, folder, all, image)?
     }
     fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { run.Docker.start(container, job)? }

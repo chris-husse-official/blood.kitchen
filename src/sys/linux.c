@@ -253,6 +253,22 @@ uint64_t sys_turn_of_all(uint32_t number) {
   return found;
 }
 
+/* All variables of a process, as many as there is room for. Below 0: it has ended, or it's somebody else's. */
+int64_t sys_variables_of(int32_t pid, uint8_t *out, size_t room) {
+  char file[40];
+  snprintf(file, sizeof file, "/proc/%d/environ", pid);
+  int fd = open(file, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t size = 0;
+  int64_t got = 1;
+  while (got > 0 && size < room) {
+    got = sys_read(fd, out + size, room - size);
+    if (got > 0) size += (size_t)got;
+  }
+  close(fd);
+  return got < 0 ? -1 : (int64_t)size;
+}
+
 /* ---- files ---- */
 
 /* Only what is there itself: no link is followed, and a pipe doesn't make anybody wait. */
@@ -265,20 +281,33 @@ int32_t sys_open_only(const char *path, bool folder) {
   return errno = EINVAL, -1;
 }
 
+/* A path as C wants it. Blood could make one too, but that takes longer than to look at the file. */
+static const char *path_of(const uint8_t *path, size_t size, char out[PATH_MAX]) {
+  if (size >= PATH_MAX) return errno = ENAMETOOLONG, NULL;
+  if (memchr(path, 0, size)) return errno = EINVAL, NULL;
+  memcpy(out, path, size);
+  out[size] = 0;
+  return out;
+}
+
 /* The kind of what is there, and no link is followed. 0: nothing, 1: a file, 2: a folder, 3: a link, 4: something else. */
-int32_t sys_kind(const char *path, uint32_t *mode) {
+int32_t sys_kind(const uint8_t *name, size_t size, uint32_t *mode) {
+  char room[PATH_MAX];
+  const char *path = path_of(name, size, room);
   struct stat there;
   *mode = 0;
-  if (lstat(path, &there) != 0) return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+  if (!path || lstat(path, &there) != 0) return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
   *mode = there.st_mode & 07777;
   if (S_ISREG(there.st_mode)) return 1;
   if (S_ISDIR(there.st_mode)) return 2;
   return S_ISLNK(there.st_mode) ? 3 : 4;
 }
 /* The same for what a link leads to. */
-int32_t sys_real_kind(const char *path, uint32_t *mode) {
+int32_t sys_real_kind(const uint8_t *name, size_t size, uint32_t *mode) {
+  char room[PATH_MAX];
+  const char *path = path_of(name, size, room);
   struct stat there;
-  if (stat(path, &there) != 0) return 0;
+  if (!path || stat(path, &there) != 0) return 0;
   *mode = there.st_mode & 07777;
   return S_ISREG(there.st_mode) ? 1 : S_ISDIR(there.st_mode) ? 2 : 4;
 }

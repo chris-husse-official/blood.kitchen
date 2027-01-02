@@ -111,6 +111,18 @@ priv fn Shown.lives(s: Shown, helper: lite.serve.Server, playing: sys.Running, e
     0
 }
 
+/// What Playwright says about the tests that failed, without where each screenshot is.
+priv fn what_failed(said: str) -> str {
+    let lines: Vec<str> = []
+    let attached = false
+    for line in said.lines() {
+        if line.trim().starts_with("attachment #") { attached = true }
+        if !attached && !line.trim().is_empty() { lines.push(line.clone()) }
+        if line.trim().starts_with("Error Context:") { attached = false }
+    }
+    std.text.join(lines, "\n")
+}
+
 /// Runs web/whole/<file>.spec.ts, all of whose tests have to pass. Beside it, this is what they ask to do something with the
 /// swarm, and another website, whose page has nothing on it.
 priv fn Shown.plays(s: Shown, file: str, more: Vec<(str, str)> = []) needs { tests.swarms.Needed } fails { std.sys.IoError } {
@@ -120,11 +132,12 @@ priv fn Shown.plays(s: Shown, file: str, more: Vec<(str, str)> = []) needs { tes
     let said = "${s.t.root}/browser"
     let into = std.sys.Fs.open(said, .Append)?
     let variables = run.machine.with(sys.all_variables(), [
-        ("ADDRESS", "http://localhost:${s.port}"), ("HELPER", "http://localhost:${helper.port}"), ("CHROMIUM", variable("SWARM_TEST_CHROMIUM")), ("FONTCONFIG_FILE", variable("SWARM_TEST_FONTS"))
+        ("ADDRESS", "http://localhost:${s.port}"), ("HELPER", "http://localhost:${helper.port}"), ("CHROMIUM", variable("SWARM_TEST_CHROMIUM")), ("FONTCONFIG_FILE", variable("SWARM_TEST_FONTS")), ("SWARM_STAND", s.t.root.clone())
     ])
     // it begins once the website answers. Playwright empties the folder of its output first, so each file has its own
     let waits = "until curl --silent --output /dev/null \"$$ADDRESS\"; do sleep 0.05; done; exec node node_modules/@playwright/test/cli.js test --config whole.config.ts \"$$1\" --output \"$$2\""
-    let words: Vec<str> = ["sh", "-c", waits, "sh", "$file.spec.ts", std.path.join(root, ".cache/website/whole/$file")]
+    let output = std.path.join(root, ".cache/website/whole/$file")
+    let words: Vec<str> = [variable("SWARM_TEST_STAND"), "unaware", "sh", "-c", waits, "sh", "$file.spec.ts", output.clone()]
     let c = sys.Command { words, variables: run.machine.with(variables, more), folder: std.path.join(root, "web"), output: .Into(into.borrow().raw_fd()), errors: .WithOutput, alone: .Session }
     let begun = try sys.Processes.start(c)
     std.sys.Fs.close_quiet(move into)
@@ -134,7 +147,7 @@ priv fn Shown.plays(s: Shown, file: str, more: Vec<(str, str)> = []) needs { tes
     }
     let how = try s.lives(helper, playing, std.sys.Clock.now() + LONGEST * 1000000000)
     let done = if playing.runs() { playing.kill() } else { playing.done() }
-    if done.code != 0 { s.t.has_failed("$file: ${sys.read_text(said) ?? ""}") }
+    if done.code != 0 { s.t.has_failed("$file: ${what_failed(sys.read_text(said) ?? "")}\nIts screenshots are in $output") }
     let ended = how?
     assert ended == 0
 }
@@ -224,4 +237,24 @@ test "[R1.1-1, R1.2-1, R10.1-7] from an empty swarm to an account and a project 
         t.variables = run.machine.with(t.variables, [("PATH", "$programs:${sys.variable(t.variables, "PATH") ?? ""}")])
         shown(t)?.plays("empty", [("PROJECT", "ssh://git@example.com$root/project")])?
     }? }
+}
+
+/// Whether a program can ask the kernel about networks, when it's started after these words. It can always open a connection.
+priv fn sees(before: Vec<str>) -> str needs { sys.Processes, sys.Linux, std.sys.Clock, std.sys.Env } fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+    let words = before.clone()
+    words.append_cloned(["perl", "-e", "socket(my $$a, 2, 1, 0) or die; print socket(my $$b, 16, 3, 0) ? 'it sees networks' : 'it sees none'"]) // IPv4, and netlink
+    sys.run(sys.Command { words, variables: run.machine.with(sys.all_variables(), [("SWARM_STAND", "none")]) })?.said()
+}
+
+@tag("slow")
+test "the browser doesn't notice when a container of another test starts" {
+    provide { std.sys.Host, sys.Machine } {
+        assert sees([])? == "it sees networks"
+        assert sees([variable("SWARM_TEST_STAND"), "unaware"])? == "it sees none"
+    }
+}
+
+test "what failed in the browser is said without where the screenshots are" {
+    let said = "\nRunning 1 test\n  1) a page\n    Error: page.goto failed\n\n    attachment #1: screenshot (image/png) ──\n    ../a.png\n    ──\n\n    Error Context: ../context.md\n\n  1 failed\n"
+    assert what_failed(said) == "Running 1 test\n  1) a page\n    Error: page.goto failed\n  1 failed"
 }

@@ -26,7 +26,7 @@ const RECIPES: str = "check:\n\t@sh check.sh\nverify:\n\t@sh verify.sh\n"
 pub bundle Ground = { std.sys.Host, std.tasks.PoolTasks, sys.Machine, lite.Sqlite, tests.git_memory.Usual, lite.web.Curl, lite.web.Wire.Live, tests.hub_token.Signs, hub.token.Shared.Fake }
 
 pub bundle Needed = {
-    tests.project.Needed, std.sys.Random, lite.web.Curl, lite.web.Web, lite.web.Wire, hub.token.SignIns, hub.token.Shared, tests.hub_fake.Held, std.sys.Net, std.sys.Poll, lite.sign.Openssl, std.r#test.Asserts
+    tests.project.Needed, std.sys.Random, lite.web.Curl, lite.web.Web, lite.web.Wire, hub.token.SignIns, hub.token.Shared, tests.hub_fake.Held, std.sys.Net, std.sys.Poll, std.sys.Stdio, lite.sign.Openssl, std.r#test.Asserts
 }
 
 /// What the settings of its project say. `lines` are more of them.
@@ -84,6 +84,8 @@ pub struct There {
     pub providers: Vec<projects.providers.Provider>
     /// With it, at the port of the settings.
     pub website: Option<swarm.Website> = .None
+    /// Its project's database, in a life that asks it again and again (src/tests/life.blood).
+    pub kept: Option<Kept> = .None
 }
 
 /// What the settings say about it.
@@ -193,12 +195,12 @@ layer outer.loop.Impatient.Waits: outer.loop.Impatient {
 }
 
 /// What happens at the points that the swarm reaches: they are written down.
-layer sys.Points.Told(root: str): sys.Points needs { std.sys.Fs, std.sys.Process, sys.Linux, lite.Sqlite } {
+layer sys.Points.Told(root: str, kept: Option<Kept>): sys.Points needs { std.sys.Fs, std.sys.Process, sys.Linux, lite.Sqlite } {
     fn reached(name: str) -> () {
         run.append("$root/points", "$name\n") ?? ()
         tests.life.waits(root, name)
         happens_at(root, name)
-        tests.life.comes_to(root, name)
+        tests.life.comes_to(root, name, kept)
     }
 }
 
@@ -247,7 +249,7 @@ bundle Alone = {
 
 fn There.runs(t: There, stop: sys.Stop) -> str needs { Alone } {
     provide {
-        run.Voice.Told("${t.root}/said"), sys.Points.Told(t.root), tests.local.Local("${t.root}/docker", t.variables), outer.loop.Impatient.Waits
+        run.Voice.Told("${t.root}/said"), sys.Points.Told(t.root, t.kept), tests.local.Local("${t.root}/docker", t.variables), outer.loop.Impatient.Waits
         std.sys.Env.Given(t.variables), lite.web.Web.OnWire, hub.token.Gh.Live("gh")
     } {
         let home = t.home.of.clone()
@@ -286,13 +288,44 @@ fn There.place(t: There, place: str) -> core.Place needs { Needed } {
 // ---- what there is --------------------------------------------------------------------------------------------------
 
 /// Each row in one line, with `|` between its columns.
-pub fn There.all(t: There, sql: str) -> Vec<str> needs { Needed } { rows(t.home.database(), sql) }
+pub fn There.all(t: There, sql: str) -> Vec<str> needs { Needed } { rows(t.home.database(), sql, t.kept) }
 
-pub fn rows(file: str, sql: str) -> Vec<str> needs { lite.Sqlite } {
+pub fn rows(file: str, sql: str, kept: Option<Kept> = .None) -> Vec<str> needs { lite.Sqlite, sys.Linux } {
+    if kept is .Some(its) { return its.rows(file, sql) }
     let db = lite.open_to_read(file) ?? return []
     defer db.close()
+    said_by(db, sql)
+}
+
+priv fn said_by(db: lite.Db, sql: str) -> Vec<str> needs { lite.Sqlite } {
     let found = db.rows(sql, []) ?? return []
     [std.text.join([tests.play.word(row.values[i]) for i in 0..row.values.len()], "|") for row in found]
+}
+
+/// A database that stays open for whoever reads it, from any thread. To open it takes longer than most questions.
+@derive(Copy)
+pub struct Kept { priv raw: u64, priv turn: sys.Turn }
+
+pub fn Kept.new() -> Kept needs { sys.Linux } { Kept { raw: std.hot.box_new_shared(Option<lite.Db>.None), turn: sys.Turn.new() } }
+
+/// `file`: always the same one. Nothing, as long as it isn't there.
+priv fn Kept.rows(k: Kept, file: str, sql: str) -> Vec<str> needs { lite.Sqlite, sys.Linux } {
+    k.turn.take()
+    defer k.turn.give()
+    std.hot.with_box_mut<Option<lite.Db>, Vec<str>>(k.raw, { (mut db: Option<lite.Db>) -> Vec<str> =>
+        if db.is_none() { db = try lite.open_to_read(file) }
+        if db is .Some(its) { said_by(its, sql) } else { [] }
+    })
+}
+
+/// Nobody uses it any more.
+pub fn Kept.close(k: Kept) needs { lite.Sqlite, sys.Linux } {
+    k.turn.take()
+    defer k.turn.give()
+    std.hot.with_box_mut<Option<lite.Db>, ()>(k.raw, { (mut db: Option<lite.Db>) -> () =>
+        let its = std.mem.replace(mut db, Option<lite.Db>.None)
+        if move its is .Some(one) { one.close() }
+    })
 }
 
 pub fn There.one(t: There, sql: str) -> str needs { Needed } { (t.all(sql).get_cloned(0) ?? "").clone() }
@@ -318,7 +351,8 @@ pub fn There.has_failed(t: There, why: str) needs { Needed } {
     let file = std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? t.root, ".cache/swarm-that-failed")
     sys.write(file, std.bytes.of_str("$why\n${t.looks()}\nout:\n${sys.read_text("${t.root}/out") ?? ""}")) ?? ()
     for one in (sys.read_text("${t.root}/programs") ?? "").lines() { let _ = sys.Linux.signal_group((std.num.parse_i64(one) ?? 0).to_i32(), sys.KILL) }
-    assert "$why. All of it is in $file" == ""
+    std.sys.Stdio.eprintln("$why\nAll of it is in $file") // `assert` would only show how a long text begins
+    assert "the swarm of this test failed" == ""
 }
 
 /// Until this finds something.

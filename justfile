@@ -4,6 +4,10 @@ set positional-arguments
 check *args:
     @just omc gate run check "$@"
 
+# Downloads what the gates need, unless it's there: the website's packages, the browser, the images for containers. They download nothing themselves. With `check`, only what that one needs
+prepare *args:
+    @./tools.sh prepare "$@"
+
 # The build, no tests.
 build:
     @just omc gate run build

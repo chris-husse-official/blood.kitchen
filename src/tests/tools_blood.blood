@@ -51,7 +51,14 @@ priv fn write(folder: str, path: str, text: str) needs { std.sys.Fs } fails { to
 }
 
 priv fn starts(folder: str) -> sys.Done needs { tools.Machine } fails { tools.Failed } {
-    tools.run(tools.command([std.path.join(folder, "tools.sh"), "some", "words"], "/"))?
+    starts_with(folder, "")?
+}
+
+/// `offline`: as in a gate, unless it's empty.
+priv fn starts_with(folder: str, offline: str) -> sys.Done needs { tools.Machine } fails { tools.Failed } {
+    let c = tools.command([std.path.join(folder, "tools.sh"), "some", "words"], "/")
+    c.variables = tools.with(c.variables, [("SWARM_OFFLINE", offline.clone())])
+    tools.run(c)?
 }
 
 /// What was made since the last time.
@@ -115,6 +122,37 @@ test "a file with the wrong hash is refused and leaves nothing" {
             assert done.code == 1 && done.said_wrong().contains("/there has the checksum ")
             assert tools.names_in(cache)? == ["home", "lock"]
         }?
+    }
+}
+
+@tag("slow")
+test "a gate downloads nothing, and says what does" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("tools") { folder =>
+            stand_ins(folder)?
+            tools.remove(std.path.join(folder, ".cache/blood"))?
+            let done = starts_with(folder, "1")?
+            assert done.code == 1 && done.said_wrong().contains("isn't here yet. Run: just prepare\n")
+        }?
+    }
+}
+
+@tag("slow")
+test "what a gate starts reaches this machine and no other" {
+    provide { std.sys.Host, sys.Machine } {
+        let root = tests.outside.setting("SWARM_TEST_ROOT")
+        let look = "cat /proc/net/dev | grep -c :; cat /proc/net/route | wc -l"
+        let done = tools.run(sys.Command { output: .Kept, errors: .Kept, ..tools.command(["perl", std.path.join(root, "src/tools/alone.pl"), "sh", "-c", look], root) })?
+        assert done.code == 0 && done.said() == "1\n1\n" // the loopback, and no way to anywhere
+    }
+}
+
+@tag("slow")
+test "a run of tests has its own workers, and a Docker that leads nowhere" {
+    provide { std.sys.Host, sys.Machine } {
+        assert std.sys.Env.var("BLOOD_JOBSERVER") == .Some("0") // these tests are started like all others
+        let docker = sys.which("docker", std.sys.Env.vars()) ?? ""
+        assert docker == std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/support/bin/docker")
     }
 }
 
@@ -228,13 +266,23 @@ test "the slow ones are left out only when it is quick" {
 test "those with a tag and those without it are all there are" {
     provide { std.sys.Host, sys.Machine } {
         std.r#test.with_temp_dir("tools") { folder =>
-            let there = workspace(folder, "@tag(\"docker\")\ntest \"in a container\" { assert 1u64 == 2 }\ntest \"without one\" { assert \"a\".len() == 2 }")?
+            let there = workspace(folder, "@tag(\"docker\")\ntest \"in a container\" { assert 1u64 == 2 }\n@tag(\"storybook\")\ntest \"with pictures\" { assert 1u64 == 3 }\ntest \"without one\" { assert \"a\".len() == 2 }")?
             let p = places()?
             let with = tools.blood.tests(p, tools.blood.Wanted { tag: .Some("docker"), ..there.clone() })?
             assert with.red.len() == 1 && with.red[0].starts_with("some.in a container")
-            let without = tools.blood.tests(p, tools.blood.Wanted { without: .Some("docker"), ..there })?
+            let without = tools.blood.tests(p, tools.blood.Wanted { without: ["docker", "storybook"], ..there })?
             assert without.red.len() == 1 && without.red[0].starts_with("some.without one")
         }?
+    }
+}
+
+test "the tags to leave out have a comma between them" {
+    let all = tools.Words.of(["--without", "docker,storybook", "--quick"])
+    assert all.list("--without")? == ["docker", "storybook"] && all.list("--without")?.is_empty() && all.has("--quick")
+    for wrong in ["", "docker,", ",docker", "docker,,storybook"] {
+        let words = tools.Words.of(["--without", wrong.clone()])
+        let why = match try words.list("--without") { .Ok(_) => "", .Err(e) => e.why }
+        assert why.contains("--without")
     }
 }
 

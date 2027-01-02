@@ -1,5 +1,6 @@
-/// Git in the test's own program. It answers what the swarm asks for most, from the files of the repository, and leaves the
-/// rest to Git: what needs another repository, and whatever it doesn't know. `git_same.blood` compares both.
+/// Git in the test's own program. It answers what the swarm asks for most, from the files of the repository, and of another one
+/// when that is a folder on this machine. It leaves the rest to Git: what needs any other remote, and whatever it doesn't know.
+/// `git_same.blood` compares both.
 namespace tests.git_memory
 
 /// In place of `repo.Programs`.
@@ -29,7 +30,7 @@ fn answered(c: sys.Command, read: Read) -> sys.Done needs { Disk } fails { Unkno
     while first < c.words.len() && c.words[first] == "-c" { first += 2 }
     let words = [c.words[i].clone() for i in first + 1..c.words.len()]
     if c.words[first] == "init" { return init(words, c.variables)? }
-    let a = at(c.variables, read)?
+    let a = at(c.variables, read, c.folder)?
     match c.words[first] {
         "rev-parse" => a.rev_parse(words)?
         "update-ref" => a.update_ref(words, c)?
@@ -45,18 +46,23 @@ fn answered(c: sys.Command, read: Read) -> sys.Done needs { Disk } fails { Unkno
         "mktree" => a.mktree(words, c)?
         "commit-tree" => a.commit_tree(words, c)?
         "merge-tree" => a.merge_tree(words, c)?
+        "hash-object" => a.hash_object(words, c)?
         "fetch" => a.fetch(words, c.variables)?
+        "ls-remote" => a.ls_remote(words, c.variables)?
+        "push" => a.push(words, c.variables)?
         "checkout" => a.checkout(words)?
         "read-tree" => a.read_tree(words)?
         "reset" => a.reset(words)?
         "clean" => a.clean(words)?
         "add" => a.add(words)?
+        "status" => a.status(words)?
         "write-tree" => a.write_tree(words)?
         _ => fail Unknown {}
     }
 }
 
-fn at(variables: Vec<(str, str)>, read: Read) -> At needs { Disk } fails { Unknown } {
+/// `folder`: where the command runs. It has the files when no variable says where they are, unless the repository has none.
+fn at(variables: Vec<(str, str)>, read: Read, folder: str = "") -> At needs { Disk } fails { Unknown } {
     let own = plain(known(sys.variable(variables, "GIT_DIR"))?)?
     let all = own.clone()
     let common: Option<Option<str>> = try sys.maybe_text("$own/commondir")
@@ -68,7 +74,7 @@ fn at(variables: Vec<(str, str)>, read: Read) -> At needs { Disk } fails { Unkno
     let config: Option<str> = try sys.read_text("$all/config")
     let said = known(config)?.ascii_lower_str()
     for one in ["[extensions]", "filemode = false", "symlinks = false", "autocrlf", "eol", "[filter", "version = 4"] { if said.contains(one) { fail Unknown {} } }
-    let files = plain(sys.variable(variables, "GIT_WORK_TREE") ?? "")?
+    let files = plain(sys.variable(variables, "GIT_WORK_TREE") ?? if said.contains("bare = false") && !said.contains("worktree = ") { folder.clone() } else { "" })?
     At { own: own.clone(), all, files, index: plain(sys.variable(variables, "GIT_INDEX_FILE") ?? "$own/index")?, read }
 }
 
@@ -419,11 +425,36 @@ fn At.mktree(a: At, words: Vec<str>, c: sys.Command) -> sys.Done needs { Disk } 
         if line.is_empty() { continue }
         let tab: Option<u64> = try line.find("\t")
         let about = line[0..known(tab)?].clone().split(" ")
-        if about.len() != 3 || !a.has(about[2]) { fail Unknown {} }
+        // a commit is that of another repository
+        let is_there = about.len() == 3 && if about[1] == "commit" { about[0] == "160000" && is_id(about[2]) } else { about[0] != "160000" && a.has(about[2]) }
+        if !is_there { fail Unknown {} }
         let mode: Option<u64> = try std.num.parse_u64_radix(about[0], 8)
         all.push(Entry { name: line[known(tab)? + 1..line.len()].clone(), mode: known(mode)?.to_u32(), id: about[2].clone() })
     }
     says("${a.saves_tree(all)?}\n")
+}
+
+/// A commit that is just as Git would write it.
+fn At.hash_object(a: At, words: Vec<str>, c: sys.Command) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    only(words, ["-t", "commit", "-w", "--stdin"])?
+    let given = input(c)
+    let read: Option<str> = try std.bytes.to_str(given)
+    let text = known(read)?
+    let lines = halves(text, "\n\n")?.0.split("\n")
+    if text.contains("\0") || lines.len() < 3 || !is_id(after(lines[0], "tree ") ?? "") { fail Unknown {} }
+    for i in 1..lines.len() {
+        let left = lines.len() - i
+        let is_right = if left > 2 { is_id(after(lines[i], "parent ") ?? "") } else {
+            let said = known(after(lines[i], if left == 2 { "author " } else { "committer " }))?
+            let (name, rest) = halves(said, " <")?
+            let (address, moment) = halves(rest, "> ")?
+            let parts = moment.split(" ")
+            let seconds: Option<u64> = try parts[0].parse_u64()
+            cleaned(name) == name && cleaned(address) == address && parts.len() == 2 && parts[1] == "+0000" && seconds.is_some()
+        }
+        if !is_right { fail Unknown {} }
+    }
+    says("${a.saves("commit", given)?}\n")
 }
 
 /// Only where each file was changed on one side at most. Git also looks for files with another name, so it does all in which
@@ -475,20 +506,63 @@ fn init(words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done needs { Disk } 
 /// What `tests.project.ssh` runs on this machine, as long as it does nothing else before.
 const SSH: str = "ssh://git@example.com"
 
+/// The repository that is a folder here, by its address. `program`: what would answer there, which is noted as `ssh` does it.
+fn At.there(a: At, address: str, program: str, variables: Vec<(str, str)>) -> At needs { Disk } fails { Unknown, std.sys.IoError } {
+    let by_ssh = after(address, SSH)
+    let folder = plain(by_ssh ?? address.clone())?
+    if !folder.starts_with("/") { fail Unknown {} }
+    let there = at([("GIT_DIR", if sys.is_folder("$folder/.git") { "$folder/.git" } else { folder.clone() })], a.read)?
+    if sys.exists("${there.all}/shallow") { fail Unknown {} }
+    let ssh = (sys.variable(variables, "PATH") ?? "").split(":")[0].clone()
+    // the one of `tests.under.Under.puts_git`, which can fail for each address
+    if ssh.ends_with("/ssh") && sys.exists("$ssh/git") { fail Unknown {} }
+    if by_ssh.is_some() {
+        let runs = sys.maybe_text("$ssh/ssh")? ?? ""
+        if !runs.starts_with("#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$ssh/ssh-log'\n:\nfor last; do") || sys.exists("$ssh/git") || sys.exists("$ssh/on-the-server") { fail Unknown {} }
+        run.append("$ssh/ssh-log", "${sys.variable(variables, "GIT_SSH_COMMAND") ?? "ssh"} git@example.com $program '$folder'\n")?
+    }
+    there
+}
+
+/// The refs of these names: one of a branch, or HEAD and all branches.
+fn At.ls_remote(a: At, words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    let all = words.len() == 5 && words[0] == "--symref" && words[1] == "--" && words[3] == "HEAD" && words[4] == "refs/heads/*"
+    if !all && (words.len() != 3 || words[0] != "--" || !words[2].starts_with("refs/heads/") || words[2].contains("*") || words[2].contains("?") || words[2].contains("[")) { fail Unknown {} }
+    let there = a.there(words[words.len() - if all { 3u64 } else { 2 }], "git-upload-pack", variables)?
+    let out = ""
+    if all {
+        let id = known(there.ref("HEAD")?)?
+        if after(known(there.written("HEAD")?)?, "ref: ") is .Some(branch) { out.push("ref: $branch\tHEAD\n") }
+        out.push("$id\tHEAD\n")
+    }
+    for one in there.refs()? {
+        // Git takes the end of a name for the name too
+        let ends = one.0[4..one.0.len()].clone()
+        if ends.contains("/refs/heads/") || ends.ends_with("/HEAD") { fail Unknown {} }
+        if if all { one.0.starts_with("refs/heads/") } else { one.0 == words[2] } { out.push("${one.1}\t${one.0}\n") }
+    }
+    says(out)
+}
+
+/// Only whether a new branch could be made there.
+fn At.push(a: At, words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    if words.len() != 4 || words[0] != "--dry-run" || words[1] != "--" { fail Unknown {} }
+    let (name, branch) = halves(words[3], ":")?
+    let _ = a.can_be(branch, name)?
+    let there = a.there(words[2], "git-receive-pack", variables)?
+    if !branch.starts_with("refs/heads/") || branch["refs/heads/".len()..branch.len()].contains("/") || there.refs()?.any({ one => one.0 == branch || one.0.starts_with("$branch/") }) { fail Unknown {} }
+    says("")
+}
+
 /// One branch of a repository that is a folder here. Git also brings the tags of what it brings.
 fn At.fetch(a: At, words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
     let newest = words.len() == 6 && words[0] == "--quiet" && words[1] == "--depth=1" && words[2] == "--no-tags"
-    if !newest && (words.len() != 4 || words[0] != "--quiet" && words[0] != "--progress") || words[words.len() - 3] != "--" { fail Unknown {} }
-    let folder = plain(known(after(words[words.len() - 2], SSH))?)?
+    let no_tags = newest || words.len() == 5 && words[0] == "--quiet" && words[1] == "--no-tags"
+    if !no_tags && (words.len() != 4 || words[0] != "--quiet" && words[0] != "--progress") || words[words.len() - 3] != "--" { fail Unknown {} }
     let names = known(after(words[words.len() - 1], "+"))?.split(":")
     if names.len() != 2 || newest && !a.refs()?.is_empty() { fail Unknown {} }
-    let ssh = known(sys.variable(variables, "PATH"))?.split(":")[0].clone()
-    let runs = sys.maybe_text("$ssh/ssh")? ?? ""
-    if !runs.contains("/ssh-log'\n:\nfor last; do") || sys.exists("$ssh/git") || sys.exists("$ssh/on-the-server") { fail Unknown {} }
-    let there = at([("GIT_DIR", if sys.is_folder("$folder/.git") { "$folder/.git" } else { folder.clone() })], a.read)?
-    if sys.exists("${there.all}/shallow") { fail Unknown {} }
+    let there = a.there(words[words.len() - 2], "git-upload-pack", variables)?
     let id = known(there.ref(names[0])?)?
-    run.append("$ssh/ssh-log", "${sys.variable(variables, "GIT_SSH_COMMAND") ?? "ssh"} git@example.com git-upload-pack '$folder'\n")?
     if newest {
         a.brings_tree(there, there.commit(id)?.tree)?
         a.brings(there, id)?
@@ -517,7 +591,7 @@ fn At.fetch(a: At, words: Vec<str>, variables: Vec<(str, str)>) -> sys.Done need
         }
     }
     a.sets(names[1], .Some(id), .None)?
-    if !newest {
+    if !no_tags {
         for one in there.refs()? {
             if !one.0.starts_with("refs/tags/") || a.ref(one.0)?.is_some() { continue }
             if there.thing(one.1)?.kind != "commit" { fail Unknown {} }
@@ -740,6 +814,26 @@ fn At.add(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, st
         if one.kind != .Folder { out.push(Entry { name: one.name.clone(), mode: one.mode(), id: a.saves("blob", a.content(one)?)? }) }
     }
     a.indexes(out)?
+    says("")
+}
+
+/// Only whether nothing is different.
+fn At.status(a: At, words: Vec<str>) -> sys.Done needs { Disk } fails { Unknown, std.sys.IoError } {
+    only(words, ["--porcelain"])?
+    let saved: Map<str, Entry> = Map.new()
+    for one in a.can_index(known(a.named("HEAD^{tree}")?)?)? { saved.insert(one.name.clone(), one.clone()) }
+    let all = a.indexed()?
+    if all.len() != saved.len() || all.any({ one => saved.get_cloned(one.name) != .Some(one.clone()) }) { fail Unknown {} }
+    let found = a.found()?
+    let hidden = ignored(found, a.rules(found)?)
+    let same = 0u64
+    for one in found {
+        if one.kind == .Folder || hidden.contains(one.name) && !saved.contains(one.name) { continue }
+        let .Some(its) = saved.get_cloned(one.name) else { fail Unknown {} }
+        if one.mode() != its.mode || blob_id(a.content(one)?) != its.id { fail Unknown {} }
+        same += 1
+    }
+    if same != all.len() { fail Unknown {} }
     says("")
 }
 

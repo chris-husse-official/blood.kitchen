@@ -134,26 +134,37 @@ pub fn this_program() -> str needs { Linux } fails { std.sys.IoError } { read_li
 
 /// The processes that were started with this value of a variable, or with one that begins so, each with its value.
 /// `besides`: the numbers of those that aren't looked at.
-pub fn with_variable(name: str, value: str, begins: bool, besides: Map<str, bool>) -> Vec<(i32, str)> needs { std.sys.Fs } {
+pub fn with_variable(name: str, value: str, begins: bool, besides: Map<str, bool>) -> Vec<(i32, str)> needs { std.sys.Fs, Linux } {
     let found: Vec<(i32, str)> = []
-    let wanted = std.bytes.of_str("$name=$value")
+    let room: Vec<u8> = Vec.filled<u8>(65536, 0) // the same for all, since each start of the swarm looks at every process
     for process in names_in("/proc") ?? [] {
         if besides.contains(process) { continue }
         let number = std.num.parse_i64(process) ?? continue
         // it has ended, or it's somebody else's
-        let all = read("/proc/$process/environ") ?? continue
-        let from = 0u64
-        for i in 0..all.len() {
-            if all[i] != 0 { continue }
-            let one = all.view_of()[from..i]
-            if one.len() >= wanted.len() && one[0..wanted.len()].eq(wanted) && (begins || one.len() == wanted.len()) {
-                found.push((number.to_i32(), text_of(one[name.len() + 1..one.len()])))
-                break
-            }
-            from = i + 1
+        let size = Linux.variables_of(number.to_i32(), mut room)
+        if size < 0 { continue }
+        let its = if size.to_u64() < room.len() { value_in(room.view_of()[0..size.to_u64()], name, value, begins) } else {
+            value_in(read("/proc/$process/environ") ?? continue, name, value, begins) // there is more of it
         }
+        if its is .Some(one) { found.push((number.to_i32(), one)) }
     }
     found
+}
+
+/// The value of this variable when it's `value`, or begins so. `all`: each variable with a zero byte behind it, as Linux has
+/// them. Every start of the swarm looks through those of all processes, so it's searched at once and not byte by byte.
+pub fn value_in(all: [u8], name: str, value: str, begins: bool) -> Option<str> {
+    let wanted = std.bytes.of_str("$name=$value")
+    let from = 0u64
+    while from < all.len() {
+        let at = std.bytes.find(all, from, all.len(), wanted)
+        if at >= all.len() { break }
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        if end == all.len() { break } // cut off
+        if (at == 0 || all[at - 1] == 0) && (begins || end - at == wanted.len()) { return .Some(text_of(all[at + name.len() + 1..end])) }
+        from = at + 1
+    }
+    .None
 }
 
 /// The usual places, for a program that gets no `PATH`.
@@ -186,11 +197,8 @@ pub fn which(program: str, variables: Vec<(str, str)>) -> Option<str> needs { Li
 
 /// Of a file, also behind a link.
 priv fn real_mode(path: str) -> Option<u32> needs { Linux } {
-    provide { std.mem.Arena } {
-        let mode: u32 = 0
-        let kind = Linux.real_kind(c_path(path) catch { std.sys.IoError { .. } => return .None }, mut mode)
-        if kind == 1 { .Some(mode) } else { .None }
-    }
+    let mode: u32 = 0
+    if Linux.real_kind(bytes_of(path), mut mode) == 1 { .Some(mode) } else { .None }
 }
 
 priv fn started(c: Command) -> Running needs { Linux } fails { NotStarted } {
