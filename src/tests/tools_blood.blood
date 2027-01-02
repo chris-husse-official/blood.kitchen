@@ -57,7 +57,7 @@ priv fn starts(folder: str) -> sys.Done needs { tools.Machine } fails { tools.Fa
 /// `offline`: as in a gate, unless it's empty.
 priv fn starts_with(folder: str, offline: str) -> sys.Done needs { tools.Machine } fails { tools.Failed } {
     let c = tools.command([std.path.join(folder, "tools.sh"), "some", "words"], "/")
-    c.variables = tools.with(c.variables, [("SWARM_OFFLINE", offline.clone())])
+    c.variables = sys.with(c.variables, [("SWARM_OFFLINE", offline.clone())])
     tools.run(c)?
 }
 
@@ -153,6 +153,39 @@ test "a run of tests has its own workers, and a Docker that leads nowhere" {
         assert std.sys.Env.var("BLOOD_JOBSERVER") == .Some("0") // these tests are started like all others
         let docker = sys.which("docker", std.sys.Env.vars()) ?? ""
         assert docker == std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/support/bin/docker")
+    }
+}
+
+/// Its exit code, and what it printed.
+priv fn asked(c: sys.Command, words: str) -> (i32, str) needs { tools.Machine } fails { tools.Failed } {
+    let all: Vec<str> = ["docker"]
+    all.append_cloned(words.split(" "))
+    let done = tools.run(sys.Command { words: all, output: .Kept, errors: .WithOutput, ..c.clone() })?
+    (done.code, done.said().trim().clone())
+}
+
+@tag("slow")
+test "the Docker of the tests gives no container another network, and no build a download" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { folder =>
+            sys.write_new(std.path.join(folder, "docker"), std.bytes.of_str("#!/bin/sh\necho \"$$*\"\n"), 0o755)?
+            let c = tools.command(["docker"], folder)
+            c.variables = sys.with(c.variables, [("PATH", "${std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "tests/support/bin")}:$folder:${std.sys.Env.var("PATH") ?? ""}")])
+            let own = "--network=swarm-cafe-tests"
+            assert asked(c, "run --rm some")? == (0, "run $own --rm some")
+            assert asked(c, "run --rm --network=none some")? == (0, "run --rm --network=none some")
+            // there it's a word of what runs in the container
+            assert asked(c, "run some --network=none")? == (0, "run $own some --network=none")
+            for other in ["--network=bridge", "--net=host", "--network bridge", "--network=none --network=bridge"] {
+                let (code, why) = asked(c, "run $other some")?
+                assert code == 1 && why.contains("no other network")
+            }
+            let (code, built) = asked(c, "build --tag=empty -")?
+            assert code == 0 && built.ends_with(" --tag=empty -")
+            write(folder, "Dockerfile", "FROM scratch\nADD --chmod=755 \\\n https://example.com/it /it\n")?
+            let (code, why) = asked(c, "build $folder")?
+            assert code == 1 && why == "What the image downloads isn't there. Run: just prepare"
+        }?
     }
 }
 
@@ -381,9 +414,9 @@ test "a build after which nothing changed compiles nothing" { // it only links. 
             for _ in 0..3 { // when nothing at all is there yet, Blood compiles parts of it once more in the second
                 tools.remove(started)?
                 let c = tools.blood.command(p, build, p.sources(), .None)?
-                c.variables = tools.with(c.variables, [("PATH", "$folder:${std.sys.Env.var("PATH") ?? ""}"), ("SWARM_TEST_STARTED", started.clone())])
+                c.variables = sys.with(c.variables, [("PATH", "$folder:${std.sys.Env.var("PATH") ?? ""}"), ("SWARM_TEST_STARTED", started.clone())])
                 // on some machines it would take the one of the system, whatever the PATH says
-                for name in ["BLOOD_CC", "BLOOD_DEV_CC"] { c.variables = tools.with(c.variables, [(name.clone(), std.path.join(folder, "clang"))]) }
+                for name in ["BLOOD_CC", "BLOOD_DEV_CC"] { c.variables = sys.with(c.variables, [(name.clone(), std.path.join(folder, "clang"))]) }
                 let wrong = try {
                     let _ = tools.answer(c)?
                     ""
@@ -404,4 +437,17 @@ test "a build after which nothing changed compiles nothing" { // it only links. 
 
 test "the cores that a program may use" {
     assert tools.blood.numbers("0,2-4") == [0, 2, 3, 4] && tools.blood.numbers("7") == [7] && tools.blood.numbers("").is_empty()
+}
+
+priv fn shared_with(variables: Vec<(str, str)>) -> str needs { std.sys.Env } {
+    provide { std.sys.Env.Overlay(tests.project.changed(variables)) } { tools.blood.shared() }
+}
+
+test "the tests of all checkouts share a folder in the home of the user" {
+    provide { std.sys.Host } {
+        assert shared_with([("SWARM_TEST_SHARED", ""), ("HOME", "/home/nora")]) == "/home/nora/.cache/swarm-cafe-tests"
+        // these tests have another HOME themselves
+        assert shared_with([("SWARM_TEST_SHARED", "/all"), ("HOME", "/home/nora")]) == "/all"
+        assert tests.real.used() == std.path.join(tools.blood.shared(), "images")
+    }
 }

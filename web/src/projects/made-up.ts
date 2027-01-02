@@ -15,7 +15,7 @@ export const importing: ImportPage = {
 export const waits: ImportPage = { ...importing, run: null, since: null, steps: [step('Asking for it', 'now'), step('Copying it', 'later'), step(finds, 'later'), step(runs, 'later')] }
 export const asks: ImportPage = {
   ...importing, since: null, steps: [added, copied, step(finds, 'failed'), step(runs, 'later')],
-  question: message(31, 'assistant', '05T09:59', "The project bakery couldn't be imported. Install what its whole suite needs on the machine that the swarm runs on: `ffmpeg`, from https://ffmpeg.org.\n\nAnswer here, in this thread, and the import begins again with your answer."),
+  question: message(31, 'assistant', '05T09:59', "The project bakery couldn't be imported. Its whole suite needs something that only you can give it:\n\nThe device /dev/kvm, for the Android emulator\n\nYou can change what it can use on the website, under Settings, General of the project. \"Devices\" are those of this machine that the suite can use. When \"Whole suite in a container\" is off, it runs directly on the machine, and can open all your files. In /home/me/.swarmcafe/default/settings/bakery/project.yaml, they are `devices` and `suite_in_container`.\n\nAnswer here, in this thread, and the import begins again with your answer."),
 }
 export const ready: ImportPage = { ...importing, since: null, steps: [added, copied, step(finds, 'done'), step(runs, 'done')] }
 export const failed: ImportPage = {

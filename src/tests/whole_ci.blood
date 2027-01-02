@@ -1,4 +1,4 @@
-/// The way of a whole swarm's epics through CI and Release: the whole suite on the machine, the CI agent, and the merge into
+/// The way of a whole swarm's epics through CI and Release: the whole suite, the CI agent, and the merge into
 /// main. Each step of plain code is in src/tests/ci.blood, and what the CI agent's commands say in src/tests/roles_ci.blood.
 namespace tests.whole_ci
 
@@ -11,7 +11,7 @@ const ONE: str = "echo one > one\n${tests.under.HAND_IN}"
 const BREAKS: str = "echo no > broken\n${tests.under.HAND_IN}"
 const TAGGED: str = "${tests.under.HAND_IN} --require-ci"
 const PROBLEMS: str = "printf %s '{\"problems\": [{\"what\": \"It is broken\", \"tests\": [\"test_all\"], \"place\": \"broken\", \"fix\": \"Remove it\", \"check\": \"Look for it\"}]}' > \"$$HOME/problems.json\"\nswarm problems \"$$HOME/problems.json\""
-const COMMIT: str = "git add --all && git -c user.name=Cy -c user.email=cy@example.com commit --quiet -m Mine"
+const PATIENCE: i64 = 40000 // ms until the agent is there, also when other tests share the machine
 
 bundle Needed = { tests.under.Needed }
 
@@ -177,23 +177,34 @@ test "a command of the CI agent has CI's folders" {
     }? } }
 }
 
-const BRANCH: str = "$$(git for-each-ref --format=\"%(refname)\" \"refs/heads/swarm/epic-*\")"
+/// The agent waits here until the test has done something: where CI's package folders are.
+priv fn beside(u: tests.under.Under, name: str) -> str { std.path.join(u.t.home.ci_caches(), "scripted/$name") }
 
-/// Only the agent itself can have moved it, with Git on the machine.
+/// No container can write in the central copy, so it's somebody on the machine who commits what is in CI's worktree, and has
+/// the epic's branch there, or removes it.
+priv fn moves(u: tests.under.Under, epic: i64, is_gone: bool = false) needs { Needed } {
+    let (place, branch) = ("${u.t.home.ci_worktree()}/shop", "refs/heads/swarm/epic-$epic")
+    let _ = tests.project.git_in(place, ["add", "--all"])
+    let _ = tests.project.git_in(place, ["commit", "--quiet", "-m", "Mine"])
+    let _ = tests.project.git_in(place, if is_gone { ["update-ref", "-d", branch] } else { ["update-ref", branch, "HEAD"] })
+}
+
 @tag("slow")
-test "a fix on a branch that moved says how to put it back, with the whole command" {
+test "a fix on a branch that moved can be handed in again" {
     provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
         let u = tests.under.there(root, tests.swarms.How {})?
         u.runs() {
             let hand_in = "swarm hand-in --fix 'Removed what was broken'"
-            let moves = "swarm run '$COMMIT; git update-ref $BRANCH HEAD'"
-            let epic = epic(u, BREAKS, [("ci_agent", "swarm run 'echo begun at $$(git rev-parse HEAD) with $$(git rev-parse HEAD^{tree})'\nrm broken\n$moves\n$hand_in\nswarm run 'git update-ref $BRANCH HEAD^'\n$hand_in")])
+            let epic = epic(u, BREAKS, [("ci_agent", "swarm run 'echo begun with $$(git rev-parse HEAD^{tree})'\nrm broken\n$HOLD\n$hand_in\n$hand_in")])
+            u.until() { sys.exists(beside(u, "held")) }
+            moves(u, epic)
+            sys.write(beside(u, "go"), []) ?? ()
             until_done(u, epic)
             let said = u.heard(epic, "ci_agent")
-            let words = said.lines().filter({ line => line.starts_with("begun at ") })[0].split(" ")
-            assert words.len() == 5 && words[4] == u.all("SELECT tree FROM gate_run WHERE ticket = $epic AND gate = 'verify' ORDER BY id")[0]
-            has(said, ["`swarm run \"git update-ref refs/heads/swarm/epic-$epic ${words[2]}\"`, and hand in again"])
+            let failed = u.all("SELECT tree FROM gate_run WHERE ticket = $epic AND gate = 'verify' ORDER BY id")[0].clone()
+            has(said, ["begun with $failed\n", "the epic's branch was moved with Git, and only the swarm may do that. It's put back, and your files stay as they are. Hand in again"])
             assert results(u, epic) == ["1|[\"Removed what was broken\"]"]
+            assert !u.t.project.git(["log", "--format=%s", "main"]).lines().contains("Mine")
         }
         u.close()
     }? } }
@@ -201,21 +212,17 @@ test "a fix on a branch that moved says how to put it back, with the whole comma
 
 /// Whatever comes after that, nothing of it is in what the coders get.
 priv fn moves_the_branch(u: tests.under.Under, is_gone: bool, ends: str) needs { Needed } {
-    let moves = "$COMMIT; git update-ref ${if is_gone { "-d $BRANCH" } else { "$BRANCH HEAD" }}"
-    let after = match ends {
-        "problems" => PROBLEMS.clone()
-        "nothing" => "true"
-        _ => "sleep 1000"
-    }
-    let epic = epic(u, BREAKS, [("ci_agent", "swarm run 'echo mine > mine; $moves'\n$after\nnext run\n$PROBLEMS"), ("coder", "rm broken\n$FIXED")])
+    for name in ["held", "go"] { sys.remove_file(beside(u, name)) ?? () }
+    let after = if ends == "problems" { PROBLEMS.clone() } else { "true" }
+    let epic = epic(u, BREAKS, [("ci_agent", "echo mine > mine\n$HOLD\n$after\nnext run\n$PROBLEMS"), ("coder", "rm broken\n$FIXED")])
+    if ends == "a crash" { u.is_killed_once(PATIENCE) { sys.exists(beside(u, "held")) } } else { u.until() { sys.exists(beside(u, "held")) } }
+    moves(u, epic, is_gone)
     if ends == "a crash" {
-        u.until() { u.state(epic) == "ci" }
-        u.is_killed_at("agent works")
         u.opens()
     } else if ends == "a stop" {
-        u.until() { !u.files_of(epic, "ci_agent").is_empty() && u.heard(epic, "ci_agent").contains("mine > mine") }
         u.starts_again()
     } else {
+        sys.write(beside(u, "go"), []) ?? ()
         u.until() { !u.ends(epic, "ci_agent").is_empty() && u.ends(epic, "ci_agent")[0] != "null" && u.ends(epic, "ci_agent")[0] != "" }
     }
     let first = tests.under.asked_in(u.files_of(epic, "ci_agent")[0])[0].clone()
@@ -229,7 +236,7 @@ priv fn moves_the_branch(u: tests.under.Under, is_gone: bool, ends: str) needs {
 
 @timeout(ms: 150000)
 @tag("slow")
-test "a branch that the agent moved is where the swarm had it" {
+test "a branch that was moved is where the swarm had it" {
     provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
         let u = tests.under.there(root, tests.swarms.How {})?
         u.runs() {
@@ -241,7 +248,7 @@ test "a branch that the agent moved is where the swarm had it" {
 
 @timeout(ms: 150000)
 @tag("slow")
-test "a branch that the agent removed is where the swarm had it" {
+test "a branch that was removed is where the swarm had it" {
     provide { tests.under.Ground } { provide { std.sim.SimClockStore() } { std.r#test.with_temp_dir("swarm") { root =>
         let u = tests.under.there(root, tests.swarms.How {})?
         u.runs() {

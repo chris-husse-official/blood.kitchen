@@ -1,31 +1,55 @@
 /// The image that all tests with real Docker share.
 namespace tests.image_real
 
+test "what has no mark is as old as it is there" {
+    let now = 1000000 * 1000000000
+    let (day, younger) = (now - tests.real.DAY * 1000000000, now - (tests.real.DAY - 1) * 1000000000)
+    assert tests.real.is_old(.None, day, now) && !tests.real.is_old(.None, younger, now)
+    assert tests.real.is_old(.Some(day), younger, now) && !tests.real.is_old(.Some(younger), day, now)
+}
+
+priv fn sign(name: str) -> str needs { std.sys.Env } { std.path.join(tests.real.used(), name) }
+
+/// As the tests of another checkout do it, which have another HOME.
+priv fn marks_elsewhere(name: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.sys.Env.Overlay(tests.project.changed([("HOME", "/nowhere")])) } { tests.real.marks(name)? }
+}
+
 @tag("slow")
 @tag("docker")
 @timeout(ms: 300000)
 test "only images that no test has used for a day are removed" {
-    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables()) } {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
         std.r#test.with_temp_dir("images") { root =>
             sys.write(std.path.join(root, "Dockerfile"), std.bytes.of_str("FROM scratch\nCOPY Dockerfile /\n"))?
             let shared = tests.real.shared()?.name
             let id = std.text.to_hex(std.sys.Random.bytes(4)?)
-            let (old, recent) = ("swarm-cafe:old-$id", "swarm-cafe:recent-$id")
+            let (old, recent, elsewhere, without) = ("swarm-cafe:old-$id", "swarm-cafe:recent-$id", "swarm-cafe:elsewhere-$id", "swarm-cafe:without-$id")
+            // a Docker for the inside that nobody uses any more, and one that another checkout uses
+            let (gone, kept) = ("gone-$id", "kept-$id")
             defer {
-                let _ = tests.real.docker(["image", "rm", old.clone()])
-                let _ = tests.real.docker(["image", "rm", recent.clone()])
-                for name in [old.clone(), recent.clone()] { sys.remove_file(std.path.join(tests.real.used(), name)) ?? () }
+                for name in [old.clone(), recent.clone(), elsewhere.clone(), without.clone()] { let _ = tests.real.docker(["image", "rm", name.clone()]) }
+                for name in [gone.clone(), kept.clone()] { sys.remove(std.path.join(tests.real.engines(), name)) ?? () }
+                for name in [old.clone(), recent.clone(), elsewhere.clone(), gone.clone(), kept.clone()] { sys.remove_file(sign(name)) ?? () }
             }
-            for (name, age) in [(old.clone(), tests.real.DAY + 60), (recent.clone(), tests.real.DAY - 600)] {
-                assert tests.real.docker(["build", "--tag=$name", "--label=${run.docker.LABEL}=tests", root.clone()]).0 == 0
-                let sign = std.path.join(tests.real.used(), name)
-                sys.write(sign, [])?
-                let touched = sys.run(sys.Command { words: ["touch", "--date=@${std.sys.Clock.wall().ns / 1000000000 - age}", sign.clone()], variables: sys.all_variables() })?
+            for name in [old.clone(), recent.clone(), elsewhere.clone(), without.clone()] {
+                // an older checkout calls its own so
+                let whose = if name == without { "tests" } else { tests.real.of_all().swarm }
+                assert tests.real.docker(["build", "--tag=$name", "--label=${run.docker.LABEL}=$whose", root.clone()]).0 == 0
+            }
+            for name in [gone.clone(), kept.clone()] { sys.make_folders(std.path.join(tests.real.engines(), name))? }
+            let day = tests.real.DAY
+            for (name, age) in [(old.clone(), day + 60), (recent.clone(), day - 600), (elsewhere.clone(), day + 60), (gone.clone(), day + 60), (kept.clone(), day + 60)] {
+                tests.real.marks(name)?
+                let touched = sys.run(sys.Command { words: ["touch", "--date=@${std.sys.Clock.wall().ns / 1000000000 - age}", sign(name)], variables: sys.all_variables() })?
                 assert touched.code == 0
             }
+            for name in [elsewhere.clone(), kept.clone()] { marks_elsewhere(name)? }
             tests.real.remove_old()?
-            assert tests.real.docker(["image", "ls", "--quiet", old.clone()]).1 == "" && !sys.exists(std.path.join(tests.real.used(), old))
-            assert tests.real.docker(["image", "ls", "--quiet", recent.clone()]).1 != "" && tests.real.docker(["image", "ls", "--quiet", shared]).1 != ""
+            assert tests.real.docker(["image", "ls", "--quiet", old.clone()]).1 == "" && !sys.exists(sign(old))
+            for name in [recent.clone(), elsewhere.clone(), without.clone(), shared.clone()] { assert tests.real.docker(["image", "ls", "--quiet", name.clone()]).1 != "" }
+            assert !sys.exists(std.path.join(tests.real.engines(), gone)) && !sys.exists(sign(gone))
+            assert sys.exists(std.path.join(tests.real.engines(), kept))
         }?
     } }
 }

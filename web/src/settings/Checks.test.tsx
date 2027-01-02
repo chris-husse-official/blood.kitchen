@@ -43,6 +43,14 @@ test('a script that somebody else has changed is not overwritten, and what you w
   await waitFor(() => expect(sent()[1]).toEqual(['/api/script', { project: 'shop', name: 'check', text: 'theirs\nboth', seen: 'c2' }]))
 })
 
+test('what is wrong with the containers is said at the tools, or at its own row once they are open', async () => {
+  render(<Settings page={settings({ ...checks, containers: null }, { wrong: [{ at: 'tools.containers', why: "3 isn't true or false" }] })} />)
+  const place = () => screen.getByRole('alert').closest('.row')!.getAttribute('data-at')
+  expect(place()).toBe('tools')
+  await userEvent.click(button('Edit the tools'))
+  expect(place()).toBe('tools.containers')
+})
+
 test('an adopted repository has its own checks, so there is nothing to edit but the requirements', () => {
   render(<Settings page={settings({ ...checks, scripts: [], adopted: ['shop', 'api'] })} />)
   screen.getByText('shop and api have their own checks, in the repository.')

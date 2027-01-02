@@ -1,0 +1,126 @@
+/// The program inside as the first one of a container, with real Docker.
+namespace tests.nest_real
+
+/// What a container needs in which a suite starts containers itself.
+priv fn looser(profile: str) -> Vec<str> {
+    [
+        "--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--security-opt=seccomp=$profile"
+        "--security-opt=systempaths=unconfined", "--security-opt=writable-cgroups=true", "--device=/dev/net/tun"
+    ]
+}
+
+/// Only for these tests: on a machine with AppArmor, its profile for containers forbids to mount.
+priv fn unconfined() -> Vec<str> needs { tests.real.Docks } {
+    if tests.real.docker(["info", "--format={{.SecurityOptions}}"]).1.contains("name=apparmor") { ["--security-opt=apparmor=unconfined"] } else { [] }
+}
+
+/// Runs `inside` with these words as the root of a container with these options.
+priv fn inside_as_root(root: str, options: Vec<str>, words: Vec<str>) -> (i32, str) needs { tests.real.Docks } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    let program = std.path.join(root, "inside")
+    if !sys.exists(program) { sys.write_new(program, run.image.program()?, 0o755)? }
+    let all: Vec<str> = ["run", "--rm", "--user=0:0", "--read-only", "--tmpfs=/tmp:exec,mode=1777", "--tmpfs=/run:mode=1777", "--volume=$program:/opt/swarm/engine/inside:ro"]
+    all.append_cloned(options)
+    all.append_cloned([tests.real.shared()?.name.clone(), "/opt/swarm/engine/inside"])
+    all.append_cloned(words)
+    tests.real.docker(all)
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "what nesting needs is tried" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("nest") { root =>
+            let options = looser(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/run/nested.json"))
+            options.append_cloned(unconfined())
+            for user in ["1000", "100000"] { assert inside_as_root(root, options, ["nest", "--try", user.clone(), "100"])? == (0, "") }
+            let (code, said) = inside_as_root(root, ["--cap-drop=ALL", "--security-opt=no-new-privileges"], ["nest", "--try", "1000", "100"])?
+            assert code == 1
+            for what in ["user namespaces", "cgroups", "/dev/net/tun"] { assert said.lines().any({ line => line.starts_with(what) }) }
+        }?
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "files are given back, and no link is followed" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("own") { root =>
+            let (folder, outside) = (std.path.join(root, "folder"), std.path.join(root, "outside"))
+            for one in [folder.clone(), outside.clone(), std.path.join(folder, "mounted")] { sys.make_folders(one)? }
+            let makes = "cd \"$$1\" && touch \"$$2/roots\" \"$$2/others\" file && chown 100000:100000 \"$$2/others\" file && mkdir closed && touch closed/inner && chown -R 100033:100033 closed && chmod 700 closed && ln -s \"$$2/roots\" link && ln -s \"$$2\" away"
+            let both: Vec<str> = ["--volume=$folder:$folder", "--volume=$outside:$outside"]
+            let words: Vec<str> = ["run", "--rm", "--user=0:0"]
+            words.append_cloned(both)
+            words.append_cloned([tests.real.shared()?.name.clone(), "sh", "-c", makes, "sh", folder.clone(), outside.clone()])
+            assert tests.real.docker(words) == (0, "")
+            let (user, group) = sys.user_numbers()?
+            let options: Vec<str> = ["--cap-drop=ALL", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--network=none", "--security-opt=no-new-privileges"]
+            options.append_cloned(both)
+            options.push("--volume=$outside:$folder/mounted")
+            assert inside_as_root(root, options, ["own", "$user", "$group", folder.clone()])? == (0, "")
+            let names: Vec<str> = ["folder/file", "folder/closed", "folder/closed/inner", "folder/link", "folder/away", "outside/roots", "outside/others"]
+            assert tests.real.numbers_of("%u", root, names)? == ["$user", "$user", "$user", "$user", "$user", "0", "100000"]
+            // a folder that is only reached through a link isn't the one that was meant
+            let (code, said) = inside_as_root(root, options, ["own", "$user", "$group", std.path.join(folder, "away")])?
+            assert code == 1 && said.contains("could be given back")
+            assert tests.real.numbers_of("%u", root, ["outside/others"])? == ["100000"]
+        }?
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "an engine that never answers is given up once its time is over" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("nest") { root =>
+            let options = looser(std.path.join(tests.outside.setting("SWARM_TEST_ROOT"), "src/run/nested.json"))
+            options.append_cloned(unconfined())
+            let programs: Vec<(str, str)> = [
+                ("slirp4netns", "for one; do case $$one in --ready-fd=*) printf 1 > /proc/self/fd/$${one#*=} ;; esac; done; exec sleep 200")
+                ("dockerd", "echo it hangs; exec sleep 200")
+                ("docker", "exec sleep 200")
+            ]
+            for (name, does) in programs {
+                let file = std.path.join(root, name)
+                sys.write_new(file, sys.bytes_of("#!/bin/sh\n$does\n"), 0o755)?
+                options.push("--volume=$file:/opt/swarm/engine/$name:ro")
+            }
+            let start = std.sys.Clock.now()
+            let (code, said) = inside_as_root(root, options, ["nest", "--patience", "2", "1000", "100", "998", "/tmp/store", "/tmp", "true"])?
+            let seconds = (std.sys.Clock.now() - start) / 1000000000
+            assert (code, said.trim().clone()) == (1, "Docker didn't answer after 2 seconds. It said:\nit hangs")
+            assert seconds >= 2 && seconds < 17
+        }?
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 300000)
+test "folders are given back however deep they are" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("own") { root =>
+            let folder = std.path.join(root, "folder")
+            sys.make_folders(folder)?
+            let (user, group) = sys.user_numbers()?
+            let makes = "cd \"$$1\" && i=0 && while [ $$i -lt 400 ]; do mkdir d && cd -P d && i=$$((i + 1)) || exit 1; done && touch last"
+            let words: Vec<str> = ["run", "--rm", "--user=0:0", "--volume=$folder:$folder", tests.real.shared()?.name.clone(), "sh", "-c", makes, "sh", folder.clone()]
+            assert tests.real.docker(words) == (0, "")
+            // each level has two files open, and only the soft limit is lower than that
+            let options: Vec<str> = ["--cap-drop=ALL", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--ulimit=nofile=256:4096", "--volume=$folder:$folder"]
+            assert inside_as_root(root, options, ["own", "$user", "$group", folder.clone()])? == (0, "")
+            let last = folder.clone()
+            for _ in 0..400 { last = "$last/d" }
+            assert owner("$last/last")? == "$user"
+        }?
+    } }
+}
+
+/// The number of the user whose it is. Of a link, its own.
+priv fn owner(path: str) -> str needs { tests.real.Docks } fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+    let done = sys.run(sys.Command { words: ["stat", "--format=%u", path.clone()], variables: sys.all_variables() })?
+    done.said().trim().clone()
+}

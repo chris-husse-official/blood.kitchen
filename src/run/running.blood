@@ -4,6 +4,8 @@ namespace run
 /// Where a job is, for whoever ends it.
 pub enum Where {
     In(Container)
+    /// In one that is only there for it. Whose that is has to be known to give files back.
+    Alone(Container, Alone, Whose)
     /// On this machine itself: `run.machine`. All that it started has this mark.
     Here(str)
 }
@@ -40,6 +42,13 @@ pub fn started(words: Vec<str>, variables: Vec<(str, str)>, folder: str, place: 
     }
     Running.of(move sys.Processes.start(sys.Command { input: .Open, ..c })?, place, job)
 }
+
+/// A job that is over. Below 0, the code is the signal that ended it.
+///
+/// `left`: what couldn't be given back or removed after it, a line each. Nobody else says it, so whoever hears the job has to
+/// write it where its output goes.
+@derive(Eq, Show)
+pub struct Over { pub code: i32, pub left: Vec<str> }
 
 const LOOK_MS: i64 = 20 // between two looks at whether there is more in the file
 const PIECE: u64 = 65536
@@ -103,8 +112,8 @@ pub fn Running.ends_input(mut r: Running) needs { sys.Linux } { r.its.ends_input
 
 pub fn Running.runs(r: Running) -> bool needs { sys.Linux } { r.its.runs() }
 
-/// Ends it now, and gives back its exit code. Below 0: the signal that ended it.
-pub fn Running.kill(move r: Running) -> i32 needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
+/// Ends it now.
+pub fn Running.kill(move r: Running) -> Over needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
     let Running { its, place, job, .. } = move r
     let until = std.sys.Clock.now() + ENDING * SECOND
     ends(place, job)
@@ -112,8 +121,7 @@ pub fn Running.kill(move r: Running) -> i32 needs { Docker, sys.Linux, std.sys.F
         if !waits_for_end(its, AGAIN_MS) { ends(place, job) }
     }
     let code = if its.runs() { its.kill().code } else { its.done().code }
-    ends(place, job)
-    code
+    Over { code, left: is_over(place, job) }
 }
 
 priv fn waits_for_end(its: sys.Running, ms: i64) -> bool needs { sys.Linux, std.sys.Clock } {
@@ -125,22 +133,41 @@ priv fn waits_for_end(its: sys.Running, ms: i64) -> bool needs { sys.Linux, std.
     !its.runs()
 }
 
-/// Its exit code, once it has ended by itself. What it left behind is ended too.
-pub fn Running.ended(move r: Running) -> i32 needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
+/// Once it has ended by itself. What it left behind is ended too.
+pub fn Running.ended(move r: Running) -> Over needs { Docker, sys.Linux, std.sys.Fs, std.sys.Clock } {
     let Running { its, place, job, .. } = move r
     if !its.runs() { ends(place, job) } // else its output wouldn't end
     let code = its.done().code
-    ends(place, job)
-    code
+    Over { code, left: is_over(place, job) }
 }
 
 priv fn ends(place: Where, job: str) needs { Docker, sys.Linux, std.sys.Fs } {
     match place {
         .In(container) => Docker.end(container, job)
+        .Alone(container, _, _) => Docker.stop(container)
         .Here(mark) => {
             let _ = run.machine.end_marked(mark, false)
         }
     }
+}
+
+/// The last time. Nothing of the job runs any more. Gives back `Over.left`.
+priv fn is_over(place: Where, job: str) -> Vec<str> needs { Docker, sys.Linux, std.sys.Fs } {
+    ends(place, job)
+    let .Alone(container, how, whose) = place else { return [] }
+    let left: Vec<str> = []
+    if how.store.is_some() {
+        try {
+            Docker.give_back(whose, how.gives_back)?
+            if how.note is .Some(note) { sys.remove_file(note)? }
+        } catch {
+            ContainersFailed { why } => for line in "Not everything could be given back: $why".lines() { left.push(line.clone()) }
+            std.sys.IoError { path, kind } => left.push("$path couldn't be removed: $kind")
+        }
+        Docker.stop(container) // its folders, in which there was something that couldn't be removed before
+    }
+    if sys.exists(container.folder) { left.push("${container.folder} couldn't be removed") }
+    left
 }
 
 // ---- lines ----------------------------------------------------------------------------------------------------------

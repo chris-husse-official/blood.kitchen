@@ -64,6 +64,8 @@ describe('every setting has a field', () => {
     'protected': [async () => { opened(general); await types('Protected files', 'a/**\n\n b.md ') }, ['protected'], ['a/**', 'b.md']],
     'approval': [async () => { opened(general); await click('switch', 'Your approval') }, ['approval'], 'owner'],
     'where': [async () => { opened(general); await selects('Whole suite', 'project') }, ['where'], 'project'],
+    'suite_in_container': [async () => { opened(general); await click('switch', 'Whole suite in a container') }, ['suite_in_container'], false],
+    'devices': [async () => { opened(general); await types('Devices', ' /dev/kvm\n\n/dev/dri ') }, ['devices'], ['/dev/kvm', '/dev/dri']],
     'transitions': [async () => { opened(team); await more(); await selects('Yes or no', 'Opus · low') }, ['transitions'], 'opus low'],
     'default_provider': [async () => { opened({ ...team, offered: [...team.offered, { name: 'other', models: ['one'], efforts: [] }] }); await more(); await selects('Provider', 'Other') }, ['default_provider'], 'other'],
     'providers': [async () => { opened(team); await more(); await selects('Medium of Claude', 'Opus · low') }, ['providers', 'claude', 'difficulties', 'medium'], 'opus low'],
@@ -79,6 +81,7 @@ describe('every setting has a field', () => {
     'tools.base': [async () => { await tools(); await types('Image', 'debian:trixie') }, ['tools', 'base'], 'debian:trixie'],
     'tools.setup': [async () => { await tools(); await types('Installed on top', 'one\ntwo') }, ['tools', 'setup'], ['one', 'two']],
     'tools.caches': [async () => { await tools(); await userEvent.type(field('Variable or path'), '/nix'); await userEvent.type(field('Folder'), 'nix'); await userEvent.click(within(row('tools.caches./nix')).getByRole('button', { name: 'Add' })) }, ['tools', 'caches', '/nix'], 'nix'],
+    'tools.containers': [async () => { await tools(); await click('switch', 'Starts containers') }, ['tools', 'containers'], true],
   }
 
   test.each(Object.entries(FIELDS))('%s', async (name, [does, path, value]) => {

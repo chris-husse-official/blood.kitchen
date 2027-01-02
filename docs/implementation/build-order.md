@@ -30,7 +30,7 @@ You add `https://github.com/swarm-cafe/swarm.cafe` with its branch `main` on the
 next steps. An agent finds out how it's checked. These files say the same, and can take the place of what it finds. They are in the
 folder `settings/swarm-cafe/` of a namespace.
 
-In `project.yaml`, beside what is there after the import:
+In `project.yaml`, beside what is there after the import. Only you can set the last line:
 
 ```yaml
 repositories:
@@ -38,6 +38,7 @@ repositories:
     address: https://github.com/swarm-cafe/swarm.cafe
     branch: main
 protected: [docs/design/**]
+suite_in_container: false
 ```
 
 `gates/check`:
@@ -92,7 +93,9 @@ tools:
 - **Still open: this repository's own check can't run in an agent's container yet.** The gates start on a network of their own
   without the internet ([Testing](../architecture/testing.md#3-what-a-test-may-use)), and Docker refuses that in a container. It
   has to be decided before the swarm builds this repository.
-- The whole suite runs on the machine itself, so that needs what [Testing](../architecture/testing.md) names. It brings
+- **This project takes the exception:** you set `suite_in_container: false` in `project.yaml`, and its whole suite runs on the
+  machine itself. Its tests start suites that start containers, and in the container of a suite that would be one level too deep:
+  it was tried, and is refused. So the machine needs what [Testing](../architecture/testing.md) names. The suite brings
   `passed.lock` up to date, so its first run on an epic changes a file and counts as failed. The CI agent runs it once more and
   hands in the new `passed.lock` as a small fix. The run after that changes nothing, and passes.
 - For a task that asks for CI, a run that only changes `passed.lock` has passed. The change is left out, and the file comes with

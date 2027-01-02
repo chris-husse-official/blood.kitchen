@@ -35,7 +35,7 @@ test('the time goes on while nothing arrives', () => {
 
 test('its question comes with a box for your answer', () => {
   render(<Importing page={asks} names={names} box={box} />)
-  expect(screen.getByRole('article').textContent).toContain('ffmpeg')
+  expect(screen.getByRole('article').textContent).toContain('The device /dev/kvm, for the Android emulator')
   expect(screen.getByRole('textbox', { name: 'Your answer' })).toBeTruthy()
   expect(screen.queryByText(/You can close this page/)).toBeNull()
 })

@@ -1,0 +1,356 @@
+/// The whole suite in its container, as `run.suite` starts it, with real Docker. What the larger suites do is in
+/// src/tests/stand/nested.
+namespace tests.suite_real
+
+const BUSYBOX: str = tests.real.BUSYBOX
+/// The Docker inside can't download it. What is loaded once stays in the store.
+const LOADS: str = "docker load --quiet --input images.tar > /dev/null"
+const PATTERN: str = "/proc/sys/kernel/core_pattern" // whoever can write it is the machine's root
+/// Opens it for writing and closes it again. It writes nothing.
+const OPENS: str = "if=/dev/null of=$PATTERN conv=notrunc count=0"
+/// ns until nothing of a killed suite is left. The swarm itself waits for nothing there: it's all Docker, which removes the
+/// container, makes the empty image the first time, and starts a container that gives the files back. Alone that took 3.5 s,
+/// but 12.4 s beside the many other tests of `verify`.
+const SOON: u64 = 30000000000
+const NESTED: str = "src/tests/stand/nested"
+
+/// A project, and how many runs of its suite there were.
+struct There { s: run.suite.Suite, whose: run.Whose, tools: projects.settings.Tools, image: run.Image, number: i64 }
+
+/// In a namespace of its own, without an epic. Both kinds of container have the same image, and only differ in how they are
+/// started. `containers`: the suite starts some itself, and gets the archive for `LOADS`. `lines`: also in `project.yaml`.
+/// `There.over` is its end.
+priv fn there(root: str, containers: bool, lines: str = "") -> There needs { tests.real.Docks, std.r#test.Asserts } fails {
+    run.BuildFailed
+    run.ContainersFailed
+    std.sys.IoError
+    sys.BadName
+    projects.settings.Wrong
+} {
+    tests.real.forget_ended()
+    let whose = tests.real.own()
+    let home = sys.Home.new("$root/${whose.swarm}", whose.swarm)?.project("shop")
+    for folder in [home.ci_worktree(), home.repo()] { sys.make_folders(folder)? }
+    let settings = tests.settings.made_of("repositories: [{name: shop, address: 'https://github.com/acme/shop'}]\n$lines", "", "")?
+    let s = run.suite.of(home, settings, run.machine.Machine { folder: "$root/jobs", base: sys.all_variables() })
+    if containers { tests.real.puts(BUSYBOX, std.path.join(home.ci_worktree(), "images.tar"))? }
+    There { s, whose, tools: projects.settings.Tools { containers, ..tests.real.for_suites()? }, image: tests.real.of_suites()?, number: 0 }
+}
+
+/// Also after a failure: nobody else could remove what belongs to others.
+priv fn There.over(t: There) needs { tests.real.Docks } {
+    let _ = try run.suite.takes_back(t.s.home, t.whose)
+    let _ = try run.suite.remove_store(t.s.home, t.whose)
+    tests.real.forget(t.whose)
+}
+
+priv fn There.at(t: There, name: str) -> str { std.path.join(t.s.home.ci_worktree(), name) }
+
+priv fn There.starts(mut t: There, command: str) -> run.Running needs { tests.real.Docks } fails { run.BuildFailed, run.ContainersFailed } {
+    t.number += 1
+    let job = run.Job { name: "verify-${t.number}", command: ["sh", "-c", command.clone()], folder: t.s.home.ci_worktree(), says: .Channel }
+    let its = t.s.start(t.tools, .Some(t.image.clone()), job)?
+    its.ends_input()
+    its
+}
+
+/// Until it has ended by itself.
+priv fn There.ran(mut t: There, command: str) -> tests.real.Ended needs { tests.real.Docks } fails { run.BuildFailed, run.ContainersFailed } { heard(move t.starts(command)?) }
+
+priv fn heard(move its: run.Running) -> tests.real.Ended needs { tests.real.Docks } {
+    let lines: Vec<str> = []
+    while its.line(180000) is .Line(line) { lines.push(sys.text_of(line)) }
+    let over = its.ended()
+    assert over.left.is_empty()
+    tests.real.Ended { code: over.code, lines }
+}
+
+/// Each on its own, one after the other in one run, since each start of a container takes seconds.
+priv fn There.tries(mut t: There, commands: Vec<str>) -> Vec<tests.real.Ended> needs { tests.real.Docks, std.r#test.Asserts } fails { run.BuildFailed, run.ContainersFailed } {
+    let ends = "ended with "
+    let all: Vec<tests.real.Ended> = []
+    let lines: Vec<str> = []
+    for line in passed(t.ran(std.text.join(["( $one ) 2>&1; echo \"$ends$$?\"" for one in commands], "\n"))?).lines() {
+        if line.starts_with(ends) {
+            all.push(tests.real.Ended { code: std.num.parse_i32(line[ends.len()..line.len()]) ?? -1, lines: lines.clone() })
+            lines = []
+        } else { lines.push(line.clone()) }
+    }
+    assert all.len() == commands.len()
+    all
+}
+
+/// It has passed, else its output is what the test fails with.
+priv fn passed(its: tests.real.Ended) -> str needs { std.r#test.Asserts } {
+    let all = std.text.join(its.lines, "\n")
+    std.test.assert_eq_str("how it ended", if its.code == 0 { "" } else { "exit code ${its.code}\n$all" }, "")
+    all
+}
+
+priv fn refused(its: tests.real.Ended, why: str) needs { std.r#test.Asserts } {
+    let all = std.text.join(its.lines, "\n")
+    std.test.assert_eq_str("no $why", if its.code != 0 && all.contains(why) { "" } else { "exit code ${its.code}\n$all" }, "")
+}
+
+/// What is in this folder of src/tests/stand.
+priv fn There.gets(t: There, names: Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for name in names { sys.write(t.at(name), std.bytes.of_str(tests.outside.file("$NESTED/$name")?))? }
+}
+
+/// A suite of these files that starts containers itself, or has a browser with its own sandbox. What it says in the end.
+priv fn nests(files: Vec<str>, command: str, says: str) needs { tests.real.Docks, std.r#test.Asserts } fails {
+    run.BuildFailed
+    run.ContainersFailed
+    std.sys.IoError
+    sys.BadName
+    projects.settings.Wrong
+    std.Malformed
+} {
+    std.r#test.with_temp_dir("suite") { root =>
+        let t = there(root, true)?
+        defer t.over()
+        t.gets(files)?
+        tests.real.puts(tests.real.RYUK, t.at("ryuk.tar"))?
+        assert passed(t.ran(command)?).ends_with(says)
+    }?
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "a suite with compose" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } { nests(["compose.yaml", "Dockerfile", "compose.sh"], "$LOADS && sh compose.sh", "served\nbuilt\nserved")? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "a suite with testcontainers" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } { nests(["containers.py"], "$LOADS && docker load --input ryuk.tar && /opt/python/bin/python containers.py", "answered")? } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "a suite with a browser in its own sandbox" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } { nests(["browser.sh"], "sh browser.sh", "drawn 42")? } }
+}
+
+/// The container is what keeps it in then.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "a browser without a sandbox of its own runs in the strict container" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let t = there(root, false)?
+            defer t.over()
+            t.gets(["browser.sh"])?
+            assert passed(t.ran("sh browser.sh --no-sandbox")?).ends_with("drawn 42")
+            refused(t.ran("sh browser.sh")?, "No usable sandbox")
+        }?
+    } }
+}
+
+/// Each says what it serves, so that neither can have got the other one's.
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "two suites with the same ports and names" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let one = there(root, true)?
+            defer one.over()
+            let other = there(root, true)?
+            defer other.over()
+            let serves = "set -e; $LOADS; mkdir www; echo WHO > www/index.html; docker run --detach --name same-name --publish 5432:80 --volume \"$$PWD/www:/www\" $BUSYBOX httpd -f -p 80 -h /www
+touch up; while [ ! -e go ]; do sleep 0.1; done
+curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:5432/; docker ps --format '{{.Names}}'"
+            let first = one.starts(serves.replace("WHO", "one"))?
+            let second = other.starts(serves.replace("WHO", "other")) catch { e => {
+                let _ = first.kill()
+                fail e
+            } }
+            let both = tests.real.until({ => sys.exists(one.at("up")) && sys.exists(other.at("up")) })
+            for t in [one.clone(), other.clone()] { sys.write(t.at("go"), []) ?? () }
+            let (its, others) = (passed(heard(move first)), passed(heard(move second)))
+            assert both && its.ends_with("\none\nsame-name") && others.ends_with("\nother\nsame-name")
+        }?
+    } }
+}
+
+/// What the starter finds in the store before it removes anything: all but images, and the images.
+priv fn There.kept(t: There, root: str, when: str) -> (Vec<str>, Vec<str>) needs { tests.real.Docks, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let (engine, store, seen) = (tests.real.engine(), t.s.home.store(), "$root/$when")
+    sys.make_folders(seen)?
+    sys.write_new("$root/$when-looks", std.bytes.of_str(tests.outside.file("$NESTED/looks.sh")?), 0o755)?
+    let (its, how) = (numbers()?, run.Alone { store: .Some(store.clone()) })
+    let words: Vec<str> = ["run", "--rm", "--label=${run.docker.LABEL}=${t.whose.swarm}", "--tmpfs=/tmp:exec,mode=1777", "--tmpfs=/run:mode=1777"]
+    words.append_cloned(run.nested.words(how, its, [], has_apparmor(), engine))
+    words.append_cloned(["--volume=$store:$store", "--volume=$seen:/seen", "--volume=$engine:${run.nested.ENGINE}:ro"])
+    words.append_cloned(["--volume=$root/$when-looks:${run.nested.ENGINE}/docker:ro", "--volume=$engine/docker:/opt/swarm/docker:ro", t.image.name.clone()])
+    words.append_cloned(run.nested.starter(how, its, [], []))
+    words.push("true")
+    assert tests.real.docker(words) == (0, "")
+    (sys.read_text("$seen/others")?.lines(), sys.read_text("$seen/images")?.lines())
+}
+
+priv fn numbers() -> (u32, u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (user, group) = sys.user_numbers()?
+    (user.to_u32(), group.to_u32())
+}
+
+priv fn has_apparmor() -> bool needs { tests.real.Docks } { tests.real.docker(["info", "--format={{.SecurityOptions}}"]).1.contains("name=apparmor") }
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "[R8.5-4] images stay, and nothing else" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let t = there(root, true)?
+            defer t.over()
+            let leaves = "set -e; docker network create its; docker volume create its; docker run --detach --name its --network its --volume its:/its --volume /another $BUSYBOX sleep 1000"
+            assert passed(t.ran("! docker run --pull=never --rm $BUSYBOX true && $LOADS && $leaves")?).contains("No such image")
+            sys.remove_file(t.at("images.tar"))?
+            assert tests.real.containers_of(t.whose.swarm).is_empty() && (sys.names_in(t.s.home.agents()) ?? []).is_empty()
+            // Docker says this before it pulls one, which fails here
+            assert !passed(t.ran(leaves)?).contains("Unable to find image")
+            let (others, images) = t.kept(root, "ended")?
+            assert others == ["bridge", "host", "none"] && images == ["busybox"]
+            // one that was killed leaves them for the next start, so they would have been seen
+            let its = t.starts("$leaves; echo begun; sleep 1000")?
+            while its.line(180000) is .Line(line) { if sys.text_of(line) == "begun" { break } }
+            let _ = its.kill()
+            let (others, _) = t.kept(root, "killed")?
+            assert others.contains("its") && others.len() == 7
+        }?
+    } }
+}
+
+/// The command lines on this machine that have this in them.
+priv fn running_with(text: str) -> Vec<str> needs { std.sys.Fs, sys.Linux } {
+    let all = [(sys.read_text("/proc/$name/cmdline") ?? "").replace("\0", " ") for name in sys.names_in("/proc") ?? [] if (std.num.parse_i64(name) ?? 0) > 0]
+    all.filter { one => one.contains(text) }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "[R8.5-4] a killed suite leaves nothing" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let t = there(root, true)?
+            defer t.over()
+            let store = t.s.home.store()
+            let writes = "i=0; while :; do i=$$((i + 1)); mkdir -m 700 /its/$$i; echo $$i > /its/$$i/file; done"
+            let its = t.starts("$LOADS; mkdir -m 777 its; docker run --volume \"$$PWD/its:/its\" --user 33 $BUSYBOX sh -c '$writes'")?
+            let has_written = tests.real.until({ => sys.exists(t.at("its/20")) })
+            let (runs, others) = (running_with(store), tests.real.others_in(t.s.home.ci_worktree()) ?? "")
+            let begun = std.sys.Clock.now()
+            let left = its.kill().left
+            let took = std.sys.Clock.now() - begun
+            assert has_written && !runs.is_empty() && !others.is_empty() && left.is_empty()
+            assert tests.real.containers_of(t.whose.swarm).is_empty() && running_with(store).is_empty() && took < SOON
+            assert tests.real.others_in(t.s.home.ci_worktree())? == ""
+            assert passed(t.ran("rm -r its; docker ps --all --quiet; docker run --rm $BUSYBOX echo again")?) == "again"
+        }?
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "a suite sees only what it was given" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let secret = "$root/secret"
+            sys.write(secret, std.bytes.of_str("yours\n"))?
+            for containers in [false, true] {
+                let t = there(root, containers)?
+                defer t.over()
+                let commands: Vec<str> = ["cat $secret", "exec 3<>/dev/net/tun"]
+                if containers {
+                    commands.append_cloned([
+                        // its own Docker, which has none of the machine's containers. One of them is the suite's
+                        "$LOADS && docker ps --all --quiet"
+                        "docker run --rm --volume /:/all $BUSYBOX cat /all$secret"
+                        // that takes away what is in the place of the device
+                        "docker run --rm --cap-add SYS_ADMIN --cap-add MKNOD --security-opt seccomp=unconfined --volume /dev:/its $BUSYBOX sh -c 'umount /its/net/tun && echo uncovered; exec 3<>/its/net/tun'"
+                    ])
+                } else { commands.push("ls /var/run/docker.sock") }
+                let tried = t.tries(commands)?
+                refused(tried[0], "No such file or directory")
+                refused(tried[1], if containers { "Permission denied" } else { "nonexistent" })
+                if !containers {
+                    refused(tried[2], "No such file or directory")
+                    continue
+                }
+                assert passed(tried[2]) == ""
+                refused(tried[3], "No such file or directory")
+                refused(tried[4], "uncovered")
+                refused(tried[4], "ermission denied")
+            }
+        }?
+    } }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "no program in the image becomes the machine's root" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let t = there(root, true)?
+            defer t.over()
+            // without the starter it would, or this shows nothing
+            let (its, engine) = (numbers()?, tests.real.engine())
+            let words: Vec<str> = ["run", "--rm", "--label=${run.docker.LABEL}=${t.whose.swarm}"]
+            words.append_cloned(run.nested.words(run.Alone { store: .Some("") }, its, [], has_apparmor(), engine))
+            words.append_cloned(["--user=${its.0}:${its.1}", t.image.name.clone(), "sh", "-c", "roots-dd $OPENS"])
+            assert tests.real.docker(words).0 == 0
+            let tried = t.tries(["roots-dd $OPENS", "$LOADS && docker run --rm --security-opt systempaths=unconfined $BUSYBOX dd $OPENS"])?
+            for one in tried { refused(one, "Permission denied") }
+        }?
+    } }
+}
+
+/// Docker gets the group of a device as it is. In the gate, the swarm sees `seen` in its place, as of everything that isn't
+/// yours (src/tools/alone.pl).
+priv layer WithGroup(seen: str, real: str): sys.Processes needs { sys.Processes } {
+    fn start(c: sys.Command) -> sys.Running fails { sys.NotStarted } {
+        let words = c.words.clone()
+        for i in 0..words.len() {
+            if words[i] == "--group-add=$seen" { words[i] = "--group-add=$real" }
+            // nest <user> <group> <groups>
+            if i >= 3 && words[i - 3] == "nest" && words[i] == seen { words[i] = real.clone() }
+        }
+        sys.Processes.start(sys.Command { words, ..c.clone() })?
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 600000)
+test "a device of a group" {
+    provide { std.sys.Host, sys.Machine } {
+        if !sys.exists("/dev/kvm") {
+            std.sys.Stdio.eprintln("skipped: this machine has no /dev/kvm")
+            return
+        }
+        let group = provide { run.docker.Real(sys.all_variables(), tests.real.home()) } { tests.real.numbers_of("%g", "/dev", ["kvm"])?[0].clone() }
+        provide { WithGroup("${sys.group_of("/dev/kvm") ?? 0}", group) } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } { std.r#test.with_temp_dir("suite") { root =>
+            let opens = "id -G; exec 3<>/dev/kvm"
+            for containers in [false, true] {
+                let with = there(root, containers, "devices: [/dev/kvm]")?
+                defer with.over()
+                assert passed(with.ran(opens)?).split(" ").any({ one => one == group })
+                let without = there(root, containers)?
+                defer without.over()
+                let its = without.ran(opens)?
+                refused(its, "/dev/kvm")
+                assert !its.lines[0].split(" ").any({ one => one == group })
+            }
+        }? } }
+    }
+}

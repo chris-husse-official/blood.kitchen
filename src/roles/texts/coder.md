@@ -8,9 +8,9 @@ belong to others, except for `../gates`: where that is there, it has what check 
 Build exactly what the task says. Every rule that is listed with it needs a test that fails when the rule is broken. Run
 the tests you need one by one while you work, and the whole check at the end.
 
-- Fix all findings that are listed. When one names tests, run those too: check may not have them. If one can only run on
-  the machine, leave it out, it runs before the epic is merged. When a finding asks for a fast check that would have
-  caught the problem, add it.
+- Fix all findings that are listed. When one names tests, run those too: check may not have them. If one can only run
+  with the whole suite, leave it out, it runs before the epic is merged. When a finding asks for a fast check that would
+  have caught the problem, add it.
 - When the plan says that check fails already, make it pass again. Don't change a test for that, unless the plan says so
   or its rule has changed.
 - Never make an existing test weaker, skip it or remove it only so that it passes. When one has to change, say why in

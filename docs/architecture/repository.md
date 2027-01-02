@@ -140,7 +140,12 @@ worktrees/12/
 - For a tool that only works at one path, such as Nix at `/nix`, the settings can give that path instead. The folder is
   still kept on the machine, and mounted there in the container. The swarm refuses a path that would hide its own files or
   something the container needs, such as `/usr` or `/tmp`.
-- The CI agent's container gets CI's worktree and its package folders instead, and none of the others.
+- The CI agent's container gets CI's worktree and its package folders instead, and none of the others. So does the container
+  of the whole suite. Neither can write in the central copies.
+- Containers that a suite starts write files in CI's worktree that belong to other users. They are given back to you before Git
+  is used there again, also at the next start after a kill. When that fails, nothing is checked out there, and the reason is said.
+- When the epic's branch was moved with Git all the same, which only a suite on the machine itself can do, plain code puts it
+  back.
 
 ## 4. Branches
 

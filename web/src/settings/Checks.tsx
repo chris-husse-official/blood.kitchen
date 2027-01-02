@@ -2,7 +2,7 @@ import { useContext, useState } from 'react'
 import { setScript } from '../app/api'
 import type { ChecksShown, ScriptShown } from '../data'
 import { Button } from '../parts/Button'
-import { Count, Lines, More, Row, Section, Text } from './Field'
+import { Count, Lines, More, Row, Section, Text, Toggle } from './Field'
 import { nameOf, ThePage } from './saves'
 
 const SCRIPTS = { check: ['Check', 'After every change'], verify: ['Whole suite', 'Before an epic is merged'], requirements: ['Requirements', 'What has to be observed when something is merged or released'] } as const
@@ -22,7 +22,7 @@ export function Checks({ shown, project }: { shown: ChecksShown, project: string
     {adopted.length > 0 && <p className="none">{names(adopted)} {adopted.length === 1 ? 'has its' : 'have their'} own checks, in the repository.</p>}
     {!own && <Section>
       {scripts.map(one => <Script key={one.name} its={one} project={project} />)}
-      <Row at="tools" except={open ? ['base', 'setup', 'caches'] : []} title="Tools" about={`From ${shown.base ?? 'no image'}`} below={open && (
+      <Row at="tools" except={open ? ['base', 'setup', 'caches', 'containers'] : []} title="Tools" about={`From ${shown.base ?? 'no image'}`} below={open && (
         <div className="inside">
           <Row at="tools.base" title="Image" about="Debian or Ubuntu, with the project's tools"><Text label="Image" value={shown.base} onSave={its => set(['tools', 'base'], its)} /></Row>
           <Row at="tools.setup" title="Installed on top" about="Shell lines, run as root when the image is built"><Lines label="Installed on top" value={shown.setup} placeholder="apt-get install -y just" onSave={its => set(['tools', 'setup'], its)} /></Row>
@@ -33,6 +33,9 @@ export function Checks({ shown, project }: { shown: ChecksShown, project: string
             </Row>
           ))}
           <NewCache there={caches.map(({ variable }) => variable)} />
+          <Row at="tools.containers" title="Starts containers" about="The whole suite starts some itself, such as with Docker Compose">
+            <Toggle label="Starts containers" value={shown.containers === true} onSave={its => set(['tools', 'containers'], its)} />
+          </Row>
         </div>
       )}>
         <button type="button" className="button plain" aria-expanded={open} aria-label="Edit the tools" onClick={() => setOpen(!open)}>{open ? 'Close' : 'Edit'}</button>

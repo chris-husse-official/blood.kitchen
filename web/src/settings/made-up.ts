@@ -23,7 +23,7 @@ export const archived: ArchivedShown = {
     { name: 'trial', since: '2025-11-02T10:30:00Z', state: 'deleting', why: null },
   ],
 }
-export const general: GeneralShown = { name: 'general', approval: 'none', where: 'machine', protected: ['docs/design/**'], has_adopted: true, author_name: null, author_address: null, branch_prefix: 'swarm/', archives: false }
+export const general: GeneralShown = { name: 'general', approval: 'none', where: 'machine', suite_in_container: true, devices: [], protected: ['docs/design/**'], has_adopted: true, author_name: null, author_address: null, branch_prefix: 'swarm/', archives: false }
 
 const employee = (name: string, role: string, difficulty: string) => ({ name, role, difficulty, provider: null, model: null, personality: '' })
 export const team: TeamShown = {
@@ -57,7 +57,7 @@ export const checks: ChecksShown = {
     { name: 'check', text: 'cd shop\nnpm run lint\nnpm test\n', seen: 'c1', wrong: null, later: false },
     { name: 'verify', text: 'cd shop\nnpm run test:all\n', seen: 'v1', wrong: null, later: true },
   ],
-  check_minutes: 10, verify_minutes: 30, base: 'node:24-trixie', setup: ['apt-get install -y just'], caches: [{ variable: 'npm_config_cache', folder: 'npm' }],
+  check_minutes: 10, verify_minutes: 30, base: 'node:24-trixie', setup: ['apt-get install -y just'], caches: [{ variable: 'npm_config_cache', folder: 'npm' }], containers: false,
 }
 
 const TITLES: Record<SettingsShown['name'], string> = {

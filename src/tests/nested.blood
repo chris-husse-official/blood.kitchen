@@ -1,0 +1,80 @@
+/// The options of a container that is only there for one job.
+namespace tests.nested
+
+const USER: (u32, u32) = (1000, 100)
+
+priv fn strict() -> run.Alone { run.Alone {} }
+
+priv fn with_store() -> run.Alone { run.Alone { store: .Some("/the/store"), gives_back: ["/the/worktree"] } }
+
+priv fn sorted(words: Vec<str>) -> Vec<str> {
+    let all = words.clone()
+    all.sort()
+    all
+}
+
+test "a suite without containers of its own gets the strict options" {
+    let all = run.nested.words(strict(), USER, [], false, "/e")
+    for one in ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only", "--user=1000:100"] { assert all.contains(one) }
+    for one in run.docker.SAFE { assert all.contains(one) }
+    for part in ["--cap-add", "--device", "seccomp", "systempaths", "apparmor", "writable-cgroups", "--group-add"] { assert !all.any({ one => one.contains(part) }) }
+    assert run.nested.words(strict(), USER, [], true, "/e") == all
+    assert run.nested.starter(strict(), USER, [], ["/the/worktree"]).is_empty()
+}
+
+test "what nesting needs, and nothing more" {
+    let needed: Vec<str> = [
+        "--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--security-opt=seccomp=/e/nested.json"
+        "--security-opt=systempaths=unconfined", "--security-opt=writable-cgroups=true", "--device=/dev/net/tun", "--read-only", "--pull=never", "--user=0:0"
+    ]
+    assert sorted(run.nested.words(with_store(), USER, [], false, "/e")) == sorted(needed)
+    needed.push("--security-opt=apparmor=unconfined")
+    assert sorted(run.nested.words(with_store(), USER, [], true, "/e")) == sorted(needed)
+}
+
+test "a device brings its own group and no other" {
+    let all = run.nested.words(run.Alone { devices: ["/dev/kvm"] }, USER, [998], false, "/e")
+    assert all.contains("--device=/dev/kvm") && all.filter({ one => one.starts_with("--group-add") }) == ["--group-add=998"]
+    // root's own group is never passed on
+    assert !run.nested.words(run.Alone { devices: ["/dev/null"] }, USER, [0], false, "/e").any({ one => one.starts_with("--group-add") })
+    let nesting = run.Alone { devices: ["/dev/kvm"], ..with_store() }
+    let looser = run.nested.words(nesting, USER, [998], false, "/e")
+    assert looser.contains("--device=/dev/kvm") && !looser.any({ one => one.starts_with("--group-add") })
+    assert run.nested.starter(nesting, USER, [998], ["/the/worktree", "/its/cache"]) == ["/opt/swarm/engine/inside", "nest", "1000", "100", "998", "/the/store", "/the/worktree,/its/cache"]
+}
+
+test "a folder with a comma in its path is left to those who give back at the end" {
+    let words = run.nested.starter(with_store(), USER, [], ["/a, b", "/c"])
+    assert words[words.len() - 1] == "/c"
+}
+
+test "what the starter says is told with the command that puts it right" {
+    let said = "user namespaces: Operation not permitted\n\n/dev/net/tun: No such device\nRun 'docker run --help' for more information\n"
+    assert run.nested.reasons(said, false) == ["user namespaces: Operation not permitted", "/dev/net/tun: No such device"]
+    let restricted = run.nested.reasons(said, true)
+    assert restricted == ["user namespaces are restricted by AppArmor", "/dev/net/tun: No such device"]
+    assert run.nested.with_command(restricted[1]) == restricted[1]
+    let command = run.nested.with_command(restricted[0])
+    assert command.contains("`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`") && command.contains("/etc/sysctl.d/")
+}
+
+test "nothing is privileged" {
+    for how in [strict(), with_store(), run.Alone { devices: ["/dev/kvm"], ..with_store() }] {
+        for one in run.nested.words(how, USER, [998], true, "/e") { assert !one.contains("privileged") && !one.contains("docker.sock") }
+    }
+}
+
+test "the system calls are Docker's and 19 more" {
+    let more: Vec<str> = [
+        "clone", "clone3", "unshare", "setns", "mount", "umount", "umount2", "pivot_root", "chroot", "sethostname", "setdomainname", "keyctl", "open_tree", "move_mount"
+        "fsopen", "fsconfig", "fsmount", "fspick", "mount_setattr"
+    ]
+    assert more.len() == 19
+    let profile = tools.json.parse(run.made.nested())?
+    assert tools.json.text(profile, "defaultAction") == "SCMP_ACT_ERRNO"
+    let groups = tools.json.list(profile, "syscalls")
+    for i in 0..groups.len() {
+        let its = [one.as_str() ?? "" for one in tools.json.list(groups[i], "names")]
+        if i + 1 == groups.len() { assert sorted(its) == sorted(more) } else { for one in more { assert !its.contains(one) } }
+    }
+}

@@ -23,7 +23,7 @@ or removed without such a reason is a finding.
 
 - For an epic, look at what the stories do together too, and whether that is tested.
 - When a finding from CI was fixed, run the tests that it names, and look whether a fast test would catch it from now
-  on. If one of them can only run on the machine, leave it out: it runs before the epic is merged.
+  on. If one of them can only run with the whole suite, leave it out: it runs before the epic is merged.
 - Name everything at once. Matters of taste are no findings. When you've reviewed it before, only look at what changed
   since.
 - You can rely on this: nobody changes the commit that you review, check has passed on it, and the coders have named at

@@ -1,0 +1,316 @@
+/// The first program of a container in which a suite can start containers itself:
+/// `nest <user> <group> <groups, with commas, or ''> <store> <folder,folder…> <word>…`.
+///
+/// It starts as the container's root, which is the machine's root with few rights. So everything that it starts, except the
+/// helper for the network, is in namespaces in which the machine's root doesn't exist. Docker runs there as their own root,
+/// and the words as the user. In the end only images are left in the store, and files in the folders are the user's.
+///
+/// `nest --patience <seconds> <user> …` gives the network and the engine another time to begin. Only tests say that: the swarm
+/// writes all words before those of the suite, and never this one.
+///
+/// `nest --try <user> <group>` only tries what this needs, and says what this machine refuses.
+namespace inside.nest
+
+const ENGINE: str = "/opt/swarm/engine" // `run.nested.ENGINE`
+const CGROUP: str = "/sys/fs/cgroup"
+const TUN: str = "/dev/net/tun"
+const SOCKET: str = "unix:///run/docker.sock"
+const LOG: str = "/tmp/engine.log"
+const NETWORK_LOG: str = "/run/network.log"
+const PLACES: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+const PATIENCE_S: u32 = 30 // for the network, and for the engine
+const ANSWER_MS: u64 = 60000 // until Docker has to have done something small
+const PAUSE_MS: i64 = 100
+const SHOWN: u64 = 20 // lines of an engine that doesn't start
+const TRIES: i64 = 3
+/// Where `nest --try` mounts something. Docker always makes this folder.
+const TRIED: str = "/dev/shm"
+
+pub struct Failed { pub why: str }
+
+bundle Needed = { sys.Linux, sys.Processes, sys.Points, inside.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.mem.Arena }
+
+pub struct Asked { pub user: u32, pub group: u32, pub groups: Vec<u32>, pub store: str, pub folders: Vec<str>, pub words: Vec<str>, pub patience_s: u32 = PATIENCE_S }
+
+pub fn run(words: Vec<str>) -> u8 needs { Needed } {
+    if !words.is_empty() && words[0] == "--try" { return tries(words.slice(1, words.len())) }
+    if !words.is_empty() && words[0] == "--as" { return becomes(words.slice(1, words.len())) }
+    try { nests(asked(words)?)? } catch { Failed { why } => inside.says_wrong(why) }
+}
+
+pub fn asked(words: Vec<str>) -> Asked fails { Failed } {
+    if words.len() > 1 && words[0] == "--patience" {
+        let patience_s = inside.number(words[1]) ?? fail Failed { why: "The patience is a number of seconds above 0" }
+        return Asked { patience_s, ..asked(words.slice(2, words.len()))? }
+    }
+    if words.len() < 6 { fail Failed { why: "usage: inside nest <user> <group> <groups> <store> <folder,folder…> <word>…" } }
+    let (user, group, groups) = who(words[0], words[1], words[2])?
+    Asked { user, group, groups, store: words[3].clone(), folders: parts(words[4]), words: words.slice(5, words.len()) }
+}
+
+priv fn who(user: str, group: str, groups: str) -> (u32, u32, Vec<u32>) fails { Failed } {
+    let wrong = "A user and a group are numbers above 0"
+    (inside.number(user) ?? fail Failed { why: wrong }, inside.number(group) ?? fail Failed { why: wrong }, groups_of(groups) ?? fail Failed { why: wrong })
+}
+
+/// Without root's, which some devices have: it isn't there inside, as in `inside.maps.of`.
+pub fn groups_of(text: str) -> Option<Vec<u32>> {
+    let all: Vec<u32> = []
+    for one in parts(text) { if one != "0" { all.push(inside.number(one) ?? return .None) } }
+    .Some(all)
+}
+
+priv fn parts(text: str) -> Vec<str> { [one.clone() for one in text.split(",") if !one.is_empty()] }
+
+priv fn failed(what: str, code: i32) -> Failed { Failed { why: "$what: ${std.os.Errno { code }.message()}" } }
+
+// ---- outside of the namespaces --------------------------------------------------------------------------------------
+
+/// Both maps: of users, and of groups.
+priv fn maps(user: u32, group: u32, groups: Vec<u32>) -> (Vec<(i64, i64, i64)>, Vec<(i64, i64, i64)>) {
+    (inside.maps.of(user.to_i64(), []), inside.maps.of(group.to_i64(), [one.to_i64() for one in groups]))
+}
+
+priv fn as_text(map: Vec<(i64, i64, i64)>) -> str { std.text.join(["${one.0} ${one.1} ${one.2}\n" for one in map], "") }
+
+/// The cgroup of this container belongs to the root inside from now on. This program goes into a group below it, since
+/// Docker can only divide one in which no process is.
+priv fn gives_cgroup(user: i64, group: i64) needs { Needed } fails { Failed } {
+    if !sys.exists("$CGROUP/cgroup.controllers") { fail Failed { why: "cgroups: this machine doesn't have version 2 of them" } }
+    let own = "$CGROUP/all"
+    sys.make_folders(own) catch { std.sys.IoError { path, kind } => fail Failed { why: "cgroups: $path: $kind" } }
+    let _ = inside.Linux.write(inside.c_text("$own/cgroup.procs"), inside.c_text("0")) catch { std.os.Errno { code } => fail failed("cgroups: $own", code) }
+    for name in ["", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads", "/all", "/all/cgroup.procs"] {
+        let _ = inside.Linux.give(inside.c_text("$CGROUP$name"), user.to_u32(), group.to_u32()) catch { std.os.Errno { code } => fail failed("cgroups: $CGROUP$name", code) }
+    }
+}
+
+/// 0 in the new process.
+priv fn apart(users: Vec<(i64, i64, i64)>, groups: Vec<(i64, i64, i64)>) -> i32 needs { Needed } fails { Failed } {
+    inside.Linux.apart(inside.c_text(as_text(users)), inside.c_text(as_text(groups))) catch { std.os.Errno { code } => fail failed("user namespaces", code) }
+}
+
+priv fn nests(a: Asked) -> u8 needs { Needed } fails { Failed } {
+    let (users, groups) = maps(a.user, a.group, a.groups)
+    gives_cgroup(users[0].1, groups[0].1)?
+    let (reads, writes) = piped()?
+    let other = apart(users, groups)?
+    if other == 0 {
+        sys.Linux.close(writes)
+        return within(a, reads)?
+    }
+    sys.Linux.close(reads)
+    // without the word that it can go on, the other one ends too
+    try {
+        connects(other, a.patience_s)?
+        let _ = inside.Linux.shut(inside.c_text(TUN)) catch { std.os.Errno { code } => fail failed(TUN, code) }
+    } catch { Failed { why } => {
+        sys.Linux.close(writes)
+        fail Failed { why }
+    } }
+    let _ = sys.Linux.write(writes, [1u8]) catch { std.os.Errno { code } => fail failed("the start", code) }
+    (inside.Linux.collect(other) catch { std.os.Errno { code } => fail failed("the end", code) }).to_u8()
+}
+
+priv fn piped() -> (i32, i32) needs { sys.Linux } fails { Failed } {
+    let (reads, writes) = (-1i32, -1i32)
+    let _ = sys.Linux.pipe(mut reads, mut writes) catch { std.os.Errno { code } => fail failed("a pipe", code) }
+    (reads, writes)
+}
+
+/// The network of the other process leads through this helper to that of the container. It has to stay out here.
+priv fn connects(other: i32, patience_s: u32) needs { Needed } fails { Failed } {
+    let (reads, writes) = piped()?
+    defer sys.Linux.close(reads)
+    let log = new_file(NETWORK_LOG)?
+    let words: Vec<str> = ["$ENGINE/slirp4netns", "--configure", "--mtu=65520", "--disable-host-loopback", "--ready-fd=$writes", "$other", "tap0"]
+    let started = try sys.Processes.start(sys.Command { words, variables: [], input: .Nothing, output: .Nowhere, errors: .Into(log), keeps: [writes] })
+    sys.Linux.close(log)
+    sys.Linux.close(writes)
+    match started {
+        .Ok(it) => { let _ = it.leave() }
+        .Err(sys.NotStarted { why, .. }) => fail Failed { why: "the network: $why" }
+    }
+    let ready = 0u32
+    let _ = sys.Linux.wait([reads], -1, patience_s.to_i64() * 1000, mut ready) ?? 0
+    let said: Vec<u8> = [0]
+    if ready == 0 { fail Failed { why: "the network wasn't ready after $patience_s seconds" } }
+    // it also closes its end when it fails
+    if (sys.Linux.read(reads, mut said) ?? 0) != 1 { fail Failed { why: "the network: ${std.text.join(last(NETWORK_LOG, 1), "")}" } }
+}
+
+priv fn new_file(path: str) -> i32 needs { Needed } fails { Failed } {
+    sys.Linux.new_file(inside.c_text(path), 0o644) catch { std.os.Errno { code } => fail failed(path, code) }
+}
+
+/// The last lines of a file.
+priv fn last(path: str, most: u64) -> Vec<str> needs { std.sys.Fs } {
+    let lines = [one.clone() for one in (sys.read_text(path) ?? "").lines() if !one.trim().is_empty()]
+    lines.slice(if lines.len() > most { lines.len() - most } else { 0 }, lines.len())
+}
+
+// ---- inside of them -------------------------------------------------------------------------------------------------
+
+priv fn becomes_root() needs { inside.Linux } fails { Failed } { let _ = inside.Linux.root() catch { std.os.Errno { code } => fail failed("user namespaces", code) } }
+
+/// `go`: says when the network is ready.
+priv fn within(a: Asked, go: i32) -> u8 needs { Needed } fails { Failed } {
+    let said: Vec<u8> = [0]
+    if (sys.Linux.read(go, mut said) ?? 0) != 1 { return 1 } // the other one says why
+    sys.Linux.close(go)
+    becomes_root()?
+    covers_tun()?
+    let variables = sys.with(sys.all_variables(), [("DOCKER_HOST", SOCKET)])
+    // the suite can write in its own home, and so could change what Docker does for this program
+    let its = sys.with(variables, [("PATH", "$ENGINE:$PLACES"), ("HOME", "/run/docker"), ("DOCKER_CONFIG", "/run/docker/config")])
+    let engine = starts(a, its)?
+    let result = try {
+        cleans(its)?
+        runs(a, variables)?
+    }
+    if result is .Ok(_) {
+        cleans(its) catch { Failed { why } => { let _ = inside.says_wrong(why) } }
+        for why in inside.own.given(a.user, a.group, a.folders) { let _ = inside.says_wrong(why) }
+    }
+    let _ = engine.ends(5000)
+    match result { .Ok(code) => code, .Err(Failed { why }) => fail Failed { why } }
+}
+
+/// It was only for the helper, and is shut by now. So that nobody takes it for one that
+/// works, an empty file that nobody may open is in its place.
+priv fn covers_tun() needs { Needed } fails { Failed } {
+    let empty = "/run/nothing"
+    sys.write_new(empty, [], 0) catch { std.sys.IoError { path, kind } => fail Failed { why: "$path: $kind" } }
+    mounts(empty, TUN, "", "")?
+}
+
+/// Without a kind, it's the same file in another place.
+priv fn mounts(what: str, place: str, kind: str, how: str) needs { Needed } fails { Failed } {
+    let _ = inside.Linux.mount(inside.c_text(what), inside.c_text(place), inside.c_text(kind), inside.c_text(how)) catch {
+        std.os.Errno { code } => fail failed("mounting $place", code)
+    }
+}
+
+/// Until it answers.
+priv fn starts(a: Asked, variables: Vec<(str, str)>) -> sys.Running needs { Needed } fails { Failed } {
+    for folder in ["/run/docker", a.store.clone()] { sys.make_folders(folder) catch { std.sys.IoError { path, kind } => fail Failed { why: "$path: $kind" } } }
+    let log = new_file(LOG)?
+    defer sys.Linux.close(log)
+    let words: Vec<str> = [
+        "$ENGINE/dockerd", "--data-root=${a.store}", "--exec-root=/run/docker", "--pidfile=/run/docker.pid", "--host=$SOCKET", "--group=${a.group}"
+    ]
+    let engine = sys.Processes.start(sys.Command { words, variables: variables.clone(), input: .Nothing, output: .Into(log), errors: .WithOutput }) catch {
+        sys.NotStarted { why, .. } => fail Failed { why: "Docker: $why" }
+    }
+    let until = std.sys.Clock.now() + a.patience_s.to_u64() * 1000000000
+    while engine.runs() && std.sys.Clock.now() < until {
+        if (try docker_until(variables, ["version"], until)) is .Ok(_) { return engine }
+        rests()
+    }
+    let why = if engine.runs() { "Docker didn't answer after ${a.patience_s} seconds" } else { "Docker has ended" }
+    let _ = engine.kill()
+    fail Failed { why: "$why. It said:\n${std.text.join(last(LOG, SHOWN), "\n")}" }
+}
+
+priv fn rests() needs { sys.Linux } { let _ = sys.waits([], -1, PAUSE_MS) }
+
+/// Everything of a run but the images. One that was killed has left it for the next one.
+priv fn cleans(variables: Vec<(str, str)>) needs { Needed } fails { Failed } {
+    let tried = 0i64
+    while true { // a container can end by itself meanwhile, or be started by what the words have left
+        tried += 1
+        try {
+            let all = [one.clone() for one in docker(variables, ["ps", "--all", "--quiet"])?.lines()]
+            if !all.is_empty() {
+                let words: Vec<str> = ["rm", "--force", "--volumes"]
+                words.append_cloned(all)
+                let _ = docker(variables, words)?
+            }
+            let _ = docker(variables, ["volume", "prune", "--all", "--force"])?
+            let _ = docker(variables, ["network", "prune", "--force"])?
+            return
+        } catch { Failed { why } => if tried == TRIES { fail Failed { why } } }
+        rests()
+    }
+}
+
+/// What it printed.
+priv fn docker(variables: Vec<(str, str)>, words: Vec<str>) -> str needs { Needed } fails { Failed } {
+    docker_until(variables, words, std.sys.Clock.now() + ANSWER_MS * 1000000)?
+}
+
+priv fn docker_until(variables: Vec<(str, str)>, words: Vec<str>, until: u64) -> str needs { Needed } fails { Failed } {
+    let all: Vec<str> = ["$ENGINE/docker"]
+    all.append_cloned(words)
+    let done = sys.run(sys.Command { words: all, variables: variables.clone(), until: .Some(until) }) catch {
+        sys.NotStarted { why, .. } => fail Failed { why: "Docker: $why" }
+        _ => fail Failed { why: "`docker ${words[0]}` didn't end" }
+    }
+    if done.code != 0 { fail Failed { why: "`docker ${words[0]}`: ${done.said_wrong().trim()}" } }
+    done.said()
+}
+
+/// The words, as the user. This program itself changes the user, in a process of its own.
+priv fn runs(a: Asked, variables: Vec<(str, str)>) -> u8 needs { Needed } fails { Failed } {
+    let own = sys.this_program() catch { std.sys.IoError { path, kind } => fail Failed { why: "$path: $kind" } }
+    let words: Vec<str> = [own, "nest", "--as", "${a.user}", "${a.group}", std.text.join(["$one" for one in a.groups], ",")]
+    words.append_cloned(a.words)
+    let its = sys.with(variables, [
+        ("PATH", "${sys.variable(variables, "PATH") ?? PLACES}:$ENGINE") // a project's own `docker` comes first
+        ("TESTCONTAINERS_HOST_OVERRIDE", "127.0.0.1") // where published ports are
+        ("TESTCONTAINERS_CONNECTION_MODE", "docker_host") // else the one for Python takes the address of a gateway
+    ])
+    let it = sys.Processes.start(sys.Command { words, variables: its, input: .From(0), output: .Into(1), errors: .Into(2), alone: .No }) catch {
+        sys.NotStarted { why, .. } => fail Failed { why }
+    }
+    let code = it.done().code
+    (if code < 0 { 128 - code } else { code }).to_u8()
+}
+
+priv fn becomes(words: Vec<str>) -> u8 needs { Needed } {
+    if words.len() < 4 { return inside.says_wrong("usage: inside nest --as <user> <group> <groups> <word>…") }
+    let all: Vec<u8> = []
+    for word in words.slice(3, words.len()) {
+        all.append_copy(sys.bytes_of(word))
+        all.push(0)
+    }
+    try {
+        let (user, group, groups) = who(words[0], words[1], words[2])?
+        let _ = inside.Linux.become(user, group, groups, all) catch { std.os.Errno { code } => fail failed(words[3], code) }
+        1
+    } catch { Failed { why } => inside.says_wrong(why) }
+}
+
+// ---- what the machine allows ----------------------------------------------------------------------------------------
+
+priv fn tries(words: Vec<str>) -> u8 needs { Needed } {
+    if words.len() != 2 { return inside.says_wrong("usage: inside nest --try <user> <group>") }
+    let code = 0u8
+    try {
+        let (user, group, _) = who(words[0], words[1], "")?
+        let (users, groups) = maps(user, group, [])
+        gives_cgroup(users[0].1, groups[0].1) catch { Failed { why } => code = inside.says_wrong(why) }
+        let _ = inside.Linux.try_open(inside.c_text(TUN)) catch { std.os.Errno { code: why } => {
+            code = inside.says_wrong(failed(TUN, why).why)
+            0
+        } }
+        let other = apart(users, groups)?
+        if other == 0 {
+            becomes_root()?
+            tries_mounts()?
+            return 0
+        }
+        if (inside.Linux.collect(other) catch { std.os.Errno { code } => fail failed("user namespaces", code) }) != 0 { code = 1 } // it has said why
+    } catch { Failed { why } => code = inside.says_wrong(why) }
+    code
+}
+
+/// As containers need it: their files in layers, and a /proc of their own.
+priv fn tries_mounts() needs { Needed } fails { Failed } {
+    mounts("tmpfs", TRIED, "tmpfs", "")?
+    for name in ["lower", "upper", "work", "all", "proc"] {
+        sys.make_folders("$TRIED/$name") catch { std.sys.IoError { path, kind } => fail Failed { why: "mounting $path: $kind" } }
+    }
+    mounts("overlay", "$TRIED/all", "overlay", "lowerdir=$TRIED/lower,upperdir=$TRIED/upper,workdir=$TRIED/work")?
+    let _ = inside.Linux.try_proc(inside.c_text("$TRIED/proc")) catch { std.os.Errno { code } => fail failed("mounting /proc", code) }
+}

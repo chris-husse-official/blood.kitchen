@@ -157,6 +157,7 @@ export interface ChecksShown {
   base: string | null
   setup: string[]
   caches: CacheSet[]
+  containers: boolean | null
 }
 
 export interface Column {
@@ -229,6 +230,8 @@ export interface GeneralShown {
   name: "general"
   approval: string | null
   where: string | null
+  suite_in_container: boolean | null
+  devices: string[]
   protected: string[]
   has_adopted: boolean
   author_name: string | null
@@ -508,7 +511,7 @@ export interface SetGiven {
   seen: string
 }
 
-export type SettingName = "limits.coders" | "limits.coder_minutes" | "limits.answer_minutes" | "limits.plan_minutes" | "limits.ci_minutes" | "limits.thread_messages" | "slots.check" | "slots.verify" | "assistant" | "importer" | "backup" | "port" | "repositories[].name" | "repositories[].address" | "repositories[].branch" | "repositories[].merge" | "repositories[].needs" | "author" | "branch_prefix" | "protected" | "approval" | "where" | "transitions" | "default_provider" | "providers" | "employees[].name" | "employees[].role" | "employees[].difficulty" | "employees[].provider" | "employees[].model" | "employees[].personality" | "channels" | "check.silence_minutes" | "verify.silence_minutes" | "tools.base" | "tools.setup" | "tools.caches"
+export type SettingName = "limits.coders" | "limits.coder_minutes" | "limits.answer_minutes" | "limits.plan_minutes" | "limits.ci_minutes" | "limits.thread_messages" | "slots.check" | "slots.verify" | "assistant" | "importer" | "backup" | "port" | "repositories[].name" | "repositories[].address" | "repositories[].branch" | "repositories[].merge" | "repositories[].needs" | "author" | "branch_prefix" | "protected" | "approval" | "where" | "suite_in_container" | "devices" | "transitions" | "default_provider" | "providers" | "employees[].name" | "employees[].role" | "employees[].difficulty" | "employees[].provider" | "employees[].model" | "employees[].personality" | "channels" | "check.silence_minutes" | "verify.silence_minutes" | "tools.base" | "tools.setup" | "tools.caches" | "tools.containers"
 
 export type SettingValue = string | number | boolean | SettingValue[] | { [name: string]: SettingValue } | null
 

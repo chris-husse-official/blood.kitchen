@@ -8,7 +8,7 @@
 |---|---|---|
 | `check` | what answers in seconds: lint, links, the quick tests, the state machines, the core with whole epics, the storage in memory against SQLite, the connectors' test suites in memory, whether every rule has a test, whether every change of the schema has its migration, and the website's own checks | all the time |
 | `check --full` | everything in `check`, every search of the workflow, and random epics that show that the search leaves nothing out | while you work on the code or the workflow |
-| `verify` | everything in `check --full` but the comparison of the migrations with `main`, every test that plays the swarm, Git or other programs, the connectors' test suite over HTTP, many more random changes in both storages, whether each migration still fits its proof, the pictures of the website's stories, crashes of every scripted epic, every detour in whole epics, also killed after everything that it saves, a whole review of changed screens in a real browser, whether you approved every changed screen, three epics at once with scripted agents in real containers, and a swarm with real containers that is killed | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
+| `verify` | everything in `check --full` but the comparison of the migrations with `main`, every test that plays the swarm, Git or other programs, the connectors' test suite over HTTP, many more random changes in both storages, whether each migration still fits its proof, the pictures of the website's stories, crashes of every scripted epic, every detour in whole epics, also killed after everything that it saves, a whole review of changed screens in a real browser, whether you approved every changed screen, three epics at once with scripted agents in real containers, a swarm with real containers that is killed, and suites that start containers themselves | in CI, for every epic, and in swarm.cafe's own repository before a push and after each merge |
 | `just prove-all-migrations` | the proofs of all migrations, and migrations of fuzzed and recorded databases | in CI, in the job `migrations`: for a pull request that touches a migration, and after each merge |
 | `e2e-tests` | real models and real agents | only on demand |
 | `github-tests` | the GitHub connector and small epics on the real GitHub | on demand, and before the push of a branch that changes the connector |
@@ -16,13 +16,13 @@
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
   through both answers.
-- `verify` needs Docker, and `check` doesn't. Neither ever connects to anything that isn't on this machine.
+- `verify` needs Docker, and a machine on which a suite can start containers ([Agents](agents.md), section 7). `check` needs
+  neither. Neither gate ever connects to anything that isn't on this machine.
   [Section 3](#3-what-a-test-may-use) has the rules.
 - What they need from the internet, such as packages, Blood, the C libraries and the images for containers, is downloaded
   before, by `just prepare`, which is part of no gate. Run it once in a new checkout, and again when a gate says so: when something
   is missing, the gate fails at once. `just prepare check` only gets what `check` needs.
-- In most tests of `verify`, a stand-in starts the agents and check as ordinary processes. The scripted project's whole
-  suite runs on the machine, as it always does.
+- In most tests of `verify`, a stand-in starts the agents, check and the whole suite as ordinary processes.
 - Both need Node for the website. `verify` also needs Nix for the browser that draws its pictures, and Git LFS for the
   pictures themselves.
 - `just migration` and `just prove-all-migrations` need Java 21 or newer for CQL, and `make` with a C compiler to
@@ -98,8 +98,11 @@ These rules hold for every test in `check` and `verify`. There are no exceptions
 - A test that containers can reach the internet reaches a server on this machine that stands in for it.
 - **The gates enforce this**, and so does `./tools.sh tests`. All that they start is on a network of its own in Linux,
   which has nothing but this machine's loopback, so a connection to anywhere else fails at once. Docker's service isn't
-  on it. So the tests start containers on a network of Docker without a way out, where they only reach each other, and their
-  builds of images get a proxy that isn't there, so package managers can't download anything.
+  on it. So the tests start containers without a network, or on one of Docker without a way out, where they only reach each
+  other. Their builds of images get a proxy that isn't there, so package managers can't download anything, and a build that
+  has Docker itself download a file is refused.
+- In there, every user and group but your own has the number 65534. A test about whose a file is asks a container, which sees
+  the real ones.
 - **Programs of others are behind an interface**, such as ACPX. Everything else is tested with a stand-in for
   that interface, which answers at once.
 - The real ACPX only runs in a few small tests of the interface itself. They test nothing else, and no other test
@@ -133,8 +136,9 @@ These rules hold for every test in `check` and `verify`. There are no exceptions
 - The swarm is killed after everything it saves while a project is added, gets another repository, is archived, taken back or
   deleted, and while an import ends.
 - A conversation is also killed on its own, without tickets, and once more while it recovers.
-- After a stop, and after a kill and a restart, nothing that CI started is left on the machine. `verify` tests that with
-  a server that was started in the background.
+- After a stop, and after a kill and a restart, nothing that CI started is left. `verify` tests that with a server that was
+  started in the background, and with a suite whose own containers were writing in CI's worktree. There, Git works again and the
+  suite can run again. Another test, with the stand-in for Docker, shows that such an epic still gets to Done.
 
 ## 5. Isolation
 
@@ -144,8 +148,14 @@ These rules hold for every test in `check` and `verify`. There are no exceptions
   nowhere.
 - Nothing of a run is left in its container for the next one: no process, no file and no sign-in. Tests leave all of
   these behind and look for them afterwards.
-- Only the CI agent works on the machine. Every other role tries its commands, its worktree and its package folders, and
+- No role reaches the machine. Every role but the CI agent also tries its commands, its worktree and its package folders, and
   gets to none of them.
+- A suite that starts containers tries to read a file that it wasn't given, to see the machine's containers, and to open
+  `/dev/net/tun`, which only the starter may. It also tries to become the machine's root, with a program in the image that starts
+  as root and from inside of a container of its own. The same program without the starter gets through, which shows that the test
+  would notice.
+- Small suites show what has to work: Docker Compose with an image that it builds, Testcontainers, a browser with and without its own
+  sandbox, two suites at once with the same ports and names, and a device.
 
 ## 6. Rules and assumptions
 
@@ -190,8 +200,11 @@ These rules hold for every test in `check` and `verify`. There are no exceptions
   counts for only its share of the lane: the tests with containers beside it mostly wait, and leave their cores idle. For the same reason,
   those with containers get up to 6 workers and count for 4. Each part has its own workers. They aren't shared with other programs of Blood on
   the machine, since a part that starts while others work would have too few until its end.
-- The tests with real containers share one image, which `just prepare` builds. Only tests about images build
-  their own, from what is already on the machine.
+- The tests with real containers share two images, which `just prepare` builds: one for nearly all of them, and a larger one with
+  a browser, Python and what nesting needs, for suites. Only tests about images build their own, from what is already
+  on the machine.
+- The Docker inside a container has its own images and can't download any. So `just prepare` also saves the few that
+  those suites need as archives, and each suite loads them first.
 
 ## 8. Heavy parts and passed.lock
 
@@ -243,7 +256,8 @@ two checks and a `verify` can run at the same time on your machine, and share th
 only a few.
 
 In CI, `verify` runs on a machine of our own with 16 cores when the branch is in this repository. Pull requests from forks and
-those of Dependabot always get one of GitHub's, and our machines refuse them. All other jobs run on GitHub's machines.
+those of Dependabot always get one of GitHub's, and our machines refuse them. All other jobs run on GitHub's machines. Both
+kinds have Ubuntu, so the job first lifts its restriction of user namespaces. The machine is made anew for each job.
 
 ## 9. Pictures of the website
 

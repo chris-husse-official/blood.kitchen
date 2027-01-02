@@ -50,59 +50,26 @@ pub layer Local(folder: str, variables: Vec<(str, str)>): run.Docker needs {
         run.Image { name: "image-${at + 1}", tools: tools.clone() }
     }
 
-    fn begin(whose: run.Whose, called: str, its: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
-        if is_broken(folder) { fail run.ContainersFailed { why: "it isn't running. Start Docker" } }
-        let name = "${of(folder, whose)}$called"
-        let there = std.path.join(folder, "there/$name")
-        if sys.exists(there) { fail run.ContainersFailed { why: "Docker refuses a second container with the name $name" } }
-        try {
-            if !sys.exists(std.path.join(folder, OTHERS)) { adds(folder, OTHERS, std.text.join(sys.names_in("/proc")?, "\n")) }
-            programs(folder, variables)?
-            let _ = run.create_own(its, [], [one.clone() for one in run.OWN])?
-            let places: Vec<(str, str)> = [(run.LIVES.clone(), std.path.join(its, "swarm")), (run.image.HOME.clone(), std.path.join(its, "home"))]
-            for i in 0..mounts.len() {
-                adds(folder, "mounts", "$name ${mounts[i].source}${if mounts[i].writable { " writable" } else { "" }}")
-                if !sys.exists(mounts[i].source) {
-                    fail run.ContainersFailed { why: "Docker refuses ${mounts[i].source}, which isn't there" }
-                }
-                let target = mounts[i].target ?? continue
-                let link = std.path.join(folder, "at/$name-$i") // with a short name, as in the container
-                sys.make_folders(std.path.join(folder, "at"))?
-                sys.remove_file(link) ?? ()
-                sys.make_link(mounts[i].source, link)?
-                places.push((target.clone(), link))
-            }
-            sys.make_folders(std.path.join(folder, "there"))?
-            sys.write(there, std.bytes.of_str(std.text.join(["${one.0}\t${one.1}" for one in places], "\n")))?
-        } catch {
-            std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" }
-            _ => ?
-        }
-        adds(folder, "begun", name)
-        adds(folder, "setups", "$name ${std.text.join([one.clone() for one in image.tools.setup if one.starts_with("install ")], ", ")}")
-        run.Container { name: name.clone(), image: image.clone(), folder: its.clone() }
+    fn begin(whose: run.Whose, called: str, its: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } { begins(folder, variables, whose, called, its, mounts, image)? }
+
+    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { starts(folder, variables, container, .In(container.clone()), job)? }
+
+    /// It can't start containers itself, and nothing in its folders is anybody else's. So its store stays empty.
+    fn run_alone(whose: run.Whose, called: str, its: str, mounts: Vec<run.Mount>, image: run.Image, how: run.Alone, job: run.Job) -> run.Running fails { run.ContainersFailed } {
+        let container = begins(folder, variables, whose, called, its, mounts, image)?
+        if how.store is .Some(store) { sys.make_folders(store) ?? () }
+        starts(folder, variables, container, .Alone(container.clone(), how.clone(), whose.clone()), job)?
     }
 
-    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } {
-        adds(folder, "jobs", "${container.name} ${job.name} ${std.json.encode(job.command)}")
-        let its = translations(folder, container.name)
-        let all = run.machine.with(variables, [("HOME", container.home()), ("TMPDIR", std.path.join(container.folder, "tmp"))])
-        all = run.machine.with(all, [(one.0.clone(), translated(its, one.1)) for one in job.variables])
-        let before = sys.variable(variables, "PATH") ?? "/usr/bin:/bin"
-        all = run.machine.with(all, [
-            ("PATH", "${std.path.join(folder, "bin")}:$before")
-            (run.machine.MARK.clone(), "${container.folder}/${job.name}")
-        ])
-        all = run.machine.with(all, job.secrets)
-        let is_there = its.len() > 0 && !is_broken(folder)
-        // as `docker exec` says it
-        let words: Vec<str> = if is_there { [translated(its, one) for one in job.command] } else {
-            ["sh", "-c", "echo 'No such container: ${container.name}'; exit 1"]
-        }
-        run.started(words, all, if is_there { translated(its, job.folder) } else { "/" }, .In(container.clone()), job) catch {
-            sys.NotStarted { why, .. } => fail run.ContainersFailed { why }
-            std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" }
-        }
+    fn give_back(_whose: run.Whose, folders: Vec<str>) -> () fails { run.ContainersFailed } {
+        if is_broken(folder) || sys.exists(std.path.join(folder, "keeps")) { fail run.ContainersFailed { why: "it isn't running. Start Docker" } }
+        for one in folders { adds(folder, "asked", "give back $one") }
+    }
+
+    fn cannot_nest(_whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } {
+        let why = lines(folder, "cannot-try")
+        if !why.is_empty() { fail run.ContainersFailed { why: why[0].clone() } }
+        lines(folder, "cannot-nest")
     }
 
     fn end(container: run.Container, job: str) -> () { let _ = run.machine.end_marked("${container.folder}/$job", false, others(folder)) }
@@ -124,12 +91,78 @@ pub layer Local(folder: str, variables: Vec<(str, str)>): run.Docker needs {
         sys.remove(container.folder) ?? ()
     }
 
-    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { those_die(folder, of(folder, whose)) }
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } {
+        adds(folder, "asked", "clean")
+        those_die(folder, of(folder, whose))
+    }
 
     fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } {
         let gone = ["image-${i + 1}" for i in 0..lines(folder, built(folder, whose)).len()]
         sys.remove_file(std.path.join(folder, built(folder, whose))) ?? ()
+        adds(folder, "asked", "remove images")
         gone
+    }
+}
+
+priv fn begins(folder: str, variables: Vec<(str, str)>, whose: run.Whose, called: str, its: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container needs {
+    sys.Linux
+    sys.Points
+    std.sys.Fs
+    std.sys.Clock
+} fails { run.ContainersFailed } {
+    if is_broken(folder) { fail run.ContainersFailed { why: "it isn't running. Start Docker" } }
+    let name = "${of(folder, whose)}$called"
+    let there = std.path.join(folder, "there/$name")
+    if sys.exists(there) { fail run.ContainersFailed { why: "Docker refuses a second container with the name $name" } }
+    try {
+        if !sys.exists(std.path.join(folder, OTHERS)) { adds(folder, OTHERS, std.text.join(sys.names_in("/proc")?, "\n")) }
+        programs(folder, variables)?
+        let _ = run.create_own(its, [], [one.clone() for one in run.OWN])?
+        let places: Vec<(str, str)> = [(run.LIVES.clone(), std.path.join(its, "swarm")), (run.image.HOME.clone(), std.path.join(its, "home"))]
+        for i in 0..mounts.len() {
+            adds(folder, "mounts", "$name ${mounts[i].source}${if mounts[i].writable { " writable" } else { "" }}")
+            if !sys.exists(mounts[i].source) {
+                fail run.ContainersFailed { why: "Docker refuses ${mounts[i].source}, which isn't there" }
+            }
+            let target = mounts[i].target ?? continue
+            let link = std.path.join(folder, "at/$name-$i") // with a short name, as in the container
+            sys.make_folders(std.path.join(folder, "at"))?
+            sys.remove_file(link) ?? ()
+            sys.make_link(mounts[i].source, link)?
+            places.push((target.clone(), link))
+        }
+        sys.make_folders(std.path.join(folder, "there"))?
+        sys.write(there, std.bytes.of_str(std.text.join(["${one.0}\t${one.1}" for one in places], "\n")))?
+    } catch {
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" }
+        _ => ?
+    }
+    adds(folder, "begun", name)
+    adds(folder, "setups", "$name ${std.text.join([one.clone() for one in image.tools.setup if one.starts_with("install ")], ", ")}")
+    run.Container { name: name.clone(), image: image.clone(), folder: its.clone() }
+}
+
+priv fn starts(folder: str, variables: Vec<(str, str)>, container: run.Container, place: run.Where, job: run.Job) -> run.Running needs { sys.Processes, sys.Linux, std.sys.Fs } fails {
+    run.ContainersFailed
+} {
+    adds(folder, "jobs", "${container.name} ${job.name} ${std.json.encode(job.command)}")
+    let its = translations(folder, container.name)
+    let all = sys.with(variables, [("HOME", container.home()), ("TMPDIR", std.path.join(container.folder, "tmp"))])
+    all = sys.with(all, [(one.0.clone(), translated(its, one.1)) for one in job.variables])
+    let before = sys.variable(variables, "PATH") ?? "/usr/bin:/bin"
+    all = sys.with(all, [
+        ("PATH", "${std.path.join(folder, "bin")}:$before")
+        (run.machine.MARK.clone(), "${container.folder}/${job.name}")
+    ])
+    all = sys.with(all, job.secrets)
+    let is_there = its.len() > 0 && !is_broken(folder)
+    // as `docker exec` says it
+    let words: Vec<str> = if is_there { [translated(its, one) for one in job.command] } else {
+        ["sh", "-c", "echo 'No such container: ${container.name}'; exit 1"]
+    }
+    run.started(words, all, if is_there { translated(its, job.folder) } else { "/" }, place, job) catch {
+        sys.NotStarted { why, .. } => fail run.ContainersFailed { why }
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" }
     }
 }
 
@@ -204,6 +237,23 @@ pub fn stops_slowly(folder: str, is_so: bool) needs { sys.Linux, std.sys.Fs } {
 
 /// Whether one waits for that.
 pub fn is_stopping(folder: str) -> bool needs { sys.Linux } { sys.exists(std.path.join(folder, "stopping")) }
+
+/// From now on, or no more: nothing can be given back, but all else works.
+pub fn keeps(folder: str, is_so: bool) needs { sys.Linux, std.sys.Fs } {
+    let sign = std.path.join(folder, "keeps")
+    if is_so { sys.write(sign, []) ?? () } else { sys.remove_file(sign) ?? () }
+}
+
+/// Why no container can start others, from now on.
+pub fn cannot_nest(folder: str, why: str) needs { std.sys.Fs } { adds(folder, "cannot-nest", why) }
+
+/// From now on nobody can find that out, which says nothing about the machine. Empty: it works again.
+pub fn cannot_try(folder: str, why: str) needs { sys.Linux, std.sys.Fs } {
+    if why == "" { sys.remove_file(std.path.join(folder, "cannot-try")) ?? () } else { adds(folder, "cannot-try", why) }
+}
+
+/// `clean`, `remove images` and `give back /its/path`, each time and in this order.
+pub fn asked(folder: str) -> Vec<str> needs { std.sys.Fs } { lines(folder, "asked") }
 
 /// As when Docker isn't running, or runs again.
 pub fn breaks(folder: str, is_so: bool) needs { sys.Linux, std.sys.Fs } {

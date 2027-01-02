@@ -9,9 +9,22 @@ if [ -e \"$$here/broken\" ]; then
     echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2
     exit 1
 fi
+for one in \"$$@\"; do case $$one in
+    --output=type=local,dest=*) mkdir -p \"$${one#*dest=}\" ;;
+    --filter=volume=*/used) echo one; exit ;;
+    --filter=volume=*) exit ;;
+esac; done
 case \"$$1 $$2 $$3\" in
+    run*)
+        case \" $$* \" in
+            *' --try '*) [ ! -e \"$$here/tries\" ] || . \"$$here/tries\" ;;
+            *' own '*) [ ! -e \"$$here/keeps\" ] || { echo 'no space left' >&2; exit 1; } ;;
+            *' sh -c waits '*) echo $$$$ > \"$$here/waits\"; echo begun; exec sleep 1000 ;;
+            *' sh -c '*) echo \"it says $$SECRET\"; exit 3 ;;
+        esac ;;
+    rm*) [ ! -e \"$$here/waits\" ] || kill -9 \"$$(cat \"$$here/waits\")\" 2>/dev/null; rm -f \"$$here/waits\" ;;
     version*) echo 29.9.2 ;;
-    build*) echo '#1 the setup' ;;
+    build*) [ ! -e \"$$here/offline\" ] || { echo 'no route to host' >&2; exit 1; }; echo '#1 the setup' ;;
     'image inspect'*) echo '{\"/data\": {}}' ;;
     'image ls --format='*) echo one:latest ;;
     ps*|'network ls'*) echo one ;;
@@ -25,12 +38,13 @@ priv fn programs(root: str) -> Vec<(str, str)> needs { sys.Linux, std.sys.Fs, st
     let folder = std.path.join(root, "programs")
     sys.make_folders(folder)?
     sys.write_new(std.path.join(folder, "docker"), std.bytes.of_str(DOCKER), 0o755)?
-    run.machine.with(sys.all_variables(), [("PATH", "$folder:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")])
+    sys.with(sys.all_variables(), [("PATH", "$folder:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")])
 }
 
 /// The number that an image has is another one, since other programs are in it.
 priv fn unnumbered(word: str) -> str {
     let from = (try word.find("swarm-cafe:")).ok() ?? return word.clone()
+    if word[from..word.len()].starts_with("swarm-cafe:empty-") { return word.clone() }
     "${word[0..from]}swarm-cafe:<its number>${word[from + 27..word.len()]}"
 }
 
@@ -44,7 +58,7 @@ priv fn asked(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoErro
             words.push(unnumbered(word).replace(root, "<folder 2>").replace("--user=${user.0}:${user.1}", "--user=1000:1000"))
             continue
         }
-        if words[0] == "build" { words[words.len() - 1] = "<folder 1>" }
+        if words[0] == "build" && words[words.len() - 1] != "-" { words[words.len() - 1] = "<folder 1>" }
         let line = std.text.join(words, " | ")
         if !line.contains("${run.INSIDE} | end") || all.is_empty() || all[all.len() - 1] != line { all.push(line) }
         words = []
@@ -73,7 +87,7 @@ test "from an image to the end of its containers" {
         std.r#test.with_temp_dir("docker") { root =>
             let project = std.path.join(root, "a, project")
             sys.make_folders(project)?
-            provide { run.docker.Real(programs(root)?) } {
+            provide { run.docker.Real(programs(root)?, tests.real.home()) } {
                 let whose = run.Whose { swarm: "default", project: .Some("shop") }
                 assert run.Docker.problems().is_empty()
                 let image = run.Docker.build(whose, projects.settings.Tools { base: "debian", setup: ["RUN true"], caches: [("CARGO_HOME", "cargo")] })?
@@ -99,7 +113,7 @@ test "from an image to the end of its containers" {
 test "a container for all projects" {
     provide { std.sys.Host, sys.Machine } {
         std.r#test.with_temp_dir("docker") { root =>
-            provide { run.docker.Real(programs(root)?) } {
+            provide { run.docker.Real(programs(root)?, tests.real.home()) } {
                 let whose = run.Whose { swarm: "default" }
                 let image = run.Docker.build(whose, projects.settings.Tools { base: "debian", setup: [], caches: [] })?
                 run.Docker.stop(run.Docker.begin(whose, "thinker", std.path.join(root, "agent"), [], image)?)
@@ -115,7 +129,7 @@ test "docker is not running" {
         std.r#test.with_temp_dir("docker") { root =>
             let variables = programs(root)?
             sys.write(std.path.join(root, "programs/broken"), [])?
-            provide { run.docker.Real(variables) } {
+            provide { run.docker.Real(variables, tests.real.home()) } {
                 let whose = run.Whose { swarm: "default", project: .Some("shop") }
                 let wrong = run.Docker.problems()
                 assert wrong.len() == 1 && wrong[0].contains("it isn't running. Start Docker")
@@ -124,4 +138,155 @@ test "docker is not running" {
             }
         }?
     }
+}
+
+/// Whose folder has the Docker for the inside.
+priv fn home(root: str) -> sys.Home { sys.Home { root: root.clone(), name: "default" } }
+
+/// What the machine refuses, or why that couldn't be found out. `tries`: what the container does, as shell commands.
+priv fn refuses(root: str, tries: str) -> Result<Vec<str>, run.ContainersFailed> needs { std.sys.Host, sys.Machine } fails { std.sys.IoError } {
+    sys.remove(std.path.join(root, "programs")) ?? ()
+    let variables = programs(root)?
+    sys.write(std.path.join(root, "programs/tries"), std.bytes.of_str(tries))?
+    if tries == "offline" { sys.write(std.path.join(root, "programs/offline"), [])? }
+    provide { run.docker.Real(variables, home(root)) } { try run.Docker.cannot_nest(run.Whose { swarm: "default", project: .Some("shop") }) }
+}
+
+/// Only the first would be an epic's own mistake.
+@tag("slow")
+test "what this machine refuses isn't what Docker failed at" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            // the Docker for the inside can't be fetched
+            assert refuses(root, "offline")? is .Err(_)
+            assert refuses(root, "exit 0")? == .Ok([])
+            // the starter says it, or Docker does, such as an old one
+            assert refuses(root, "echo '/dev/net/tun: No such device' >&2; exit 1")? == .Ok(["/dev/net/tun: No such device"])
+            assert refuses(root, "echo 'invalid --security-opt' >&2; exit 125")? == .Ok(["invalid --security-opt"])
+            assert refuses(root, "exit 1")? == .Ok(["`docker run` ended with exit code 1"])
+            // somebody killed it, or Docker went away
+            assert refuses(root, "exit 137")? == .Err(run.ContainersFailed { why: "`docker run` ended with exit code 137" })
+            assert refuses(root, "touch \"$$here/broken\"; echo 'unexpected EOF' >&2; exit 125")? is .Err(_)
+        }?
+    }
+}
+
+/// A job in a container that is only there for it, which says something and ends, or is killed. What Docker was asked.
+priv fn alone(root: str, how: run.Alone, is_killed: bool) -> Vec<str> needs { std.sys.Host, sys.Machine, std.test.Asserts } fails {
+    std.sys.IoError
+    run.ContainersFailed
+} {
+    for name in ["project", "programs"] { sys.remove(std.path.join(root, name)) ?? () }
+    let project = std.path.join(root, "project")
+    sys.make_folders(project)?
+    provide { run.docker.Real(programs(root)?, home(root)) } {
+        let whose = run.Whose { swarm: "default", project: .Some("shop") }
+        let image = run.Image { name: "image", tools: projects.settings.Tools { base: "debian", setup: [], caches: [] } }
+        let job = run.Job {
+            name: "verify-1", command: ["sh", "-c", if is_killed { "waits" } else { "echo" }], folder: project.clone(), variables: [("PLAIN", "a value")]
+            secrets: [("SECRET", "not in a command line")], says: .File(std.path.join(root, "said"))
+        }
+        let running = run.Docker.run_alone(whose, "suite-1", std.path.join(root, "its"), [run.Mount { source: project, writable: true }], image, how, job)?
+        assert running.line(60000) is .Line(_)
+        let over = if is_killed { running.kill() } else { running.ended() }
+        assert over == run.Over { code: if is_killed { -9 } else { 3 }, left: [] }
+        assert !sys.exists(std.path.join(root, "its"))
+    }
+    asked(root)?
+}
+
+@tag("slow")
+test "a container for one job" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            let (user, group) = sys.user_numbers()?
+            let labels = "--label=cafe.swarm.namespace=default | --label=cafe.swarm.project=shop"
+            let folders = "--mount=type=bind,source=<folder 2>/its/swarm,target=/run/swarm | --mount=type=bind,source=<folder 2>/its/home,target=/home/agent | --mount=type=bind,source=<folder 2>/its/tmp,target=/tmp | --mount=type=bind,source=<folder 2>/its/var-tmp,target=/var/tmp"
+            let project = "--mount=type=bind,source=<folder 2>/project,target=<folder 2>/project"
+            let its = "--workdir=<folder 2>/project | --env=PLAIN=a value | --env=SECRET | image"
+            let begins = "run | --name=swarm-cafe-default.shop.suite-1 | $labels"
+            let removes = "rm | --force | --volumes | swarm-cafe-default.shop.suite-1"
+            let strict = "$begins | --cap-drop=ALL | --security-opt=no-new-privileges | --pull=never | --user=1000:1000 | --read-only | --log-driver=none | --env=HOME=/home/agent | $folders | $project | $its | sh | -c | echo"
+            for is_killed in [false, true] {
+                let all = alone(root, run.Alone {}, is_killed)?
+                assert all.len() > 1 && all[0] == if is_killed { strict.replace("| echo", "| waits") } else { strict }
+                for i in 1..all.len() { assert all[i] == removes }
+            }
+
+            let engine = "<folder 2>/default/engine/${run.engine.name()}"
+            let mounted = "--mount=type=bind,source=$engine,target=/opt/swarm/engine,readonly"
+            let store = "--mount=type=bind,source=<folder 2>/store,target=<folder 2>/store"
+            let starter = "/opt/swarm/engine/inside | nest | $user | $group |  | <folder 2>/store | <folder 2>/project"
+            let options = "--cap-drop=ALL | --cap-add=SETUID | --cap-add=SETGID | --cap-add=CHOWN | --security-opt=seccomp=$engine/nested.json | --security-opt=systempaths=unconfined | --security-opt=writable-cgroups=true | --device=/dev/net/tun | --pull=never | --user=0:0 | --read-only"
+            let looser = "$begins | $options | --log-driver=none | --env=HOME=/home/agent | $mounted | --mount=type=tmpfs,target=/run,tmpfs-mode=1777 | $folders | $store | $project | $its | $starter | sh | -c | echo"
+            let gives = "run | --rm | $labels | --cap-drop=ALL | --cap-add=CHOWN | --cap-add=DAC_OVERRIDE | --cap-add=FOWNER | --security-opt=no-new-privileges | --pull=never | --read-only | --network=none | --log-driver=none | --user=0:0 | $project | $mounted | swarm-cafe:empty-default | /opt/swarm/engine/inside | own | $user | $group | <folder 2>/project"
+            // what isn't there is nobody's
+            let how = run.Alone { store: .Some(std.path.join(root, "store")), gives_back: [std.path.join(root, "project"), std.path.join(root, "gone")] }
+            for is_killed in [false, true] {
+                let all = alone(root, how, is_killed)?
+                assert all.contains(if is_killed { looser.replace("| echo", "| waits") } else { looser })
+                let last = all.find_index({ one => one == gives }) ?? 0
+                assert last > 1 && all[last + 1] == removes && all.len() == last + 2
+                let before = all.find_index({ one => one == removes }) ?? last
+                assert before < last
+                // nothing else is asked before it's gone
+                for i in before + 1..last { assert all[i] == removes || all[i].starts_with("image | ls") || all[i].starts_with("build") }
+            }
+        }?
+    }
+}
+
+/// Whoever hears the job writes it down, since nothing more comes through its channel or its file by then.
+@tag("slow")
+test "what a container leaves behind is said at its end" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            let (project, held) = (std.path.join(root, "project"), std.path.join(root, "held"))
+            for one in [project.clone(), held.clone()] { sys.make_folders(one)? }
+            let variables = programs(root)?
+            sys.write(std.path.join(root, "programs/keeps"), [])?
+            provide { run.docker.Real(variables, home(root)) } {
+                let whose = run.Whose { swarm: "default", project: .Some("shop") }
+                let image = run.Image { name: "image", tools: projects.settings.Tools { base: "debian", setup: [], caches: [] } }
+                let its = std.path.join(held, "its")
+                let with_store = run.Alone { store: .Some(std.path.join(root, "store")), gives_back: [project.clone()] }
+                for how in [run.Alone {}, with_store] {
+                    for says in [run.Says.Channel, run.Says.File(std.path.join(root, "said"))] {
+                        for is_killed in [false, true] {
+                            let job = run.Job { name: "verify-1", command: ["sh", "-c", if is_killed { "waits" } else { "echo" }], folder: project.clone(), says: says.clone() }
+                            let running = run.Docker.run_alone(whose, "suite-1", its, [run.Mount { source: project.clone(), writable: true }], image, how, job)?
+                            assert running.line(60000) is .Line(_)
+                            sys.change_mode(held, 0o555) ?? () // nothing in it can be removed
+                            let over = if is_killed { running.kill() } else { running.ended() }
+                            sys.change_mode(held, 0o755)?
+                            let left: Vec<str> = if how.store.is_some() { ["Not everything could be given back: no space left"] } else { [] }
+                            left.push("$its couldn't be removed")
+                            assert over == run.Over { code: if is_killed { -9 } else { 3 }, left }
+                        }
+                    }
+                }
+            }
+        }?
+    }
+}
+
+@tag("slow")
+test "only an older Docker for the inside that no container has is removed" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("docker") { root =>
+            let (variables, all) = (programs(root)?, home(root).engine())
+            for name in ["used", "old"] { sys.make_folders(std.path.join(all, name))? }
+            let folder = run.engine.ready(home(root), variables)?
+            assert folder == std.path.join(all, run.engine.name())
+            assert sys.names_in(all)?.filter({ one => one != "lock" }) == sorted([run.engine.name(), "used"])
+            let before = asked(root)?.len()
+            assert run.engine.ready(home(root), variables)? == folder && asked(root)?.len() == before
+        }?
+    }
+}
+
+priv fn sorted(words: Vec<str>) -> Vec<str> {
+    let all = words.clone()
+    all.sort()
+    all
 }

@@ -76,8 +76,8 @@ answer what a ticket waits for. Then both are saved together. See [Chat](chat.md
   can only read, and the package folders from the settings.
 - The slots of the gates are files on your machine that no container sees. Neither does one see who holds a slot, because
   that names other swarms too.
-- The whole suite runs directly on your machine, and so does what the CI agent has to try there. The CI agent itself is in
-  a container. See [Agents](agents.md).
+- Each run of the whole suite has a new container, and so does each command that the CI agent has to try there. A suite can
+  start containers itself. Only you can have a project's suite run directly on your machine. See [Agents](agents.md).
 - Worktrees are on your machine and are set up before an agent starts. See [Repository](repository.md).
 
 ## 6. What it's built with
