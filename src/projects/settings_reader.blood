@@ -62,6 +62,9 @@ pub fn is_name(text: str) -> bool {
     !text.is_empty()
 }
 
+/// Only for the network of nested containers, and the suite never gets it.
+const TUNNEL: str = "/dev/net/tun"
+
 const YEAR: i64 = 525600 // in minutes, the longest time that can be set
 
 /// Settings of versions before. A file that still has one is read as if it hadn't.
@@ -72,6 +75,10 @@ const SYSTEM: [str; 18] = [
     "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/root", "/sbin", "/sys", "/usr"
     "/home/agent", "/opt/swarm", "/run", "/tmp", "/var"
 ]
+
+/// Of `project.yaml` only. An epic can change the other files.
+const ONLY_YOURS: [str; 2] = ["suite_in_container", "devices"]
+const ONLY_YOU: str = "isn't allowed here, only you change that, on the website under Settings, General, or in project.yaml"
 
 /// `file`: the one that is read now. `names`: of all employees, also of those with something wrong.
 struct Reader {
@@ -196,6 +203,7 @@ fn Reader.project(mut r: Reader, name: str, text: str, shared: Shared, gates: Ga
     let approval = r.approval(there(given, "approval"), repositories)
     let transitions = r.transitions(given, names.contains("transitions"), all)
     let channels = r.channels(there(given, "channels"), part(all, "channels"))
+    let contained = r.flag("suite_in_container", there(given, "suite_in_container"))
     .Some(Settings {
         name: name.clone()
         repositories
@@ -208,7 +216,10 @@ fn Reader.project(mut r: Reader, name: str, text: str, shared: Shared, gates: Ga
         employees
         limits: shared.limits
         gates: its
-        tools: tools.clone()
+        // outside of a container no suite starts any inside of one, so nothing is made ready for that
+        tools: Tools { containers: contained && tools.containers, ..tools.clone() }
+        devices: r.devices(there(given, "devices"))
+        contained
     })
 }
 
@@ -225,13 +236,14 @@ fn Reader.gates(mut r: Reader, text: str, slots: Slots) -> (Gates, Tools) {
         base: r.text("tools.base", at(tools, "base"))
         setup: r.texts("tools.setup", there(tools, "setup"))
         caches: r.caches(there(tools, "caches"))
+        containers: r.flag("tools.containers", there(tools, "containers"))
     }
     (gates, its)
 }
 
 priv fn Reader.silence(mut r: Reader, name: str, given: Given, all: projects.yaml.Value) -> i64 {
     let its = r.named(name, there(given, name))
-    if (its.any { one => one.0 == "where" }) { r.wrong("$name.where", "isn't allowed here, only you change that, in project.yaml") }
+    if (its.any { one => one.0 == "where" }) { r.wrong("$name.where", ONLY_YOU) }
     let rest = [(projects.yaml.Value.Text(one.0.clone()), one.1.clone()) for one in its if one.0 != "where"]
     let gate = r.group(name, .Group(rest), each_of(part(all, name)))
     r.minutes("$name.silence_minutes", there(gate, "silence_minutes"))
@@ -644,6 +656,23 @@ priv fn Reader.fixed_path(mut r: Reader, path: str, others: Vec<(str, str)>) {
     }
 }
 
+/// Whether they are there is looked at later, since that can change.
+priv fn Reader.devices(mut r: Reader, value: projects.yaml.Value) -> Vec<str> {
+    let all = r.texts("devices", value)
+    for i in 0..all.len() {
+        let (place, path) = ("devices[$i]", all[i].clone())
+        if path.is_empty() { continue } // which has been said already
+        if !is_full_path(path) || !path.starts_with("/dev/") {
+            r.wrong(place, "${quoted(path)} isn't the full path of a device. Write it like /dev/kvm")
+        } else if overlap(path, TUNNEL) {
+            r.wrong(place, "$path isn't allowed, since a suite could change the network of its container with $TUNNEL")
+        } else if path.contains(":") {
+            r.wrong(place, "${quoted(path)} isn't allowed, since Docker can't pass on a device with a colon in its path")
+        }
+    }
+    all
+}
+
 // ---- values ---------------------------------------------------------------------------------------------------------
 
 /// A group whose names you choose.
@@ -669,7 +698,9 @@ priv fn Reader.group(mut r: Reader, place: str, value: projects.yaml.Value, usua
     for one in given {
         if !(usual.all.any { its => its.0 == one.0 }) {
             let full = if place.is_empty() { one.0.clone() } else { "$place.${one.0}" }
-            r.wrong(full, "there is no such setting, ${only([its.0.clone() for its in usual.all])}")
+            let is_yours = ONLY_YOURS.to_vec().contains(one.0) && !r.file.ends_with("/project.yaml")
+            let why = if is_yours { ONLY_YOU.clone() } else { "there is no such setting, ${only([its.0.clone() for its in usual.all])}" }
+            r.wrong(full, why)
         }
     }
     let found: Vec<(str, Option<projects.yaml.Value>)> = []
@@ -732,6 +763,13 @@ priv fn Reader.branch(mut r: Reader, place: str, value: projects.yaml.Value, res
         return ""
     }
     r.text(place, .Some(value.clone()))
+}
+
+/// False when something is wrong with it.
+priv fn Reader.flag(mut r: Reader, place: str, value: projects.yaml.Value) -> bool {
+    if value is .Bool(its) { return its }
+    r.wrong(place, if value.is_null() { "has no value" } else { "${projects.yaml.shown(value)} isn't true or false" })
+    false
 }
 
 priv fn Reader.number(mut r: Reader, place: str, value: projects.yaml.Value) -> i64 { r.number_in(place, value, 1, .None) }

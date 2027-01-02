@@ -5,7 +5,9 @@
 - [R1.1-1] `swarmcafe login` signs in to a provider, a chat, a board or another service, checks that it works, and
   remembers it. It does the whole sign-in itself, so you don't have to get or copy anything.
   (owner 2026-12-27)
-- [R1.1-3] `swarmcafe check` says whether the settings and sign-ins are ready to use.
+- [R1.1-3] `swarmcafe check` says whether the settings and sign-ins are ready to use. When a project has to wait because
+  your machine can't run the containers that its suite starts (R8.4-3), it says so and what is missing.
+  (owner 2027-01-01)
 - [R1.1-4] `swarmcafe serve` starts the swarm.
 - [R1.1-5] When a command refuses to do something, it says what's wrong and how to fix it.
 - [R1.1-6] `swarmcafe remove` removes a namespace and everything in it. While its swarm is running, it refuses and says
@@ -14,7 +16,9 @@
 
 ### T1.2 Starting
 
-- [R1.2-1] Wrong settings and missing sign-ins are reported at the start, before any work begins.
+- [R1.2-1] Wrong settings and missing sign-ins are reported at the start, before any work begins. So is a project that
+  has to wait because your machine can't run the containers that its suite starts (R8.4-3).
+  (owner 2027-01-01)
 - [R1.2-2] Once the swarm is ready, `serve` prints the website's address. When you're connected over SSH, it also prints
   the command that lets you open the website from your own machine (T10.8).
   (decided 2026-12-30)

@@ -311,6 +311,16 @@ int32_t sys_real_kind(const uint8_t *name, size_t size, uint32_t *mode) {
   *mode = there.st_mode & 07777;
   return S_ISREG(there.st_mode) ? 1 : S_ISDIR(there.st_mode) ? 2 : 4;
 }
+/* The group of what is there, also behind a link, or -1. */
+int64_t sys_group(const char *path) {
+  struct stat there;
+  return stat(path, &there) != 0 ? -1 : (int64_t)there.st_gid;
+}
+/* Whether this user may read or write what is there, also behind a link. It isn't opened, since that alone can do something
+   to a device. */
+bool sys_may_open(const char *path) {
+  return faccessat(AT_FDCWD, path, R_OK, AT_EACCESS) == 0 || faccessat(AT_FDCWD, path, W_OK, AT_EACCESS) == 0;
+}
 int32_t sys_chmod(const char *path, uint32_t mode) { return chmod(path, mode); }
 int64_t sys_read_link(const char *path, uint8_t *out, size_t room) { return readlink(path, (char *)out, room); }
 int32_t sys_link_to(const char *target, const char *path) { return symlink(target, path); }

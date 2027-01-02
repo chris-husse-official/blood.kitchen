@@ -1,0 +1,71 @@
+/// The options of a container that is only there for one job, as words for `docker run`.
+///
+/// Without a store it's as strict as that of an agent. With one, the job can start containers itself: `inside nest` is the
+/// first program then, and the container's root. It's the only one that has the few rights here.
+namespace run.nested
+
+/// Where the folder of `run.engine` is in a container.
+pub const ENGINE: str = "/opt/swarm/engine"
+/// The first program. It's never that of the image, since an epic can change that one.
+pub const INSIDE: str = "$ENGINE/inside"
+/// The system calls that are allowed, in the engine's folder.
+pub const PROFILE: str = "nested.json"
+
+/// All of them but the names, the labels and the mounts. `user`: with its group. `groups`: those of the devices.
+/// `has_apparmor`: this machine uses it. `engine`: its folder on the machine.
+pub fn words(how: run.Alone, user: (u32, u32), groups: Vec<u32>, has_apparmor: bool, engine: str) -> Vec<str> {
+    let all: Vec<str> = []
+    if how.store.is_none() {
+        for one in run.docker.SAFE { all.push(one.clone()) }
+        all.push("--user=${user.0}:${user.1}")
+        for one in others(groups) { all.push("--group-add=$one") }
+    } else {
+        all.append_cloned(["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN"])
+        all.append_cloned(["--security-opt=seccomp=${std.path.join(engine, PROFILE)}", "--security-opt=systempaths=unconfined", "--security-opt=writable-cgroups=true"])
+        // its profile for containers forbids to mount
+        if has_apparmor { all.push("--security-opt=apparmor=unconfined") }
+        all.append_cloned(["--device=/dev/net/tun", "--pull=never", "--user=0:0"])
+    }
+    all.push("--read-only")
+    for one in how.devices { all.push("--device=$one") }
+    all
+}
+
+/// What comes before the words of the job. `folders`: those in the container in which nested containers can have written.
+pub fn starter(how: run.Alone, user: (u32, u32), groups: Vec<u32>, folders: Vec<str>) -> Vec<str> {
+    let .Some(store) = how.store.clone() else { return [] }
+    // a comma is between two of them. One that has it itself is given back after the end of the container
+    let all = [one.clone() for one in folders if !one.contains(",")]
+    [INSIDE.clone(), "nest", "${user.0}", "${user.1}", std.text.join(["$one" for one in others(groups)], ","), store, std.text.join(all, ",")]
+}
+
+// ---- a machine that can't do it -------------------------------------------------------------------------------------
+
+/// The switch of AppArmor that forbids it, which only an administrator can change.
+pub const SWITCH: str = "kernel.apparmor_restrict_unprivileged_userns"
+const RESTRICTED: str = "user namespaces are restricted by AppArmor"
+
+/// Each in a line of what Docker and the starter said. `is_restricted`: the switch is on.
+pub fn reasons(said: str, is_restricted: bool) -> Vec<str> {
+    // Docker adds where its help is
+    let all = [one.trim().clone() for one in said.lines() if !one.trim().is_empty() && !one.starts_with("Run 'docker run --help'")]
+    [if is_restricted && one.starts_with("user namespaces") { RESTRICTED.clone() } else { one.clone() } for one in all]
+}
+
+/// The reason, and the command that puts it right when there is one.
+pub fn with_command(reason: str) -> str {
+    if reason != RESTRICTED { return reason.clone() }
+    "$reason. Run `sudo sysctl $SWITCH=0`. To keep it so after a restart, also run `echo '$SWITCH=0' | sudo tee /etc/sysctl.d/60-swarm-cafe.conf`"
+}
+
+/// The same of all of them, for who waits for a gate.
+pub fn refused(reasons: Vec<str>) -> str {
+    "This machine can't run the containers that the suite starts, as `containers: true` in the project's tools says:\n${std.text.join([with_command(one) for one in reasons], "\n")}"
+}
+
+/// Root's own is never passed on, which some devices have.
+priv fn others(groups: Vec<u32>) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for one in groups { if one != 0 && !all.contains(one) { all.push(one) } }
+    all
+}

@@ -37,8 +37,9 @@ until the swarm stops.
 - Between swarms, whoever asks first gets the slot.
 - Waiting doesn't count towards the time a gate took, and neither does stepping back.
 - A process on the machine holds the slot as long as the gate runs: for check the `docker exec` that runs it in the agent's
-  container, for the whole suite its own process. So the slot is free again as soon as the gate ends, however it ends. A
-  gate that goes on after the swarm was killed keeps its slot until it's gone.
+  container, for the whole suite the `docker run` of its own one. So the slot is free again as soon as the gate ends, however
+  it ends. A gate that goes on after the swarm was killed keeps its slot until it's gone. The next start ends such a suite by
+  its container.
 - When swarms set different numbers of slots for a gate, each keeps to its own number. Together they never run more than
   the largest one.
 - A run that gives no output for too long is stopped. How long is set for each gate.
@@ -50,6 +51,8 @@ until the swarm stops.
   run one.
 - Tests an agent runs one by one while it's coding need no slot.
 - Gates that run in the project's own CI need no slot on the machine.
+- A project whose suite starts containers waits as a whole where the machine can't run them ([Agents](agents.md), section 7).
+  When only an epic adds that, its check fails with the reason.
 
 **Waiting in a release.** Something outside of the swarm has to be there before the next repository is merged.
 

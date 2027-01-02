@@ -1,0 +1,75 @@
+/// The Docker for the inside, and a container in which a job starts containers itself, with real Docker.
+namespace tests.engine_real
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "the engine is fetched once" {
+    provide { std.sys.Host, sys.Machine } {
+        // by `just prepare`. In the gates nothing can fetch it
+        let folder = tests.real.engine()
+        for name in ["dockerd", "docker", "containerd", "runc", "docker-compose", "docker-buildx", "slirp4netns", "inside"] {
+            let there = std.sys.Fs.stat(std.path.join(folder, name))?
+            assert there.mode.to_u32() & 0o777 == 0o755
+        }
+        assert sys.read_text(std.path.join(folder, "nested.json"))? == run.made.nested()
+        // there is no program for another build
+        assert run.engine.ready(tests.real.home(), [("PATH", "/nowhere")])? == folder
+    }
+}
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "this machine can nest" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        let _ = tests.real.engine()
+        let whose = tests.real.own()
+        defer tests.real.forget(whose)
+        assert run.Docker.cannot_nest(whose)? == []
+    } }
+}
+
+/// Docker makes the folder `made` as the root inside, and the container writes nothing.
+const NESTS: str = "set -e
+id -u
+tar -c -C /opt/swarm/engine inside | docker import - own >/dev/null
+docker create --name=same -v \"$$PWD/made:/made\" own /inside live >/dev/null
+docker start same >/dev/null
+docker ps --format '{{.Names}}'
+stat -c %u made
+"
+
+@tag("slow")
+@tag("docker")
+@timeout(ms: 900000)
+test "a job starts containers itself, and nothing of it is left" {
+    provide { std.sys.Host, sys.Machine } { provide { run.docker.Real(sys.all_variables(), tests.real.home()) } {
+        std.r#test.with_temp_dir("nested") { root =>
+            let whose = tests.real.own()
+            defer tests.real.forget(whose)
+            let (project, store, its) = (std.path.join(root, "a, project"), std.path.join(root, "store"), std.path.join(root, "its"))
+            sys.make_folders(project)?
+            sys.change_mode(project, 0o700)?
+            let image = tests.real.of_suites()?
+            let (user, _) = sys.user_numbers()?
+            let how = run.Alone { store: .Some(store.clone()), gives_back: [project.clone(), its.clone()] }
+            for is_killed in [false, true] {
+                let script = if is_killed { "$NESTS\nsleep 1000" } else { "$NESTS\nexit 7" }
+                let job = run.Job { name: "verify-1", command: ["sh", "-c", script], folder: project.clone(), says: .Channel }
+                let running = run.Docker.run_alone(whose, "suite-1", its, [run.Mount { source: project.clone(), writable: true }], image, how, job)?
+                let lines: Vec<str> = []
+                while lines.len() < 3 && running.line(120000) is .Line(line) { lines.push(sys.text_of(line)) }
+                let run.Over { code, left } = if is_killed { running.kill() } else { running.ended() }
+                assert left.is_empty()
+                assert lines[0] == "$user" && lines[1] == "same" && lines[2] == "0"
+                if !is_killed { assert code == 7 }
+                assert tests.real.containers_of(whose.swarm).is_empty() && !sys.exists(its)
+                // the user can remove what the root inside has made
+                sys.remove(std.path.join(project, "made"))?
+            }
+            run.Docker.give_back(whose, [store.clone()])?
+            sys.remove(store)?
+        }?
+    } }
+}

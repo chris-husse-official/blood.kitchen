@@ -1,0 +1,320 @@
+/// Where the whole suite and the commands of the CI agent run, with a stand-in for Docker.
+namespace tests.suite
+
+/// The same stand-in, which notes what each container for one job gets, and whose image was built.
+priv layer Notes(file: str): run.Docker needs { run.Docker, std.sys.Fs } {
+    fn problems() -> Vec<str> { run.Docker.problems() }
+    fn build(whose: run.Whose, tools: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } {
+        run.append(file, "image of ${whose.project.clone() ?? "nobody"}\n") ?? ()
+        run.Docker.build(whose, tools)?
+    }
+    fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } { run.Docker.begin(whose, name, folder, mounts, image)? }
+    fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { run.Docker.start(container, job)? }
+    fn run_alone(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image, how: run.Alone, job: run.Job) -> run.Running fails { run.ContainersFailed } {
+        let all: Vec<str> = ["$name of ${whose.project.clone() ?? "nobody"} in $folder"]
+        for one in mounts { all.push("sees ${one.source}${if one.writable { ", written" } else { "" }}") }
+        for one in how.devices { all.push("device $one") }
+        all.push("store ${how.store.clone() ?? "none"}")
+        for one in how.gives_back { all.push("gives back $one") }
+        run.append(file, "${std.text.join(all, "\n")}\n") ?? ()
+        run.Docker.run_alone(whose, name, folder, mounts, image, how, job)?
+    }
+    fn give_back(whose: run.Whose, folders: Vec<str>) -> () fails { run.ContainersFailed } { run.Docker.give_back(whose, folders)? }
+    fn cannot_nest(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.cannot_nest(whose)? }
+    fn end(container: run.Container, job: str) -> () { run.Docker.end(container, job) }
+    fn clear(container: run.Container) -> () fails { run.ContainersFailed } { run.Docker.clear(container)? }
+    fn is_there(container: run.Container) -> bool { run.Docker.is_there(container) }
+    fn stop(container: run.Container) -> () { run.Docker.stop(container) }
+    fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.clean(whose)? }
+    fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.remove_images(whose)? }
+}
+
+priv bundle Here = { sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+
+/// With what the worktree manager makes before anything runs.
+priv fn home(root: str) -> sys.ProjectHome needs { std.sys.Fs } fails { std.sys.IoError, sys.BadName } {
+    let its = sys.Home.new("$root/home", "default")?.project("shop")
+    for one in [its.clone(), its.importing()] { for folder in [one.ci_worktree(), one.repo()] { sys.make_folders(folder)? } }
+    its
+}
+
+/// `lines`: also in `project.yaml`.
+priv fn suite(root: str, home: sys.ProjectHome, lines: str = "") -> run.suite.Suite needs { Here } fails { projects.settings.Wrong } {
+    let settings = tests.settings.made_of("repositories: [{name: shop, address: 'https://github.com/acme/shop'}]\n$lines", "", "")?
+    run.suite.of(home, settings, run.machine.Machine { folder: "$root/jobs", base: tests.suites.path() })
+}
+
+priv fn tools(containers: bool) -> projects.settings.Tools { projects.settings.Tools { base: "debian", setup: [], caches: [("CARGO_HOME", "cargo")], containers } }
+
+/// What it printed, once it has ended well.
+priv fn ran(s: run.suite.Suite, tools: projects.settings.Tools, name: str, command: str) -> str needs { Here, run.Docker } fails { run.BuildFailed, run.ContainersFailed } {
+    let its = s.start(tools, .None, run.Job { name: name.clone(), command: ["sh", "-c", command.clone()], folder: s.home.ci_worktree(), says: .Channel })?
+    its.ends_input()
+    let lines: Vec<str> = []
+    while its.line(20000) is .Line(line) { lines.push(sys.text_of(line)) }
+    assert its.ended() == run.Over { code: 0, left: [] }
+    std.text.join(lines, "\n")
+}
+
+/// What was noted, without what its line begins with.
+priv fn noted(root: str, begins: str) -> Vec<str> needs { std.sys.Fs } {
+    [line.strip_prefix(begins) ?? "" for line in (sys.read_text("$root/noted") ?? "").lines() if line.starts_with(begins)]
+}
+
+@tag("slow")
+test "[R8.5-4] each run has a container of its own" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let docker = tests.suites.docker(root)
+            provide { tests.local.Local(docker, tests.suites.path()) } { provide { Notes("$root/noted") } {
+                let s = suite(root, home(root)?)?
+                let there = ran(s, tools(false), "verify-3-1", "ls '$docker/there'; pwd")?
+                assert there == "suite-verify-3-1\n${s.home.ci_worktree()}"
+                assert ran(s, tools(false), "run-7-1", "ls '$docker/there'")? == "suite-run-7-1"
+                assert tests.local.begun(docker) == ["suite-verify-3-1", "suite-run-7-1"] && tests.local.there(docker).is_empty()
+                assert (sys.names_in(s.home.agents()) ?? []).is_empty()
+                let sees = ["${one.source}${if one.writable { ", written" } else { "" }}" for one in run.what_it_sees(s.home, s.settings, tools(false), true)?]
+                assert sees.contains("${s.home.ci_worktree()}, written") && sees.contains("${s.home.ci_caches()}/cargo, written") && sees.contains(s.home.repo())
+                let twice = sees.clone()
+                twice.append_cloned(sees)
+                assert noted(root, "sees ") == twice && noted(root, "image of ") == ["shop", "shop"]
+            } }
+        }?
+    }
+}
+
+/// Only what its containers can have written is given back, and that's all it can write itself.
+@tag("slow")
+test "only who starts containers gets a store" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("suite") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } { provide { Notes("$root/noted") } {
+                let s = suite(root, home(root)?, "devices: [/dev/null]")?
+                let _ = ran(s, tools(false), "verify-3-1", "true")?
+                assert noted(root, "store ") == ["none"] && noted(root, "gives back ").is_empty() && noted(root, "device ") == ["/dev/null"]
+                let _ = ran(s, tools(true), "verify-3-2", "true")?
+                assert noted(root, "store ") == ["none", s.home.store()] && noted(root, "device ") == ["/dev/null", "/dev/null"]
+                assert noted(root, "gives back ") == [s.home.ci_worktree(), "${s.home.ci_caches()}/cargo", "${s.home.agents()}/suite-verify-3-2"]
+            } }
+        }?
+    }
+}
+
+@tag("slow")
+test "the exception runs on the machine" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("suite") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } { provide { Notes("$root/noted") } {
+                let s = suite(root, home(root)?, "suite_in_container: false\ndevices: [/dev/null]")?
+                assert ran(s, tools(true), "verify-3-1", "echo $$${run.machine.MARK}")? == "$root/jobs/verify-3-1"
+                assert !sys.exists("$root/noted") && tests.local.begun(tests.suites.docker(root)).is_empty()
+            } }
+        }?
+    }
+}
+
+/// The project can work on meanwhile, and ends its own containers when it starts.
+@tag("slow")
+test "an import's suite isn't the project's" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("suite") { root =>
+            provide { tests.local.Local(tests.suites.docker(root), tests.suites.path()) } { provide { Notes("$root/noted") } {
+                let s = suite(root, home(root)?.importing())?
+                let _ = ran(s, tools(true), "verify-import-1", "true")?
+                let its = "$root/home/default/imports/shop"
+                assert noted(root, "suite-") == ["shop-verify-import-1 of nobody in $its/agents/suite-shop-verify-import-1"]
+                assert noted(root, "image of ") == ["shop"] && noted(root, "store ") == ["$its/ci-store"]
+            } }
+        }?
+    }
+}
+
+/// The words that the gate is reached with are for the machine. In a container it's the swarm's own program.
+@tag("slow")
+test "only a suite on the machine is reached with the program of the machine" {
+    provide { tests.suites.Stage } {
+        for (lines, printed) in [("", "tested"), ("suite_in_container: false", "on the machine\ntested")] {
+            std.r#test.with_temp_dir("suite") { root =>
+                provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(tests.suites.docker(root), tests.suites.path()), run.Turnstile.Kept(projects.settings.ONE_EACH), run.NoNews } {
+                    let s = suite(root, home(root)?, lines)?
+                    let its = verifies(s, ["sh", "-c", "echo on the machine; exec \"$$@\"", "gate"], "echo tested", false)?
+                    assert its.ok && std.text.join(its.tail, "\n") == printed
+                }
+            }?
+        }
+    }
+}
+
+/// It's the whole suite of epic 3. `program`: what it's reached with on the machine.
+priv fn verifies(s: run.suite.Suite, program: Vec<str>, command: str, containers: bool) -> run.GateRun needs { run.RunsGates } fails { std.sys.IoError } {
+    let crew = run.Crew.new(s.home, s.settings)
+    defer crew.close()
+    let gates = run.Gates { machine: s.machine.clone(), program: program.clone(), slots: projects.settings.ONE_EACH }
+    let there = run.GatesThere { check: "true", verify: .Some(command.clone()), tools: tools(containers), silence: (10, 10) }
+    let wanted = run.GateWanted { gate: run.VERIFY.clone(), folder: s.home.ci_worktree(), tree: tests.suites.TREE.clone(), number: "3-1", what: "epic 3", order: (0, 0, 3) }
+    let stop = sys.Stop.new()
+    defer stop.close()
+    gates.run(crew, there, wanted, .None, .None, stop)?
+}
+
+/// Nobody else says it: the container and everything that it spoke through are gone by then.
+@tag("slow")
+test "what the suite's container leaves behind is in the log" {
+    provide { tests.suites.Stage } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let docker = tests.suites.docker(root)
+            provide { std.sim.SimClockStore(), tests.suites.Ahead, tests.local.Local(docker, tests.suites.path()), run.Turnstile.Kept(projects.settings.ONE_EACH), run.NoNews } {
+                let s = suite(root, home(root)?)?
+                // nothing can be given back without Docker
+                let its = verifies(s, [], "echo tested; touch '$docker/broken'", true)?
+                assert its.ok && its.tail == ["tested", "Not everything could be given back: it isn't running. Start Docker"]
+                assert sys.read_text(its.file)?.ends_with("${std.text.join(its.tail, "\n")}\n")
+            }
+        }?
+    }
+}
+
+// ---- nothing is left ------------------------------------------------------------------------------------------------
+
+/// Whoever starts next has to know it when this swarm is killed meanwhile.
+@tag("slow")
+test "what has to be given back is noted until it was" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let docker = tests.suites.docker(root)
+            provide { tests.local.Local(docker, tests.suites.path()) } {
+                let s = suite(root, home(root)?)?
+                let note = s.home.foreign()
+                assert ran(s, tools(false), "verify-3-1", "ls '$note' 2>/dev/null || echo none")? == "none" && tests.local.asked(docker).is_empty()
+                let its = [s.home.ci_worktree(), "${s.home.ci_caches()}/cargo", "${s.home.agents()}/suite-verify-3-2"]
+                assert ran(s, tools(true), "verify-3-2", "cat '$note'")?.lines() == its && !sys.exists(note)
+                assert tests.local.asked(docker) == ["give back $one" for one in its]
+
+                // it's done before the next one when it failed after this one
+                tests.local.keeps(docker, true)
+                let job = run.Job { name: "verify-3-3", command: ["true"], folder: s.home.ci_worktree(), says: .Channel }
+                let over = s.start(tools(true), .None, job)?
+                over.ends_input()
+                assert over.ended().left == ["Not everything could be given back: it isn't running. Start Docker"] && sys.exists(note)
+                assert why_not(s, job) == "it isn't running. Start Docker"
+                tests.local.keeps(docker, false)
+                let _ = ran(s, tools(false), "verify-3-4", "true")?
+                let asked = tests.local.asked(docker)
+                assert asked.len() == 6 && asked[5] == "give back ${s.home.agents()}/suite-verify-3-3" && !sys.exists(note)
+            }
+        }?
+    }
+}
+
+/// Why it can't start.
+priv fn why_not(s: run.suite.Suite, job: run.Job) -> str needs { Here, run.Docker } {
+    let its = s.start(tools(false), .None, job) catch {
+        run.ContainersFailed { why } => return why
+        run.BuildFailed { said } => return said
+    }
+    let _ = its.kill()
+    ""
+}
+
+/// Git, which also notes each use of it in CI's worktree, between what Docker was asked for.
+priv layer NotesGit(root: str): repo.Commands needs { repo.Commands, std.sys.Fs } {
+    fn ran(c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+        let about = "${c.folder} ${sys.variable(c.variables, "GIT_WORK_TREE") ?? ""}"
+        if about.contains("/ci-worktree") { run.append("$root/docker/asked", "git\n") ?? () }
+        repo.Commands.ran(c)?
+    }
+}
+
+/// A swarm whose whole suite waits for `goes_on`.
+priv fn with_a_suite(root: str, containers: bool) -> tests.under.Under needs { tests.under.Needed } fails { repo.Failed, std.sys.IoError, sys.BadName } {
+    let waits = "echo testing; touch \"$$SCRIPTED/held\"; while [ ! -e \"$$SCRIPTED/go\" ]; do sleep 0.02; done\n"
+    tests.under.there(root, tests.swarms.How { verify: waits, containers })?
+}
+
+/// An epic whose suite is killed with the swarm.
+priv fn killed_in_the_suite(u: tests.under.Under) -> i64 needs { tests.under.Needed } {
+    let epic = u.epic(["echo one > one\n${tests.under.HAND_IN}"])
+    u.is_killed_once(40000) { sys.exists(std.path.join(u.t.home.ci_caches(), "scripted/held")) }
+    epic
+}
+
+/// The next start, in which the suite waits no more.
+priv fn goes_on(u: tests.under.Under) needs { tests.under.Needed } {
+    u.opens()
+    sys.write(std.path.join(u.t.home.ci_caches(), "scripted/go"), []) ?? ()
+}
+
+@tag("slow")
+test "what a killed swarm left is given back before Git runs there" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } {
+        for containers in [true, false] {
+            std.r#test.with_temp_dir("swarm") { root =>
+                provide { NotesGit(root) } {
+                    let u = with_a_suite(root, containers)?
+                    u.runs() {
+                        let _ = killed_in_the_suite(u)
+                        let noted = (sys.read_text(u.t.home.foreign()) ?? "").lines()
+                        assert noted.is_empty() != containers
+                        let before = tests.local.asked(u.docker()).len()
+                        goes_on(u)
+                        u.until() { tests.local.asked(u.docker()).slice(before, tests.local.asked(u.docker()).len()).contains("git") }
+                        let all: Vec<str> = ["clean"]
+                        for one in noted { all.push("give back $one") }
+                        all.push("git")
+                        let asked = tests.local.asked(u.docker())
+                        assert asked.slice(before, before + all.len()) == all
+                    }
+                    u.close()
+                }
+            }?
+        }
+    } }
+}
+
+@tag("slow")
+test "[R8.5-4] an epic gets done although the swarm was killed in its suite" {
+    provide { tests.under.Ground } { provide { std.sim.SimClockStore() } {
+        for containers in [true, false] {
+            std.r#test.with_temp_dir("swarm") { root =>
+                let u = with_a_suite(root, containers)?
+                u.runs() {
+                    let epic = killed_in_the_suite(u)
+                    assert u.state(epic) == "ci"
+                    goes_on(u)
+                    u.until_done([epic])
+                    assert u.results(epic, "failure").is_empty() && !sys.exists(u.t.home.foreign())
+                    assert !tests.local.there(u.docker()).any({ one => one.contains("suite-") })
+                }
+                u.close()
+            }?
+        }
+    } }
+}
+
+/// It's moved away first, so that it's gone at once. All that is in there belongs to the user before it's removed.
+@tag("slow")
+test "an import that is thrown away takes its store along" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("suite") { root =>
+            let docker = tests.suites.docker(root)
+            provide { tests.local.Local(docker, tests.suites.path()) } {
+                let its = home(root)?.importing()
+                let _ = ran(suite(root, its)?, tools(true), "verify-import-1", "true")?
+                assert sys.exists(its.store())
+                let before = tests.local.asked(docker).len()
+                tests.local.keeps(docker, true)
+                assert (try outer.removing.throw_away(its)) == .Err(outer.removing.CannotRemove { why: "it isn't running. Start Docker" })
+                assert !sys.exists(its.folder()) && sys.exists(its.leftover())
+                tests.local.keeps(docker, false)
+                outer.removing.throw_away(its)?
+                assert !sys.exists(its.leftover()) && tests.local.asked(docker).slice(before, tests.local.asked(docker).len()) == ["give back ${its.leftover()}"]
+
+                // and one without a store needs no Docker
+                sys.make_folders(its.repo())?
+                tests.local.keeps(docker, true)
+                outer.removing.throw_away(its)?
+                assert !sys.exists(its.folder()) && !sys.exists(its.leftover())
+            }
+        }?
+    }
+}

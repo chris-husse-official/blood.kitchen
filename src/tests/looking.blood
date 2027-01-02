@@ -96,3 +96,79 @@ test "a project with its code starts without its remotes, and a problem keeps it
     assert out([outer.looking.Look { outside: true, ..wrong.clone() }], true) == (true, "there is no main")
     for no_reason in [outer.looking.Look { can_wait: true, ..wrong.clone() }, outer.looking.Look { for_all: true, ..wrong.clone() }] { assert out([no_reason.clone()], false) == (false, "") }
 }
+
+// ---- what a suite needs of this machine -----------------------------------------------------------------------------
+
+/// No Git is there, so only the settings say what a project needs.
+layer repo.Commands.Missing: repo.Commands {
+    fn ran(_c: sys.Command) -> sys.Done fails { sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } { fail sys.NotStarted { why: "there is no Git", is_missing: true } }
+}
+
+/// Whether it may be tried again and what keeps it from its start, and what was looked at.
+priv fn looked(home: sys.Home, name: str) -> ((bool, str), Vec<str>) needs { outer.Here } {
+    let looks: Vec<outer.looking.Look> = []
+    outer.looking.Looks { home: home.clone(), providers: tests.settings.both(), only_coders: true }.project(home.project(name)) { look => looks.push(look.clone()) }
+    (out(looks, false), [one.about.clone() for one in looks])
+}
+
+/// `lines`: more of its settings.
+priv fn has(home: sys.Home, name: str, lines: str, containers: bool) needs { projects.Here } fails { std.sys.IoError } {
+    let text = projects.settings.project_text([tests.outer_stage.repository(name)], .Some(projects.settings.Person { name: "Owner", address: "owner@example.com" }))
+    projects.settings.write_project(home.project(name), "$text\n$lines\n", .Some("tools: {containers: $containers}\n"), [("check", "true\n"), ("verify", "true\n")])?
+}
+
+test "[R1.2-1, R8.4-3] only a project that needs them waits for nested containers" {
+    provide { std.sys.Host } { provide { tests.outer_stage.Stand } { provide { repo.Commands.Missing } {
+        std.r#test.with_temp_dir("looking") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            has(home, "api", "", false)?
+            has(home, "shop", "", true)?
+            tests.outer_stage.stage() { mut s => s.cannot_nest = ["user namespaces are restricted by AppArmor"] }
+            let (kept, abouts) = looked(home, "shop")
+            assert kept.0 && kept.1.starts_with("containers in the suite: user namespaces are restricted by AppArmor. Run `sudo sysctl ")
+            assert abouts.contains("containers in the suite") && !abouts.contains("tools") // so no image was built for it
+            assert tests.outer_stage.did() == ["nesting is tried for shop"]
+            tests.outer_stage.forgets()
+            let (kept, abouts) = looked(home, "api")
+            assert kept == (false, "") && !abouts.contains("containers in the suite") && abouts.contains("tools")
+            // nobody could find it out, so it's tried again
+            tests.outer_stage.stage() { mut s => s.cannot_try = .Some("the download failed") }
+            assert looked(home, "shop").0 == (true, "containers in the suite: the download failed")
+            tests.outer_stage.stage() { mut s => s.cannot_try = .None }
+            tests.outer_stage.forgets()
+            has(home, "shop", "suite_in_container: false", true)?
+            let (kept, abouts) = looked(home, "shop")
+            assert kept == (false, "") && abouts.contains("tools") && tests.outer_stage.did().is_empty()
+            // and no image with what nesting needs is built for it
+            assert !projects.settings.read_now(home.project("shop"), tests.settings.both(), false)?.tools.containers
+            // and where it can be done, nobody waits
+            has(home, "shop", "", true)?
+            tests.outer_stage.stage() { mut s => s.cannot_nest = [] }
+            let (kept, abouts) = looked(home, "shop")
+            assert kept == (false, "") && abouts.contains("containers in the suite") && abouts.contains("tools")
+        }?
+    } } }
+}
+
+const NAMED: str = ". You name them on the website, under Settings, General, Devices"
+
+test "[R8.5-6] a device that can't be opened is named" {
+    let groups = "root:x:0:\nkvm:x:78:mara\nbroken\n"
+    assert outer.looking.wrong_device("/dev/kvm", .None, false, groups) == .Some("devices: /dev/kvm isn't there$NAMED")
+    assert outer.looking.wrong_device("/dev/kvm", .Some(78), false, groups) == .Some("devices: you may not open /dev/kvm. Its group is kvm$NAMED")
+    assert outer.looking.wrong_device("/dev/kvm", .Some(79), false, groups) == .Some("devices: you may not open /dev/kvm. Its group is 79$NAMED")
+    assert outer.looking.wrong_device("/dev/kvm", .Some(78), true, groups).is_none()
+    provide { std.sys.Host } { provide { tests.outer_stage.Stand } { provide { repo.Commands.Missing } {
+        std.r#test.with_temp_dir("looking") { folder =>
+            let home = tests.outer_stage.home_in(folder)?
+            has(home, "shop", "devices: [/dev/null, /dev/there-is-none]", false)?
+            let (kept, abouts) = looked(home, "shop")
+            assert kept == (true, "devices: /dev/there-is-none isn't there$NAMED") && abouts.contains("devices")
+            has(home, "shop", "devices: [/dev/there-is-none]\nsuite_in_container: false", false)?
+            let (kept, abouts) = looked(home, "shop")
+            assert kept == (false, "") && !abouts.contains("devices")
+            sys.write_new("$folder/closed", [], 0o000)?
+            assert sys.may_open("/dev/null") && !sys.may_open("$folder/closed") && !sys.may_open("$folder/none")
+        }?
+    } } }
+}

@@ -177,6 +177,9 @@ pub fn Shop.gate(s: Shop, wanted: GateFor, stop: sys.Stop) -> Option<GateRun> ne
     let number = s.number(ticket)
     let result = s.runs(wanted, there, place, number, command, wrong, stop)?
     if result.has_no_result() { return .Some(result) } // which says nothing about the content
+    if result.ok && wanted.files is .Ci(_) { // when that failed at its end, Git can fail there
+        run.suite.takes_back(s.home, run.suite.whose(s.home)) catch { ContainersFailed { why } => fail repo.Failed.Files { why } }
+    }
     let after = if result.ok { s.now(wanted.files)? } else { tree.clone() }
     if after != tree && name == VERIFY {
         let files = std.text.join(s.w().changed(tree, after)?, ", ")
@@ -227,9 +230,14 @@ priv fn Shop.runs(
 ) -> GateRun needs { AtGates } fails { repo.Failed } {
     let first = "${wanted.gate} of ${wanted.tree}: $command"
     let .Some(gates) = there else { return s.not_begun(number, first, wrong, "")? }
+    let (refused, in_main) = s.cannot_nest(wanted, place, gates.tools) catch {
+        ContainersFailed { why } => return s.not_begun(number, first, why, BROKE)?
+        _ => ?
+    }
+    if !refused.is_empty() { return s.not_begun(number, first, run.nested.refused(refused), if in_main { BROKE } else { "" })? }
     let image: Option<Image> = .None
     let its = if wanted.container is .Some(one) && wanted.gate == CHECK && one.image.tools == gates.tools { Option.Some(one.clone()) } else { Option<Container>.None }
-    if wanted.gate == CHECK && its.is_none() {
+    if its.is_none() && (wanted.gate == CHECK || s.settings.contained) {
         image = .Some(s.crew.image(gates.tools) catch {
             BuildFailed { said } => {
                 let known = false
@@ -242,6 +250,9 @@ priv fn Shop.runs(
             ContainersFailed { why } => return s.not_begun(number, first, why, BROKE)?
         })
     }
+    if wanted.files is .Ci(_) { // when that failed after the last suite, Git can fail there
+        run.suite.takes_back(s.home, run.suite.whose(s.home)) catch { ContainersFailed { why } => return s.not_begun(number, first, why, BROKE)? }
+    }
     let checkout = s.checkout(wanted.files)?
     let what = GateWanted {
         gate: wanted.gate.clone()
@@ -252,6 +263,19 @@ priv fn Shop.runs(
         order: wanted.order
     }
     of_files(try s.gates.run(s.crew, gates, what, its, image, stop))?
+}
+
+/// Why this machine can't run the containers that the suite starts, and whether main needs them too. Then that's no fault of
+/// these files. Main was looked at before the project started, but it can have got this since. Only its suite needs them.
+priv fn Shop.cannot_nest(s: Shop, wanted: GateFor, place: core.Standing, tools: projects.settings.Tools) -> (Vec<str>, bool) needs { AtGates } fails {
+    repo.Failed
+    ContainersFailed
+} {
+    if !tools.containers { return ([], false) }
+    let in_main = false
+    for one in s.mains_of(place.epic, if place.level == .Epic { .None } else { .Some(wanted.ticket) })? { if s.tools_at(one)?.containers { in_main = true } }
+    if in_main && wanted.gate != VERIFY { return ([], true) }
+    (Docker.cannot_nest(whose(s.home))?, in_main)
 }
 
 /// Of one that couldn't start. `why`: as in a `GateRun`, when these files aren't the reason.

@@ -13,4 +13,4 @@ export default meta
 type Story = StoryObj<typeof General>
 
 export const Usual: Story = {}
-export const WithEverything: Story = { args: { shown: { ...general, approval: 'merge_request', where: 'project', protected: ['docs/design/**', 'api/*.md'], author_name: 'Olive Owner', author_address: 'olive@example.com' } }, play: async ({ canvas }) => { await userEvent.click(canvas.getByText('More')) } }
+export const WithEverything: Story = { args: { shown: { ...general, approval: 'merge_request', where: 'project', suite_in_container: false, devices: ['/dev/kvm', '/dev/dri'], protected: ['docs/design/**', 'api/*.md'], author_name: 'Olive Owner', author_address: 'olive@example.com' } }, play: async ({ canvas }) => { await userEvent.click(canvas.getByText('More')) } }

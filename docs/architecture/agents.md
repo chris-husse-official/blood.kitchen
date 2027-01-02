@@ -54,15 +54,15 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 | dev lead | write plans and tasks, review code, replace a task, add to what the project requires |
 | coder | run check, hand in its work, with a request for CI when only the whole suite can show that it works |
 | QA lead | review tests, run check |
-| CI agent | run a command or the whole suite on the machine, hand in small fixes, have the failed jobs of the project's CI run again, hand in problems |
+| CI agent | run a command or the whole suite, each in a new container, hand in small fixes, have the failed jobs of the project's CI run again, hand in problems |
 | assistant | reply in `#help`, list the projects and the accounts, add a project or a repository to one, have a repository adopted, search the documentation |
-| import agent | have a check and a whole suite tried, name tests that already fail, say what the machine lacks, give up |
+| import agent | have a check and a whole suite tried, name tests that already fail, say what only you can give the whole suite, give up |
 | engineering manager | read the measurements, unstick tickets, propose improvements |
 
 - Only what fits its request is offered: a question can be answered only by who was asked, and an epic is started only in
   the request to start it. Anything else is refused, with the commands that are there.
 - The CI agent can only have jobs run again when it was the project's CI that failed. Where the whole suite only runs
-  there, it can't run it on the machine. When its work began with a failure there, it hands in a fix once a command of
+  there, it can't run it itself. When its work began with a failure there, it hands in a fix once a command of
   its own has passed on the same files. When it began with a failed check, check itself says whether the fix is right.
 - The chat's commands are there in every request: write a message, read a thread, search, react. In a session for the
   chat there are only two more: read a ticket, and leave a note on one. So nothing is built or decided there.
@@ -81,12 +81,14 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 - When a merge is refused, the swarm writes the reason on the epic and wakes the dev lead, once for each reason and
   repository: at once when only you can change it, and otherwise when you're told, after the second time in a row. It
   doesn't when the service is away, or when it's over by itself, such as when `main` has moved or a check still runs.
-- What the import agent hands in for check and the whole suite is run at once, on a clean copy of the code: check in a
-  container, the whole suite on the machine. When one fails or changes a file of a repository, the agent gets the output
-  and the names of these files, and can correct it, five times at most. Tests count as failing already only when neither
-  of the two changes a file, and something counts as missing on the machine only when the whole suite has failed there. A
-  password or a token is refused in everything that the agent hands in, but not in an address on the machine itself, such
-  as that of a database for tests.
+- What the import agent hands in for check and the whole suite is run at once, on a clean copy of the code, each in a
+  new container. When one fails or changes a file of a repository, the agent gets the output and the names of these files,
+  and can correct it, five times at most. Tests count as failing already only when neither of the two changes a file. A
+  password or a token is refused in everything that the agent hands in, but not in an address of this machine, such as that
+  of a database for tests.
+- Programs that the suite needs go into the project's tools. With `swarm needs`, the import agent says what only you can give
+  it: a device of the machine, or a run outside of a container. That's only taken once the whole suite has failed. The import
+  then ends and asks you, and begins again with your answer.
 - With several repositories, the import agent also hands in which others each of them needs, so that those are merged first.
   It's refused when a name is unknown or when they need each other in a circle. It's asked again with each repository that
   is added. The dev lead sees it when it plans, and in the review of an epic also the order that follows from it.
@@ -165,13 +167,57 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
   like any other one, and agents get the image of `main` until it's put right. When the epic hasn't changed them, it says
   nothing about the epic, and is tried again later.
 - An epic can change what the whole suite is, but not remove it when `main` has one: that's a failed check too.
-- The whole suite runs on the machine itself, as your user, because it can need Docker, a browser or a device. So do
-  the commands that the CI agent runs with the command-line tool. They work in CI's own worktree, the one that is mounted
-  into the CI agent's container.
-- What runs on the machine gets no sign-in of a model provider. When a command or the suite ends, everything that it
-  started ends with it, also what went to the background. The next start ends what a killed swarm left.
 - An agent that only reviews or answers can change files to try things out. These changes are never handed in, and are
   removed before the next request.
+
+**The container of the whole suite.** Each run of the suite has a new one, and so does each command that the CI agent runs
+with `swarm run`. At its end it's gone, with everything that was started in it.
+
+- It has the image with the project's tools. It sees CI's worktree, CI's package folders and the central copies, which it
+  can only read. So it can't move the epic's branch with Git either. It works in the same files as the CI agent.
+- It has none of the sign-ins: not that of a model provider, and none of yours. Your variables and programs aren't there
+  either. It reaches the internet and your local network, but not what listens only on the machine's own `localhost`.
+- It belongs to your user and has no rights beyond that, like the container of an agent. A browser can't use its own sandbox
+  there, so a suite starts it without one, such as with `--no-sandbox`. The container is what keeps it in then.
+- It can use the devices that `devices` in `project.yaml` names, such as `/dev/kvm`, and no others. Each brings the group
+  that may open it. Only you change that. When one isn't there or you may not open it, `check` names it, and so does
+  `serve` at its start. The project then waits and is tried again by itself, and the others go on.
+
+**A suite that starts containers itself**, such as with Docker Compose or Testcontainers, needs `containers: true` in the
+project's tools. The import and epics can set it. With several repositories, it's enough when the settings or one of them say
+so. Only such a project gets this looser container:
+
+- It has a Docker of its own inside. That one sees no container of the machine, and none of the machine's sees it. So two
+  suites can use the same ports and names at once. Published ports are at `127.0.0.1`. A browser has its own sandbox there.
+- The suite gets three variables: `DOCKER_HOST` with the socket of that Docker, `TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1`, since
+  published ports are there, and `TESTCONTAINERS_CONNECTION_MODE=docker_host`, since Testcontainers for Python would otherwise
+  use the address of a gateway.
+- **The machine's root isn't in it.** The first program is the swarm's own starter, `inside nest`. It makes new namespaces in
+  which root is a user that the machine doesn't know, and starts Docker and the suite in them. Only the starter has a few
+  rights of the machine's root, and nobody can get rights from a program in the image any more. An ordinary Docker without
+  root wouldn't be enough: it needs settings with which such a program becomes the machine's root.
+- Docker, Compose, Buildx and the helper for the network come from a folder of the swarm, `engine/` in the namespace, and not
+  from the image. An epic can change the image, and the helper runs with the rights of the starter. They are fetched once, in
+  fixed versions with checksums, and can only be read in the container.
+- A container with `--privileged` doesn't start there, and neither do containers one level deeper. A project that needs these
+  takes the exception below.
+- **The images stay**, in a folder for each project (`ci-store`), so the next run doesn't pull them again. Everything else is
+  removed at the end of a run: containers, volumes and networks. After a run that was killed, the next one does that first. The
+  folder only grows, and goes when the project is archived or deleted. An import has one of its own, which goes with it.
+- What these containers write in CI's worktree and package folders belongs to users that only they have. It's given back to you
+  before anybody uses these folders again. Until then, the file `ci-foreign` of the project says what has to be given back.
+  After a kill, that happens when the project starts again, before Git runs there. An import does it for its own folders
+  when it goes on, so nothing else waits for it.
+
+**What the machine needs for that:** version 2 of cgroups, `/dev/net/tun`, user namespaces, and a Docker that knows the option
+`writable-cgroups`. Ubuntu forbids programs to use new user namespaces, which only an administrator can change. `check` tries all
+of it when a project needs it, and names what is missing, with the command when there is one. The swarm never changes the machine.
+Where the machine uses AppArmor, the swarm switches Docker's profile off for this kind of container, since that forbids to
+mount. A project whose suite can't run like that waits before any work begins, and the others go on.
+
+**The exception.** With `suite_in_container: false` in `project.yaml`, the suite and the commands of the CI agent run directly on
+the machine, as your user. They can then open all your files, so only you can set it. They still get no sign-in of a model
+provider, and what they started ends with them. The other two settings have no effect then.
 
 ## 8. When an account can't be used
 

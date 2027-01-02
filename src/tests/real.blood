@@ -1,4 +1,4 @@
-/// Real containers, in a namespace that only one test has. The image is the same for all tests on the machine, whichever
+/// Real containers, in a namespace that only one test has. The two images are the same for all tests on the machine, whichever
 /// checkout they are in, and one that no test has used for a day is removed.
 namespace tests.real
 
@@ -12,63 +12,215 @@ pub fn tools() -> projects.settings.Tools {
     projects.settings.Tools { base: "debian:trixie-slim", setup: [JUST.clone()], caches: [("CARGO_HOME", "cargo")] }
 }
 
+/// An image of others that `prepare` downloads, by its digest. Docker asks the registry for one with a digest whenever it
+/// builds from it, so here it has a name that only this machine knows.
+struct Foreign { from: str, name: str }
+
+const DEBIAN: str = "debian:swarm-cafe-faa19aad47c2"
+pub const BUSYBOX: str = "busybox:swarm-cafe-850f8d5ddea5"
+/// The helper of Testcontainers 4.16.0, which asks for this name.
+pub const RYUK: str = "testcontainers/ryuk:0.14.0"
+/// DEBIAN is as it was on 2027-01-02, with Python 3.13, for which requirements.txt is.
+const FOREIGN: [Foreign; 3] = [
+    Foreign { from: "debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979", name: DEBIAN }
+    Foreign { from: "busybox@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5", name: BUSYBOX }
+    Foreign { from: "testcontainers/ryuk@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0", name: RYUK }
+]
+
+/// For all suites that start containers themselves or have a browser. `roots-dd` belongs to root there and starts as root, as
+/// an epic could have it. pip takes only what is in requirements.txt, and nothing that it would have to build with more.
+pub fn for_suites() -> projects.settings.Tools needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let file = "src/tests/stand/nested/requirements.txt"
+    let needed = tests.outside.file(file) catch {
+        std.Malformed { .. } => fail std.sys.IoError { path: file, kind: .Other { code: 0 } }
+        _ => ?
+    }
+    projects.settings.Tools {
+        base: DEBIAN
+        setup: [
+            JUST.clone()
+            "apt-get update && apt-get install -y --no-install-recommends ca-certificates chromium curl python3-venv && rm -rf /var/lib/apt/lists/*"
+            "cp /usr/bin/dd /usr/local/bin/roots-dd && chmod 4755 /usr/local/bin/roots-dd"
+            "cat > /opt/requirements.txt <<'END'\n${needed}END"
+            "python3 -m venv /opt/python && /opt/python/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/requirements.txt"
+        ]
+        caches: []
+        containers: true
+    }
+}
+
+const ALL: str = "all-tests"
+/// What older checkouts call it. They remove each image of that name that they haven't used themselves.
+const BEFORE: str = "tests"
+
 /// Whose the shared image is.
-pub fn of_all() -> run.Whose { run.Whose { swarm: "tests", project: .Some("shop") } }
+pub fn of_all() -> run.Whose { run.Whose { swarm: ALL, project: .Some("shop") } }
 
-/// A file for each image, as old as its last use.
-pub fn used() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".cache/swarm-cafe-tests/images") }
+/// What all checkouts on the machine share. Each has a HOME of its own for its tests.
+priv fn common() -> str needs { std.sys.Env } { tools.blood.shared() }
 
-/// Only one process on the machine builds or removes them at a time.
-priv fn alone<T>(work: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
+/// A file for each image, each archive of one and each Docker for the inside, as old as its last use.
+pub fn used() -> str needs { std.sys.Env } { std.path.join(common(), "images") }
+
+/// Says that it's used now. Before it's there or used, so that nobody removes it.
+pub fn marks(name: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { alone(MARKS, { => sys.write(std.path.join(used(), name), [])? })? }
+
+/// Whose folder has the Docker for the inside. Tests with the same version of it share it.
+pub fn home() -> sys.Home needs { std.sys.Fs, std.sys.Env } {
+    marks(run.engine.name()) ?? ()
+    sys.Home { root: engines(), name: run.engine.name() }
+}
+
+/// The folder of the Docker for the inside. A test fails at once without it, and says what to do.
+pub fn engine() -> str needs { sys.Linux, std.sys.Fs, std.sys.Env, std.r#test.Asserts } {
+    let folder = std.path.join(home().engine(), run.engine.name())
+    is_there(folder)
+    folder
+}
+
+/// Else the test ends here. It shows this text, but not that of an error.
+priv fn is_there(file: str) needs { sys.Linux, std.r#test.Asserts } {
+    std.test.assert_eq_str("what the tests need", if sys.exists(file) { "" } else { "$file isn't there. Run: just prepare" }, "")
+}
+
+pub fn engines() -> str needs { std.sys.Env } { std.path.join(common(), "engines") }
+
+/// Images for the Docker inside, which can't download any.
+priv fn archives() -> str needs { std.sys.Env } { std.path.join(common(), "archives") }
+
+priv fn archive(image: str) -> str { "${image.replace("/", "-").replace(":", "-")}.tar" }
+
+/// Puts this image where a suite can load it from: `docker load --input $to`.
+pub fn puts(image: str, to: str) needs { std.sys.Fs, std.sys.Env, sys.Linux, std.r#test.Asserts } fails { std.sys.IoError } {
+    let file = std.path.join(archives(), archive(image))
+    is_there(file)
+    marks(archive(image))?
+    sys.write(to, sys.read(file)?)?
+}
+
+/// Only one process on the machine does this at a time.
+priv fn alone<T>(what: str, work: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
     sys.make_folders(used())?
-    let .Some(lock) = sys.Lock.take("${used()}.lock", true)? else { fail std.sys.IoError { path: used(), kind: .WouldBlock } }
+    let file = lock_of(what)
+    let .Some(lock) = sys.Lock.take(file, true)? else { fail std.sys.IoError { path: file, kind: .WouldBlock } }
     defer lock.release()
     work()?
 }
 
+/// For marks and removing, which are short. Nobody waits with it for a build, which has the lock of its image.
+const MARKS: str = "marks"
+
+priv fn lock_of(what: str) -> str needs { std.sys.Env } { std.path.join(used(), "$what.lock") }
+
 /// Nothing in it leads out of this machine (tests/support/bin/docker).
 pub const NETWORK: str = "swarm-cafe-tests"
 
-/// All that the tests need from Docker: the images that theirs are made from, theirs, and their network. Downloads what isn't
-/// there.
-pub fn prepare() needs { run.Docker, sys.Processes, sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
-    for image in ["node:${run.image.NODE}-slim", tools().base] {
-        if docker(["image", "inspect", "--format={{.Id}}", image.clone()]).0 != 0 { asked(["pull", "--quiet", image.clone()])? }
+/// All that the tests need from Docker: the images that theirs are made from, theirs, those for the Docker inside, their
+/// network, and the Docker for the inside. Downloads what isn't there.
+pub fn prepare() needs { run.Docker, sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    for image in ["node:${run.image.NODE}-slim", tools().base] { if !has(image) { asked(["pull", "--quiet", image.clone()])? } }
+    for one in FOREIGN {
+        if has(one.name) { continue }
+        asked(["pull", "--quiet", one.from.clone()])?
+        asked(["tag", one.from.clone(), one.name.clone()])?
     }
-    let _ = shared()?
+    sys.make_folders(archives())?
+    for image in [BUSYBOX, RYUK] {
+        let file = std.path.join(archives(), archive(image))
+        marks(archive(image))?
+        alone(archive(image), { =>
+            if !sys.exists(file) {
+                asked(["save", "--output=$file.new", image.clone()])?
+                sys.move_to("$file.new", file)?
+            }
+        })?
+    }
+    let _ = found(tools())?
     // a test that builds an image of its own finds all steps of this one
-    let _ = alone({ => run.Docker.build(of_all(), run.with_just(tools()))? })?
+    let _ = found(run.with_just(tools()))?
+    let _ = found(for_suites()?)?
+    let _ = run.engine.ready(home(), sys.all_variables())?
     if docker(["network", "inspect", "--format={{.Id}}", NETWORK]).0 != 0 { asked(["network", "create", "--internal", NETWORK])? }
 }
+
+priv fn has(image: str) -> bool needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } { docker(["image", "inspect", "--format={{.Id}}", image.clone()]).0 == 0 }
 
 priv fn asked(words: Vec<str>) needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } fails { run.ContainersFailed } {
     let (code, said) = docker(words)
     if code != 0 { fail run.ContainersFailed { why: said } }
 }
 
+/// For nearly all tests.
+pub fn shared() -> run.Image needs { run.Docker, std.sys.Fs, std.sys.Env, sys.Linux } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } { found(tools())? }
+
+/// With the tools of `for_suites`, and the Docker for the inside is there too.
+pub fn of_suites() -> run.Image needs { run.Docker, std.sys.Fs, std.sys.Env, sys.Linux, std.r#test.Asserts } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    let _ = engine()
+    found(for_suites()?) catch {
+        run.BuildFailed { said } => {
+            std.test.assert_eq_str("the image for suites", said, "")
+            fail run.BuildFailed { said }
+        }
+        _ => ?
+    }
+}
+
 /// It's built when it isn't there. A test can only do that from what Docker still has.
-pub fn shared() -> run.Image needs { run.Docker, std.sys.Fs, std.sys.Env, sys.Linux } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
-    alone({ =>
-        let image = run.Docker.build(of_all(), tools()) catch {
+priv fn found(its: projects.settings.Tools) -> run.Image needs { run.Docker, std.sys.Fs, std.sys.Env, sys.Linux } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    let name = run.image.name(of_all(), its)
+    marks(name)?
+    alone(name, { =>
+        run.Docker.build(of_all(), its) catch {
             run.BuildFailed { said } => fail run.BuildFailed { said: "The image of the tests can't be built. Run: just prepare\n$said" }
             run.ContainersFailed { why } => fail run.ContainersFailed { why }
         }
-        sys.write(std.path.join(used(), image.name), [])?
-        image
     })?
 }
 
-/// One that a container still uses stays, and that of this checkout.
-pub fn remove_old() needs { sys.Processes, sys.Linux, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let own: Vec<str> = [run.image.name(of_all(), tools()), run.image.name(of_all(), run.with_just(tools()))]
-    alone({ =>
-        for name in docker(["image", "ls", "--format={{.Repository}}:{{.Tag}}", "--filter=label=${run.docker.LABEL}=tests"]).1.lines() {
-            if own.contains(name) { continue }
-            let sign = std.path.join(used(), name)
-            if (try std.sys.Fs.stat(sign)).ok() is .Some(there) {
-                if (std.sys.Clock.wall().ns - there.modified.ns) / 1000000000 < DAY { continue }
+/// Whether nobody has used it for a day. Without a mark, which an older checkout doesn't leave here, it's as old as it is there.
+pub fn is_old(marked: Option<i64>, made: i64, now: i64) -> bool { (now - (marked ?? made)) / 1000000000 >= DAY }
+
+/// When it was last used, if it has a mark.
+priv fn marked(name: str) -> Option<i64> needs { std.sys.Fs, std.sys.Env } {
+    if (try std.sys.Fs.stat(std.path.join(used(), name))).ok() is .Some(there) { .Some(there.modified.ns) } else { .None }
+}
+
+/// When this image got its name. All its layers can be older, and then Docker calls it as old as they are.
+priv fn made(name: str) -> Option<i64> needs { sys.Processes, sys.Linux, std.sys.Env, std.sys.Clock } {
+    let (code, said) = docker(["image", "inspect", "--format={{json .Created}} {{json .Metadata.LastTagTime}}", name.clone()])
+    if code != 0 { return .None }
+    let latest: Option<i64> = .None
+    for word in said.replace("\"", "").split(" ") {
+        let at = std.time.parse_rfc3339(word) catch { std.Malformed { .. } => continue }
+        if at.ns > (latest ?? at.ns - 1) { latest = .Some(at.ns) }
+    }
+    latest
+}
+
+/// One that a container still uses stays, and those of this checkout. Of the Docker for the inside and of the archives, others
+/// go a day after their last use.
+pub fn remove_old() needs { sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let own = [run.image.name(of_all(), its) for its in [tools(), run.with_just(tools()), for_suites()?]]
+    alone(MARKS, { =>
+        for whose in [ALL, BEFORE] {
+            for name in docker(["image", "ls", "--format={{.Repository}}:{{.Tag}}", "--filter=label=${run.docker.LABEL}=$whose"]).1.lines() {
+                if own.contains(name) { continue }
+                let .Some(made) = made(name) else { continue } // somebody has just removed it
+                if !is_old(marked(name), made, std.sys.Clock.wall().ns) { continue }
+                if docker(["image", "rm", name.clone()]).0 == 0 {
+                    for file in [std.path.join(used(), name), lock_of(name)] { sys.remove_file(file) ?? () }
+                }
             }
-            if docker(["image", "rm", name.clone()]).0 == 0 { sys.remove_file(sign) ?? () }
+        }
+        let mine: Vec<str> = [run.engine.name(), archive(BUSYBOX), archive(RYUK)]
+        for folder in [engines(), archives()] {
+            for name in sys.names_in(folder) ?? [] {
+                let its = std.path.join(folder, name)
+                if !mine.contains(name) && is_old(marked(name), std.sys.Fs.stat(its)?.modified.ns, std.sys.Clock.wall().ns) {
+                    sys.remove(its)?
+                    sys.remove_file(std.path.join(used(), name)) ?? ()
+                }
+            }
         }
     })?
 }
@@ -79,6 +231,22 @@ pub fn docker(words: Vec<str>) -> (i32, str) needs { sys.Processes, sys.Linux, s
     all.append_cloned(words)
     let done = sys.run(sys.Command { words: all, variables: sys.all_variables(), limit: .Some(120000) }) catch { sys.NotStarted { .. } | sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => return (127, "docker can't be started") }
     (done.code, if done.code == 0 { done.said().trim().clone() } else { done.said_wrong().trim().clone() })
+}
+
+/// The numbers that `stat` has for what is in this folder, of a link its own. In the gate, every user and group but your own is
+/// 65534 (src/tools/alone.pl). A container sees them as they are.
+pub fn numbers_of(what: str, folder: str, names: Vec<str>) -> Vec<str> needs { Docks } fails { run.BuildFailed, run.ContainersFailed, std.sys.IoError } {
+    let words: Vec<str> = ["run", "--rm", "--network=none", "--user=0:0", "--volume=$folder:/its:ro", "--workdir=/its", shared()?.name.clone(), "stat", "--format=$what"]
+    words.append_cloned(names)
+    let (code, said) = docker(words)
+    if code != 0 { fail run.ContainersFailed { why: said } }
+    said.lines()
+}
+
+/// What in this folder isn't the user's.
+pub fn others_in(folder: str) -> str needs { Docks } fails { std.sys.IoError, sys.NotStarted, sys.TookTooLong, sys.Silent, sys.Stopped } {
+    let done = sys.run(sys.Command { words: ["find", folder.clone(), "!", "-user", "${sys.user_numbers()?.0}"], variables: sys.all_variables(), errors: .WithOutput })?
+    done.said()
 }
 
 /// The containers of this namespace.
@@ -105,7 +273,8 @@ pub fn stand_in() -> Vec<run.Mount> needs { sys.Linux, std.sys.Fs, std.sys.Env, 
     ]
 }
 
-/// The real Docker, with the shared image for the tools of the tests. Only for other tools it builds one.
+/// The real Docker, with the shared image for the tools of the tests, or the one for suites when they start containers. Only for
+/// other tools it builds one.
 /// `also`: a folder that all containers see, unless it's empty. With the scripted agents in it, for projects that a swarm
 /// adds by itself.
 /// `acpx`: the mounts of `stand_in`, or none for the real one.
@@ -114,23 +283,38 @@ pub layer Sharing(also: str, acpx: Vec<run.Mount>): run.Docker needs { run.Docke
     fn build(whose: run.Whose, its: projects.settings.Tools) -> run.Image fails { run.BuildFailed, run.ContainersFailed } {
         // the shared image has `just`. The swarm adds a line for it too, two repositories bring it twice, and the assistant has none
         let known = run.with_just(tools()).setup
+        if its.containers {
+            // `for_suites`, and the swarm's line for `just`
+            let own = its.setup.filter { line => tools().setup.contains(line) || !known.contains(line) }
+            return run.Image { tools: its.clone(), ..run.Docker.build(of_all(), projects.settings.Tools { setup: own, ..its.clone() })? }
+        }
         let is_shared = its.base == tools().base && its.setup.all({ line => known.contains(line) })
         if !is_shared { return run.Docker.build(whose, its)? }
         run.Image { tools: its.clone(), ..run.Docker.build(of_all(), tools())? }
     }
     fn begin(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image) -> run.Container fails { run.ContainersFailed } {
-        let all = mounts.clone()
-        if !also.is_empty() && sys.exists(also) && !mounts.any({ one => one.source == also }) { all.push(run.Mount { source: also.clone(), writable: true }) }
+        let all = with_also(mounts, also)
         all.append_cloned(acpx)
         run.Docker.begin(whose, name, folder, all, image)?
     }
     fn start(container: run.Container, job: run.Job) -> run.Running fails { run.ContainersFailed } { run.Docker.start(container, job)? }
+    fn run_alone(whose: run.Whose, name: str, folder: str, mounts: Vec<run.Mount>, image: run.Image, how: run.Alone, job: run.Job) -> run.Running fails { run.ContainersFailed } {
+        run.Docker.run_alone(whose, name, folder, with_also(mounts, also), image, how, job)?
+    }
+    fn give_back(whose: run.Whose, folders: Vec<str>) -> () fails { run.ContainersFailed } { run.Docker.give_back(whose, folders)? }
+    fn cannot_nest(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.cannot_nest(whose)? }
     fn end(container: run.Container, job: str) -> () { run.Docker.end(container, job) }
     fn clear(container: run.Container) -> () fails { run.ContainersFailed } { run.Docker.clear(container)? }
     fn is_there(container: run.Container) -> bool { run.Docker.is_there(container) }
     fn stop(container: run.Container) -> () { run.Docker.stop(container) }
     fn clean(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.clean(whose)? }
     fn remove_images(whose: run.Whose) -> Vec<str> fails { run.ContainersFailed } { run.Docker.remove_images(whose)? }
+}
+
+priv fn with_also(mounts: Vec<run.Mount>, also: str) -> Vec<run.Mount> needs { sys.Linux } {
+    let all = mounts.clone()
+    if !also.is_empty() && sys.exists(also) && !mounts.any({ one => one.source == also }) { all.push(run.Mount { source: also.clone(), writable: true }) }
+    all
 }
 
 const OWN: str = "blood-test-"
@@ -220,12 +404,12 @@ pub fn ended(container: run.Container, job: run.Job) -> Ended needs { run.Docker
             .Line(line) => lines.push(std.text.from_utf8_lossy(line))
             .Nothing => {
                 lines.push("nothing for a minute")
-                return Ended { code: running.kill(), lines }
+                return Ended { code: running.kill().code, lines }
             }
             .End => break
         }
     }
-    Ended { code: running.ended(), lines }
+    Ended { code: running.ended().code, lines }
 }
 
 /// The command lines of all processes in the container, but not of what looks: the first is the container's own.

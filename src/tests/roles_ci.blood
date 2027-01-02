@@ -1,7 +1,9 @@
-/// What the CI agent does when the whole suite of an epic has failed: on CI's own worktree, with its commands on the machine.
+/// What the CI agent does when the whole suite of an epic has failed: on CI's own worktree, with its commands where the suite runs.
 namespace tests.roles
 
 const PROBLEM: str = "{\"what\": \"It's broken\", \"tests\": [\"test_all\"], \"place\": \"broken\", \"fix\": \"Remove it\", \"check\": \"Look for it\"}"
+/// Somebody commits what is there, and has the epic's branch there too.
+const MOVES: str = "git add --all\ngit commit --quiet -m Mine\ngit update-ref refs/heads/swarm/epic-1 HEAD"
 const VERIFIED: str = "SELECT ok FROM gate_run WHERE gate = 'verify' ORDER BY id"
 
 /// The merge requests. It notes what is opened, and can't be reached while there is a file `away`.
@@ -50,7 +52,7 @@ fn Bench.fixes(mut b: Bench, script: str) -> Vec<str> needs { Needed, sys.Points
     let .Some(there) = b.shown(1) else { return [] }
     let job = roles.Job { does: .Fixes, work: work.clone(), ticket: there, employee, number }
     let at = At { files: b.files.clone(), key: "work-${work.id}", work: .Some(work.clone()), number }
-    let said = provide { roles.ci_agent.Requests.Noted(b.files), tests.local.Local(tests.suites.docker(b.files), []), run.Run.Bench(std.sync.Shared.share(b.shop), at) } {
+    let said = provide { roles.ci_agent.Requests.Noted(b.files), tests.local.Local(tests.suites.docker(b.files), tests.suites.path()), run.Run.Bench(std.sync.Shared.share(b.shop), at) } {
         provide { run.Part.InCi(std.sync.Shared.share(b.shop), job) } { played(b.files, core.CI_AGENT, script)? }
     }
     b.decides()?
@@ -161,24 +163,80 @@ test "a merge request that can't be opened now is opened later" {
 }
 
 @tag("slow")
-test "a fix on a branch that moved says how to put it back" {
+test "a fix on a branch that moved can be handed in again" {
     provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
         in_ci() { mut b =>
             b.has_failed([("broken", "no\n")])?
-            let (before, branch) = (b.tip()?, "refs/heads/swarm/epic-1")
-            let commits = "git add --all && git -c user.name=Cy -c user.email=cy@example.com commit --quiet -m Mine; git update-ref $branch HEAD"
-            let script = "rm broken\nrun '$commits'\nhand-in --fix 'Removed what was broken'\nrun 'git update-ref $branch $before'\nhand-in --fix 'Removed what was broken'"
-            let said = b.fixes(script)?
-            has(said[2], ["the epic's branch was moved with Git, and only the swarm may do that", before])
-            assert said[4].starts_with("The suite passes") && b.results() == ["1|[\"Removed what was broken\"]"]
+            let said = b.fixes("rm broken\n$MOVES\nhand-in --fix 'Removed what was broken'\nhand-in --fix 'Removed what was broken'")?
+            has(said[1], ["the epic's branch was moved with Git, and only the swarm may do that. It's put back, and your files stay as they are. Hand in again"])
+            assert !said[1].contains("update-ref") && said[2].starts_with("The suite passes") && b.results() == ["1|[\"Removed what was broken\"]"]
             assert !b.m.show(["log", "--format=%s", b.tip()?]).contains("Mine")
         }?
         in_ci() { mut b => // whatever comes after that, nothing of it is in what the coders get
             b.has_failed([("broken", "no\n")])?
-            let (before, branch) = (b.tip()?, "refs/heads/swarm/epic-1")
-            let _ = b.fixes("put mine mine\nrun 'git add --all && git -c user.name=Cy -c user.email=cy@example.com commit --quiet -m Mine; git update-ref $branch HEAD'")?
+            let before = b.tip()?
+            let _ = b.fixes("put mine mine\n$MOVES")?
             assert b.tip()? == before
         }?
+    }
+}
+
+/// It isn't the command's own output, so the agent has to be told.
+@tag("slow")
+test "what the container of a command leaves behind is in its output" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n"), ("swarm.yaml", "tools: {containers: true}\n")])?
+            // nothing can be given back without Docker, and nothing else can run
+            let said = b.fixes("run 'echo tried; touch ${tests.suites.docker(b.files)}/broken'\nrun true")?
+            let left = "tried\nNot everything could be given back: it isn't running. Start Docker\n"
+            assert said[1] == "$left(exit code 0)" && said[2].contains("it isn't running. Start Docker")
+            let line = std.json.Value.parse(sys.read_text("${b.files}/record")?.lines()[0])?
+            assert sys.read_text(roles.json.text_at(line, "file"))?.ends_with(left)
+            assert sys.exists(b.home().foreign())
+        }?
+    }
+}
+
+/// Else it would only see what the program says that can't start them.
+@tag("slow")
+test "a command that can't start containers here is refused with what puts it right" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        in_ci() { mut b =>
+            b.has_failed([("broken", "no\n"), ("swarm.yaml", "tools: {containers: true}\n")])?
+            let docker = tests.suites.docker(b.files)
+            sys.make_folders(docker)?
+            tests.local.cannot_nest(docker, "user namespaces are restricted by AppArmor")
+            let said = b.fixes("run true")?
+            assert said[1].contains("This machine can't run the containers") && said[1].contains("sudo sysctl ${run.nested.SWITCH}=0")
+            assert tests.local.begun(docker).is_empty()
+        }?
+    }
+}
+
+@tag("slow")
+test "what the last suite left is given back before the CI agent's files are checked out" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
+        for fails_again in [true, false] {
+            in_ci() { mut b =>
+                b.has_failed([("broken", "no\n")])?
+                let (docker, folder, note) = (tests.suites.docker(b.files), b.home().ci_worktree(), b.home().foreign())
+                sys.make_folders(docker)?
+                sys.write(note, std.bytes.of_str(folder))?
+                tests.local.keeps(docker, fails_again)
+                let why = try {
+                    let said = b.fixes("run true")?
+                    assert said[1] == "(exit code 0)"
+                    ""
+                } catch {
+                    repo.Failed.Files { why } => why.clone()
+                    _ => ?
+                }
+                assert why == if fails_again { "it isn't running. Start Docker" } else { "" }
+                assert sys.exists(folder) != fails_again && sys.exists(note) == fails_again
+                assert tests.local.asked(docker) == if fails_again { [] } else { ["give back $folder"] }
+            }?
+        }
     }
 }
 
@@ -205,7 +263,7 @@ test "a protected file isn't for the CI agent, and problems are refused with all
 }
 
 @tag("slow")
-test "a command runs on the machine and is recorded" {
+test "a command runs in a container of its own and is recorded" {
     provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } {
         in_ci() { mut b =>
             b.has_failed([("broken", "no\n")])?
@@ -213,6 +271,7 @@ test "a command runs on the machine and is recorded" {
             let said = b.fixes(with_problems("run '$away'\nsee pid\nrun"))?
             assert said[1] == "${b.home().ci_worktree()}/shop\n(exit code 4)" && said[3].contains("Use `swarm run")
             assert !sys.exists("/proc/${said[2].trim()}")
+            assert tests.local.begun(tests.suites.docker(b.files)).len() == 1 && tests.local.there(tests.suites.docker(b.files)).is_empty()
             let line = std.json.Value.parse(sys.read_text("${b.files}/record")?.lines()[0])?
             assert roles.json.text_at(line, "command") == away && roles.json.number_at(line, "code") == 4
             assert sys.read_text(roles.json.text_at(line, "file"))?.contains("${b.home().ci_worktree()}/shop\n")
@@ -229,7 +288,7 @@ test "the CI agent runs the job of the project's CI again" {
                 if away { sys.write("${b.files}/away", [])? }
                 let before = b.tip()?
                 let said = b.fixes("hand-in\nagain now\nput x x\nagain\nrm x\nagain")?
-                has(said[0], ["the project's own CI failed on it", "use `swarm again`", "The whole suite has passed on the machine"])
+                has(said[0], ["the project's own CI failed on it", "use `swarm again`", "The whole suite has passed here"])
                 has(said[1], ["the project's CI failed on these files. Fix what's wrong, or use `swarm again` if it isn't here"])
                 has(said[2], ["`swarm again` takes nothing else"])
                 has(said[3], ["files are changed. Hand them in with `swarm hand-in`"])

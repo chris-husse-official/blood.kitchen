@@ -160,6 +160,7 @@ Epics, stories and tasks are the same kind of record. Each project counts its ow
     is in there too until all of it is saved, so a crash meanwhile changes nothing about how the import ends.
   - `projects/<project>/`: the project's database, its clone, its worktrees and the output of its runs.
   - `shared.db`: the swarm's own database, with the state of each project and the chat of `#help`.
+  - `engine/`: the Docker for suites that start containers themselves, with what it needs ([agents](agents.md), section 7).
   - `help/`: the records of the assistant's sessions, and what you wrote in `#help` until the swarm has taken it in.
 - They are files that you can read and edit. The website changes the same ones, and only the changed value, so your comments
   stay.
@@ -170,8 +171,9 @@ Epics, stories and tasks are the same kind of record. Each project counts its ow
   overwritten, and you're told how to bring both together.
 - **An archived project** keeps its settings, its database, its repositories and the records of its runs, so everything of it
   can still be read. A merge that is running is finished, and everything else is halted, as when an account is used up. Its
-  containers, images and package folders go. Its database still gets the tables of each new version. When the swarm ended
-  in the middle of that merge, the next start finishes it first.
+  containers, images and package folders go, and so does the store with the images of its suite (`ci-store`). Its database
+  still gets the tables of each new version. When the swarm ended in the middle of that merge, the next start finishes it
+  first.
 - **Taking it back** asks its remotes again whether they can be used. Until they've said so it stays archived, and when they
   can't be used, `#help` says why and what to do. That it's wanted back is saved, so the next start asks them again if the
   swarm ends meanwhile. Then its image is built again, and its halted agents go on.

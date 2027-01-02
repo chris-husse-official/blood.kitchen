@@ -1,0 +1,90 @@
+/// The Docker that runs inside of a container, with all that it needs: a folder on this machine, which such a container
+/// gets to read. A project can't change it, since nothing of one is in its build.
+namespace run.engine
+
+pub const DOCKER: str = "29.9.2"
+pub const SLIRP: str = "1.3.8"
+pub const COMPOSE: str = "5.7.0"
+pub const BUILDX: str = "0.38.1"
+
+/// Each download has its checksum. Busybox only unpacks one of them.
+pub fn dockerfile() -> str {
+    "FROM busybox@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 AS unpacked
+ADD --checksum=sha256:9ac225999fd5e863f7694c728ef23d480616b1e5639328fa309befd4243d69eb \\
+ https://download.docker.com/linux/static/stable/x86_64/docker-$DOCKER.tgz /docker.tgz
+RUN tar -x -z -f /docker.tgz && chmod 755 /docker/*
+FROM scratch
+COPY --from=unpacked /docker/ /
+ADD --chmod=755 --checksum=sha256:ceb1be636223078d3f7bac59ac65dc316b4d8b04291ba2781553c52b8199309a \\
+ https://github.com/rootless-containers/slirp4netns/releases/download/v$SLIRP/slirp4netns-x86_64 /slirp4netns
+ADD --chmod=755 --checksum=sha256:7758048ad38e580f22559603312874fec8bb638d021a9e64182385fc17cc12a2 \\
+ https://github.com/docker/compose/releases/download/v$COMPOSE/docker-compose-linux-x86_64 /docker-compose
+ADD --chmod=755 --checksum=sha256:e25d5cd675092bb5d1d03632fdc46cdf3fede7b514dc5f023a105e00d3ce5ad4 \\
+ https://github.com/docker/buildx/releases/download/v$BUILDX/buildx-v$BUILDX.linux-amd64 /docker-buildx
+COPY --chmod=755 inside /inside
+COPY --chmod=644 ${run.nested.PROFILE} /${run.nested.PROFILE}
+"
+}
+
+/// Another one whenever something in the folder changes.
+pub fn name() -> str {
+    let content = "[${std.json.encode(dockerfile())},\"${run.made.inside()}\",${std.json.encode(run.made.nested())}]"
+    std.text.to_hex(std.crypto.sha256(std.bytes.of_str(content)).to_vec())[0..16].clone()
+}
+
+const LOCK: str = "lock"
+
+/// The folder. It's fetched when it isn't there, which takes a while. `variables`: those of the program `docker`.
+pub fn ready(home: sys.Home, variables: Vec<(str, str)>) -> str needs {
+    sys.Processes
+    sys.Linux
+    sys.Points
+    std.sys.Fs
+    std.sys.Process
+    std.sys.Clock
+} fails { run.ContainersFailed } {
+    let folder = std.path.join(home.engine(), name())
+    if sys.exists(folder) { return folder }
+    try {
+        let .Some(lock) = sys.Lock.take(std.path.join(home.engine(), LOCK), true)? else {
+            fail run.ContainersFailed { why: "somebody else fetches Docker for the inside" }
+        }
+        defer lock.release()
+        if sys.exists(folder) { return folder } // another program was faster
+        let new = "$folder.new"
+        if sys.exists(new) { sys.remove(new)? }
+        fetches(new, variables)?
+        sys.change_mode(new, 0o755)?
+        sys.move_to(new, folder)?
+        removes_others(home.engine(), variables)?
+    } catch {
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "Docker for the inside can't be put there: $path: $kind" }
+        _ => ?
+    }
+    folder
+}
+
+priv fn fetches(new: str, variables: Vec<(str, str)>) needs { sys.Processes, sys.Linux, std.sys.Fs, std.sys.Process, std.sys.Clock } fails {
+    run.ContainersFailed
+    std.sys.IoError
+} {
+    sys.in_temporary(sys.temporary(variables)) { folder =>
+        sys.write(std.path.join(folder, "Dockerfile"), std.bytes.of_str(dockerfile()))?
+        sys.write_new(std.path.join(folder, "inside"), run.image.program()?, 0o755)?
+        sys.write(std.path.join(folder, run.nested.PROFILE), std.bytes.of_str(run.made.nested()))?
+        let to = "--output=type=local,${run.docker.in_csv("dest=$new")}"
+        let _ = run.docker.said(variables, ["build", "--progress=plain", to, folder.clone()], .{ limit: .None })?
+    }?
+}
+
+/// Those of other versions of the swarm, unless a container still has one.
+priv fn removes_others(all: str, variables: Vec<(str, str)>) needs { sys.Processes, sys.Linux, sys.Points, std.sys.Fs, std.sys.Clock } fails {
+    run.ContainersFailed
+    std.sys.IoError
+} {
+    for one in sys.names_in(all)? {
+        if one == LOCK || one == name() { continue }
+        let other = std.path.join(all, one)
+        if run.docker.said(variables, ["ps", "--all", "--quiet", "--filter=volume=$other"])?.is_empty() { sys.remove(other)? }
+    }
+}

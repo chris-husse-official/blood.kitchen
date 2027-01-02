@@ -1,4 +1,4 @@
-/// Runs a gate when it has one of the machine's slots: check in an agent's container, the whole suite on the machine.
+/// Runs a gate when it has one of the machine's slots: check in an agent's container, the whole suite in one of its own.
 ///
 /// The slots belong to all swarms on the machine. Which runs of this swarm may try to get one, `Turnstile` says.
 namespace run
@@ -130,7 +130,8 @@ pub layer NoNews: GateNews {
     fn held(_held: Held) -> () {}
 }
 
-/// What runs the gates of a project on its machine. `program`: the words that `sys.run_gate` is reached with here.
+/// What runs the gates of a project. `machine` and `program` are for a suite that you let out of its container: `program` is the
+/// words that `sys.run_gate` is reached with here.
 pub struct Gates { pub machine: run.machine.Machine, pub program: Vec<str>, pub slots: projects.settings.Slots }
 
 /// `number`: is used once in a project and begins with the ticket: "3-2" is the second run for task 3. `what`: the ticket as
@@ -201,8 +202,8 @@ pub bundle RunsGates = {
     Docker, Turnstile, GateNews, sys.Linux, sys.Processes, sys.Points, std.sys.Fs, std.sys.Process, std.sys.Clock
 }
 
-/// Returns when it has ended. The whole suite runs in CI's worktree, on the machine. `container`: that of the agent that
-/// runs check. None: check runs in an idle one with this image, and has it only while it's needed.
+/// Returns when it has ended. The whole suite runs in CI's worktree, where `run.suite` says. `container`: that of the agent
+/// that runs check. None: check runs in an idle one with this image, and has it only while it's needed.
 ///
 /// While enough earlier runs wait for a slot, it doesn't try to get one, and when one comes that is earlier, it lets that
 /// one go first. All of that is waiting.
@@ -285,7 +286,7 @@ priv fn Gates.in_slot(
     let home: view sys.ProjectHome = crew.home
     // only CI agents see its worktree, and they have CI's package folders
     let in_ci = o.gate == VERIFY || is_in(wanted.folder, home.ci_worktree())
-    let program: Vec<str> = if o.gate == VERIFY { g.program.clone() } else { [INSIDE.clone(), "gate"] }
+    let program: Vec<str> = if o.gate == VERIFY && !crew.settings.contained { g.program.clone() } else { [INSIDE.clone(), "gate"] }
     let words: Vec<str> = ["sh", "-c", there.command(o.gate) ?? ""]
     program.append_move(move words)
     let job = Job {
@@ -300,7 +301,10 @@ priv fn Gates.in_slot(
     defer sys.remove_file(o.out()) ?? ()
     let silence = if o.gate == VERIFY { there.silence.1 } else { there.silence.0 }
     try {
-        if o.gate == VERIFY { return watched(mut o, move g.machine.start(job)?, stop, silence)? }
+        if o.gate == VERIFY {
+            let suite = run.suite.of(home, crew.settings, g.machine)
+            return watched(mut o, move suite.start(there.tools, image, job)?, stop, silence)?
+        }
         if container is .Some(its) { return watched(mut o, move Docker.start(its, job)?, stop, silence)? }
         crew.for_check(image, in_ci) { its => watched(mut o, move Docker.start(its, job)?, stop, silence)? }?
     } catch {
@@ -316,7 +320,20 @@ priv fn broke(mut o: One, why: str) -> (str, bool) needs { std.sys.Fs, std.sys.C
 }
 
 priv fn watched(mut o: One, move running: Running, stop: sys.Stop, silence: i64) -> (str, bool) needs { RunsGates } fails { std.sys.IoError } {
-    errdefer { let _ = running.kill() }
+    let (why, has_ended) = hears(mut o, mut running, stop, silence) catch {
+        e => {
+            let _ = running.kill() // its file can't be written, so there is no place for what is left
+            fail e
+        }
+    }
+    let Over { code, left } = if has_ended { running.ended() } else { running.kill() }
+    for line in left { o.printed(line)? }
+    if code == 0 || code == FAILED { return ("", code == FAILED) } // also when it ended just before it was stopped
+    (if why == "" { BROKE.clone() } else { why }, false)
+}
+
+/// Until it has ended or has to. Gives back why it has to, and whether it has ended.
+priv fn hears(mut o: One, mut running: Running, stop: sys.Stop, silence: i64) -> (str, bool) needs { RunsGates } fails { std.sys.IoError } {
     let why = ""
     let has_ended = false
     while why == "" && !has_ended {
@@ -330,7 +347,5 @@ priv fn watched(mut o: One, move running: Running, stop: sys.Stop, silence: i64)
         }
     }
     if !has_ended { while running.line(0) is .Line(line) { o.printed(std.text.from_utf8_lossy(line))? } }
-    let code = if has_ended { running.ended() } else { running.kill() }
-    if code == 0 || code == FAILED { return ("", code == FAILED) } // also when it ended just before it was stopped
-    (if why == "" { BROKE.clone() } else { why }, false)
+    (why, has_ended)
 }

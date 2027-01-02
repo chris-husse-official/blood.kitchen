@@ -33,6 +33,12 @@ export function General({ shown, project }: { shown: GeneralShown, project: stri
         <Choice label="Whole suite" value={where} hint="Select where" onSave={its => set(['where'], its)}
           options={[{ value: 'machine', label: 'On this machine' }, { value: 'project', label: "In the project's CI on GitHub" }]} />
       </Row>
+      <Row at="suite_in_container" title="Whole suite in a container" about="When this is off, it runs directly on this machine and can open all your files">
+        <Toggle label="Whole suite in a container" value={shown.suite_in_container === true} onSave={its => set(['suite_in_container'], its)} />
+      </Row>
+      <Row at="devices" title="Devices" about="What the whole suite can use of this machine. One path in each line">
+        <Lines label="Devices" value={shown.devices} placeholder="/dev/kvm" onSave={its => set(['devices'], its)} />
+      </Row>
     </Section>
     <Section title="Code">
       <Row at="protected" title="Protected files" about={shown.has_adopted ? 'Only the product manager changes them. One path in each line' : 'Only the product manager changes them. Adopt a repository first'}>

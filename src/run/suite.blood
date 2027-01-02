@@ -1,0 +1,70 @@
+/// Where the whole suite and the commands of the CI agent run: each in a container of its own, which is gone afterwards. Only
+/// when you've said so in `project.yaml`, they run on the machine itself.
+namespace run.suite
+
+/// `settings`: as they are where it runs. `whose`: the container's. The image is always the project's.
+pub struct Suite { pub home: sys.ProjectHome, pub settings: projects.settings.Settings, pub machine: run.machine.Machine, pub whose: run.Whose }
+
+/// The project can work on during its import, and would end a container of that as its own.
+pub fn of(home: sys.ProjectHome, settings: projects.settings.Settings, machine: run.machine.Machine) -> Suite {
+    Suite { home: home.clone(), settings: settings.clone(), machine: machine.clone(), whose: whose(home) }
+}
+
+pub fn whose(home: sys.ProjectHome) -> run.Whose { if home.imports { run.Whose { swarm: home.of.name.clone() } } else { run.whose(home) } }
+
+/// On CI's worktree, with CI's package folders. `tools`: of these files. `image`: with them, when there is one already.
+pub fn Suite.start(s: Suite, tools: projects.settings.Tools, image: Option<run.Image>, job: run.Job) -> run.Running needs {
+    run.Docker
+    sys.Processes
+    sys.Linux
+    sys.Points
+    std.sys.Fs
+    std.sys.Process
+    std.sys.Clock
+} fails { run.BuildFailed, run.ContainersFailed } {
+    takes_back(s.home, s.whose)? // when that failed after the last one, and nothing was checked out since
+    if !s.settings.contained { return s.machine.start(job)? }
+    let its = if image is .Some(one) { one.clone() } else { run.Docker.build(run.whose(s.home), tools)? }
+    // containers of all imports have their names beside each other
+    let name = if s.whose.project.is_some() { "suite-${job.name}" } else { "suite-${s.home.name}-${job.name}" }
+    let folder = std.path.join(s.home.agents(), name)
+    let mounts = run.what_it_sees(s.home, s.settings, tools, true) catch {
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "the container $name can't be started: $path: $kind" }
+    }
+    let how = run.Alone { devices: s.settings.devices.clone() }
+    if tools.containers {
+        how.store = .Some(s.home.store())
+        how.gives_back = [one.source.clone() for one in mounts if one.writable]
+        how.gives_back.push(folder.clone())
+        // before it runs, since the swarm can be killed at any time
+        let note = s.home.foreign()
+        sys.write_whole(note, std.bytes.of_str(std.text.join(how.gives_back, "\n")), 0o644) catch {
+            std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "the container $name can't be started: $path: $kind" }
+        }
+        how.note = .Some(note)
+    }
+    run.Docker.run_alone(s.whose, name, folder, mounts, its, how, job)?
+}
+
+// ---- what it leaves -------------------------------------------------------------------------------------------------
+
+/// Gives back what a run left that could start containers, when nobody has done that since. Before anybody uses these folders,
+/// and once its container is gone.
+pub fn takes_back(home: sys.ProjectHome, whose: run.Whose) -> () needs { run.Docker, sys.Linux, std.sys.Fs } fails { run.ContainersFailed } {
+    try {
+        let .Some(text) = sys.maybe_text(home.foreign())? else { return }
+        run.Docker.give_back(whose, [one.clone() for one in text.lines()])?
+        sys.remove_file(home.foreign())?
+    } catch {
+        std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" }
+        _ => ?
+    }
+}
+
+/// With all images in it, most of which belongs to users that only its containers had. What is only a link here is left alone.
+pub fn remove_store(home: sys.ProjectHome, whose: run.Whose) -> () needs { run.Docker, sys.Linux, sys.Points } fails { run.ContainersFailed } {
+    let store = home.store()
+    if sys.kind(home.folder()) == .Link || sys.kind(store) != .Folder { return }
+    run.Docker.give_back(whose, [store.clone()])?
+    sys.remove_folder(store) catch { std.sys.IoError { path, kind } => fail run.ContainersFailed { why: "$path: $kind" } }
+}
