@@ -1,0 +1,129 @@
+/// What the server sends and takes (src/site/data.blood) is what the pages expect of it (web/src/data.ts), and the workflow
+/// in the stories of its page is the real one.
+namespace tests.site_types
+
+/// Of one side: each thing that is sent, with its parts as this side writes them, and what is one of a few words.
+struct Side { all: Map<str, Vec<str>> = Map.new(), names: Vec<str> = [], aliases: Map<str, str> = Map.new() }
+
+fn Side.has(mut s: Side, name: str, parts: Vec<str>) {
+    s.names.push(name.clone())
+    s.all.insert(name.clone(), parts.clone())
+}
+
+/// `text` between these two, or nothing.
+priv fn between(text: str, begin: str, end: str) -> str {
+    let parts = std.text.splitn(text, begin, 2)
+    if parts.len() < 2 { return "" }
+    std.text.splitn(parts[1], end, 2)[0].clone()
+}
+
+/// The words of `"a" | "b"`, or of a comment with each of them in backticks.
+priv fn words(text: str, sign: str) -> Vec<str> {
+    let parts = text.split(sign)
+    [parts[i].clone() for i in 0..parts.len() if i % 2 == 1]
+}
+
+/// `name: type`, and the words that it can be.
+priv fn part(name: str, kind: str, known: Vec<str>) -> str { if known.is_empty() { "$name: $kind" } else { "$name: $kind, ${std.text.join(known, " ")}" } }
+
+/// A comment only says words for text that is there on its own or can be missing.
+priv fn has_words(kind: str) -> bool { kind == "str" || kind == "Option<str>" }
+
+priv fn of_server(text: str) -> Side {
+    let s = Side {}
+    for one in text.split("\npub struct ") {
+        let name = std.text.splitn(one, " {\n", 2)[0].clone()
+        let inside = between(one, " {\n", "\n}")
+        if inside.is_empty() || name.contains("\n") { continue }
+        let (parts, known): (Vec<str>, Vec<str>) = ([], [])
+        for line in inside.split("\n") {
+            let it = line.trim()
+            if it.starts_with("///") { known = words(it, "`") } else if it.starts_with("pub ") {
+                let cut = std.text.splitn(it[4..it.len()].clone(), ": ", 2)
+                let kind = std.text.splitn(cut[1], " = ", 2)
+                let its = if kind.len() == 2 && kind[1].starts_with("\"") { words(kind[1], "\"") } else if has_words(kind[0]) { known } else { [] }
+                parts.push(part(cut[0], kind[0], its))
+                known = []
+            }
+        }
+        s.has(name, parts)
+    }
+    s
+}
+
+/// A type of the pages as the server writes it.
+fn Side.kind(s: Side, given: str) -> str {
+    let it = given.trim().clone()
+    if it.ends_with(" | null") { return "Option<${s.kind(it[0..it.len() - 7].clone())}>" }
+    if it == "(string | number)[]" { return "Vec<std.json.Value>" }
+    if it.ends_with("[]") { return "Vec<${s.kind(it[0..it.len() - 2].clone().replace("(", "").replace(")", ""))}>" }
+    if it.starts_with("{ [name: string]: ") { return "Map<str, ${s.kind(it[18..it.len() - 2].clone())}>" }
+    if it.starts_with("\"") { return "str" }
+    if s.aliases.get_cloned(it) is .Some(other) { return if other.starts_with("\"") { "str" } else { "std.json.Value" } }
+    match it { "string" => "str", "number" => "i64", "boolean" => "bool", _ => it }
+}
+
+priv fn of_pages(text: str) -> Side {
+    let s = Side {}
+    for line in text.lines() { if line.starts_with("export type ") {
+        let cut = std.text.splitn(line[12..line.len()].clone(), " = ", 2)
+        s.aliases.insert(cut[0].clone(), cut[1].clone())
+    } }
+    for one in text.split("\nexport interface ") {
+        let name = std.text.splitn(one, " {\n", 2)[0].clone()
+        let inside = between(one, " {\n", "\n}")
+        if inside.is_empty() || name.contains("\n") { continue }
+        let parts: Vec<str> = []
+        for line in inside.split("\n") {
+            let cut = std.text.splitn(line.trim(), ": ", 2)
+            let kind = s.kind(cut[1])
+            let bare = if cut[1].ends_with(" | null") { cut[1][0..cut[1].len() - 7].clone() } else { cut[1].clone() }
+            parts.push(part(cut[0], kind, if has_words(kind) { words(s.aliases.get_cloned(bare) ?? bare, "\"") } else { [] }))
+        }
+        s.has(name, parts)
+    }
+    s
+}
+
+priv fn file(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { sys.read_text(std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? ".", name))? }
+
+test "website: the pages expect what the server sends and takes" {
+    provide { std.sys.Host } {
+        let (server, pages) = (of_server(file("src/site/data.blood")?), of_pages(file("web/src/data.ts")?))
+        assert server.names.len() > 50
+        for name in pages.names { assert server.names.contains(name) || name == "Sent" } // what is around all of it
+        for name in server.names { std.test.assert_eq_str(name, std.text.join(pages.all.get_cloned(name) ?? ["it isn't there"], "\n"), std.text.join(server.all.get_cloned(name) ?? [], "\n")) }
+    }
+}
+
+const DRAWN: str = "web/src/workflow/definition.ts"
+
+/// The file with the workflow for the stories.
+priv fn drawn() -> str {
+    let lines: Vec<str> = [
+        "// Made from the workflow by src/tests/site_types.blood, which says what to do when it's another one."
+        "import type { LevelName, WorkflowPage } from '../data'"
+        ""
+        "export const definition: Record<LevelName, Pick<WorkflowPage, 'states' | 'transitions'>> = {"
+    ]
+    for level in ["epic", "story", "task"] {
+        let (states, transitions) = site.pages.drawing(level)
+        lines.push("  $level: {\n    states: [")
+        for one in states { lines.push("      ${std.json.encode(one)},") }
+        lines.push("    ],\n    transitions: [")
+        for one in transitions { lines.push("      ${std.json.encode(one)},") }
+        lines.push("    ],\n  },")
+    }
+    lines.push("}\n")
+    std.text.join(lines, "\n")
+}
+
+test "website: the stories draw the workflow that there is" {
+    provide { std.sys.Host } {
+        let new = std.path.join(std.sys.Env.var("SWARM_TEST_ROOT") ?? ".", ".cache/definition.ts")
+        if file(DRAWN)? != drawn() {
+            std.sys.write_text(new, drawn())?
+            assert "$DRAWN isn't the workflow any more. Copy $new there, and look at the pictures" == ""
+        }
+    }
+}

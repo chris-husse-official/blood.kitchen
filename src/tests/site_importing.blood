@@ -1,0 +1,62 @@
+/// The page of an import: how far it is, what it asks you, and why it didn't come to anything.
+namespace tests.cli
+
+priv fn Desk.import_is(d: Desk, project: str, states: str, parts: Vec<str>) needs { Needed } {
+    let page = d.page("/p/$project/import")
+    let there = std.json.Value.parse(page) ?? .Null
+    let found: Vec<str> = []
+    if there.get_view("steps") is .Some(.List { items }) { for i in 0..items.len() { found.push(hub.api.maybe_text(items[i], "state") ?? "") } }
+    std.test.assert_eq_str("the steps of $project in $page", std.text.join(found, " "), states)
+    has_all(page, parts)
+}
+
+@tag("slow")
+test "[R9.3-5] website: an import says how far it is, and what it asks you" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.is_ready()?
+        let (home, now) = (d.y.home(), projects.now())
+        d.import_is("shop", "done done done done", ["\"question\":null", "\"since\":null"])
+        d.page_has("/p/api/import", ["\"page\":\"missing\""])
+        d.page_has("/p/../import", ["\"page\":\"missing\""])
+        d.adds_api()?
+        d.import_is("api", "now later later later", ["Asking for it"])
+        // the swarm has taken it in
+        d.y.shared() { db => store.swarm.comes_to(db, "api", "importing", .None, now)? }?
+        for one in projects.orders.waiting(home)? { sys.remove_file(one.file)? }
+        let its = home.project("api")
+        sys.make_folders(its.importing().folder())?
+        d.import_is("api", "done now later later", ["Copying it", "Reading and writing work", "\"since\":\"", "\"run\":null"])
+        for (step, states, detail) in [("finding_out", "done done now later", "Trying sh check.sh"), ("running", "done done done now", "Trying sh verify.sh"), ("saving", "done done done now", "Saving what was found")] {
+            sys.write(its.importing().reached(), std.bytes.of_str("{\"step\":\"$step\",\"detail\":\"$detail\",\"run\":\"import-2\"}"))?
+            d.import_is("api", states, ["\"detail\":\"$detail\"", "\"run\":\"/p/api/runs/import-2\""])
+        }
+        // it asks you, and your answer is left for the swarm
+        let key = "import_failed api since $now"
+        sys.write(its.importing().failed(), std.bytes.of_str("$key\nA compiler is missing"))?
+        d.y.shared() { db =>
+            let _ = store.swarm.tell(db, key, "A compiler is missing", now)?
+            store.swarm.comes_to(db, "api", "import_failed", .Some("A compiler is missing"), now)?
+        }?
+        d.import_is("api", "done done done failed", ["\"question\":{", "A compiler is missing"])
+        d.refuses("answer_import", "{\"project\":\"api\",\"text\":\" \"}", 409, ["the message is empty"])
+        d.does("answer_import", "{\"project\":\"api\",\"text\":\"It's there now\"}")
+        d.import_is("api", "done done done now", ["\"question\":null"])
+        d.refuses("answer_import", "{\"project\":\"api\",\"text\":\"Again\"}", 409, ["doesn't wait for an answer"])
+    }? } }
+}
+
+test "[R9.3-5] website: what couldn't be added says why, also when nothing of it is left" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.is_ready()?
+        let now = projects.now()
+        d.y.shared() { db => let _ = store.swarm.tell(db, "not added api since $now: gone", "The repository is gone.", now)? }?
+        d.import_is("api", "done failed later later", ["It couldn't be copied", "\"failed\":\"The repository is gone.\""])
+        d.y.shared() { db => let _ = store.swarm.tell(db, "order 1", "You asked to add $API to shop. That can't be done: it's there", now)? }?
+        d.import_is("shop", "failed later later later", ["It can't be added", "it's there"])
+        // where you typed it
+        d.refuses("branches", "{\"address\":\"/srv/shop\"}", 409, ["\"field\": \"address\"", "local folder"])
+        d.refuses("add", "{\"repositories\":[{\"address\":\"$API\",\"branch\":\"\"}],\"name\":\"My Shop\"}", 409, ["\"field\": \"name\""])
+        d.refuses("add", "{\"repositories\":[{\"address\":\"https://me:s3cret@example.com/x\",\"branch\":\"\"}],\"name\":null}", 409, ["\"field\": \"address\"", "leave the password out"])
+        assert !sys.text_of(d.sent("branches", "{\"address\":\"https://me:s3cret@example.com/x\"}").body).contains("s3cret")
+    }? } }
+}

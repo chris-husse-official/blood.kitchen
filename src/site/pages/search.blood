@@ -1,0 +1,127 @@
+/// Finds messages and tickets by their words, in one project and `#help` or everywhere, and the tickets that are suggested
+/// while you type a `#`.
+namespace site.pages
+
+const MOST_HITS: i64 = 50 // the newest ones
+const BEFORE: u64 = 60 // bytes of a message that are shown before the first of the words
+const LONG_HIT: u64 = 240
+const SUGGESTED: u64 = 8
+
+/// `project`: only there and in `#help`. None: everywhere. What is archived is never searched.
+pub fn Look.search(l: Look, words: str, project: Option<str>) -> site.data.Hits needs { Reads } fails { projects.Refusal } {
+    let found = l.with_shared({ db => hits(db, .None, words) catch { e => fail no(e) } })? ?? []
+    let left_out: Vec<str> = []
+    for one in l.projects()? {
+        if is_over(one.state) || project.is_some() && project != .Some(one.name.clone()) { continue }
+        let there = l.with_project(one, { db => hits(db, .Some(one.name.clone()), words) catch { e => fail no(e) } }) catch {
+            projects.Refusal { .. } => {
+                left_out.push(one.name.clone())
+                continue
+            }
+        }
+        found.append_cloned(there ?? [])
+    }
+    found.sort_by({ a, b => store.times.read(b.at).ns.cmp(store.times.read(a.at).ns) })
+    found.truncate(std.num.min(found.len(), MOST_HITS.to_u64()))
+    site.data.Hits { found, left_out }
+}
+
+pub fn hits(db: lite.Db, project: Option<str>, words: str) -> Vec<site.data.Hit> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<site.data.Hit> = []
+    for one in chat.search.find(db, words, MOST_HITS)? {
+        match one {
+            .Ticket(its) => {
+                let at = db.rows("SELECT at FROM event WHERE id = (SELECT max(event) FROM version WHERE ticket = ?)", [.Int(its.id)])?[0].text(0)
+                all.push(site.data.Hit {
+                    project: project.clone(), kind: "ticket", at, title: "#${its.id} ${its.title}", who: .None, text: in_one_line(its.text)
+                    opens: "/p/${encoded(project ?? "")}/tickets/${its.id}"
+                })
+            }
+            .Message(its) => all.push(of_message(project, its, words))
+        }
+    }
+    all
+}
+
+priv fn of_message(project: Option<str>, one: chat.Message, words: str) -> site.data.Hit {
+    let of = if project is .Some(its) { "/p/${encoded(its)}" } else { "" }
+    let channel = one.place.channel.clone() ?? ""
+    let first = one.place.thread ?? one.id
+    let (opens, title) = if one.place.ticket is .Some(ticket) { ("$of/tickets/$ticket", "Comment on #$ticket") } else {
+        (if project.is_none() { "/help/$first" } else { "$of/channels/${encoded(channel)}/$first" }, if one.id == first { "#$channel" } else { "Thread in #$channel" })
+    }
+    site.data.Hit {
+        project: project.clone(), kind: "message", at: moment(one.at), title, who: .Some(one.author.clone()), text: part_with(one.text, words)
+        opens: "$opens?message=${one.id}"
+    }
+}
+
+/// Where the first of the words is. When it's written in another way there, such as without its accent, it's the beginning.
+pub fn part_with(text: str, words: str) -> str {
+    let line = in_one_line(text)
+    let small = line.lower()
+    let first = line.len()
+    if small.len() == line.len() { for word in chat.text.words(words) { first = std.num.min(first, small.find(word.lower()) ?? line.len()) } }
+    let begin = 0u64
+    if first < line.len() && first > BEFORE {
+        begin = first - BEFORE
+        while begin < first && line.byte(begin) != ' ' { begin += 1 }
+        begin += 1
+    }
+    let rest = line[std.num.min(begin, line.len())..line.len()].clone()
+    let shown = its_start(rest, LONG_HIT)
+    "${if begin > 0 { "…" } else { "" }}$shown${if shown.len() < rest.len() { "…" } else { "" }}"
+}
+
+pub fn in_one_line(text: str) -> str { std.text.join(chat.text.words(without_signs(text)), " ") }
+
+/// Without the most common signs of its formatting, for an extract on one line.
+pub fn without_signs(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        let rest = line.trim_start().clone()
+        if rest.starts_with("```") || rest.starts_with("~~~") { continue }
+        let marks = 0u64
+        while marks < rest.len() && rest.byte(marks) == '#' { marks += 1 }
+        if marks > 0 && marks <= 6 && marks < rest.len() && rest.byte(marks) == ' ' { rest = rest[marks + 1..rest.len()].clone() } else {
+            for sign in ["> ", ">", "- ", "* ", "+ "] { if rest.starts_with(sign) {
+                rest = rest[sign.len()..rest.len()].clone()
+                break
+            } }
+        }
+        lines.push(rest)
+    }
+    let plain = std.text.join(lines, "\n")
+    for sign in ["**", "`"] { plain = without_pairs(plain, sign) }
+    plain
+}
+
+/// Only where two of them are around something.
+priv fn without_pairs(text: str, sign: str) -> str {
+    let parts = text.split(sign)
+    let out = ""
+    for i in 0..parts.len() {
+        out.push(parts[i])
+        let is_last_alone = parts.len() % 2 == 0 && i + 2 == parts.len() // nothing closes it
+        if is_last_alone { out.push(sign) }
+    }
+    out
+}
+
+/// Those whose number begins with what is typed, and those that have it in their title.
+pub fn suggestions(db: lite.Db, typed: str) -> site.data.Suggestions needs { lite.Sqlite } fails { lite.Refused } {
+    let words = chat.text.folded(typed)
+    let (same, begins, others): (Vec<site.data.TicketSuggested>, Vec<site.data.TicketSuggested>, Vec<site.data.TicketSuggested>) = ([], [], [])
+    for row in db.rows("""
+        SELECT t.id, t.level, v.title FROM ticket t JOIN version v ON v.ticket = t.id
+        WHERE v.number = (SELECT max(number) FROM version WHERE ticket = t.id) ORDER BY t.id DESC
+        """, [])? {
+        let one = site.data.TicketSuggested { id: row.int(0), level: row.text(1), title: row.text(2) }
+        let id = "${one.id}"
+        if id == words { same.push(one) } else if id.starts_with(words) { begins.push(one) } else if chat.text.folded(one.title).contains(words) { others.push(one) }
+    }
+    same.append_cloned(begins)
+    same.append_cloned(others)
+    same.truncate(std.num.min(same.len(), SUGGESTED))
+    site.data.Suggestions { tickets: same }
+}

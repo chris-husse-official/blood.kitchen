@@ -1,0 +1,347 @@
+/// Changes what a YAML text says, and leaves all other lines as they are, with your comments and your way to write it.
+/// The parser only says where each value is: the text is changed there, a little at a time, and read again after that.
+namespace projects.yaml
+
+const MOST_CHANGES: u64 = 2000 // little ones of one text. Only what can't be reached needs more
+
+/// The text says it in a way that is only understood here, but not written, such as with `&` and `*`.
+@derive(Eq, Show)
+pub struct CannotBeEdited {}
+
+/// One step into a group, or into a list.
+@derive(Eq, Show)
+pub enum Step { Name(str), Item(u64) }
+
+/// The same text, but this is what it says. `text`: is valid, and a group or empty.
+pub fn edited(text: str, wanted: Value) -> str fails { CannotBeEdited } {
+    let its = text.clone()
+    for _ in 0..MOST_CHANGES {
+        let now = try { read(its)? } catch { Wrong => fail CannotBeEdited {} }
+        let (nodes, root) = try { nodes_of(its)? } catch { Wrong => fail CannotBeEdited {} }
+        if root is .Some(first) {
+            if !now.is_null() {
+                if is_same(now, wanted) { return its }
+                let e = Editor { text: its.clone(), nodes }
+                its = e.nearer(first, now, wanted)?
+                continue
+            }
+        }
+        let .Group(all) = wanted else { fail CannotBeEdited {} }
+        if all.is_empty() { return its }
+        its = with_lines(its, its.len(), entry(all[0].0, all[0].1, "")?)
+    }
+    fail CannotBeEdited {}
+}
+
+/// The text where this setting is another one, or one more in a list. The groups that it's in come with it.
+pub fn with_value_at(text: str, path: Vec<Step>, value: Value) -> str fails { CannotBeEdited } {
+    edited(text, put(said_by(text)?, path, 0, value)?)?
+}
+
+/// As `with_value_at`, but this setting isn't in it any more. When it wasn't, nothing changes.
+pub fn without(text: str, path: Vec<Step>) -> str fails { CannotBeEdited } { edited(text, taken(said_by(text)?, path, 0))? }
+
+/// A text that says nothing is a group with nothing in it.
+priv fn said_by(text: str) -> Value fails { CannotBeEdited } {
+    let now = try { read(text)? } catch { Wrong => fail CannotBeEdited {} }
+    if now.is_null() { .Group([]) } else { now }
+}
+
+priv fn put(there: Value, path: Vec<Step>, at: u64, value: Value) -> Value fails { CannotBeEdited } {
+    if at == path.len() { return value.twin() }
+    match path[at] {
+        .Name(name) => {
+            let all: Vec<(Value, Value)> = []
+            if there is .Group(them) { for one in them { all.push((one.0.twin(), one.1.twin())) } } else if !there.is_null() { fail CannotBeEdited {} }
+            for i in 0..all.len() {
+                if !is_called(all[i].0, name) { continue }
+                all[i] = (.Text(name.clone()), put(all[i].1, path, at + 1, value)?)
+                return .Group(all)
+            }
+            all.push((.Text(name.clone()), put(.Null, path, at + 1, value)?))
+            .Group(all)
+        }
+        .Item(number) => {
+            let .List(them) = there else { fail CannotBeEdited {} }
+            let all = [one.twin() for one in them]
+            if number < all.len() { all[number] = put(all[number], path, at + 1, value)? }
+            else if number == all.len() { all.push(put(.Null, path, at + 1, value)?) }
+            else { fail CannotBeEdited {} }
+            .List(all)
+        }
+    }
+}
+
+priv fn taken(there: Value, path: Vec<Step>, at: u64) -> Value {
+    let is_last = at + 1 == path.len()
+    match path[at] {
+        .Name(name) => {
+            let .Group(them) = there else { return there.twin() }
+            let all: Vec<(Value, Value)> = []
+            for one in them {
+                if !is_called(one.0, name) { all.push((one.0.twin(), one.1.twin())) }
+                else if !is_last { all.push((one.0.twin(), taken(one.1, path, at + 1))) }
+            }
+            .Group(all)
+        }
+        .Item(number) => {
+            let .List(them) = there else { return there.twin() }
+            let all: Vec<Value> = []
+            for i in 0..them.len() {
+                if i != number { all.push(them[i].twin()) } else if !is_last { all.push(taken(them[i], path, at + 1)) }
+            }
+            .List(all)
+        }
+    }
+}
+
+priv fn is_called(name: Value, it: str) -> bool { if name is .Text(its) { its == it } else { false } }
+
+/// In a group, the order is only how it's written.
+pub fn is_same(one: Value, other: Value) -> bool {
+    if one is .Group(its) {
+        let .Group(others) = other else { return false }
+        if its.len() != others.len() { return false }
+        for i in 0..its.len() {
+            let .Some(at) = index_of(others, its[i].0) else { return false }
+            if !is_same(its[i].1, others[at].1) { return false }
+        }
+        return true
+    }
+    if one is .List(its) {
+        let .List(others) = other else { return false }
+        if its.len() != others.len() { return false }
+        for i in 0..its.len() { if !is_same(its[i], others[i]) { return false } }
+        return true
+    }
+    !(other is .Group(_) | .List(_)) && one == other
+}
+
+priv fn index_of(all: Vec<(Value, Value)>, name: Value) -> Option<u64> {
+    for i in 0..all.len() { if all[i].0 == name { return .Some(i) } }
+    .None
+}
+
+/// From which byte to which.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// One change that brings a text nearer to what it has to say.
+priv struct Editor { text: str, nodes: Vec<Node> }
+
+/// `now`: what this node says, which is something else.
+priv fn Editor.nearer(e: Editor, id: u64, now: Value, wanted: Value) -> str fails { CannotBeEdited } {
+    if now is .Group(its) { if wanted is .Group(them) { if e.nodes[id].form == .Group { return e.group(id, its, them)? } } }
+    if now is .List(its) { if wanted is .List(them) { if e.nodes[id].form == .List { return e.list(id, its, them)? } } }
+    fail CannotBeEdited {}
+}
+
+/// What is new comes first, so the group is never empty in between.
+priv fn Editor.group(e: Editor, id: u64, now: Vec<(Value, Value)>, wanted: Vec<(Value, Value)>) -> str fails { CannotBeEdited } {
+    let items = e.nodes[id].items.clone()
+    let there: Vec<(Value, Value)> = []
+    for i in 0..items.len() / 2 {
+        let its = e.where_is(items[2 * i])?
+        there.push((try { read(e.text[its.from..its.to].clone())? } catch { Wrong => fail CannotBeEdited {} }, .Null))
+    }
+    for one in wanted {
+        let .Some(at) = index_of(there, one.0) else { return e.insert(id, there.len(), .Some(one.0.twin()), one.1)? }
+        let .Some(before) = index_of(now, one.0) else { fail CannotBeEdited {} }
+        if !is_same(now[before].1, one.1) { return e.change(.Some(items[2 * at]), items[2 * at + 1], now[before].1, one.1)? }
+    }
+    for one in now {
+        if index_of(wanted, one.0).is_some() { continue }
+        let .Some(at) = index_of(there, one.0) else { fail CannotBeEdited {} }
+        return e.remove(id, at)?
+    }
+    fail CannotBeEdited {}
+}
+
+/// What is the same at the beginning and at the end stays.
+priv fn Editor.list(e: Editor, id: u64, now: Vec<Value>, wanted: Vec<Value>) -> str fails { CannotBeEdited } {
+    let most = std.num.min(now.len(), wanted.len())
+    let (before, after): (u64, u64) = (0, 0)
+    while before < most && is_same(now[before], wanted[before]) { before += 1 }
+    while before + after < most && is_same(now[now.len() - 1 - after], wanted[wanted.len() - 1 - after]) { after += 1 }
+    if before + after == now.len() { return e.insert(id, before, .None, wanted[before])? }
+    if before + after == wanted.len() { return e.remove(id, before)? }
+    e.change(.None, e.nodes[id].items[before], now[before], wanted[before])?
+}
+
+// ---- the text -------------------------------------------------------------------------------------------------------
+
+priv fn has_some(v: Value) -> bool { if v is .Group(all) { !all.is_empty() } else if v is .List(all) { !all.is_empty() } else { false } }
+
+/// `name`: none in a list.
+priv fn Editor.change(e: Editor, name: Option<u64>, value: u64, now: Value, wanted: Value) -> str fails { CannotBeEdited } {
+    let its = e.where_is(value)?
+    let begins = its.from
+    if name is .Some(one) {
+        let end = e.where_is(one)?.to
+        if its.from < end { fail CannotBeEdited {} } // it's somewhere else, and only named here
+        begins = (std.text.find_from(e.text, ":", end) catch { NotFound => fail CannotBeEdited {} }) + 1
+        if begins > its.from { fail CannotBeEdited {} }
+    }
+    if has_some(now) && has_some(wanted) && (now is .Group(_)) == (wanted is .Group(_)) { return e.nearer(value, now, wanted)? }
+    let said = inline(wanted, false)?
+    let between = e.text[begins..its.from].clone()
+    let rest = e.text[its.to..].clone()
+    if between.contains("\n") { // a group or a list below its name goes up beside it
+        let first = between[0..std.text.rfind(between, "\n") ?? 0].clone()
+        return "${e.text[0..begins]} $said${first.strip_suffix("\r") ?? first}$rest"
+    }
+    if its.from > 0 && (e.text.byte(its.from - 1) == ':' || e.text.byte(its.from - 1) == '-') { said = " $said" }
+    let spaces = std.text.skip_bytes(rest, 0) { b => b == ' ' }
+    if spaces > 0 && spaces < rest.len() && rest.byte(spaces) == '#' { // a comment stays where it is, if there is room
+        let room = spaces.to_i64() + e.text[its.from..its.to].char_count().to_i64() - said.char_count().to_i64()
+        rest = "${" ".repeat(std.num.max(1, room).to_u64())}${rest[spaces..]}"
+    }
+    "${e.text[0..its.from]}$said$rest"
+}
+
+/// `name`: none in a list.
+priv fn Editor.insert(e: Editor, id: u64, at: u64, name: Option<Value>, value: Value) -> str fails { CannotBeEdited } {
+    let them = e.children(id)?
+    let place = e.nodes[id].place
+    let text = e.text.clone()
+    if e.nodes[id].in_brackets {
+        let said = inline(value, false)?
+        if name is .Some(its) { said = "${inline(its, true)?}: $said" }
+        if at > 0 {
+            let end = them[at - 1].to
+            return "${text[0..end]}, $said${text[end..]}"
+        }
+        let start = if them.is_empty() { (std.text.find_from(text, if e.nodes[id].form == .Group { "{" } else { "[" }, place.from) ?? place.from) + 1 } else { them[0].from }
+        return "${text[0..start]}$said${if them.is_empty() { "" } else { ", " }}${text[start..]}"
+    }
+    let pad = " ".repeat(place.column.to_u64())
+    let lines = if name is .Some(its) { entry(its, value, pad)? } else { item(value, pad)? }
+    let there = if at > 0 { e.after(them[at - 1].to) } else { e.line_of(e.dash(them[0].from)) }
+    with_lines(text, there, lines)
+}
+
+/// There are others, except in a text that is one group in `{}`.
+priv fn Editor.remove(e: Editor, id: u64, at: u64) -> str fails { CannotBeEdited } {
+    let them = e.children(id)?
+    let its = them[at]
+    let text = e.text.clone()
+    if e.nodes[id].in_brackets {
+        if at + 1 < them.len() { return "${text[0..its.from]}${text[them[at + 1].from..]}" }
+        return "${text[0..if at > 0 { them[at - 1].to } else { its.from }]}${text[its.to..]}"
+    }
+    let begins = if e.nodes[id].form == .List { e.dash(its.from) } else { its.from }
+    let line = e.line_of(begins)
+    if !text[line..begins].trim().is_empty() { // the first one of a group in a list, behind the `-`
+        if at + 1 == them.len() { fail CannotBeEdited {} }
+        return "${text[0..its.from]}${text[them[at + 1].from..]}"
+    }
+    "${text[0..line]}${text[e.after(its.to)..]}"
+}
+
+// ---- where something is ---------------------------------------------------------------------------------------------
+
+/// Without what the parser counts to it although it comes after it, such as empty lines and comments.
+priv fn Editor.where_is(e: Editor, id: u64) -> Span fails { CannotBeEdited } {
+    let node = e.nodes[id]
+    if node.form != .Scalar && !node.in_brackets {
+        let them = e.children(id)?
+        return Span { from: node.place.from, to: if them.is_empty() { node.place.from } else { them[them.len() - 1].to } }
+    }
+    Span { from: node.place.from, to: node.place.from + e.text[node.place.from..node.place.to].trim_end().len() }
+}
+
+/// From where to where each goes, with its name in a group.
+priv fn Editor.children(e: Editor, id: u64) -> Vec<Span> fails { CannotBeEdited } {
+    let node = e.nodes[id]
+    let step: u64 = if node.form == .Group { 2 } else { 1 }
+    let found: Vec<Span> = []
+    let last = node.place.from
+    for i in 0..node.items.len() / step {
+        let its = Span { from: e.where_is(node.items[step * i])?.from, to: e.where_is(node.items[step * i + step - 1])?.to }
+        if its.from < last || its.to < its.from { fail CannotBeEdited {} } // it's somewhere else, and only named here
+        last = its.to
+        found.push(its)
+    }
+    found
+}
+
+priv fn Editor.dash(e: Editor, before: u64) -> u64 { std.text.rfind(e.text[0..before], "-") ?? 0 }
+
+priv fn Editor.line_of(e: Editor, at: u64) -> u64 {
+    let end = std.text.rfind(e.text[0..at], "\n") catch { NotFound => return 0 }
+    end + 1
+}
+
+/// Where the next line begins.
+priv fn Editor.after(e: Editor, at: u64) -> u64 {
+    let end = std.text.find_from(e.text, "\n", at) catch { NotFound => return e.text.len() }
+    end + 1
+}
+
+// ---- how something new is written -----------------------------------------------------------------------------------
+
+/// On one line, and right in every place.
+priv fn inline(v: Value, is_name: bool) -> str fails { CannotBeEdited } {
+    match v {
+        .List(all) => {
+            let parts: Vec<str> = []
+            for one in all { parts.push(inline(one, false)?) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Group(all) => {
+            let parts: Vec<str> = []
+            for one in all { parts.push("${inline(one.0, true)?}: ${inline(one.1, false)?}") }
+            "{${std.text.join(parts, ", ")}}"
+        }
+        .Names(_) | .Pair(_) | .Bytes(_) => fail CannotBeEdited {}
+        .Text(text) => {
+            // an address, which would have quotes otherwise
+            if text.contains("://") && is_plain_everywhere(text) { return text.clone() }
+            in_one_line(v, is_name)
+        }
+        _ => in_one_line(v, is_name)
+    }
+}
+
+priv fn is_plain_everywhere(text: str) -> bool {
+    let its = Value.Text(text.clone())
+    let all: Value = .List([its.twin(), group([("a", its.twin())]), group([(text.clone(), .Int(1))])])
+    try { read("[$text, {a: $text}, {$text: 1}]")? == all } catch { Wrong => false }
+}
+
+priv fn has_inner(v: Value) -> bool {
+    if v is .Group(all) { for one in all { if one.1 is .Group(_) | .List(_) { return true } } }
+    if v is .List(all) { for one in all { if one is .Group(_) { return true } } }
+    false
+}
+
+/// The lines of a setting. Only a group or a list with others in it needs more than one.
+priv fn entry(name: Value, value: Value, pad: str) -> Vec<str> fails { CannotBeEdited } {
+    let said = "$pad${inline(name, true)?}:"
+    if !has_inner(value) { return ["$said ${inline(value, false)?}"] }
+    let lines = [said]
+    if value is .Group(all) { for one in all { lines.append_move(entry(one.0, one.1, "$pad  ")?) } }
+    if value is .List(all) { for one in all { lines.append_move(item(one, "$pad  ")?) } }
+    lines
+}
+
+priv fn item(value: Value, pad: str) -> Vec<str> fails { CannotBeEdited } {
+    let .Group(all) = value else { return ["$pad- ${inline(value, false)?}"] }
+    if all.is_empty() { return ["$pad- {}"] }
+    let lines: Vec<str> = []
+    for one in all { lines.append_move(entry(one.0, one.1, "$pad  ")?) }
+    lines[0] = "$pad- ${lines[0].trim_start()}"
+    lines
+}
+
+priv fn with_lines(text: str, at: u64, lines: Vec<str>) -> str {
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = text[0..at].clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push(end) }
+    for line in lines {
+        out.push(line)
+        out.push(end)
+    }
+    out.push(text[at..])
+    out
+}

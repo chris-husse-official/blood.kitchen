@@ -11,41 +11,47 @@ priv fn next_to(t: tests.swarms.There) -> You needs { std.sys.Env } {
     y
 }
 
-priv const PATIENCE: i64 = 20000 // ms
+/// The projects of this swarm, each with its state.
+priv fn states(t: tests.swarms.There) -> Vec<str> needs { lite.Sqlite } { tests.swarms.rows(t.home.of.shared_database(), "SELECT name || ': ' || state || ' ' || coalesce(why, '') FROM project ORDER BY name") }
 
-/// Until this command prints this.
-priv fn You.until(y: You, words: Vec<str>, part: str) needs { Needed, std.sys.Clock } {
-    let end = std.sys.Clock.now() + PATIENCE.to_u64() * 1000000
-    let last = y.types(words)
-    while !last.out.contains(part) && std.sys.Clock.now() < end {
+/// Until there is such a line, or one that begins with it.
+priv fn until_there(t: tests.swarms.There, begins: str, lines: () -> Vec<str> from {}) needs { tests.swarms.Needed } {
+    for _ in 0..400 {
+        if lines().any({ one => one.starts_with(begins) }) { return }
         run.rests(50)
-        last = y.types(words)
     }
-    has_all(last.out, [part.clone()])
+    t.has_failed("there is no $begins in ${lines()}")
+}
+
+/// You add a project on the website. Why it can't be.
+priv fn adds_these(t: tests.swarms.There, providers: Vec<projects.providers.Provider>, asked: Vec<projects.adding.Asked>, name: Option<str>) -> str needs { Needed, tests.swarms.Needed } {
+    try {
+        let _ = projects.commands.Yours { home: t.home.of.clone(), providers: providers.clone() }.add(asked, name)?
+        ""
+    } catch { projects.Refusal { why } => why }
+}
+
+/// You write in `#help`.
+priv fn asks_help(t: tests.swarms.There, text: str) needs { Needed } {
+    let left: Option<()> = try projects.help.leave(t.home.of, .Post(chat.Post { id: outer.requests.random(), author: chat.HUMAN.clone(), place: core.Place { channel: .Some("help") }, text: text.clone() }))
+    assert left.is_some()
 }
 
 @tag("slow")
-test "[R4.2-1] a wish from before the start is there, and tickets and chat work while it runs" {
+test "[R4.2-1] a wish from before the start is there, and the chat works while it runs" {
     provide { tests.swarms.Ground } { provide { tests.outer_stage.Stage.Here, projects.adding.Reach.Has } { std.r#test.with_temp_dir("beside") { root =>
         let t = tests.swarms.there(root, tests.swarms.How {})?
-        let y = next_to(t)
-        let _ = y.does(["chat", "--project", "shop", "write", "#product", "I'd like a cart"])
+        t.you("#product", "I'd like a cart")
         let its = t.program([])?
-        t.until("SELECT 1 FROM ticket")
-        y.until(["tickets"], "I'd like a cart")
-        has_all(y.does(["tickets"]), ["backlog", "swarmcafe chat --project shop write \"#1\""])
+        t.until("SELECT 1 FROM ticket WHERE state = 'backlog'")
         let lock = sys.read_text("${t.home.database()}.lock") ?? ""
         assert lock.contains("`swarmcafe serve`")
         let taken = try { store.Lock.take(t.home.database(), "somebody else")?.release(); "" } catch { store.InUse { holder, .. } => holder, std.sys.IoError { path, .. } => path }
         assert taken == lock
-        let _ = y.does(["chat", "--project", "shop", "write", "#dev", "@quinn is it slow?"])
-        y.until(["chat", "--project", "shop", "read", "#dev"], "woken up: Quinn")
+        t.you("#dev", "@quinn is it slow?")
+        t.until("SELECT 1 FROM chat_wake WHERE employee = 'Quinn'")
         assert its.stops() == 0
         assert (sys.names_in(t.home.chat()) ?? []).is_empty() // nothing is left to be read
-        let before = std.sys.Fs.read(t.home.database())?
-        let _ = y.does(["tickets"])
-        let _ = y.does(["tickets", "1"])
-        assert std.sys.Fs.read(t.home.database())? == before
     }? } }
 }
 
@@ -59,10 +65,10 @@ test "serve without an account says how to sign in, and that works while it runs
         t.until_said("sign-in for scripted: there is none. Run `swarmcafe login scripted`")
         t.until_said("is running")
         assert !(sys.read_text("$root/out") ?? "").contains("doesn't run") && std.text.join(t.told(), "\n").contains("`swarmcafe login scripted`")
-        y.until(["projects"], "shop: ready")
-        let _ = y.does(["chat", "write", "#help", "What is an epic?"])
+        until_there(t, "shop: ready") { states(t) }
+        asks_help(t, "What is an epic?")
         assert y.gives(["login", "scripted"], .Some("right")).code == 0
-        y.until(["chat"], "Fine")
+        until_there(t, "Fine") { t.told() }
         assert its.stops() == 0
     }? } }
 }
@@ -75,10 +81,10 @@ test "[R1.2-1] serve without a project, and one is added while it runs" {
         sys.remove(t.home.settings())?
         let its = t.program([])?
         t.until_said("is running")
-        has_all(y.does(["check"]), ["project: there is none. Add one with `swarmcafe projects add <address>"])
-        let _ = y.does(["projects", "add", "ssh://git@example.com$root/project"])
+        has_all(y.does(["check"]), ["project: there is none. Add one on the website, which `swarmcafe serve` starts"])
+        assert adds_these(t, t.providers, [projects.adding.Asked { address: "ssh://git@example.com$root/project" }], .None) == ""
         // its settings are those of a new project, and none of their providers is here
-        y.until(["projects"], "project: import failed")
+        until_there(t, "project: import_failed") { states(t) }
         assert (y.asked() ?? ["unreadable"]).is_empty()
         assert its.stops() == 0
     }? } }
@@ -135,14 +141,11 @@ test "[R11.1-1] what an old database had is there after the start, and the next 
         let its = t.program([])?
         t.until_said("is running")
         assert its.stops() == 0
-        let y = next_to(t)
         let last = "${store.project().last()}"
         let copies = sys.names_in(t.home.copies())?
         assert version(t) == last && copies.len() == 1
         for file in [t.home.database(), "${t.home.copies()}/${copies[0]}"] { assert tests.swarms.rows(file, "SELECT id, text FROM chat_message") == ["1|An old basket"] }
-        has_all(y.does(["chat", "--project", "shop", "search", "basket"]), ["An old basket"])
-        has_all(y.does(["tickets"]), ["There is no open epic"])
-        let _ = y.does(["chat", "--project", "shop", "write", "#product", "I'd like a cart"])
+        t.you("#product", "I'd like a cart")
         sys.remove_file("$root/out")?
         let again = t.program([])?
         t.until("SELECT 1 FROM ticket")
@@ -245,7 +248,7 @@ test "a project that can't start says how to fix it, and the swarm goes on witho
                 t.until_said("The project shop doesn't run")
                 assert its.stops() == 0
                 has_all(std.text.join(t.told(), "\n"), ["The project shop doesn't run", wrong.clone()])
-                has_all(next_to(t).does(["projects"]), ["shop: wrong", wrong.clone()])
+                has_all(std.text.join(states(t), "\n"), ["shop: wrong", wrong.clone()])
                 assert t.all("SELECT 1 FROM run").is_empty()
             }?
         }

@@ -1,0 +1,371 @@
+/// Changing one setting: what the files say now, what is wrong with it, and the text with the change. Nothing is written
+/// here.
+namespace projects.settings
+
+@derive(Copy, Eq, Show)
+pub enum File { Shared, Project, Gates }
+
+pub fn File.word(f: File) -> str {
+    match f {
+        .Shared => "shared"
+        .Project => "project"
+        .Gates => "gates"
+    }
+}
+
+pub fn file_named(word: str) -> Option<File> {
+    match word {
+        "shared" => .Some(.Shared)
+        "project" => .Some(.Project)
+        "gates" => .Some(.Gates)
+        _ => .None
+    }
+}
+
+/// What it says when it says nothing.
+pub fn File.usual(f: File) -> projects.yaml.Value {
+    usual(match f {
+        .Shared => SHARED
+        .Project => PROJECT
+        .Gates => GATES_YAML
+    })
+}
+
+/// A file can say only a part of these, and the rest has its default. Of all others, it says everything or nothing.
+const GROUPS: [str; 5] = ["limits", "slots", "check", "verify", "tools"]
+
+priv fn is_group(name: str) -> bool { GROUPS.to_vec().contains(name) }
+
+const NOT_HERE: str = "The file says this in a way that can't be changed here, such as with & and *. Change it in the file"
+
+/// What you gave for this setting can't be there.
+@derive(Eq, Show)
+pub struct WrongAt { pub field: str, pub why: str }
+
+// ---- what they say --------------------------------------------------------------------------------------------------
+
+/// All settings of the file, with the default of what it leaves out. It can also be something wrong. None: nothing in it
+/// can be read.
+pub fn says(file: File, text: str) -> Option<projects.yaml.Value> {
+    let all = file.usual()
+    let r = Reader { providers: [], about: About {}, file: "" }
+    let .Some((given, _)) = r.parsed(text, all) else { return .None }
+    let raw = projects.yaml.read(text) catch { projects.yaml.Wrong { .. } => return .None }
+    let found: Vec<(str, projects.yaml.Value)> = []
+    for one in given.all {
+        let name = one.0.clone()
+        if is_group(name) {
+            found.push((name, with_default(part(raw, name), part(all, name))))
+        } else if name == "providers" && one.1 is .Some(.Group(its)) {
+            let usual_ones = part(all, name)
+            found.push((name, .Group([(each.0.clone(), with_default(each.1, usual_of(usual_ones, each.0))) for each in its])))
+        } else { found.push((name, one.1.clone() ?? .Null)) }
+    }
+    .Some(projects.yaml.group(found))
+}
+
+priv fn usual_of(all: projects.yaml.Value, name: projects.yaml.Value) -> projects.yaml.Value {
+    let its = part(all, name.as_text() ?? "")
+    if its.is_null() { .Group([]) } else { its }
+}
+
+/// An empty group or list has its default, as the reader sees it.
+priv fn with_default(given: projects.yaml.Value, usual: projects.yaml.Value) -> projects.yaml.Value {
+    if given.is_null() { return usual.clone() }
+    let .Group(there) = given else { return given.clone() }
+    let .Group(all) = usual else { return given.clone() }
+    let found: Vec<(projects.yaml.Value, projects.yaml.Value)> = []
+    for one in there {
+        let default = part(usual, one.0.as_text() ?? "")
+        found.push((one.0.clone(), if one.1.is_null() && default is .Group(_) | .List(_) { default } else { one.1.clone() }))
+    }
+    for one in all { if !(there.any { its => its.0 == one.0 }) { found.push(one.clone()) } }
+    .Group(found)
+}
+
+/// What is known beside the text of one file. `shared`: the text of that file. `adopted`: the names of its repositories
+/// that are, and None when nobody knows it. `project`: empty for the shared file.
+pub struct Around {
+    pub file: File
+    pub project: str = ""
+    pub shared: str = ""
+    pub providers: Vec<projects.providers.Provider>
+    pub swarm: str
+    pub adopted: Option<Vec<str>> = .None
+}
+
+/// All that is wrong in this file, and for `project.yaml` what it says.
+pub fn Around.problems(a: Around, text: str) -> (Vec<Problem>, Option<Settings>) {
+    let r = Reader { providers: a.providers.clone(), about: About { adopted: a.adopted.clone(), swarm: .Some(a.swarm.clone()) }, file: "" }
+    if a.file == .Shared {
+        let _ = r.shared(text)
+        return (r.found.clone(), .None)
+    }
+    let others = Reader { providers: a.providers.clone(), about: About {}, file: "" }
+    // what is wrong there is said on its own pages
+    let shared = others.shared(a.shared)
+    if !others.problems.is_empty() { shared = others.shared("") }
+    let .Some(its) = shared else { return (r.found.clone(), .None) }
+    if a.file == .Gates {
+        let _ = r.gates(text, its.slots)
+        return (r.found.clone(), .None)
+    }
+    let (gates, tools) = others.gates("", its.slots)
+    let settings = r.project(a.project, text, its, gates, tools)
+    (r.found.clone(), settings)
+}
+
+// ---- a change -------------------------------------------------------------------------------------------------------
+
+/// As the reader names a setting.
+pub fn name_of(path: Vec<projects.yaml.Step>) -> str {
+    let out = ""
+    for one in path {
+        match one {
+            .Name(name) => out.push(if out.is_empty() { name.clone() } else { ".$name" })
+            .Item(at) => out.push("[$at]")
+        }
+    }
+    out
+}
+
+/// The same for an answer or a commit. It ends before a name that is a secret, which may be in neither.
+pub fn told(path: Vec<projects.yaml.Step>) -> str {
+    let until: u64 = 0
+    for one in path {
+        if one is .Name(name) && projects.secrets.has_a_known_one(name) { break }
+        until += 1
+    }
+    name_of(path.slice(0, until))
+}
+
+/// The text with this value. A group only changes what is in `value`, and nothing (`Null`) takes something away, so what
+/// has a default gets that.
+pub fn changed(file: File, text: str, path: Vec<projects.yaml.Step>, value: projects.yaml.Value) -> str fails { WrongAt } {
+    let .Some(there) = says(file, text) else {
+        fail WrongAt { field: "", why: "Nothing in this file can be changed here, since it can't be read. Correct it there first" }
+    }
+    let first = if !path.is_empty() && path[0] is .Name(name) { name.clone() } else { "" }
+    if there.get(first).is_none() { fail no_such(path) }
+    let wanted = patched(there, path, 0, value)?
+    let length: u64 = if is_group(first) && path.len() > 1 { 2 } else { 1 }
+    let whole = path.slice(0, length)
+    let its = at_path(wanted, whole)
+    try {
+        // what has no default but nothing says so
+        if its.is_null() && !(length == 1 && part(file.usual(), first).is_null()) { return projects.yaml.without(text, whole)? }
+        let new = projects.yaml.with_value_at(text, whole, its)?
+        for one in follows(there, wanted, path) { new = projects.yaml.with_value_at(new, one.0, one.1)? }
+        new
+    } catch { projects.yaml.CannotBeEdited => fail WrongAt { field: told(path), why: NOT_HERE } }
+}
+
+priv fn no_such(path: Vec<projects.yaml.Step>) -> WrongAt { WrongAt { field: told(path), why: "there is no such setting" } }
+
+priv fn at_path(there: projects.yaml.Value, path: Vec<projects.yaml.Step>) -> projects.yaml.Value {
+    let its = there.clone()
+    for one in path {
+        its = match one {
+            .Name(name) => part(its, name)
+            .Item(at) => if its is .List(all) && at < all.len() { all[at].clone() } else { .Null }
+        }
+    }
+    its
+}
+
+priv fn patched(there: projects.yaml.Value, path: Vec<projects.yaml.Step>, at: u64, value: projects.yaml.Value) -> projects.yaml.Value fails { WrongAt } {
+    let is_last = at + 1 == path.len()
+    match path[at] {
+        .Name(name) => {
+            let .Group(all) = there else { fail no_such(path) }
+            let found: Vec<(projects.yaml.Value, projects.yaml.Value)> = []
+            let is_there = false
+            for one in all {
+                if one.0.as_text() != .Some(name.clone()) {
+                    found.push(one.clone())
+                    continue
+                }
+                is_there = true
+                if !is_last { found.push((one.0.clone(), patched(one.1, path, at + 1, value)?)) }
+                else if !value.is_null() { found.push((one.0.clone(), merged(one.1, value))) }
+            }
+            if !is_there {
+                if !is_last { fail no_such(path) }
+                if !value.is_null() { found.push((.Text(name.clone()), merged(.Null, value))) }
+            }
+            .Group(found)
+        }
+        .Item(number) => {
+            let .List(them) = there else { fail no_such(path) }
+            let all = them.clone()
+            if number > all.len() || number == all.len() && !is_last { fail no_such(path) }
+            if number == all.len() { all.push(merged(.Null, value)) }
+            else if !is_last { all[number] = patched(them[number], path, at + 1, value)? }
+            else if value.is_null() { let _ = try all.remove(number) }
+            else { all[number] = merged(them[number], value) }
+            .List(all)
+        }
+    }
+}
+
+priv fn merged(there: projects.yaml.Value, value: projects.yaml.Value) -> projects.yaml.Value {
+    let .Group(new) = value else { return value.clone() }
+    let found: Vec<(projects.yaml.Value, projects.yaml.Value)> = if there is .Group(all) { all.clone() } else { [] }
+    for one in new {
+        let before: projects.yaml.Value = .Null
+        let at: Option<u64> = .None
+        for i in 0..found.len() {
+            if found[i].0 == one.0 {
+                at = .Some(i)
+                before = found[i].1.clone()
+            }
+        }
+        if one.1.is_null() { found.retain { its => its.0 != one.0 } }
+        else if at is .Some(i) { found[i] = (one.0.clone(), merged(before, one.1)) }
+        else { found.push((one.0.clone(), merged(.Null, one.1))) }
+    }
+    .Group(found)
+}
+
+/// Who gets another name, or goes, is named in other settings too: an employee in its channels, and a repository in what
+/// the others need and in the protected files.
+priv fn follows(before: projects.yaml.Value, after: projects.yaml.Value, path: Vec<projects.yaml.Step>) -> Vec<(Vec<projects.yaml.Step>, projects.yaml.Value)> {
+    let found: Vec<(Vec<projects.yaml.Step>, projects.yaml.Value)> = []
+    let .Some((was, now)) = renamed(before, after, path) else { return found }
+    if path[0] == projects.yaml.Step.Name("repositories") {
+        let .List(new) = part(after, "repositories") else { return found }
+        for i in 0..new.len() {
+            let needs = part(new[i], "needs")
+            let its = followed(needs, was, now)
+            if its != needs { found.push(([.Name("repositories"), .Item(i), .Name("needs")], its)) }
+        }
+        let globs = part(after, "protected")
+        if now is .Some(name) && new.len() > 1 && globs is .List(all) { // one alone isn't named
+            let its: projects.yaml.Value = .List([begins_with(name, one, was) for one in all])
+            if its != globs { found.push(([.Name("protected")], its)) }
+        }
+    } else if part(after, "channels") is .Group(channels) {
+        let there: projects.yaml.Value = .Group([(one.0.clone(), followed(one.1, was, now)) for one in channels])
+        if there != part(after, "channels") { found.push(([.Name("channels")], there)) }
+    }
+    found
+}
+
+priv fn followed(names: projects.yaml.Value, was: str, now: Option<str>) -> projects.yaml.Value {
+    let .List(all) = names else { return names.clone() }
+    let found: Vec<projects.yaml.Value> = []
+    for one in all {
+        if one.as_text() != .Some(was.clone()) { found.push(one.clone()) } else if now is .Some(name) { found.push(.Text(name.clone())) }
+    }
+    .List(found)
+}
+
+/// The old name of an employee or a repository that has another one now, and the new one. That is None when it's gone.
+pub fn renamed(before: projects.yaml.Value, after: projects.yaml.Value, path: Vec<projects.yaml.Step>) -> Option<(str, Option<str>)> {
+    if path.len() < 2 { return .None }
+    let .Name(what) = path[0] else { return .None }
+    let .Item(at) = path[1] else { return .None }
+    if what != "employees" && what != "repositories" { return .None }
+    let .List(old) = part(before, what) else { return .None }
+    let .List(new) = part(after, what) else { return .None }
+    if at >= old.len() { return .None }
+    let was = part(old[at], "name").as_text()?
+    if (new.any { one => part(one, "name").as_text() == .Some(was.clone()) }) { return .None }
+    .Some((was, if new.len() == old.len() { part(new[at], "name").as_text() } else { .None }))
+}
+
+priv fn begins_with(now: str, glob: projects.yaml.Value, was: str) -> projects.yaml.Value {
+    if glob.as_text() is .Some(text) && text.starts_with("$was/") { .Text("$now${text[was.len()..]}") } else { glob.clone() }
+}
+
+/// The new text of the file. What was wrong with it before doesn't keep you from putting something else right.
+pub fn Around.with_setting(a: Around, text: str, path: Vec<projects.yaml.Step>, value: projects.yaml.Value) -> str fails { WrongAt } {
+    if !value.is_null() { // a name that is one can be taken out
+        let given: Vec<str> = [projects.yaml.shown(value)]
+        for one in path { if one is .Name(name) { given.push(name.clone()) } }
+        nothing_secret(told(path), given)?
+    }
+    let (new, name) = (changed(a.file, text, path, value)?, name_of(path))
+    let (before, was) = a.problems(text)
+    let around = Around { adopted: a.still_adopted(text, new, path), ..a.clone() }
+    let (after, now) = around.problems(new)
+    let known = [one.why.clone() for one in before]
+    for one in after {
+        let at: Option<u64> = .None
+        for i in 0..known.len() { if at.is_none() && known[i] == one.why { at = .Some(i) } }
+        if at is .Some(i) && !is_at(one.place, name) {
+            let _ = try known.remove(i) // the places of others can be different ones now
+        } else { fail WrongAt { field: one.place.clone(), why: one.why.clone() } }
+    }
+    if now is .Some(its) {
+        let missed = if was is .Some(old) { old.missing_roles() } else { its.missing_roles() }
+        let gone = [called(role) for role in its.missing_roles() if !missed.contains(role)]
+        if !gone.is_empty() {
+            gone.sort()
+            fail WrongAt { field: name, why: "Then there would be no ${std.text.join(gone, " and no ")} any more, and no epic would get to its end" }
+        }
+    }
+    new
+}
+
+priv fn called(role: str) -> str { role.replace("_", " ").replace("qa ", "QA ").replace("ci ", "CI ") }
+
+/// With the new name of a repository that has got one.
+priv fn Around.still_adopted(a: Around, text: str, new: str, path: Vec<projects.yaml.Step>) -> Option<Vec<str>> {
+    let .Some(adopted) = a.adopted else { return .None }
+    let .Some(before) = says(a.file, text) else { return .Some(adopted.clone()) }
+    let .Some(after) = says(a.file, new) else { return .Some(adopted.clone()) }
+    let found = adopted.clone()
+    if path[0] == projects.yaml.Step.Name("repositories") && renamed(before, after, path) is .Some(its) {
+        if its.1 is .Some(now) && adopted.contains(its.0) { found.push(now.clone()) }
+    }
+    .Some(found)
+}
+
+/// The text of a script, or of what the agents should know. `name`: one of `SCRIPTS`, or `requirements`.
+pub fn script_of(name: str, given: str) -> str fails { WrongAt } {
+    nothing_secret(name, [given.clone()])?
+    if name != "requirements" && given.trim().is_empty() { fail WrongAt { field: name.clone(), why: "Say what it runs. An empty one would let everything pass" } }
+    if given.is_empty() || given.ends_with("\n") { given.clone() } else { "$given\n" }
+}
+
+/// The settings can have a backup, and agents read the scripts.
+priv fn nothing_secret(name: str, given: Vec<str>) fails { WrongAt } {
+    for one in given { if projects.secrets.has_a_known_one(one) { fail WrongAt { field: name.clone(), why: projects.secrets.FOUND } } }
+}
+
+priv fn is_at(place: str, name: str) -> bool { place == name || place.starts_with("$name.") || place.starts_with("$name[") }
+
+// ---- what only counts later -----------------------------------------------------------------------------------------
+
+/// The names of the settings that are others in a file now than in what the swarm works with.
+pub fn different(was: projects.yaml.Value, now: projects.yaml.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    differ(was, now, "", mut found)
+    found.sort()
+    found.dedup()
+    found
+}
+
+priv fn in_group(path: str, name: projects.yaml.Value) -> str {
+    let its = name.as_text() ?? projects.yaml.shown(name)
+    if path.is_empty() { its } else { "$path.$its" }
+}
+
+priv fn differ(was: projects.yaml.Value, now: projects.yaml.Value, path: str, mut found: Vec<str>) {
+    if was is .Group(old) && now is .Group(new) {
+        for one in new {
+            let before = old.find { its => its.0 == one.0 }
+            if before is .Some(its) { differ(its.1, one.1, in_group(path, one.0), mut found) } else { found.push(in_group(path, one.0)) }
+        }
+        // what is gone has no name now
+        if (old.any { one => !new.any { its => its.0 == one.0 } }) { found.push(path.clone()) }
+        return
+    }
+    if was is .List(old) && now is .List(new) && (old.any({ one => one is .Group(_) }) || new.any({ one => one is .Group(_) })) {
+        for i in 0..new.len() { if i < old.len() { differ(old[i], new[i], "$path[$i]", mut found) } else { found.push("$path[$i]") } }
+        if old.len() > new.len() { found.push(path.clone()) }
+        return
+    }
+    if was != now { found.push(path.clone()) }
+}

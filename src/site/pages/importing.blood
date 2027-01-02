@@ -1,0 +1,90 @@
+/// What became of a project that you've added, and of repositories that come into one.
+namespace site.pages
+
+const ACCESS: u64 = 0
+const COPY: u64 = 1
+const FIND_OUT: u64 = 2
+const RUN: u64 = 3
+const WHAT: [str; 4] = ["It can be used", "Copied", "Finding out how it's checked", "Running everything once"]
+const NOT_YET: [str; 4] = ["Asking for it", "Copying it", "Finding out how it's checked", "Running everything once"]
+const NOT: [str; 4] = ["It can't be added", "It couldn't be copied", "Finding out how it's checked", "Running everything once"]
+
+/// None: there is no such project, and nobody has tried to add one.
+pub fn Look.import_page(l: Look, project: str) -> Option<site.data.ImportPage> needs { Reads } fails { projects.Refusal } {
+    // first, since the swarm saves what it has done before it removes the order
+    let coming = projects.orders.waiting(l.home) catch { projects.letters.NoLetter { why } => fail projects.Refusal { why }, std.sys.IoError { .. } => [] }
+    let waits = coming.any({ one => one.order.project == project && (one.order.what == .Add || one.order.what == .AddRepository) })
+    let known = l.known(project)?
+    if known is .Some(its) && (is_import(its.state) || sys.exists(l.home.project(project).importing().wanted())) { return .Some(l.going(its)?) }
+    let page = site.data.ImportPage { project: project.clone(), steps: steps(ACCESS, "now", .None), question: .None, failed: .None, run: .None, since: .None }
+    if waits { return .Some(page) }
+    if known is .Some(its) && its.state == "deleting" && its.why is .Some(why) {
+        page.steps = steps(COPY, "failed", .None)
+        page.failed = .Some(why.clone())
+        return .Some(page)
+    }
+    let said: Option<(str, str)> = l.with_shared({ db => last_said(db, project) catch { e => fail no(e) } })? ?? .None
+    if said is .Some(last) && !last.0.starts_with("imported ") {
+        page.steps = steps(if last.0.starts_with("not added ") { COPY } else { ACCESS }, "failed", .None)
+        page.failed = .Some(last.1.clone())
+        return .Some(page)
+    }
+    let .Some(its) = known else { return .None }
+    if its.state == "archived" || its.state == "deleting" { return .None }
+    page.steps = steps(WHAT.len(), "done", .None)
+    page.run = last_run(l.home.project(project))
+    .Some(page)
+}
+
+priv fn Look.going(l: Look, known: store.swarm.Known) -> site.data.ImportPage needs { Reads } fails { projects.Refusal } {
+    let reached = outer.importing.reached(l.home.project(known.name))
+    let question: Option<site.data.MessageShown> = .None
+    if l.import_waits(known.name)? is .Some(thread) {
+        question = l.with_shared({ db =>
+            let all = chat.reading.messages(db, core.Place { thread: .Some(thread) }) catch { e => fail no(e) }
+            if all.is_empty() { Option<site.data.MessageShown>.None } else { Option.Some(in_help().shown(all[0])) }
+        })? ?? .None
+    }
+    let at = match reached.step { "finding_out" => FIND_OUT, "running" | "saving" => RUN, _ => COPY }
+    let detail = if reached.step == "saving" { Option<str>.Some("Saving what was found") } else { reached.detail.clone() }
+    site.data.ImportPage {
+        project: known.name.clone()
+        steps: if question.is_some() { steps(at, "failed", .None) } else { steps(at, "now", detail) }
+        question
+        failed: .None
+        run: if reached.run is .Some(run) { .Some(run_address(.Some(known.name.clone()), run)) } else { .None }
+        since: if known.state == "importing" { .Some(known.since.clone()) } else { .None }
+    }
+}
+
+/// `at`: the current one. All before it are done.
+priv fn steps(at: u64, state: str, detail: Option<str>) -> Vec<site.data.ImportStep> {
+    let all: Vec<site.data.ImportStep> = []
+    for i in 0..WHAT.len() {
+        all.push(if i < at { site.data.ImportStep { what: WHAT[i].clone(), detail: if i == ACCESS { .Some("Reading and writing work") } else { .None }, state: "done" } }
+            else if i == at { site.data.ImportStep { what: if state == "failed" { NOT[i].clone() } else { NOT_YET[i].clone() }, detail: detail.clone(), state: state.clone() } }
+            else { site.data.ImportStep { what: NOT_YET[i].clone(), detail: .None, state: "later" } })
+    }
+    all
+}
+
+/// With which key you were told last how it ended, and what.
+priv fn last_said(db: lite.Db, project: str) -> Option<(str, str)> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT told, text FROM chat_message WHERE substr(told, 1, length(?1)) = ?1 OR substr(told, 1, length(?2)) = ?2
+        OR substr(told, 1, 6) = 'order ' AND (substr(text, 1, length(?3)) = ?3 OR substr(text, 1, 17) = 'You asked to add ' AND instr(text, ?4)) ORDER BY id DESC LIMIT 1
+        """, [
+        .Text("imported $project "), .Text("not added $project since "), .Text("You asked to add $project, with "), .Text(" to $project. That can't be done: ")
+    ])?
+    if rows.is_empty() { .None } else { .Some((rows[0].text(0), rows[0].text(1))) }
+}
+
+/// The address of the last agent that imported it.
+priv fn last_run(project: sys.ProjectHome) -> Option<str> needs { std.sys.Fs } {
+    let last: i64 = 0
+    for name in sys.names_in(project.runs()) ?? [] {
+        if !name.starts_with("import-") || !name.ends_with(".jsonl") { continue }
+        last = std.num.max(last, std.num.parse_i64(name["import-".len()..name.len() - ".jsonl".len()]) ?? 0)
+    }
+    if last == 0 { .None } else { .Some(run_address(.Some(project.name.clone()), "import-$last")) }
+}

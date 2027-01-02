@@ -1,0 +1,368 @@
+/// What happened to a ticket, in words: its own steps, those of what is below it, and the runs that worked on it.
+namespace site.pages
+
+const YOU: str = "You"
+
+struct Move {
+    step: i64
+    name: str
+    source: str
+    target: str
+    /// The ticket's step before this one.
+    before: i64
+    /// The transition that was taken, and the ticket that took it.
+    caused_by: str
+    caused_on: i64
+}
+
+/// Who did something, and in which run. Without a name, the text has to be a whole sentence.
+struct Did { who: Option<str> = .None, run: Option<i64> = .None }
+
+struct Told {
+    text: str
+    by: Did = Did {}
+    note: Option<str> = .None
+    /// Only what can be asked for again by its event.
+    can_be_cut: bool = false
+}
+
+struct Dated { at: std.time.Timestamp, event: i64, told: Told }
+
+struct Past { ticket: i64, level: str, epic: i64 }
+
+/// An employee whose name isn't saved, or whoever else has this role.
+pub fn role_called(role: Option<str>) -> str {
+    let its = role ?? "somebody"
+    if its == core.OWNER { return YOU.clone() }
+    upper(run.commands.name_of(its) ?? its.replace("_", " "))
+}
+
+priv fn upper(text: str) -> str {
+    if text.is_empty() { return "" }
+    let first = std.text.ascii_upper_str(text[0..1].clone())
+    "$first${text[1..text.len()].clone()}"
+}
+
+priv fn whom(role: str) -> str {
+    match role {
+        "owner" => "you"
+        "colleagues" => "your colleagues"
+        "swarm" => "the swarm"
+        _ => "the ${run.commands.name_of(role) ?? role.replace("_", " ")}"
+    }
+}
+
+/// The first one first.
+pub fn history(db: lite.Db, project: Option<str>, ticket: i64) -> Vec<site.data.Happened> needs { lite.Sqlite } fails { lite.Refused } {
+    let about = db.rows("SELECT level, epic FROM ticket WHERE id = ?", [.Int(ticket)])?
+    if about.is_empty() { return [] }
+    let p = Past { ticket, level: about[0].text(0), epic: about[0].int(1) }
+    let found: Vec<(i64, Told)> = []
+    let moves = p.moves(db)?
+    for move_ in moves {
+        let told = p.of(db, move_)?
+        if told.by.run.is_none() { told.by.run = p.model(db, move_)? }
+        found.push((move_.step, told))
+    }
+    let born = if moves.is_empty() { 0i64 } else { moves[0].step }
+    found.append_cloned(p.below(db, [one.step for one in moves if one.target == "cancelled"], born)?)
+    found.append_cloned(p.changes(db, born)?)
+    found.append_cloned(p.passed_on(db)?)
+    found.append_cloned(p.notes(db)?)
+    let dated: Vec<Dated> = []
+    for one in found {
+        let at = db.rows("SELECT at FROM event WHERE id = ?", [.Int(one.0)])?
+        dated.push(Dated { at: store.times.read(if at.is_empty() { "" } else { at[0].text(0) }), event: one.0, told: one.1.clone() })
+    }
+    dated.append_cloned(p.runs(db, [one.1.by.run ?? 0 for one in found])?)
+    dated.sort_by({ a, b => if a.at.ns == b.at.ns { a.event.cmp(b.event) } else { a.at.ns.cmp(b.at.ns) } })
+    [happened(one, project) for one in dated]
+}
+
+priv fn happened(one: Dated, project: Option<str>) -> site.data.Happened {
+    let (note, all_note): (Option<str>, Option<i64>) = (one.told.note.clone(), .None)
+    if note is .Some(text) && one.told.can_be_cut && text.len() > CUT {
+        note = .Some(its_start(text, CUT))
+        all_note = .Some(one.event)
+    }
+    site.data.Happened {
+        at: moment(one.at), who: one.told.by.who.clone(), text: one.told.text.clone()
+        run: if one.told.by.run is .Some(run) { .Some(run_address(project, "$run")) } else { .None }, note, all_note
+    }
+}
+
+// ---- its own steps ---------------------------------------------------------------------------------------------------
+
+priv fn Past.moves(p: Past, db: lite.Db) -> Vec<Move> needs { lite.Sqlite } fails { lite.Refused } {
+    let (all, before): (Vec<Move>, i64) = ([], 0)
+    for row in db.rows("""
+        SELECT m.step, m.name, m.from_state, m.to_state, s.name, s.ticket FROM move m JOIN step s ON s.id = m.step
+        WHERE m.ticket = ? ORDER BY m.step
+        """, [.Int(p.ticket)])? {
+        all.push(Move { step: row.int(0), name: row.text(1), source: row.text(2), target: row.text(3), before, caused_by: row.text(4), caused_on: row.maybe_int(5) ?? 0 })
+        before = row.int(0)
+    }
+    all
+}
+
+priv fn just(text: str) -> Told { Told { text: text.clone() } }
+
+priv fn Past.of(p: Past, db: lite.Db, m: Move) -> Told needs { lite.Sqlite } fails { lite.Refused } {
+    match m.name {
+        "created" => return p.created(db, m)?
+        "cancel" => return p.cancelled(db, m)?
+        "ask" | "needs-approval" | "needs-explanation" | "interfered" => return p.asked(db, m)?
+        "answered" => {
+            let reply = p.reply(db, m)?
+            if reply.is_empty() { return just("There is a reply, so it goes on") }
+            return Told { text: "replied", by: p.replier(db, m)?, note: reply[0].maybe_text(3) }
+        }
+        "merged-by-hand" => {
+            let who = db.rows("SELECT who FROM merged_by_hand WHERE epic = ?", [.Int(p.epic)])?
+            return Told { text: "merged it outside of the swarm", by: Did { who: .Some(if who.is_empty() { "Somebody" } else { who[0].text(0) }) } }
+        }
+        "take" => return p.taken(db, m)?
+        _ => {}
+    }
+    let name = m.name.replace("-half-way", "").replace("-while-waiting", "")
+    if by_a_role(p.level, name) is .Some(its) {
+        return Told { text: its.1.clone(), by: p.worker(db, if p.level == "story" { p.epic } else { p.ticket }, its.0, m)? }
+    }
+    if by_your_answer(name) is .Some(text) { return Told { text: text.clone(), by: p.replier(db, m)? } }
+    if name == "mr-findings" || name == "mr-changes-requested" {
+        let who = db.rows("SELECT author FROM change_request WHERE epic = ? AND id <= ? ORDER BY id DESC LIMIT 1", [.Int(p.epic), .Int(m.step)])?
+        return Told { text: "asked for a change on the merge request", by: Did { who: .Some(if who.is_empty() { "Somebody" } else { who[0].text(0) }) } }
+    }
+    if name == "ci-passed" { return Told { text: "CI passed", by: Did { run: p.worker(db, p.ticket, "ci_agent", m)?.run } } } // whoever ran it only started it
+    just(without_anybody(p.level, name) ?? "It went on from ${in_words(m.source)} to ${in_words(m.target)}")
+}
+
+priv fn in_words(state: str) -> str { if state.is_empty() { "nowhere" } else { state.replace("_", " ") } }
+
+priv fn Past.created(p: Past, db: lite.Db, m: Move) -> Told needs { lite.Sqlite } fails { lite.Refused } {
+    if m.caused_by != "created" && m.caused_by != "cancel" { return just("It was planned for the release") }
+    if p.level == "task" { return Told { text: "planned it", by: p.during(db, m.step, core.DEV_LEAD, .None)? } }
+    Told { text: "wrote it", by: p.during(db, m.step, core.PRODUCT_MANAGER, .None)? }
+}
+
+priv fn Past.cancelled(p: Past, db: lite.Db, m: Move) -> Told needs { lite.Sqlite } fails { lite.Refused } {
+    if m.caused_by == "merged-by-hand" { return just("It was cancelled, since somebody else merged the epic") }
+    if m.caused_on != p.ticket {
+        let together = db.rows("SELECT 1 FROM move WHERE step = ? AND ticket = ? AND to_state = 'cancelled'", [.Int(m.step), .Int(m.caused_on)])?
+        // by the dev lead or the swarm
+        return just(if together.is_empty() { "It was cancelled, since the release was planned anew" } else { "It was cancelled together with #${m.caused_on}" })
+    }
+    let asked = db.rows("SELECT role, id FROM result WHERE ticket = ? AND kind = 'cancel' AND id <= ? ORDER BY id DESC LIMIT 1", [.Int(p.ticket), .Int(m.step)])?
+    if asked.is_empty() { return just("It was cancelled, since nothing of it is left") }
+    let role = asked[0].maybe_text(0) ?? ""
+    Told { text: "cancelled it", by: if role == core.OWNER { Did { who: .Some(YOU.clone()) } } else { p.during(db, asked[0].int(1), role, .None)? } }
+}
+
+priv fn Past.taken(p: Past, db: lite.Db, m: Move) -> Told needs { lite.Sqlite } fails { lite.Refused } {
+    let work = db.rows("SELECT employee, (SELECT min(id) FROM run WHERE work = w.id) FROM work w WHERE id = ?", [.Int(m.step)])?
+    let by = if work.is_empty() { p.worker(db, p.ticket, core.CODER, m)? } else { Did { who: .Some(work[0].text(0)), run: work[0].maybe_int(1) } }
+    Told { text: "began to build it", by }
+}
+
+priv fn Past.asked(p: Past, db: lite.Db, m: Move) -> Told needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT role, employee, asked, text FROM result
+        WHERE ticket = ? AND kind = 'question' AND late = 0 AND id <= ? ORDER BY id DESC LIMIT 1
+        """, [.Int(p.ticket), .Int(m.step)])?
+    if rows.is_empty() { return just("It can't go on before a question is answered") }
+    let (role, asked) = (rows[0].maybe_text(0) ?? "", rows[0].maybe_text(2) ?? "")
+    let note = rows[0].maybe_text(3)
+    if role == core.SWARM {
+        let verb = if asked == core.OWNER || asked == core.COLLEAGUES { "were" } else { "was" }
+        return Told { text: "${upper(whom(asked))} $verb asked", note }
+    }
+    let by = p.worker(db, p.ticket, role, m)?
+    if rows[0].maybe_text(1) is .Some(name) { by.who = .Some(name.clone()) }
+    Told { text: "asked ${whom(asked)}", by, note }
+}
+
+/// Its number, who gave it in which role, and its text.
+priv fn Past.reply(p: Past, db: lite.Db, m: Move) -> Vec<lite.Row> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("""
+        SELECT id, role, employee, text FROM result
+        WHERE ticket = ? AND kind = 'reply' AND late = 0 AND id BETWEEN ? AND ? ORDER BY id DESC LIMIT 1
+        """, [.Int(p.ticket), .Int(m.before), .Int(m.step)])?
+}
+
+priv fn Past.replier(p: Past, db: lite.Db, m: Move) -> Did needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = p.reply(db, m)?
+    if rows.is_empty() || rows[0].maybe_text(1) == .Some(core.OWNER.clone()) { return Did { who: .Some(YOU.clone()) } }
+    let by = p.during(db, rows[0].int(0), rows[0].maybe_text(1) ?? "", .None)?
+    if rows[0].maybe_text(2) is .Some(name) { by.who = .Some(name.clone()) }
+    by
+}
+
+// ---- who did it ------------------------------------------------------------------------------------------------------
+
+/// Whoever did the last work of this role on that ticket, since this one moved before.
+priv fn Past.worker(p: Past, db: lite.Db, ticket: i64, role: str, m: Move) -> Did needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        SELECT w.employee, (SELECT max(id) FROM run WHERE work = w.id) FROM work w
+        WHERE w.ticket = ? AND w.role = ? AND w.id <= ? AND coalesce(w.ended, w.id) >= ? ORDER BY w.id DESC LIMIT 1
+        """, [.Int(ticket), .Text(role.clone()), .Int(m.step), .Int(m.before)])?
+    if rows.is_empty() { Did { who: .Some(role_called(.Some(role.clone()))) } } else { Did { who: .Some(rows[0].text(0)), run: rows[0].maybe_int(1) } }
+}
+
+/// Whoever worked in this role on something of the epic just then, or talked in the chat. `employee`: only that one, when
+/// it's saved who it was.
+priv fn Past.during(p: Past, db: lite.Db, event: i64, role: str, employee: Option<str>) -> Did needs { lite.Sqlite } fails { lite.Refused } {
+    let only: lite.Val = if employee is .Some(name) { .Text(name.clone()) } else { .Null }
+    let rows = db.rows("""
+        SELECT w.employee, (SELECT max(id) FROM run WHERE work = w.id AND id <= ?1) FROM work w JOIN ticket t ON t.id = w.ticket
+        WHERE t.epic = ?2 AND w.role = ?3 AND w.employee = coalesce(?4, w.employee) AND w.id <= ?1 AND (w.ended IS NULL OR w.ended >= ?1)
+        """, [.Int(event), .Int(p.epic), .Text(role.clone()), only.clone()])?
+    if rows.is_empty() {
+        rows = db.rows("""
+            SELECT employee, id FROM run WHERE chat = 'session' AND role = ?2 AND id <= ?1 AND employee = coalesce(?3, employee)
+              AND (ended IS NULL OR ended >= (SELECT at FROM event WHERE id = ?1))
+            """, [.Int(event), .Text(role.clone()), only])?
+    }
+    // of several, nobody knows which one
+    if rows.len() == 1 { Did { who: .Some(rows[0].text(0)), run: rows[0].maybe_int(1) } } else { Did { who: .Some(employee.clone() ?? role_called(.Some(role.clone()))) } }
+}
+
+/// The run in which a model decided this step.
+priv fn Past.model(p: Past, db: lite.Db, m: Move) -> Option<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    db.rows("""
+        SELECT max(r.id) FROM run r JOIN llm_question q ON q.id = r.question
+        WHERE r.ticket = ? AND r.id BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM json_each(q.transitions) WHERE value = ?)
+        """, [.Int(p.ticket), .Int(m.before), .Int(m.step), .Text(m.name.clone())])?[0].maybe_int(0)
+}
+
+// ---- what is no step of its own --------------------------------------------------------------------------------------
+
+/// `cancelled`: the steps in which the ticket itself was, with everything below it.
+priv fn Past.below(p: Past, db: lite.Db, cancelled: Vec<i64>, born: i64) -> Vec<(i64, Told)> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<(i64, Told)> = []
+    for row in db.rows("""
+        SELECT m.step, t.level, count(*), s.name FROM move m JOIN ticket t ON t.id = m.ticket JOIN step s ON s.id = m.step
+        WHERE t.parent = ? AND m.from_state = '' AND m.step <> ? GROUP BY m.step, t.level ORDER BY m.step
+        """, [.Int(p.ticket), .Int(born)])? {
+        let (step, is_task, count) = (row.int(0), row.text(1) == "task", row.int(2))
+        let many = "$count ${if is_task { if count == 1 { "task" } else { "tasks" } } else if count == 1 { "story" } else { "stories" }}"
+        if row.text(3) != "created" && row.text(3) != "cancel" {
+            all.push((step, just("$many ${if count == 1 { "was" } else { "were" }} planned for the release")))
+        } else if is_task { all.push((step, Told { text: "planned $many", by: p.during(db, step, core.DEV_LEAD, .None)? })) } else {
+            all.push((step, Told { text: "added $many", by: p.during(db, step, core.PRODUCT_MANAGER, .None)? }))
+        }
+    }
+    for row in db.rows("""
+        SELECT m.step, t.id, m.to_state, (SELECT title FROM version WHERE ticket = t.id ORDER BY number DESC LIMIT 1)
+        FROM move m JOIN ticket t ON t.id = m.ticket WHERE t.parent = ? AND m.to_state IN ('done', 'cancelled') ORDER BY m.step, t.id
+        """, [.Int(p.ticket)])? {
+        let is_done = row.text(2) == "done"
+        if is_done || !cancelled.contains(row.int(0)) {
+            all.push((row.int(0), just("#${row.int(1)} ${row.text(3)} ${if is_done { "is done" } else { "was cancelled" }}")))
+        }
+    }
+    all
+}
+
+priv fn Past.changes(p: Past, db: lite.Db, born: i64) -> Vec<(i64, Told)> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<(i64, Told)> = []
+    let (role, text) = if p.level == "task" { (core.DEV_LEAD.clone(), "changed the plan") } else { (core.PRODUCT_MANAGER.clone(), "changed what it says") }
+    for row in db.rows("SELECT event FROM version WHERE ticket = ? AND number > 1 AND event <> ?", [.Int(p.ticket), .Int(born)])? {
+        all.push((row.int(0), Told { text: text.clone(), by: p.during(db, row.int(0), role, .None)? }))
+    }
+    all
+}
+
+priv fn Past.passed_on(p: Past, db: lite.Db) -> Vec<(i64, Told)> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<(i64, Told)> = []
+    for row in db.rows("SELECT p.id, p.by_role, p.to_role, p.text FROM passed_on p JOIN result q ON q.id = p.question WHERE q.ticket = ?", [.Int(p.ticket)])? {
+        let (by, to) = (row.text(1), whom(row.text(2)))
+        if by == core.SWARM { all.push((row.int(0), Told { text: "The question went on to $to", note: row.maybe_text(3) })) } else {
+            let who = if by == core.OWNER { Did { who: .Some(YOU.clone()) } } else { p.during(db, row.int(0), by, .None)? }
+            all.push((row.int(0), Told { text: "passed the question on to $to", by: who, note: row.maybe_text(3) }))
+        }
+    }
+    all
+}
+
+priv fn Past.notes(p: Past, db: lite.Db) -> Vec<(i64, Told)> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<(i64, Told)> = []
+    for row in db.rows("SELECT id, role, employee, text FROM note WHERE ticket = ?", [.Int(p.ticket)])? {
+        let by = p.during(db, row.int(0), row.text(1), row.maybe_text(2))?
+        all.push((row.int(0), Told { text: "attached a note", by, note: row.maybe_text(3), can_be_cut: true }))
+    }
+    all
+}
+
+/// Those that no step is about, and each that didn't get to its end, with the reason.
+priv fn Past.runs(p: Past, db: lite.Db, linked: Vec<i64>) -> Vec<Dated> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Vec<Dated> = []
+    for row in db.rows("""
+        SELECT r.id, r.employee, r.started, r.ended, r.how, r.question, coalesce(r.why, (SELECT text FROM result WHERE id = w.ended AND kind = 'failure'))
+        FROM run r LEFT JOIN work w ON w.id = r.work WHERE r.ticket = ? ORDER BY r.id
+        """, [.Int(p.ticket)])? {
+        let how = row.maybe_text(4) ?? ""
+        let broke_off = how == "failed" || how == "interrupted"
+        if linked.contains(row.int(0)) && !broke_off { continue }
+        let why = if row.maybe_text(6) is .Some(text) && !text.is_empty() { ": $text" } else { "" }
+        let (ended, by) = (row.maybe_text(3), Did { who: row.maybe_text(1), run: .Some(row.int(0)) })
+        let text = "worked on it"
+        if row.maybe_int(5).is_some() {
+            by.who = .None
+            text = if ended.is_none() { "A model reads what was written about it" } else if broke_off { "A model couldn't decide what was meant$why" } else { "A model read what was written" }
+        } else if ended.is_none() { text = "is working on it" } else if how == "failed" { text = "couldn't finish$why" } else if how == "interrupted" { text = "was stopped$why" }
+        all.push(Dated { at: store.times.read(ended ?? row.maybe_text(2) ?? ""), event: row.int(0), told: Told { text, by } })
+    }
+    all
+}
+
+// ---- the words for its steps -----------------------------------------------------------------------------------------
+
+priv fn by_a_role(level: str, name: str) -> Option<(str, str)> {
+    let (role, text) = match name {
+        "started" => if level == "epic" { ("product_manager", "compared it with main, and the work on it began") } else { return .None }
+        "built" => if level == "task" { ("coder", "finished building it") } else { return .None }
+        "product-approved" => ("product_manager", "approved it")
+        "product-findings" => ("product_manager", "asked for changes")
+        "code-approved" => ("dev_lead", "approved the code")
+        "code-findings" => ("dev_lead", "asked for changes")
+        "qa-approved" => ("qa_lead", "approved it")
+        "qa-approved-to-ci" => ("qa_lead", "approved it, and it's tested in CI next")
+        "qa-findings" => ("qa_lead", "asked for changes")
+        "qa-findings-to-lead" => ("qa_lead", "asked for changes that need a new plan")
+        "ci-failed" => ("ci_agent", "found something to fix in CI")
+        _ => return .None
+    }
+    .Some((role.clone(), text.clone()))
+}
+
+priv fn by_your_answer(name: str) -> Option<str> {
+    match name {
+        "agreed" => .Some("said yes to it")
+        "proposal-approved" => .Some("said yes to the improvement it comes from")
+        "said-over" => .Some("said that it's there")
+        "approved" => .Some("said yes to the merge")
+        "changes-wanted" => .Some("asked for changes before the merge")
+        "import-wanted" => .Some("said that the change is wanted")
+        "drop-wanted" => .Some("said that the change isn't wanted")
+        "reopen-wanted" => .Some("said that it goes on")
+        "findings-accepted" => .Some("said that what is left can stay as it is")
+        _ => .None
+    }
+}
+
+priv fn without_anybody(level: str, name: str) -> Option<str> {
+    match name {
+        "ready-at-once" => .Some("It can start at once, since it comes from an import")
+        "started" => .Some("The work on its epic began")
+        "built" => .Some(if level == "epic" { "Everything in it is finished, so it can be reviewed" } else { "All its tasks are finished, so it can be reviewed" })
+        "main-moved" => .Some("It couldn't be merged like this, so CI runs again")
+        "merged" => .Some(if level == "epic" { "It's in main now" } else { "It's in the epic's branch now" })
+        "repository-merged" => .Some("It's in main now")
+        "merge-failed" => .Some("It couldn't be merged like this, so it's built again")
+        "wait-over" => .Some("What it waited for is there")
+        "mr-approved" => .Some("It was approved on the merge request")
+        "review-withdrawn" => .Some("The review that asked for changes was withdrawn")
+        "clash" => .Some("Two things that don't fit together came at once, so the dev lead was asked how it goes on")
+        _ => .None
+    }
+}

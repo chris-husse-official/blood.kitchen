@@ -1,0 +1,61 @@
+/// The record of a run as its page shows it, and what an employee did.
+namespace tests.chat
+
+priv fn update(what: str) -> str { "{\"method\":\"session/update\",\"params\":{\"update\":{$what}}}\n" }
+priv fn chunk(text: str) -> str { update("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}") }
+
+test "[R10.10-1] website: what an agent said and did, put together from the lines of its record" {
+    provide { std.sys.Host, sys.Linux } {
+        std.r#test.with_temp_dir("record") { folder =>
+            let file = std.path.join(folder, "1.jsonl")
+            assert site.pages.said_in(file, 10)?.is_none()
+            let begins = "{\"method\":\"session/prompt\"}\n${chunk("Let me ")}${chunk("look.")}"
+            let tool = update("\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"a\",\"kind\":\"execute\",\"title\":\"x\",\"rawInput\":{\"command\":\"ls -l\"}")
+            let news = update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"a\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"```\\nfile\\n```\"}}]")
+            std.sys.write_text(file, "$begins$tool${news}no json\n${chunk("Done")}{\"swarm\":\"ended\",\"how\":\"failed\",\"why\":\"no time\"}\nhalf a li")?
+            let there = site.pages.said_in(file, 10)?
+            assert there.is_some()
+            if there is .Some(found) {
+                let kinds: Vec<str> = ["text", "tool", "raw", "text", "end"]
+                assert [one.kind.clone() for one in found.0] == kinds && !found.1
+                assert found.0[0].text == "Let me look." && found.0[1].tool == .Some("Run ls -l")
+                assert found.0[1].text == "ls -l" && found.0[1].output == .Some("file") && found.0[2].text == "no json"
+                assert found.0[4].text == "It couldn't finish: no time" && site.pages.has_ended(found.0)
+                assert site.pages.whole_of(file, found.0[0].line, "text")? == .Some("Let me look.")
+                assert site.pages.whole_of(file, found.0[0].line + 1, "text")?.is_none()
+            }
+            let last = site.pages.said_in(file, 2)?
+            if last is .Some(found) { assert found.0.len() == 2 && found.1 }
+        }?
+    }
+}
+
+test "website: a long text is cut, and all of it is there" {
+    provide { std.sys.Host, sys.Linux } {
+        std.r#test.with_temp_dir("record") { folder =>
+            let file = std.path.join(folder, "1.jsonl")
+            std.sys.write_text(file, "${chunk("a".repeat(15000))}${chunk("b".repeat(15000))}")?
+            let there = site.pages.said_in(file, 10)?
+            if there is .Some(found) {
+                assert found.0.len() == 1 && found.0[0].text.len() == 20000 && found.0[0].all_text == .Some(0)
+                let all = site.pages.whole_of(file, 0, "text")? ?? ""
+                assert all.len() == 30000
+            }
+        }?
+    }
+}
+
+test "website: an output without the block of code around it" {
+    assert site.pages.without_fence("```sh\na\nb\n```") == "a\nb" && site.pages.without_fence("```\na") == "a"
+    assert site.pages.without_fence("a\n```") == "a\n```" && site.pages.without_fence("```\na\n```\nb") == "```\na\n```\nb"
+}
+
+test "website: nobody did anything before the first run" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let (now, before, role) = site.pages.runs_of(t.c.store.db, "shop", ADA, true)?
+        assert now.is_empty() && before.is_empty() && role.is_none()
+        assert site.pages.ran(t.c.store.db, .Some("shop"), 999, true)?.is_none()
+    }
+}

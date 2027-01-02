@@ -1,0 +1,73 @@
+/// The settings and the accounts on the website, read from the files of a swarm with a project.
+namespace tests.cli
+
+test "[R10.12-1] every page of the settings shows what the files say" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.is_ready()?
+        d.page_has("/settings/limits", ["\"page\":\"settings\"", "\"title\":\"Limits\"", "\"file\":\"shared\"", "\"name\":\"limits\"", "\"coders\":", "\"port\":4747"])
+        d.page_has("/settings/models", ["\"name\":\"models\"", "\"assistant\":{", "\"offered\":["])
+        d.page_has("/settings/backup", ["\"name\":\"backup\"", "\"address\":null"])
+        d.page_has("/settings/archived", ["\"name\":\"archived\"", "\"projects\":[]"])
+        d.page_has("/settings/p/shop/general", ["\"project\":\"shop\"", "\"name\":\"general\"", "\"archives\":false", "\"fixed\":null"])
+        d.page_has("/settings/p/shop/team", ["\"name\":\"team\"", "\"called\":\"QA lead\"", "\"does\":\"Builds the tasks\"", "\"difficulties\":["])
+        d.page_has("/settings/p/shop/channels", ["\"name\":\"channels\"", "\"members\":["])
+        d.page_has("/settings/p/shop/repositories", ["\"name\":\"repositories\"", "\"adopting\":null", "\"adds\":false"])
+        d.page_has("/settings/p/shop/checks", ["\"name\":\"checks\"", "\"requirements\":{", "\"base\":"])
+        for nothing in ["/settings", "/settings/things", "/settings/p/shop", "/settings/p/shop/limits", "/settings/p/other/team"] { d.page_has(nothing, ["\"page\":\"missing\""]) }
+    }? } }
+}
+
+test "[R10.12-1] what is wrong in a file is named on its page, and a password is never shown" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.is_ready()?
+        let home = d.y.shop().of
+        let secret = "git@example.com:you/settings"
+        sys.write_whole(home.shared(), std.bytes.of_str("limits: {coders: none}\nbackup: https://you:hunter2@example.com/x\n"), 0o644)?
+        d.page_has("/settings/limits", ["\"at\":\"limits.coders\"", "\"why\":\"'none' isn't a number\"", "\"coders\":null"])
+        assert !d.page("/settings/backup").contains("hunter2") && !d.page("/settings/limits").contains("hunter2")
+        sys.write_whole(home.shared(), std.bytes.of_str("limits: ["), 0o644)?
+        d.page_has("/settings/limits", ["\"at\":\"\"", "the file isn't valid YAML", "\"shown\":null"])
+        sys.write_whole(home.shared(), std.bytes.of_str("backup: $secret\n"), 0o644)?
+        d.page_has("/settings/backup", ["\"address\":\"$secret\"", "\"wrong\":[]"])
+    }? } }
+}
+
+priv fn now_and(seconds: i64) -> str needs { std.sys.Clock } { store.times.text(std.time.Timestamp { ns: std.sys.Clock.wall().ns + seconds * 1_000_000_000 }) }
+
+test "[R10.12-2] each account says whether it works, and no sign-in is shown" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.is_ready()?
+        let home = d.y.shop().of
+        let name = d.y.s.providers[0].name
+        home.save_sign_in(name, "the-secret")?
+        d.page_has("/settings/accounts", ["\"name\":\"$name\",\"kind\":\"provider\",\"state\":\"connected\""])
+        let refused = store.swarm.AccountRefused { provider: name.clone(), reason: "sign_in", since: now_and(-60), sign_in: std.text.to_hex(std.crypto.sha256(std.bytes.of_str("the-secret")).to_vec()) }
+        d.y.shared() { db => store.swarm.save_account(db, refused)? }?
+        d.page_has("/settings/accounts", ["\"name\":\"$name\",\"kind\":\"provider\",\"state\":\"refused\""])
+        d.y.shared() { db => store.swarm.save_account(db, store.swarm.AccountRefused { reason: "usage_limit", until: .Some(now_and(3600)), ..refused.clone() })? }?
+        d.page_has("/settings/accounts", ["\"state\":\"used_up\""])
+        d.y.shared() { db => store.swarm.save_account(db, store.swarm.AccountRefused { reason: "usage_limit", until: .Some(now_and(-5)), ..refused.clone() })? }?
+        d.page_has("/settings/accounts", ["\"name\":\"$name\",\"kind\":\"provider\",\"state\":\"connected\""]) // it has reset since
+        // another one than what was refused
+        d.y.shared() { db => store.swarm.save_account(db, refused)? }?
+        home.save_sign_in(name, "another-secret")?
+        d.page_has("/settings/accounts", ["\"name\":\"$name\",\"kind\":\"provider\",\"state\":\"connected\""])
+        assert !d.page("/settings/accounts").contains("-secret")
+        sys.write_whole(home.secrets(), std.bytes.of_str("{"), 0o600)?
+        d.page_has("/settings/accounts", ["is damaged. Remove it, and sign in again here", "\"state\":\"none\""])
+    }? } }
+}
+
+test "[R10.12-2] a trouble with GitHub is shown at the account it's about, until you sign in again" {
+    provide { std.sys.Host } { provide { There } { either() { mut d =>
+        d.is_ready()?
+        let home = d.y.shop().of
+        home.save_sign_in("github", "{\"way\": \"account\", \"since\": \"${now_and(-600)}\"}")?
+        d.page_has("/settings/accounts", ["\"name\":\"github\",\"kind\":\"account\",\"state\":\"connected\"", "\"github_wrong\":null"])
+        let text = "The sign-in for GitHub doesn't work: GitHub refuses it. Run `swarmcafe login github`. Until then no new epic starts, and none is merged."
+        d.y.shared() { db => let _ = store.swarm.tell(db, "outage sign-in of GitHub since ${now_and(-60)}", text, now_and(-60))? }?
+        d.page_has("/settings/accounts", ["\"name\":\"github\",\"kind\":\"account\",\"state\":\"refused\"", "GitHub refuses it. Choose \\\"Sign in again\\\" under Manage. Until then"])
+        home.save_sign_in("github", "{\"way\": \"account\", \"since\": \"${now_and(0)}\"}")?
+        d.page_has("/settings/accounts", ["\"name\":\"github\",\"kind\":\"account\",\"state\":\"connected\"", "\"github_wrong\":null"])
+    }? } }
+}

@@ -1,0 +1,113 @@
+/// What the pages show while work goes on: the order of cards, reviews, who answers, and who does what.
+namespace tests.chat
+
+test "[R10.5-1, R10.5-2, R10.5-3] website: cards are in the order of their epics, in the states that have some" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test, sys.Linux } {
+        let w = tests.constraints.World.new()
+        let (one, two) = (w.epic(tests.constraints.Ticket {}), w.epic(tests.constraints.Ticket {}))
+        let (of_one, of_two) = (w.story(one, tests.constraints.Ticket {}), w.story(two, tests.constraints.Ticket {}))
+        let first = w.task(of_two, tests.constraints.Ticket {})
+        let other = w.task(of_one, tests.constraints.Ticket {}) // it's newer, but its epic comes first
+        let t = Talk.in_world(with_ada(), w)?
+        defer t.close()
+        let _ = t.takes(first, core.CODER, ADA)?
+        let page = all_of(.Task, t.c.store.db, true)?
+        let cards: Vec<site.data.Card> = []
+        for column in page.columns {
+            assert !column.cards.is_empty() && !page.empty.contains(column.state)
+            cards.append_cloned(column.cards)
+        }
+        assert cards.find({ card => card.id == first }) is .Some(card) && card.who == [ADA.clone()]
+        let epics = all_of(.Epic, t.c.store.db, true)?
+        assert epics.columns.len() == 1 && [card.id for card in epics.columns[0].cards] == [one, two]
+        let waits = all_of(.Story, t.c.store.db, true)?
+        assert [card.id for card in waits.columns[0].cards] == [of_one, of_two]
+        assert cards.find({ card => card.id == other }) is .Some(card) && !card.title.is_empty() && card.who.is_empty() && card.waits_for.is_some()
+    }
+}
+
+test "[R10.6-3] website: a review has its result and its findings, and how each of them stands" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test, sys.Linux } {
+        let w = tests.constraints.World.new()
+        let epic = w.epic(tests.constraints.Ticket {})
+        let story = w.story(epic, tests.constraints.Ticket {})
+        let task = w.task(story, tests.constraints.Ticket {})
+        w.finding(story, [task])
+        w.finding(story, [])
+        let t = Talk.in_world(with_ada(), w)?
+        defer t.close()
+        let found = ticket_of(pages_of("ready"), t.c.store.db, epic)?
+        assert found.is_some()
+        if found is .Some(page) {
+            let all: Vec<site.data.FindingShown> = []
+            for review in page.reviews {
+                assert !review.approved && !review.from_ci && review.who == "Product manager"
+                all.append_cloned(review.findings)
+            }
+            assert all.len() == 2 && all.view_of().all({ one => one.is_open && !one.what.is_empty() })
+            assert all[0].how == .Some("Still open. #$task fixes it") && all[1].how == .Some("Still open. No task fixes it yet")
+        }
+    }
+}
+
+test "[R10.4-5] website: who works on an answer is under the thread, until it's there" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let asked = t.you("#dev", "@ada is the cache in?")?
+        assert pages_of("ready").working(t.c.store.db, asked)?.is_empty()
+        let run = t.session(ADA)?
+        let now = pages_of("ready").working(t.c.store.db, asked)?
+        assert now.len() == 1 && now[0].employee == ADA && now[0].run == "/p/shop/runs/$run"
+        assert pages_of("archived").working(t.c.store.db, asked)?.is_empty()
+        t.ends(run, .HandedIn)?
+        assert pages_of("ready").working(t.c.store.db, asked)?.is_empty()
+    }
+}
+
+test "[R4.7-2] website: the history says who did what and when" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let task = t.task
+        let _ = t.takes(task, core.CODER, ADA)?
+        t.is_quiet()?
+        let all = site.pages.history(t.c.store.db, .Some("shop"), t.task)?
+        assert !all.is_empty() && all.view_of().all({ one => !one.at.is_empty() && !one.text.is_empty() })
+        assert all.any { one => one.who == .Some(ADA.clone()) }
+    }
+}
+
+test "[R10.7-1, R10.10-2] website: what an employee does now, and did before" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let _ = t.you("#dev", "@ada is the cache in?")?
+        let run = t.session(ADA)?
+        let (now, before, role) = site.pages.runs_of(t.c.store.db, "shop", ADA, true)?
+        assert now.len() == 1 && now[0].run.ends_with("/$run") && now[0].ended.is_none() && before.is_empty() && role == .Some(core.CODER.clone())
+        t.ends(run, .HandedIn)?
+        let (later, over, _) = site.pages.runs_of(t.c.store.db, "shop", ADA, true)?
+        assert later.is_empty() && over.len() == 1 && over[0].ended.is_some()
+    }
+}
+
+test "[R10.2-1, R10.2-2, R10.2-4, R10.2-5] website: what is for you, each new until you've opened it" {
+    provide { std.sys.MemFs, lite.Sqlite, std.sys.Clock.Test, sys.Linux } {
+        let t = Talk.with(with_ada())?
+        defer t.close()
+        let wrote = t.you("#dev", "Is the cache in?")?
+        let reply = t.says(ADA, "$wrote", "Yes")?
+        let _ = t.says(ADA, "#dev", "Nothing for you")?
+        let comment = t.says(ADA, "ticket", "It isn't cached")?
+        let tags = t.says(ADA, "#dev", "@human, which color?")?
+        let all = [one.clone() for one in activity_of(pages_of("ready"), t.c.store.db)? if one.kind == "message"]
+        let titles: Vec<(str, str)> = [("shop/$tags", "Mentioned you in #dev"), ("shop/$comment", "Comment on #${t.task}"), ("shop/$reply", "Thread in #dev")]
+        assert [(one.id.clone(), one.title.clone()) for one in all] == titles
+        for one in all { assert one.new && one.opens == "/activity/${one.id}" && one.waits_for_you == (one.id == "shop/$tags") }
+        t.seen("$tags", tags)?
+        for one in activity_of(pages_of("ready"), t.c.store.db)? { if one.kind == "message" {
+            assert one.new == (one.id != "shop/$tags") && one.waits_for_you == (one.id == "shop/$tags")
+        } }
+    }
+}

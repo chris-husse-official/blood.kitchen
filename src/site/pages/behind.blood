@@ -1,0 +1,97 @@
+/// What is behind the addresses of the website while the swarm runs.
+namespace site.pages
+
+const WATCHED: u64 = 100 // records that open pages show, the latest ones
+
+/// All of it can be used in any thread.
+pub bundle Shared = { Reads, repo.Here, Running, Signs, hub.token.Shared, hub.token.SignIns, lite.web.Wire, std.sys.Random }
+
+/// `variables`: of the environment, which the threads can't look at. `network`: how a repository is asked that you want to add.
+pub layer site.server.Behind.Of(look: Look, version: str, variables: Vec<(str, str)>, network: projects.adding.Network): site.server.Behind needs { Shared } {
+    let records: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn content(address: str, selected: str) -> str {
+        if look.record_at(address) is .Some(file) { records.with { mut all =>
+            all.retain { one => one != file }
+            all.push(file.clone())
+            if all.len() > WATCHED { let _ = try all.remove(0) }
+        } }
+        provide { std.sys.Env.Fixed(as_map(variables)) } { look.content(address, selected, version) }
+    }
+
+    fn state() -> str { "${Signs.version()} ${Running.version()}\n${look.state(records.with { mut all => all.clone() })}" }
+
+    fn answer(method: str, path: str, query: Vec<(str, str)>, body: [u8]) -> site.server.Said {
+        if method == "POST" {
+            return provide { std.sys.Env.Fixed(as_map(variables)), lite.web.Web.OnWire } { look.takes(network, path, body) }
+        }
+        look.asks(path, query) catch { projects.Refusal { why } => site.server.refused(409, why, .None) }
+    }
+
+    fn came_back(state: str, code: str) -> Option<site.server.Said> {
+        provide { lite.web.Web.OnWire } { look.came_back(network.github, state, code) }
+    }
+}
+
+priv fn Look.takes(l: Look, network: projects.adding.Network, path: str, body: [u8]) -> site.server.Said needs { Looks, projects.adding.Online, std.sys.Random } {
+    provide { projects.adding.Reach.Online(network) } { l.writes(path, body) }
+}
+
+/// One that can't be in an environment isn't given on.
+priv fn as_map(variables: Vec<(str, str)>) -> std.sys.EnvMap {
+    std.sys.EnvMap.from(variables) catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+}
+
+/// The record that the page at this address shows.
+priv fn Look.record_at(l: Look, address: str) -> Option<str> needs { Reads } {
+    let names = way(address)
+    let found: Option<Ran> = try {
+        if names.len() == 2 && names[0] == "runs" { l.ran(.None, names[1])? } else if names.len() == 4 && names[0] == "p" && names[2] == "runs" {
+            if l.known(names[1])? is .Some(known) { l.ran(.Some(known.clone()), names[3])? } else { .None }
+        } else { .None }
+    } catch { projects.Refusal { .. } => .None }
+    if found is .Some(its) { .Some(its.file.clone()) } else { .None }
+}
+
+priv fn files_of(folder: str) -> Vec<str> needs { std.sys.Fs } { sys.names_in(folder) ?? [] }
+
+/// Of everything that pages can show. What is saved goes into the file beside a database first.
+pub fn Look.state(l: Look, records: Vec<str>) -> str needs { Reads } {
+    let out = ""
+    let files = records.clone()
+    let folders: Vec<str> = [l.home.settings(), l.home.orders(), l.home.help_letters()]
+    for name in files_of(l.home.folder()) { if name.ends_with(".db") || name.ends_with(".db-wal") { files.push(std.path.join(l.home.folder(), name)) } }
+    for one in l.home.projects() catch { std.sys.IoError { .. } => [] } {
+        files.append_cloned([one.database(), "${one.database()}-wal", one.importing().failed(), one.importing().reached(), one.importing().wanted()])
+        folders.append_cloned([one.chat(), one.settings()])
+    }
+    for folder in folders {
+        files.push(folder.clone())
+        for name in files_of(folder) { files.push(std.path.join(folder, name)) }
+    }
+    for file in files {
+        let there = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => continue }
+        out.push("$file ${there.len} ${there.modified.ns}\n")
+    }
+    out
+}
+
+/// What a page asks for besides itself. `path`: without `/api/`.
+pub fn Look.asks(l: Look, path: str, query: Vec<(str, str)>) -> site.server.Said needs { Reads } fails { projects.Refusal } {
+    match path {
+        "suggestions" => {
+            let known = l.known(site.server.value(query, "project") ?? "")? ?? return site.server.refused(404, "There is no such project", .None)
+            let typed = site.server.value(query, "typed") ?? ""
+            let found = l.with_project(known, { db => suggestions(db, typed) catch { e => fail no(e) } })?
+            site.server.json(200, std.json.encode(found ?? site.data.Suggestions { tickets: [] }))
+        }
+        "search" => site.server.json(200, std.json.encode(l.search(site.server.value(query, "words") ?? "", site.server.value(query, "project"))?))
+        "output" => {
+            let line = number(site.server.value(query, "line"))
+            let found: Option<(str, str)> = if line is .Some(at) { l.output(site.server.value(query, "run") ?? "", at, site.server.value(query, "part") ?? "")? } else { .None }
+            let .Some(its) = found else { return site.server.refused(404, "There is no such output", .None) }
+            site.server.Said { kind: "text/plain; charset=utf-8", body: std.bytes.of_str(its.1), more: [("Content-Disposition", "attachment; filename=\"${its.0}\"")] }
+        }
+        _ => site.server.refused(404, "There is nothing at /api/$path", .None)
+    }
+}

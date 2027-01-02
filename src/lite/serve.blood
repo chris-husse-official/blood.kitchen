@@ -8,7 +8,8 @@ const HEAD_END: str = "\r\n\r\n"
 const LARGEST: u64 = 16777216 // bytes of a request
 const LISTENER: u64 = 0
 
-linear struct Talk { id: u64, fd: std.os.Fd, got: std.bytes.Bytes, given: bool }
+/// `lasts`: it gets more and more, until one of both ends it. `out`: what it hasn't taken yet, from `sent` on.
+linear struct Talk { id: u64, fd: std.os.Fd, got: std.bytes.Bytes, given: bool, lasts: bool, out: std.bytes.Bytes, sent: u64 }
 
 linear struct Inside { listener: std.os.Fd, poller: std.sys.Poller, talks: Vec<Talk>, last: u64 }
 
@@ -53,8 +54,61 @@ pub fn Server.answer(s: Server, to: u64, move given: lite.web.Response, cut: boo
     s.inside.with { mut i => i.says(to, given, cut) }
 }
 
+/// Begins an answer that has no end yet: `more` adds to it. The body of `given` is how it begins.
+pub fn Server.lasts(s: Server, to: u64, move given: lite.web.Response) needs { std.sys.Net } {
+    s.inside.with { mut i =>
+        let .Some(k) = i.at(to) else { return }
+        i.talks[k].lasts = true
+        i.talks[k].out.push_str(head(given))
+        i.talks[k].out.push_str("Connection: close$HEAD_END")
+        i.talks[k].out.push_bytes(given.body)
+        i.passes_on(k)
+    }
+}
+
+/// More of an answer that lasts. It never waits: what the other side doesn't take now is sent during `next`. False: the
+/// other side has gone, or has taken nothing for so long that it's given up.
+pub fn Server.more(s: Server, to: u64, part: [u8]) -> bool needs { std.sys.Net } {
+    s.inside.with { mut i =>
+        let .Some(k) = i.at(to) else { return false }
+        i.talks[k].out.push_bytes(part)
+        i.passes_on(k)
+        i.at(to).is_some()
+    }
+}
+
+/// Whether something of it is still to be sent. So whoever has news can wait, and then send only the latest.
+pub fn Server.is_behind(s: Server, to: u64) -> bool {
+    s.inside.with { mut i => if i.at(to) is .Some(k) { i.talks[k].out.len() > i.talks[k].sent } else { false } }
+}
+
+/// As much as it takes now.
+priv fn Inside.passes_on(mut i: Inside, k: u64) needs { std.sys.Net } {
+    while i.talks[k].sent < i.talks[k].out.len() {
+        let size = std.sys.Net.send_from(i.talks[k].fd, i.talks[k].out, i.talks[k].sent) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) || i.talks[k].out.len() - i.talks[k].sent > LARGEST { i.ends(k) }
+                return
+            }
+        }
+        i.talks[k].sent += size
+    }
+    i.talks[k].out.clear()
+    i.talks[k].sent = 0
+}
+
+/// What those that last haven't taken before. From the last one on, since one that has gone is removed.
+priv fn Inside.goes_on(mut i: Inside) needs { std.sys.Net } {
+    let k = i.talks.len_linear()
+    while k > 0 {
+        k -= 1
+        if i.talks[k].lasts { i.passes_on(k) }
+    }
+}
+
 priv fn waits(mut i: Inside, within_ns: u64) -> Option<Asked> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     while true {
+        i.goes_on()
         if i.whole() is .Some(asked) { return .Some(asked) }
         let events: Vec<std.sys.PollEvent> = []
         let _ = std.sys.Poll.wait(mut i.poller, mut events, .Some(within_ns))?
@@ -70,7 +124,7 @@ priv fn Inside.lets_in(mut i: Inside) needs { std.sys.Net, std.sys.Poll } fails 
     std.sys.Net.set_nonblocking(fd, true)?
     i.last += 1
     std.sys.Poll.register_fd(mut i.poller, fd.borrow(), .{ raw: i.last }, std.sys.Interest.of(.Readable))?
-    i.talks.push_linear(Talk { id: i.last, fd, got: std.bytes.Bytes.new(), given: false })
+    i.talks.push_linear(Talk { id: i.last, fd, got: std.bytes.Bytes.new(), given: false, lasts: false, out: std.bytes.Bytes.new(), sent: 0 })
 }
 
 priv fn Inside.at(i: Inside, id: u64) -> Option<u64> {
@@ -83,7 +137,7 @@ priv fn Inside.hears(mut i: Inside, id: u64) needs { std.sys.Net } {
     let .Some(k) = i.at(id) else { return }
     let part = std.bytes.Bytes.new()
     let size: Option<u64> = try std.sys.Net.recv_upto(i.talks[k].fd, mut part, 65536)
-    i.talks[k].got.push_bytes(part.view_of())
+    if !i.talks[k].given { i.talks[k].got.push_bytes(part.view_of()) } // what comes after a request is for nobody
     if (size ?? 0u64) == 0 || i.talks[k].got.len() > LARGEST { i.ends(k) }
 }
 
@@ -135,13 +189,19 @@ priv fn end_of_head(got: [u8]) -> Option<u64> {
 priv fn Inside.says(mut i: Inside, id: u64, given: lite.web.Response, cut: bool) needs { std.sys.Net } {
     let .Some(k) = i.at(id) else { return } // it's gone
     let out = std.bytes.Bytes.new()
-    out.push_str("HTTP/1.1 ${given.status} ${if given.status < 400 { "OK" } else { "No" }}\r\n")
-    for h in given.headers { out.push_str("${h.0}: ${h.1}\r\n") }
+    out.push_str(head(given))
     out.push_str("Content-Length: ${given.body.len()}\r\nConnection: close$HEAD_END")
     out.push_bytes(given.body)
     let size = if cut { out.len() - given.body.len() / 2 - 1 } else { out.len() }
     sends(i.talks[k].fd, out.view_of()[0..size])
     i.ends(k)
+}
+
+/// The first line and its headers.
+priv fn head(given: lite.web.Response) -> str {
+    let out = "HTTP/1.1 ${given.status} ${if given.status < 400 { "OK" } else { "No" }}\r\n"
+    for h in given.headers { out.push("${h.0}: ${h.1}\r\n") }
+    out
 }
 
 priv fn sends(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {

@@ -1,0 +1,73 @@
+/// Signs in to GitHub with `gh`, where nobody sits at a terminal. Seen with `gh` 2.103.3: it prints a code and the address
+/// where you enter it, and ends once you have.
+namespace projects.gh_login
+
+const LIMIT: u64 = 900_000 // ms that it may wait for you
+const PATIENCE: u64 = 3000 // ms that it gets to end
+const CODE: u64 = 9 // signs, such as `ABCD-1234`
+const ENDED: str = "`gh` ended without a sign-in"
+
+// without the right for workflows, no branch that changes a file of the project's CI can be pushed
+const WORDS: str = "gh auth login --hostname github.com --git-protocol https --web --scopes workflow --skip-ssh-key"
+
+/// None: you have signed in. Otherwise why not. `shows`: gets the code that you enter, and the address where you do.
+pub fn login(variables: Vec<(str, str)>, stop: sys.Stop, shows: (str, str) -> () from {}) -> Option<str> needs { sys.Linux, sys.Processes, std.sys.Clock } fails { sys.Stopped } {
+    let command = sys.Command { words: [one.clone() for one in WORDS.split(" ")], variables: variables.clone(), errors: .WithOutput, alone: .Session }
+    let r = sys.Processes.start(command) catch { sys.NotStarted { why, .. } => return .Some("`gh` doesn't start: $why") }
+    let until = std.sys.Clock.now() + LIMIT * 1000000
+    let (said, is_shown, is_over): (Vec<str>, bool, bool) = ([], false, false)
+    while !is_over && !stop.is_set() && std.sys.Clock.now() < until {
+        match r.line(100) {
+            .Line(bytes) => said.push(std.text.from_utf8_lossy(bytes.view_of()))
+            .Nothing => {}
+            .End => is_over = true
+        }
+        let text = std.text.join(said, "\n")
+        if !is_shown && code_in(text) is .Some(code) && link_in(text) is .Some(link) {
+            shows(code, link)
+            is_shown = true
+        }
+    }
+    if is_over {
+        let code = r.done().code
+        return if code == 0 { .None } else { .Some(why(said)) }
+    }
+    let _ = r.ends(PATIENCE)
+    if stop.is_set() { fail sys.Stopped {} }
+    .Some("nobody entered the code within ${LIMIT / 60000} minutes")
+}
+
+priv fn is_sign(b: u8) -> bool { b >= 'A' && b <= 'Z' || std.text.is_ascii_digit(b) }
+
+/// The first word that looks like one.
+pub fn code_in(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let from = 0u64
+    while from < bytes.len() {
+        let to = from
+        while to < bytes.len() && (is_sign(bytes[to]) || bytes[to] == '-' || bytes[to] == '_' || bytes[to] >= 'a' && bytes[to] <= 'z') { to += 1 }
+        if to - from == CODE {
+            let is_one = true
+            for i in 0..CODE { if (if i == 4 { bytes[from + i] != '-' } else { !is_sign(bytes[from + i]) }) { is_one = false } }
+            if is_one { return .Some(text[from..to].clone()) }
+        }
+        from = to + 1
+    }
+    .None
+}
+
+priv fn link_in(text: str) -> Option<str> {
+    for line in text.lines() { for word in line.split(" ") { if word.starts_with("https://github.com/") { return .Some(word.clone()) } } }
+    .None
+}
+
+/// With the last thing that it said, but nothing that could be secret, and no command for a terminal.
+pub fn why(said: Vec<str>) -> str {
+    let lines = [one.trim().clone() for one in said if !one.trim().is_empty()]
+    if lines.is_empty() { return ENDED }
+    let last = lines[lines.len() - 1]
+    if code_in(last).is_some() || link_in(last).is_some() || last.contains("gh ") { return ENDED }
+    let words = [if std.text.char_count(word) >= 20 { "…" } else { word.clone() } for word in last.split(" ")]
+    let its = std.text.join(words, " ")
+    "$ENDED: ${its.strip_suffix(".") ?? its}"
+}

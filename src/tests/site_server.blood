@@ -1,0 +1,148 @@
+/// The website's server, with made-up pages behind it.
+namespace tests.site_server
+
+const PORT: u16 = 4747
+const SOON: u64 = 2000000000
+
+struct Made { state: u64 = 1, content: str = "{}" }
+
+/// Pages that a test changes.
+shareable service Pages {
+    fn become(content: str, state: u64) -> ()
+    fn now() -> (str, u64)
+}
+
+layer Pages.Here: Pages {
+    let made: std.sync.Mutex<Made> = std.sync.Mutex.new(Made {})
+    fn become(content: str, state: u64) -> () { made.with { mut m =>
+        m.content = content.clone()
+        m.state = state
+    } }
+    fn now() -> (str, u64) { made.with { mut m => (m.content.clone(), m.state) } }
+}
+
+layer site.server.Behind.Made: site.server.Behind needs { Pages } {
+    fn content(address: str, selected: str) -> str { "{\"at\": \"$address\", \"in\": \"$selected\", \"is\": ${Pages.now().0}}" }
+    fn state() -> str { "${Pages.now().1}" }
+    fn answer(method: str, path: str, query: Vec<(str, str)>, body: [u8]) -> site.server.Said {
+        site.server.json(200, "\"$method $path ${site.server.value(query, "typed") ?? ""} ${std.text.from_utf8_lossy(body)}\"")
+    }
+    fn came_back(state: str, code: str) -> Option<site.server.Said> {
+        if state == "right" { .Some(site.server.Said { status: 302, more: [("Location", "https://github.com/$code")] }) } else { .None }
+    }
+}
+
+priv fn asked(url: str, headers: Vec<(str, str)>, method: str = "GET", body: str = "") -> lite.serve.Asked {
+    let all: Vec<(str, str)> = [("Host", "localhost:$PORT")]
+    all.append_cloned(headers)
+    lite.serve.Asked { id: 1, method: method.clone(), url: url.clone(), headers: all, body: std.bytes.of_str(body) }
+}
+
+test "[R10.12-3] other websites can't ask it for anything" {
+    let none: Vec<(str, str)> = []
+    assert site.server.refusal(asked("/", none), PORT).is_none()
+    assert site.server.refusal(asked("/", [("origin", "http://127.0.0.1:$PORT")]), PORT).is_none()
+    let link: Vec<(str, str)> = [("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "document")]
+    assert site.server.refusal(asked("/p/shop/board/epics", link), PORT).is_none()
+    let wrong: Vec<Vec<(str, str)>> = [
+        [("Origin", "https://example.com")], [("Origin", "null")], [("Origin", "http://localhost:80")], [("Sec-Fetch-Site", "cross-site")]
+        [("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Dest", "iframe")]
+    ]
+    for one in wrong { assert (site.server.refusal(asked("/live?page=/", one), PORT) ?? site.server.Said {}).status == 403 }
+    let named = lite.serve.Asked { headers: [("Host", "evil.example:$PORT")], ..asked("/", none) }
+    assert (site.server.refusal(named, PORT) ?? site.server.Said {}).status == 403
+    let large = lite.serve.Asked { body: Vec.filled<u8>(1000001, 'a'), ..asked("/api/post", none, "POST") }
+    assert (site.server.refusal(large, PORT) ?? site.server.Said {}).status == 413
+}
+
+test "an address and what stands behind it" {
+    let (path, query) = site.server.parts("/p/caf%C3%A9?page=%2Fp%2Fshop%3Fa%3D1&typed=a+b%2Bc&empty")
+    assert path == "/p/café" && site.server.value(query, "page") == .Some("/p/shop?a=1")
+    assert site.server.value(query, "typed") == .Some("a b+c") && site.server.value(query, "empty") == .Some("")
+    assert site.server.value(query, "other").is_none()
+}
+
+test "files, addresses of pages, and what it's asked for" {
+    provide { Pages.Here } { provide { site.server.Behind.Made } {
+        let w = site.server.Website { files: [("index.html", std.bytes.of_str("the page")), ("assets/a.js", std.bytes.of_str("script"))], port: PORT }
+        let none: Vec<(str, str)> = []
+        let script = w.answer(asked("/assets/a.js", none))
+        assert script.kind.starts_with("text/javascript") && script.body == std.bytes.of_str("script")
+        for url in ["/", "/p/shop/channels/dev", "/../secret", "/%2e%2e/secret", "/%00"] {
+            let page = w.answer(asked(url, none))
+            assert page.status == 200 && page.body == std.bytes.of_str("the page")
+        }
+        assert w.answer(asked("/api/post", none, "POST", "hi")).body == std.bytes.of_str("\"POST post  hi\"")
+        assert w.answer(asked("/api/suggestions?typed=a", none)).body == std.bytes.of_str("\"GET suggestions a \"")
+        assert w.answer(asked("/", none, "POST")).status == 404
+        assert w.answer(asked("/sign-in/github?state=right&code=7", none)).more == [("Location", "https://github.com/7")]
+        assert w.answer(asked("/sign-in/github?state=wrong&code=7", none)).status == 404
+    } }
+}
+
+test "the built website stands behind the end of the program" {
+    let program = std.bytes.of_str("a program")
+    let none: Vec<(str, Vec<u8>)> = []
+    assert sys.attached(program) == none
+    let files: Vec<(str, Vec<u8>)> = [("index.html", std.bytes.of_str("<p>\n12\n")), ("assets/a.png", [0, 255, 10]), ("empty", [])]
+    let whole = sys.with_attached(program, files)
+    assert whole[0..program.len()] == program[0..program.len()] && sys.attached(whole) == files
+    assert sys.with_attached(whole, files) == whole
+}
+
+/// Reads until this was said.
+priv fn hears(fd: std.os.Fd, wanted: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains(wanted) { if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break } }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn is_live(port: u16) needs { Pages, std.sys.Net, std.r#test.Asserts } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET /live?page=%2Fhelp&project=shop HTTP/1.1\r\nHost: localhost:$port\r\n\r\n"))?
+    let first = hears(fd, "}\n\n")?
+    assert first.contains("text/event-stream") && first.contains("Content-Security-Policy: default-src 'none'")
+    assert first.contains("data: {\"at\": \"/help\", \"in\": \"shop\", \"is\": {}}\n\n")
+    Pages.become("{}", 2) // something was saved that this page doesn't show
+    Pages.become("[1]", 3)
+    assert hears(fd, "\n\n")? == "data: {\"at\": \"/help\", \"in\": \"shop\", \"is\": [1]}\n\n"
+}
+
+@tag("slow")
+test "[R10.1-2] an open page hears of every change" {
+    provide { std.sys.Host, sys.Linux, std.tasks.PoolTasks, Pages.Here } { provide { site.server.Behind.Made } {
+        let server = lite.serve.open()?
+        defer server.close()
+        let stop = sys.Stop.new()
+        defer stop.close()
+        let w = site.server.Website { files: [], port: server.port }
+        let how = scope {
+            let serves = fork { try w.serves(server, stop) }
+            let how = try is_live(server.port)
+            stop.set()
+            let _ = std.tasks.Task.join_ok(move serves)
+            how
+        }
+        how?
+    } }
+}
+
+@tag("slow")
+test "[R10.8-3] only this machine gets there" {
+    provide { std.sys.Host } {
+        let server = lite.serve.open()?
+        defer server.close()
+        let here = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+        std.sys.Net.close_quiet(move here)
+        // a server for every address would be there too
+        let other = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("127.0.0.2")?, server.port), .None)
+        match move other {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert "it answers at another address" == ""
+            }
+            .Err(_) => {}
+        }
+    }
+}

@@ -1,0 +1,227 @@
+/// The website in the pinned browser, on a real swarm with scripted agents that is a process of its own. What each test does
+/// there is in the file of web/whole/ that it names.
+namespace tests.in_the_browser
+
+const LONGEST: u64 = 240 // seconds for one file with tests
+const CODE: str = "the-code#its-state" // that the page of Claude gives you
+
+/// A swarm that isn't started yet. `port`: of its website.
+struct Shown { t: tests.swarms.There, port: u16 }
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// All files of the built website.
+priv fn built() -> Vec<(str, Vec<u8>)> needs { tools.Machine } fails { tools.Failed } {
+    let folder = variable("SWARM_TEST_WEBSITE")
+    assert folder != ""
+    let files: Vec<(str, Vec<u8>)> = []
+    for name in tools.stamp.files(folder, ["**/*"])? { if !name.starts_with(".") { files.push((name.clone(), tools.changes.bytes_in(std.path.join(folder, name))?)) } }
+    files
+}
+
+/// At a port that nobody has.
+priv fn shown(move t: tests.swarms.There) -> Shown needs { tests.swarms.Needed, tools.Machine } fails { std.sys.IoError, tools.Failed } {
+    sys.write("${t.root}/website", sys.with_attached([], built()?))?
+    let one = lite.serve.open()?
+    let port = one.port
+    one.close()
+    run.append(t.home.of.shared(), "port: $port\n")?
+    Shown { t, port }
+}
+
+/// What this role does for this ticket, without anything about it in the ticket's text.
+priv fn Shown.script(s: Shown, role: str, ticket: i64, lines: str) needs { std.sys.Fs } fails { std.sys.IoError } { sys.write("${s.scripted()}/script-$ticket-$role", std.bytes.of_str(lines))? }
+
+priv fn Shown.scripted(s: Shown) -> str { std.path.join(s.t.home.caches(), "scripted") }
+
+/// A line of a script that waits until the test lets it `go`.
+priv fn hold(name: str) -> str { "touch \"$$SCRIPTED/held-$name\"; while [ ! -e \"$$SCRIPTED/go-$name\" ]; do sleep 0.02; done" }
+
+/// How often it has said that it runs.
+priv fn Shown.times(s: Shown) -> u64 needs { std.sys.Fs } { (sys.read_text("${s.t.root}/out") ?? "").split("is running").len() }
+
+priv fn Shown.starts(s: Shown) -> tests.swarms.Program needs { tests.swarms.Needed } fails { std.sys.IoError } {
+    let before = s.times()
+    let its = s.t.unwatched()?
+    for _ in 0..1200 {
+        if s.times() > before { return its }
+        run.rests(50)
+    }
+    s.t.has_failed("it doesn't run")
+    its
+}
+
+/// What a test in the browser can have done with the swarm. Why it couldn't be.
+priv fn Shown.does(s: Shown, what: str, given: std.json.Value) -> str needs { tests.swarms.Needed } {
+    let name = tools.json.text(given, "name")
+    match what {
+        "held" => {
+            for _ in 0..3000 {
+                if sys.exists("${s.scripted()}/held-$name") { return "" }
+                run.rests(20)
+            }
+            "nobody waits at $name"
+        }
+        "go" => {
+            sys.write("${s.scripted()}/go-$name", []) ?? return "it can't be written"
+            ""
+        }
+        "rename" => {
+            let file = "${s.t.home.settings()}/project.yaml"
+            let text = sys.read_text(file) ?? return "there are no settings"
+            sys.write(file, std.bytes.of_str(text.replace("{name: Ada,", "{name: ${std.json.encode(tools.json.text(given, "to"))},"))) ?? return "it can't be written"
+            ""
+        }
+        _ => "nobody knows how to $what"
+    }
+}
+
+priv fn answers(helper: lite.serve.Server, to: u64, why: str) needs { std.sys.Net } {
+    helper.answer(to, .{ status: if why.is_empty() { 200 } else { 500 }, headers: [], body: std.bytes.of_str(why) }, false)
+}
+
+/// The next time that the browser wants `kill` or `start`, whose request isn't answered yet. Everything else is done here.
+/// 0: no test runs any more.
+priv fn Shown.waits(s: Shown, helper: lite.serve.Server, playing: sys.Running, end: u64, what: str) -> u64 needs { tests.swarms.Needed } {
+    while playing.runs() && std.sys.Clock.now() < end {
+        let came = helper.next(20000000) catch { std.sys.IoError { .. } => return 0 }
+        let .Some(asked) = came else { continue }
+        let wanted = asked.url[1..asked.url.len()]
+        if asked.method != "POST" {
+            helper.answer(asked.id, .{ status: 200, headers: [("Content-Type", "text/html")], body: std.bytes.of_str("<!doctype html><title>Another website</title>") }, false)
+        } else if wanted == what { return asked.id } else { answers(helper, asked.id, s.does(wanted, std.json.Value.parse(std.text.from_utf8_lossy(asked.body)) ?? .Null)) }
+    }
+    0
+}
+
+/// The swarm runs, and is killed and started again when the browser wants it, until no test runs any more. How it ended.
+priv fn Shown.lives(s: Shown, helper: lite.serve.Server, playing: sys.Running, end: u64) -> i32 needs { tests.swarms.Needed } fails { std.sys.IoError } {
+    let asked: u64 = 0
+    while true {
+        let its = s.starts()?
+        if asked != 0 { answers(helper, asked, "") }
+        let kills = s.waits(helper, playing, end, "kill")
+        if kills == 0 { return its.stops() }
+        its.signals(sys.KILL)
+        let _ = its.ends()
+        answers(helper, kills, "")
+        asked = s.waits(helper, playing, end, "start")
+        if asked == 0 { break }
+    }
+    0
+}
+
+/// Runs web/whole/<file>.spec.ts, all of whose tests have to pass. Beside it, this is what they ask to do something with the
+/// swarm, and another website, whose page has nothing on it.
+priv fn Shown.plays(s: Shown, file: str, more: Vec<(str, str)> = []) needs { tests.swarms.Needed } fails { std.sys.IoError } {
+    let helper = lite.serve.open()?
+    defer helper.close()
+    let root = variable("SWARM_TEST_ROOT")
+    let said = "${s.t.root}/browser"
+    let into = std.sys.Fs.open(said, .Append)?
+    let variables = run.machine.with(sys.all_variables(), [
+        ("ADDRESS", "http://localhost:${s.port}"), ("HELPER", "http://localhost:${helper.port}"), ("CHROMIUM", variable("SWARM_TEST_CHROMIUM")), ("FONTCONFIG_FILE", variable("SWARM_TEST_FONTS"))
+    ])
+    // it begins once the website answers. Playwright empties the folder of its output first, so each file has its own
+    let waits = "until curl --silent --output /dev/null \"$$ADDRESS\"; do sleep 0.05; done; exec node node_modules/@playwright/test/cli.js test --config whole.config.ts \"$$1\" --output \"$$2\""
+    let words: Vec<str> = ["sh", "-c", waits, "sh", "$file.spec.ts", std.path.join(root, ".cache/website/whole/$file")]
+    let c = sys.Command { words, variables: run.machine.with(variables, more), folder: std.path.join(root, "web"), output: .Into(into.borrow().raw_fd()), errors: .WithOutput, alone: .Session }
+    let begun = try sys.Processes.start(c)
+    std.sys.Fs.close_quiet(move into)
+    let playing = match move begun {
+        .Ok(r) => r
+        .Err(e) => fail std.sys.IoError { path: e.why, kind: .NotFound }
+    }
+    let how = try s.lives(helper, playing, std.sys.Clock.now() + LONGEST * 1000000000)
+    let done = if playing.runs() { playing.kill() } else { playing.done() }
+    if done.code != 0 { s.t.has_failed("$file: ${sys.read_text(said) ?? ""}") }
+    let ended = how?
+    assert ended == 0
+}
+
+priv fn usual(root: str, how: tests.swarms.How = tests.swarms.How {}) -> Shown needs { tests.swarms.Needed, tools.Machine } fails { repo.Failed, std.sys.IoError, sys.BadName, tools.Failed } {
+    shown(tests.swarms.there(root, how)?)?
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "[R10.3-4, R10.6-4, R10.10-1] the pages of a swarm that runs" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root => usual(root)?.plays("pages")? }? }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "[R10.1-2, R10.5-4, R10.7-1, R10.10-2] a whole epic is followed in the browser" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root =>
+        let s = usual(root, tests.swarms.How { lines: "approval: owner\n" })?
+        s.script("coder", 3, "${hold("build")}\necho 'It was held'\nas usual")?
+        s.plays("epic")?
+    }? }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "[R10.2-3, R10.2-5] questions are answered in the browser" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root => usual(root)?.plays("answers")? }? }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "[R10.4-6] an open page catches up after the swarm was killed" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root =>
+        let s = usual(root)?
+        s.script("coder", 3, "${hold("build")}\nas usual")?
+        s.plays("restart")?
+    }? }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "many pages are open at once" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root => usual(root)?.plays("tabs")? }? }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "[R10.8-2] nothing that anybody writes does anything in the browser" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root =>
+        let s = usual(root)?
+        let hostile = "<img src=\"http://bad.example/p.png\" onerror=\"window.hit=1\"><script>window.hit=1</script>"
+        s.script("coder", 3, "echo '$hostile'\nas usual")?
+        s.plays("hostile")?
+    }? }
+}
+
+@tag("slow")
+@timeout(ms: 400000)
+test "[R10.3-1, R10.4-1, R10.4-2, R10.4-3, R10.4-4] writing, threads and two projects in the browser" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        let bakery = tests.project.Project.new("$root/bakery")?
+        bakery.save([("check.sh", tests.swarms.CHECK), ("verify.sh", tests.swarms.VERIFY), ("swarm.yaml", "check: {}\nverify: {}\ntools: {caches: {SCRIPTED: scripted}}\n")], "a check")?
+        tests.swarms.configured(t.home.of, "bakery", ["ssh://git@example.com$root/bakery"], tests.swarms.How { coders: ["Bea"] })?
+        sys.make_folders("$root/docker")?
+        sys.write("$root/docker/apart", [])? // each project has its own containers
+        shown(t)?.plays("writing")?
+    }? }
+}
+
+/// Its agents are scripted, and so is the program that signs in to Claude.
+@tag("slow")
+@timeout(ms: 400000)
+test "[R1.1-1, R1.2-1, R10.1-7] from an empty swarm to an account and a project in the browser" {
+    provide { tests.swarms.Ground } { std.r#test.with_temp_dir("browser") { root =>
+        let t = tests.swarms.there(root, tests.swarms.How {})?
+        tests.agents.put("$root/agents")?
+        t.home.of.remove_sign_ins(["scripted", "other"])?
+        sys.remove(t.home.settings())?
+        sys.remove(t.home.of.shared())?
+        let programs = "$root/programs"
+        sys.make_folders(programs)?
+        let draws = [std.json.encode(one) for one in ["\rYour OAuth token (valid for 1 year):\r\r\n\r\r\n", "sk-ant-oat01-${std.text.repeat("Ab3_-xYz90", 9)}-q7AA", "\r\r\n\r\r\nStore this token securely.\r\r\n"]]
+        sys.write("$programs/play.json", std.bytes.of_str("{\"link\":true,\"code\":\"$CODE\",\"draws\":[${std.text.join(draws, ",")}]}"))?
+        sys.write_new("$programs/claude", std.bytes.of_str("#!/bin/sh\nSCRIPTED_CLAUDE='$programs' exec '${tests.local.scripted()}' claude \"$$@\"\n"), 0o755)?
+        t.variables = run.machine.with(t.variables, [("PATH", "$programs:${sys.variable(t.variables, "PATH") ?? ""}")])
+        shown(t)?.plays("empty", [("PROJECT", "ssh://git@example.com$root/project")])?
+    }? }
+}

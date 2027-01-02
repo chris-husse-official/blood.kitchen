@@ -1,0 +1,140 @@
+/// From an address to the data of its page, as JSON.
+namespace site.pages
+
+/// What goes to an open page: what is around it, and the page itself. `selected`: the project that you were in before.
+pub fn Look.content(l: Look, address: str, selected: str, version: str) -> str needs { Looks } {
+    let around = l.shell(address, selected, version) catch { projects.Refusal { .. } => only(version, l.home.name) }
+    "{\"shell\": ${std.json.encode(around)}, \"page\": ${l.page(address)}}"
+}
+
+/// A project that can't be read says why in place of its page.
+pub fn Look.page(l: Look, address: str) -> str needs { Looks } {
+    let found = l.found(address) catch { projects.Refusal { why } => .Some(missing(.Some(why), .Some("settings"))) }
+    found ?? missing(.Some("There is nothing at $address"), .None)
+}
+
+priv fn missing(why: Option<str>, leads_to: Option<str>) -> str { std.json.encode(site.data.Missing { why: why.clone(), leads_to: leads_to.clone() }) }
+
+priv fn Look.found(l: Look, address: str) -> Option<str> needs { Looks } fails { projects.Refusal } {
+    let names = way(address)
+    if names.is_empty() { return .None }
+    let before = number(asked(address, "before"))
+    match names[0] {
+        "activity" => {
+            let most = number(asked(address, "items"))
+            if names.len() == 1 { return coded(l.activity(.None, .None, most)?) }
+            if names.len() != 3 { return .None }
+            if names[1] == IN_HELP { return coded(l.activity(.None, .Some(names[2].clone()), most)?) }
+            let .Some(known) = l.known(names[1])? else { return .None }
+            coded(l.activity(.Some(known), .Some(names[2].clone()), most)?)
+        }
+        "add" => if names.len() == 1 { .Some(std.json.encode(site.data.AddPage {})) } else { .None }
+        "help" => {
+            let thread = number(names.get_cloned(1))
+            if names.len() > 2 || names.len() == 2 && thread.is_none() { return .None }
+            let page = l.with_shared({ db => in_help().channel_page(db, "help", thread, before) catch { e => fail no(e) } })?
+            coded(page ?? in_help().channel_to_come("help"))
+        }
+        "runs" => if names.len() == 2 { l.run_page(.None, names[1], address)? } else { .None }
+        "settings" => {
+            if names.len() == 2 { return coded(l.settings(names[1])?) }
+            if names.len() != 4 || names[1] != "p" { return .None }
+            let .Some(known) = l.known(names[2])? else { return .None }
+            coded(l.settings_of(known, names[3])?)
+        }
+        "p" => {
+            if names.len() < 3 { return .None }
+            if names.len() == 3 && names[2] == "import" { return coded(l.import_page(names[1])?) }
+            let .Some(known) = l.known(names[1])? else { return .None }
+            l.in_project(known, names.slice(2, names.len()), address, before)?
+        }
+        _ => .None
+    }
+}
+
+/// `std.json.encode` of what there is.
+priv fn coded<T: std.Json>(page: Option<T>) -> Option<str> { if page is .Some(its) { .Some(std.json.encode(its)) } else { .None } }
+
+/// `names`: those behind the project in the address.
+priv fn Look.in_project(l: Look, known: store.swarm.Known, names: Vec<str>, address: str, before: Option<i64>) -> Option<str> needs { Reads } fails { projects.Refusal } {
+    let (what, one) = (names[0].clone(), names.get_cloned(1) ?? "")
+    if is_import(known.state) && (what == "channels" || what == "board" || what == "tickets" || what == "workflow" || what == "employees") { return .Some(missing(.None, .None)) }
+    let id = number(names.get_cloned(2))
+    if names.len() > 3 || names.len() == 3 && id.is_none() || names.len() < 2 { return .None }
+    match what {
+        "channels" => {
+            let t = l.talk(known)?
+            let page = l.with_project(known, { db => channel_in(t, db, one, id, before)? })?
+            coded(page ?? if id.is_none() { t.channel_to_come(one) } else { .None })
+        }
+        "board" => if level_named(one) is .Some(level) { l.board_of(known, .Some(level), id, address)? } else { .None }
+        "tickets" => if names.len() == 2 && number(.Some(one)) is .Some(ticket) { l.board_of(known, .None, .Some(ticket), address)? } else { .None }
+        "workflow" => {
+            if names.len() != 2 || !(one == "epic" || one == "story" || one == "task") { return .None }
+            let ticket = number(asked(address, "ticket"))
+            let page = l.with_project(known, { db => workflow_page(db, known.name, one, ticket) catch { e => fail no(e) } })?
+            coded(page ?? if ticket.is_none() { .Some(workflow_alone(known.name, one)) } else { .None })
+        }
+        "employees" => if names.len() == 2 { coded(l.employee(known, one)?) } else { .None }
+        "runs" => if names.len() == 2 { l.run_page(.Some(known.clone()), one, address)? } else { .None }
+        _ => .None
+    }
+}
+
+priv fn channel_in(t: Talk, db: lite.Db, channel: str, thread: Option<i64>, before: Option<i64>) -> Option<site.data.ChannelPage> needs { lite.Sqlite } fails { projects.Refusal } {
+    try { t.beside(db)?.channel_page(db, channel, thread, before)? } catch { e => fail no(e) }
+}
+
+priv fn Look.run_page(l: Look, known: Option<store.swarm.Known>, run: str, address: str) -> Option<str> needs { Reads } fails { projects.Refusal } {
+    let .Some(its) = l.ran(known, run)? else { return .None }
+    .Some(std.json.encode(its.read(number(asked(address, "lines")))))
+}
+
+/// `ticket`: the opened one, whose own board it is without a `level`.
+priv fn Look.board_of(l: Look, known: store.swarm.Known, level: Option<flow.Level>, ticket: Option<i64>, address: str) -> Option<str> needs { Reads } fails { projects.Refusal } {
+    let t = l.talk(known)?
+    let (done, cancelled) = (number(asked(address, "done")) ?? 0, number(asked(address, "cancelled")) ?? 0)
+    let page = l.with_project(known, { db => board_in(t, db, known.name, level, ticket, done, cancelled)? })?
+    coded(page ?? if ticket.is_none() && level is .Some(its) { .Some(no_tickets(known.name, its)) } else { .None })
+}
+
+priv fn board_in(talk: Talk, db: lite.Db, project: str, level: Option<flow.Level>, ticket: Option<i64>, done: i64, cancelled: i64) -> Option<site.data.BoardPage> needs { lite.Sqlite, sys.Linux, std.sys.Clock } fails { projects.Refusal } {
+    try {
+        let t = talk.beside(db)?
+        let works = works_of(db, std.sys.Clock.wall(), t.state == "ready")?
+        let opened: Option<site.data.TicketShown> = .None
+        if ticket is .Some(id) {
+            opened = t.ticket(db, id, works)?
+            if opened.is_none() { return .None }
+        }
+        let its = if opened is .Some(one) { core.shown.level_of(one.level) } else { flow.Level.Epic }
+        let page = board(db, project, level ?? its, works, done, cancelled)?
+        page.ticket = opened
+        .Some(page)
+    } catch {
+        lite.Refused { why, .. } => fail projects.Refusal { why: "what is saved can't be read: $why" }
+        store.facts.NoTicket { ticket } => fail no_ticket(ticket)
+    }
+}
+
+/// All of what the page at this address has cut, and the name of a file for it. None: there is nothing.
+pub fn Look.output(l: Look, address: str, line: i64, part: str) -> Option<(str, str)> needs { Reads } fails { projects.Refusal } {
+    let names = way(address)
+    let known: Option<store.swarm.Known> = .None
+    let rest = names.clone()
+    if names.len() == 4 && names[0] == "p" {
+        known = l.known(names[1])?
+        if known.is_none() { return .None }
+        rest = names.slice(2, 4)
+    }
+    if rest.len() != 2 { return .None }
+    if rest[0] == "tickets" && known is .Some(one) {
+        let .Some(ticket) = number(.Some(rest[1].clone())) else { return .None }
+        let text = l.with_project(one, { db => whole(db, ticket, line, part) catch { e => fail no(e) } })? ?? .None
+        return if text is .Some(its) { .Some(("ticket-$ticket.txt", its.clone())) } else { .None }
+    }
+    if rest[0] != "runs" { return .None }
+    let .Some(its) = l.ran(known, rest[1])? else { return .None }
+    let text = whole_of(its.file, line, part) catch { std.sys.IoError { .. } => .None }
+    if text is .Some(all) { .Some((its.name.clone(), all.clone())) } else { .None }
+}

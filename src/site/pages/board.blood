@@ -1,0 +1,225 @@
+/// The board of a project: its tickets of one level by their state, who works on them, and what they wait for.
+namespace site.pages
+
+const MOST_NAMES: u64 = 3 // so many tickets are named on a card
+const LATEST: i64 = 20 // so many finished tickets are sent, and more on demand
+
+pub struct Wait { pub text: str, pub for_you: bool = false }
+
+/// Who works on what, and what waits for what, at one moment.
+pub struct Works {
+    /// By ticket, also through those below it.
+    pub who: Map<i64, Vec<str>> = Map.new()
+    /// Of those that nobody works on, and of those that wait for you. And where the swarm itself works, or work is halted.
+    pub waits: Map<i64, Wait> = Map.new()
+}
+
+/// As a ticket goes through them. Blocked is where something has to be done, so it isn't behind everything else.
+pub fn states_of(level: flow.Level) -> Vec<flow.State> {
+    match level {
+        .Epic => [.Backlog, .Ready, .Blocked, .InProgress, .ProductReview, .CodeReview, .QaReview, .Ci, .Release, .Done, .Cancelled]
+        .Story => [.Backlog, .Ready, .Blocked, .InProgress, .ProductReview, .Done, .Cancelled]
+        .Task => [.Ready, .Blocked, .InProgress, .CodeReview, .QaReview, .Ci, .Release, .Done, .Cancelled]
+    }
+}
+
+pub fn board_name(level: flow.Level) -> str {
+    match level {
+        .Epic => "epics"
+        .Story => "stories"
+        .Task => "tasks"
+    }
+}
+
+pub fn level_named(board: str) -> Option<flow.Level> {
+    match board {
+        "epics" => .Some(.Epic)
+        "stories" => .Some(.Story)
+        "tasks" => .Some(.Task)
+        _ => .None
+    }
+}
+
+/// `done`, `cancelled`: so many finished ones at least.
+pub fn board(db: lite.Db, project: str, level: flow.Level, works: Works, done: i64, cancelled: i64) -> site.data.BoardPage needs { lite.Sqlite } fails { lite.Refused } {
+    let page = no_tickets(project, level)
+    page.empty = []
+    for state in states_of(level) {
+        let column = site.data.Column { state: state.word(), cards: [], more: 0 }
+        if state.is_final() {
+            let most = std.num.max(LATEST, if state == .Done { done } else { cancelled })
+            for row in db.rows("$CARDS ORDER BY t.step DESC, t.id LIMIT ?3", [.Text(level.word()), .Text(state.word()), .Int(most)])? { column.cards.push(card(row, works)) }
+            column.more = db.rows("SELECT count(*) FROM ticket WHERE level = ? AND state = ?", [.Text(level.word()), .Text(state.word())])?[0].int(0) - column.cards.len().to_i64()
+        } else {
+            for row in db.rows("$CARDS ORDER BY e.priority, e.id, t.id", [.Text(level.word()), .Text(state.word())])? { column.cards.push(card(row, works)) }
+        }
+        if column.cards.is_empty() { page.empty.push(state.word()) } else { page.columns.push(column) }
+    }
+    page
+}
+
+/// While the project has no database yet.
+pub fn no_tickets(project: str, level: flow.Level) -> site.data.BoardPage {
+    site.data.BoardPage { project: project.clone(), level: board_name(level), columns: [], empty: [one.word() for one in states_of(level)], ticket: .None }
+}
+
+const CARDS: str = """
+    SELECT t.id, t.state, (SELECT title FROM version WHERE ticket = t.id ORDER BY number DESC LIMIT 1),
+      (SELECT count(*) FROM ticket WHERE parent = t.id AND state = 'done'),
+      (SELECT count(*) FROM ticket WHERE parent = t.id AND state <> 'cancelled'),
+      (SELECT count(*) FROM chat_message WHERE ticket = t.id)
+    FROM ticket t JOIN ticket e ON e.id = t.epic WHERE t.level = ?1 AND t.state = ?2
+    """
+
+priv fn card(row: lite.Row, works: Works) -> site.data.Card {
+    let id = row.int(0)
+    let wait = works.waits.get_cloned(id)
+    site.data.Card {
+        id, state: row.text(1), title: row.text(2), who: works.who.get_cloned(id) ?? []
+        waits_for: if wait is .Some(its) { .Some(its.text.clone()) } else { .None }
+        waits_for_you: if wait is .Some(its) { its.for_you } else { false }
+        done: row.int(3), children: row.int(4), comments: row.int(5)
+    }
+}
+
+// ---- who works, and what waits ---------------------------------------------------------------------------------------
+
+/// `runs`: whether the project does. Otherwise nobody works, whatever is saved. What is halted still is.
+pub fn works_of(db: lite.Db, now: std.time.Timestamp, runs: bool) -> Works needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    let all = Works {}
+    let open: Vec<i64> = []
+    let above: Map<i64, Vec<i64>> = Map.new() // itself and what is above it
+    for row in db.rows("SELECT id, parent, epic FROM ticket WHERE state NOT IN ('done', 'cancelled') ORDER BY id", [])? {
+        let its: Vec<i64> = [row.int(0)]
+        for one in [row.maybe_int(1) ?? row.int(0), row.int(2)] { if !its.contains(one) { its.push(one) } }
+        open.push(row.int(0))
+        above.insert(row.int(0), its)
+    }
+    let by_the_swarm: Map<i64, Vec<i64>> = Map.new() // on what, by that and by what is above it
+    let halted: Map<i64, Vec<i64>> = Map.new()
+    let halts: Map<i64, Vec<str>> = Map.new() // whose work it is
+    for row in db.rows(WORKS, [])? {
+        let (ticket, employee) = (row.int(0), row.text(1))
+        for one in above.get_cloned(ticket) ?? [] {
+            if row.int(2) != 0 {
+                add(mut halted, one, ticket)
+                add(mut halts, one, employee)
+            }
+            if runs { if employee == core.SWARM { add(mut by_the_swarm, one, ticket) } else { add(mut all.who, one, employee) } }
+        }
+    }
+    let asks: Map<i64, Vec<i64>> = Map.new() // by what is above them
+    for one in core.waiting.waiting(db, refused(db)?)? {
+        let found = wait_of(db, one, now)?
+        if found.for_you { for id in above.get_cloned(one.ticket) ?? [] { if id != one.ticket { add(mut asks, id, one.ticket) } } }
+        all.waits.insert(one.ticket, found)
+    }
+    for ticket in open {
+        let yours = if all.waits.get_cloned(ticket) is .Some(its) { its.for_you } else { false }
+        if yours { continue }
+        if asks.get_cloned(ticket) is .Some(below) {
+            all.waits.insert(ticket, Wait { text: "Waits for your answer on ${listed(below, .None)}", for_you: true })
+        } else if halted.get_cloned(ticket) is .Some(on) {
+            let names = halts.get_cloned(ticket) ?? []
+            let what = if names.len() == 1 { "${names[0]} is" } else { "Work is" }
+            all.waits.insert(ticket, Wait { text: "$what halted on ${listed(on, .Some(ticket))}" })
+        } else if by_the_swarm.get_cloned(ticket) is .Some(on) {
+            all.waits.insert(ticket, Wait { text: "The swarm works on ${listed(on, .Some(ticket))}" })
+        } else if all.who.get_cloned(ticket).is_some() { let _ = all.waits.remove(ticket) }
+    }
+    all
+}
+
+const WORKS: str = """
+    SELECT w.ticket, w.employee, EXISTS (SELECT 1 FROM halted h JOIN run r ON r.id = h.run WHERE r.work = w.id AND h.ended IS NULL)
+    FROM work w JOIN ticket t ON t.id = w.ticket
+    WHERE w.ended IS NULL AND t.state NOT IN ('done', 'cancelled') ORDER BY w.id
+    """
+
+priv fn add<T: Eq + Clone>(mut all: Map<i64, Vec<T>>, id: i64, one: T) {
+    let its = all.get_cloned(id) ?? []
+    if !its.contains(one) { its.push(one.clone()) }
+    all.insert(id, its)
+}
+
+/// Tickets whose step the database refused, so nothing moves them.
+pub fn refused(db: lite.Db) -> Set<i64> needs { lite.Sqlite } fails { lite.Refused } {
+    let all: Set<i64> = Set.new()
+    for row in db.rows("SELECT id, waits_for FROM ticket WHERE state NOT IN ('done', 'cancelled')", [])? {
+        if row.text(1).starts_with(core.BUG) { all.insert(row.int(0)) }
+    }
+    all
+}
+
+pub fn wait_of(db: lite.Db, one: core.Waiting, now: std.time.Timestamp) -> Wait needs { lite.Sqlite, sys.Linux } fails { lite.Refused, store.facts.NoTicket } {
+    if one.reason.starts_with(core.BUG) { return Wait { text: one.reason.clone() } }
+    if one.reason.starts_with("a model to decide ") { return Wait { text: "Waits for a model" } }
+    let f = store.facts.load(db, one.ticket, [])?
+    let me = f.ticket.clone()
+    if core.waiting.waits_for_you(f) is .Some(yours) {
+        if me.kind == .Wait {
+            let looks = db.rows("SELECT command FROM current_place WHERE task = ? AND command IS NOT NULL", [.Int(me.id)])?
+            return Wait { text: "Waits for: ${core.shown.what_it_waits_for(db, me.id)?}", for_you: looks.is_empty() } // else it's looked for
+        }
+        return Wait { text: "Waits for your ${if yours == .Agreement { "yes" } else { yours.word() }}", for_you: true }
+    }
+    if one.not_before is .Some(at) && at.ns > now.ns { return Wait { text: "Tries again at ${sys.as_time(at, now)}" } }
+    let role = one.role.clone() ?? ""
+    if me.state == .Blocked && role == core.COLLEAGUES {
+        return Wait { text: "Waits for ${if me.is_blocked_by("needs-approval") { "an approval" } else { "an answer" }} on the merge request" }
+    }
+    Wait { text: for_whom(f, one, role) }
+}
+
+priv fn for_whom(f: flow.Facts, one: core.Waiting, role: str) -> str {
+    let me = f.ticket.clone()
+    if role == core.CODER || role == core.SWARM && me.level == .Epic && me.state == .Ready { return "Waits for a free coder" }
+    if role == core.SWARM { return "Waits for the swarm" }
+    if run.commands.name_of(role) is .Some(name) { return "Waits for the $name" }
+    let others = match me.level {
+        .Task => of_task(f)
+        .Story => of_story(f)
+        .Epic => of_epic(f)
+    }
+    others ?? "Waits: ${std.text.splitn(one.reason, ";", 2)[0]}"
+}
+
+priv fn of_task(f: flow.Facts) -> Option<str> {
+    let me = f.ticket.clone()
+    if me.state == .Ready {
+        let on = [id for id in me.builds_on if f.at(id).state != .Done]
+        if !on.is_empty() { return for_these(on) }
+    }
+    if me.in_release() && f.epic().state != .Release { return .Some("Waits for the release of #${me.epic}") }
+    if me.kind == .Merge { return .Some("Waits for its turn in the release") }
+    let busy = [one.id for one in f.tickets if one.level == .Task && one.state.is_coding()]
+    if !busy.is_empty() { return for_these(busy) }
+    let first = f.answered.get_cloned(0) ?? me.id
+    if first == me.id { .None } else { for_these([first]) }
+}
+
+priv fn of_story(f: flow.Facts) -> Option<str> {
+    let me = f.ticket.clone()
+    if me.state == .ProductReview { return .Some("Waits for the product manager") } // the epic is reviewed as a whole
+    if me.state == .Backlog || me.state == .Ready { return for_these([me.epic]) }
+    for_these([one.id for one in f.tickets if one.level == .Task && one.parent == .Some(me.id) && !one.state.is_final()])
+}
+
+priv fn of_epic(f: flow.Facts) -> Option<str> {
+    let me = f.ticket.clone()
+    if (me.state == .Ci || me.state == .Release) && !me.turn { return .Some("Waits for its turn in ${if me.state == .Ci { "CI" } else { "the release" }}") }
+    for_these([one.id for one in f.tickets if one.parent == .Some(me.id) && !one.state.is_final() && one.in_release() == (me.state == .Release)])
+}
+
+priv fn for_these(tickets: Vec<i64>) -> Option<str> {
+    if tickets.is_empty() { .None } else { .Some("Waits for ${listed(tickets, .None)}") }
+}
+
+/// `itself`: the ticket on whose page or card this is.
+pub fn listed(tickets: Vec<i64>, itself: Option<i64>) -> str {
+    let shown = if tickets.len() > MOST_NAMES { MOST_NAMES - 1 } else { tickets.len() }
+    let names: Vec<str> = []
+    for i in 0..shown { names.push(if itself == .Some(tickets[i]) { "it" } else { "#${tickets[i]}" }) }
+    if shown < tickets.len() { names.push("${tickets.len() - shown} more") }
+    run.commands.listed(names)
+}

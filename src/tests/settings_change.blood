@@ -1,0 +1,134 @@
+/// Changing one setting of a file: all else stays, whoever is named elsewhere is followed, and nothing wrong gets in.
+namespace tests.settings_change
+
+const TWO: str = """
+# Mine
+repositories:
+- name: web  # the shop
+  address: https://github.com/acme/web
+  branch: main
+  needs: []  # nothing
+- name: api
+  address: ssh://git@example.com/acme/api  # on our own server
+
+"""
+
+priv fn step(part: str) -> projects.yaml.Step {
+    let at = std.text.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return .Name(part.clone()) }
+    .Item(at)
+}
+
+priv fn steps(path: str) -> Vec<projects.yaml.Step> { [step(one) for one in path.split(">")] }
+
+priv fn value(text: str) -> projects.yaml.Value { projects.yaml.read(text) catch { projects.yaml.Wrong { .. } => .Null } }
+
+priv fn around(file: projects.settings.File) -> projects.settings.Around {
+    projects.settings.Around { file, project: if file == .Shared { "" } else { "shop" }, providers: tests.settings.both(), swarm: "/home/you/.swarm", adopted: .Some(["web"]) }
+}
+
+/// The new text, or `<setting>: <why not>`.
+priv fn set(file: projects.settings.File, text: str, path: str, to: str) -> str {
+    around(file).with_setting(text, steps(path), value(to)) catch { projects.settings.WrongAt { field, why } => "$field: $why" }
+}
+
+const ALL: [(projects.settings.File, str, str); 26] = [
+    (projects.settings.File.Shared, "limits>coders", "77"), (projects.settings.File.Shared, "slots>verify", "3")
+    (projects.settings.File.Shared, "assistant>model", "opus low"), (projects.settings.File.Shared, "importer>model", "opus low")
+    (projects.settings.File.Shared, "backup", "git@example.com:you/settings"), (projects.settings.File.Shared, "port", "4848")
+    (projects.settings.File.Project, "repositories>1>address", "git@example.com:acme/server"), (projects.settings.File.Project, "repositories>0>branch", "trunk")
+    (projects.settings.File.Project, "repositories>0>merge", "commit"), (projects.settings.File.Project, "repositories>0>needs", "[api]")
+    (projects.settings.File.Project, "author", "{name: 'Jörg: #1', address: joerg@example.com}"), (projects.settings.File.Project, "branch_prefix", "ai/")
+    (projects.settings.File.Project, "protected", "['web/docs/**', 'web/*.md']"), (projects.settings.File.Project, "approval", "owner")
+    (projects.settings.File.Project, "transitions", "opus low"), (projects.settings.File.Project, "providers>claude>difficulties>medium", "opus max")
+    (projects.settings.File.Project, "employees>2>difficulty", "high"), (projects.settings.File.Project, "employees>0>personality", "\"She says \\\"no\\\".\\nOften: # yes\"")
+    (projects.settings.File.Project, "channels>dev", "[coder, QA lead]"), (projects.settings.File.Project, "employees>5", "{name: Ada, role: coder, difficulty: low}")
+    (projects.settings.File.Gates, "check>silence_minutes", "7"), (projects.settings.File.Gates, "verify>silence_minutes", "7")
+    (projects.settings.File.Gates, "tools>base", "ubuntu:26.04"), (projects.settings.File.Gates, "tools>setup", "['apt-get install -y jq  # small', \"echo 'a: b'\"]")
+    (projects.settings.File.Gates, "tools>caches", "{CARGO_HOME: cargo, /nix: nix}"), (projects.settings.File.Project, "default_provider", "claude")
+]
+
+priv fn part_at(there: projects.yaml.Value, one: projects.yaml.Step) -> projects.yaml.Value {
+    match one {
+        .Name(name) => if there.get(name) is .Some(found) { return found.twin() }
+        .Item(i) => if there is .List(all) && i < all.len() { return all[i].twin() }
+    }
+    .Null
+}
+
+priv fn at(there: projects.yaml.Value, path: str) -> projects.yaml.Value {
+    let its = there.twin()
+    for one in steps(path) { its = part_at(its, one) }
+    its
+}
+
+test "[R10.12-1] a setting is changed in its file, and every other line stays as you wrote it" {
+    for one in ALL {
+        let (file, path, to) = (one.0, one.1.clone(), one.2.clone())
+        let full = match file {
+            .Shared => projects.settings.SHARED
+            .Project => projects.settings.PROJECT.replace("repositories: []                 #", "${TWO.trim()}\n#")
+            .Gates => projects.settings.GATES_YAML
+        }
+        for text in [full, if file == .Project { TWO } else { "# Mine\n" }] { // also where the file doesn't have it
+            let new = set(file, text, path, to)
+            let .Some(says) = projects.settings.says(file, new) else {
+                std.test.assert_eq_str(path, new, "a valid file")
+                continue
+            }
+            std.test.assert_eq_str(path, projects.yaml.shown(at(says, path)), projects.yaml.shown(value(to)))
+            let gone: u64 = 0
+            let lines: Vec<str> = [line.clone() for line in new.lines()]
+            for line in text.lines() { if !lines.contains(line) { gone += 1 } }
+            assert gone <= 1
+            std.test.assert_eq_str(path, set(file, new, path, to), new)
+        }
+    }
+}
+
+test "[R10.12-1] whoever gets another name or goes has it everywhere" {
+    let renamed = set(.Project, TWO, "employees>2>name", "Jürgen")
+    std.test.assert_eq_str("channel", projects.yaml.shown(at(projects.settings.says(.Project, renamed) ?? .Null, "channels>dev")), "['dev lead', 'Jürgen', 'QA lead', 'CI agent']")
+    let added = set(.Project, TWO, "employees>5", "{name: Ada, role: coder, difficulty: low}")
+    let gone = set(.Project, added, "employees>2", "null")
+    std.test.assert_eq_str("gone", projects.yaml.shown(at(projects.settings.says(.Project, gone) ?? .Null, "channels>dev")), "['dev lead', 'QA lead', 'CI agent']")
+    let needs = set(.Project, set(.Project, TWO, "repositories>1>needs", "[web]"), "protected", "['web/docs/**']")
+    let other = set(.Project, needs, "repositories>0>name", "site")
+    let says = projects.settings.says(.Project, other) ?? .Null
+    std.test.assert_eq_str("needs", projects.yaml.shown(at(says, "repositories>1>needs")), "['site']")
+    std.test.assert_eq_str("protected", projects.yaml.shown(at(says, "protected")), "['site/docs/**']")
+    assert other.contains("- name: site  # the shop") || other.contains("- name: site # the shop")
+}
+
+test "[R10.12-1] what is wrong is said at its setting, and nothing changes" {
+    std.test.assert_eq_str("number", set(.Shared, "", "limits>coders", "0"), "limits.coders: 0 isn't allowed, it has to be 1 or more")
+    std.test.assert_eq_str("port", set(.Shared, "", "port", "80"), "port: 80 isn't allowed, it has to be 1024 or more")
+    std.test.assert_eq_str("none", set(.Shared, "", "colour", "red"), "colour: there is no such setting")
+    std.test.assert_eq_str("role", set(.Project, TWO, "employees>2", "null"), "employees[2]: Then there would be no coder any more, and no epic would get to its end")
+    std.test.assert_eq_str("secret", set(.Project, TWO, "employees>0>personality", "ghp_${"a1B2".repeat(9)}"), "employees[0].personality: ${projects.secrets.FOUND}")
+    std.test.assert_eq_str("broken", set(.Shared, "a: [", "port", "4848"), ": Nothing in this file can be changed here, since it can't be read. Correct it there first")
+    let twice = "${TWO}protected: &x []\nchannels: {dev: *x}\n"
+    assert set(.Project, twice, "channels>dev", "[coder]").ends_with("Change it in the file")
+    // what was wrong before can wait
+    let wrong = "limits: {coders: none}\n"
+    std.test.assert_eq_str("other", set(.Shared, wrong, "port", "4848"), "limits: {coders: none}\nport: 4848\n")
+    std.test.assert_eq_str("same", set(.Shared, wrong, "limits>coders", "some"), "limits.coders: 'some' isn't a number")
+}
+
+test "[R10.12-1] a script isn't empty and has no password in it" {
+    assert projects.settings.script_of("check", "just check")? == "just check\n"
+    assert projects.settings.script_of("requirements", "")? == ""
+    for one in [("check", " \n"), ("requirements", "ghp_${"a1B2".repeat(9)}")] {
+        let was_refused = try {
+            let _ = projects.settings.script_of(one.0, one.1)?
+            false
+        } catch { projects.settings.WrongAt { .. } => true }
+        assert was_refused
+    }
+}
+
+test "[R10.12-1] what only counts from the next start is named" {
+    let was = projects.settings.says(.Project, TWO) ?? .Null
+    let now = projects.settings.says(.Project, set(.Project, set(.Project, TWO, "branch_prefix", "ai/"), "employees>5", "{name: Ada, role: coder, difficulty: low}")) ?? .Null
+    std.test.assert_eq_str("named", std.text.join(projects.settings.different(was, now), " "), "branch_prefix employees[5]")
+    assert projects.settings.different(was, was).is_empty()
+}

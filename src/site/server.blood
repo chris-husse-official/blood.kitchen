@@ -1,0 +1,206 @@
+/// The website's server. It only listens on this machine, and works beside the loop of the swarm.
+///
+/// One thread has all connections. A few others answer requests, and one looks what the open pages show now: each gets its
+/// whole content at once, and again whenever that has changed.
+namespace site.server
+
+const HOST: str = "127.0.0.1"
+const LARGEST: u64 = 1000000 // bytes of a request
+const ALIVE: i64 = 5000000000 // ns between two signs of life. Only when one is sent, it's noticed that a page has gone
+const WAITS: u64 = 20000000 // ns until what the other threads have done is passed on
+const LOOKS: i64 = 100 // ms between two looks whether something was saved
+const ANSWERING: u64 = 6 // threads
+const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com"
+
+/// What is behind the addresses. `site.pages` has it, and tests have others.
+pub shareable service Behind {
+    /// What the page at this address shows, as JSON. `selected`: the project that you were in before.
+    fn content(address: str, selected: str) -> str
+    /// Of everything that pages can show. Another one: something was saved.
+    fn state() -> str
+    /// What the page asks for or wants to have done. `path`: without `/api/`.
+    fn answer(method: str, path: str, query: Vec<(str, str)>, body: [u8]) -> Said
+    /// GitHub sends the browser back here. None: nobody has asked for that.
+    fn came_back(state: str, code: str) -> Option<Said>
+}
+
+pub struct Said { pub status: u64 = 200, pub kind: str = "application/json", pub body: Vec<u8> = [], pub more: Vec<(str, str)> = [] }
+
+pub fn json(status: u64, text: str) -> Said { Said { status, body: std.bytes.of_str(text) } }
+
+pub fn refused(status: u64, why: str, field: Option<str>) -> Said {
+    json(status, "{\"error\": ${std.json.encode(why)}, \"field\": ${if field is .Some(its) { std.json.encode(its) } else { "null" }}}")
+}
+
+/// A page that is open. `sent`: what it has got.
+struct Open { id: u64, address: str, selected: str, sent: str = "", at: i64 = 0 }
+
+/// What the threads have for each other. `asked`: nobody has begun with it. `out`: for the thread with the connections.
+struct Shared { asked: Vec<lite.serve.Asked> = [], out: Vec<(u64, Said)> = [], pages: Vec<Open> = [], news: Vec<(u64, str)> = [] }
+
+/// `files`: the built website, each with its path.
+pub struct Website { pub files: Vec<(str, Vec<u8>)>, pub port: u16 }
+
+pub bundle Needs = { Behind, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, sys.Linux, std.tasks.Tasks }
+
+/// Until `stop` is set. Whoever still waits for an answer then gets it.
+pub fn Website.serves(w: Website, server: lite.serve.Server, stop: sys.Stop) needs { Needs } fails { std.sys.IoError } {
+    let all: std.sync.Mutex<Shared> = std.sync.Mutex.new(Shared {})
+    defer { let _ = std.sync.Mutex.into_inner(move all) }
+    let over = sys.Stop.new()
+    defer over.close()
+    scope {
+        let looking = fork { looks(all, over) }
+        let answering = fork { std.tasks.par_for([i for i in 0..ANSWERING]) { _ => answers(w, all, over) } }
+        let how = try connects(server, all, stop)
+        over.set()
+        looking.join_ok()
+        answering.join_ok()
+        how?
+    }
+}
+
+// ---- the connections ------------------------------------------------------------------------------------------------
+
+priv fn connects(server: lite.serve.Server, all: std.sync.Mutex<Shared>, stop: sys.Stop) needs { Needs } fails { std.sys.IoError } {
+    while !stop.is_set() {
+        if server.next(WAITS)? is .Some(asked) { begins(server, all, asked) }
+        let (out, news) = all.with { mut a => (std.mem.take(mut a.out), std.mem.take(mut a.news)) }
+        for one in out { server.answer(one.0, response(one.1), false) }
+        for one in news {
+            if !server.more(one.0, std.bytes.of_str(one.1)) { all.with { mut a => a.pages.retain { page => page.id != one.0 } } }
+        }
+    }
+}
+
+priv fn begins(server: lite.serve.Server, all: std.sync.Mutex<Shared>, asked: lite.serve.Asked) needs { Needs } {
+    if refusal(asked, server.port) is .Some(said) { return server.answer(asked.id, response(said), false) }
+    let (path, query) = parts(asked.url)
+    if asked.method != "GET" || path != "/live" { return all.with { mut a => a.asked.push(asked.clone()) } }
+    let .Some(address) = value(query, "page") else {
+        return server.answer(asked.id, response(refused(400, "It has to say which page", .None)), false)
+    }
+    server.lasts(asked.id, response(Said { kind: "text/event-stream" }))
+    all.with { mut a => a.pages.push(Open { id: asked.id, address, selected: value(query, "project") ?? "" }) }
+}
+
+/// What every answer has, also one that something is wrong with.
+priv fn response(said: Said) -> lite.web.Response {
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", said.kind.clone()), ("Content-Security-Policy", POLICY.clone()), ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")
+    ]
+    headers.append_cloned(said.more)
+    lite.web.Response { status: said.status, headers, body: said.body.clone() }
+}
+
+priv fn header(a: lite.serve.Asked, name: str) -> Option<str> {
+    for one in a.headers { if std.text.eq_ignore_ascii_case(one.0, name) { return .Some(one.1.clone()) } }
+    .None
+}
+
+/// Other websites can send requests here too, and can have their name lead to this machine.
+pub fn refusal(a: lite.serve.Asked, port: u16) -> Option<Said> {
+    if a.body.len() > LARGEST { return .Some(refused(413, "The request is too large", .None)) }
+    let own: Vec<str> = ["localhost:$port", "$HOST:$port"]
+    let is_known = if header(a, "Origin") is .Some(origin) { own.any({ host => origin == "http://$host" }) } else { true }
+    // browsers leave out the origin when a website only loads something, like a picture or a frame, but say this. A link
+    // may lead here
+    let opened = header(a, "Sec-Fetch-Mode") == .Some("navigate") && header(a, "Sec-Fetch-Dest") == .Some("document")
+    let is_foreign = header(a, "Sec-Fetch-Site") == .Some("cross-site") && !opened
+    if own.contains(header(a, "Host") ?? "") && is_known && !is_foreign { return .None }
+    .Some(refused(403, "This is only for the website itself", .None))
+}
+
+// ---- requests -------------------------------------------------------------------------------------------------------
+
+priv fn answers(w: Website, all: std.sync.Mutex<Shared>, over: sys.Stop) needs { Needs } {
+    while true {
+        let next: Option<lite.serve.Asked> = all.with { mut a => (try a.asked.remove(0)).ok() }
+        let .Some(asked) = next else {
+            if over.waits(5) { return }
+            continue
+        }
+        let said = w.answer(asked)
+        all.with { mut a => a.out.push((asked.id, said.clone())) }
+    }
+}
+
+pub fn Website.answer(w: Website, asked: lite.serve.Asked) -> Said needs { Behind } {
+    let (path, query) = parts(asked.url)
+    if path.starts_with("/api/") { return Behind.answer(asked.method, path[5..path.len()].clone(), query, asked.body) }
+    if asked.method != "GET" { return refused(404, "There is nothing here", .None) }
+    if path == "/sign-in/github" {
+        return Behind.came_back(value(query, "state") ?? "", value(query, "code") ?? "") ?? refused(404, "There is nothing here", .None)
+    }
+    // what is no file is the address of a page
+    w.file(path[1..path.len()].clone()) ?? w.file("index.html") ?? refused(404, "The website isn't built", .None)
+}
+
+priv fn Website.file(w: Website, name: str) -> Option<Said> {
+    for one in w.files { if one.0 == name { return .Some(Said { kind: kind_of(name), body: one.1.clone() }) } }
+    .None
+}
+
+priv fn kind_of(name: str) -> str {
+    match std.path.extension(name) ?? "" {
+        "html" => "text/html; charset=utf-8"
+        "js" | "mjs" => "text/javascript; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "json" => "application/json"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "woff2" => "font/woff2"
+        "txt" => "text/plain; charset=utf-8"
+        _ => "application/octet-stream"
+    }
+}
+
+/// The path, and what stands behind the `?`.
+pub fn parts(url: str) -> (str, Vec<(str, str)>) {
+    let cut = url.find("?") ?? url.len()
+    let query: Vec<(str, str)> = []
+    if cut < url.len() {
+        let whole = url[cut + 1..url.len()].clone().replace("+", " ")
+        for one in whole.split("&") {
+            let at = one.find("=") ?? one.len()
+            query.push((decoded(one[0..at].clone()), if at < one.len() { decoded(one[at + 1..one.len()].clone()) } else { "" }))
+        }
+    }
+    (decoded(url[0..cut].clone()), query)
+}
+
+pub fn decoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}
+
+pub fn value(query: Vec<(str, str)>, name: str) -> Option<str> {
+    for one in query { if one.0 == name { return .Some(one.1.clone()) } }
+    .None
+}
+
+// ---- the open pages -------------------------------------------------------------------------------------------------
+
+priv fn looks(all: std.sync.Mutex<Shared>, over: sys.Stop) needs { Needs } {
+    let last = ""
+    while !over.waits(LOOKS) {
+        let pages = all.with { mut a => a.pages.clone() }
+        if pages.is_empty() { continue }
+        let state = Behind.state() // from before it looks
+        let now = std.sys.Clock.now().to_i64()
+        for page in pages {
+            let is_new = page.sent.is_empty()
+            let content = if is_new || state != last { Behind.content(page.address, page.selected) } else { page.sent.clone() }
+            let text = if content != page.sent { "data: $content\n\n" } else if now - page.at > ALIVE { ": still here\n\n" } else { continue }
+            all.with { mut a =>
+                for i in 0..a.pages.len() { if a.pages[i].id == page.id {
+                    a.pages[i].sent = content.clone()
+                    a.pages[i].at = now
+                } }
+                a.news.push((page.id, text.clone()))
+            }
+        }
+        last = state
+    }
+}

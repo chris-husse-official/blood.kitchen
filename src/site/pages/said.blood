@@ -1,0 +1,278 @@
+/// What is shown of a run's record: what the agent said and did, also while the file grows.
+namespace site.pages
+
+const LONG_TEXT: u64 = 20000 // bytes of a text that are shown
+const LONGEST_TITLE: u64 = 200 // and of what a tool does
+const WINDOW: u64 = 1 << 20 // bytes at the end that are looked through first, and then four times as many
+const FOR_EACH: u64 = 1 << 14 // bytes that are read at most for each thing that is asked for
+const ALL_WINDOWS: u64 = 1 << 26 // where a single huge line ends the search
+
+/// A line of the record. `call`: the tool's ID.
+struct Line { said: site.data.SaidShown, call: str = "" }
+
+enum Read { Nothing, Asked, Said(Line) } // asked: what comes next answers something else
+
+/// The last so many texts and tools, and whether there are earlier ones. None: the file is gone.
+pub fn said_in(path: str, most: u64) -> Option<(Vec<site.data.SaidShown>, bool)> needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    if !sys.exists(path) { return .None }
+    let window = WINDOW
+    while true {
+        let (bytes, start) = end_of(path, window)?
+        let lines = lines_of_bytes(bytes, start)
+        let all = together([read_line(one.1, one.0, true) for one in lines])
+        let is_enough = all.len() >= most || !all.is_empty() && window >= most * FOR_EACH || window >= ALL_WINDOWS
+        if start == 0 || is_enough {
+            let from = if all.len() > most { all.len() - most } else { 0 }
+            return .Some((all.slice(from, all.len()), from > 0 || start > 0))
+        }
+        window *= 4
+    }
+    .None
+}
+
+/// Whether nothing comes any more. An agent that was halted has an end too, but goes on after it.
+pub fn has_ended(said: Vec<site.data.SaidShown>) -> bool {
+    let ended = false
+    for one in said { if one.kind == "end" { ended = true } else if one.kind == "again" { ended = false } }
+    ended
+}
+
+priv fn end_of(path: str, most: u64) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.stat_fd(file)?.len
+    let start = if size > most { size - most } else { 0 }
+    let (at, out) = (start, std.bytes.Bytes.new())
+    while at < size {
+        let got = std.sys.Fs.read_at(file, at, size - at, mut out)?
+        if got == 0 { break }
+        at += got
+    }
+    (out, start)
+}
+
+/// Each line that is there from its beginning to its end, with the byte of the file at which it begins.
+priv fn lines_of_bytes(bytes: std.bytes.Bytes, start: u64) -> Vec<(i64, str)> {
+    let (all, from, is_whole): (Vec<(i64, str)>, u64, bool) = ([], 0, start == 0)
+    for i in 0..bytes.len() {
+        if bytes.byte(i) != '\n' { continue }
+        if is_whole { all.push(((start + from).to_i64(), std.text.from_utf8_lossy(bytes.view_of()[from..i]))) }
+        is_whole = true
+        from = i + 1
+    }
+    all
+}
+
+/// A text can go on in the next lines, and news about a tool can come later.
+priv fn together(all: Vec<Read>) -> Vec<site.data.SaidShown> {
+    let (rows, calls, goes_on): (Vec<site.data.SaidShown>, Map<str, u64>, bool) = ([], Map.new(), false)
+    for one in all {
+        match one {
+            .Nothing => {}
+            .Asked => goes_on = false
+            .Said(line) => {
+                let its = line.said.clone()
+                let is_text = its.kind == "text"
+                if is_text && goes_on {
+                    let last = rows.len() - 1
+                    if rows[last].all_text.is_none() {
+                        let text = "${rows[last].text}${its.text}"
+                        if text.len() > LONG_TEXT || its.all_text.is_some() { rows[last].all_text = .Some(rows[last].line) }
+                        rows[last].text = its_start(text, LONG_TEXT)
+                    }
+                } else if its.kind == "tool" && calls.get_cloned(line.call) is .Some(at) {
+                    if !its.text.is_empty() {
+                        rows[at].text = its.text.clone()
+                        rows[at].all_text = its.all_text
+                    }
+                    if its.output.is_some() {
+                        rows[at].output = its.output.clone()
+                        rows[at].all_output = its.all_output
+                        rows[at].failed = its.failed
+                    }
+                    if its.tool.is_some() { rows[at].tool = its.tool.clone() }
+                } else if its.kind != "tool" || its.tool.is_some() { // else it began before all that is read
+                    if its.kind == "tool" { calls.insert(line.call.clone(), rows.len()) }
+                    rows.push(its)
+                }
+                goes_on = is_text
+            }
+        }
+    }
+    rows
+}
+
+/// All of what was cut: the `output` that is in this line, or the `text` or the input that begins there. None: no line
+/// begins there, or it has no such part.
+pub fn whole_of(path: str, line: i64, part: str) -> Option<str> needs { sys.Linux, std.sys.Fs } fails { std.sys.IoError } {
+    if line < 0 || !sys.exists(path) { return .None }
+    let size = std.sys.Fs.stat(path)?.len
+    if line.to_u64() >= size { return .None }
+    let from = if line == 0 { 0 } else { line.to_u64() - 1 } // with the end of the line before it
+    let (bytes, start) = end_of(path, size - from)?
+    let lines = lines_of_bytes(bytes, start)
+    if lines.is_empty() || lines[0].0 != line { return .None }
+    let .Said(first) = read_line(lines[0].1, line, false) else { return .None }
+    if part == "output" { return first.said.output.clone() }
+    if first.said.kind != "text" { return if first.said.text.is_empty() { .None } else { .Some(first.said.text.clone()) } }
+    let text = first.said.text.clone()
+    for i in 1..lines.len() {
+        match read_line(lines[i].1, lines[i].0, false) {
+            .Nothing => {}
+            .Asked => break
+            .Said(more) => {
+                if more.said.kind != "text" { break }
+                text.push(more.said.text)
+            }
+        }
+    }
+    .Some(text)
+}
+
+priv fn one(kind: str, line: i64, text: str, cuts: bool, most: u64) -> site.data.SaidShown {
+    let is_long = cuts && text.len() > most
+    site.data.SaidShown {
+        kind: kind.clone(), line, text: if is_long { its_start(text, most) } else { text.clone() }, at: .None
+        all_text: if is_long { .Some(line) } else { .None }, tool: .None, output: .None, all_output: .None, output_below: false, failed: false
+    }
+}
+
+priv fn read_line(text: str, line: i64, cuts: bool) -> Read {
+    if text.trim().is_empty() { return .Nothing }
+    let raw = Read.Said(Line { said: one("raw", line, text, cuts, CUT) })
+    let there = std.json.Value.parse(text) catch { std.json.Bad { .. } => return raw }
+    if !there.is_object() { return raw }
+    if there.get_view("swarm").is_some() { return of_the_swarm(there, line) }
+    if there.len() == 1 && there.get_view("output").is_some() { return .Said(Line { said: one("raw", line, run.record.word(there, "output"), cuts, CUT) }) }
+    if run.record.word(there, "method") == "session/prompt" { return .Asked }
+    let update = inside(inside(there, "params"), "update")
+    match run.record.word(update, "sessionUpdate") {
+        "agent_message_chunk" => {
+            let said = text_in(inside(update, "content"))
+            if said.is_empty() { .Nothing } else { .Said(Line { said: one("text", line, said, cuts, LONG_TEXT) }) }
+        }
+        "tool_call" | "tool_call_update" => of_a_tool(update, line, cuts)
+        _ => .Nothing
+    }
+}
+
+priv fn inside(group: std.json.Value, name: str) -> std.json.Value {
+    if group.get_view(name) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+priv fn of_the_swarm(message: std.json.Value, line: i64) -> Read {
+    let (what, how) = (run.record.word(message, "swarm"), run.record.word(message, "how"))
+    let its = one("end", line, "", false, 0)
+    let at = run.record.word(message, "at")
+    its.at = if at.is_empty() { .None } else { .Some(at) }
+    if what == "goes on" {
+        its.kind = "again"
+        its.text = "It goes on"
+        return .Said(Line { said: its })
+    }
+    if what != "ended" { return .Asked }
+    its.text = match how {
+        "handed_in" => "It has finished"
+        "asked" => "It ended with a question"
+        "failed" => "It couldn't finish"
+        "interrupted" => "It was stopped"
+        _ => "It ended"
+    }
+    let why = run.record.word(message, "why")
+    if how != "handed_in" && !why.is_empty() { its.text.push(": $why") }
+    .Said(Line { said: its })
+}
+
+priv fn of_a_tool(update: std.json.Value, line: i64, cuts: bool) -> Read {
+    let call = run.record.word(update, "toolCallId")
+    if call.is_empty() { return .Nothing }
+    let (given, content, status) = (inside(update, "rawInput"), inside(update, "content"), run.record.word(update, "status"))
+    let title = std.text.join(chat.text.words(run.record.word(update, "title")), " ")
+    if run.record.word(update, "kind") == "execute" {
+        let command = std.text.join(chat.text.words(run.record.word(given, "command")), " ")
+        title = "Run ${if command.is_empty() { title.clone() } else { command }}"
+    }
+    let its = one("tool", line, input_of(content, given), cuts, CUT)
+    its.tool = if title.is_empty() { .None } else { .Some(its_start(title, LONGEST_TITLE)) }
+    its.failed = status == "failed"
+    if its.failed || status == "completed" {
+        let said = text_in(content)
+        if said.is_empty() { said = text_in(inside(update, "rawOutput")) }
+        let output = one("raw", line, without_fence(said), cuts, CUT)
+        its.output = .Some(output.text.clone())
+        its.all_output = output.all_text
+    }
+    .Said(Line { said: its, call })
+}
+
+/// What a tool changes in files, or else what it was given.
+priv fn input_of(content: std.json.Value, given: std.json.Value) -> str {
+    let changes: Vec<str> = []
+    for part in parts_of(content) {
+        if run.record.word(part, "type") != "diff" { continue }
+        let lines: Vec<str> = []
+        for (sign, name) in [("-", "oldText"), ("+", "newText")] {
+            let text = run.record.word(part, name)
+            if text.is_empty() { continue }
+            let whole = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+            for line in whole.split("\n") { lines.push("$sign $line") }
+        }
+        changes.push(std.text.join(lines, "\n"))
+    }
+    if !changes.is_empty() { return std.text.join(changes, "\n\n") }
+    let command = run.record.word(given, "command")
+    if !command.is_empty() { return command }
+    if given.is_object() { return std.text.join(["$name: ${in_text(inside(given, name))}" for name in names_in(given)], "\n") }
+    if given == .Null { "" } else { in_text(given) }
+}
+
+priv fn names_in(group: std.json.Value) -> Vec<str> {
+    let all: Vec<str> = []
+    let c = std.json.Cursor.new(group.encode())
+    while (c.next_field() ?? return all) is .Some(field) { all.push(field.key_str() ?? return all) }
+    all
+}
+
+priv fn in_text(value: std.json.Value) -> str { if value.as_str() is .Some(text) { text.clone() } else { value.encode() } }
+
+priv fn parts_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    if value.is_array() { for i in 0..value.len() { if value.at_view(i) is .Some(part) { all.push(part.to_owned()) } } }
+    all
+}
+
+/// Of a text, a block with one, or a list of those. A block can have another one in it.
+priv fn text_in(content: std.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text.clone() }
+    if content.is_array() {
+        let all: Vec<str> = []
+        for part in parts_of(content) {
+            let text = text_in(part)
+            if !text.is_empty() { all.push(text) }
+        }
+        return std.text.join(all, "\n")
+    }
+    match run.record.word(content, "type") {
+        "text" => run.record.word(content, "text")
+        "image" => "[image]"
+        "content" => text_in(inside(content, "content"))
+        _ => ""
+    }
+}
+
+/// The agent's program puts some outputs into a block of code. The end of that is missing when it was cut.
+pub fn without_fence(text: str) -> str {
+    let lines = text.split("\n")
+    let first = lines[0].trim()
+    if !first.starts_with("```") || lines.len() < 2 { return text.clone() }
+    let marks = 0u64
+    while marks < first.len() && first.byte(marks) == '`' { marks += 1 }
+    if first[marks..first.len()].contains("`") { return text.clone() }
+    let fence = "`".repeat(marks)
+    for i in 1..lines.len() {
+        if !lines[i].starts_with(fence) { continue }
+        let rest = std.text.join(lines.slice(i, lines.len()), "\n")
+        return if rest.trim() == fence { std.text.join(lines.slice(1, i), "\n") } else { text.clone() }
+    }
+    std.text.join(lines.slice(1, lines.len()), "\n")
+}

@@ -92,7 +92,7 @@ answer what a ticket waits for. Then both are saved together. See [Chat](chat.md
 | isolation | Docker |
 | projects on GitHub | its web interface, over curl, which is built into the program |
 | large files of a project | Git LFS, only on machines with a project that uses it |
-| the website | React, and React Flow for the workflow |
+| the website | React, Tiptap for the message box, and react-markdown to show text. Its server is our own, in `src/lite/serve.blood` and `src/site` |
 | drawing and comparing the website's pictures | Storybook, Playwright, and Chromium from Nix |
 | checking the workflow | a search of our own, only in `check --full` and `verify` |
 | proving migrations | CQL, which uses the prover E, only where proofs run |
@@ -107,6 +107,6 @@ answer what a ticket waits for. Then both are saved together. See [Chat](chat.md
 | [Repository](repository.md) | worktrees, branches and merges |
 | [Chat](chat.md) | how messages in the chat and on tickets reach the employees, and who answers |
 | [Scheduling](scheduling.md) | what runs when, and what limits it |
-| [Website](website.md) | how it's connected, and what it's made of |
+| [Website](website.md) | how it's connected, what is on its pages, and what it's made of |
 | [Testing](testing.md) | how swarm.cafe itself is tested |
 | [Connectors](connectors.md) | chat, notifiers, board, merge requests and sources |

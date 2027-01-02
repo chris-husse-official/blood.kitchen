@@ -221,5 +221,8 @@ those of Dependabot always get one of GitHub's, and our machines refuse them. Al
   these aren't all the same. So a story whose look depends on the timing never gets a picture.
 - When a branch changes pictures, you review them with `/review-screens`. Your answers are committed with the branch, in
   `docs/reviews/screens/`.
+- What the server sends to a page and takes from it is described once, in `src/site/data.blood`. The types in
+  `web/src/data.ts` say the same for the pages, and `check` fails when the two differ. So no
+  story can use data that the server can't send.
 - `verify` fails while a changed picture has no approval or closed comment from you. An approval only holds for the two pictures
   you saw, so a new picture on the branch or on `main` needs a new one.

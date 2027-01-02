@@ -16,8 +16,18 @@ priv fn form_name(f: Form) -> str {
     }
 }
 
-/// `items`: the numbers of those in it. A group has each name before its value.
-priv struct Node { form: Form, tag: str, line: u64, text: str = "", items: Vec<u64> = [], merged: bool = false }
+/// `items`: the numbers of those in it. A group has each name before its value. `in_brackets`: of a list or group.
+/// `place`: a block goes to where its last item ends, which isn't said here.
+priv struct Node {
+    form: Form
+    tag: str
+    line: u64
+    text: str = ""
+    items: Vec<u64> = []
+    merged: bool = false
+    in_brackets: bool = false
+    place: Place = Place {}
+}
 
 priv struct Parser {
     scanner: Scanner
@@ -25,6 +35,8 @@ priv struct Parser {
     anchors: Map<str, u64>
     handles: Map<str, str>
     depth: u64 = 0
+    /// Where the last bracket was closed.
+    closed: u64 = 0
 }
 
 /// All nodes, and which is the first one. None: the text is empty.
@@ -38,7 +50,7 @@ priv fn nodes_of(text: str) -> (Vec<Node>, Option<u64>) fails { Wrong } {
     if first is .Directive | .DocumentStart | .StreamEnd {
         if p.begins_document()? is .None { return (p.nodes, .None) }
         root = .Some(match next_kind(mut p.scanner)? {
-            .Directive | .DocumentStart | .DocumentEnd | .StreamEnd => p.empty(next_line(p.scanner))
+            .Directive | .DocumentStart | .DocumentEnd | .StreamEnd => p.empty(next_line(p.scanner), next_place(p.scanner).from)
             _ => p.node(true, false)?
         })
     } else {
@@ -88,7 +100,9 @@ priv fn Parser.add(mut p: Parser, move node: Node) -> u64 {
     p.nodes.len() - 1
 }
 
-priv fn Parser.empty(mut p: Parser, line: u64) -> u64 { p.add(Node { form: .Scalar, tag: "${CORE}null", line }) }
+priv fn Parser.empty(mut p: Parser, line: u64, at: u64) -> u64 {
+    p.add(Node { form: .Scalar, tag: "${CORE}null", line, place: Place { from: at, to: at, column: 0 } })
+}
 
 priv fn Parser.has_wrong(p: Parser, expected: str, kind: Kind) -> Wrong {
     wrong(next_line(p.scanner), "$expected ${shown_text(id_of(kind))}")
@@ -105,10 +119,12 @@ priv fn Parser.node(mut p: Parser, block: bool, bare_list: bool) -> u64 fails { 
         return there
     }
     let (anchor, tag, begin): (Option<str>, Option<Token>, Option<u64>) = (.None, .None, .None)
+    let place = next_place(p.scanner)
     for _ in 0..2 {
         if kind == .Anchor && anchor.is_none() || kind == .Tag && tag.is_none() {
             let its = get(mut p.scanner)
             if begin.is_none() { begin = .Some(its.line) }
+            place.to = its.place.to
             if kind == .Anchor { anchor = .Some(its.text.clone()) } else { tag = .Some(move its) }
             kind = next_kind(mut p.scanner)?
         }
@@ -135,17 +151,19 @@ priv fn Parser.node(mut p: Parser, block: bool, bare_list: bool) -> u64 fails { 
     if anchor is .Some(name) { if p.anchors.contains(name) { fail wrong(line, "second occurrence") } }
     if scalar is .Some(its) {
         let tag = own ?? if its.plain || is_open { kind_of(its.text) } else { "${CORE}str" }
-        let id = p.add(Node { form: .Scalar, tag, line, text: its.text.clone() })
+        let id = p.add(Node { form: .Scalar, tag, line, text: its.text.clone(), place: Place { to: its.place.to, ..place } })
         if anchor is .Some(name) { p.anchors.insert(name.clone(), id) }
         return id
     }
     if !is_known {
-        let id = p.add(Node { form: .Scalar, tag: own ?? "${CORE}null", line })
+        let id = p.add(Node { form: .Scalar, tag: own ?? "${CORE}null", line, place })
         if anchor is .Some(name) { p.anchors.insert(name.clone(), id) }
         return id
     }
     let form: Form = if kind is .OpenGroup | .BlockMapping { .Group } else { .List }
-    let id = p.add(Node { form, tag: own ?? if form == .Group { "${CORE}map" } else { "${CORE}seq" }, line })
+    let in_brackets = kind is .OpenGroup | .OpenList
+    place.column = next_place(p.scanner).column
+    let id = p.add(Node { form, in_brackets, place, tag: own ?? if form == .Group { "${CORE}map" } else { "${CORE}seq" }, line })
     if anchor is .Some(name) { p.anchors.insert(name.clone(), id) }
     p.depth += 1
     if p.depth > DEEPEST { fail unreadable() }
@@ -158,13 +176,14 @@ priv fn Parser.node(mut p: Parser, block: bool, bare_list: bool) -> u64 fails { 
     }
     p.depth -= 1
     p.nodes[id].items = move items
+    if in_brackets { p.nodes[id].place.to = p.closed }
     id
 }
 
 /// Behind a sign: what comes next, or nothing when one of these does.
-priv fn Parser.after(mut p: Parser, line: u64, ends: Vec<Kind>, block: bool, bare_list: bool) -> u64 fails { Wrong } {
+priv fn Parser.after(mut p: Parser, sign: Token, ends: Vec<Kind>, block: bool, bare_list: bool) -> u64 fails { Wrong } {
     let kind = next_kind(mut p.scanner)?
-    if ends.contains(kind) { return p.empty(line) }
+    if ends.contains(kind) { return p.empty(sign.line, sign.place.to) }
     p.node(block, bare_list)?
 }
 
@@ -173,7 +192,7 @@ priv fn Parser.block_list(mut p: Parser) -> Vec<u64> fails { Wrong } {
     let _ = get(mut p.scanner)
     while is_next(mut p.scanner, .Entry)? {
         let its = get(mut p.scanner)
-        items.push(p.after(its.line, [.Entry, .BlockEnd], true, false)?)
+        items.push(p.after(its, [.Entry, .BlockEnd], true, false)?)
     }
     p.block_ends()?
     items
@@ -189,7 +208,7 @@ priv fn Parser.bare_list(mut p: Parser) -> Vec<u64> fails { Wrong } {
     let items: Vec<u64> = []
     while is_next(mut p.scanner, .Entry)? {
         let its = get(mut p.scanner)
-        items.push(p.after(its.line, [.Entry, .Key, .Value, .BlockEnd], true, false)?)
+        items.push(p.after(its, [.Entry, .Key, .Value, .BlockEnd], true, false)?)
     }
     items
 }
@@ -199,7 +218,7 @@ priv fn Parser.block_group(mut p: Parser) -> Vec<u64> fails { Wrong } {
     let _ = get(mut p.scanner)
     while is_next(mut p.scanner, .Key)? {
         let its = get(mut p.scanner)
-        items.push(p.after(its.line, [.Key, .Value, .BlockEnd], true, true)?)
+        items.push(p.after(its, [.Key, .Value, .BlockEnd], true, true)?)
         items.push(p.value([.Key, .Value, .BlockEnd], true)?)
     }
     p.block_ends()?
@@ -208,9 +227,9 @@ priv fn Parser.block_group(mut p: Parser) -> Vec<u64> fails { Wrong } {
 
 /// Of a name that was just read. It can be left out.
 priv fn Parser.value(mut p: Parser, ends: Vec<Kind>, block: bool) -> u64 fails { Wrong } {
-    if !is_next(mut p.scanner, .Value)? { return p.empty(next_line(p.scanner)) }
+    if !is_next(mut p.scanner, .Value)? { return p.empty(next_line(p.scanner), next_place(p.scanner).from) }
     let its = get(mut p.scanner)
-    p.after(its.line, ends, block, block)?
+    p.after(its, ends, block, block)?
 }
 
 /// Goes past the comma before each but the first. False: the bracket is closed.
@@ -222,7 +241,7 @@ priv fn Parser.has_another(mut p: Parser, is_first: bool, close: Kind) -> bool f
         kind = next_kind(mut p.scanner)?
     }
     if kind != close { return true }
-    let _ = get(mut p.scanner)
+    p.closed = get(mut p.scanner).place.to
     false
 }
 
@@ -232,10 +251,11 @@ priv fn Parser.flow_list(mut p: Parser) -> Vec<u64> fails { Wrong } {
     while p.has_another(items.is_empty(), .CloseList)? {
         if is_next(mut p.scanner, .Key)? { // a group with only this name
             let its = get(mut p.scanner)
-            let id = p.add(Node { form: .Group, tag: "${CORE}map", line: its.line })
-            let name = p.after(its.line, [.Value, .Comma, .CloseList], false, false)?
+            let id = p.add(Node { form: .Group, tag: "${CORE}map", line: its.line, in_brackets: true, place: its.place })
+            let name = p.after(its, [.Value, .Comma, .CloseList], false, false)?
             let value = p.value([.Comma, .CloseList], false)?
             p.nodes[id].items = [name, value]
+            p.nodes[id].place.to = p.nodes[value].place.to
             items.push(id)
         } else {
             items.push(p.node(false, false)?)
@@ -250,12 +270,12 @@ priv fn Parser.flow_group(mut p: Parser) -> Vec<u64> fails { Wrong } {
     while p.has_another(items.is_empty(), .CloseGroup)? {
         if is_next(mut p.scanner, .Key)? {
             let its = get(mut p.scanner)
-            items.push(p.after(its.line, [.Value, .Comma, .CloseGroup], false, false)?)
+            items.push(p.after(its, [.Value, .Comma, .CloseGroup], false, false)?)
             items.push(p.value([.Comma, .CloseGroup], false)?)
         } else {
             items.push(p.node(false, false)?)
             let _ = next_kind(mut p.scanner)?
-            items.push(p.empty(next_line(p.scanner)))
+            items.push(p.empty(next_line(p.scanner), next_place(p.scanner).from))
         }
     }
     items
