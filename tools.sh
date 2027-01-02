@@ -14,6 +14,12 @@ export LC_ALL=C.UTF-8 NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING=1
 blood_tar=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 blood_from=https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
 
+# The gates and the tests run on a network of their own, which has nothing but this machine. So they can't download anything
+by_itself=
+case ${1:-} in
+  gate | tests) [ -n "${SWARM_OFFLINE:-}" ] || { export SWARM_OFFLINE=1; by_itself=1; } ;;
+esac
+
 fail() {
   echo "$*" >&2
   exit 1
@@ -25,6 +31,7 @@ done
 
 # fetch <address> <file> <checksum>: tries again after 2 and 10 seconds, because a server can be away for a moment
 fetch() {
+  [ -z "${SWARM_OFFLINE:-}" ] || fail "$1 isn't here yet. Run: just prepare"
   for pause in 2 10 0; do
     code=$(curl --fail --location --silent --show-error --connect-timeout 30 --speed-limit 1 --speed-time 30 \
       --output "$2" --write-out '%{http_code}' "$1") && break
@@ -126,4 +133,5 @@ if [ "$(cat "$cache/tools.from" 2>/dev/null)" != "$now" ] || [ ! -x "$cache/tool
 fi
 exec 9>&-
 ends # the program takes the place of this script, which so never gets to its end
+[ -z "$by_itself" ] || exec perl "$root/src/tools/alone.pl" "$cache/tools" "$@"
 exec "$cache/tools" "$@"

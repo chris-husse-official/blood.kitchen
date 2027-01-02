@@ -16,15 +16,18 @@
 - `check` and `verify` never ask a model. All answers in them are scripted.
 - That's enough for the workflow, because every transition is a yes or no in the end, whoever decides it. The tests go
   through both answers.
-- `verify` needs Docker and the internet. `check` needs no Docker. It needs the internet only to download the website's
-  packages, Blood and the C libraries once.
+- `verify` needs Docker, and `check` doesn't. Neither ever connects to anything that isn't on this machine.
+  [Section 3](#3-what-a-test-may-use) has the rules.
+- What they need from the internet, such as packages, Blood, the C libraries and the images for containers, is downloaded
+  before, by `just prepare`, which is part of no gate. Run it once in a new checkout, and again when a gate says so: when something
+  is missing, the gate fails at once. `just prepare check` only gets what `check` needs.
 - In most tests of `verify`, a stand-in starts the agents and check as ordinary processes. The scripted project's whole
   suite runs on the machine, as it always does.
 - Both need Node for the website. `verify` also needs Nix for the browser that draws its pictures, and Git LFS for the
   pictures themselves.
 - `just migration` and `just prove-all-migrations` need Java 21 or newer for CQL, and `make` with a C compiler to
-  build E, which CQL uses, once. Both are in Git LFS, in `migrations/lfs/`. When one isn't there, `check` downloads it
-  to be committed: the newest CQL, and the E that CQL can read.
+  build E, which CQL uses, once. Both are in Git LFS, in `migrations/lfs/`. When one isn't there, `check`
+  fails. `just prepare` downloads it, to be committed: the newest CQL, and the E that CQL can read.
 - What `check --full` and `verify` add to `check` are the heavy parts. [Section 8](#8-heavy-parts-and-passedlock) says when
   they run.
 - A gate leaves core 0 free for everything else on your machine. In CI it takes all cores. [Section 7](#7-staying-fast) says how
@@ -86,10 +89,34 @@ When a model decides wrongly in real use, that case becomes a new example.
 the repository to this machine, made anew each time. So the repository itself stays as it is, and at the end you get the command
 that fetches the result.
 
-## 3. Scripted agents
+## 3. What a test may use
 
-- A scripted agent plays any role, through the same command-line tool as a real one. So whole epics run in seconds,
-  including findings, questions and failures.
+These rules hold for every test in `check` and `verify`. There are no exceptions.
+
+- **No test connects to anything that isn't on this machine.** That includes Git, SSH, package managers, image
+  registries and names such as `example.com`. A remote is a folder or a server on this machine.
+- A test that containers can reach the internet reaches a server on this machine that stands in for it.
+- **The gates enforce this**, and so does `./tools.sh tests`. All that they start is on a network of its own in Linux,
+  which has nothing but this machine's loopback, so a connection to anywhere else fails at once. Docker's service isn't
+  on it. So the tests start containers on a network of Docker without a way out, where they only reach each other, and their
+  builds of images get a proxy that isn't there, so package managers can't download anything.
+- **Programs of others are behind an interface**, such as ACPX. Everything else is tested with a stand-in for
+  that interface, which answers at once.
+- The real ACPX only runs in a few small tests of the interface itself. They test nothing else, and no other test
+  starts it.
+- Still to come is the interface itself, and one test suite that both the real ACPX and the stand-in pass:
+  [ACPX behind an interface](../../tasks/acpx-behind-an-interface.md).
+- **No test waits for time to pass**, or for a limit to run out. It waits for what it needs to happen, or moves a clock of its own.
+  Only a test about the waiting of a real program waits for it, and nothing else is in that test.
+- **The real thing is only in the test that is about it.** A test with real containers only checks what needs a real
+  container. Whether an epic ends as it should is tested without them.
+- **One test answers one question**, and starts from a state that is prepared for it. It isn't a long story of several
+  commands.
+
+**Scripted agents**
+
+- A scripted agent plays any role, behind the same interface as a real one. So whole epics run in seconds, including
+  findings, questions and failures.
 - Tests can move the time forward, so nothing waits for a time limit or a usage limit.
 
 ## 4. Crashes
@@ -149,16 +176,22 @@ that fetches the result.
 - `verify` skips a heavy part while nothing it reads has changed.
 - Tests that don't depend on each other run side by side.
 - **The parts of a gate run in two lanes at the same time**, and each lane has as many cores as the gate may use:
-  - **Tests:** all tests, also the crashes, the detours and those with real containers. Those with real
-    containers take longest, so they run as a part of their own beside all others, which so never wait for them.
+  - **Tests:** all tests, also the crashes, the detours and those with real containers. Blood runs 512 tests at a time, and the
+    next ones start only once the slowest of them has ended. So the slowest run beside all others, as two parts of their own:
+    those with real containers (`@tag("docker")`), and those about the website's pictures (`@tag("storybook")`). Most of
+    these build Storybook and draw some stories, and the others are two whole reviews of changed screens in a browser. With fewer
+    than 8 cores, the three parts run one after the other.
   - **Computation:** the searches of the workflow, and the random epics that they are compared with. It runs at the lowest priority, so it only takes what the tests leave
     idle. Its number of cores also limits how much memory the searches take together.
 - In each lane, the longest part that still fits starts first.
 - **The short parts** start at once and count in no lane: types, lint, links, the look at the migrations, the approvals,
   and the website's own checks and pictures.
-- **The number of workers follows the machine**, in CI too.
-- The tests with real containers share one image, which the first of them builds. Only tests about images, and those that need
-  other tools, such as the one with a Rust project, build their own.
+- **The number of workers follows the machine**, in CI too. The part with all other tests gets one for every core, although it
+  counts for only its share of the lane: the tests with containers beside it mostly wait, and leave their cores idle. For the same reason,
+  those with containers get up to 6 workers and count for 4. Each part has its own workers. They aren't shared with other programs of Blood on
+  the machine, since a part that starts while others work would have too few until its end.
+- The tests with real containers share one image, which `just prepare` builds. Only tests about images build
+  their own, from what is already on the machine.
 
 ## 8. Heavy parts and passed.lock
 

@@ -24,6 +24,12 @@
 - `just build`: the build, no tests.
 - `just verify`: everything slow but the proofs of the migrations, once at the end of each feature. Like `just check`, it
   never asks a model.
+- `just prepare`: downloads what the gates need. Run it once in a new checkout, and when a gate says so.
+- **Nothing in `check` or `verify` ever connects to anything that isn't on this machine. No exceptions.** No Git, SSH,
+  package or image download, and no `example.com`.
+- **Programs of others, such as ACPX, are behind an interface.** Tests use a stand-in that answers at once. Only a few
+  small tests of that interface start the real one, and they test nothing else. No test waits for time to pass.
+  All rules for tests: `docs/architecture/testing.md`, section 3.
 - `just migration`: run it yourself after every change of `src/store/sql/schema.sql`, and commit what it makes. It makes
   the migration, proves it and tries it. `just verify` proves and tries no migration. When you forget it, `check` fails, on the
   pull request too. A wrong proof makes the job `migrations` fail there.

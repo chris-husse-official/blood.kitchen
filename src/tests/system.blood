@@ -377,3 +377,51 @@ test "a clock here shows the day only when it isn't today" {
         assert sys.as_time(later, noon).len() == 16 && sys.as_time(later, noon).starts_with("2026-01-0")
     }
 }
+
+test "a process is known by the value of its variable, and not by what only looks like it" {
+    let all = std.bytes.of_str("A=JOB=/one/a\0NO_JOB=/one/b\0JOB=/one/c\0JOB=/one/c/d\0EMPTY=\0JOB=/two/e")
+    for (value, begins, its) in [
+        ("/one/c", false, "/one/c"), ("/one/", true, "/one/c"), ("/one/c/", true, "/one/c/d"), ("/one/c/d", false, "/one/c/d")
+        ("/one/", false, "none"), ("/one/a", true, "none"), ("/one/b", false, "none"), ("/three", true, "none")
+        ("/two/e", false, "none") // the last one is cut off, so there may be more of it
+    ] { std.test.assert_eq_str("$value, begins: $begins", sys.value_in(all, "JOB", value, begins) ?? "none", its) }
+    assert sys.value_in(all, "EMPTY", "", false) == .Some("") && sys.value_in([], "JOB", "", true).is_none()
+}
+
+test "what is there is only what has exactly this name" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("names") { root =>
+            sys.write("$root/one", [])?
+            sys.make_link("one", "$root/led")?
+            assert sys.kind("$root/one") == .File && sys.kind("$root/led") == .Link && sys.leads_to("$root/led") == .File && sys.kind(root) == .Folder
+            // a zero byte doesn't end a name, and one that is too long isn't cut off
+            let why: std.Result<sys.There, std.sys.IoError> = try sys.there("$root/one\0")
+            assert if why is .Err(e) { e.kind == .Invalid } else { false }
+            assert sys.kind("$root/one\0") == .Nothing && sys.leads_to("$root/one\0") == .Nothing
+            let long = "$root${"/.".repeat(3000)}/one"
+            let too_long: std.Result<sys.There, std.sys.IoError> = try sys.there(long)
+            assert too_long is .Err(_) && sys.kind(long) == .Nothing && sys.leads_to(long) == .Nothing
+            assert sys.there("")?.kind == .Nothing && sys.leads_to("") == .Nothing
+        }?
+    }
+}
+
+priv fn marked(value: str, more: str) -> sys.Command needs { std.sys.Env } {
+    let variables = [("MORE", more.clone()), ("SWARM_TEST_MARK", value.clone()), ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")]
+    sys.Command { words: ["sleep", "60"], variables: variables.to_vec(), folder: "/", alone: .Session }
+}
+
+@tag("slow")
+test "a process is found by its variable, also behind a hundred kilobytes of others" {
+    provide { std.sys.Host, sys.Machine } {
+        let mine = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        let short = sys.Processes.start(marked("$mine/short", ""))?
+        defer { let _ = short.kill() }
+        let long = sys.Processes.start(marked("$mine/long", "x".repeat(100000)))?
+        defer { let _ = long.kill() }
+        let found = [one.1.clone() for one in sys.with_variable("SWARM_TEST_MARK", "$mine/", true, Map.new())]
+        let exact = sys.with_variable("SWARM_TEST_MARK", "$mine/long", false, Map.new()).len()
+        found.sort()
+        assert found == ["$mine/long", "$mine/short"] && exact == 1
+    }
+}

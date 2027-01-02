@@ -3,7 +3,7 @@
 // doesn't look the same every time: src/tools/pictures.blood decides what it means.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, normalize } from 'node:path'
-import { expect, test, type Browser, type Page } from '@playwright/test'
+import { expect, test, type Browser, type Page, type Request } from '@playwright/test'
 import { samePixels } from './compare'
 
 const folder = (name: string): string => {
@@ -14,18 +14,70 @@ const folder = (name: string): string => {
 const [storybook, pictures, drawn] = [folder('STORYBOOK'), folder('PICTURES'), folder('DRAWN')]
 const index: { entries: Record<string, { id: string, type: string }> } = JSON.parse(readFileSync(join(storybook, 'index.json'), 'utf8'))
 
+const LAST = '/nothing-else' // no file. `rests` asks for it
+const SHORT = 500 // milliseconds. Longer timers, such as one that tries again later, aren't waited for
+
+/** What a page has asked for. */
+interface Loads { begun: number, open: Set<Request> }
+
 /** Answers from the built Storybook, without a server and so without a port. Nothing else can be reached. */
-async function serve(page: Page): Promise<void> {
+async function serve(page: Page): Promise<Loads> {
+  const loads: Loads = { begun: 0, open: new Set() }
+  const ended = (request: Request) => { loads.open.delete(request) }
+  page.on('requestfinished', ended)
+  page.on('requestfailed', ended)
   await page.route('**/*', route => {
     const url = new URL(route.request().url())
+    if (url.pathname === LAST) return route.fulfill({ status: 204 })
+    loads.begun++
+    loads.open.add(route.request())
     const file = join(storybook, normalize(decodeURIComponent(url.pathname)))
     if (url.host !== 'localhost') return route.abort()
     return existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404 })
   })
+  return loads
+}
+
+/** Runs in the page before anything else: notes the short timers that haven't fired yet, and keeps `fetch`, which some stories replace. */
+function prepare(SHORT: number): void {
+  const { setTimeout, clearTimeout, fetch } = window
+  const timers = new Set<number>()
+  window.setTimeout = ((does: (...given: unknown[]) => void, after = 0, ...given: unknown[]) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer)
+      does(...given)
+    }, after)
+    if (after <= SHORT) timers.add(timer)
+    return timer
+  }) as typeof window.setTimeout
+  window.clearTimeout = timer => {
+    timers.delete(Number(timer))
+    clearTimeout(timer)
+  }
+  Object.assign(window, { forRests: { timers, fetch } })
+}
+
+/** Waits until nothing in the page can change it any more. All it had asked for was answered, and after that two frames were drawn, the
+ * fonts and pictures were there, it had nothing to do, no short timer was left, and it hadn't asked for anything else. */
+async function rests(page: Page, loads: Loads): Promise<void> {
+  for (;;) {
+    const before = loads.open.size === 0 ? loads.begun : null
+    const timers = await page.evaluate(async LAST => {
+      const { timers, fetch } = (window as unknown as { forRests: { timers: Set<number>, fetch: typeof window.fetch } }).forRests
+      for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame)
+      await document.fonts.ready
+      await Promise.all([...document.images].map(image => image.decode().catch(() => {}))) // one that can't be shown stays as it is
+      await new Promise(done => requestIdleCallback(done))
+      const { size } = timers
+      await fetch(LAST) // it goes the way of all requests before it, so once it's answered, `loads` has those too
+      return size
+    }, LAST)
+    if (timers === 0 && before === loads.begun) return
+  }
 }
 
 /** Waits until the story is there, has done what its `play` does, and has everything it loads. */
-async function open(page: Page, id: string): Promise<void> {
+async function open(page: Page, loads: Loads, id: string): Promise<void> {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await page.goto(`http://localhost/iframe.html?id=${id}&viewMode=story`)
@@ -41,8 +93,7 @@ async function open(page: Page, id: string): Promise<void> {
   const { problem } = await outcome.jsonValue() as { problem: string | null }
   if (problem !== null) throw new Error(`${id} can't be shown: ${problem}`)
   expect(errors, `${id} has errors`).toEqual([])
-  await page.waitForLoadState('networkidle')
-  await page.evaluate(() => document.fonts.ready.then(() => {}))
+  await rests(page, loads)
 }
 
 /** Takes pictures until two in a row are the same. */
@@ -58,8 +109,9 @@ async function settled(take: () => Promise<Buffer>): Promise<Buffer> {
 
 /** Draws the story once, on this page. */
 async function draw(page: Page, id: string): Promise<Buffer> {
-  await serve(page)
-  await open(page, id)
+  const loads = await serve(page)
+  await page.addInitScript(prepare, SHORT)
+  await open(page, loads, id)
   const component = page.locator('[data-picture]') // around everything but a page, see .storybook/preview.tsx
   const options = { animations: 'disabled', caret: 'hide', scale: 'css' } as const
   const isPage = await component.count() === 0

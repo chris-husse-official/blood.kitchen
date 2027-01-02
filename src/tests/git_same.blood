@@ -18,6 +18,8 @@ struct Side {
     by_git: bool
     /// Its repository, when it isn't that of the worktree.
     repo: str = "repo.git"
+    /// The files of that one, when it has some. Then commands run there, as the swarm does it in the settings.
+    files: str = ""
 }
 
 struct Both {
@@ -40,7 +42,7 @@ fn command(s: Side, words: Vec<str>, in_worktree: bool, at: u64, input: str) -> 
     if in_worktree { all.push(("GIT_WORK_TREE", "${s.root}/work/1/shop")) }
     let its: Vec<str> = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null"]
     its.append_move([one.replace(ROOT, s.root) for one in words])
-    sys.Command { words: its, variables: all, folder: if in_worktree { "${s.root}/work/1/shop" } else { "/" }, input: .Bytes(sys.bytes_of(input)) }
+    sys.Command { words: its, variables: all, folder: if in_worktree { "${s.root}/work/1/shop" } else if !s.files.is_empty() { "${s.root}/${s.files}" } else { "/" }, input: .Bytes(sys.bytes_of(input)) }
 }
 
 fn Side.git(s: Side, words: Vec<str>, in_worktree: bool) -> str needs { Needed } { tests.project.ran(command(s, words, in_worktree, 1767225600, "")).said().trim() }
@@ -181,6 +183,12 @@ fn Both.fetches(mut b: Both, mut chance: std.rand.Rng) needs { Needed } fails { 
         b.here.repo = "repo.git"
         return
     }
+    // from a folder of this machine, and what the swarm asks a remote before it takes it
+    let _ = b.asks(["fetch", "--quiet", "--no-tags", "--", "$ROOT/project", "+HEAD:refs/coming/settings"], false, "")
+    let _ = b.asks(["ls-remote", "--symref", "--", "ssh://git@example.com$ROOT/project", "HEAD", "refs/heads/*"], false, "")
+    let _ = b.asks(["ls-remote", "--", "ssh://git@example.com$ROOT/project", "refs/heads/${["main", "nothing"][chance.below(2)]}"], false, "")
+    let _ = b.asks(["push", "--dry-run", "--", "ssh://git@example.com$ROOT/project", "refs/coming/settings:refs/heads/swarm-cafe-1"], false, "")
+    let _ = b.asks(["update-ref", "-d", "refs/coming/settings"], false, "")
     let _ = b.asks(["fetch", "--quiet", "--", "ssh://git@example.com$ROOT/project", "+refs/heads/main:refs/coming/main"], false, "")
     b.commits.push(b.git.git(["rev-parse", "--verify", "refs/coming/main"], false))
     let _ = b.asks(["update-ref", "--stdin"], false, "update refs/remotes/origin/main refs/coming/main\ndelete refs/coming/main\n")
@@ -249,6 +257,11 @@ fn Both.writes(mut b: Both, mut chance: std.rand.Rng) needs { Needed } {
         _ => {
             let lines = b.git.git(["ls-tree", "-z", "--full-tree", one], true)
             let _ = b.asks(["mktree", "-z"], false, lines)
+            // as the versions of several repositories are: a commit that is somewhere else
+            let tree = b.asks(["mktree", "-z"], false, "160000 commit ${"ab".repeat(20)}\tshop\0160000 commit ${"cd".repeat(20)}\tweb\0")
+            let who = "The swarm <swarm@example.com> 1767225600 +0000"
+            let version = b.asks(["hash-object", "-t", "commit", "-w", "--stdin"], false, "tree $tree\nparent ${b.commits[0]}\nauthor $who\ncommitter $who\n\nA version\n")
+            let _ = b.asks(["log", "-1", "--format=%P", version], false, "")
         }
     }
 }
@@ -294,7 +307,7 @@ fn same(seed: u64) needs { Needed } fails { repo.Failed, std.sys.IoError } {
         }
         b.equal(b.git.saved(), b.here.saved())
         // else nothing would be compared
-        for one in ["rev-parse", "update-ref", "commit-tree", "add", "checkout", "clean", "fetch"] { assert (b.done.get_cloned(one) ?? 0) > (b.left.get_cloned(one) ?? 0) }
+        for one in ["rev-parse", "update-ref", "commit-tree", "add", "checkout", "clean", "fetch", "ls-remote", "push", "mktree", "hash-object"] { assert (b.done.get_cloned(one) ?? 0) > (b.left.get_cloned(one) ?? 0) }
         assert b.done.contains("merge-tree")
     }?
 }
@@ -307,4 +320,45 @@ test "Git in memory does the same as Git" {
 @tag("slow")
 test "Git in memory does the same as Git in other orders" {
     provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { for seed in 3..5 { same(seed)? } }
+}
+
+/// A repository with its files around it, such as the settings. `git commit` is left to Git.
+fn same_with_files(seed: u64) needs { Needed } fails { repo.Failed, std.sys.IoError } {
+    std.r#test.with_temp_dir("same") { folder =>
+        let b = Both { git: Side.new(folder, true)?, here: Side.new(folder, false)?, read: tests.git_memory.Read.new() }
+        for s in [b.git.clone(), b.here.clone()] {
+            sys.make_folders("${s.root}/settings")?
+            let plain = [(one.0.clone(), one.1.clone()) for one in std.sys.Env.vars() if !one.0.starts_with("GIT_")]
+            let _ = tests.project.ran(sys.Command { words: ["git", "init", "--quiet", "--template=", "--initial-branch=main", "${s.root}/settings"], variables: plain, folder: "/" })
+        }
+        b.git = Side { repo: "settings/.git", files: "settings", ..b.git.clone() }
+        b.here = Side { repo: "settings/.git", files: "settings", ..b.here.clone() }
+        let chance = std.rand.seeded(seed)
+        for _ in 0..60 {
+            let (name, way, what) = (picked(mut chance, ["shared.yaml", "shop/project.yaml", "shop/gates/check", "shop/gates/more/verify"]), chance.below(6), chance.below(3))
+            for s in [b.git.clone(), b.here.clone()] {
+                let place = "${s.root}/settings/$name"
+                if way == 0 { sys.remove_file(place)? }
+                if way == 1 && sys.exists(place) { sys.change_mode(place, 0o755)? }
+                if way == 2 {
+                    sys.make_folders(sys.parts(place).0)?
+                    sys.write(place, std.bytes.of_str("line $what\n"))?
+                }
+            }
+            b.at += 1
+            if chance.below(4) > 0 { let _ = b.asks(["add", "--all"], false, "") }
+            if !b.asks(["status", "--porcelain"], false, "").is_empty() {
+                let _ = b.asks(["add", "--all"], false, "")
+                let _ = b.asks(["commit", "--quiet", "--no-verify", "--allow-empty", "-m", "A change"], false, "")
+            }
+            let _ = b.asks(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], false, "")
+            b.equal(b.git.git(["ls-files", "-s"], false), b.here.git(["ls-files", "-s"], false))
+        }
+        assert !b.left.contains("add") && (b.done.get_cloned("status") ?? 0) > 20
+    }?
+}
+
+@tag("slow")
+test "Git in memory does the same as Git in a repository with its files around it" {
+    provide { std.sys.Host, sys.Machine, lite.Sqlite, repo.Usual } { for seed in 1..3 { same_with_files(seed)? } }
 }

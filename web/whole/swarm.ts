@@ -16,23 +16,15 @@ export async function swarm(does: string, given: Record<string, string> = {}): P
   if (!answer.ok) throw new Error(`${does}: ${await answer.text()}`)
 }
 
-// Whenever a container starts or ends on this machine, Chromium gives up what it's loading. An open page connects again by
-// itself, but one without its program is loaded again here
-const NETWORK_CHANGED = /net::ERR_NETWORK_CHANGED/
-
 /** Everything that went wrong on the pages of this context. */
 export class Problems {
   private found: string[] = []
-  private readonly allowed: RegExp[] = [NETWORK_CHANGED]
+  private readonly allowed: RegExp[] = []
 
   constructor(context: BrowserContext) {
     context.on('weberror', error => this.found.push(`${error.error().stack}`))
     context.on('console', message => { // Chromium also writes a line there for each request that was refused
       if (message.type() === 'error' || message.type() === 'warning') this.found.push(`${message.text()} (${message.location().url})`)
-    })
-    context.on('requestfailed', request => {
-      if (!NETWORK_CHANGED.test(request.failure()?.errorText ?? '') || !['script', 'stylesheet'].includes(request.resourceType())) return
-      request.frame().page().reload().catch(() => {}) // the test has gone on to another page
     })
     context.on('request', request => {
       if (!request.url().startsWith(`${ADDRESS}/`)) this.found.push(`it asked ${request.url()}`)
