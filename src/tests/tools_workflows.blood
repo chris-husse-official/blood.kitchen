@@ -7,14 +7,20 @@ bundle Here = { std.sys.Fs, sys.Linux, sys.Processes, std.sys.Clock, std.sys.Env
 const LOCK: str = "passed.lock"
 /// How a gate starts, before its name.
 const STARTS: str = "./tools.sh gate"
-const RELEASES: str = "./tools.sh publish $${{ github.run_number }}"
+const RELEASES: str = "./tools.sh publish $${{ github.run_number }} $${{ inputs.without_e2e_tests && '--without-e2e-tests' || '' }}"
 /// What the setup's stores of Blood and Nix are named after.
 const BLOODS: str = "'tools.sh', 'src/lite/libraries.sh', 'src/lite/curl_config.h'"
-const NIXES: str = "'website/nixpkgs.json', 'src/tools/website.blood'"
+const NIXES: str = "'website/nixpkgs.json', 'src/tools/nix.blood', 'src/tools/website.blood'"
 
 /// A big machine of ours only for a branch of this repository, so for who can push here. Strangers' pull requests come from
 /// forks, and Dependabot brings what strangers wrote.
 const OURS_OR_GITHUBS: str = "$${{ github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]') && fromJSON('[\"self-hosted\", \"linux\", \"x64\", \"ec2-16\"]') || 'ubuntu-24.04' }}"
+
+/// Who pays for the real models. The repository is public, so nothing else may read it.
+const SIGN_IN: str = "{CLAUDE_CODE_OAUTH_TOKEN: $${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}}"
+
+/// A release can be started by hand on any branch, but then nothing runs there.
+const ONLY_MAIN: str = "github.ref == 'refs/heads/main'"
 
 /// The minutes for each on main, where nothing is left out.
 const ON_MAIN: u64 = 30
@@ -103,12 +109,13 @@ test "CI runs only for pull requests" {
     provide { std.sys.Host, sys.Machine } { assert says(workflow("ci")?, "true") == "{pull_request: {branches: [main]}}" }
 }
 
-test "every merge starts a release, only the newest waits, and nothing else runs on main" {
+test "every merge starts a release, or the owner does by hand, only the newest waits, and nothing else runs on main" {
     provide { std.sys.Host, sys.Machine } {
         let all = tools.names_in(path(".github/workflows"))?
-        assert sorted(all) == ["ci.yml", "release.yml"]
-        assert says(workflow("release")?, "true") == "{push: {branches: [main]}}"
-        assert says(workflow("release")?, "concurrency") == "{group: release, cancel-in-progress: false}"
+        assert sorted(all) == ["ci.yml", "e2e-tests.yml", "release.yml"]
+        let box = "{description: Release without e2e-tests, type: boolean, default: false}"
+        assert says(workflow("release")?, "true") == "{push: {branches: [main]}, workflow_dispatch: {inputs: {without_e2e_tests: $box}}}"
+        assert says(workflow("release")?, "concurrency") == "{group: release-$${{ github.ref }}, cancel-in-progress: false}"
     }
 }
 
@@ -154,9 +161,31 @@ test "the commit that was pushed is tested, not GitHub's own merge" {
     }
 }
 
+/// The environment is what waits for the owner (src/tools/setup.blood). A fork's branch would run its own code with the sign-in, and Dependabot
+/// brings what strangers wrote.
+test "the e2e-tests of a pull request wait for the owner" {
+    provide { std.sys.Host, sys.Machine } {
+        let all = workflow("e2e-tests")?
+        assert says(all, "name") == "e2e-tests"
+        assert says(all, "true") == "{pull_request: {branches: [main]}}"
+        // the run of a new push takes the place of the one before, which would wait for 30 days
+        assert says(all, "concurrency") == "{group: e2e-tests-$${{ github.event.pull_request.number }}, cancel-in-progress: true}"
+        assert names_of(at(all, "jobs")) == ["e2e-tests"]
+        let job = at(all, "jobs.e2e-tests")
+        let trusted = "github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'"
+        assert says(job, "if") == trusted && says(job, "environment") == "e2e-tests"
+        assert says(job, "runs-on") == "[self-hosted, linux, x64, ec2-16]"
+        let wanted = "{ref: $${{ github.event.pull_request.head.sha }}, fetch-depth: 0, persist-credentials: false${with_lfs("e2e-tests")}}"
+        assert says(step(job, "uses", "actions/checkout@")?, "with") == wanted
+        let ran = runs(job, "just e2e-tests")? // all of them, without a part of a name
+        assert says(ran, "timeout-minutes") == "30" && says(job, "timeout-minutes") == "45"
+        for one in steps(job) { assert at(one, "if").is_null() && at(one, "continue-on-error").is_null() }
+    }
+}
+
 test "only the setup keeps something between runs" {
     provide { std.sys.Host, sys.Machine } {
-        for name in ["ci", "release"] {
+        for name in ["ci", "e2e-tests", "release"] {
             let jobs = at(workflow(name)?, "jobs")
             for job in names_of(jobs) { for one in steps(at(jobs, job)) { assert !says(one, "uses").contains("actions/cache") } }
         }
@@ -169,8 +198,10 @@ test "the setup pins what draws the pictures" {
         let node = at(step(setup, "uses", "actions/setup-node@")?, "with")
         assert says(node, "node-version-file") == ".node-version"
         assert tools.is_file(path(says(node, "cache-dependency-path")))
-        // the version, and the list of the packages
-        assert says(step(setup, "uses", "nix-community/cache-nix-action@")?, "with.primary-key").contains("hashFiles($NIXES)")
+        // the version, and the lists of the packages
+        let key = says(step(setup, "uses", "nix-community/cache-nix-action@")?, "with.primary-key")
+        // one job needs the browser and another one Go, and whichever ended first would decide what all of them find
+        assert key.contains("hashFiles($NIXES)") && key.contains("$${{ github.job }}")
         assert says(step(setup, "uses", "actions/cache@")?, "with.key").contains("hashFiles($BLOODS)")
         for file in "$NIXES, $BLOODS".split(", ") { assert tools.is_file(path(file.replace("'", ""))) }
         let used = [says(one, "uses").split("@")[0].clone() for one in steps(setup)]
@@ -287,10 +318,38 @@ priv fn texts() -> Vec<(str, str)> needs { Here } fails { tools.Failed } {
     out
 }
 
-test "no workflow reads a secret or may write by itself" {
+test "only the steps that run the e2e-tests read the sign-in" {
     provide { std.sys.Host, sys.Machine } {
-        for one in texts()? { assert !one.1.contains("secrets") }
-        for name in ["ci", "release"] { assert says(workflow(name)?, "permissions") == "{contents: read}" }
+        for one in texts()? {
+            let jobs = at(all_of(one.0)?, "jobs")
+            let allowed = 0u64
+            for name in names_of(jobs) {
+                for it in steps(at(jobs, name)) { if says(it, "run") == "just e2e-tests" && says(it, "env") == SIGN_IN { allowed += 1 } }
+            }
+            assert one.1.split("secrets").len() - 1 == allowed // also in no comment, and in no `env` of a whole job
+            if one.0 == "workflows/ci.yml" { assert allowed == 0 }
+            if one.0 == "workflows/e2e-tests.yml" || one.0 == "workflows/release.yml" { assert allowed == 1 }
+        }
+    }
+}
+
+/// Everybody can download an artifact of a public repository, and the records can hold details of the account.
+test "the records of the e2e-tests stay private" {
+    provide { std.sys.Host, sys.Machine } {
+        let seen = 0u64
+        for one in texts()? {
+            for it in steps(at(all_of(one.0)?, "jobs.e2e-tests")) {
+                assert !says(it, "uses").contains("actions/upload-artifact")
+                seen += 1
+            }
+        }
+        assert seen > 0
+    }
+}
+
+test "no workflow may write by itself" {
+    provide { std.sys.Host, sys.Machine } {
+        for name in ["ci", "e2e-tests", "release"] { assert says(workflow(name)?, "permissions") == "{contents: read}" }
         let jobs = at(workflow("ci")?, "jobs")
         for name in names_of(jobs) { assert at(at(jobs, name), "permissions").is_null() }
     }
@@ -322,18 +381,45 @@ test "a release runs every gate in full first" {
     provide { std.sys.Host, sys.Machine } {
         let jobs = at(workflow("release")?, "jobs")
         let all = gate_names()
+        all.push("e2e-tests")
         all.push("release")
         assert names_of(jobs) == sorted(all)
-        for name in all { assert at(at(jobs, name), "if").is_null() }
         for gate in gates() {
             let job = at(jobs, gate.0)
+            assert says(job, "if") == ONLY_MAIN
             let ran = runs(job, gate.3)?
+            assert at(ran, "if").is_null()
             assert says(ran, "timeout-minutes") == "$ON_MAIN"
             assert says(ran, "env") == if gate.0 == "migrations" { "{MIGRATION_SEEDS: new}" } else { "{GATE_LIMIT: ${ON_MAIN}m}" }
             assert ON_MAIN < (tools.number_in(says(job, "timeout-minutes")) ?? 0)
             for one in steps(job) { assert at(one, "continue-on-error").is_null() }
         }
-        assert says(jobs, "release.needs") == "[check, verify, migrations]"
+    }
+}
+
+/// A job that is left out counts as skipped, and then GitHub would skip the release too. So the release says itself what has
+/// to have passed.
+test "a release needs the e2e-tests" {
+    provide { std.sys.Host, sys.Machine } {
+        let jobs = at(workflow("release")?, "jobs")
+        let job = at(jobs, "e2e-tests")
+        assert says(job, "if") == "$ONLY_MAIN && !inputs.without_e2e_tests"
+        assert says(job, "runs-on") == "[self-hosted, linux, x64, ec2-16]"
+        let before = step(job, "id", "before")?
+        assert says(before, "run") == "./tools.sh e2e-needed \"$$GITHUB_OUTPUT\""
+        assert says(before, "env") == "{GH_TOKEN: $${{ github.token }}}"
+        let ran = runs(job, "just e2e-tests")?
+        assert says(ran, "if") == "steps.before.outputs.needed == 'true'"
+        assert says(ran, "env") == SIGN_IN
+        assert says(ran, "timeout-minutes") == "30" && says(job, "timeout-minutes") == "45"
+        for one in steps(job) {
+            assert at(one, "continue-on-error").is_null()
+            if says(one, "run") != "just e2e-tests" { assert at(one, "if").is_null() }
+        }
+        assert says(jobs, "release.needs") == "[check, verify, migrations, e2e-tests]"
+        let passed = std.text.join(["needs.$name.result == 'success'" for name in ["check", "verify", "migrations"]], " && ")
+        let e2e = "(needs.e2e-tests.result == 'success' || inputs.without_e2e_tests && needs.e2e-tests.result == 'skipped')"
+        assert says(jobs, "release.if") == "!cancelled() && $ONLY_MAIN && $passed && $e2e"
     }
 }
 
@@ -352,7 +438,12 @@ test "only the job that releases may write, and it takes the tested commit" {
         let jobs = at(workflow("release")?, "jobs")
         for name in names_of(jobs) {
             let job = at(jobs, name)
-            assert says(job, "permissions") == if name == "release" { "{contents: write}" } else { "null" }
+            // the e2e-tests look for an earlier pass
+            assert says(job, "permissions") == match name {
+                "release" => "{contents: write}"
+                "e2e-tests" => "{contents: read, actions: read}"
+                _ => "null"
+            }
             let wanted = "{ref: $${{ github.sha }}, fetch-depth: 0, persist-credentials: false${with_lfs(name)}}"
             assert says(step(job, "uses", "actions/checkout@")?, "with") == wanted
         }

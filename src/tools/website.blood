@@ -77,11 +77,6 @@ pub fn Website.node_version(w: Website) -> str needs { tools.Machine } fails { t
 
 priv fn read(file: str) -> str needs { std.sys.Fs } fails { tools.Failed } { (sys.maybe_text(file) catch { e => fail tools.failed(e) }) ?? "" }
 
-/// A gate downloads nothing (docs/architecture/testing.md, section 3).
-priv fn Website.may_download(w: Website, missing: str) fails { tools.Failed } {
-    if !(sys.variable(w.variables, "SWARM_OFFLINE") ?? "").is_empty() { fail tools.Failed { why: "$missing. Run: just prepare" } }
-}
-
 /// Installs the packages of the lock file, unless they are there already.
 pub fn Website.install(w: Website) needs { tools.Machine } fails { tools.Failed } {
     let wanted = "${w.node_version()?} ${tools.stamp.digest(w.web, ["package-lock.json"])?}"
@@ -89,7 +84,7 @@ pub fn Website.install(w: Website) needs { tools.Machine } fails { tools.Failed 
     let lock = w.locked("install")?
     defer lock.release()
     if read(installed)? == wanted { return }
-    w.may_download("The website's packages aren't there, or not as web/package-lock.json has them")?
+    tools.nix.may_download(w.variables, "The website's packages aren't there, or not as web/package-lock.json has them")?
     let code = w.shown("Installing the website's packages", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])?
     if code != 0 { fail tools.Failed { why: "npm ci failed, see above" } }
     tools.write(installed, wanted)?
@@ -157,43 +152,16 @@ pub struct Browser {
 
 /// Downloads the browser and the fonts, unless they are there already.
 pub fn Website.browser(w: Website) -> Browser needs { tools.Machine } fails { tools.Failed } {
-    let revision = tools.json.text(tools.json.parse(tools.text_in(w.pin)?)?, "revision")
-    let record = std.path.join(w.cache, "browser.json")
-    let settings = std.path.join(w.cache, "fonts.conf")
-    let lock = w.locked("browser")?
-    defer lock.release()
-    let there = tools.json.parse(if tools.is_file(record) { tools.text_in(record)? } else { "{}" })?
-    let store = tools.json.texts(there, "store")
-    let is_there = !store.is_empty() && tools.json.text(there, "revision") == revision && tools.json.texts(there, "packages") == packages()
-    for path in store { if !sys.exists(path) { is_there = false } }
-    if !is_there {
-        w.may_download("The browser and the fonts aren't there")?
-        store = w.from_nix(revision)?
-        let whole = std.json.object()
-        whole.push("revision", .Str(revision))
-        whole.push("packages", tools.json.of_texts(packages()))
-        whole.push("store", tools.json.of_texts(store))
-        tools.write(record, tools.json.line(whole.finish()))?
+    let its = tools.nix.Packages {
+        names: packages(), called: "the browser and the fonts", without_nix: "The pictures need Nix, which isn't installed."
+        link: std.path.join(w.cache, "browser"), pin: w.pin.clone(), variables: w.variables.clone()
     }
+    let store = its.store()?
+    let settings = std.path.join(w.cache, "fonts.conf")
+    let lock = w.locked("fonts")?
+    defer lock.release()
     let _ = tools.write_changed(settings, font_settings(store[1], [store[i].clone() for i in 2..store.len()], std.path.join(w.cache, "fonts")))?
     Browser { chromium: std.path.join(store[0], "bin/chromium"), fonts: settings }
-}
-
-/// The folders of all packages in the Nix store. The links keep Nix from cleaning them up.
-priv fn Website.from_nix(w: Website, revision: str) -> Vec<str> needs { tools.Machine } fails { tools.Failed } {
-    if sys.which("nix", w.variables).is_none() { fail tools.Failed { why: "The pictures need Nix, which isn't installed." } }
-    tools.say("Getting the browser and the fonts from Nix")
-    let words: Vec<str> = ["nix", "build", "--extra-experimental-features", "nix-command flakes", "--json", "--out-link", std.path.join(w.cache, "browser")]
-    for one in packages() { words.push("github:NixOS/nixpkgs/$revision#$one") }
-    let done = tools.run(sys.Command { output: .Kept, ..w.command(words) })?
-    if done.code != 0 { fail tools.Failed { why: "Nix couldn't get the browser, see above" } }
-    let out: Vec<str> = []
-    for one in tools.json.all(tools.json.parse(done.said())?) {
-        let outputs = tools.json.field(one, "outputs")
-        out.push(tools.json.text(outputs, tools.json.names(outputs)[0]))
-    }
-    if out.len() != packages().len() { fail tools.Failed { why: "Nix has built ${out.len()} of ${packages().len()} packages" } }
-    out
 }
 
 /// Settings for fontconfig that name these fonts and none of the machine's.

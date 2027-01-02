@@ -28,7 +28,7 @@ migration *args:
 prove-all-migrations *args:
     @./tools.sh migrations prove-all "$@"
 
-# Every role and a small epic on real models, only on demand. Needs Docker, and Claude Code signed in on this machine
+# Every role and a small epic on real models. Needs Docker, and Claude Code signed in on this machine
 e2e-tests *args:
     @./tools.sh e2e "$@"
 
@@ -41,7 +41,7 @@ github-tests *args:
 try-task repository task-file:
     @{{ quote(justfile_directory()) }}/tools.sh try-task "$@"
 
-# Sets up GitHub: how main and the releases are protected, and the security settings. Needs an administrator, and can be repeated.
+# Sets up GitHub: how main and the releases are protected, the security settings, and that e2e-tests wait for the owner. Needs an administrator, and can be repeated.
 ci-setup:
     @./tools.sh ci-setup
 

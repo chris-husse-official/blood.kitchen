@@ -6,7 +6,7 @@ namespace manual.cases
 pub struct Case { pub name: str, pub shop: str, pub provider: str, pub model: str }
 
 /// Which roles are real in it, whether a real model decides too, and the minutes that it may take.
-priv struct Played { name: str, real: Vec<str>, decides: bool = false, minutes: i64 = 20 }
+priv struct Played { name: str, real: Vec<str>, decides: bool = false, minutes: i64 = 15 }
 
 priv fn played() -> Vec<Played> {
     let (pm, lead, coder, qa, ci) = (core.PRODUCT_MANAGER.clone(), core.DEV_LEAD.clone(), core.CODER.clone(), core.QA_LEAD.clone(), core.CI_AGENT.clone())
@@ -14,7 +14,7 @@ priv fn played() -> Vec<Played> {
         Played { name: "the product manager writes an epic", real: [pm.clone()] } // rules: R2.1-1 R4.1-4
         Played { name: "the product manager finds a story that isn't built", real: [pm.clone()] } // rules: R7.1-2
         Played { name: "the dev lead plans a story", real: [lead.clone()] } // rules: R2.1-2 R4.2-4
-        Played { name: "the dev lead finds what isn't in the plan", real: [lead.clone()] } // rules: R6.2-1 R6.6-2
+        Played { name: "the dev lead finds what isn't in the plan", real: [lead.clone()], decides: true } // rules: R6.2-1 R6.6-2
         Played { name: "the QA lead finds a test that can't fail", real: [qa.clone()] } // rules: R2.1-4 R6.1-4 R6.2-2
         Played { name: "the CI agent tells minor from real", real: [ci.clone()] } // rules: R2.1-5 R7.3-3
         Played { name: "the product manager answers in #product and on its tickets", real: [pm.clone()], decides: true }
@@ -23,8 +23,8 @@ priv fn played() -> Vec<Played> {
         Played { name: "a wish becomes an epic, and a comment changes it", real: [pm.clone()], decides: true } // rules: R2.1-1
         Played { name: "the product manager asks about the product and recommends something", real: [pm.clone()], decides: true } // rules: R5.2-3
         Played { name: "a question about the implementation is for the dev lead", real: [coder.clone(), lead.clone()], decides: true } // rules: R5.2-2
-        Played { name: "a small epic from a wish to main", real: [pm, lead, coder.clone(), qa, ci], decides: true, minutes: 40 } // rules: R2.1-3
-        Played { name: "a halted coder goes on with its session", real: [coder], minutes: 40 }
+        Played { name: "a small epic from a wish to main", real: [pm, lead, coder.clone(), qa, ci], decides: true, minutes: 20 } // rules: R2.1-3
+        Played { name: "a halted coder goes on with its session", real: [coder] }
     ]
 }
 
@@ -58,24 +58,130 @@ pub struct Named { pub name: str, pub what: What, pub minutes: i64 }
 pub fn all() -> Vec<Named> {
     let found = [Named { name: one.0.clone(), what: .Asks(one.1.clone()), minutes: 5 } for one in manual.asks.all()]
     for one in played() { found.push(Named { name: one.name.clone(), what: .Plays(one.real.clone(), one.decides), minutes: one.minutes }) }
-    for name in manual.importing.PROJECTS { found.push(Named { name: "an import: $name", what: .Imports(name.clone()), minutes: 40 }) }
-    found.push(Named { name: REAL_CODER.clone(), what: .Codes, minutes: 20 })
+    for name in manual.importing.PROJECTS { found.push(Named { name: "an import: $name", what: .Imports(name.clone()), minutes: 15 }) }
+    found.push(Named { name: REAL_CODER.clone(), what: .Codes, minutes: 15 })
     found
 }
 
 /// Where Claude Code keeps its sign-in, or a sign-in for a stand-in.
 pub enum SignIn { OfClaudeCode(str), Given(str) }
 
-/// What a run is made with, but for the sign-in: every case reads that anew.
-pub struct Setting { pub stage: manual.Stage, pub sign_in: SignIn }
+/// What a run is made with, but for the sign-in: every case reads that anew. `beside`: the words that start this program for
+/// some of the cases, see `Setting.these`. Empty: all of them are here, one after the other.
+pub struct Setting { pub stage: manual.Stage, pub sign_in: SignIn, pub beside: Vec<str> = [] }
 
-/// Those with this in their names, one after the other. 0: all were right.
+/// So many programs at once. They mostly wait for models, and each has a container or two. With more, they hold each other up
+/// while they start, and the small epic alone takes longer than all others together.
+const AT_ONCE: u64 = 14
+/// The short questions are shared out to so many of them, each with one container.
+const ASKERS: u64 = 6
+
+/// Those with this in their names. 0: all were right.
 pub fn Setting.runs(s: Setting, part: str) -> u8 needs { manual.Ground } {
     let chosen = [one.clone() for one in all() if one.name.contains(part)]
     if chosen.is_empty() {
         std.sys.Stdio.eprintln("no case has $part in its name. These are there:\n${std.text.join([one.name.clone() for one in all()], "\n")}")
         return 2
     }
+    if !s.beside.is_empty() && chosen.len() > 1 { return s.side_by_side(shares(chosen)) }
+    let code = s.here(chosen)
+    s.puts_away_images()
+    code
+}
+
+/// The images of the whole run. Only for whoever started it, since all its programs share them.
+priv fn Setting.puts_away_images(s: Setting) needs { run.Docker, run.Voice } {
+    let _ = run.Docker.remove_images(manual.images.of_all(s.stage.swarm)) catch { run.ContainersFailed { why } => {
+        run.Voice.say("The images are still there: $why")
+        Vec<str>.new()
+    } }
+}
+
+/// Exactly these, for `side_by_side`.
+pub fn Setting.these(s: Setting, names: Vec<str>) -> u8 needs { manual.Ground } { s.here([one.clone() for one in all() if names.contains(one.name)]) }
+
+/// What each program does, those that take longest first. Each case but the short questions has one of its own.
+pub fn shares(chosen: Vec<Named>) -> Vec<Vec<str>> {
+    let long = [one.clone() for one in chosen if !is_short(one)]
+    long.sort_by_key { one => 0 - one.minutes }
+    let out: Vec<Vec<str>> = [[one.name.clone()] for one in long]
+    let short = [one.name.clone() for one in chosen if is_short(one)]
+    for i in 0..std.num.min(ASKERS, short.len()) { out.push([short[k].clone() for k in 0..short.len() if k % ASKERS == i]) }
+    out
+}
+
+priv fn is_short(one: Named) -> bool { match one.what { .Asks(_) => true, _ => false } }
+
+/// The next share that nobody has taken, how many cases were judged, and what was wrong.
+priv struct SoFar { next: u64 = 0, judged: u64 = 0, wrong: Vec<str> = [] }
+
+/// Each share in a program, a folder and a swarm of its own, so that no case stops what belongs to another one.
+priv fn Setting.side_by_side(s: Setting, shares: Vec<Vec<str>>) -> u8 needs { manual.Ground } {
+    let began = std.sys.Clock.now()
+    let stop = sys.Stop.new()
+    app.Interrupts.sets(stop) // so that this program waits for them, and puts away the images
+    let so_far: std.sync.Mutex<SoFar> = std.sync.Mutex.new(SoFar {})
+    scope {
+        let at_work: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.min(AT_ONCE, shares.len()) { at_work.push(fork { s.takes(shares, so_far, stop) }) }
+        std.Vec.drain_with(move at_work) { move one => one.join_ok() }
+    }
+    let all = std.sync.Mutex.into_inner(move so_far).wrong
+    s.puts_away_images()
+    let seconds = (std.sys.Clock.now() - began) / 1000000000
+    for line in all { run.Voice.say(line) }
+    let how = if stop.is_set() { "${manual.STOPPED}, and until then ${all.len()} were wrong" } else if all.is_empty() { "All were right" } else { "${all.len()} were wrong" }
+    run.Voice.say("$how, after $seconds s. All that was said is in ${s.stage.folder}")
+    if all.is_empty() && !stop.is_set() { 0 } else { 1 }
+}
+
+/// One share after the other, until none is left.
+priv fn Setting.takes(s: Setting, shares: Vec<Vec<str>>, so_far: std.sync.Mutex<SoFar>, stop: sys.Stop) needs { sys.Processes, sys.Linux, std.sys.Clock, run.Voice } {
+    while !stop.is_set() {
+        let i = so_far.with { mut f => {
+            f.next += 1
+            f.next - 1
+        } }
+        if i >= shares.len() { return }
+        let words = s.beside.clone()
+        words.append_cloned([std.path.join(s.stage.folder, "$i"), "${s.stage.swarm}-$i"])
+        words.append_cloned(shares[i])
+        // Ctrl-C reaches them too, and each puts away what it has
+        let c = sys.Command { words, variables: s.stage.variables.clone(), errors: .WithOutput, alone: .No }
+        let (code, said) = try {
+            let done = sys.run(c)?
+            (done.code, done.said())
+        } catch {
+            sys.NotStarted { why, .. } => (1i32, "It can't be started: $why")
+            sys.TookTooLong { .. } | sys.Silent { .. } | sys.Stopped { .. } => (1i32, "It was stopped")
+        }
+        let told = false
+        for line in said.lines() {
+            // `here` counts only the cases of that program
+            if !line.contains(": right, after ") && !line.contains(": wrong, after ") { continue }
+            let at = line.find(", ") ?? continue
+            let its = line[at + 2..line.len()].clone()
+            let is_wrong = its.contains(": wrong, after ")
+            let number = so_far.with { mut f => {
+                f.judged += 1
+                if is_wrong { f.wrong.push(its.clone()) }
+                f.judged
+            } }
+            told = told || is_wrong
+            run.Voice.say("$number of ${all_of(shares)}, $its")
+        }
+        if code != 0 && !told { so_far.with { mut f => f.wrong.push("${std.text.join(shares[i], ", ")}: wrong, it ended with $code. $said") } }
+    }
+}
+
+priv fn all_of(shares: Vec<Vec<str>>) -> u64 {
+    let out = 0u64
+    for one in shares { out += one.len() }
+    out
+}
+
+/// One after the other.
+priv fn Setting.here(s: Setting, chosen: Vec<Named>) -> u8 needs { manual.Ground } {
     let stop = sys.Stop.new()
     app.Interrupts.sets(stop)
     let wrong: u64 = 0

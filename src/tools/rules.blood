@@ -3,10 +3,15 @@
 /// A rule has a test when one is marked with it: `test "[R4.8-1] some words"`, or `// rules: R4.8-1` behind a case of src/manual, for
 /// what only a real model can show. An assumption has one when a test has it in its name. Everything else is in untested.toml, with the reason and
 /// the step that will cover it.
+///
+/// A constraint of the database has a test when a case of src/tests/constraints*.blood expects it: `("its name", …)`, or a piece of its text
+/// where it has no name. What both schemas say alike needs only one case for both.
 namespace tools.rules
 
 pub const LIST: str = "src/tools/untested.toml"
-const SCHEMA: str = "src/store/sql/schema.sql"
+/// Of a project, and of what all projects share.
+priv fn schemas() -> Vec<str> { ["src/store/sql/schema.sql", "src/store/shared/shared.sql"] }
+const CONSTRAINTS: str = "src/tests/constraints*.blood"
 const BUILD_ORDER: str = "docs/implementation/build-order.md"
 
 /// `step`: empty when no step will test it, or when it's there without a word.
@@ -33,9 +38,18 @@ pub fn check(root: str) -> Vec<str> needs { std.sys.Fs, sys.Linux } fails { tool
     let steps = steps(tools.text_in(std.path.join(root, BUILD_ORDER))?)
     let list = tools.json.toml(tools.text_in(std.path.join(root, LIST))?)?
     let known = tools.document.assumptions(tools.text_in(std.path.join(root, tools.document.FILE))?)?
-    let schema = tools.text_in(std.path.join(root, SCHEMA))?
+    let expected: Vec<str> = []
+    for file in tools.stamp.files(root, [CONSTRAINTS])? { expected.append_cloned(cases(tools.text_in(std.path.join(root, file))?)) }
+    let protected: Vec<(str, str)> = []
+    let untried: Vec<str> = []
+    for file in schemas() {
+        let schema = tools.text_in(std.path.join(root, file))?
+        protected.append_cloned(constraints(file, schema))
+        untried.append_cloned(missing_cases(file, schema, expected))
+    }
     let out = missing_rules(rules(root)?, there, listed(list, "rules"), steps)
-    out.append_cloned(missing_assumptions(known, there, listed(list, "assumptions"), constraints(schema), steps))
+    out.append_cloned(missing_assumptions(known, there, listed(list, "assumptions"), protected, steps))
+    out.append_cloned(untried)
     out
 }
 
@@ -103,14 +117,20 @@ priv fn as_name(words: str) -> str {
 }
 
 /// The assumptions that the database protects: `LikeThis`. What else it refuses has a name like-this.
-pub fn constraints(schema: str) -> Vec<str> {
-    [name.clone() for name in refusals(schema) if is_big_word(name)]
+/// Each with its file and its line there.
+pub fn constraints(file: str, schema: str) -> Vec<(str, str)> {
+    [(one.0.clone(), "$file:${one.1}") for one in named(schema).entries_cloned() if is_big_word(one.0)]
 }
 
 /// The name of everything that the database refuses, however it's written.
-pub fn refusals(schema: str) -> Vec<str> {
-    let out: std.BTreeSet<str> = std.BTreeSet.new()
+pub fn refusals(schema: str) -> Vec<str> { [one.0.clone() for one in named(schema).entries_cloned()] }
+
+/// Each name with the first line it's in.
+priv fn named(schema: str) -> std.BTreeMap<str, u64> {
+    let out: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let number = 0u64
     for whole in schema.lines() {
+        number += 1
         let line = whole.split("--")[0].clone()
         for sign in ["CONSTRAINT ", "UNIQUE INDEX ", "RAISE"] {
             let pieces = line.split(sign)
@@ -118,27 +138,22 @@ pub fn refusals(schema: str) -> Vec<str> {
                 let rest = pieces[i].trim()
                 if sign == "RAISE" {
                     let .Some(call) = tools.after(rest, "(ABORT, '") else { continue }
-                    if call.contains("')") { out.insert(call.split("'")[0].clone()) }
+                    if call.contains("')") { adds(call.split("'")[0].clone(), number, mut out) }
                 } else {
                     let name = word_at(if rest.starts_with("\"") { rest[1..rest.len()].clone() } else { rest })
-                    if !name.is_empty() { out.insert(name) }
+                    if !name.is_empty() { adds(name, number, mut out) }
                 }
             }
         }
     }
-    out.to_vec_cloned()
+    out
 }
 
-priv fn word_at(text: str) -> str {
-    let all = std.bytes.of_str(text)
-    let end = 0u64
-    while end < all.len() {
-        let c = all[end]
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { break }
-        end += 1
-    }
-    text[0..end].clone()
-}
+priv fn adds(name: str, line: u64, mut out: std.BTreeMap<str, u64>) { if !out.contains(name) { out.insert(name.clone(), line) } }
+
+priv fn word_at(text: str) -> str { text[0..std.text.skip_bytes(text, 0) { c => is_in_word(c) || c == '-' }].clone() }
+
+priv fn is_in_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
 
 priv fn is_big_word(name: str) -> bool {
     let all = std.bytes.of_str(name)
@@ -190,9 +205,11 @@ pub fn missing_rules(known: Vec<str>, there: Marked, untested: Vec<Listed>, step
     out
 }
 
-pub fn missing_assumptions(known: Vec<tools.document.Assumption>, there: Marked, untested: Vec<Listed>, protected: Vec<str>, steps: Vec<str>) -> Vec<str> {
+pub fn missing_assumptions(known: Vec<tools.document.Assumption>, there: Marked, untested: Vec<Listed>, protected: Vec<(str, str)>, steps: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
-    for name in protected {
+    let places: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (name, place) in protected {
+        places.insert(name.clone(), place.clone())
         if !known.view_of().any({ one => one.name == name }) { out.push("$name is a constraint, but no assumption of the ticket workflow") }
     }
     let words: std.BTreeSet<str> = std.BTreeSet.new()
@@ -200,13 +217,13 @@ pub fn missing_assumptions(known: Vec<tools.document.Assumption>, there: Marked,
     for assumption in known {
         let name = assumption.name.clone()
         let tested = words.contains(name)
-        let is_protected = protected.contains(name)
+        let is_protected = places.contains(name)
         let one = of(untested, name)
         let step: Option<str> = if one is .Some(it) { it.step.clone() } else { .None }
         if !is_protected && one.is_none() { out.push("$name is no constraint in the schema and isn't listed") }
         if is_protected && one.is_some() { out.push("$name is listed, but it's a constraint in the schema") }
         if is_protected && !there.names.contains("test_${name}_is_refused") {
-            out.push("$name is a constraint, but there is no test_${name}_is_refused")
+            out.push("${places.get_cloned(name) ?? ""}: $name is a constraint, but there is no test_${name}_is_refused")
         } else if assumption.by_code && !tested && step.is_none() {
             out.push("$name is marked (code), but no test names it and no step is listed for it")
         }
@@ -230,4 +247,160 @@ priv fn incomplete(one: Listed, steps: Vec<str>, needs_step: bool) -> Vec<str> {
         out.push("${one.name} is listed for step $step, which isn't in the build order")
     }
     out
+}
+
+// ---- constraints and their cases ------------------------------------------------------------------------------------
+
+/// A `CHECK` without a name that stands beside the columns of its table and names at least two of them. `text`: what is between its
+/// brackets, without comments, and each run of white space as one space.
+@derive(Eq, Show)
+pub struct Between { pub line: u64, pub text: str }
+
+pub fn between(schema: str) -> Vec<Between> { [Between { line: one.line, text: one.text.clone() } for one in checks(schema) if one.is_between] }
+
+/// Any `CHECK` without a name. SQLite reports the text of each.
+priv struct Check { line: u64, text: str, is_between: bool }
+
+/// It only reads what our schemas are written in: keywords in capitals, comments with `--`, names in double quotes only for
+/// constraints, and `CHECK (` with one space in the line of a column. It knows no `/* */`.
+/// `store.chain` and `migrations.schema` read more of SQL, but `tools` depends on neither: it's built even when the product
+/// doesn't compile. They also keep only the tokens, and this needs the line of each `CHECK` and its text as SQLite reports it.
+priv fn checks(schema: str) -> Vec<Check> {
+    let text = without_comments(schema)
+    let out: Vec<Check> = []
+    let from = 0u64
+    while next(text, "CREATE TABLE ", from) is .Some(table) {
+        from = table + 1
+        let .Some(open) = next(text, "(", table) else { break }
+        let columns: std.BTreeSet<str> = std.BTreeSet.new()
+        let beside: Vec<(u64, u64)> = []
+        for part in parts(text, open) {
+            match word_at(text[part.0..part.1].clone()) {
+                "CHECK" => beside.push(part)
+                "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" => {}
+                name => {
+                    columns.insert(name)
+                    let at = part.0
+                    while next(text, "CHECK (", at) is .Some(its) {
+                        if its >= part.1 { break }
+                        out.push(Check { line: line_of(text, its), text: in_brackets(text, its), is_between: false })
+                        at = its + 1
+                    }
+                }
+            }
+        }
+        for part in beside {
+            let its = in_brackets(text, part.0)
+            out.push(Check { line: line_of(text, part.0), is_between: named_in(its, columns) > 1, text: its })
+        }
+    }
+    out
+}
+
+priv fn next(text: str, what: str, from: u64) -> Option<u64> { .Some(text.find_from(what, from) catch { NotFound { .. } => return .None }) }
+
+/// With spaces in place of each comment, so that everything else stays where it is.
+priv fn without_comments(text: str) -> str {
+    let all = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let (is_quoted, is_comment) = (false, false)
+    for i in 0..all.len() {
+        let c = all[i]
+        if c == '\n' { is_comment = false }
+        if c == '\'' && !is_comment { is_quoted = !is_quoted }
+        if c == '-' && !is_quoted && i + 1 < all.len() && all[i + 1] == '-' { is_comment = true }
+        out.push_byte(if is_comment { ' ' } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Where each part between these brackets begins and ends, as commas separate them. Brackets in it and words in quotes stay whole.
+priv fn parts(text: str, open: u64) -> Vec<(u64, u64)> {
+    let all = std.bytes.of_str(text)
+    let out: Vec<(u64, u64)> = []
+    let (depth, is_quoted) = (0u64, false)
+    let begins = open + 1
+    for i in open..all.len() {
+        let c = all[i]
+        if c == '\'' { is_quoted = !is_quoted }
+        if is_quoted { continue }
+        if begins == i && (c == ' ' || c == '\n') { begins = i + 1 }
+        if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+        if depth == 0 || depth == 1 && c == ',' {
+            out.push((begins, i))
+            begins = i + 1
+        }
+        if depth == 0 { break }
+    }
+    out
+}
+
+/// What the first brackets from here on hold, on one line.
+priv fn in_brackets(text: str, from: u64) -> str {
+    let .Some(open) = next(text, "(", from) else { return "" }
+    let its = parts(text, open)
+    if its.is_empty() { "" } else { on_one_line(text[open + 1..its[its.len() - 1].1].clone()) }
+}
+
+priv fn on_one_line(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+priv fn line_of(text: str, at: u64) -> u64 { tools.cut(text, 0, at).split("\n").len() }
+
+/// How many of these columns a text names. Words in quotes are none.
+priv fn named_in(text: str, columns: std.BTreeSet<str>) -> u64 {
+    let found: std.BTreeSet<str> = std.BTreeSet.new()
+    let pieces = text.split("'")
+    for i in 0..pieces.len() {
+        if i % 2 == 1 { continue }
+        let at = 0u64
+        while at < pieces[i].len() {
+            let end = std.text.skip_bytes(pieces[i], at) { c => is_in_word(c) }
+            if end > at && columns.contains(pieces[i][at..end].clone()) { found.insert(pieces[i][at..end].clone()) }
+            at = end + 1
+        }
+    }
+    found.len()
+}
+
+/// Of a file of tests: the first string of each case `("…", …`, which says what refuses it.
+pub fn cases(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.trim().starts_with("//") { continue }
+        let all = std.bytes.of_str(line)
+        for i in 1..all.len() {
+            if all[i - 1] != '(' || all[i] != '"' || i > 1 && is_in_word(all[i - 2]) { continue } // a call is no case
+            let end = i + 1
+            while end < all.len() && all[end] != '"' { end += if all[end] == '\\' { 2 } else { 1 } }
+            if end + 1 < all.len() && all[end + 1] == ',' { out.push(line[i + 1..end].clone()) }
+        }
+    }
+    out
+}
+
+/// What SQLite says before the text of a `CHECK`.
+const FAILED: str = "CHECK constraint failed: "
+
+/// What no case expects, one line each. An assumption has a test of its own name, see `missing_assumptions`.
+pub fn missing_cases(file: str, schema: str, cases: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in named(schema).entries_cloned() {
+        if !is_big_word(one.0) && !cases.contains(one.0) { out.push("$file:${one.1}: ${one.0} is a constraint, but no case expects it") }
+    }
+    let all = checks(schema)
+    let expected: std.BTreeSet<u64> = std.BTreeSet.new()
+    for case in cases {
+        let fits = [i for i in 0..all.len() if is_said(all[i].text, case)]
+        if fits.len() == 1 { expected.insert(fits[0]) } // a piece of several says of none that it was this one
+    }
+    for i in 0..all.len() {
+        if all[i].is_between && !expected.contains(i) { out.push("$file:${all[i].line}: no case expects the CHECK (${all[i].text})") }
+    }
+    out
+}
+
+/// Whether SQLite can mean this `CHECK` with what a case expects. A word alone is a name, or a column that a test gives a value.
+priv fn is_said(text: str, case: str) -> bool {
+    if tools.after(case, FAILED) is .Some(start) { return !start.trim().is_empty() && text.starts_with(on_one_line(start)) }
+    case.trim().contains(" ") && text.contains(on_one_line(case))
 }

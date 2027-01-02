@@ -239,6 +239,11 @@ The source sees stages, not the states of the workflow. The settings map each st
   branch, the ID in a comment, the merge.
 - **Nothing missed.** `listen` continues where it stopped, also after a restart or a crash. What was refused isn't handed in
   again.
+- **Starts when it's connected.** A connector starts at the moment when it's connected.
+  - A new board first gets every epic, story and task once, as it is now, also the finished ones
+    ([R4.9-2](../design/T04-tickets.md)).
+  - A new chat first gets the questions that are still open.
+  - After that, both get only what comes later. Older lines stay saved and are never sent.
 - **Checked at the start.** A connector says at once if it lacks access, or if a mapped status doesn't exist.
 - **One test suite per role.** Every connector of a role has to pass the same tests. swarm.cafe itself is tested with
   simple connectors, without any real service. The stand-in for merge requests passes these tests both in memory and with

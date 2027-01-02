@@ -126,6 +126,12 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
   are never more of them for an image than things that once went on at the same time. The next start removes those that a
   killed swarm left.
 - When a container is gone although nobody stopped it, its run has failed and is tried again, in a new one.
+- In its container, an agent may run every command without being asked. Claude Code's own check of each command is turned off by
+  a file in the image that the agent can't change, since a refusal there leaves a ticket stuck. So the container is the only
+  protection.
+- A connection out of a container that gets no answer is given up after 7 seconds, and not after the two minutes that are usual
+  on Linux. An agent opens dozens of them to its model, and now and then one of them never gets an answer. Claude Code then
+  tries again, and the next one works.
 - After each run, nothing of it is left for the next one. Every process it started is ended. The container's system is
   read-only, and the folders that can be written beside the project's, such as the home and `/tmp`, are emptied.
 - A container sees the folder with all worktrees of its project, the central copy of each repository, which it can only
@@ -144,6 +150,8 @@ An agent reaches the swarm only through the command-line tool. Its role decides 
 - Check isn't given the sign-in, but could read it from the agent's process, as every command of the agent can.
 - Questions to a model have one container together, without any files of the project. Each has a folder of its own
   there, which is removed with it. Once none is asked any more, everything else in it is emptied too, as after a run.
+  For a short question, Claude starts without tools and with a short system prompt of its own, because the usual one is
+  much longer than the question and is paid for each time.
 - The assistant belongs to no project. Its container has the image with the default tools, and sees the documentation of
   swarm.cafe, which it can only read, and nothing of any project. It can't archive or delete a project or change a
   setting, since it has no command for that. When it adds a project, the remotes are tried as with your own command.

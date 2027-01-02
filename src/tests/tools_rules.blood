@@ -5,7 +5,7 @@ priv fn root() -> str needs { std.sys.Env } { tests.outside.setting("SWARM_TEST_
 
 @tag("slow")
 test "every rule and every assumption has a test or is listed" {
-    provide { std.sys.Host, sys.Machine } { assert tools.rules.check(root())?.is_empty() }
+    provide { std.sys.Host, sys.Machine } { std.test.assert_eq_str("what is wrong", std.text.join(tools.rules.check(root())?, "\n"), "") }
 }
 
 priv fn steps() -> Vec<str> { ["1", "2", "4b"] }
@@ -48,7 +48,7 @@ priv fn of_assumptions(names: Vec<str>, untested: Vec<tools.rules.Listed>, prote
     ]
     let there = tools.rules.Marked.new()
     for name in names { there.add([], name) }
-    std.text.join(tools.rules.missing_assumptions(known, there, untested, protected, steps()), "\n")
+    std.text.join(tools.rules.missing_assumptions(known, there, untested, [(name.clone(), "a.sql:${name.len()}") for name in protected], steps()), "\n")
 }
 
 priv fn by_model() -> tools.rules.Listed { listed("AlwaysTrue", "Only the model can show it", "-") }
@@ -68,7 +68,7 @@ test "what is wrong with the assumptions is found" {
     assert of_assumptions(named, [in_code()], table) == "AlwaysTrue is no constraint in the schema and isn't listed"
     assert of_assumptions(named, [by_model(), in_code(), later("InATable")], table) == "InATable is listed, but it's a constraint in the schema\nInATable is listed for step 2, but it has a test"
     let untried: Vec<str> = ["test_OnlyInCode_in_every_review", "test_InATable_somehow"]
-    assert of_assumptions(untried, [by_model(), in_code()], table) == "InATable is a constraint, but there is no test_InATable_is_refused"
+    assert of_assumptions(untried, [by_model(), in_code()], table) == "a.sql:8: InATable is a constraint, but there is no test_InATable_is_refused"
     assert of_assumptions(named, [by_model(), in_code()], ["InATable", "NobodyKnows"]) == "NobodyKnows is a constraint, but no assumption of the ticket workflow"
     assert of_assumptions(named, [by_model(), in_code(), listed("Unknown", "Only the model", "-")], table) == "Unknown is listed, but there is no such assumption"
     // an empty reason or step
@@ -120,7 +120,81 @@ test "every name in the schema is read, however it is written" {
         SELECT RAISE (ABORT, 'NeverAgain'); SELECT RAISE(ABORT, 'history-only-grows'); SELECT RAISE (ABORT, 'Never_Again');
         """
     assert tools.rules.refusals(schema) == ["NeverAgain", "Never_Again", "OnlyOne", "RowIsRight", "history-only-grows", "one-of-these", "row_is_right"]
-    assert tools.rules.constraints(schema) == ["NeverAgain", "OnlyOne", "RowIsRight"]
+    assert tools.rules.constraints("a.sql", schema) == [("NeverAgain", "a.sql:5"), ("OnlyOne", "a.sql:3"), ("RowIsRight", "a.sql:1")]
+}
+
+// ---- constraints without a case -------------------------------------------------------------------------------------
+
+/// The lines of a table with the columns `a`, `b` and `kind`, from its third one on.
+priv fn table(lines: str) -> str { "CREATE TABLE t (\n  a INTEGER, b INTEGER, kind TEXT,\n$lines\n) STRICT;\n" }
+
+priv fn between(lines: str) -> str {
+    std.text.join(["${one.line}: ${one.text}" for one in tools.rules.between(table(lines))], "\n")
+}
+
+priv fn missing(lines: str, cases: Vec<str>) -> str { std.text.join(tools.rules.missing_cases("a.sql", table(lines), cases), "\n") }
+
+test "a check between columns is read" {
+    assert between("  CHECK (a IS NULL OR b = 1)") == "3: a IS NULL OR b = 1"
+    let long = "  -- it's only a comment (\n  CHECK (\n    a IS NULL -- or, as they say, (b\n    OR   kind <> 'a  -- (b'\n  ),\n  CHECK ((a = 1) = (b = 2))"
+    assert between(long) == "4: a IS NULL OR kind <> 'a -- (b'\n8: (a = 1) = (b = 2)"
+    for none in [
+        "  CHECK (a IS NULL OR a > 1)", "  CHECK (kind IN ('a', 'b'))", "  c INTEGER CHECK (c IS NULL OR a = 1)", "  -- CHECK (a = b)"
+        "  CONSTRAINT Name CHECK (a IS NULL OR b = 1)", "  CONSTRAINT Name CHECK (\n    a IS NULL OR b = 1)", "  CHECK (a = 1 OR other = 2)"
+    ] { assert between(none) == "" }
+    // each table has its own columns
+    assert tools.rules.between("${table("  CHECK (a = b)")}CREATE TABLE u (\n  c TEXT,\n  CHECK (a = b)\n);\n").len() == 1
+}
+
+test "the cases of a file are read" {
+    assert tools.rules.cases("""
+        tries(w, [
+            ("a = 1 OR b", sets(task, "a = 2")), ("", sets(task, "a = 1"))
+            // ("not-this", "")
+            (name.clone(), takes("nor this", 1)) // …("nor" this)
+        ])
+        cases.push(("one-\\"more\\"", ""))
+        ("alone")
+        """) == ["a = 1 OR b", "", "one-\\\"more\\\""]
+}
+
+test "a constraint without a case is found" {
+    let like_this = "  CONSTRAINT like-this CHECK (a > 0)"
+    assert missing(like_this, []) == "a.sql:3: like-this is a constraint, but no case expects it"
+    assert missing(like_this, ["like", "like-this-one", "a > 0"]) == "a.sql:3: like-this is a constraint, but no case expects it"
+    assert missing(like_this, ["like-this"]) == ""
+    let check = "  -- why\n  CHECK (a IS NULL OR b = 1)"
+    let why = "a.sql:4: no case expects the CHECK (a IS NULL OR b = 1)"
+    assert missing(check, []) == why
+    // the name of a column, all that is said of every CHECK, and a piece that it doesn't begin with
+    for other in ["", "b", "CHECK constraint failed: ", "CHECK constraint failed: b = 1", "b = 2"] { assert missing(check, [other.clone()]) == why }
+    for its in ["b = 1", "a IS NULL OR b = 1", "CHECK constraint failed: a IS NULL"] { assert missing(check, [its.clone()]) == "" }
+    // `missing_assumptions` looks for the test of this one
+    assert missing("  CONSTRAINT BigWord CHECK (a IS NULL OR b = 1)", []) == ""
+}
+
+test "both schemas are searched" {
+    provide { std.sys.Host, sys.Machine } {
+        std.r#test.with_temp_dir("rules") { folder =>
+            for file in ["docs/implementation/build-order.md", tools.rules.LIST, tools.document.FILE, "src/store/sql/schema.sql", "src/store/shared/shared.sql"] {
+                tools.make_folders(sys.parts(std.path.join(folder, file)).0)?
+                tools.write(std.path.join(folder, file), if file.ends_with(".sql") { table("  CONSTRAINT BigWord CHECK (a > 0),\n  CHECK (a = b)") } else { "" })?
+            }
+            let wrong = std.text.join(tools.rules.check(folder)?, "\n")
+            for file in ["src/store/sql/schema.sql", "src/store/shared/shared.sql"] { assert wrong.contains("$file:4: no case expects the CHECK (a = b)") }
+            assert wrong.contains("BigWord is a constraint, but no assumption of the ticket workflow")
+        }?
+    }
+}
+
+test "a piece of a text counts when it fits only one" {
+    let both = "  CHECK (a IS NULL OR b = 1),\n  CHECK (a IS NULL OR b = 2)"
+    let (first, second) = ("a.sql:3: no case expects the CHECK (a IS NULL OR b = 1)", "a.sql:4: no case expects the CHECK (a IS NULL OR b = 2)")
+    assert missing(both, ["a IS NULL OR b"]) == "$first\n$second"
+    assert missing(both, ["a IS NULL OR b", "b = 2"]) == first
+    assert missing(both, ["b = 1", "b = 2"]) == ""
+    // SQLite says the same of a CHECK in the line of a column
+    assert missing("  c INTEGER CHECK (c > 1),\n  CHECK (a = 1 OR c > 1)", ["c > 1"]) == "a.sql:4: no case expects the CHECK (a = 1 OR c > 1)"
 }
 
 /// `OneTaskPerWorktree`, or `a-message-stays`.

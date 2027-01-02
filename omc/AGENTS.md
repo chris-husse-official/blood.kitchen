@@ -16,7 +16,8 @@
     `just merge` again.
   - 1: it says why it stopped. After a failed connection or a long wait, start it again. When somebody else has pushed to the
     pull request, closed it or stopped the merge, ask the owner.
-- A failed full run on `main` means no release. Fix it on a new branch from `main` when the owner asks for it.
+- A failed full run on `main` means no release, and so do failed `e2e-tests` there. Fix it on a new branch from `main` when the
+  owner asks for it. Only the owner releases without `e2e-tests`, by hand on GitHub. Never do that on your own.
 - A branch without a design, such as a small fix, goes the same way without `/audit`: `git fetch`, rebase onto `origin/main`,
   `just verify`, commit `passed.lock` if it changed, `git push --force-with-lease`, `just merge`.
 - Ask the owner only when the same failure is back after three fixes, or when only they can decide, such as an approval of
@@ -38,8 +39,10 @@
   when a story no longer looks like its picture.
 - **A branch that changes pictures is reviewed by the owner**, with `/review-screens` after its last task and before
   `/audit`. `just verify` fails while a changed screen isn't approved. Only the owner approves.
-- `just e2e-tests`: every role and every decision of a model on real models, and a small epic from a wish to `main`. It
-  costs money, so only when the owner asks for it.
+- `just e2e-tests`: every role and every decision of a model on real models, and a small epic from a wish to `main`. They
+  also run on a pull request once the owner approves them there ("Review deployments"), and before each release, unless they
+  passed on a pull request with exactly the same files. They cost money, so start or approve them only when the owner
+  asks for it.
 - `just try-task <repository> <task-file>`: the same with a task and a repository of your own, which stays as it is.
 - `just github-tests`: the connector and small epics on the real GitHub, only in `swarm-cafe/test-project`. On demand, and
   before the push of a branch that changes the connector. It needs the file with the trial app in `SWARM_GITHUB_APP`.

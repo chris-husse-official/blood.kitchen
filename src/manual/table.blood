@@ -214,6 +214,24 @@ pub fn Table.tick(mut t: Table) needs { Plays } fails { Wrong } {
 
 pub fn Table.rests(t: Table) needs { sys.Linux } { let _ = t.stop.waits(IDLE) }
 
+/// The records of what failed so often that the swarm asks no more: about one question, or the calls about the messages of the
+/// last one. A call is tried again as soon as one of its messages is newer. This has to agree with `undecided` and
+/// `nobody_woke_up` of the core, which tell the owner.
+pub fn given_up(db: lite.Db) -> Vec<str> needs { lite.Sqlite } fails { lite.Refused } {
+    let rows = db.rows("""
+        WITH failed AS (SELECT id, question, chat, file FROM run WHERE how = 'failed' AND (question IS NOT NULL OR chat = 'call')),
+          last AS (SELECT message FROM chat_shown WHERE run = (SELECT max(id) FROM run WHERE chat = 'call' AND how IN ('handed_in', 'failed'))
+            AND run IN (SELECT id FROM failed)),
+          tries AS (SELECT l.message, count(*) AS times FROM last l JOIN chat_shown s ON s.message = l.message JOIN failed f ON f.id = s.run
+            WHERE f.chat = 'call' GROUP BY l.message)
+        SELECT file FROM failed f
+        WHERE (SELECT count(*) FROM failed WHERE question = f.question) >= ?1
+          OR f.chat = 'call' AND (SELECT min(times) FROM tries) >= ?1 AND f.id IN (SELECT run FROM chat_shown WHERE message IN (SELECT message FROM last))
+        ORDER BY id
+        """, [.Int(core.TRIES.to_i64())])?
+    [row.text(0) for row in rows]
+}
+
 /// Turn after turn, until this is so. `minutes`: that it may take.
 pub fn Table.until(mut t: Table, what: str, minutes: i64, is_so: (mut Table) -> Result<bool, Wrong> from { is_so }) needs { Plays } fails { Wrong } {
     let end = std.sys.Clock.now() + minutes.to_u64() * 60000000000
@@ -221,6 +239,9 @@ pub fn Table.until(mut t: Table, what: str, minutes: i64, is_so: (mut Table) -> 
         if t.stop.is_set() { fail no(STOPPED) }
         // a limit can last for hours
         for one in projects.accounts.Connected.troubles() { fail no("${one.0} can't be used now: ${one.1}") }
+        // the swarm asks no more often about one thing, and then waits for you
+        let broken = given_up(t.c.store.db) catch { lite.Refused { why, .. } => fail no(why) }
+        if !broken.is_empty() { fail no("no model could decide what was said: ${std.text.join(broken, ", ")}") }
         if std.sys.Clock.now() >= end { fail no("it didn't happen within $minutes minutes: $what. ${t.states()?}") }
         t.tick()?
         if !t.works { let _ = t.stop.waits(20) }
